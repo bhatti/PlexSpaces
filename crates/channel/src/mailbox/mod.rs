@@ -41,7 +41,7 @@
 //! | `error` | [`MailboxError`] |
 //! | `builder` | [`MailboxBuilder`] fluent construction |
 //! | `in_memory_idempotency_store`, `sqlite_idempotency_store` | [`IdempotencyStore`] backends |
-//! | `idempotency_config` | `create_idempotency_store`: the node's store from `IdempotencyConfig` |
+//! | `idempotency_config` | `create_idempotency_store`: an actor's opt-in store from `IdempotencyConfig` (none by default) |
 //!
 //! [`IdempotencyStore`]: plexspaces_service_traits::IdempotencyStore
 

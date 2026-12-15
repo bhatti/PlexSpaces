@@ -256,13 +256,17 @@ pub use sql::{SqlChannel, SqlChannelRepository};
 pub mod repository;
 
 #[cfg(feature = "sql-backend")]
-pub use repository::ChannelRepository;
+pub use repository::{ChannelRepository, ClaimOptions, PendingChannel};
 
 #[cfg(feature = "sql-backend")]
 pub mod repo_config;
 
 #[cfg(feature = "sql-backend")]
 pub use repo_config::create_channel_repository_from_shared_db;
+
+// Adaptive idle wait shared by the pollers of a channel (mailbox pump, outbox relay).
+#[cfg(any(feature = "mailbox", feature = "outbox"))]
+pub mod wake;
 
 // Actor mailboxes (bounded ordered queues, optionally backed by a durable channel).
 #[cfg(feature = "mailbox")]

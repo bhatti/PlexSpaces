@@ -109,7 +109,8 @@ mod mailbox_idempotency {
     use super::*;
     use crate::actor_factory_impl::ActorFactoryImpl;
     use crate::test_service_locator::TestServiceLocatorStub;
-    use plexspaces_channel::mailbox::InMemoryIdempotencyStore;
+    use plexspaces_proto::common::v1::IdempotencyConfig;
+    use plexspaces_proto::mailbox::v1::MailboxConfig;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -119,11 +120,29 @@ mod mailbox_idempotency {
         message
     }
 
-    async fn delivered(factory: &ActorFactoryImpl, name: &str, key: &str) -> usize {
+    fn dedup_config() -> IdempotencyConfig {
+        IdempotencyConfig { enabled: true, ..Default::default() }
+    }
+
+    /// A spec for `name` whose mailbox deduplicates with `idempotency`.
+    fn opted_in(name: &str, idempotency: IdempotencyConfig) -> ActorSpawnSpec {
+        let mut spec = spec(name, "ns");
+        spec.config = Some(ActorConfig {
+            mailbox: Some(MailboxConfig { idempotency: Some(idempotency), ..Default::default() }),
+            ..Default::default()
+        });
+        spec
+    }
+
+    fn factory() -> ActorFactoryImpl {
+        ActorFactoryImpl::new(Arc::new(TestServiceLocatorStub::new()), None)
+    }
+
+    /// How many copies of `key` the actor's mailbox delivers after it is sent twice.
+    async fn delivered(factory: &ActorFactoryImpl, spec: &ActorSpawnSpec, key: &str) -> usize {
         let scope = caller();
-        let (id, _) = resolve_spawn_identity(&scope, &spec(name, "ns"), "node1").unwrap();
-        let (mailbox, mut receiver) =
-            factory.create_mailbox(&scope, &spec(name, "ns"), &id).await.unwrap();
+        let (id, _) = resolve_spawn_identity(&scope, spec, "node1").unwrap();
+        let (mailbox, mut receiver) = factory.create_mailbox(&scope, spec, &id).await.unwrap();
         mailbox.enqueue(keyed(key)).await.unwrap();
         mailbox.enqueue(keyed(key)).await.unwrap();
         mailbox.close_intake();
@@ -138,15 +157,45 @@ mod mailbox_idempotency {
     }
 
     #[tokio::test]
-    async fn a_message_key_sent_twice_to_an_actor_is_delivered_once() {
-        let store = Arc::new(InMemoryIdempotencyStore::new(100, Duration::from_secs(60)));
-        let factory = ActorFactoryImpl::new(Arc::new(TestServiceLocatorStub::new()), None, Some(store));
-        assert_eq!(delivered(&factory, "w1", "key-1").await, 1);
+    async fn by_default_every_copy_is_delivered() {
+        assert_eq!(delivered(&factory(), &spec("w1", "ns"), "key-1").await, 2);
     }
 
     #[tokio::test]
-    async fn without_a_store_every_copy_is_delivered() {
-        let factory = ActorFactoryImpl::new(Arc::new(TestServiceLocatorStub::new()), None, None);
-        assert_eq!(delivered(&factory, "w2", "key-1").await, 2);
+    async fn an_actor_that_opts_in_gets_each_key_once() {
+        let spec = opted_in("w2", dedup_config());
+        assert_eq!(delivered(&factory(), &spec, "key-1").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_config_means_no_deduplication() {
+        let spec = opted_in("w3", IdempotencyConfig { enabled: false, ..Default::default() });
+        assert_eq!(delivered(&factory(), &spec, "key-1").await, 2);
+    }
+
+    #[tokio::test]
+    async fn actors_with_one_config_share_a_store_but_not_their_keys() {
+        let factory = factory();
+        let (a, b) = (opted_in("w4", dedup_config()), opted_in("w5", dedup_config()));
+        assert_eq!(delivered(&factory, &a, "shared-key").await, 1);
+        assert_eq!(delivered(&factory, &b, "shared-key").await, 1, "keys are per mailbox");
+        let first = factory.idempotency.get(Some(&dedup_config())).await.unwrap().unwrap();
+        let again = factory.idempotency.get(Some(&dedup_config())).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "one store per configuration");
+    }
+
+    #[test]
+    fn mailbox_capacity_prefers_the_mailbox_setting_then_the_shorthand() {
+        let with = |capacity: u32, shorthand: u32| {
+            let mut spec = ActorSpawnSpec::default();
+            spec.config = Some(ActorConfig {
+                max_mailbox_size: shorthand,
+                mailbox: Some(MailboxConfig { capacity, ..Default::default() }),
+                ..Default::default()
+            });
+            mailbox_config_for(&spec).capacity
+        };
+        assert_eq!(with(7, 42), 7, "mailbox.capacity wins");
+        assert_eq!(with(0, 42), 42, "shorthand fills in");
     }
 }

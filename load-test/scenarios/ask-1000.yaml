@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Request-reply under 1000 concurrent clients on regular actors
+kind: echo
+op: ask
+actor: regular
+vus: 1000
+duration: 2m

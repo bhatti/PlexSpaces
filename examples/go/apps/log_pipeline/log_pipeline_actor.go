@@ -173,14 +173,22 @@ func evaluateRouteRule(event map[string]any, rule map[string]any) bool {
 // Event Generator
 // ─────────────────────────────────────────────────────────────────────────────
 
-func generateEvents(count int) []map[string]any {
+// workerBatchSize bounds how many generated events a worker holds at once: a worker generates,
+// runs and drops one batch at a time, because a large share (100000 events over 4 workers)
+// held whole runs the TinyGo heap out.
+const workerBatchSize = 1000
+
+// generateEvents returns the events with index in [from, to) of a run of `total` events (the
+// mix of sources depends on the position within the whole run).
+func generateEvents(total, from, to int) []map[string]any {
+	count := total
 	levels := []string{"debug", "info", "info", "info", "warn", "error"}
 	services := []string{"api-gateway", "auth-service", "payment-svc", "user-svc", "inventory"}
-	events := make([]map[string]any, 0, count)
+	events := make([]map[string]any, 0, to-from)
 	third := count / 3
 	twoThird := count * 2 / 3
 	eightyFivePct := count * 85 / 100
-	for i := 0; i < count; i++ {
+	for i := from; i < to; i++ {
 		level := levels[i%len(levels)]
 		service := services[i%len(services)]
 		host := fmt.Sprintf("host-%03d", i%20)
@@ -281,8 +289,6 @@ func (w *PipelineWorkerActor) processEvents(payloadJSON string) string {
 		return marshal(map[string]any{"error": err.Error()})
 	}
 
-	events := generateEvents(req.EventCount)
-
 	tStart := h.NowMs()
 	processed := 0
 	dropped := 0
@@ -291,31 +297,37 @@ func (w *PipelineWorkerActor) processEvents(payloadJSON string) string {
 	jsonParsed := 0
 	enriched := 0
 
-	for _, event := range events {
-		if sz, ok := event["_size"].(int); ok {
-			batchBytes += sz
-		} else {
-			batchBytes += len(fmt.Sprintf("%v", event))
+	for from := 0; from < req.EventCount; from += workerBatchSize {
+		to := from + workerBatchSize
+		if to > req.EventCount {
+			to = req.EventCount
 		}
-		result := event
-		for _, fnName := range w.PipelineFunctions {
-			fn, ok := pipelineFunctions[fnName]
-			if ok && result != nil {
-				result = fn(result)
+		for _, event := range generateEvents(req.EventCount, from, to) {
+			if sz, ok := event["_size"].(int); ok {
+				batchBytes += sz
+			} else {
+				batchBytes += len(fmt.Sprintf("%v", event))
 			}
-		}
-		if result == nil {
-			dropped++
-		} else {
-			processed++
-			if _, ok := result["_pii_masked"]; ok {
-				piiMasked++
+			result := event
+			for _, fnName := range w.PipelineFunctions {
+				fn, ok := pipelineFunctions[fnName]
+				if ok && result != nil {
+					result = fn(result)
+				}
 			}
-			if _, ok := result["_parsed"]; ok {
-				jsonParsed++
-			}
-			if _, ok := result["_enriched"]; ok {
-				enriched++
+			if result == nil {
+				dropped++
+			} else {
+				processed++
+				if _, ok := result["_pii_masked"]; ok {
+					piiMasked++
+				}
+				if _, ok := result["_parsed"]; ok {
+					jsonParsed++
+				}
+				if _, ok := result["_enriched"]; ok {
+					enriched++
+				}
 			}
 		}
 	}
@@ -464,7 +476,7 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		// Aggregate worker results
 		t0 = h.NowMs()
 		for _, sr := range sgResp.ShardResponses {
-			payload := unwrapPayload(sr)
+			payload := plexspaces.ShardResponseBody(sr)
 			totalEventsOut += intVal(payload, "events_out")
 			totalDropped += intVal(payload, "events_dropped")
 			computeMs := uint64(intVal(payload, "compute_time_ms"))
@@ -572,6 +584,22 @@ type depthParams struct {
 	Depths      []int `json:"depths"`
 }
 
+// runChecked runs one pipeline run and decodes its answer. A run that failed (it answers
+// {"error": ...}, or answers nothing readable) is an error, so a benchmark reports it instead of
+// recording a row of zeros.
+func (l *LeaderActor) runChecked(params runParams) (map[string]any, error) {
+	runJSON, _ := json.Marshal(params)
+	raw := l.run(string(runJSON))
+	var r map[string]any
+	if err := json.Unmarshal([]byte(raw), &r); err != nil {
+		return nil, fmt.Errorf("run answered no JSON (%d workers): %v", params.WorkerCount, err)
+	}
+	if msg := strVal(r, "error"); msg != "" {
+		return nil, fmt.Errorf("run failed (%d workers, %d events): %s", params.WorkerCount, params.EventCount, msg)
+	}
+	return r, nil
+}
+
 func (l *LeaderActor) runScalingBenchmark(payloadJSON string) string {
 	params := scalingParams{
 		EventCount: 10000, ShardCounts: []int{1, 2, 4, 8, 16},
@@ -585,26 +613,27 @@ func (l *LeaderActor) runScalingBenchmark(payloadJSON string) string {
 	for _, numShards := range params.ShardCounts {
 		// Warmup
 		for i := 0; i < params.WarmupRounds; i++ {
-			runJSON, _ := json.Marshal(runParams{
+			if _, err := l.runChecked(runParams{
 				EventCount: params.EventCount / 4, WorkerCount: numShards,
 				BatchSize: params.BatchSize, PipelineDepth: params.PipelineDepth,
 				SinkFormat: "splunk_hec", Rounds: 1,
-			})
-			l.run(string(runJSON))
+			}); err != nil {
+				return marshal(map[string]any{"error": err.Error()})
+			}
 		}
 
 		// Benchmark
 		var bestResult map[string]any
 		bestThroughput := 0
 		for i := 0; i < params.BenchmarkRounds; i++ {
-			runJSON, _ := json.Marshal(runParams{
+			r, err := l.runChecked(runParams{
 				EventCount: params.EventCount, WorkerCount: numShards,
 				BatchSize: params.BatchSize, PipelineDepth: params.PipelineDepth,
 				SinkFormat: "splunk_hec", Rounds: 1,
 			})
-			raw := l.run(string(runJSON))
-			var r map[string]any
-			_ = json.Unmarshal([]byte(raw), &r)
+			if err != nil {
+				return marshal(map[string]any{"error": err.Error()})
+			}
 			throughput := intVal(r, "events_per_sec")
 			if throughput > bestThroughput {
 				bestThroughput = throughput
@@ -675,25 +704,26 @@ func (l *LeaderActor) runWeakScalingBenchmark(payloadJSON string) string {
 		totalEvents := params.EventsPerShard * numShards
 
 		for i := 0; i < params.WarmupRounds; i++ {
-			runJSON, _ := json.Marshal(runParams{
+			if _, err := l.runChecked(runParams{
 				EventCount: totalEvents / 4, WorkerCount: numShards,
 				BatchSize: params.BatchSize, PipelineDepth: params.PipelineDepth,
 				SinkFormat: "splunk_hec", Rounds: 1,
-			})
-			l.run(string(runJSON))
+			}); err != nil {
+				return marshal(map[string]any{"error": err.Error()})
+			}
 		}
 
 		var bestResult map[string]any
 		bestThroughput := 0
 		for i := 0; i < params.BenchmarkRounds; i++ {
-			runJSON, _ := json.Marshal(runParams{
+			r, err := l.runChecked(runParams{
 				EventCount: totalEvents, WorkerCount: numShards,
 				BatchSize: params.BatchSize, PipelineDepth: params.PipelineDepth,
 				SinkFormat: "splunk_hec", Rounds: 1,
 			})
-			raw := l.run(string(runJSON))
-			var r map[string]any
-			_ = json.Unmarshal([]byte(raw), &r)
+			if err != nil {
+				return marshal(map[string]any{"error": err.Error()})
+			}
 			tp := intVal(r, "events_per_sec")
 			if tp > bestThroughput {
 				bestThroughput = tp
@@ -753,14 +783,14 @@ func (l *LeaderActor) runPipelineDepthBenchmark(payloadJSON string) string {
 		if depth < len(fns) {
 			fns = fns[:depth]
 		}
-		runJSON, _ := json.Marshal(runParams{
+		r, err := l.runChecked(runParams{
 			EventCount: params.EventCount, WorkerCount: params.WorkerCount,
 			BatchSize: params.BatchSize, PipelineDepth: depth,
 			SinkFormat: "splunk_hec", Rounds: 1,
 		})
-		raw := l.run(string(runJSON))
-		var r map[string]any
-		_ = json.Unmarshal([]byte(raw), &r)
+		if err != nil {
+			return marshal(map[string]any{"error": err.Error()})
+		}
 		results = append(results, map[string]any{
 			"depth":             depth,
 			"functions":         strings.Join(fns, ","),
@@ -810,14 +840,11 @@ func marshal(v any) string {
 	return string(b)
 }
 
+// actorNodeID is the node of a canonical actor id ({name}//{type}::{namespace}@{node}), or
+// "local" when the id names none.
 func actorNodeID(actorID string) string {
-	parts := strings.Split(actorID, "::")
-	if len(parts) >= 2 {
-		nodeAndRest := parts[0]
-		if idx := strings.LastIndex(nodeAndRest, ":"); idx >= 0 {
-			return nodeAndRest
-		}
-		return nodeAndRest
+	if idx := strings.LastIndex(actorID, "@"); idx >= 0 && idx+1 < len(actorID) {
+		return actorID[idx+1:]
 	}
 	return "local"
 }
@@ -838,6 +865,8 @@ func intVal(m map[string]any, key string) int {
 		return int(v)
 	case int:
 		return v
+	case int64:
+		return int(v)
 	case json.Number:
 		n, _ := v.Int64()
 		return int(n)
@@ -851,21 +880,6 @@ func strVal(m map[string]any, key string) string {
 	}
 	s, _ := m[key].(string)
 	return s
-}
-
-func unwrapPayload(v any) map[string]any {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return nil
-	}
-	for _, key := range []string{"payload", "result", "response", "data"} {
-		if inner, ok := m[key]; ok {
-			if innerMap, ok := inner.(map[string]any); ok {
-				m = innerMap
-			}
-		}
-	}
-	return m
 }
 
 func anySliceOf(m map[string]any, key string) []any {

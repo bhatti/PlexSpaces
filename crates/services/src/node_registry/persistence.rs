@@ -75,7 +75,6 @@ impl NodeRegistry {
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { format!("{}", e).into() })?;
         let target_address_key = canonical_node_address_key(target);
-        let mut fallback = None;
         // A full row with a thin id is never a match (the caller refuses it); skipping it here
         // lets a genuine row at the same address still be found.
         for registration in registrations
@@ -86,14 +85,9 @@ impl NodeRegistry {
             if canonical_node_address_key(&registration.grpc_address) != target_address_key {
                 continue;
             }
-            if !Self::is_unknown_node_id(&registration.object_id) {
-                return Ok(Some(registration));
-            }
-            if fallback.is_none() {
-                fallback = Some(registration);
-            }
+            return Ok(Some(registration));
         }
-        Ok(fallback)
+        Ok(None)
     }
 
     pub(super) async fn recent_node_registrations_from_registry(
@@ -119,18 +113,7 @@ impl NodeRegistry {
                 && self.object_registration_is_recent(registration, self.config.active_node_window)
         }) {
             let key = canonical_node_address_key(&registration.grpc_address);
-            match deduped_by_address.get(&key) {
-                Some(existing)
-                    if Self::is_unknown_node_id(&existing.object_id)
-                        && !Self::is_unknown_node_id(&registration.object_id) =>
-                {
-                    deduped_by_address.insert(key, registration);
-                }
-                None => {
-                    deduped_by_address.insert(key, registration);
-                }
-                _ => {}
-            }
+            deduped_by_address.entry(key).or_insert(registration);
         }
 
         Ok(deduped_by_address
@@ -181,29 +164,10 @@ impl NodeRegistry {
                     continue;
                 }
 
-                let candidate_unknown = Self::is_unknown_node_id(&candidate.object_id);
-                let registration_unknown = Self::is_unknown_node_id(&registration.node_id);
-                match (candidate_unknown, registration_unknown) {
-                    (true, false) => {
-                        object_registry
-                            .unregister(
-                                registry_ctx,
-                                ObjectType::ObjectTypeNode,
-                                &candidate.object_id,
-                            )
-                            .await?;
-                    }
-                    (false, true) => {
-                        return Ok(());
-                    }
-                    (true, true) | (false, false) => {
-                        // Two node IDs of the same kind share the same canonical address.
-                        // Keep the existing registration; silently drop the new one.
-                        // This handles eventual-consistency races where the same physical node
-                        // re-registers under a slightly different address form.
-                        return Ok(());
-                    }
-                }
+                // Two node ids share one canonical address: keep the existing registration and
+                // silently drop the new one. This handles eventual-consistency races where the
+                // same physical node re-registers under a slightly different address form.
+                return Ok(());
             }
 
             match page.last() {
@@ -228,7 +192,7 @@ impl NodeRegistry {
         node_id: &str,
         heartbeat_timestamp: Timestamp,
         capacity: Option<NodeCapacity>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let obj_reg = object_registry
             .lookup_full(ctx, ObjectType::ObjectTypeNode, node_id)
             .await
@@ -253,8 +217,9 @@ impl NodeRegistry {
             object_registry.register(ctx, obj_reg).await.map_err(
                 |e| -> Box<dyn std::error::Error + Send + Sync> { format!("{}", e).into() },
             )?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) async fn system_registry_context_for(
@@ -347,7 +312,7 @@ impl NodeRegistry {
         if Self::is_unknown_node_id(node_id) {
             swim.remove_member_silently(node_id).await;
         } else {
-            swim.declare_dead(node_id).await;
+            swim.leave_member(node_id).await;
         }
         let mut cache_guard = cache.write().await;
         cache_guard.remove(node_id);

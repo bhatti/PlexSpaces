@@ -437,7 +437,7 @@ pub struct NackRequest {
     #[prost(bool, tag="4")]
     pub requeue: bool,
     /// Delay before the message becomes eligible for re-delivery.
-    /// When set, the backend stores send_at = now + delay and the dequeue
+    /// When set, the backend stores visible_at = now + delay and the dequeue
     /// query skips the message until that timestamp is reached.
     /// Ignored by backends that do not support delayed redelivery.
     #[prost(message, optional, tag="5")]

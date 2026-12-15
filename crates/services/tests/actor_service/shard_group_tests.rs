@@ -378,7 +378,7 @@ impl NodeRegistryTrait for MockNodeRegistry {
 
     fn start_gossip_protocol(&self) {}
 
-    fn stop_gossip_protocol(&self) {}
+    async fn stop_gossip_protocol(&self) {}
 
     fn is_gossip_running(&self) -> bool {
         false
@@ -2658,6 +2658,51 @@ async fn test_create_shard_group_from_registry_ignores_stale_node_ids() {
     );
     let stats = scatter_result.unwrap().into_inner().stats.expect("stats");
     assert_eq!(stats.shards_queried, 2);
+}
+
+/// A seed that never answered keeps its `_unknown_` placeholder id; placement must use only the
+/// nodes it can reach, or one dead seed fails every group.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_shard_group_from_registry_skips_a_seed_that_has_no_real_id_yet() {
+    let (service, _registry, locator) = create_test_actor_service("node1").await;
+    let registered = |node_id: &str, address: &str| NodeRegistration {
+        node_id: node_id.to_string(),
+        node_address: address.to_string(),
+        capabilities: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+        ..Default::default()
+    };
+    let mock_registry: Arc<dyn NodeRegistryTrait> = Arc::new(MockNodeRegistry {
+        nodes: vec![
+            registered("node1", "127.0.0.1:9001"),
+            registered("_unknown_01DEADSEED", "127.0.0.1:9"),
+        ],
+    });
+    locator.register_node_registry(mock_registry).await;
+    locator
+        .register_node_config(plexspaces_proto::node::v1::NodeConfig {
+            id: "node1".to_string(),
+            cluster_name: "heat".to_string(),
+            ..Default::default()
+        })
+        .await;
+
+    let result = service
+        .create_shard_group(test_request(new_create_shard_group_request_from_registry(
+            "dead-seed-group",
+            "counter",
+            4,
+            "heat",
+            vec![],
+        )))
+        .await
+        .expect("a dead seed must not fail the placement");
+    let group = result.into_inner().group.expect("group");
+    assert_eq!(group.shard_actor_ids.len(), 4);
+    assert!(
+        group.shard_actor_ids.iter().all(|id| id.contains("node1") && !id.contains("_unknown_")),
+        "every shard belongs on the reachable node: {:?}",
+        group.shard_actor_ids
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

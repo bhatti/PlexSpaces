@@ -1,4 +1,4 @@
-LAST_KEY=go/apps/federated_learning
-LAST_LANG=go
-LAST_EXAMPLE=apps/federated_learning
-LAST_STATUS=FAILED
+LAST_KEY=typescript/apps/ws_chat_room
+LAST_LANG=typescript
+LAST_EXAMPLE=apps/ws_chat_room
+LAST_STATUS=PASSED

@@ -228,12 +228,17 @@ pub(super) struct RegistryServiceLocator {
     registry: Arc<crate::ActorRegistry>,
     /// Serves virtual actors when set; `None` means the node has none.
     manager: Option<Arc<crate::VirtualActorManager>>,
+    bus: Arc<plexspaces_common::event_bus::EventBus>,
 }
 
 #[async_trait]
 impl crate::ServiceLocator for RegistryServiceLocator {
     fn is_shutdown_requested(&self) -> bool {
         false
+    }
+
+    fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus> {
+        self.bus.clone()
     }
 
     async fn request_context_for_system_operations(&self) -> plexspaces_common::RequestContext {
@@ -326,6 +331,18 @@ pub(super) struct Registered {
 }
 
 impl Registered {
+    /// Asks the actor a control `message` (a `__PING__`) the way the framework does.
+    pub(super) async fn ask_framework(&self, message: Message) -> Message {
+        let ctx = <plexspaces_common::RequestContext as plexspaces_common::RequestContextExt>::new_without_auth(
+            TEST_TENANT.to_string(),
+            TEST_NAMESPACE.to_string(),
+        );
+        self.registry
+            .ask_framework(&ctx, self.actor.id(), message, EVENT_TIMEOUT, ulid::Ulid::new().to_string())
+            .await
+            .expect("the actor replies")
+    }
+
     /// Asks the actor `message` and returns the reply.
     pub(super) async fn ask(&self, message: Message) -> Message {
         let ctx = <plexspaces_common::RequestContext as plexspaces_common::RequestContextExt>::new_without_auth(
@@ -370,7 +387,13 @@ pub(super) async fn registered_actor_with_manager(
     let id = runtime_actor_id(name);
     let mailbox = default_mailbox(&id).await;
     let locator: Arc<dyn crate::ServiceLocator> =
-        Arc::new(RegistryServiceLocator { registry: Arc::clone(registry), manager });
+        Arc::new(RegistryServiceLocator {
+            registry: Arc::clone(registry),
+            manager,
+            bus: Arc::new(plexspaces_common::event_bus::EventBus::new(Arc::new(
+                plexspaces_channel::ChannelServiceImpl::new(),
+            ))),
+        });
     let context = ActorContext::new("test-node".to_string(), TEST_TENANT.to_string(), TEST_NAMESPACE.to_string(), locator, None);
     ActorInstance::new(id, behavior, mailbox, context)
 }

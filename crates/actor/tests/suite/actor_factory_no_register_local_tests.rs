@@ -106,7 +106,7 @@ async fn create_test_service_locator() -> Arc<dyn ServiceLocator> {
 #[tokio::test]
 async fn test_spawn_built_actor_registers_message_sender_only() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     // Get ActorRegistry to verify registration
     let registry: Arc<ActorRegistry> = service_locator.actor_registry().await.unwrap();
@@ -139,7 +139,7 @@ async fn test_spawn_built_actor_registers_message_sender_only() {
 #[tokio::test]
 async fn test_spawn_actor_registers_message_sender_only() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     // Get ActorRegistry to verify registration
     let registry: Arc<ActorRegistry> = service_locator.actor_registry().await.unwrap();
@@ -165,7 +165,7 @@ async fn test_spawn_actor_registers_message_sender_only() {
 #[tokio::test]
 async fn test_multiple_actors_spawned_via_factory() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
     let registry: Arc<ActorRegistry> = service_locator.actor_registry().await.unwrap();
 
     // Spawn multiple actors using spawn_actor

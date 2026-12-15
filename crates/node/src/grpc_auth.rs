@@ -223,10 +223,11 @@ fn actor_policy() -> HashMap<String, Policy> {
         ("LinkActor", U::Member, N::Delegated),
         ("UnlinkActor", U::Member, N::Delegated),
         // The peer halves act in the caller's tenant (the handler refuses an empty one), so only
-        // a delegated node call reaches them, never a user token.
+        // a delegated node call reaches them, never a user token. NotifyActorDown is how a
+        // node delivers a cross-node EXIT/DOWN; the handler checks the recorded link/monitor.
         ("PeerLinkActor", U::SystemOnly, N::Delegated),
         ("PeerUnlinkActor", U::SystemOnly, N::Delegated),
-        ("NotifyActorDown", U::SystemOnly, N::None),
+        ("NotifyActorDown", U::SystemOnly, N::Delegated),
         ("CheckActorExists", U::Member, N::None),
         ("GetActorStates", U::Member, N::Delegated),
         ("AskReply", U::Member, N::Delegated),
@@ -293,6 +294,13 @@ fn workload_policy() -> HashMap<String, Policy> {
         ("Drain", U::TenantAdmin, N::None),
         ("DeletePool", U::TenantAdmin, N::None),
         ("StreamMetrics", U::Member, N::None),
+    ]);
+    // Queues come from node configuration, so every task call is member work.
+    add(&mut t, "plexspaces.tasks.v1.TaskService", &[
+        ("SubmitTask", U::Member, N::None),
+        ("GetTask", U::Member, N::None),
+        ("CancelTask", U::Member, N::None),
+        ("ListTasks", U::Member, N::None),
     ]);
     add(&mut t, "plexspaces.scheduling.v1.SchedulingService", &[
         ("ScheduleActor", U::Member, N::None),
@@ -1770,7 +1778,7 @@ mod tests {
             ("UnlinkActor", MEMBER_DELEGATED),
             ("PeerLinkActor", DELEGATED_NODE_ONLY),
             ("PeerUnlinkActor", DELEGATED_NODE_ONLY),
-            ("NotifyActorDown", NOBODY),
+            ("NotifyActorDown", DELEGATED_NODE_ONLY),
             ("CheckActorExists", MEMBER),
             ("GetActorStates", MEMBER_DELEGATED),
             ("AskReply", MEMBER_DELEGATED),
@@ -1828,6 +1836,12 @@ mod tests {
             ("Drain", ADMIN),
             ("DeletePool", ADMIN),
             ("StreamMetrics", MEMBER),
+        ]),
+        ("plexspaces.tasks.v1.TaskService", &[
+            ("SubmitTask", MEMBER),
+            ("GetTask", MEMBER),
+            ("CancelTask", MEMBER),
+            ("ListTasks", MEMBER),
         ]),
         ("plexspaces.scheduling.v1.SchedulingService", &[
             ("ScheduleActor", MEMBER),

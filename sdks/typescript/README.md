@@ -169,6 +169,18 @@ const page = host.durability.read(1, 100);
 
 See [docs/sdk.md](../../docs/sdk.md) for the replay semantics.
 
+### Background tasks (`host.tasks`)
+
+Durable work run by the workers of an elastic pool, in the actor's own tenant and namespace
+(WIT `host-tasks`; the queue must be configured in `runtime.tasks`). Host errors are thrown as
+`Error` with the host's text.
+
+```ts
+const id = host.tasks.submit('jobs', 'resize', payload, { idempotencyKey: 'order-42', delayMs: 5000 });
+const rec = host.tasks.get(id); // rec.status, rec.attempts, rec.result once finished
+host.tasks.cancel(id);          // only before it starts
+```
+
 ### Tier 1 Ergonomics Helpers
 
 Convenience wrappers on the `host` singleton and `EventLog` class.

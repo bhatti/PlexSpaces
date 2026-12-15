@@ -64,6 +64,23 @@ class HashStrategy(betterproto.Enum):
     """Consistent hashing (reserved for future dynamic partition resize)."""
 
 
+class OutboxServiceErrorCode(betterproto.Enum):
+    """Error codes of the node outbox service."""
+
+    UNSPECIFIED = 0
+    DISABLED = 1
+    """runtime.outbox is not enabled on this node."""
+
+    UNKNOWN_DESTINATION = 2
+    """The destination node id is empty or not addressable."""
+
+    PAYLOAD_TOO_LARGE = 3
+    SCOPE_INVALID = 4
+    """The request scope (tenant/namespace) is missing or invalid."""
+
+    BACKEND = 5
+
+
 @dataclass(eq=False, repr=False)
 class ConcurrencyConfig(betterproto.Message):
     """Configuration for the outbox relay's concurrency limiter."""
@@ -156,7 +173,9 @@ class OutboxConfig(betterproto.Message):
 
     relay_interval_ms: int = betterproto.uint64_field(4)
     """
-    How often the relay polls for pending messages (milliseconds, default 50).
+    Floor of the relay's pause between cycles that found work (milliseconds, default 50). An idle
+     relay waits for a wake and backs off adaptively up to its idle ceiling; it does not poll at
+     this rate.
     """
 
     relay_batch_size: int = betterproto.uint64_field(5)
@@ -209,3 +228,24 @@ class DispatcherStatus(betterproto.Message):
     dead_letter_count: int = betterproto.uint64_field(6)
     current_concurrency_limit: int = betterproto.uint32_field(7)
     success_rate: float = betterproto.double_field(8)
+
+
+@dataclass(eq=False, repr=False)
+class OutboxStatus(betterproto.Message):
+    """
+    Status of the node outbox relay for one scope (for monitoring and the dashboard).
+    """
+
+    pending_count: int = betterproto.uint64_field(1)
+    """Messages durably enqueued and not yet delivered or dead-lettered."""
+
+    in_flight_count: int = betterproto.uint64_field(2)
+    """Messages currently claimed by a relay."""
+
+    active_destinations: int = betterproto.uint32_field(3)
+    """
+    Destination relay pumps alive on this node (node-wide, not per scope).
+    """
+
+    dead_letter_count: int = betterproto.uint64_field(4)
+    """Messages moved to the dead-letter state."""

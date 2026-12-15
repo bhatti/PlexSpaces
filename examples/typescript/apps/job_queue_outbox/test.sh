@@ -18,15 +18,22 @@
 #  12. Full metrics
 #  13. Prometheus /metrics endpoint
 #
-# Usage: ./test.sh [port]
-# Prerequisites: Start PlexSpaces node first.
+# Usage: ./test.sh [port ...]   (default: nodes 8091 and 8094)
+# Prerequisites: Start the PlexSpaces nodes first (the workers are spread over all of them).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WASM_FILE="$SCRIPT_DIR/job_queue_outbox_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
-HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
+
+# Nodes: ports or host:port items; the first is the entry node. The workers are placed across
+# the registry, so the application must be deployed on every node.
+if [[ -z "${1:-}" ]]; then NODES="localhost:8091 localhost:8094"
+elif [[ "$1" =~ ^[0-9]+$ ]]; then NODES=""; for _p in "$@"; do NODES="${NODES:+$NODES }localhost:$_p"; done
+else NODES="$*"; NODES="${NODES//,/ }"; fi
+read -ra NODE_LIST <<< "$NODES"
+HTTP_PORT="${NODE_LIST[0]##*:}"
 HTTP_HOST="${HTTP_HOST:-127.0.0.1}"
 
 APP_ID="ts-job-queue-outbox"
@@ -39,6 +46,8 @@ NC='\033[0m'
 
 # ── JWT auth ──────────────────────────────────────────────────────────────────
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../test-common.sh"
 if [ -z "${PLEXSPACES_TEST_TOKEN:-}" ] && [ -f "$REPO_ROOT/scripts/gen-test-jwt.sh" ]; then
   source ~/venv/bin/activate 2>/dev/null || true
   echo "Generating JWT token..."
@@ -129,35 +138,14 @@ echo ""
 
 APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
-trap 'rm -f "$APP_ZIP"' EXIT
-zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
+TEMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEMP_DIR" "$APP_ZIP"' EXIT
+render_app_config "$CONFIG_FILE" "$TEMP_DIR/app-config.toml" "${NODE_LIST[@]}"
+zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_DIR/app-config.toml" >/dev/null
 
 echo "Step 1b: Deploy application"
-"$SCRIPT_DIR/undeploy.sh" "$HTTP_PORT" 2>/dev/null || true
-sleep 1
-
-_deployed=0
-for _attempt in 1 2 3; do
-  DEPLOY_OUT=$(curl -s -w "\n%{http_code}" -X POST \
-    "http://$HTTP_HOST:$HTTP_PORT/api/v1/applications/deploy" \
-    ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-    -F "application_id=$APP_ID" \
-    -F "name=$APP_ID" \
-    -F "version=1.0.0" \
-    -F "app_file=@$APP_ZIP" 2>&1) || true
-  HTTP_CODE=$(echo "$DEPLOY_OUT" | tail -n1)
-  RESPONSE=$(echo "$DEPLOY_OUT" | sed '$d')
-  if [ "$HTTP_CODE" = "200" ] && echo "$RESPONSE" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-    _deployed=1; break
-  fi
-  echo "  Deploy attempt $_attempt failed, retrying in 3s..."
-  sleep 3
-done
-if [ "$_deployed" -eq 0 ]; then
-  echo -e "${RED}Deploy failed: $RESPONSE${NC}"
-  exit 1
-fi
-echo -e "${GREEN}Deployed $APP_ID${NC}"
+deploy_app_to_nodes "$APP_ID" "$APP_ID" "$APP_ZIP" "${NODE_LIST[@]}" || exit 1
+if [ "${#NODE_LIST[@]}" -gt 1 ]; then wait_for_registry_membership "${#NODE_LIST[@]}" 10 3; fi
 sleep 2
 echo ""
 

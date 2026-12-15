@@ -82,8 +82,10 @@ trap 'rm -f "$ROWS_A" "$ROWS_B"' EXIT
 parse_dir "$DIR_A" | sort > "$ROWS_A"
 parse_dir "$DIR_B" | sort > "$ROWS_B"
 
-if [ ! -s "$ROWS_A" ] || [ ! -s "$ROWS_B" ]; then
-  echo "ERROR: one or both run dirs have no parseable scenario logs in lang-*/*.log"
+# A run is comparable through its k6 logs (kv, spawn, ...) or its echo result files.
+_has_results() { ls "$1"/lang-*/*.result.json >/dev/null 2>&1; }
+if { [ ! -s "$ROWS_A" ] || [ ! -s "$ROWS_B" ]; } && ! { _has_results "$DIR_A" && _has_results "$DIR_B"; }; then
+  echo "ERROR: one or both run dirs have neither parseable k6 logs nor echo result files in lang-*/"
   echo "  A ($RUN_A): $(wc -l < "$ROWS_A") scenarios"
   echo "  B ($RUN_B): $(wc -l < "$ROWS_B") scenarios"
   exit 1
@@ -165,6 +167,42 @@ for lang in $LANG_ORDER; do
   IFS=$'\t' read -r rss_b cpu_b <<< "$(_rss_cpu "$csv_b")"
   printf "  %-18s  %-12s %-12s %-12s %-12s\n" "$lang" "$rss_a" "$rss_b" "$cpu_a" "$cpu_b"
 done
+
+# ── Echo scenarios: <label>.result.json written by echo_http.js ─────────────
+echo ""
+echo "  Echo runs (k6 result files): throughput and latency per run"
+printf "  %-44s %-22s %-22s %-22s\n" "run" "req/s (A → B)" "p50 (A → B)" "p99 (A → B)"
+_echo_out="$(python3 -I - "$DIR_A" "$DIR_B" "$THRESHOLD" <<'PY'
+import glob, json, os, sys
+a_dir, b_dir, threshold = sys.argv[1], sys.argv[2], float(sys.argv[3])
+def load(d):
+    out = {}
+    for path in glob.glob(os.path.join(d, "lang-*", "*.result.json")):
+        r = json.load(open(path))
+        if r.get("latency_us") and not r.get("calibration"):
+            out[os.path.basename(path)[:-len(".result.json")]] = r
+    return out
+a, b = load(a_dir), load(b_dir)
+def us(v):
+    return f"{v:.0f}µs" if v < 1000 else f"{v / 1000:.2f}ms"
+regressions = 0
+for label in sorted(set(a) & set(b)):
+    ra, rb = a[label], b[label]
+    rate = lambda r: r["rps"] * (1 - r.get("rejected_rate", 0))
+    worse = []
+    if rate(rb) < rate(ra) * (1 - threshold / 100): worse.append("req/s")
+    if rb["latency_us"]["p50"] > ra["latency_us"]["p50"] * (1 + threshold / 100): worse.append("p50")
+    if rb["latency_us"]["p99"] > ra["latency_us"]["p99"] * (1 + threshold / 100): worse.append("p99")
+    regressions += bool(worse)
+    mark = "  ⚠ " + ",".join(worse) if worse else ""
+    print(f"  {label[-44:]:44} {rate(ra):>9,.0f} → {rate(rb):<9,.0f}  {us(ra['latency_us']['p50']):>8} → {us(rb['latency_us']['p50']):<8}  {us(ra['latency_us']['p99']):>8} → {us(rb['latency_us']['p99']):<8}{mark}")
+if not set(a) & set(b):
+    print("  (no echo run with the same label in both runs)")
+print(f"REGRESSIONS {regressions}")
+PY
+)"
+echo "$_echo_out" | grep -v '^REGRESSIONS'
+regressions=$(( regressions + $(echo "$_echo_out" | awk '/^REGRESSIONS/{print $2}') ))
 
 echo ""
 if [ "$regressions" -gt 0 ]; then

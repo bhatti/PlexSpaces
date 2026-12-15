@@ -47,6 +47,8 @@ struct HopCounter {
     unlink_calls: AtomicUsize,
     /// The 1-based link call the peer refuses; 0 refuses none.
     refuse_link_call: AtomicUsize,
+    /// (supervisor, actor, reason, monitor ref, is link signal) of every `notify_actor_down`.
+    signals: std::sync::Mutex<Vec<(String, String, String, String, bool)>>,
 }
 
 #[async_trait]
@@ -93,6 +95,26 @@ impl ActorService for HopCounter {
         if self.refuse_link.load(Ordering::SeqCst) || self.refuse_link_call.load(Ordering::SeqCst) == call {
             return Err("the peer refused the link".into());
         }
+        Ok(())
+    }
+
+    async fn notify_actor_down(
+        &self,
+        _: &RequestContext,
+        supervisor: &str,
+        actor: &str,
+        reason: &str,
+        monitor_ref: &str,
+        is_link_signal: bool,
+    ) -> Result<(), BoxError> {
+        self.hop()?;
+        self.signals.lock().unwrap().push((
+            supervisor.to_string(),
+            actor.to_string(),
+            reason.to_string(),
+            monitor_ref.to_string(),
+            is_link_signal,
+        ));
         Ok(())
     }
 
@@ -1113,4 +1135,24 @@ async fn contexts_without_a_grant_restriction_are_unaffected() {
     let unrestricted = RequestContext::new_without_auth(TENANT.to_string(), "own".to_string());
     f.registry.tell(&unrestricted, &other, Message::default()).await.unwrap();
     other_rx.recv().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_link_exit_goes_through_the_peer_call_not_the_public_send() {
+    let f = fixture().await;
+    let (own, _rx) = register(&f, "a", "own").await;
+    let remote = remote_id("r", "own");
+    f.registry.link(&f.guest, &own, &remote).await.unwrap();
+    let sends_before = f.transport.hops.load(Ordering::SeqCst);
+
+    f.registry
+        .handle_actor_termination(&f.guest, &own, crate::ExitReason::Error("boom".to_string()))
+        .await;
+
+    let signals = f.transport.signals.lock().unwrap().clone();
+    assert_eq!(
+        signals,
+        vec![(remote.to_string(), own.to_string(), "boom".to_string(), String::new(), true)]
+    );
+    assert_eq!(f.transport.hops.load(Ordering::SeqCst), sends_before + 1, "one hop, no send");
 }

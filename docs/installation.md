@@ -475,6 +475,8 @@ A node with authentication disabled serves every caller as an administrator of e
 
 Behind a load balancer or reverse proxy set `runtime.security.trusted_proxies` (IP addresses or CIDR ranges, for example `["10.0.0.0/8"]`) so the failed-authentication limit counts each client and not the balancer's address; without it the node warns at startup. A reverse proxy on the same host (loopback) must be listed too (for example `["127.0.0.1"]`): unlisted, every client looks like loopback, which is exempt, and the limiter is off. See [Security: Failed-auth limiter](security.md#failed-auth-limiter).
 
+Applications deployed through the API may list `seed_nodes` only from `runtime.security.application_seed_node_allowlist` (exact `host:port` entries, empty by default); a system administrator and the apps-directory loader are not restricted. See [Security: Application seed nodes](security.md#application-seed-nodes).
+
 #### Docker Security Configuration
 
 **Image default (local development only)**: the `Dockerfile` ships with authentication **off** (`PLEXSPACES_DISABLE_AUTH=1` and `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1`) so that `docker run` works on a laptop without a key. This is labelled as a local-development default in the `Dockerfile`; anyone who can reach the port is an administrator of every tenant. `docker-compose.yml` and the Kubernetes manifests override it (see below), and so must any other deployment.
@@ -937,6 +939,43 @@ runtime:
 ```
 
 A template that could never create a pool (blank, repeated or ill-formed name, blank `actor_type`, sizes that do not satisfy `min_size <= initial_size <= max_size` with `max_size >= 1`, or a `max_size` above `pool_quota.max_workers`) fails startup naming the template. `scaling_threshold` and `scale_down_threshold` default to 0.8 and 0.3; `scale_to`/`scale_by` are clamped to `min_size..=max_size`. A checkout of a name without a template is `PoolNotFound`; a pool over the quota is `QuotaExceeded`. See [Detailed design](detailed-design.md#elastic-pool).
+
+### Outbox
+
+`runtime.outbox` turns on the node outbox: a message that cannot be delivered now (the destination node is down or its mailbox is full) is stored durably in the shared database and relayed with backoff, sooner when the destination is seen reachable again (a WebSocket connect or a SWIM probe). `tell_reliable` and a WASM guest's outbox dispatch use it when a direct send fails. Delivery is at least once.
+
+```yaml
+runtime:
+  outbox:
+    enabled: true            # false or absent: no relay runs
+    poll_interval_ms: 5000   # the sweep that finds rows no event announced (after a restart)
+    idle_ceiling_ms: 30000   # longest wait of an idle destination relay
+    batch_size: 100
+    max_destinations: 1024   # live relay pumps; an enqueue never fails at the cap, the sweep delivers the overflow
+```
+
+The outbox needs the shared database (`runtime.db`). A relay that holds nothing is retired after three empty sweeps.
+
+### Background tasks
+
+`runtime.tasks` defines queues of background work. A caller submits a method and payload to a queue (`TaskService` gRPC/REST, or embedded code); the framework checks a worker out of the queue's pool, runs the task, retries with backoff and records the result for `result_ttl_seconds`. The pool template named by `pool_name` must exist in `runtime.pools`.
+
+```yaml
+runtime:
+  tasks:
+    - name: reports            # letters, digits, '_' and '-', at most 64 characters
+      pool_name: inference     # a template of runtime.pools
+      max_concurrency: 4       # defaults to 8
+      durable: true            # false: in-memory queue; true: the shared database
+      max_attempts: 3          # per task, including the first
+      visibility_timeout_seconds: 300  # longest a task may run; a longer one is cut off (defaults to 30)
+      result_ttl_seconds: 3600
+  task_quota:                  # per (tenant, namespace); 0 or absent = the defaults
+    max_queues: 8
+    max_pending: 10000
+```
+
+A task runs at least once. `max_attempts` is at most 1000. A running task cannot be cancelled, and `priority` is recorded but does not reorder a queue. See [Detailed design](detailed-design.md#background-tasks).
 
 ### Secrets
 

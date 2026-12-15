@@ -186,11 +186,27 @@ impl VirtualActorManager {
         if !self.is_idle(ctx, &actor_id).await {
             return None;
         }
+        // The incarnation being stopped: a new one activated meanwhile has its own stamp and
+        // must stay tracked.
+        let stopped_stamp = self.access_stamp(ctx, &actor_id);
         drop(guard);
         match actor_factory.stop_actor(ctx, &actor_id).await {
             Ok(()) => {
-                self.remove_from_active_tracking(ctx, &actor_id).await;
+                self.untrack_incarnation(ctx, &actor_id, stopped_stamp.as_ref()).await;
                 Some(actor_id)
+            }
+            Err(plexspaces_service_traits::ActorFactoryError::NotFound(_)) => {
+                // The instance is already gone (its owner stopped it, for example a shard
+                // group that was deleted): nothing is left to stop, but the manager still
+                // tracks it. Dropping the entry ends the retry every pass would otherwise make
+                // forever, and the actor was not passivated by this pass.
+                self.untrack_incarnation(ctx, &actor_id, stopped_stamp.as_ref()).await;
+                tracing::debug!(
+                    actor_id = %actor_id,
+                    tenant_id = %ctx.tenant_id(),
+                    "Idle virtual actor was already stopped; no longer tracked"
+                );
+                None
             }
             Err(error) => {
                 tracing::warn!(
@@ -237,8 +253,7 @@ impl VirtualActorManager {
         u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// The access stamp of a tracked instance, to let tests read and age it.
-    #[cfg(test)]
+    /// The access stamp of a tracked instance: it identifies the incarnation, and tests age it.
     pub(crate) fn access_stamp(
         &self,
         ctx: &RequestContext,
@@ -250,10 +265,67 @@ impl VirtualActorManager {
             .map(|stamp| std::sync::Arc::clone(&*stamp))
     }
 
+    /// Untracks the incarnation whose access stamp is `stopped`, unless the actor has been
+    /// activated again since (a different stamp, or none because the stop's own teardown already
+    /// untracked it): the new incarnation is not the one that was stopped. The stamp is removed
+    /// only if it is still `stopped`, in one step.
+    async fn untrack_incarnation(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        stopped: Option<&Arc<AtomicU64>>,
+    ) {
+        let Some(stopped) = stopped else {
+            return;
+        };
+        let removed = self
+            .registry
+            .access_stamps
+            .remove_if(&InstanceKey::new(ctx, actor_id), |_, current| {
+                Arc::ptr_eq(current, stopped)
+            });
+        if removed.is_some() {
+            self.drop_from_type_buckets(ctx, actor_id, Some(stopped));
+        }
+    }
+
     /// Removes an actor from active-instance tracking when it is deactivated.
+    ///
+    /// The access stamp goes first and unconditionally: the idle scan reads the stamps, so one
+    /// left behind would make every pass try to stop an actor that is gone, forever. An actor
+    /// without a stamp was never tracked, so nothing else is scanned for it. The instance is
+    /// then dropped from whichever type bucket of its namespace holds it instead of from the one
+    /// its metadata names now, because that metadata may have changed or vanished since the
+    /// actor was tracked.
     pub async fn remove_from_active_tracking(&self, ctx: &RequestContext, actor_id: &ActorId) {
-        let type_key = self.tracked_type_key(ctx, actor_id).await;
-        self.untrack(&type_key, std::iter::once(actor_id));
+        let Some((_, stamp)) = self.registry.access_stamps.remove(&InstanceKey::new(ctx, actor_id))
+        else {
+            return;
+        };
+        self.drop_from_type_buckets(ctx, actor_id, Some(&stamp));
+    }
+
+    /// Drops `actor_id` from the type buckets of its namespace, when the bucket holds the given
+    /// incarnation (`stamp`).
+    fn drop_from_type_buckets(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        stamp: Option<&Arc<AtomicU64>>,
+    ) {
+        lock(&self.registry.active_instances_by_type).retain(|key, instances| {
+            if key.tenant_id == ctx.tenant_id() && key.namespace == actor_id.namespace() {
+                let same = match (instances.get(actor_id), stamp) {
+                    (Some(held), Some(stamp)) => Arc::ptr_eq(held, stamp),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if same {
+                    instances.remove(actor_id);
+                }
+            }
+            !instances.is_empty()
+        });
     }
 
     /// Snapshot of the instances tracked for `type_key` with their current access times.

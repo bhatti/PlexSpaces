@@ -114,6 +114,8 @@ import { httpFetch as hostHttpFetch } from 'plexspaces:actor/host-http@0.1.0';
 
 import * as hostDurability from 'plexspaces:actor/host-durability@0.1.0';
 import { Durability } from './durability.js';
+import * as hostTasks from 'plexspaces:actor/host-tasks@0.1.0';
+import { Tasks } from './tasks.js';
 
 import {
   channelSend as hostChannelSend,
@@ -857,6 +859,8 @@ export class Host {
   readonly outbox: Outbox = new Outbox();
   /** Durable event log and replay-safe side effects: host.durability.append() etc. */
   readonly durability: Durability = new Durability(hostDurability);
+  /** Background tasks on the node's elastic pools: host.tasks.submit(), get(), cancel(). */
+  readonly tasks: Tasks = new Tasks(hostTasks);
 
   /**
    * Create an ergonomic HTTP client for a named service link.

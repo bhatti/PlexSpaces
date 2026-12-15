@@ -25,6 +25,7 @@ import grpclib
 from betterproto.grpc.grpclib_server import ServiceBase
 
 from ...common import v1 as __common_v1__
+from ...mailbox import v1 as __mailbox_v1__
 from ...supervision import v1 as __supervision_v1__
 
 if TYPE_CHECKING:
@@ -794,6 +795,14 @@ class ActorConfig(betterproto.Message):
 
     actor_groups: List[str] = betterproto.string_field(17)
     """Shard group IDs (for task routing and co-scheduling)"""
+
+    mailbox: "__mailbox_v1__.MailboxConfig" = betterproto.message_field(18)
+    """
+    Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store
+     (the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).
+     `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
+     Fields 8-10 are intentionally unused and must not be reused.
+    """
 
     config_schema_version: int = betterproto.uint32_field(15)
     """

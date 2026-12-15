@@ -31,9 +31,9 @@
 //!
 //! Two situations have no event to wait on, so the pump uses a bounded timer instead: a claim
 //! that expires (a crashed consumer's messages become visible again silently) and a backend
-//! *error*. While idle the pump re-reads after a delay that backs off from [`IDLE_MIN`] to a
-//! ceiling of half the channel's visibility timeout (between [`IDLE_FLOOR`] and
-//! [`IDLE_CEILING`]), and any wake-up resets it.
+//! *error*. While idle the pump re-reads after a delay that backs off from [`wake::IDLE_MIN`] to a
+//! ceiling of half the channel's visibility timeout (between [`wake::IDLE_FLOOR`] and
+//! [`wake::IDLE_CEILING`]), and any wake-up resets it.
 //!
 //! # Idle load
 //! An idle durable actor costs one backend read per idle delay, so thousands of idle actors would
@@ -74,6 +74,7 @@ use crate::mailbox::dedup::Deduplicator;
 use crate::mailbox::metrics::{Delivery, MailboxMetrics};
 use crate::mailbox::queue::MessageQueue;
 use crate::mailbox::tracked::tracked_key;
+use crate::wake::{self, AdaptiveIdle};
 use crate::{Channel, ChannelError};
 use plexspaces_proto::common::v1::Message as ProtoMessage;
 use std::collections::HashSet;
@@ -97,14 +98,6 @@ pub(super) fn redelivery_backoff(delivery_count: u32) -> Duration {
     )
 }
 
-/// First idle re-read delay (before jitter).
-const IDLE_MIN: Duration = Duration::from_millis(500);
-/// Smallest idle ceiling, for channels with a very short visibility timeout.
-const IDLE_FLOOR: Duration = Duration::from_secs(1);
-/// Largest idle re-read delay, whatever the visibility timeout.
-const IDLE_CEILING: Duration = Duration::from_secs(30);
-/// Idle delays are scaled by a factor in `1 - IDLE_JITTER ..= 1 + IDLE_JITTER`.
-const IDLE_JITTER: f64 = 0.25;
 /// Visibility timeout assumed when the channel config leaves it unset (matches the channel).
 const DEFAULT_VISIBILITY: Duration = Duration::from_secs(30);
 /// First delay after a failed backend call; doubles up to [`BACKOFF_MAX`].
@@ -264,41 +257,17 @@ async fn persist(channel: &dyn Channel, message: ProtoMessage, link: &DurableLin
     false
 }
 
-/// Doubling idle delay between [`IDLE_MIN`] and a ceiling.
-struct IdleDelay {
-    next: Duration,
-    ceiling: Duration,
-}
-
-impl IdleDelay {
-    fn for_channel(channel: &dyn Channel) -> Self {
-        let visibility = channel
-            .get_config()
-            .visibility_timeout
-            .as_ref()
-            .and_then(|d| Duration::try_from(*d).ok())
-            .filter(|d| !d.is_zero())
-            .unwrap_or(DEFAULT_VISIBILITY);
-        let ceiling = (visibility / 2).clamp(IDLE_FLOOR, IDLE_CEILING);
-        Self { next: IDLE_MIN.min(ceiling), ceiling }
-    }
-
-    /// The next base delay (doubling, capped at the ceiling).
-    fn take(&mut self) -> Duration {
-        let current = self.next;
-        self.next = (self.next * 2).min(self.ceiling);
-        current
-    }
-
-    fn reset(&mut self) {
-        self.next = IDLE_MIN.min(self.ceiling);
-    }
-}
-
-/// `base` scaled by a factor in `1 - IDLE_JITTER ..= 1 + IDLE_JITTER`; `unit` is uniform in
-/// `0.0..1.0`. Takes the random draw as an argument so the arithmetic is testable.
-fn jittered(base: Duration, unit: f64) -> Duration {
-    base.mul_f64(1.0 - IDLE_JITTER + 2.0 * IDLE_JITTER * unit)
+/// The idle delay for a channel: half its configured visibility timeout (see
+/// [`AdaptiveIdle::for_visibility`]).
+fn idle_for(channel: &dyn Channel) -> AdaptiveIdle {
+    let visibility = channel
+        .get_config()
+        .visibility_timeout
+        .as_ref()
+        .and_then(|d| Duration::try_from(*d).ok())
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_VISIBILITY);
+    AdaptiveIdle::for_visibility(visibility)
 }
 
 struct Pump {
@@ -314,7 +283,7 @@ struct Pump {
 
 impl Pump {
     async fn run(self) {
-        let mut idle = IdleDelay::for_channel(self.channel.as_ref());
+        let mut idle = idle_for(self.channel.as_ref());
         let mut backoff = BACKOFF_START;
         let mut stop = self.link.stopped.subscribe();
         loop {
@@ -353,7 +322,7 @@ impl Pump {
                     tracing::warn!(error = %e, "mailbox pump could not read from backend; retrying");
                     tokio::select! {
                         _ = stop.wait_for(|stopped| *stopped) => return,
-                        () = tokio::time::sleep(jittered(backoff, rand::random())) => {}
+                        () = tokio::time::sleep(wake::jittered(backoff, rand::random())) => {}
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
@@ -363,12 +332,8 @@ impl Pump {
 
     /// Sleep until woken, stopped, or the (jittered) idle delay - a visibility timeout may have
     /// expired by then - passes.
-    async fn wait_for_wake(&self, idle: &mut IdleDelay, stop: &mut watch::Receiver<bool>) {
-        tokio::select! {
-            () = self.link.wake.notified() => idle.reset(),
-            _ = stop.wait_for(|stopped| *stopped) => {}
-            () = tokio::time::sleep(jittered(idle.take(), rand::random())) => {}
-        }
+    async fn wait_for_wake(&self, idle: &mut AdaptiveIdle, stop: &mut watch::Receiver<bool>) {
+        wake::wait_for_wake(idle, &self.link.wake, stop).await;
     }
 
     /// Put claimed messages on the lane. `None` when the actor dropped its receiver; otherwise

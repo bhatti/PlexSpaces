@@ -23,7 +23,7 @@ use super::*;
 #[tokio::test]
 async fn test_spawn_actor_success() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     let actor_id = test_actor_id("spawned-actor");
     let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
@@ -39,7 +39,7 @@ async fn test_spawn_actor_success() {
 #[tokio::test]
 async fn spawned_actor_is_registered_in_the_resolved_scope() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     let actor_id = test_actor_id("scoped-actor");
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "caller-ns".to_string());
@@ -66,7 +66,7 @@ async fn spawned_actor_is_registered_in_the_resolved_scope() {
 #[tokio::test]
 async fn the_system_scope_stops_an_actor_only_when_one_tenant_has_it() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
     let registry = service_locator.actor_registry().await.expect("registry");
     let actor_id = test_actor_id("shared-name");
     let tenant_a = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
@@ -98,7 +98,7 @@ async fn the_system_scope_stops_an_actor_only_when_one_tenant_has_it() {
 #[tokio::test]
 async fn a_tenant_cannot_stop_the_actor_of_another_tenant() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
     let registry = service_locator.actor_registry().await.expect("registry");
     let actor_id = test_actor_id("owned");
     let owner = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
@@ -122,7 +122,7 @@ async fn a_tenant_cannot_stop_the_actor_of_another_tenant() {
 #[tokio::test]
 async fn spawn_for_another_tenant_or_without_a_tenant_is_refused() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
     let actor_id = test_actor_id("refused-actor");
 
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
@@ -141,7 +141,7 @@ async fn spawn_for_another_tenant_or_without_a_tenant_is_refused() {
 
 #[tokio::test]
 async fn a_spawn_of_an_unregistered_class_names_the_class() {
-    let factory = ActorFactoryImpl::new_arc(create_test_service_locator().await, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(create_test_service_locator().await, None).await;
     let actor_id = test_actor_id("no-class");
     let spec = make_spawn_spec(&actor_id, "never-registered", None, HashMap::new());
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
@@ -177,7 +177,7 @@ async fn test_spawn_actor_sets_self_ref_before_init() {
         .await
         .unwrap();
 
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
     // Build spec directly — actor_type from spec drives the spawned ActorId
     use plexspaces_proto::common::v1::ActorIdentity;
     let spec = plexspaces_actor::ActorSpawnSpec {
@@ -216,7 +216,7 @@ async fn test_spawn_actor_sets_self_ref_before_init() {
 #[tokio::test]
 async fn test_spawn_actor_with_config() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     let actor_id = test_actor_id("spawned-actor-config");
     let config = Some(plexspaces_proto::v1::actor::ActorConfig {
@@ -235,7 +235,7 @@ async fn test_spawn_actor_with_config() {
 #[tokio::test]
 async fn test_spawn_actor_with_labels() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     let actor_id = test_actor_id("spawned-actor-labels");
     let mut labels = HashMap::new();
@@ -252,7 +252,7 @@ async fn test_spawn_actor_with_labels() {
 #[tokio::test]
 async fn test_spawn_actor_normalize_id() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     // Test with actor ID without @ format
     let actor_id = test_actor_id("spawned-actor");
@@ -286,7 +286,7 @@ async fn a_class_is_spawnable_only_in_the_scope_it_was_registered_in() {
         })
         .await
         .unwrap();
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
     let spawn_in = |ctx: RequestContext, name: &str| {
         let id = ActorId::new(name, "private-class", ctx.namespace(), "test-node").unwrap();
         let spec = make_spawn_spec(&id, "private-class", None, HashMap::new());
@@ -314,7 +314,7 @@ async fn a_class_is_spawnable_only_in_the_scope_it_was_registered_in() {
 #[tokio::test]
 async fn building_from_a_spec_creates_an_unregistered_actor_and_refuses_a_foreign_tenant() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
     let registry = service_locator.actor_registry().await.expect("registry");
     let actor_id = test_actor_id("built-only");
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "caller-ns".to_string());

@@ -161,8 +161,9 @@ impl ActorFactoryImpl {
     /// A durable mailbox uses the channel from the node's `ChannelRepository`, and
     /// `Mailbox::new` rejects it unless it can persist and redeliver. A missing repository or an
     /// unusable channel is a configuration error, never a silent fall back to an in-memory
-    /// mailbox. The mailbox deduplicates through the node's idempotency store, when it has one;
-    /// only messages that carry an `idempotency_key` ever reach the store.
+    /// mailbox. The mailbox deduplicates only when the spec opts in (`mailbox.idempotency`), through
+    /// a store shared by the actors with the same configuration; only messages that carry an
+    /// `idempotency_key` ever reach it.
     pub(super) async fn create_mailbox(
         &self,
         scope: &RequestContext,
@@ -191,12 +192,18 @@ impl ActorFactoryImpl {
                 None
             };
 
+        let mailbox_config = mailbox_config_for(spawn_spec);
+        let idempotency_store = self
+            .idempotency
+            .get(mailbox_config.idempotency.as_ref())
+            .await
+            .map_err(|e| format!("Invalid idempotency config for actor '{actor_id}': {e}"))?;
         Mailbox::new(
-            mailbox_config_for(spawn_spec),
+            mailbox_config,
             format!("mailbox_{}", actor_id),
             scope.tenant_id().to_string(),
             scope.namespace().to_string(),
-            self.idempotency_store.clone(),
+            idempotency_store,
             injected_channel,
         )
         .await
@@ -239,13 +246,23 @@ pub(super) fn resolve_spawn_identity(
     Ok((actor_id, namespace))
 }
 
-/// The mailbox configuration a spec asks for: defaults, with the spec's capacity if set.
+/// The mailbox configuration a spec asks for.
+///
+/// Starts from `config.mailbox` when set (otherwise the defaults). The capacity is that of
+/// `mailbox.capacity` if set, else the `max_mailbox_size` shorthand, else the default. Idempotency
+/// stays whatever `mailbox.idempotency` says: unset means no deduplication.
 pub(super) fn mailbox_config_for(spawn_spec: &ActorSpawnSpec) -> MailboxConfig {
-    let mut config = mailbox_config_default();
-    if let Some(actor_config) = &spawn_spec.config {
-        if actor_config.max_mailbox_size > 0 {
-            config.capacity = actor_config.max_mailbox_size;
-        }
+    let actor_config = spawn_spec.config.as_ref();
+    let defaults = mailbox_config_default();
+    let mut config = actor_config.and_then(|c| c.mailbox.clone()).unwrap_or_else(|| MailboxConfig {
+        capacity: 0,
+        ..defaults.clone()
+    });
+    if config.capacity == 0 {
+        config.capacity = actor_config
+            .map(|c| c.max_mailbox_size)
+            .filter(|&size| size > 0)
+            .unwrap_or(defaults.capacity);
     }
     config
 }

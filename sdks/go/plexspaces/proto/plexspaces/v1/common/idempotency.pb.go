@@ -206,22 +206,23 @@ func (ConflictResolutionPolicy) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_common_idempotency_proto_rawDescGZIP(), []int{1}
 }
 
-// Configuration for the node-wide idempotency store.
+// Configuration for a mailbox idempotency store.
 //
-// The store is created once at node startup by ServiceLocator and injected into
-// every Mailbox. Temporary-sender mailboxes (used for ask() internals) receive
-// no store (None), so they never allocate idempotency state.
+// Opt-in and per actor: set it on `MailboxConfig.idempotency` (reached through
+// `ActorConfig.mailbox`). An actor that sets nothing gets a mailbox with NO store and pays
+// nothing for dedup. Actors that ask for an identical configuration share one store.
+// Temporary-sender mailboxes (used for ask() internals) never get a store.
 //
-// ## Defaults (all fields optional in YAML/TOML)
-// - enabled: true
+// ## Defaults (when a config is supplied)
+// - enabled: false (set true to create a store)
 // - backend: IN_MEMORY
 // - capacity_per_bucket: 10,000 (entries per tenant+namespace pair)
 // - ttl_seconds: 300 (5 minutes)
 type IdempotencyConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Whether idempotency deduplication is active.
-	// Set to false to disable entirely (no store created, no dedup).
-	// Default: true.
+	// Unset, or false, means NO store is created and no dedup happens (the default): a store is
+	// an opt-in cost, enabled per actor through `MailboxConfig.idempotency`.
 	Enabled bool `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
 	// Storage backend. Default: IN_MEMORY.
 	Backend IdempotencyBackend `protobuf:"varint,2,opt,name=backend,proto3,enum=plexspaces.common.v1.IdempotencyBackend" json:"backend,omitempty"`
@@ -310,15 +311,15 @@ var File_plexspaces_v1_common_idempotency_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_common_idempotency_proto_rawDesc = "" +
 	"\n" +
-	"&plexspaces/v1/common/idempotency.proto\x12\x14plexspaces.common.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xf6\x02\n" +
+	"&plexspaces/v1/common/idempotency.proto\x12\x14plexspaces.common.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x88\x03\n" +
 	"\x11IdempotencyConfig\x12\x1d\n" +
 	"\aenabled\x18\x01 \x01(\bB\x03\xe0A\x01R\aenabled\x12G\n" +
 	"\abackend\x18\x02 \x01(\x0e2(.plexspaces.common.v1.IdempotencyBackendB\x03\xe0A\x01R\abackend\x12<\n" +
 	"\x13capacity_per_bucket\x18\x03 \x01(\rB\f\xe0A\x01\xbaH\x06*\x04\x18\xc0\x84=R\x11capacityPerBucket\x12-\n" +
 	"\vttl_seconds\x18\x04 \x01(\rB\f\xe0A\x01\xbaH\x06*\x04\x18\x80\xa3\x05R\n" +
 	"ttlSeconds\x128\n" +
-	"\x11connection_string\x18\x05 \x01(\tB\v\xe0A\x01\xbaH\x05r\x03\x18\x80\x04R\x10connectionString:R\x92AO\n" +
-	"M*\x11IdempotencyConfig28Node-wide idempotency deduplication store configuration.*\x9e\x01\n" +
+	"\x11connection_string\x18\x05 \x01(\tB\v\xe0A\x01\xbaH\x05r\x03\x18\x80\x04R\x10connectionString:d\x92Aa\n" +
+	"_*\x11IdempotencyConfig2JMailbox idempotency deduplication store configuration (opt-in, per actor).*\x9e\x01\n" +
 	"\x12IdempotencyBackend\x12#\n" +
 	"\x1fIDEMPOTENCY_BACKEND_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dIDEMPOTENCY_BACKEND_IN_MEMORY\x10\x01\x12\x1e\n" +

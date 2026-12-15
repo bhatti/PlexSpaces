@@ -23,7 +23,7 @@ use super::*;
 #[tokio::test]
 async fn test_spawn_built_actor_regular() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     // Spawn regular actor using spawn_actor
     let actor_id = test_actor_id("regular-actor");
@@ -40,7 +40,7 @@ async fn test_spawn_built_actor_regular() {
 async fn test_spawn_built_actor_virtual_eager() {
     let service_locator = create_test_service_locator().await;
     let registry = service_locator.actor_registry().await.unwrap();
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     // Create virtual actor with eager activation
     let behavior = Box::new(TestBehavior::new());
@@ -93,7 +93,7 @@ async fn test_spawn_built_actor_virtual_lazy() {
 
     let service_locator = create_test_service_locator().await;
     let registry = service_locator.actor_registry().await.unwrap();
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     // Create virtual actor with lazy activation
     let behavior = Box::new(TestBehavior::new());
@@ -140,7 +140,7 @@ async fn test_spawn_built_actor_virtual_lazy() {
 async fn lazy_virtual_actor_reference_activates_the_actor_on_tell() {
     let service_locator = create_test_service_locator().await;
     let registry = service_locator.actor_registry().await.unwrap();
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     let actor = ActorBuilder::new(Box::new(TestBehavior::new()))
         .with_name("lazy-routed")
@@ -203,7 +203,7 @@ async fn test_spawn_built_actor_virtual_prewarm() {
 
     let service_locator = create_test_service_locator().await;
     let registry = service_locator.actor_registry().await.unwrap();
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
 
     // Create virtual actor with prewarm activation
     let behavior = Box::new(TestBehavior::new());
@@ -250,7 +250,7 @@ async fn test_spawn_built_actor_multiple_references() {
     // This test is no longer relevant for spawn_actor, but we keep it for historical reasons.
     // If we need to test multiple references, we'd need to test it differently.
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     // Use spawn_actor instead - it doesn't have the multiple references issue
     let actor_id = test_actor_id("multi-ref-actor");
@@ -271,7 +271,7 @@ async fn test_spawn_built_actor_service_not_found() {
     use plexspaces_services::ServiceLocatorImpl;
     let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> =
         Arc::new(ServiceLocatorImpl::new());
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     // Use spawn_actor - should fail when ActorRegistry not found
     let actor_id = test_actor_id("test-actor");
@@ -288,7 +288,7 @@ async fn test_spawn_built_actor_service_not_found() {
 #[tokio::test]
 async fn test_spawn_built_actor_virtual_facet_not_found() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None).await;
 
     // Use spawn_actor for regular actor (no virtual facet)
     let actor_id = test_actor_id("no-facet-actor");

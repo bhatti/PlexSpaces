@@ -362,14 +362,8 @@ class SearchToolActor:
         query_words = [w.lower() for w in query.split() if w]
 
         # Retrieve all doc keys
-        raw_keys = host.kv.list("doc:")
-        try:
-            keys = json.loads(raw_keys) if raw_keys else []
-        except (json.JSONDecodeError, TypeError):
-            keys = []
-
         results = []
-        for key in keys:
+        for key in host.kv.list("doc:"):
             raw_doc = host.kv.get(key)
             if not raw_doc:
                 continue

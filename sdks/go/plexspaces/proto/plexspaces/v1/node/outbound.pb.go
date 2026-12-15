@@ -186,8 +186,12 @@ type ServiceLinkConfig struct {
 	// Enforced when an application declares the link in required_service_links (deploy is
 	// rejected for other tenants) and again on every http-fetch call.
 	AllowedTenants []string `protobuf:"bytes,10,rep,name=allowed_tenants,json=allowedTenants,proto3" json:"allowed_tenants,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// false (default): an unset credential variable stops the node at startup, so a typo is caught
+	// at boot. true: the node starts and every call on this link fails with an error naming the
+	// missing variable, for links not every deployment uses (for example an LLM API).
+	OptionalCredential bool `protobuf:"varint,11,opt,name=optional_credential,json=optionalCredential,proto3" json:"optional_credential,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ServiceLinkConfig) Reset() {
@@ -288,6 +292,13 @@ func (x *ServiceLinkConfig) GetAllowedTenants() []string {
 		return x.AllowedTenants
 	}
 	return nil
+}
+
+func (x *ServiceLinkConfig) GetOptionalCredential() bool {
+	if x != nil {
+		return x.OptionalCredential
+	}
+	return false
 }
 
 type AddServiceLinkRequest struct {
@@ -681,7 +692,7 @@ const file_plexspaces_v1_node_outbound_proto_rawDesc = "" +
 	"\x05retry\x18\x03 \x01(\v2!.plexspaces.common.v1.RetryPolicyB\x03\xe0A\x01R\x05retry\x12a\n" +
 	"\x0fcircuit_breaker\x18\x04 \x01(\v23.plexspaces.circuitbreaker.prv.CircuitBreakerConfigB\x03\xe0A\x01R\x0ecircuitBreaker\x12t\n" +
 	"\rmax_redirects\x18\x05 \x01(\rBO\x92AB27Max redirects to follow; 0 uses implementation default.Y\x00\x00\x00\x00\x00\x00@@\xe0A\x01\xbaH\x04*\x02\x18 R\fmaxRedirects:l\x92Ai\n" +
-	"g*\x15ClientTransportPolicy2NMerged defaults and templates for resilient outbound HTTP clients on the node.\"\xc6\x0e\n" +
+	"g*\x15ClientTransportPolicy2NMerged defaults and templates for resilient outbound HTTP clients on the node.\"\xd7\x0f\n" +
 	"\x11ServiceLinkConfig\x12\xbb\x01\n" +
 	"\x04name\x18\x01 \x01(\tB\xa6\x01\x92Ax2fLogical name used by applications and code to obtain a client (AIP-style resource identifier segment).J\x0e\"payments-api\"\xe0A\x02\xbaH%r#\x10\x01\x18\x80\x022\x1c^[a-zA-Z0-9][a-zA-Z0-9._-]*$R\x04name\x12\x99\x01\n" +
 	"\ttransport\x18\x02 \x01(\x0e2%.plexspaces.node.v1.OutboundTransportBT\x92AN2LWire protocol; HTTP is supported for outbound client; GRPC/CHANNEL reserved.\xe0A\x02R\ttransport\x12\x99\x01\n" +
@@ -694,7 +705,8 @@ const file_plexspaces_v1_node_outbound_proto_rawDesc = "" +
 	"\x14bearer_token_env_var\x18\b \x01(\tB~\x92A]2BEnvironment variable for Bearer token (Authorization: Bearer …).J\x17\"PAYMENTS_BEARER_TOKEN\"\xe0A\x01\xbaH\x18r\x16\x18\x80\x022\x11^[A-Z][A-Z0-9_]*$H\x02R\x11bearerTokenEnvVar\x88\x01\x01\x12\x99\x01\n" +
 	"\x0fpolicy_template\x18\t \x01(\tBk\x92A]2[Key in RuntimeConfig.outbound_policy_templates; merged with default_outbound_client_policy.\xe0A\x01\xbaH\x05r\x03\x18\x80\x01H\x03R\x0epolicyTemplate\x88\x01\x01\x12\x94\x01\n" +
 	"\x0fallowed_tenants\x18\n" +
-	" \x03(\tBk\x92A@2>Tenant ids allowed to use this link; empty allows all tenants.\xe0A\x01\xbaH\"\x92\x01\x1f\x10\x80\b\"\x1ar\x18\x10\x01\x18\x80\x012\x11^[A-Za-z0-9._-]+$R\x0eallowedTenants\x1aA\n" +
+	" \x03(\tBk\x92A@2>Tenant ids allowed to use this link; empty allows all tenants.\xe0A\x01\xbaH\"\x92\x01\x1f\x10\x80\b\"\x1ar\x18\x10\x01\x18\x80\x012\x11^[A-Za-z0-9._-]+$R\x0eallowedTenants\x12\x8e\x01\n" +
+	"\x13optional_credential\x18\v \x01(\bB]\x92AW2NStart without the credential variable set; calls on the link fail until it is.:\x05false\xe0A\x01R\x12optionalCredential\x1aA\n" +
 	"\x13DefaultHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:z\x92Aw\n" +

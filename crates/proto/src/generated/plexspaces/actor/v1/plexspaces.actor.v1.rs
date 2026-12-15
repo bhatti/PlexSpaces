@@ -817,6 +817,12 @@ pub struct ActorConfig {
     /// Shard group IDs (for task routing and co-scheduling)
     #[prost(string, repeated, tag="17")]
     pub actor_groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store
+    /// (the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).
+    /// `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
+    /// Fields 8-10 are intentionally unused and must not be reused.
+    #[prost(message, optional, tag="18")]
+    pub mailbox: ::core::option::Option<super::super::mailbox::v1::MailboxConfig>,
     // NOTE: Actors are ALWAYS isolated (Erlang/OTP principle)
     //
     // ## Design Decision: No Execution Isolation Modes

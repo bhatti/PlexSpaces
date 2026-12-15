@@ -34,6 +34,7 @@ use plexspaces_services::keyvalue_service::KeyValueServiceImpl;
 use plexspaces_services::metrics_service::MetricsServiceImpl;
 use plexspaces_services::node_service::NodeServiceImpl;
 use plexspaces_services::pool_service::PoolServiceImpl;
+use plexspaces_services::task_service::TaskServiceImpl;
 use plexspaces_services::process_group_service::{ProcessGroupServiceGrpc, ProcessGroupServiceImpl};
 use plexspaces_services::system_service::SystemServiceImpl;
 use plexspaces_services::tracing_control_service::TracingControlServiceImpl;
@@ -46,6 +47,7 @@ pub(super) struct WorkloadServices {
     pub(super) tuplespace: TupleSpaceServiceImpl,
     pub(super) keyvalue: KeyValueServiceImpl,
     pub(super) pools: PoolServiceImpl,
+    pub(super) tasks: TaskServiceImpl,
     pub(super) scheduling: plexspaces_scheduler::SchedulingServiceImpl,
     pub(super) wasm_runtime: plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl,
     pub(super) application: Arc<ApplicationServiceImpl>,
@@ -239,6 +241,9 @@ impl Node {
                 self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
             ),
             pools: PoolServiceImpl::new(
+                self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            ),
+            tasks: TaskServiceImpl::new(
                 self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
             ),
             scheduling,

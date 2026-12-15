@@ -20,6 +20,8 @@
 | `object_type` | `parse_object_type`: the object type names callers pass to the object registry |
 | `storage_encoding` | Encodings shared by the storage backends: tenant-safe key segments (`key_segment`, `decode_key_segment`) and SQL placeholders (`numbered_placeholders`) |
 | `service_name_ext` | `ServiceNameExt` helpers on the proto `ServiceName` enum |
+| `event_bus`, `reachability` | `EventBus` (typed events over the node's channel service: tenant topics, and framework `sys/` topics under the reserved tenant `system`), the `BusEvent` trait (proto message plus topic) and `ReachabilitySink`, which turns WebSocket-connect and SWIM-probe observations into `NodeReachableEvent`s |
+| `outbox_service`, `task_service` | The `OutboxService` and `BackgroundTaskService` traits with their typed errors (`OutboxServiceError`, `TaskServiceError`) and the `TaskWorkerClient` trait; implemented in `plexspaces-channel` and `plexspaces-elastic-pool`, reached through `ServiceLocator::get_outbox_service()` / `get_task_service()`. See [Detailed design](../../docs/detailed-design.md#event-bus-outbox-and-background-tasks) |
 | `clock` | `Clock` (epoch milliseconds, injected wherever a timestamp is compared), `SystemClock`, and the thread-safe `ManualClock` (`advance`, `set`) that tests move instead of sleeping; the single definition re-exported by `plexspaces-channel` |
 | `retry` | Exponential backoff with jitter over the proto `RetryPolicy` |
 | `circuit_breaker` | Circuit breaker over the proto circuit-breaker config |

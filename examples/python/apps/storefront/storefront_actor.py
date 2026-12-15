@@ -42,13 +42,7 @@ def _kv_delete(key: str) -> bool:
 
 
 def _kv_list(prefix: str) -> list:
-    r = host.kv.list(prefix)
-    if not r or r.startswith("ERROR"):
-        return []
-    try:
-        return json.loads(r)
-    except json.JSONDecodeError:
-        return []
+    return host.kv.list(prefix)
 
 
 @actor

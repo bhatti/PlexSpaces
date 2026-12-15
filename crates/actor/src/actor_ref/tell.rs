@@ -130,9 +130,9 @@ impl ActorRef {
     fn log_tell_anomalies(&self, message: &Message) {
         if !message.sender_id.is_empty()
             && self.id == message.sender_id
-            && tracing::enabled!(tracing::Level::DEBUG)
+            && tracing::enabled!(tracing::Level::TRACE)
         {
-            tracing::debug!(
+            tracing::trace!(
                 message_id = %message.id,
                 sender_id = %message.sender_id,
                 receiver_id = %self.id,

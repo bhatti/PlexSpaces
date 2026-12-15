@@ -288,6 +288,11 @@ async fn generate_release_config(
     .await
 }
 
+/// Process-wide allocator (see the `jemalloc` feature in Cargo.toml).
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> Result<()> {
     // Runtime sizing via env vars — operators can tune without recompiling.
     // Defaults: num_cpus for workers, 512 for blocking (Tokio defaults).

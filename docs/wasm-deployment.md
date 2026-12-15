@@ -213,7 +213,7 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 `enabled`, `auto_start`, `type` and `metadata` are release-config (YAML) settings; they are not keys of this file and are rejected as unknown. A deploy through the API or the CLI starts the application immediately, and the apps-directory loader starts every application it registers, so neither key could change anything; they only control which release-config applications the node starts at boot. Rejected alternative: accepting them as inert keys, which is the bug class the strict parser removed (a file saying `auto_start = false` that still starts).
 
 **Resource Limits**:
-- Fuel limits are configured via `WasmConfig.limits.max_fuel` (default: 10 billion units)
+- Fuel limits are configured via `WasmConfig.limits.max_fuel` (default: 10 billion units). The budget applies to each message an actor handles (it is not used up over the actor's lifetime); a message that exceeds it fails with `wasm trap: all fuel consumed by WebAssembly` in the error text. Debug builds of a guest burn far more fuel than release builds, so a handler that loops over a large workload in one call (a benchmark) may need a release build or a smaller workload per call
 - For operations requiring heavy JSON serialization or complex computations, increase fuel limits
 - Fuel is consumed during execution (ops, memory access, calls)
 - Zero = unlimited (not recommended for untrusted code)
@@ -1157,7 +1157,9 @@ interface host-ts {
 }
 
 // Additional namespaced interfaces: host-locks, host-blob, host-pool, host-shard, host-http,
-// host-durability, and the shared channels, outbox and registry interfaces.
+// host-durability, host-tasks (background tasks: submit, get, cancel), and the shared channels,
+// outbox and registry interfaces. `outbox-dispatch` reports `accepted`, `queued` (stored in the
+// node outbox after the direct send gave up, when `runtime.outbox` is enabled) and `rejected`.
 // See wit/plexspaces-actor/ for complete definitions.
 
 world actor-world {
@@ -1171,6 +1173,7 @@ world actor-world {
     import host-shard;
     import host-http;
     import host-durability;
+    import host-tasks;
     import channels;
     import outbox;
     import registry;

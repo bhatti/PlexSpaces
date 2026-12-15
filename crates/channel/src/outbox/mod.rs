@@ -42,6 +42,8 @@ pub mod hash_router;
 mod metrics;
 pub mod outbox_relay;
 pub mod partitioned_relay;
+#[cfg(feature = "sql-backend")]
+pub mod service;
 
 pub use concurrency_limiter::{ConcurrencyLimiter, Permit};
 pub use dispatch_proto::{

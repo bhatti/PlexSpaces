@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Ask at four handler work sizes (0, 1k, 10k, 100k iterations) to show where time goes
+kind: echo
+op: ask
+actor: regular
+vus: 100
+duration: 30s
+work: 0,1000,10000,100000

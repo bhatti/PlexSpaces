@@ -83,7 +83,7 @@ const fn dashboard_route(
 /// Decision: the pages and assets are public because they are static HTML and JS; their data
 /// calls are the `/api/v1/dashboard/*` rows, which need a token. A test compares this table with
 /// the registrations above in both directions (docs/security.md, "Route tables").
-pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 32] = [
+pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 31] = [
     dashboard_route(Method::GET, "/", PAGE, "home_page"),
     dashboard_route(Method::GET, "/dashboard", PAGE, "home_page"),
     dashboard_route(Method::GET, "/dashboard/node/{node_id}", PAGE, "node_page"),
@@ -94,7 +94,6 @@ pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 32] = [
     dashboard_route(Method::GET, "/dashboard/users", PAGE, "users_page"),
     dashboard_route(Method::GET, "/dashboard/tokens", PAGE, "tokens_page"),
     dashboard_route(Method::GET, "/static/dashboard.css", ASSET, "serve_css"),
-    dashboard_route(Method::GET, "/static/dashboard.js", ASSET, "serve_js"),
     dashboard_route(Method::GET, "/static/dashboard/layout.js", ASSET, "serve_layout_js"),
     dashboard_route(Method::GET, "/api/v1/dashboard/summary", RouteAccess::Authenticated, "api_summary"),
     dashboard_route(Method::GET, "/api/v1/dashboard/nodes", RouteAccess::Authenticated, "api_nodes"),
@@ -202,7 +201,6 @@ pub fn create_dashboard_router() -> Router<HttpGatewayState> {
         .route("/dashboard/users", get(pages::users_page))
         .route("/dashboard/tokens", get(pages::tokens_page))
         .route("/static/dashboard.css", get(pages::serve_css))
-        .route("/static/dashboard.js", get(pages::serve_js))
         .route("/static/dashboard/layout.js", get(pages::serve_layout_js))
         .route("/api/v1/dashboard/summary", get(nodes::api_summary))
         .route("/api/v1/dashboard/nodes", get(nodes::api_nodes))
@@ -283,7 +281,6 @@ mod tests {
             "/dashboard",
             "/dashboard/node/n1",
             "/static/dashboard.css",
-            "/static/dashboard.js",
             "/static/dashboard/layout.js",
         ] {
             let request = Request::builder().uri(uri).body(Body::empty()).unwrap();

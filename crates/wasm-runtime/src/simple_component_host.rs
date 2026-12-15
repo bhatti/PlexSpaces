@@ -564,8 +564,8 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
                     error = %e, "send_after: delivery failed"
                 );
                 metrics::counter!("plexspaces_wasm_send_after_errors_total").increment(1);
-            } else {
-                tracing::debug!(
+            } else if tracing::enabled!(tracing::Level::TRACE) {
+                tracing::trace!(
                     actor_id = %from, timer_id = %timer_id_for_task,
                     "send_after: message delivered"
                 );
@@ -1913,6 +1913,45 @@ impl plexspaces::actor::outbox::Host for SimpleHostImpl {
     }
 }
 
+/// Background tasks — host-tasks interface. The scope is the calling actor's own.
+#[cfg(feature = "component-model")]
+#[async_trait::async_trait]
+impl plexspaces::actor::host_tasks::Host for SimpleHostImpl {
+    async fn task_submit(
+        &mut self,
+        queue: String,
+        method: String,
+        payload: Vec<u8>,
+        idempotency_key: String,
+        delay_ms: u64,
+    ) -> Result<String, plexspaces::actor::types::ActorError> {
+        let from = self.actor_id.to_string();
+        self.host_functions
+            .task_submit(&from, &queue, &method, &payload, &idempotency_key, delay_ms)
+            .await
+    }
+
+    async fn task_get(
+        &mut self,
+        task_id: String,
+    ) -> Result<Vec<u8>, plexspaces::actor::types::ActorError> {
+        let from = self.actor_id.to_string();
+        self.host_functions
+            .task_get(&from, &task_id)
+            .await
+    }
+
+    async fn task_cancel(
+        &mut self,
+        task_id: String,
+    ) -> Result<(), plexspaces::actor::types::ActorError> {
+        let from = self.actor_id.to_string();
+        self.host_functions
+            .task_cancel(&from, &task_id)
+            .await
+    }
+}
+
 /// Check if a WASM component uses the actor-world interface by examining its imports.
 #[cfg(feature = "component-model")]
 pub fn is_simple_actor_component(component: &wasmtime::component::Component) -> bool {
@@ -1931,6 +1970,7 @@ pub fn is_simple_actor_component(component: &wasmtime::component::Component) -> 
             || n.starts_with("plexspaces:actor/host-shard@")
             || n.starts_with("plexspaces:actor/host-http@")
             || n.starts_with("plexspaces:actor/host-durability@")
+            || n.starts_with("plexspaces:actor/host-tasks@")
             || n.starts_with("plexspaces:actor/outbox@")
         {
             return true;

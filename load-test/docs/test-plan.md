@@ -130,7 +130,7 @@ These exclusions keep the tests focused and fast. Add them back one at a time as
 
 | When | What to run |
 |------|-------------|
-| Before each PR that touches actor routing, WASM runtime, or Tokio scheduler | `--mode echo --lang all --transport both --vus 100 --iters 100` |
+| Before each PR that touches actor routing, WASM runtime, or Tokio scheduler | `--scenario ask-regular` and `--scenario tell-regular`, once per language |
 | Weekly (automated) | Full suite at 500 VUs |
 | Before each major release | Full suite at all load levels including soak test |
 | After a runtime/dependency upgrade | Full suite to catch allocation pattern changes |
@@ -141,6 +141,6 @@ These exclusions keep the tests focused and fast. Add them back one at a time as
 
 1. Add the operation to all 5 `perf_actor` implementations (same name, same behavior).
 2. Add a k6 scenario file in `load-test/k6/scenarios/`.
-3. Add the new `--mode` to `run.sh`.
+3. Add a scenario file in `load-test/scenarios/` and, for a new `kind`, handle it in `run.sh`.
 4. Add acceptance criteria to this document.
 5. Run it at 1 VU first to verify correctness, then at 100 VUs for baseline.

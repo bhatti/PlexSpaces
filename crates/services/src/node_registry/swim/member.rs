@@ -99,6 +99,9 @@ pub struct SwimMember {
     pub failed_probes: u32,
     /// Last successful probe time
     pub last_probe_success: Option<Instant>,
+    /// When this member is next probed; a member that answers is due after the probe interval,
+    /// one that does not after a growing, jittered wait (see `SwimRuntimeConfig`).
+    pub next_probe_at: Instant,
     /// Metadata (capabilities, cluster, etc.)
     pub metadata: HashMap<String, String>,
 }
@@ -114,6 +117,7 @@ impl SwimMember {
             state_changed_at: Instant::now(),
             failed_probes: 0,
             last_probe_success: Some(Instant::now()),
+            next_probe_at: Instant::now(),
             metadata: HashMap::new(),
         }
     }

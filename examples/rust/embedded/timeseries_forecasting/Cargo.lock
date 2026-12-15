@@ -3740,6 +3740,7 @@ dependencies = [
  "http 1.4.0",
  "ipnet",
  "plexspaces-proto",
+ "prost",
  "prost-types",
  "rand 0.8.6",
  "rcgen",
@@ -3792,10 +3793,14 @@ name = "plexspaces-elastic-pool"
 version = "0.1.11"
 dependencies = [
  "async-trait",
+ "metrics",
+ "plexspaces-channel",
  "plexspaces-common",
  "plexspaces-proto",
  "plexspaces-service-traits",
+ "prost",
  "prost-types",
+ "rand 0.8.6",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

@@ -202,7 +202,7 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		broadcastStart := host.NowMs()
 		broadcastResponse, err := host.BroadcastShardGroup(plexspaces.BroadcastShardGroupRequest{
 			GroupID:   groupID,
-			Message:   map[string]any{"round": round, "scale": scale},
+			Message:   map[string]any{"op": "apply_broadcast", "round": round, "scale": scale},
 			MinAcks:   request.WorkerCount,
 			TimeoutMs: 30000,
 		})
@@ -226,6 +226,7 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		scatterResponse, err := host.ScatterGather(plexspaces.ScatterGatherRequest{
 			GroupID: groupID,
 			Query: map[string]any{
+				"op":                  "process_scatter_chunk",
 				"round":               round,
 				"elements_per_worker": request.ElementsPerWorker,
 				"base_value":          float64((round + 1) * 7),
@@ -260,7 +261,7 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		reduceStart := host.NowMs()
 		reduceResponse, err := host.ReduceShardGroup(plexspaces.ReduceShardGroupRequest{
 			GroupID:      groupID,
-			MapFunction:  map[string]any{"round": round},
+			MapFunction:  map[string]any{"op": "partial_reduce", "round": round},
 			Target:       "partial_sum",
 			Reduction:    "sum",
 			MinResponses: request.WorkerCount,
@@ -289,7 +290,7 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		allreduceStart := host.NowMs()
 		allreduceResponse, err := host.AllReduceShardGroup(plexspaces.AllReduceShardGroupRequest{
 			GroupID:      groupID,
-			MapFunction:  map[string]any{"round": round},
+			MapFunction:  map[string]any{"op": "partial_reduce", "round": round},
 			Target:       "partial_sum",
 			Reduction:    "sum",
 			MinResponses: request.WorkerCount,
@@ -806,6 +807,13 @@ func shardFailed(shardMap map[string]any, payloadMap map[string]any) bool {
 }
 
 func normalizeWorkerPayload(payload any) map[string]any {
+	if text, isText := payload.(string); isText {
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+			return map[string]any{}
+		}
+		payload = decoded
+	}
 	current, ok := payload.(map[string]any)
 	if !ok {
 		return map[string]any{}

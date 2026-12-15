@@ -95,8 +95,11 @@ class KeyValue:
         Returns:
             True on success, False on failure
         """
-        result = host.kv.put(key, value)
-        return not result.startswith("ERROR:")
+        try:
+            host.kv.put(key, value)
+        except Exception:  # the host reports a failed write by raising
+            return False
+        return True
     
     def put_json(self, key: str, value: Dict[str, Any]) -> bool:
         """
@@ -125,8 +128,11 @@ class KeyValue:
         Returns:
             True on success, False on failure
         """
-        result = host.kv.delete(key)
-        return not result.startswith("ERROR:")
+        try:
+            host.kv.delete(key)
+        except Exception:  # the host reports a failed delete by raising
+            return False
+        return True
     
     def list(self, prefix: str) -> List[str]:
         """
@@ -138,13 +144,7 @@ class KeyValue:
         Returns:
             List of matching keys
         """
-        keys_json = host.kv.list(prefix)
-        if not keys_json or keys_json.startswith("ERROR:"):
-            return []
-        try:
-            return json.loads(keys_json)
-        except (json.JSONDecodeError, ValueError):
-            return []
+        return host.kv.list(prefix)
 
 
 @actor

@@ -128,6 +128,21 @@ pub fn default_retry_policy() -> RetryPolicy {
     }
 }
 
+/// Retry policy of the outbox relay when `runtime.outbox.retry_policy` is unset: the delay
+/// doubles from 1 s to a 5 min cap, and 300 attempts span about 24 hours, so a destination node
+/// that is down for a day still receives what was queued for it.
+pub fn default_outbox_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 300,
+        backoff_multiplier: DEFAULT_BACKOFF_MULTIPLIER,
+        initial_delay: Some(ms_to_proto_duration(1_000)),
+        max_delay: Some(ms_to_proto_duration(300_000)),
+        jitter_ratio: 0.5,
+        retryable_errors: vec![],
+        allow_non_idempotent: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +275,19 @@ mod tests {
         assert_eq!(d.seconds, 1);
         assert_eq!(d.nanos, 500_000_000);
         assert_eq!(proto_duration_to_ms(&d), ms);
+    }
+
+    #[test]
+    fn the_default_outbox_policy_retries_for_about_a_day() {
+        let p = default_outbox_retry_policy();
+        let mut rng = StdRng::seed_from_u64(1);
+        let total: Duration = (1..p.max_attempts)
+            .filter(|&a| should_retry(&p, a, "down"))
+            .map(|a| compute_backoff(&p, a, &mut rng))
+            .sum();
+        let hours = total.as_secs_f64() / 3600.0;
+        assert!((10.0..=26.0).contains(&hours), "{hours} hours");
+        assert!(!should_retry(&p, p.max_attempts, "down"));
     }
 
     #[test]

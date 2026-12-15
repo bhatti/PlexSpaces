@@ -25,7 +25,7 @@
 //   k6 run -e LANG=go -e ACTOR_MODE=virtual -e MEMORY_LIMIT_MB=512 load-test/k6/scenarios/actor_capacity.js
 //
 // Run from run.sh:
-//   bash load-test/k6/run.sh --mode max-actors --lang rust-embedded
+//   bash load-test/k6/run.sh --scenario max-actors --lang rust-embedded --start-server --no-auth
 
 import http from "k6/http";
 import { check, sleep } from "k6";

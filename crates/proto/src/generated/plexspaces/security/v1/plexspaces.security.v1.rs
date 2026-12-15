@@ -552,6 +552,11 @@ pub struct ApiToken {
     /// User.allowed_namespaces.
     #[prost(string, repeated, tag="12")]
     pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Roles carried by the token (the JWT `roles` claim), e.g. "admin", "developer". The "admin"
+    /// role makes the token an admin of its tenant (JWT `is_admin`). Fixed at creation by the
+    /// minter's own roles: see CreateApiTokenRequest.roles.
+    #[prost(string, repeated, tag="13")]
+    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Paginated user listing request. Admins can filter across all tenants.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -608,6 +613,12 @@ pub struct CreateApiTokenRequest {
     /// and 64-entry bound as User.allowed_namespaces.
     #[prost(string, repeated, tag="5")]
     pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Roles for the token, e.g. "admin", "developer". Empty = no roles: a regular token. The
+    /// token may carry only roles its creator holds, and "admin" only when the creator is an
+    /// admin of the tenant; a regular user can therefore mint regular tokens but never an admin
+    /// one. Max 16 entries of 1..64 characters.
+    #[prost(string, repeated, tag="6")]
+    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CreateApiTokenResponse {

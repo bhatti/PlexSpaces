@@ -56,11 +56,7 @@ macro_rules! bind_all {
 /// The `channel_messages` columns a claim returns, with timestamps in epoch milliseconds.
 pub(crate) struct MessageRow {
     pub id: String,
-    pub payload: Vec<u8>,
-    pub headers_json: String,
-    pub timestamp_ms: i64,
-    pub idempotency_key: String,
-    pub conflict_resolution: i32,
+    pub message: Vec<u8>,
     pub delivery_count: i32,
     pub created_ms: i64,
 }
@@ -104,6 +100,19 @@ pub(crate) async fn pair(
     .map_err(|e| backend_error(what, e))
 }
 
+/// Returns the first three text columns of every row.
+pub(crate) async fn text_triples(
+    pool: &SqlPool,
+    what: &str,
+    sql: &str,
+    args: &[Arg<'_>],
+) -> ChannelResult<Vec<(String, String, String)>> {
+    on_pool!(pool, p => bind_all!(sqlx::query_as::<_, (String, String, String)>(sql), args)
+        .fetch_all(p)
+        .await)
+    .map_err(|e| backend_error(what, e))
+}
+
 /// Fetches rows whose columns are exactly the [`MessageRow`] fields, in field order.
 pub(crate) async fn message_rows(
     pool: &SqlPool,
@@ -115,13 +124,9 @@ pub(crate) async fn message_rows(
         let rows = bind_all!(sqlx::query(sql), args).fetch_all(p).await;
         rows.map(|rows| rows.iter().map(|row| MessageRow {
             id: row.get(0),
-            payload: row.get(1),
-            headers_json: row.get(2),
-            timestamp_ms: row.get(3),
-            idempotency_key: row.get(4),
-            conflict_resolution: row.get(5),
-            delivery_count: row.get(6),
-            created_ms: row.get(7),
+            message: row.get(1),
+            delivery_count: row.get(2),
+            created_ms: row.get(3),
         }).collect())
     })
     .map_err(|e| backend_error(what, e))

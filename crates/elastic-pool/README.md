@@ -55,10 +55,14 @@ Tests use paused tokio time (`start_paused = true`, `tokio::time::advance`); no 
 cargo test -p plexspaces-elastic-pool
 ```
 
+## Background tasks
+
+The crate also runs background tasks (`src/tasks/`): durable queues drained by the workers of a pool template. `TaskService` implements `BackgroundTaskService` from `plexspaces-common`; the node builds it from `runtime.tasks` and the gRPC front is `TaskService` in `plexspaces-services`. The queue row's claim is the authority and the key-value record is a read model written by the claim holder. See [Detailed design](../../docs/detailed-design.md#background-tasks) and [Installation](../../docs/installation.md#background-tasks).
+
 ## Status
 
-Available on a node: the node registers a `PoolRegistry` built from `runtime.pools` and `runtime.pool_quota` ([Installation](../../docs/installation.md#worker-pools)). Pools are scoped by tenant and namespace, workers are real actors spawned through the node's actor factory, and a checkin must name its checkout. Not built yet: the `PoolService` gRPC server and a `pool-create` host call. Design and rejected alternatives: [Detailed design](../../docs/detailed-design.md#elastic-pool).
+Available on a node: the node registers a `PoolRegistry` built from `runtime.pools` and `runtime.pool_quota` ([Installation](../../docs/installation.md#worker-pools)). Pools are scoped by tenant and namespace, workers are real actors spawned through the node's actor factory, and a checkin must name its checkout. The `PoolService` gRPC server (`plexspaces-services`) serves remote clients; there is deliberately no `pool-create` host call (guests use templates). Design and rejected alternatives: [Detailed design](../../docs/detailed-design.md#elastic-pool).
 
 ## Dependencies / dependents
 
-Depends on `plexspaces-proto`, `plexspaces-common` and `plexspaces-service-traits`. Consumed through the `ElasticPoolService` trait by the WASM host and SDK.
+Depends on `plexspaces-proto`, `plexspaces-common`, `plexspaces-service-traits` and `plexspaces-channel` (task queues). Consumed through the `ElasticPoolService` trait by the WASM host and SDK.

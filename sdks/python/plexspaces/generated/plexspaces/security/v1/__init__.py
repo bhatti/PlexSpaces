@@ -598,6 +598,13 @@ class ApiToken(betterproto.Message):
      User.allowed_namespaces.
     """
 
+    roles: List[str] = betterproto.string_field(13)
+    """
+    Roles carried by the token (the JWT `roles` claim), e.g. "admin", "developer". The "admin"
+     role makes the token an admin of its tenant (JWT `is_admin`). Fixed at creation by the
+     minter's own roles: see CreateApiTokenRequest.roles.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class ListUsersRequest(betterproto.Message):
@@ -654,6 +661,14 @@ class CreateApiTokenRequest(betterproto.Message):
     Namespaces the token may reach: namespace names or "*" (all). Empty = none (fail closed).
      Every entry must be allowed by the caller, else the request is refused. Same entry rule
      and 64-entry bound as User.allowed_namespaces.
+    """
+
+    roles: List[str] = betterproto.string_field(6)
+    """
+    Roles for the token, e.g. "admin", "developer". Empty = no roles: a regular token. The
+     token may carry only roles its creator holds, and "admin" only when the creator is an
+     admin of the tenant; a regular user can therefore mint regular tokens but never an admin
+     one. Max 16 entries of 1..64 characters.
     """
 
 

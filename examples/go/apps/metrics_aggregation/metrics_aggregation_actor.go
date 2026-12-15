@@ -398,7 +398,7 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 	errorCount := 0
 
 	for _, resp := range sgResult.ShardResponses {
-		result := unwrapPayload(resp)
+		result := plexspaces.ShardResponseBody(resp)
 		if _, hasErr := result["error"]; hasErr {
 			errorCount++
 			continue
@@ -604,6 +604,8 @@ func floatVal(v interface{}, def float64) float64 {
 		return val
 	case int:
 		return float64(val)
+	case int64:
+		return float64(val)
 	}
 	return def
 }
@@ -623,17 +625,6 @@ func intSlice(v interface{}, def []int) []int {
 
 func marshal(v interface{}) string {
 	return plexspaces.SafeMarshal(v)
-}
-
-func unwrapPayload(resp map[string]interface{}) map[string]interface{} {
-	for _, key := range []string{"payload", "result", "response", "data"} {
-		if inner, ok := resp[key]; ok {
-			if innerMap, ok := inner.(map[string]interface{}); ok {
-				return innerMap
-			}
-		}
-	}
-	return resp
 }
 
 func strVal(v interface{}) string {

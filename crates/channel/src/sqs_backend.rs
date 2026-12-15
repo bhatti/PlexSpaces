@@ -659,6 +659,11 @@ impl Channel for SQSChannel {
     }
 
     /// Queue depths come from SQS attributes and are approximate.
+    /// This backend has no deferral to clear.
+    async fn expedite(&self) -> ChannelResult<u64> {
+        Err(ChannelError::NotSupported("expedite".to_string()))
+    }
+
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         let mut stats = self.telemetry.snapshot(self.depth(&self.queue_url).await?);
         if let Some(dlq_url) = &self.dlq_url {

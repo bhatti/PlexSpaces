@@ -120,7 +120,7 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(list_req);
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
-        let resp = Self::peer_call(
+        let resp = self.peer_call(
             "Remote blob list",
             &req.node_id,
             client.list_blobs(remote_req),
@@ -229,7 +229,7 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(presign_req);
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
-        let answer = Self::peer_call(
+        let answer = self.peer_call(
             "Remote presigned URL",
             &req.node_id,
             client.generate_presigned_url(remote_req),

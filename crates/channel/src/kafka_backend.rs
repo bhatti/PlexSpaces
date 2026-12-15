@@ -680,6 +680,11 @@ impl Channel for KafkaChannel {
         self.settle(consumer, message_id, entry).await
     }
 
+    /// This backend has no deferral to clear.
+    async fn expedite(&self) -> ChannelResult<u64> {
+        Err(ChannelError::NotSupported("expedite".to_string()))
+    }
+
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         let in_flight = self.in_flight.lock().expect("in_flight lock").offsets.unsettled_total;
         Ok(self.telemetry.snapshot(in_flight as u64))

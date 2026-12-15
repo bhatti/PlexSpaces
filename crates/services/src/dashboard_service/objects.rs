@@ -497,7 +497,7 @@ impl DashboardServiceImpl {
         let mut fetched = Vec::new();
         // The channel setup and every call share the node budget (docs/services.md, "Peer calls,
         // node table and scan caps").
-        Self::within_node_budget("Remote object registry", &req.node_id, PEER_NODE_BUDGET, async {
+        self.within_node_budget("Remote object registry", &req.node_id, PEER_NODE_BUDGET, async {
             fetched = self.fetch_remote_objects(req, ctx, namespaces, wanted).await?;
             Ok(())
         })
@@ -547,7 +547,7 @@ impl DashboardServiceImpl {
                     ..Default::default()
                 });
                 *remote_req.metadata_mut() = Self::remote_metadata(&scope);
-                let answer = Self::peer_call(
+                let answer = self.peer_call(
                     "Remote object registry",
                     node_id,
                     client.discover(remote_req),
@@ -607,7 +607,7 @@ impl DashboardServiceImpl {
     ) -> Result<Response<GetServiceLinksResponse>, Status> {
         let node_id = req.node_id.as_str();
         let mut service_links = Vec::new();
-        Self::within_node_budget("Remote service links", node_id, PEER_NODE_BUDGET, async {
+        self.within_node_budget("Remote service links", node_id, PEER_NODE_BUDGET, async {
             let channel = self
                 .get_remote_channel(&req.node_id, ServiceType::ServiceNameServiceLinkService)
                 .await?;
@@ -625,7 +625,7 @@ impl DashboardServiceImpl {
                     };
                     let mut remote_req = tonic::Request::new(list_req);
                     *remote_req.metadata_mut() = Self::remote_metadata(caller);
-                    let answer = Self::peer_call(
+                    let answer = self.peer_call(
                         "Remote service links",
                         node_id,
                         client.list_service_links(remote_req),

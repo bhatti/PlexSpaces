@@ -67,6 +67,9 @@ fi
 # Step 1: Build core WASM module with TinyGo
 echo "  Step 1: TinyGo → core WASM module"
 go mod tidy
+# Write the WASM state snapshot code (a WASM instance is replaced after every message,
+# so an actor keeps its fields only through MarshalStateWASM/UnmarshalStateWASM).
+go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile
 tinygo build -target=wasi -o "${ACTOR_NAME}_core.wasm" .
 echo "    core module: $(ls -lh ${ACTOR_NAME}_core.wasm | awk '{print $5}')"
 

@@ -27,11 +27,13 @@ use std::time::Instant;
 use tokio::sync::{watch, RwLock};
 use tracing::{debug, info, instrument, trace};
 
+use super::super::config::UNKNOWN_NODE_ID_PREFIX;
 use super::config::SwimRuntimeConfig;
 use super::member::{NodeState, SwimMember};
 use super::metric_keys::*;
 use super::stats::SwimStats;
 use super::update::QueuedMembershipUpdate;
+use crate::node_address::canonical_node_address_key;
 
 /// SWIM Protocol state machine
 ///
@@ -56,8 +58,6 @@ pub struct SwimProtocol {
     pub(super) updates_queue: Arc<RwLock<Vec<QueuedMembershipUpdate>>>,
     /// Configuration
     pub(super) config: SwimRuntimeConfig,
-    /// Probe sequence number (for round-robin probing)
-    pub(super) probe_sequence: AtomicU64,
     /// Protocol running flag
     pub(super) running: AtomicBool,
     /// Statistics (lock-free atomics)
@@ -67,6 +67,10 @@ pub struct SwimProtocol {
     /// look again", and it never queues or lags. Rejected: polling on a timer, which makes
     /// tests and callers either slow or flaky.
     pub(super) changes: watch::Sender<u64>,
+    /// Tells the event bus when a peer is reconciled by a direct probe or declared dead. Set once
+    /// at node start; gossip never publishes (decision D10: gossip-learned liveness is the least
+    /// reliable signal, and the retry backoff remains the fallback).
+    reachability: std::sync::OnceLock<plexspaces_common::reachability::ReachabilitySink>,
 }
 
 impl SwimProtocol {
@@ -87,10 +91,26 @@ impl SwimProtocol {
             members: Arc::new(RwLock::new(HashMap::new())),
             updates_queue: Arc::new(RwLock::new(Vec::new())),
             config,
-            probe_sequence: AtomicU64::new(0),
             running: AtomicBool::new(false),
             stats: Arc::new(SwimStats::new()),
             changes: watch::channel(0).0,
+            reachability: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Publish peer (un)reachability through `sink` from now on. Only the first call takes effect.
+    pub fn set_reachability(&self, sink: plexspaces_common::reachability::ReachabilitySink) {
+        let _ = self.reachability.set(sink);
+    }
+
+    /// Reports that this node's own probe was answered by `node_id`. Call only on a transition
+    /// (the peer was unknown or not alive), never once per probe.
+    pub(crate) fn publish_probe_reachable(&self, node_id: &str) {
+        if let Some(sink) = self.reachability.get() {
+            sink.reachable(
+                node_id,
+                plexspaces_proto::events::v1::NodeReachableSource::NodeReachableSourceSwimProbe,
+            );
         }
     }
 
@@ -174,25 +194,8 @@ impl SwimProtocol {
                     update_data = None;
                 }
             } else {
-                // New member
-                if tracing::enabled!(tracing::Level::TRACE) {
-                    trace!(
-                        node_id = %member.node_id,
-                        address = %member.address,
-                        "New member joined"
-                    );
-                }
-                self.stats.joins.fetch_add(1, Ordering::Relaxed);
-                metrics::counter!(METRIC_JOINS).increment(1);
-
                 should_queue_update = true;
-                update_data = Some((
-                    member.node_id.clone(),
-                    member.state,
-                    member.incarnation,
-                    member.address.clone(),
-                ));
-                members.insert(member.node_id.clone(), member);
+                update_data = Some(self.insert_new_member(&mut members, member));
             }
 
             // Update member count metric
@@ -209,6 +212,53 @@ impl SwimProtocol {
                 .await;
             }
         }
+    }
+
+    /// Inserts a member this table does not have yet and returns what to announce about it.
+    fn insert_new_member(
+        &self,
+        members: &mut HashMap<String, SwimMember>,
+        member: SwimMember,
+    ) -> (String, NodeState, u64, String) {
+        if tracing::enabled!(tracing::Level::TRACE) {
+            trace!(
+                node_id = %member.node_id,
+                address = %member.address,
+                "New member joined"
+            );
+        }
+        self.stats.joins.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!(METRIC_JOINS).increment(1);
+        let announced = (
+            member.node_id.clone(),
+            member.state,
+            member.incarnation,
+            member.address.clone(),
+        );
+        members.insert(member.node_id.clone(), member);
+        announced
+    }
+
+    /// Adds `target` as a probe target unless an active member already has its canonical
+    /// address; `false` when one has. The check and the insert share one write lock, so two
+    /// concurrent calls for one address leave one target.
+    pub async fn add_probe_target(&self, target: SwimMember) -> bool {
+        let announced = {
+            let mut members = self.members.write().await;
+            let address_key = canonical_node_address_key(&target.address);
+            if members.values().any(|member| {
+                member.state.is_active() && canonical_node_address_key(&member.address) == address_key
+            }) {
+                return false;
+            }
+            let announced = self.insert_new_member(&mut members, target);
+            metrics::gauge!(METRIC_MEMBERS_TOTAL).set(members.len() as f64);
+            announced
+        };
+        let (node_id, state, incarnation, address) = announced;
+        self.queue_update(QueuedMembershipUpdate::new(node_id, state, incarnation).with_address(address))
+            .await;
+        true
     }
 
     /// Get member by ID
@@ -307,7 +357,41 @@ impl SwimProtocol {
                 ))
                 .await;
                 self.notify_changed();
+                // Outside the members guard (dropped above): the sink never blocks anyway.
+                if let Some(sink) = self.reachability.get() {
+                    sink.unreachable(node_id);
+                }
             }
+        }
+    }
+
+    /// Marks a member as having left on purpose (it was unregistered or disconnected, as opposed
+    /// to failing): it is no longer probed and reads as not active. A direct answer from it
+    /// later ([`Self::confirm_probe_success`], after the node is connected to again) revives it.
+    #[instrument(skip(self), fields(node_id = %node_id))]
+    pub async fn leave_member(&self, node_id: &str) {
+        let incarnation = {
+            let mut members = self.members.write().await;
+            let Some(member) = members.get_mut(node_id) else {
+                return;
+            };
+            if member.state == NodeState::Left {
+                return;
+            }
+            member.state = NodeState::Left;
+            member.state_changed_at = Instant::now();
+            member.incarnation
+        };
+        info!("Node left");
+        self.queue_update(QueuedMembershipUpdate::new(
+            node_id.to_string(),
+            NodeState::Left,
+            incarnation,
+        ))
+        .await;
+        self.notify_changed();
+        if let Some(sink) = self.reachability.get() {
+            sink.unreachable(node_id);
         }
     }
 
@@ -399,30 +483,146 @@ impl SwimProtocol {
         metrics::counter!(METRIC_UPDATES_RECEIVED).increment(1);
     }
 
-    /// Select next node to probe (round-robin with randomization)
-    pub async fn select_probe_target(&self) -> Option<SwimMember> {
+    /// The members to probe now: every one whose next probe is due, the longest waiting first.
+    ///
+    /// All due members are probed in the same period (not one per period as in the SWIM paper),
+    /// because each answer also refreshes the peer's registration and a registration is stale
+    /// after a few heartbeat intervals: with one probe per period a cluster of more than
+    /// `heartbeat window / period` peers could not keep its registrations fresh. The load stays
+    /// bounded, since a member becomes due once per probe interval.
+    ///
+    /// Every member except this node and thin nodes (WS-only, no inbound gRPC; their liveness is
+    /// tracked through their WS heartbeat in `NodeRegistry::send_heartbeat`) is a candidate in
+    /// every state but `Left`, a dead one included: it is probed at the backoff cap rate, so a
+    /// node that restarts is found again (see [`Self::record_probe_failure`]). A member that
+    /// left on purpose ([`Self::leave_member`]) is not probed.
+    pub async fn due_probe_targets(&self) -> Vec<SwimMember> {
+        let now = Instant::now();
         let members = self.members.read().await;
-        let active: Vec<_> = members
+        let mut due: Vec<SwimMember> = members
             .values()
             .filter(|m| {
-                m.state.is_active()
-                    && m.node_id != self.local_node_id
-                    // Thin nodes (WS-only) have no inbound gRPC; skip direct SWIM probes.
-                    // Their liveness is tracked via WS heartbeats → NodeRegistry::send_heartbeat.
+                m.node_id != self.local_node_id
+                    && m.state != NodeState::Left
+                    && m.next_probe_at <= now
                     && m.metadata.get(super::super::SWIM_NODE_TYPE_KEY).map(|t| t.as_str())
                         != Some(super::super::SWIM_NODE_TYPE_THIN)
             })
+            .cloned()
             .collect();
+        due.sort_by_key(|m| m.next_probe_at);
+        due
+    }
 
-        if active.is_empty() {
-            return None;
+    /// Records that a probe of `member` was answered: it is alive again whatever it was
+    /// (a direct answer is first-hand evidence, and peers do not report incarnations, so no
+    /// higher incarnation would ever lift a suspect or dead member), its failures are cleared
+    /// and its next probe is due after the probe interval. A member not yet known is added.
+    ///
+    /// `observed_since` is when the state the probe started from began (the probed member's
+    /// `state_changed_at`). A member that left on purpose while the probe was in flight (its
+    /// state changed after that) stays left and the answer is dropped, so an unregister is not
+    /// undone by a probe that was already on the wire; a member that left before the probe
+    /// started (the node was connected to again) is revived. Returns whether the answer was
+    /// applied; the caller must not record it elsewhere when it was not.
+    pub(crate) async fn confirm_probe_success(
+        &self,
+        mut member: SwimMember,
+        observed_since: Instant,
+    ) -> bool {
+        let now = Instant::now();
+        let next_probe_at = now + self.config.next_probe_delay(0);
+        let revived = {
+            let mut members = self.members.write().await;
+            let Some(known) = members.get_mut(&member.node_id) else {
+                drop(members);
+                member.next_probe_at = next_probe_at;
+                self.upsert_member(member).await;
+                return true;
+            };
+            if known.state == NodeState::Left && known.state_changed_at > observed_since {
+                return false;
+            }
+            // Merged, not replaced: a probe knows only the cluster label, and the member keeps
+            // what its registration gave it (including the thin-node marker).
+            known.metadata.extend(member.metadata);
+            known.failed_probes = 0;
+            known.last_probe_success = Some(now);
+            known.next_probe_at = next_probe_at;
+            let was_alive = known.state == NodeState::Alive;
+            if !was_alive {
+                known.state = NodeState::Alive;
+                known.state_changed_at = now;
+            }
+            (!was_alive).then_some(known.incarnation)
+        };
+        if let Some(incarnation) = revived {
+            info!(node_id = %member.node_id, "Member answered a probe and is alive again");
+            self.queue_update(QueuedMembershipUpdate::new(
+                member.node_id.clone(),
+                NodeState::Alive,
+                incarnation,
+            ))
+            .await;
         }
+        true
+    }
 
-        // Round-robin with some randomization for fairness
-        let seq = self.probe_sequence.fetch_add(1, Ordering::Relaxed);
-        let idx = (seq as usize) % active.len();
+    /// Applies a registration of a known member: it is probed at the registered `address` (a
+    /// node that restarts under another address is not probed at the old one), and one that left
+    /// or was dead is alive again and due now (the registration is the caller's decision to talk
+    /// to it; a probe finds out whether it answers). Any other state keeps its schedule.
+    pub(crate) async fn reactivate_member(&self, node_id: &str, address: &str) {
+        let incarnation = {
+            let mut members = self.members.write().await;
+            let Some(member) = members.get_mut(node_id) else {
+                return;
+            };
+            let moved = !address.is_empty() && member.address != address;
+            if moved {
+                member.address = address.to_string();
+                member.failed_probes = 0;
+                member.next_probe_at = Instant::now();
+            }
+            if !matches!(member.state, NodeState::Left | NodeState::Dead) {
+                return;
+            }
+            member.state = NodeState::Alive;
+            member.state_changed_at = Instant::now();
+            member.failed_probes = 0;
+            member.next_probe_at = Instant::now();
+            member.incarnation
+        };
+        self.queue_update(QueuedMembershipUpdate::new(
+            node_id.to_string(),
+            NodeState::Alive,
+            incarnation,
+        ))
+        .await;
+        self.notify_changed();
+    }
 
-        Some(active[idx].clone())
+    /// Records that a probe of `node_id` went unanswered.
+    ///
+    /// A member that is still alive or suspect is probed again within a protocol period (a
+    /// jittered one): suspicion is only worth anything if the member gets the chance to answer
+    /// before the suspicion timeout declares it dead, and that timeout is shorter than the
+    /// backoff. Once it is dead the wait before the next probe grows with the failures in a row,
+    /// with jitter, up to the backoff cap. An unknown member is ignored (it was removed meanwhile).
+    pub(crate) async fn record_probe_failure(&self, node_id: &str) {
+        let mut members = self.members.write().await;
+        if let Some(member) = members.get_mut(node_id) {
+            member.record_probe_failure();
+            let delay = match member.state {
+                NodeState::Alive | NodeState::Suspect => {
+                    SwimRuntimeConfig::jittered(self.config.protocol_period)
+                }
+                NodeState::Dead | NodeState::Left => {
+                    self.config.next_probe_delay(member.failed_probes)
+                }
+            };
+            member.next_probe_at = Instant::now() + delay;
+        }
     }
 
     /// Select k random nodes for indirect ping (excluding target and self)
@@ -479,7 +679,12 @@ impl SwimProtocol {
         let mut members = self.members.write().await;
         let before = members.len();
 
-        members.retain(|_, member| !member.should_reap(self.config.dead_node_reap_timeout));
+        // A placeholder is an address from a seed list, not a node that died: it stays and keeps
+        // being probed at the backoff cap rate until its node answers.
+        members.retain(|node_id, member| {
+            node_id.starts_with(UNKNOWN_NODE_ID_PREFIX)
+                || !member.should_reap(self.config.dead_node_reap_timeout)
+        });
 
         let reaped = before - members.len();
         if reaped > 0 {

@@ -19,10 +19,11 @@
 //! The [`NodeRegistry`] type and its constructors.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
+use tokio::task::JoinHandle;
 
 use plexspaces_actor::{ObjectRegistry, ServiceLocator};
 use plexspaces_common::Clock;
@@ -30,6 +31,12 @@ use plexspaces_common::Clock;
 use super::cache::CachedNodeRegistration;
 use super::config::NodeRegistryRuntimeConfig;
 use super::swim::SwimProtocol;
+
+/// Handle of a running SWIM probe loop: dropping the signal or sending `true` ends it.
+pub(super) struct GossipLoop {
+    pub(super) shutdown: watch::Sender<bool>,
+    pub(super) task: JoinHandle<()>,
+}
 
 /// NodeRegistry implementation with SWIM protocol and DB fallback
 pub struct NodeRegistry {
@@ -41,8 +48,13 @@ pub struct NodeRegistry {
     pub(super) config: NodeRegistryRuntimeConfig,
     /// SWIM protocol instance
     pub(super) swim: Arc<SwimProtocol>,
-    /// Protocol running flag (Arc for sharing with spawned tasks)
-    pub(super) running: Arc<AtomicBool>,
+    /// The running SWIM probe loop, if any. Decision: one slot holds the loop's shutdown signal
+    /// and task together, so "is it running", "start" and "stop" cannot disagree, and a restart
+    /// gives the new loop a signal of its own that the old loop never reads. Rejected: a shared
+    /// `AtomicBool` (a loop asleep across a stop and a start would see it set again) and
+    /// aborting the task at once (it could cancel a registry write half way; stop only aborts a
+    /// task that overruns its bound).
+    pub(super) gossip_loop: Mutex<Option<GossipLoop>>,
     /// Cache hits counter (for observability)
     pub(super) cache_hits: AtomicU64,
     /// Cache misses counter (for observability)
@@ -87,7 +99,7 @@ impl NodeRegistry {
             cache: Arc::new(RwLock::new(HashMap::new())),
             config,
             swim,
-            running: Arc::new(AtomicBool::new(false)),
+            gossip_loop: Mutex::new(None),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             db_failures: AtomicU64::new(0),

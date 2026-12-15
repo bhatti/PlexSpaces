@@ -92,7 +92,7 @@ async fn test_http_client_facet_factory() {
 
 #[tokio::test]
 async fn test_event_emitter_facet_factory() {
-    let factory = EventEmitterFacetFactory;
+    let factory = EventEmitterFacetFactory::new(std::sync::Arc::new(crate::TestServiceLocatorStub::new()));
 
     let config = serde_json::json!({
         "priority": 10

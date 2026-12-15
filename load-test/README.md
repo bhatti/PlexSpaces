@@ -19,7 +19,11 @@ load-test/
 │   ├── go/apps/perf_actor/       Go (TinyGo) WASM actor
 │   ├── typescript/apps/perf_actor/  TypeScript WASM actor
 │   ├── rust/apps/perf_actor/     Rust WASM actor
-│   └── rust/embedded/perf_actor/ Rust embedded actor (native Tokio — the performance baseline)
+│   └── rust/embedded/
+│       ├── perf_actor/           Rust embedded actor server (native Tokio — the baseline); regular,
+│       │                         virtual, durable and durable-mailbox actor kinds
+│       └── actor_bench/          In-process framework benchmark (no HTTP)
+├── scenarios/                    One YAML file per scenario + scenario.py (loader and validator)
 ├── k6/
 │   ├── common.js                 Shared helpers (auth, URLs, custom metrics)
 │   ├── run.sh                    Main runner — builds, deploys, runs, reports
@@ -42,9 +46,8 @@ load-test/
 │   ├── collect.sh                Writes RSS/CPU/actor metrics to CSV every 5s (used by run.sh)
 │   └── monitor.sh                Live terminal dashboard — refreshes every N seconds
 └── reports/
-    ├── analyze.sh                Analyze one run: per-language deep-dive, cross-language comparison, per-scenario timestamps
+    ├── report.py                 The report of one run (report.html dashboard, report.md / report.txt), written by run.sh
     ├── compare.sh                Diff two runs and flag regressions
-    └── template.md               Report template (one per run)
 ```
 
 Reports land in **`load-test-data/<run-id>/lang-<name>/`** (gitignored) — one subdirectory per language, each with its own server log, metrics CSV, and k6 output files.
@@ -99,23 +102,99 @@ No additional install is needed when using `run.sh` — it auto-installs on firs
 
 ## Quick Start
 
-### Fastest path — `--start-server` (build + start + test + stop in one command)
-
-`--start-server` handles the full lifecycle per language: wipe `~/plexspaces` state, start a fresh server, deploy the WASM app, warm up, run k6, then stop the server. Each language runs in complete isolation — no shared state.
+Every run is **one scenario on one language**. Both `--lang` and `--scenario` are required.
 
 ```bash
-# Smoke test — all 5 languages, 30s, 10 VUs (verify nothing is broken)
-bash load-test/k6/run.sh --start-server --no-auth --mode all --lang all --duration 30s --vus 10
-
-# Full baseline — all 5 languages, 2 min, 100 VUs
-bash load-test/k6/run.sh --start-server --no-auth --mode all --lang all --duration 2m --vus 100
-
-# Single language — Rust WASM only
-bash load-test/k6/run.sh --start-server --no-auth --mode all --lang rust-wasm --duration 2m --vus 100
-
-# Reports land in load-test-data/<run-id>/lang-<name>/
-ls load-test-data/
+bash load-test/k6/run.sh --list-scenarios                       # what can run
+bash load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth
 ```
+
+`rust-embedded` is a native server of its own (the `perf_actor` binary), so it needs no other
+server. `rust-wasm`, `go`, `typescript` and `python` run as WASM apps on the main PlexSpaces
+server. `--start-server` builds and starts the servers the language needs (and deploys its WASM
+app), and stops them when the run ends. Without it, start them yourself (see Manual start) and
+point `--port` / `--embedded-port` at them.
+
+### Scenarios
+
+A scenario is a small file in `load-test/scenarios/` (`<name>.yaml`: flat `key: value` lines)
+that says what to run. A scenario that does not fit the language (for example durable actors on
+Go) is rejected before anything is built.
+
+| Scenario | What it measures |
+|----------|------------------|
+| `smoke` | 30 s sanity check: ask on a regular actor, 10 VUs. |
+| `ask-regular`, `tell-regular` | Request-reply and fire-and-forget on pre-spawned in-memory actors, a VU ladder (1, 10, 50, 100, 200, 500, 1000; 15 s each) so the report shows latency, throughput, CPU and memory by client count and the knee. |
+| `ask-1000`, `tell-1000` | The same under 1000 concurrent clients. |
+| `actor-kinds` | Ask on **regular, virtual, durable and durable-mailbox** actors, side by side (rust-embedded). |
+| `tell-kinds` | Tell on regular, durable and durable-mailbox actors, side by side (rust-embedded). |
+| `compute-heavy` | Ask where the handler spins 100k iterations, so compute dominates. |
+| `compute-vs-coordination` | Ask at handler work 0, 1k, 10k and 100k: where the time goes as compute grows. |
+| `virtual-activation` | Virtual actors activated on demand: first request versus steady state. |
+| `websockets`, `websockets-capacity` | WebSocket connections until the memory limit (k6; Node.js client). |
+| `actor-capacity`, `max-actors` | Spawn actors until the memory limit: bytes per actor. |
+| `kv`, `spawn` | Key-value operations; actor spawn and lifecycle. |
+| `vu-sweep` | **Scalability:** ask at 1, 10, 50, 100, 200, 500 and 1000 VUs (30 s each): throughput and latency curves, the saturation point, CPU per request and memory per load level (rust-embedded). |
+| `actor-sweep` | **Cost of an actor at scale:** idle actors from 1k up to 1M (stops at the memory budget): bytes per actor against the target, spawn rate, and whether ask latency degrades as the count grows (rust-embedded). |
+| `framework` | In-process (no HTTP): bytes per actor, tell, ask, idempotency, outbox. |
+| `idempotency`, `outbox` | In-process: deduplication on/off; DB-backed outbox versus direct tell. |
+
+Fields a scenario can set: `description`, `kind` (`echo`, `kv`, `spawn`, `ws-connections`,
+`ws-capacity`, `actor-capacity`, `max-actors`, `bench`), `op` (`ask` or `tell`), `actor`
+(comma list of `regular`, `virtual`, `durable`, `durable-mailbox`), `vus` (a comma list sweeps them one run each), `duration`, `work`
+(comma list of handler loop iterations), `mem_limit_mb`, `bench_sections`, `bench_messages`, `bench_actors` (idle-actor counts of the
+footprint sweep),
+`langs` (languages it may run on). To add a scenario, copy a file and change it.
+
+Actor kinds: **regular** is pre-spawned and in memory. **virtual** activates on demand and is
+deactivated when idle. **durable** journals its state (`durability` facet, SQLite journal).
+**durable-mailbox** has a SQLite-backed mailbox with idempotency on, so a message with a repeated
+key is delivered once and survives a restart. Durable kinds exist only in `rust-embedded`.
+
+### What the report shows
+
+Each run ends with `report.html` in `load-test-data/<run-id>/`: open it in a browser (one
+self-contained file, no network). `report.md` and `report.txt` hold the same numbers as text and
+are printed at the end of the run. The dashboard has:
+
+- **Summary cards** (peak throughput, best median and worst p99 latency, unloaded latency, CPU, CPU per request, memory, rejected, errors) and a **What this run shows** list of plain-language findings (saturation, queueing share, CPU per core, rejections).
+- **Scalability curves** when a scenario runs several VU levels (`ask-regular`, `tell-regular`, `actor-kinds`, `tell-kinds`, `virtual-activation` and `vu-sweep`; `smoke`, `ask-1000`, `tell-1000` and the compute scenarios stay pinned to one level): throughput, p50/p99 latency, CPU
+  per request and memory against concurrent clients, with the saturation point named.
+- **Compare actor kinds** (when a scenario runs several): one bar chart each for throughput, p50,
+  p99, CPU per request, peak memory, memory growth and rejected share, one bar per kind.
+- **Scalability by load:** lines per actor kind over the number of clients (throughput, p50, p99,
+  CPU per request, peak CPU, peak memory), with the saturation point; **Handler computation:**
+  latency and throughput against handler work, compute versus coordination.
+- **In-process benchmark:** tell, ask, deduplication and outbox as charts.
+- **Every metric the node reported:** the full mid-run metrics table, collapsed.
+- **Coordination cost:** where the median ask goes: handler, framework (the node's own dispatch
+  and routing timers), HTTP floor (the latency of one request with nothing queued, from the
+  one-client reference run each echo scenario does first, minus the two above) and queueing (the
+  extra time under load). This answers whether coordination cost is the framework, the HTTP
+  front end or just a saturated server.
+- **Server metrics over time:** every 5 s the collector records the node's own counters and
+  timers (messages processed, mailbox accepted and rejected, asks in flight, processing and
+  routing timers), drawn as charts with the runs shaded, plus a mid-run snapshot table.
+- **CPU and memory over time**, and the **cost of an actor** chart (`actor-sweep`), with a
+  projection of the memory one million actors would need.
+
+Every echo scenario first runs a 10 s one-client reference per actor kind (`*_unloaded`), so a
+scenario takes about 10 s longer per kind; it is the floor the dashboard subtracts to separate
+request cost from queueing.
+
+The text report has:
+
+- **Latency of one request:** p50, p90, p95, p99, p99.9 and max in µs/ms per actor kind and
+  operation, with requests per second and errors.
+- **Computation versus coordination:** how much of an `ask` round trip is the handler running
+  (compute, reported by the actor itself) and how much is the framework moving the message
+  (coordination: HTTP, routing, mailbox, scheduling, reply). `work` makes the handler do more
+  computation so you can see the split change.
+- **Resource footprint:** server RSS (min, max, growth), CPU peak and mean, and CPU time per
+  request.
+- **Cost of an actor and of the mailbox** (`framework`, `idempotency`, `outbox` scenarios):
+  bytes per idle actor, tell and ask latency, deduplication cost, outbox versus direct tell.
+- **Capacity** (capacity scenarios) and a server log error/warning count.
 
 ### Per-language isolation
 
@@ -143,11 +222,10 @@ PLEXSPACES_DISABLE_AUTH=1 PERF_WARM_COUNT=10 RUST_LOG=info target/release/perf_a
 PLEXSPACES_DISABLE_AUTH=1 RUST_LOG=info target/release/plexspaces start \
   --node-id load-test-node-8091 --listen-addr 0.0.0.0:8091 &
 
-# 4. Run tests (no per-lang isolation — you manage server lifecycle)
-bash load-test/k6/run.sh --mode kv --lang rust-embedded --no-auth --duration 2m
+# 4. Run a scenario against them (no --start-server: you manage the servers)
+bash load-test/k6/run.sh --lang rust-embedded --scenario kv --no-auth
 
-# 5. Analyze results
-bash load-test/reports/analyze.sh
+# 5. Open load-test-data/<run-id>/report.html (the same numbers are printed and saved as report.md)
 ```
 
 ### With auth (production-like)
@@ -159,14 +237,14 @@ PLEXSPACES_JWT_PUBLIC_KEY_FILE=certs/jwt-es256-pub.pem \
   RUST_LOG=info target/release/plexspaces start \
   --node-id load-test-node-8091 --listen-addr 0.0.0.0:8091 &
 
-bash load-test/k6/run.sh --mode echo --lang rust-embedded --duration 30s --vus 10
+bash load-test/k6/run.sh --lang rust-embedded --scenario smoke
 ```
 
 ---
 
 ## Scalability Tests
 
-> **Capacity tests are NOT included in `--mode all`.** They are destructive (OOM the server intentionally), long-running (up to 60 min), and must be run explicitly. Use `--mode max-actors`, `--mode ws-connections`, `--mode ws-capacity`, or `--mode actor-capacity`.
+> **Capacity scenarios are destructive** (they push the server to its memory limit on purpose) and long-running (up to 60 min), so run them one at a time: `max-actors`, `websockets`, `websockets-capacity`, `actor-capacity`.
 
 Four tests exist specifically to find the maximum capacity of the system — not throughput. Two use k6 (staged ramps, report thresholds); two use plain Node.js scripts (continuous loop until RSS limit, no k6 required). No artificial inter-scenario cooldown delays are inserted for these tests.
 
@@ -177,7 +255,7 @@ Four tests exist specifically to find the maximum capacity of the system — not
 | `ws-capacity` | Node.js | Batch-open connections every `RAMP_INTERVAL_MS` until RSS limit |
 | `actor-capacity` | Node.js | N concurrent workers spawning actors until RSS limit (rust-embedded only) |
 
-### Max WebSocket Connections — k6 (`--mode ws-connections`, rust-embedded only)
+### Max WebSocket Connections — k6 (`--scenario websockets`, rust-embedded only)
 
 Finds how many simultaneous thin-node WebSocket connections the embedded Rust actor can hold.
 
@@ -191,11 +269,8 @@ Each k6 VU:
 Scale ramp: **50 → 100 → 250 → 500 → 1000 → 2000** connections, each level held for `STAGE_DURATION` (default 30s).
 
 ```bash
-# Default: ramp to 2000 thin-node connections, 30s per level
-bash load-test/k6/run.sh --mode ws-connections --no-auth
-
-# Shorter stages for quick testing
-bash load-test/k6/run.sh --mode ws-connections --no-auth --duration 10s
+# Ramp to 2000 thin-node connections, 30s per level
+bash load-test/k6/run.sh --lang rust-embedded --scenario websockets --start-server --no-auth
 
 # Cap the ramp at 500 connections
 k6 run -e MAX_LEVEL=500 load-test/k6/scenarios/ws_connections.js
@@ -225,20 +300,17 @@ All are available at `/api/v1/dashboard/metrics-table` (JSON). The `handleSummar
 
 ---
 
-### Max Actors — k6 (`--mode max-actors`, eager virtual actors)
+### Max Actors — k6 (`--scenario max-actors`, eager virtual actors)
 
 Finds the maximum number of actors the node can hold simultaneously before hitting the memory limit.
 
 **Actor modes**:
-- **eager** (default for `--actor-type both`): each actor is a distinct named instance, activated on first request, never evicted. Every spawned actor stays alive. This is the true capacity test — counts ALL live actors.
+- **eager** (the `regular` actor kind): each actor is a distinct named instance, activated on first request, never evicted. Every spawned actor stays alive. This is the true capacity test — counts ALL live actors.
 - **virtual**: actors are managed by the VirtualActorManager with LRU eviction. Controlled by `PERF_MAX_VIRTUAL_POOL`. Set to 0 for unlimited (max-actors mode default).
 
 ```bash
-# Default: eager + virtual, unlimited pool, rust-embedded
-bash load-test/k6/run.sh --mode max-actors --no-auth
-
-# Eager only (no eviction, clearest capacity measurement)
-bash load-test/k6/run.sh --mode max-actors --no-auth --actor-type eager
+# Eager + virtual, unlimited pool (edit `actor:` in the scenario to run one kind only)
+bash load-test/k6/run.sh --lang rust-embedded --scenario max-actors --start-server --no-auth
 
 # Higher memory limit (default is 2GB; 4GB for big machines)
 k6 run -e MEMORY_LIMIT_MB=4096 load-test/k6/scenarios/actor_capacity.js
@@ -287,16 +359,16 @@ All readable via `/api/v1/dashboard/metrics-table` or `/api/v1/dashboard/nodes` 
 
 ---
 
-### Max WebSocket Connections — Node.js (`--mode ws-capacity`, rust-embedded only)
+### Max WebSocket Connections — Node.js (`--scenario websockets-capacity`, rust-embedded only)
 
 Opens WebSocket connections in batches, ramping up until the server RSS exceeds the memory limit. Uses the same binary protobuf thin-node registration handshake as `ws-connections`. Each open connection sends periodic heartbeats.
 
 ```bash
-# Default: batch 200, ramp every 300ms, stop at 90% of --mem-limit (default 2GB)
-bash load-test/k6/run.sh --mode ws-capacity --no-auth --start-server
+# Default: batch 200, ramp every 300ms, stop at 90% of the scenario's mem_limit_mb (2GB)
+bash load-test/k6/run.sh --lang rust-embedded --scenario websockets-capacity --start-server --no-auth
 
-# Larger machine — 4GB limit, faster ramp
-bash load-test/k6/run.sh --mode ws-capacity --no-auth --start-server --mem-limit 4096
+# Larger machine — 4GB limit
+bash load-test/k6/run.sh --lang rust-embedded --scenario websockets-capacity --start-server --no-auth --mem-limit 4096
 
 # Run directly (server must already be running)
 cd load-test/scripts
@@ -324,16 +396,16 @@ WS_URL=ws://localhost:8092/ws BATCH_SIZE=500 RAMP_INTERVAL_MS=200 node ws_capaci
 
 ---
 
-### Max Actors — Node.js (`--mode actor-capacity`, all languages)
+### Max Actors — Node.js (`--scenario actor-capacity`, all languages)
 
 Spawns actors using N concurrent HTTP workers until the server RSS exceeds the memory limit. Actors are always **eager** (no LRU eviction) — every spawned actor stays alive. This gives the true capacity measurement.
 
 ```bash
-# Default: 50 concurrent workers, 2GB limit, rust-embedded
-bash load-test/k6/run.sh --mode actor-capacity --no-auth --start-server
+# 2GB limit, rust-embedded
+bash load-test/k6/run.sh --lang rust-embedded --scenario actor-capacity --start-server --no-auth
 
 # More aggressive — 100 workers, 4GB limit
-bash load-test/k6/run.sh --mode actor-capacity --no-auth --start-server \
+bash load-test/k6/run.sh --lang rust-embedded --scenario actor-capacity --start-server --no-auth \
   --mem-limit 4096 --concurrency 100
 
 # Run directly (server must already be running)
@@ -370,27 +442,17 @@ LANG=go BASE_URL=http://localhost:8091 MEMORY_LIMIT_MB=512 node actor_capacity.j
 ## Perf Iteration Cycle
 
 ```bash
-# Step 1: Establish a baseline
-bash load-test/k6/run.sh \
-  --start-server --no-auth \
-  --mode all --lang all \
-  --duration 2m --vus 100
-# → Prints run-id at the end, e.g. 20260728-143000
-BASELINE=load-test-data/20260728-143000
+# Step 1: baseline (same scenario, same language, before the change)
+bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth
+BASELINE=load-test-data/<run-id printed at the end>
 
-# Step 2: Analyze
-bash load-test/reports/analyze.sh "$BASELINE"
+# Step 2: make your change
 
-# Step 3: Make your fix (edit Rust code, proto, etc.)
+# Step 3: run the same scenario again
+bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth
+FIXED=load-test-data/<new run-id>
 
-# Step 4: Run again with the same settings
-bash load-test/k6/run.sh \
-  --start-server --no-auth \
-  --mode all --lang all \
-  --duration 2m --vus 100
-FIXED=load-test-data/20260728-160000
-
-# Step 5: Compare — any metric that regressed >10% is flagged ⚠
+# Step 4: compare — any metric that regressed >10% is flagged ⚠
 bash load-test/reports/compare.sh "$BASELINE" "$FIXED"
 ```
 
@@ -399,41 +461,48 @@ bash load-test/reports/compare.sh "$BASELINE" "$FIXED"
 ## All Options
 
 ```
---mode   MODE        echo | kv | spawn | ws-connections | max-actors | all
-                     ws-capacity     (Node.js) ramp WS connections to RSS limit
-                     actor-capacity  (Node.js) spawn actors to RSS limit
---lang   LANG        rust-embedded | rust-wasm | go | typescript | python | all
-                     "all" runs each language sequentially, fully isolated
---vus    N           Concurrent users for k6 scenarios (default: 100)
---concurrency N      Parallel workers for Node.js capacity scripts (default: 50)
---duration D         Duration per scenario: 30s, 2m, 5m, 30m (default: 2m)
---scale-levels       Ramp 100→500→1000→5000→10000 VUs × --duration each
---actor-type TYPE    regular | virtual | both (default: both)
+--lang   LANG        REQUIRED. rust-embedded | rust-wasm | go | typescript | python
+--scenario NAME      REQUIRED. A file in load-test/scenarios/ (--list-scenarios shows them)
+--list-scenarios     Print the scenarios and exit
+--start-server       Build + start the servers the language needs, deploy its WASM app, stop on exit
+                     (rust-embedded starts only its own actor server; WASM languages also start the
+                     main PlexSpaces server). Without it the servers must already be running.
+--no-auth            Run without JWT auth (servers started with PLEXSPACES_DISABLE_AUTH=1)
 --port   PORT        Main server port (default: 8091)
 --embedded-port P    Embedded actor port (default: 8092)
---mem-limit MB       Memory limit in MB; passed to Node scripts as MEMORY_LIMIT_MB;
-                     also kills k6 tests if server RSS >= this (default: 4096 = 4GB)
---start-server       Full per-language lifecycle: wipe state → start → deploy → test → stop
---warm-count N       Pre-warmed actors for embedded actor when --start-server (default: 10)
---profile            Capture CPU flamegraph every --profile-interval seconds (max 4 per run)
+--mem-limit MB       Memory budget of the whole run (servers, k6, benchmark); default 8192
+--cpus N             CPU budget of the whole run; default 8 (server N-2 threads, k6 2)
+--no-footprint          Skip the short actor and mailbox footprint measurement that runs before every scenario
+--allow-memory-pressure  Silence the warning shown when swap is already above 80%
+--warm-count N       Pre-warmed actors per kind for the embedded actor (default: 10)
+--concurrency N      Parallel workers for the Node.js capacity scripts
+--profile            Capture a CPU flamegraph every --profile-interval seconds (max 4 per run)
 --profile-interval N Seconds between flamegraph captures (default: 30)
 --no-deploy          Skip WASM actor deployment
---no-auth            Disable JWT auth for the embedded actor; WASM server always uses auth
---output FILE        Write JSON summary to FILE
+--clean              Wipe ~/plexspaces apps and database before starting
+--max-wasm-instances N  Cap the virtual actor pool for WASM languages (default: 3)
+--output FILE        Write the JSON summary to FILE
 ```
 
-### `--lang` values
+Operation, actor kinds, VUs, duration and handler work are set by the scenario, not by flags.
+`--lang all` and `--mode` no longer exist: run one scenario on one language at a time.
 
-| Value | What runs |
-|-------|-----------|
-| `rust-embedded` | Native Tokio actor — the performance baseline |
-| `rust-wasm` | Rust compiled to WASM |
-| `go` | TinyGo compiled to WASM |
-| `typescript` | TypeScript compiled to WASM |
-| `python` | Python via componentize-py |
-| `all` | All five, one at a time, each fully isolated |
+## Footprint and allocator check (outbox, event bus, tasks, mailbox control lane, jemalloc)
 
-There is no `--lang rust` shorthand. Use `rust-embedded` or `rust-wasm` individually, or `all`.
+Run this once after `make build`/`make test` pass. `run.sh` rebuilds `perf_actor` and `actor_bench` on every run (cargo skips an up-to-date build), so you always measure current code. The main `plexspaces` server is only built when its binary is missing, so for step 4 delete it first: `rm -f target/release/plexspaces`.
+
+| Step | Command (all take `--lang rust-embedded --start-server --no-auth` unless noted) | What to look at |
+|------|---------|-----------------|
+| 1. Smoke | `--scenario smoke` | No errors; baseline for the rest. |
+| 2. Latency and throughput | `--scenario ask-regular`, then `--scenario tell-regular` | p50/p99 latency, req/s, CPU per request. |
+| 3. Actor kinds | `--scenario actor-kinds` and `--scenario tell-kinds` | Cost of virtual, durable and durable-mailbox actors against regular. |
+| 4. Compute versus coordination | `--scenario compute-vs-coordination` | How the share of compute grows with handler work. |
+| 5. Cost of an actor, idempotency, outbox | `--scenario framework` (or `idempotency`, `outbox`) | Bytes per idle actor, tell/ask µs, dedup cost, outbox versus tell. |
+| 6. Bytes per actor at scale | `--scenario actor-capacity` | Actors reached at the memory limit (target: a few hundred bytes of actor state, see "Performance Internals" in `docs/detailed-design.md`). |
+| 7. WebSockets | `--scenario websockets` and `--scenario websockets-capacity` | Connections reached; RSS per connection. |
+| 8. Allocator A/B, main server | `--lang go --scenario ask-regular` (WASM, so it needs the main server), note the run id; then `cargo build --release -p plexspaces-cli --no-default-features`, run again, and compare with `bash load-test/reports/compare.sh load-test-data/<jemalloc-run> load-test-data/<system-allocator-run>` | RSS and latency with jemalloc (default build) vs the system allocator. |
+
+The jemalloc feature is in the `plexspaces` binary only (`crates/cli`); the embedded `perf_actor` keeps the system allocator, so steps 1-7 do not measure it. Capacity scenarios intentionally push RSS to the limit and can take long.
 
 ---
 
@@ -449,13 +518,12 @@ load-test-data/<run-id>/
 │   ├── snapshots/                Prometheus/metrics-table JSON per interval
 │   │   └── snap_0001_....json
 │   ├── kv_http_rust-embedded.log Full k6 output (raw k6 summary)
-│   └── kv_http_rust-embedded.json  k6 JSON summary
+│   └── <label>.result.json       Per-run result the report reads (echo scenarios)
 ├── lang-rust-wasm/
 │   ├── server.log
 │   ├── metrics.csv
 │   ├── snapshots/
-│   ├── kv_http_rust-wasm.log
-│   └── kv_http_rust-wasm.json
+│   └── kv_http_rust-wasm.log
 ├── lang-go/
 │   └── ...
 ├── lang-typescript/
@@ -466,28 +534,38 @@ load-test-data/<run-id>/
 
 ---
 
-## Analyzing a Run
+## In-process framework benchmark (`framework`, `idempotency`, `outbox` scenarios)
+
+`actor_bench` (`apps/rust/embedded/actor_bench`) measures the framework with no HTTP in the way. `run.sh` rebuilds it, runs it from a scratch directory with its own temporary databases (it never touches `~/plexspaces`), and saves `bench.txt` and `bench.json` in the run directory; the report includes the tables.
+
+| Section | Answers |
+|---------|---------|
+| `footprint` | RSS bytes per idle actor (1k, 10k, 50k actors), spawn rate and latency, CPU per spawn. |
+| `tell` | Enqueue latency (p50..max, µs) and throughput for 1 and N senders; how often the mailbox was full. |
+| `ask` | Full round-trip latency and throughput for 1 and N askers. |
+| `idempotency` | Mailbox cost with deduplication off, on with unique keys, and on with duplicates (duplicates are dropped at enqueue). Idempotency is off by default and enabled per actor (`ActorConfig.mailbox.idempotency`). |
+| `outbox` | Direct `tell` against the DB-backed outbox on the same node: enqueue latency and enqueue-to-handled latency. |
+
+HTTP cannot set an idempotency key, so idempotency is measured in process only (the
+`durable-mailbox` actor kind in `actor-kinds` shows the same feature through HTTP, with the
+idempotency flag on).
+
+If a local server fails at startup with `migration 8 was previously applied but has been modified`, the database under `~/plexspaces/db` predates the channel table change (migration 008 was edited in place before release); delete it once: `rm -f ~/plexspaces/db/plexspaces.db*`. `--start-server` wipes it for you.
+
+---
+
+## Reading a Report
+
+`run.sh` writes and prints the report itself; to regenerate it from a run directory:
 
 ```bash
-# Analyze the latest run
-bash load-test/reports/analyze.sh
-
-# Analyze a specific run
-bash load-test/reports/analyze.sh load-test-data/20260728-143000
+python3 -I load-test/reports/report.py load-test-data/<run-id>
 ```
 
-Output:
-- **Per-language section** — per-scenario start/end timestamps + elapsed duration, k6 p50/p95/p99/RPS/errors, RSS min/max/delta, CPU peak, server error count, WASM reinstantiation ratio
-- **Cross-language comparison table** — every language vs the `rust-embedded` baseline, overhead shown as Nx slower
-
-Each test scenario shows:
-```
-│  echo_http_rust-embedded        type=echo/regular     VUs=10    dur=30s
-│    start=2026-01-01T00:00:00Z  end=2026-01-01T00:00:37Z  elapsed=37s
-│    p50=1.2ms    p95=3.4ms    p99=–    RPS=450.0     Errors=0.00%
-```
-
-No Python, no jq. Requires only `awk`, `sed`, `python3` (for WASM snapshot parsing).
+It needs only `python3`. Sections: latency of one request (with accepted throughput, `rejected` = HTTP 429 when an actor's mailbox is full, and errors),
+computation versus coordination, resource footprint (RSS, CPU, CPU time per request), the
+in-process framework tables, capacity results and a server-log error count; see "What the
+report shows" under Quick Start. `compare.sh` diffs two runs.
 
 ## Comparing Two Runs
 
@@ -506,7 +584,15 @@ Compares p95 latency and RPS per scenario. Regression >10% (default) → `⚠ RE
 
 ## Memory Watchdog
 
-`monitoring/collect.sh` monitors server-side RSS (perf_actor + plexspaces) every 5 seconds. If it exceeds `--mem-limit` (default 4 GB), all k6 processes are killed and a sentinel file is written to the language's output directory. The next language test checks for it and aborts.
+`monitoring/collect.sh` watches the load test every 5 seconds and stops it (k6, node capacity scripts, `actor_bench` and the server under test) when any budget is exceeded, writing the reason to `.oom_kill` in the run directory:
+
+- **Memory:** combined RSS of the servers, k6 and the benchmark above `--mem-limit` (default 8 GB).
+- **CPU:** combined CPU above `--cpus` cores (default 8) for three samples in a row. The server and k6 are also capped by thread count (server `N-2` worker threads, k6 `GOMAXPROCS=2`), so the budget holds even before the watchdog looks.
+- **Machine swap:** swap in use grew by 1 GB or more (`SWAP_GROWTH_LIMIT_MB`) since the start **and** the load test itself holds at least 2 GB (`SWAP_KILL_MIN_RSS_MB`), so another program's swapping never aborts a harmless run.
+
+Before starting, `run.sh` prints a warning when swap is already above 80% (timings may be noisy) but still runs; the watchdog kills the run only if the test itself holds memory while swap grows. `--allow-memory-pressure` silences the warning.
+
+`run.sh` also stops every process it started (k6, node scripts, benchmark, profiler) on exit, Ctrl-C and `kill`. The footprint sweep stops spawning actors at 85% of the memory budget.
 
 ---
 
@@ -561,7 +647,7 @@ bash load-test/k6/run.sh --no-auth ...
 
 **"Stale actor registrations / 504 errors on WASM languages"**: `--start-server` wipes the DB automatically. If running manually, clean before restarting: `rm -f ~/plexspaces/db/plexspaces.db*`.
 
-**"Memory watchdog fired immediately"**: Check for a stale server from a previous run: `pkill -f perf_actor && pkill -f "plexspaces start"`. Or raise the limit: `--mem-limit 6144`.
+**"Memory watchdog fired immediately"**: Check for a stale server from a previous run: `pkill -f perf_actor && pkill -f "plexspaces start"`. Or change the limit: `--mem-limit 4096` (lower) or a larger value.
 
 **"`LANG: en_US.UTF-8` in actor_capacity output"**: The Unix `LANG` locale env var shadows the k6 `-e LANG=rust-embedded` default when running k6 directly. Always pass `-e LANG=rust-embedded` explicitly when running actor_capacity.js or ws_connections.js by hand: `k6 run -e LANG=rust-embedded ...`. The `run.sh` script always passes `-e LANG=...` explicitly — this only affects direct k6 invocations.
 
@@ -570,3 +656,7 @@ bash load-test/k6/run.sh --no-auth ...
 **"Flamegraph capture produces no output"**:
 - macOS: `cargo install samply` (preferred) or use built-in `sample` (automatic fallback)
 - Linux: `sudo apt install linux-tools-generic && cargo install inferno`
+
+## Actor and mailbox footprint in every report
+
+Before each scenario (except `actor-sweep`, which measures it at scale), `run.sh` runs `actor_bench` for the footprint section only: 1,000, 10,000 and 50,000 in-process actors, then 10,000 idle mailboxes and 50,000 queued messages, capped at a quarter of `--mem-limit`. The report's "Cost of an actor" section shows bytes per idle actor, per idle mailbox, per queued message and per actor without its mailbox. Pass `--no-footprint` to skip it.

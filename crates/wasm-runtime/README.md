@@ -235,8 +235,18 @@ Guest dispatches go through one AIMD concurrency limiter per tenant/namespace
 (`OutboxScopes`, owned by the `WasmRuntime`; at most 1024 scopes, least recently used idle scope
 evicted first). `RESOURCE_EXHAUSTED` from the target halves the limit and is retried with
 exponential backoff (`RetryPolicy`, default 3 retries); a saturated limiter is waited on with the
-same backoff; every other delivery error is permanent: the message is rejected without retry and
-without changing the limit.
+same backoff; any other delivery error leaves the limit unchanged. When the direct send gives up
+(limiter saturated, target at capacity after the retries, or another delivery error) the message
+is stored in the node outbox through `GuestMessageSender::send_message_durable` and counted as
+`queued` next to `accepted` and `rejected`; without a node outbox, or when the namespace grant
+refuses the target, it is `rejected`.
+
+## Background tasks (`task-submit`, `task-get`, `task-cancel`)
+
+`host-tasks` (part of `actor-world`) forwards to `GuestMessageSender::task_submit/task_get/
+task_cancel`, which the application crate serves over the node's `BackgroundTaskService` in the
+calling actor's own tenant and namespace. A sender without those methods, or a node without
+`runtime.tasks`, answers `TASKS_UNAVAILABLE` ("background tasks are not enabled on this node").
 
 Metrics, all labelled with `tenant_id` and `namespace` only:
 

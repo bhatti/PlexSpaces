@@ -154,8 +154,7 @@ class ScenarioStoreActor:
     def list_scenarios(self, tags: list = None, difficulty: str = "", limit: int = 50) -> dict:
         """List scenarios, optionally filtered by tags or difficulty."""
         try:
-            raw_keys = host.kv.list("scenario:")
-            keys = json.loads(raw_keys) if raw_keys and not raw_keys.startswith("ERROR:") else []
+            keys = host.kv.list("scenario:")
             scenarios = []
             for key in keys[:limit * 2]:  # Oversample to account for filtering
                 raw = host.kv.get(key)

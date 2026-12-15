@@ -32,6 +32,12 @@ use std::sync::Mutex;
 
 use plexspaces_common::blob::BlobServiceTrait;
 
+/// Error text of a durable send when the node has no outbox: the message was not persisted.
+pub const OUTBOX_UNAVAILABLE: &str = "outbox not available: message not persisted";
+
+/// Error text of a task call when the node runs no task service (`runtime.tasks` is empty).
+pub const TASKS_UNAVAILABLE: &str = "background tasks are not enabled on this node";
+
 /// Trait for sending messages from WASM actors to other actors
 ///
 /// ## Purpose
@@ -75,6 +81,48 @@ pub trait GuestMessageSender: Send + Sync {
     ) -> Result<(), String> {
         let _ = (idempotency_key, conflict_resolution);
         self.send_message(from, to, message_type, message).await
+    }
+
+    /// Store the message in the node outbox for relayed, at-least-once delivery (the fallback
+    /// of a dispatch that gave up). Default: no outbox, so the message is not persisted.
+    async fn send_message_durable(
+        &self,
+        from: &str,
+        to: &str,
+        message_type: &str,
+        message: &[u8],
+        idempotency_key: &str,
+        conflict_resolution: i32,
+    ) -> Result<(), String> {
+        let _ = (from, to, message_type, message, idempotency_key, conflict_resolution);
+        Err(OUTBOX_UNAVAILABLE.to_string())
+    }
+
+    /// Submit a background task on behalf of the actor `from`; the scope is the actor's own.
+    /// Default: no task service, so the task is not accepted.
+    async fn task_submit(
+        &self,
+        from: &str,
+        queue: &str,
+        method: &str,
+        payload: &[u8],
+        idempotency_key: &str,
+        delay_ms: u64,
+    ) -> Result<String, String> {
+        let _ = (from, queue, method, payload, idempotency_key, delay_ms);
+        Err(TASKS_UNAVAILABLE.to_string())
+    }
+
+    /// The encoded `TaskRecord` of `task_id` in the scope of the actor `from`.
+    async fn task_get(&self, from: &str, task_id: &str) -> Result<Vec<u8>, String> {
+        let _ = (from, task_id);
+        Err(TASKS_UNAVAILABLE.to_string())
+    }
+
+    /// Cancel a task that has not started, in the scope of the actor `from`.
+    async fn task_cancel(&self, from: &str, task_id: &str) -> Result<(), String> {
+        let _ = (from, task_id);
+        Err(TASKS_UNAVAILABLE.to_string())
     }
 
     /// Send a message and wait for reply (request-reply pattern)
@@ -801,6 +849,69 @@ impl HostFunctions {
         }
     }
 
+    /// Store a message in the node outbox for relayed delivery. Fails with [`OUTBOX_UNAVAILABLE`]
+    /// when no sender is configured or the node runs no outbox.
+    pub async fn send_message_durable(
+        &self,
+        from: &str,
+        to: &str,
+        message_type: &str,
+        message: &[u8],
+        idempotency_key: &str,
+        conflict_resolution: i32,
+    ) -> Result<(), String> {
+        match &self.message_sender {
+            Some(sender) => {
+                sender
+                    .send_message_durable(
+                        from,
+                        to,
+                        message_type,
+                        message,
+                        idempotency_key,
+                        conflict_resolution,
+                    )
+                    .await
+            }
+            None => Err(OUTBOX_UNAVAILABLE.to_string()),
+        }
+    }
+
+    /// Submit a background task as this actor. Fails with [`TASKS_UNAVAILABLE`] when no sender
+    /// is configured or the node runs no task service.
+    pub async fn task_submit(
+        &self,
+        from: &str,
+        queue: &str,
+        method: &str,
+        payload: &[u8],
+        idempotency_key: &str,
+        delay_ms: u64,
+    ) -> Result<String, String> {
+        match &self.message_sender {
+            Some(sender) => {
+                sender.task_submit(from, queue, method, payload, idempotency_key, delay_ms).await
+            }
+            None => Err(TASKS_UNAVAILABLE.to_string()),
+        }
+    }
+
+    /// The encoded `TaskRecord` of a task of this actor's scope.
+    pub async fn task_get(&self, from: &str, task_id: &str) -> Result<Vec<u8>, String> {
+        match &self.message_sender {
+            Some(sender) => sender.task_get(from, task_id).await,
+            None => Err(TASKS_UNAVAILABLE.to_string()),
+        }
+    }
+
+    /// Cancel a task of this actor's scope that has not started.
+    pub async fn task_cancel(&self, from: &str, task_id: &str) -> Result<(), String> {
+        match &self.message_sender {
+            Some(sender) => sender.task_cancel(from, task_id).await,
+            None => Err(TASKS_UNAVAILABLE.to_string()),
+        }
+    }
+
     /// Get key-value store operation helper
     ///
     /// actor-world and native `plexspaces-actor` both resolve through this helper with
@@ -1489,6 +1600,14 @@ mod tests {
 
     fn scope_ctx(tenant: &str) -> RequestContext {
         RequestContext::new_without_auth(tenant.to_string(), NAMESPACE.to_string())
+    }
+
+    #[tokio::test]
+    async fn task_calls_fail_with_one_text_without_a_sender() {
+        let host = HostFunctions::new();
+        assert_eq!(host.task_submit("a", "q", "m", b"", "", 0).await, Err(TASKS_UNAVAILABLE.into()));
+        assert_eq!(host.task_get("a", "id").await, Err(TASKS_UNAVAILABLE.into()));
+        assert_eq!(host.task_cancel("a", "id").await, Err(TASKS_UNAVAILABLE.into()));
     }
 
     #[test]

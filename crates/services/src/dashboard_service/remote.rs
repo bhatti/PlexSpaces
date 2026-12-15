@@ -41,10 +41,9 @@ impl DashboardServiceImpl {
     /// The status a caller sees when a peer's answer fails: fixed text naming `operation`, the
     /// peer's message only in the log; actionable codes are kept, every other becomes `Internal`
     /// (docs/services.md, "Peer calls, node table and scan caps").
-    pub(super) fn peer_failure(operation: &str, node_id: &str, error: &Status) -> Status {
-        tracing::warn!(%error, operation, node_id, "peer call failed");
+    pub(super) fn peer_failure(&self, operation: &str, node_id: &str, error: &Status) -> Status {
         let message = format!("{operation} failed");
-        match error.code() {
+        let status = match error.code() {
             code @ (tonic::Code::PermissionDenied
             | tonic::Code::NotFound
             | tonic::Code::Unavailable
@@ -53,20 +52,52 @@ impl DashboardServiceImpl {
             // Every other code (Unknown, Internal, ...) is `Internal`: the peer's choice of a
             // code is not part of this node's contract, so a new `Code` needs no entry here.
             _ => Status::internal(message),
+        };
+        // Only a failure that says the peer cannot be used opens its breaker: the other codes
+        // answer one request (a missing row, a refused tenant, a storage error on the peer), and
+        // the breaker is shared by every caller.
+        let peer_level = matches!(
+            error.code(),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Unauthenticated
+        );
+        if !peer_level {
+            self.note_peer_answered(node_id);
+            tracing::warn!(%error, operation, node_id, "peer call failed");
+        } else if self.peer_health.record_failure(node_id, status.code()) {
+            tracing::warn!(%error, operation, node_id, "peer call failed");
+        } else {
+            tracing::debug!(%error, operation, node_id, "peer call failed again");
         }
+        status
+    }
+
+    /// The status of a call that is not made because the breaker of `node_id` is open (see
+    /// [`PeerHealth`](super::peer_health::PeerHealth)); `None` when the call may go ahead.
+    fn refused_peer(&self, operation: &str, node_id: &str) -> Option<Status> {
+        self.peer_health
+            .refused(node_id)
+            .map(|code| Status::new(code, format!("{operation} failed")))
     }
 
     /// Runs one RPC to a peer under [`PEER_CALL_TIMEOUT`]; a failure or the deadline is mapped
     /// by [`Self::peer_failure`]. Every dashboard peer call uses it, so a silent peer cannot hold
     /// a request (docs/services.md, "Peer calls, node table and scan caps").
     pub(super) async fn peer_call<T>(
+        &self,
         operation: &str,
         node_id: &str,
         call: impl std::future::Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
+        if let Some(refused) = self.refused_peer(operation, node_id) {
+            return Err(refused);
+        }
         match tokio::time::timeout(PEER_CALL_TIMEOUT, call).await {
-            Ok(answer) => answer.map_err(|e| Self::peer_failure(operation, node_id, &e)),
-            Err(_) => Err(Self::peer_failure(
+            Ok(Ok(answer)) => {
+                self.note_peer_answered(node_id);
+                Ok(answer)
+            }
+            Ok(Err(e)) => Err(self.peer_failure(operation, node_id, &e)),
+            Err(_) => Err(self.peer_failure(
                 operation,
                 node_id,
                 &Status::deadline_exceeded("peer call timed out"),
@@ -79,6 +110,7 @@ impl DashboardServiceImpl {
     /// the budget ran out stay with the caller (docs/services.md, "Peer calls, node table and
     /// scan caps").
     pub(super) async fn within_node_budget(
+        &self,
         operation: &str,
         node_id: &str,
         budget: std::time::Duration,
@@ -86,7 +118,7 @@ impl DashboardServiceImpl {
     ) -> Result<(), Status> {
         match tokio::time::timeout(budget, work).await {
             Ok(outcome) => outcome,
-            Err(_) => Err(Self::peer_failure(
+            Err(_) => Err(self.peer_failure(
                 operation,
                 node_id,
                 &Status::deadline_exceeded("node budget exhausted"),
@@ -109,9 +141,20 @@ impl DashboardServiceImpl {
 
     /// [`Self::node_not_found`] for a peer that is in the node table but cannot be connected to;
     /// the cause goes to the log only.
-    pub(super) fn peer_unreachable(node_id: &str, error: &dyn std::fmt::Display) -> Status {
-        tracing::warn!(%error, node_id, "cannot reach the peer node");
+    pub(super) fn peer_unreachable(&self, node_id: &str, error: &dyn std::fmt::Display) -> Status {
+        if self.peer_health.record_failure(node_id, tonic::Code::NotFound) {
+            tracing::warn!(%error, node_id, "cannot reach the peer node");
+        } else {
+            tracing::debug!(%error, node_id, "still cannot reach the peer node");
+        }
         Self::node_not_found()
+    }
+
+    /// Records that `node_id` answered; the first answer after a failure is logged.
+    pub(super) fn note_peer_answered(&self, node_id: &str) {
+        if self.peer_health.record_success(node_id) {
+            tracing::info!(node_id, "peer node answers again");
+        }
     }
 
     /// The registration of `node_id` in the cluster node table (the rows of `GetNodes`), or
@@ -220,7 +263,7 @@ impl DashboardServiceImpl {
             .get_grpc_connection_manager()
             .await
             .ok_or_else(|| Status::internal("GrpcConnectionManager not available"))?;
-        Self::peer_connect(
+        self.peer_connect(
             &reg.node_id,
             conn_mgr.get_connection(service_type, &reg.node_id, &addr),
         )
@@ -230,13 +273,17 @@ impl DashboardServiceImpl {
     /// Runs a channel setup to a peer under [`PEER_CALL_TIMEOUT`]; a failure or an expired
     /// deadline is [`Self::peer_unreachable`].
     pub(super) async fn peer_connect<T, E: std::fmt::Display>(
+        &self,
         node_id: &str,
         connect: impl std::future::Future<Output = Result<T, E>>,
     ) -> Result<T, Status> {
+        if self.peer_health.refused(node_id).is_some() {
+            return Err(Self::node_not_found());
+        }
         match tokio::time::timeout(PEER_CALL_TIMEOUT, connect).await {
             Ok(Ok(channel)) => Ok(channel),
-            Ok(Err(error)) => Err(Self::peer_unreachable(node_id, &error)),
-            Err(_) => Err(Self::peer_unreachable(node_id, &"connection setup timed out")),
+            Ok(Err(error)) => Err(self.peer_unreachable(node_id, &error)),
+            Err(_) => Err(self.peer_unreachable(node_id, &"connection setup timed out")),
         }
     }
 }

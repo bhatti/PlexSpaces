@@ -1,0 +1,25 @@
+[package]
+name = "actor_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "actor_bench"
+path = "src/main.rs"
+
+[dependencies]
+plexspaces-sdk     = { path = "../../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
+plexspaces-node    = { path = "../../../../../crates/node" }
+plexspaces-actor   = { path = "../../../../../crates/actor" }
+plexspaces-channel = { path = "../../../../../crates/channel" }
+plexspaces-proto   = { path = "../../../../../crates/proto" }
+plexspaces-common  = { path = "../../../../../crates/common" }
+plexspaces-service-traits = { path = "../../../../../crates/service-traits" }
+async-trait = "0.1"
+tokio  = { version = "1", features = ["full"] }
+serde_json = "1.0"
+ulid = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

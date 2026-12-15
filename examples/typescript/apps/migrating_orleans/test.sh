@@ -46,6 +46,7 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 export AUTH_HEADER
+source "$SCRIPT_DIR/../test-common.sh"
 
 get_time_ms() {
     # Try date with nanoseconds (Linux) - strip any trailing N
@@ -60,6 +61,44 @@ get_time_ms() {
     fi
 }
 
+send_actor() {
+  local actor="$1" payload="$2" timeout="${3:-20}"
+  curl -s --max-time "$timeout" -X POST \
+    "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$actor/ask?timeout=$timeout" \
+    -H "Content-Type: application/json" \
+    ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
+    -d "$payload" 2>/dev/null || echo '{"error":"timeout"}'
+}
+
+assert_actor_ok() {
+  local step="$1" raw="$2"
+  if ! ASSERT_STEP="$step" ASSERT_JSON="$raw" python3 - <<'PY'
+import json, os, sys
+raw = os.environ.get("ASSERT_JSON", "")
+step = os.environ.get("ASSERT_STEP", "?")
+try:
+    d = json.loads(raw)
+except Exception as e:
+    print(f"FAIL [{step}]: invalid JSON: {e}", file=sys.stderr); sys.exit(1)
+def find_err(obj):
+    if isinstance(obj, dict):
+        if obj.get("success") is False: return str(obj.get("error") or "request failed")
+        if obj.get("status") == "error": return str(obj.get("error") or "error status")
+        if obj.get("error"): return str(obj["error"])
+        for v in obj.values():
+            e = find_err(v)
+            if e: return e
+    return None
+err = find_err(d)
+if err: print(f"FAIL [{step}]: {err}", file=sys.stderr); sys.exit(1)
+PY
+  then
+    echo -e "${RED}Assertion failed: $step${NC}"
+    echo "  Raw: $(echo "$raw" | head -c 400)"
+    exit 1
+  fi
+}
+
 # Helper function to measure operation with metrics
 actor_op_with_metrics() {
     local actor_id="$1"
@@ -71,11 +110,8 @@ actor_op_with_metrics() {
     
     # Coordination phase: HTTP request/response overhead
     local coord_start=$(get_time_ms)
-    trap 'rm -f "${APP_ZIP:-}"' EXIT
-    APP_ZIP="$(mktemp).zip"
-    rm -f "$APP_ZIP"
-    zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
-    RESPONSE=$(curl -s -w "\n%{time_total}" -X POST "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$actor_id" \
+    RESPONSE=$(curl -s -w "\n%{time_total}" -X POST \
+        "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$actor_id/ask?timeout=20" \
         -H "Content-Type: application/json" \
         ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
         -d "$payload" 2>/dev/null) || true
@@ -120,13 +156,8 @@ actor_op_with_metrics() {
     
     MESSAGE_COUNT=$((MESSAGE_COUNT + 1))
     
-    if echo "$response_body" | grep -q '"success":true'; then
-        echo -e "  ${GREEN}✓${NC} [$actor_id] $desc"
-        return 0
-    else
-        echo -e "  ${YELLOW}⚠${NC} [$actor_id] $desc: $response_body"
-        return 1
-    fi
+    assert_actor_ok "$desc" "$response_body"
+    echo -e "  ${GREEN}✓${NC} [$actor_id] $desc"
 }
 
 # Helper function for simple operations (no compute tracking)
@@ -146,48 +177,13 @@ if [ ! -f "$WASM_FILE" ] || find "$SCRIPT_DIR" -maxdepth 3 \( -name '*.go' -o -n
     exit 1
 fi
 
-# Step 2: Undeploy existing app (if any)
-echo "🧹 Cleaning up existing deployment..."
-"$SCRIPT_DIR/undeploy.sh" "$HTTP_PORT"
-sleep 1
-
-# Step 3: Deploy WASM app via HTTP API
-echo ""
+# Step 2: Deploy WASM app via HTTP API (an older deployment is removed first)
 echo "📦 Deploying WASM application..."
-DEPLOY_START=$(get_time_ms)
-_deployed=0
-for _attempt in 1 2 3; do
-  if [ -f "$CONFIG_FILE" ]; then
-    DEPLOY_OUT=$(curl -s -w "\n%{http_code}" -X POST "http://localhost:$HTTP_PORT/api/v1/applications/deploy" \
-        ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-        -F "application_id=$APP_ID" \
-        -F "name=$APP_ID" \
-        -F "version=1.0.0" \
-        -F "app_file=@$APP_ZIP" 2>&1) || true
-  else
-    APP_ZIP="$(mktemp).zip"
-    rm -f "$APP_ZIP"
-    DEPLOY_OUT=$(curl -s -w "\n%{http_code}" -X POST "http://localhost:$HTTP_PORT/api/v1/applications/deploy" \
-        ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-        -F "application_id=$APP_ID" \
-        -F "name=$APP_ID" \
-        -F "version=1.0.0" \
-        (cd "$(dirname "$WASM_FILE")" && zip -j "$APP_ZIP" "$WASM_FILE" 2>/dev/null) || zip -j "$APP_ZIP" "$WASM_FILE"
-        -F "app_file=@$APP_ZIP" 2>&1)
-  fi
-  HTTP_CODE=$(echo "$DEPLOY_OUT" | tail -n1)
-  RESPONSE=$(echo "$DEPLOY_OUT" | sed '$d')
-  if [ "$HTTP_CODE" = "200" ] && echo "$RESPONSE" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-    _deployed=1
-    break
-  fi
-  echo "  Deploy attempt $_attempt failed, retrying in 3s..."
-  sleep 3
-done
-if [ "$_deployed" -eq 0 ]; then
-  echo -e "${RED}Deploy failed: $RESPONSE${NC}"
-  exit 1
-fi
+APP_ZIP="$(mktemp).zip"
+rm -f "$APP_ZIP"
+trap 'rm -f "$APP_ZIP"' EXIT
+zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
+deploy_app_to_nodes "$APP_ID" "$APP_ID" "$APP_ZIP" "localhost:$HTTP_PORT" || exit 1
 echo -e "  ${GREEN}✓${NC} Application deployed successfully"
 
 # Wait for application to start
@@ -313,56 +309,18 @@ if [ "$GRANULARITY_CHECK" = "1" ]; then
     fi
     
     if [ "$RATIO_100" = "1" ]; then
-        echo "  ${GREEN}✅ Excellent granularity (coordination overhead is negligible)${NC}"
+        echo -e "  ${GREEN}✅ Excellent granularity (coordination overhead is negligible)${NC}"
     elif [ "$RATIO_10" = "1" ]; then
-        echo "  ${GREEN}✅ Good granularity (coordination overhead is low)${NC}"
+        echo -e "  ${GREEN}✅ Good granularity (coordination overhead is low)${NC}"
     elif [ "$RATIO_1" = "1" ]; then
-        echo "  ${YELLOW}⚠️  Moderate granularity (coordination overhead is noticeable)${NC}"
+        echo -e "  ${YELLOW}⚠️  Moderate granularity (coordination overhead is noticeable)${NC}"
     else
-        echo "  ${RED}❌ Poor granularity (coordination overhead dominates)${NC}"
+        echo -e "  ${RED}❌ Poor granularity (coordination overhead dominates)${NC}"
     fi
 else
     echo "  Granularity ratio: N/A (no coordination overhead measured)"
 fi
 echo ""
-
-send_actor() {
-  local actor="$1" payload="$2" timeout="${3:-20}"
-  curl -s --max-time "$timeout" -X POST \
-    "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$actor/ask?timeout=$timeout" \
-    -H "Content-Type: application/json" \
-    ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-    -d "$payload" 2>/dev/null || echo '{"error":"timeout"}'
-}
-
-assert_actor_ok() {
-  local step="$1" raw="$2"
-  if ! ASSERT_STEP="$step" ASSERT_JSON="$raw" python3 - <<'PY'
-import json, os, sys
-raw = os.environ.get("ASSERT_JSON", "")
-step = os.environ.get("ASSERT_STEP", "?")
-try:
-    d = json.loads(raw)
-except Exception as e:
-    print(f"FAIL [{step}]: invalid JSON: {e}", file=sys.stderr); sys.exit(1)
-def find_err(obj):
-    if isinstance(obj, dict):
-        if obj.get("success") is False: return str(obj.get("error") or "request failed")
-        if obj.get("status") == "error": return str(obj.get("error") or "error status")
-        if obj.get("error"): return str(obj["error"])
-        for v in obj.values():
-            e = find_err(v)
-            if e: return e
-    return None
-err = find_err(d)
-if err: print(f"FAIL [{step}]: {err}", file=sys.stderr); sys.exit(1)
-PY
-  then
-    echo -e "${RED}Assertion failed: $step${NC}"
-    echo "  Raw: $(echo "$raw" | head -c 400)"
-    exit 1
-  fi
-}
 
 echo ""
 echo "Step 6: Smoke test batch predictor"
@@ -375,5 +333,9 @@ echo "  Testing predict_batch..."
 R="$(send_actor "batch-predictor-model-1" '{"op":"predict_batch","data":[{"id":"smoke-1","features":[1.0,2.0,3.0,4.0]}]}' 20)"
 assert_actor_ok "predict_batch" "$R"
 echo "  ✓ predict_batch OK"
+
+echo ""
+echo "Step 7: Node metrics"
+assert_node_metrics localhost "$HTTP_PORT" || exit 1
 
 echo -e "${GREEN}✅ E2E test complete!${NC}"

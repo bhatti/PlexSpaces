@@ -51,8 +51,6 @@ pub struct NodeServiceImpl {
     pub(super) service_locator: Arc<dyn ServiceLocator>,
     /// Local node ID
     pub(super) local_node_id: String,
-    /// Local cluster name (from ReleaseSpec); used to only register nodes that match cluster.
-    pub(super) local_cluster: String,
     /// Release spec (stored for get_release_spec)
     pub(super) release_spec: Arc<RwLock<Option<ReleaseSpec>>>,
     /// Registered NodeConnectivity (typically self; used for seed_nodes and cluster_seed_nodes)
@@ -91,7 +89,6 @@ impl NodeServiceImpl {
         Self {
             service_locator,
             local_node_id,
-            local_cluster: String::new(),
             release_spec: Arc::new(RwLock::new(None)),
             connectivity: Arc::new(RwLock::new(None)),
             started_at,
@@ -106,7 +103,7 @@ impl NodeServiceImpl {
     /// ## Arguments
     /// * `service_locator` - ServiceLocator for accessing required services
     /// * `local_node_id` - ID of the local node
-    /// * `release_spec` - ReleaseSpec for this node (local_cluster taken from spec.node.cluster_name)
+    /// * `release_spec` - ReleaseSpec for this node
     /// * `started_at`, `host_metrics`, `process_sampler`, `metrics` - as for [`Self::new`]
     pub fn with_release_spec(
         service_locator: Arc<dyn ServiceLocator>,
@@ -117,15 +114,9 @@ impl NodeServiceImpl {
         process_sampler: Arc<std::sync::Mutex<ProcessResourceSampler>>,
         metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
     ) -> Self {
-        let local_cluster = release_spec
-            .node
-            .as_ref()
-            .map(|n| n.cluster_name.clone())
-            .unwrap_or_default();
         Self {
             service_locator,
             local_node_id,
-            local_cluster,
             release_spec: Arc::new(RwLock::new(Some(release_spec))),
             connectivity: Arc::new(RwLock::new(None)),
             started_at,

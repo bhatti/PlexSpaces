@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Ramp WebSocket connections until the memory limit (k6)
+kind: ws-connections
+langs: rust-embedded
+mem_limit_mb: 2048

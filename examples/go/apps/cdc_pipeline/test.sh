@@ -26,7 +26,7 @@ SCALING_SHARDS="${SCALING_SHARDS:-2,4,8,16}"
 
 read -ra NODE_LIST <<< "$NODES"
 ENTRY_NODE="${NODE_LIST[0]}"; ENTRY_HOST="${ENTRY_NODE%%:*}"; ENTRY_PORT="${ENTRY_NODE##*:}"
-LEADER_ACTOR_PATH="default:LeaderActor"
+LEADER_ACTOR_PATH="leader"
 
 grpc_seed_nodes() { local j="" s=""; for e in "${NODE_LIST[@]}"; do j="${j}${s}\"${e}\""; s=", "; done; printf '%s' "$j"; }
 render_config() {
@@ -97,7 +97,7 @@ require_nonempty "basic" "$BASIC"
 
 python3 - "$BASIC" <<'PY'
 import json, sys
-r = json.loads(sys.argv[1])
+r = json.loads(sys.argv[1]); r = r.get("payload", r)
 assert r.get("status") == "ok"
 print("═" * 72); print("  CDC Pipeline (Go) — Basic Run"); print("═" * 72)
 w,c,co = r.get("wall_time_ms",0),r.get("compute_time_ms",0),r.get("coordination_time_ms",0)
@@ -114,12 +114,43 @@ PY
 echo -e "${GREEN}Step 2 passed${NC}"
 
 echo -e "\n${BOLD}Step 3: Strong scaling${NC}"
-SP=$(python3 -c "import json; print(json.dumps({'op':'run_scaling_benchmark','event_count':10000,'shard_counts':[int(s) for s in '${SCALING_SHARDS}'.split(',')],'batch_size':500,'warmup_rounds':1,'benchmark_rounds':2}))")
-SR=$(ask_actor "$LEADER_ACTOR_PATH" 300 "$SP"); require_nonempty "scaling" "$SR"
+# One message per shard count: a leader instance lives for one message and has a fixed memory
+# limit, so a whole series in one message runs it out of memory. The first row is the baseline.
+export ENTRY_HOST ENTRY_PORT APP_ID LEADER_ACTOR_PATH
+SR=$(python3 - "$SCALING_SHARDS" <<'PY'
+import json, os, subprocess, sys
+base = {}
+rows = []
+for shards in [int(s) for s in sys.argv[1].split(",")]:
+    req = {"op": "run_scaling_benchmark", "event_count": 10000, "shard_counts": [shards],
+           "batch_size": 500, "warmup_rounds": 1, "benchmark_rounds": 2, **base}
+    cmd = ["curl", "-s", "--max-time", "300", "-X", "POST", "-H", "Content-Type: application/json",
+           "-d", json.dumps(req),
+           f"http://{os.environ['ENTRY_HOST']}:{os.environ['ENTRY_PORT']}/api/v1/actors/"
+           f"{os.environ['APP_ID']}/{os.environ['LEADER_ACTOR_PATH']}/ask?timeout=300"]
+    if os.environ.get("AUTH_HEADER"):
+        cmd[1:1] = ["-H", os.environ["AUTH_HEADER"]]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    try:
+        r = json.loads(out)
+        r = r.get("payload", r)
+    except ValueError:
+        r = {}
+    if r.get("status") != "ok" or not r.get("results"):
+        print(json.dumps({"status": "error", "error": out[:300], "shards": shards}))
+        sys.exit(0)
+    row = r["results"][0]
+    if not base:
+        base = {"baseline_wall_ms": row["wall_time_ms"], "baseline_shards": shards}
+    rows.append(row)
+print(json.dumps({"status": "ok", "results": rows}))
+PY
+)
+require_nonempty "scaling" "$SR"
 
 python3 - "$SR" <<'PY'
 import json, sys
-r = json.loads(sys.argv[1]); assert r.get("status") == "ok"
+r = json.loads(sys.argv[1]); r = r.get("payload", r); assert r.get("status") == "ok"
 print("═" * 90); print("  CDC Pipeline (Go) — Strong Scaling"); print("═" * 90)
 print(f"  {'Shards':>8} {'Evt/s':>8} {'Wall':>8} {'Comp':>8} {'Coord':>9} {'Gran':>6} {'Speed':>8} {'Eff%':>6} {'Errs':>5}")
 print("─" * 90)

@@ -136,6 +136,9 @@ At the SDK layer, most application-facing channel consumers should be modeled as
 - fan-out delivery: publish with process-group broadcast to a set of `event_actor` instances
 - framework queues and topics remain host/service capabilities rather than a second actor model in the SDK
 
+#### 5b. **Background tasks and outbox** (`host-tasks.wit`, `outbox.wit`; `actor-world`)
+`host-tasks` lets a guest submit, read and cancel background tasks in its own scope; `outbox-dispatch` returns `queued` for messages it stored in the node outbox. See [SDK reference](sdk.md) and [Detailed design](detailed-design.md#background-tasks).
+
 #### 6. **Durability** (`durability.wit`, native world; `actor-world` guests use `host-durability.wit`)
 For `actor-world` guests (Go, Python, TypeScript, Rust SDKs) see [Durability: guest event log and side effects](durability.md#guest-event-log-and-side-effects-host-durability). The native-world interface below:
 State persistence and recovery:
@@ -766,6 +769,29 @@ type WASMStateful interface {
     UnmarshalStateWASM(string) bool     // called before handle() — restore fields
 }
 ```
+
+**Generated snapshot code (recommended).** Do not hand-write `MarshalStateWASM`/`UnmarshalStateWASM`
+for every actor: an actor that embeds `plexspaces.BaseActor` and defines neither loses all of its
+fields after the first message. `sdks/go/cmd/plexspaces-statefile` writes both from the struct. Run it
+in the actor package before `tinygo build` (every Go example's `build.sh` does):
+
+```bash
+go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile   # writes plexspaces_state_wasm.go
+```
+
+It saves every exported field by its `json` tag (`json:"-"` leaves one out; unexported fields are not
+saved). Supported field types: `string`, `bool`, integer and float types, named types over those, slices,
+fixed-length arrays, `map[string]T`, pointers, structs declared in the package (also recursive ones),
+`any`, `time.Time` and `time.Duration`. Anything else (a channel, a func, `sync.Mutex`, a map with
+non-string keys) stops generation and names `Type.Field`; tag that field `json:"-"` or write the
+snapshot yourself. A type that defines `MarshalStateWASM` or `GetState` is left alone. A value held in an
+`any` field comes back as `int64`/`float64`/`string`/`bool`/`[]any`/`map[string]any`. The generated code
+reads state with `plexspaces.StateDecode` and the `State*` helpers (`state_decode.go`), which are plain Go
+and tested natively.
+
+**Shard replies.** `host.ScatterGather` returns one map per shard; the shard actor's reply is a JSON
+string inside it. `plexspaces.ShardResponseBody(entry)` returns that reply as a map (and passes an entry
+that already holds an object through). Do not read `entry["payload"]` as a map yourself.
 
 **`plexspaces.SafeMarshal`** handles these types safely: `bool`, `int`, `int32`, `int64`,
 `uint`, `uint32`, `uint64`, `float32`, `float64`, `string`, `map[string]any`, `map[string]string`,

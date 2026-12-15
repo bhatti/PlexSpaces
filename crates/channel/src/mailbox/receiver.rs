@@ -38,28 +38,32 @@ pub(crate) fn is_ctrl_message(message_type: &str) -> bool {
 }
 
 /// Control lane receiver.
+///
+/// The lane carries `Box<ProtoMessage>`: Tokio allocates one 32-slot block per channel up front,
+/// and a boxed message makes that block 32 pointers instead of 32 whole messages (most actors
+/// never receive a control message).
 pub(crate) struct CtrlLane {
-    rx: mpsc::UnboundedReceiver<ProtoMessage>,
+    rx: mpsc::UnboundedReceiver<Box<ProtoMessage>>,
     /// Shared with the sender; decremented on every receive.
     size: Arc<AtomicUsize>,
 }
 
 impl CtrlLane {
-    pub(crate) fn new(rx: mpsc::UnboundedReceiver<ProtoMessage>, size: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(rx: mpsc::UnboundedReceiver<Box<ProtoMessage>>, size: Arc<AtomicUsize>) -> Self {
         Self { rx, size }
     }
 
     fn try_recv(&mut self) -> Option<ProtoMessage> {
         let message = self.rx.try_recv().ok()?;
         self.size.fetch_sub(1, Ordering::Relaxed);
-        Some(message)
+        Some(*message)
     }
 
     /// `None` only when the sending half is gone.
     async fn recv(&mut self) -> Option<ProtoMessage> {
         let message = self.rx.recv().await?;
         self.size.fetch_sub(1, Ordering::Relaxed);
-        Some(message)
+        Some(*message)
     }
 }
 

@@ -173,6 +173,15 @@ impl QueueState {
         }
     }
 
+    /// Makes every delayed message claimable now, at its send position; returns how many.
+    fn release_all_delayed(&mut self) -> u64 {
+        let moved = self.delayed.len() as u64;
+        while let Some(entry) = self.delayed.pop_first() {
+            self.ready.insert(entry.1.seq, entry.1);
+        }
+        moved
+    }
+
     /// Milliseconds until the earliest delayed message becomes claimable.
     fn next_due_in(&self, now_ms: i64) -> Option<Duration> {
         self.delayed
@@ -542,6 +551,15 @@ impl Channel for InMemoryChannel {
         self.release_capacity(1);
         self.telemetry.acked(message_id);
         Ok(())
+    }
+
+    /// Makes every delayed message claimable now; claimed messages are untouched.
+    async fn expedite(&self) -> ChannelResult<u64> {
+        let moved = self.lock().release_all_delayed();
+        if moved > 0 {
+            self.available.notify_waiters();
+        }
+        Ok(moved)
     }
 
     /// Requeues or dead-letters; a requeue with a `delay` stays hidden for that long.

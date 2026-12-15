@@ -66,6 +66,9 @@ pub struct DashboardServiceImpl {
 
     /// The node's metrics service: the source of the Prometheus text every metric view reads.
     pub(super) metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
+
+    /// The peers the dashboard cannot reach right now (log state changes, not every failure).
+    pub(super) peer_health: super::peer_health::PeerHealth,
 }
 
 impl DashboardServiceImpl {
@@ -90,6 +93,7 @@ impl DashboardServiceImpl {
             host_metrics,
             workflow_storage,
             metrics,
+            peer_health: Default::default(),
         }
     }
 

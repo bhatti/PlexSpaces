@@ -68,6 +68,7 @@ fn create_actor_config_with_resources(
         consistency_level: 0,
         resource_requirements: Some(resource_requirements),
         actor_groups: vec![],
+        mailbox: None,
         config_schema_version: 1,
     }
 }

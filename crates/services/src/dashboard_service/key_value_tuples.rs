@@ -124,7 +124,7 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(list_req);
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
-        let resp = Self::peer_call(
+        let resp = self.peer_call(
             "Remote key/value list",
             &req.node_id,
             client.list(remote_req),
@@ -249,7 +249,7 @@ impl DashboardServiceImpl {
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
         // A failed count is an error, not a space with no tuples: a count of 0 would read as
         // "empty" on the page.
-        let count = Self::peer_call(
+        let count = self.peer_call(
             "Remote tuple count",
             &req.node_id,
             client.count(remote_req),

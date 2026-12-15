@@ -83,7 +83,7 @@ struct Chokepoint {
     function: &'static str,
 }
 
-const CHOKEPOINTS: [Chokepoint; 12] = [
+const CHOKEPOINTS: [Chokepoint; 13] = [
     Chokepoint {
         handlers: "blob/src/server/grpc.rs",
         call: "extract_context",
@@ -118,6 +118,12 @@ const CHOKEPOINTS: [Chokepoint; 12] = [
         handlers: "services/src/pool_service.rs",
         call: "scoped",
         file: "services/src/pool_service.rs",
+        function: "scoped",
+    },
+    Chokepoint {
+        handlers: "services/src/task_service.rs",
+        call: "scoped",
+        file: "services/src/task_service.rs",
         function: "scoped",
     },
     Chokepoint {
@@ -177,6 +183,7 @@ const ACTOR_SHARDS: &str = "services/src/actor_service/shard_group_rpc.rs";
 const TUPLES: &str = "services/src/tuple_service.rs";
 const KEYVALUE: &str = "services/src/keyvalue_service.rs";
 const POOLS: &str = "services/src/pool_service.rs";
+const TASKS: &str = "services/src/task_service.rs";
 const SCHEDULER: &str = "scheduler/src/service.rs";
 const GROUPS: &str = "services/src/process_group_service/grpc.rs";
 const REGISTRY: &str = "services/src/object_registry_service.rs";
@@ -201,7 +208,7 @@ const ACTORS: Rows = &[
     ("UnlinkActor", A(ACTOR_LINKS, "unlink_actor_rpc")),
     ("PeerLinkActor", A(ACTOR_LINKS, "peer_link_actor_rpc")),
     ("PeerUnlinkActor", A(ACTOR_LINKS, "peer_unlink_actor_rpc")),
-    ("NotifyActorDown", SYSTEM_ONLY),
+    ("NotifyActorDown", A(ACTOR_LINKS, "notify_actor_down_rpc")),
     ("CheckActorExists", Stub(ACTOR_GRPC)),
     ("GetActorStates", A(ACTOR_STATES, "get_actor_states_rpc")),
     ("AskReply", A(ACTOR_MESSAGING, "ask_reply_rpc")),
@@ -262,6 +269,13 @@ const POOL: Rows = &[
     ("Drain", A(POOLS, "drain")),
     ("DeletePool", A(POOLS, "delete_pool")),
     ("StreamMetrics", A(POOLS, "stream_metrics")),
+];
+
+const TASK: Rows = &[
+    ("SubmitTask", A(TASKS, "submit_task")),
+    ("GetTask", A(TASKS, "get_task")),
+    ("CancelTask", A(TASKS, "cancel_task")),
+    ("ListTasks", A(TASKS, "list_tasks")),
 ];
 
 const SCHEDULING: Rows = &[
@@ -430,12 +444,13 @@ const USERS: Rows = &[
 ];
 
 /// Every service and the rows of its methods.
-const SERVICES: [(&str, Rows); 20] = [
+const SERVICES: [(&str, Rows); 21] = [
     ("grpc.health.v1.Health", HEALTH),
     ("plexspaces.actor.v1.ActorService", ACTORS),
     ("plexspaces.tuplespace.v1.TupleSpaceService", TUPLE_SPACE),
     ("plexspaces.keyvalue.v1.KeyValueService", KEY_VALUE),
     ("plexspaces.pool.v1.PoolService", POOL),
+    ("plexspaces.tasks.v1.TaskService", TASK),
     ("plexspaces.scheduling.v1.SchedulingService", SCHEDULING),
     ("plexspaces.wasm.v1.WasmRuntimeService", WASM_RUNTIME),
     ("plexspaces.application.v1.ApplicationDeployService", APPLICATION_DEPLOY),
@@ -908,11 +923,12 @@ mod tests {
     // --- The mounted services -----------------------------------------------------------------
 
     /// Server type (as written at the mount) and the service it mounts.
-    const MOUNTED: [(&str, &str); 19] = [
+    const MOUNTED: [(&str, &str); 20] = [
         ("ActorServiceServer", "plexspaces.actor.v1.ActorService"),
         ("TupleSpaceServiceServer", "plexspaces.tuplespace.v1.TupleSpaceService"),
         ("KeyValueServiceServer", "plexspaces.keyvalue.v1.KeyValueService"),
         ("PoolServiceServer", "plexspaces.pool.v1.PoolService"),
+        ("TaskServiceServer", "plexspaces.tasks.v1.TaskService"),
         ("SchedulingServiceServer", "plexspaces.scheduling.v1.SchedulingService"),
         ("WasmRuntimeServiceServer", "plexspaces.wasm.v1.WasmRuntimeService"),
         // Split so `policy_gate`'s scan for users of the application service skips this file.

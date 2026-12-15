@@ -7,6 +7,10 @@
 #
 # 16 fetchers support benchmark scaling: 1, 4, 8, 16 concurrent workers
 
+# The nodes this application connects to on deploy (the tests render this list from the nodes
+# they are given). Each must also be in the node's cluster_seed_nodes.
+seed_nodes = ["localhost:8091", "localhost:8094"]
+
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10

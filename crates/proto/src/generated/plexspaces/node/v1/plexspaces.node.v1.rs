@@ -46,6 +46,11 @@ pub struct ServiceLinkConfig {
     /// rejected for other tenants) and again on every http-fetch call.
     #[prost(string, repeated, tag="10")]
     pub allowed_tenants: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// false (default): an unset credential variable stops the node at startup, so a typo is caught
+    /// at boot. true: the node starts and every call on this link fails with an error naming the
+    /// missing variable, for links not every deployment uses (for example an LLM API).
+    #[prost(bool, tag="11")]
+    pub optional_credential: bool,
 }
 // ---------------------------------------------------------------------------
 // ServiceLinkService — runtime management of outbound service links
@@ -328,9 +333,9 @@ pub struct NodeRegistryConfig {
     ///
     /// When enabled, nodes use SWIM for failure detection and membership
     /// propagation. Recommended when not using a shared database.
-    /// Default: true
-    #[prost(bool, tag="10")]
-    pub gossip_enabled: bool,
+    /// Default: true (also when the field is left out of the block)
+    #[prost(bool, optional, tag="10")]
+    pub gossip_enabled: ::core::option::Option<bool>,
     /// SWIM protocol configuration
     #[prost(message, optional, tag="11")]
     pub swim: ::core::option::Option<SwimConfig>,
@@ -377,7 +382,8 @@ pub struct NodeRegistryConfig {
 pub struct SwimConfig {
     /// Protocol period in milliseconds
     ///
-    /// How often to probe a random cluster member. Lower values mean faster
+    /// How often the node runs a probe round (every member that is due is probed).
+    /// Lower values mean faster
     /// failure detection but more network traffic.
     /// Default: 1000ms (1 second)
     #[prost(uint32, tag="1")]
@@ -437,6 +443,24 @@ pub struct SwimConfig {
     /// Default: 5
     #[prost(uint32, tag="9")]
     pub broadcast_limit: u32,
+    /// How often a healthy member is probed, in milliseconds
+    ///
+    /// Each protocol period probes every member whose next probe is due. A member
+    /// that answers is due again after this interval (with jitter, so the nodes of
+    /// a cluster do not probe in lockstep). Keep it well below the node heartbeat
+    /// staleness window (3 heartbeat intervals), because every answer refreshes the
+    /// peer's registration.
+    /// Default: 5000ms
+    #[prost(uint32, tag="10")]
+    pub probe_interval_ms: u32,
+    /// Longest wait between probes of an unreachable member, in milliseconds
+    ///
+    /// After each failed probe the wait before the next one grows (exponentially,
+    /// with jitter) up to this cap. A dead member or a seed that never answered is
+    /// still probed at this rate, so a node that restarts rejoins by itself.
+    /// Default: 60000ms
+    #[prost(uint32, tag="11")]
+    pub probe_backoff_max_ms: u32,
 }
 /// Default virtual actor configuration (runtime defaults)
 ///
@@ -616,6 +640,85 @@ pub struct RuntimeConfig {
     /// secrets and the facet fails to attach.
     #[prost(message, optional, tag="25")]
     pub secrets: ::core::option::Option<SecretsConfig>,
+    /// Node-owned outbox relay: delivers messages parked for unreachable nodes. Unset means the
+    /// relay does not run and an outbox enqueue fails as an invalid configuration.
+    #[prost(message, optional, tag="26")]
+    pub outbox: ::core::option::Option<OutboxRuntimeConfig>,
+    /// Background task queues. Each is a channel (in-memory unless `durable`) served by the named
+    /// elastic pool template. Empty means the node offers no task queues.
+    #[prost(message, repeated, tag="27")]
+    pub tasks: ::prost::alloc::vec::Vec<TaskQueueConfig>,
+    /// Per-scope limits on background tasks; unset means every default of TaskQuotaConfig.
+    #[prost(message, optional, tag="28")]
+    pub task_quota: ::core::option::Option<TaskQuotaConfig>,
+}
+/// Settings of the node outbox relay (`runtime.outbox`).
+///
+/// ## Design Decisions
+/// One outbox channel per destination node. A wake (enqueue or reachability event) starts work at
+/// once; `poll_interval_ms` is the safety-net sweep, so a lost wake costs latency, never messages.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OutboxRuntimeConfig {
+    /// false: no relay runs.
+    #[prost(bool, tag="1")]
+    pub enabled: bool,
+    /// Sweep period. 0 = 5000 (matches the scheduler).
+    #[prost(uint64, tag="2")]
+    pub poll_interval_ms: u64,
+    /// Longest wait of an idle destination relay. 0 = 30000.
+    #[prost(uint64, tag="3")]
+    pub idle_ceiling_ms: u64,
+    /// Messages claimed per batch. 0 = 100.
+    #[prost(uint32, tag="4")]
+    pub batch_size: u32,
+    /// Live destination relay pumps per node. 0 = 1024. Bounds pumps only: an enqueue never fails
+    /// at the cap, the sweep delivers the overflow.
+    #[prost(uint32, tag="5")]
+    pub max_destinations: u32,
+    /// AIMD concurrency of delivery.
+    #[prost(message, optional, tag="6")]
+    pub concurrency: ::core::option::Option<super::super::outbox::v1::ConcurrencyConfig>,
+    /// Backoff for a message that could not be delivered. Unset = 300 attempts, the delay doubling
+    /// from 1 s to a 5 min cap (about 24 hours in all).
+    #[prost(message, optional, tag="7")]
+    pub retry_policy: ::core::option::Option<super::super::common::v1::RetryPolicy>,
+    /// Channel provider holding the outbox rows. Empty = the node's shared database.
+    #[prost(string, tag="8")]
+    pub channel_provider: ::prost::alloc::string::String,
+}
+/// One background task queue (`runtime.tasks`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskQueueConfig {
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    /// The pool template whose workers run this queue's tasks.
+    #[prost(string, tag="2")]
+    pub pool_name: ::prost::alloc::string::String,
+    /// 0 = the pool's max_size.
+    #[prost(uint32, tag="3")]
+    pub max_concurrency: u32,
+    /// false (default) = in-memory queue; true = durable channel provider.
+    #[prost(bool, tag="4")]
+    pub durable: bool,
+    /// How long a finished task's record is kept. 0 = 3600.
+    #[prost(uint64, tag="5")]
+    pub result_ttl_seconds: u64,
+    #[prost(message, optional, tag="6")]
+    pub retry_policy: ::core::option::Option<super::super::common::v1::RetryPolicy>,
+    /// How long a claimed task may run before another worker claims it again (and runs it twice):
+    /// the queue's lease. A run is cut off just under it. 0 = 30.
+    #[prost(uint32, tag="7")]
+    pub visibility_timeout_seconds: u32,
+}
+/// What one (tenant, namespace) may hold in task queues, so one scope cannot exhaust the node.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TaskQuotaConfig {
+    /// Most queues a scope may submit to. 0 = unlimited.
+    #[prost(uint32, tag="1")]
+    pub max_queues: u32,
+    /// Most pending tasks of one scope. 0 = the default (10000).
+    #[prost(uint32, tag="2")]
+    pub max_pending: u32,
 }
 /// Read-only, tenant-scoped secrets.
 ///
@@ -983,6 +1086,15 @@ pub struct SecurityConfig {
     /// entry that is neither an IP nor a CIDR.
     #[prost(string, repeated, tag="8")]
     pub trusted_proxies: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Addresses ("host:port") an application deployed through the API may list in its
+    /// ApplicationSpec.seed_nodes (default: none). A deploy names addresses the node dials, so a
+    /// tenant deployer may name only addresses the operator vetted here (plus none of its own
+    /// choosing); any other address is PERMISSION_DENIED. A system administrator, the operator path
+    /// and a node without authentication are not restricted. Matching is exact on the text, after
+    /// the release loader checks each entry is "host:port". Decision: docs/security.md
+    /// "Application seed nodes".
+    #[prost(string, repeated, tag="9")]
+    pub application_seed_node_allowlist: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Shutdown configuration (node-level)
 ///
@@ -1094,47 +1206,53 @@ impl GrpcCompressionAlgorithm {
 pub struct Node {
     #[prost(string, tag="1")]
     pub id: ::prost::alloc::string::String,
-    #[prost(enumeration="NodeType", tag="2")]
+    /// Dialable gRPC address (host:port) of the node.
+    ///
+    /// Cluster topology: the dashboard fills it only for system-scope callers and leaves it empty
+    /// for tenant-scoped callers.
+    #[prost(string, tag="2")]
+    pub node_address: ::prost::alloc::string::String,
+    #[prost(enumeration="NodeType", tag="3")]
     pub node_type: i32,
-    #[prost(enumeration="NodeStatus", tag="3")]
+    #[prost(enumeration="NodeStatus", tag="4")]
     pub status: i32,
-    #[prost(message, optional, tag="4")]
-    pub capabilities: ::core::option::Option<NodeCapabilities>,
     #[prost(message, optional, tag="5")]
-    pub metadata: ::core::option::Option<super::super::common::v1::Metadata>,
+    pub capabilities: ::core::option::Option<NodeCapabilities>,
     #[prost(message, optional, tag="6")]
-    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    pub metadata: ::core::option::Option<super::super::common::v1::Metadata>,
     #[prost(message, optional, tag="7")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag="8")]
     pub last_heartbeat: ::core::option::Option<::prost_types::Timestamp>,
     /// Current actors hosted on this node
-    #[prost(string, repeated, tag="20")]
+    #[prost(string, repeated, tag="9")]
     pub actor_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Resource metrics
-    #[prost(message, optional, tag="21")]
+    #[prost(message, optional, tag="10")]
     pub metrics: ::core::option::Option<NodeMetrics>,
     /// mTLS identity for node-to-node communication
     ///
     /// Used for service-to-service authentication.
     /// Nodes register their public certificate in object-registry.
-    #[prost(message, optional, tag="22")]
+    #[prost(message, optional, tag="11")]
     pub mtls_identity: ::core::option::Option<super::super::security::v1::ServiceIdentity>,
     /// Public certificate (PEM format) for object-registry registration
     ///
     /// Other nodes can fetch this certificate for mTLS verification.
     /// Stored in object-registry for service discovery.
-    #[prost(bytes="vec", tag="23")]
+    #[prost(bytes="vec", tag="12")]
     pub public_certificate: ::prost::alloc::vec::Vec<u8>,
     /// Auto-generate certificates if not provided (for local dev/testing)
     ///
     /// Security: Only for local development. Production should use proper cert management.
-    #[prost(bool, tag="24")]
+    #[prost(bool, tag="13")]
     pub auto_generate_certs: bool,
     /// Cluster name for grouping nodes that share UDP/ZeroMQ channels
     ///
     /// Nodes with the same cluster_name can communicate via UDP multicast
     /// or ZeroMQ channels. Used for service discovery and channel configuration.
     /// If empty, node is not part of any cluster.
-    #[prost(string, tag="25")]
+    #[prost(string, tag="14")]
     pub cluster_name: ::prost::alloc::string::String,
 }
 /// Node capabilities

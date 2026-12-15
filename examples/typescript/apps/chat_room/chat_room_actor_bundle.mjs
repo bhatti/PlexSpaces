@@ -78,8 +78,8 @@ function decodeWitPayloadUtf8(input) {
   }
   return "";
 }
-function encodeWitPayloadUtf8(text2) {
-  return new TextEncoder().encode(text2);
+function encodeWitPayloadUtf8(text3) {
+  return new TextEncoder().encode(text3);
 }
 
 // ../../../../sdks/typescript/dist/actor.js
@@ -108,8 +108,8 @@ var PlexSpacesActor = class {
    */
   init(configJson) {
     try {
-      const text2 = decodeWitPayloadUtf8(configJson);
-      const config = text2.trim() ? JSON.parse(text2) : {};
+      const text3 = decodeWitPayloadUtf8(configJson);
+      const config = text3.trim() ? JSON.parse(text3) : {};
       this.onInit(config);
       this.cachedStateJson = null;
     } catch {
@@ -129,8 +129,8 @@ var PlexSpacesActor = class {
    */
   handle(_fromActor, msgType, payloadJson) {
     try {
-      const text2 = decodeWitPayloadUtf8(payloadJson);
-      const payload = text2.trim() ? JSON.parse(text2) : {};
+      const text3 = decodeWitPayloadUtf8(payloadJson);
+      const payload = text3.trim() ? JSON.parse(text3) : {};
       const definition = getActorDefinition(this);
       if (msgType === "workflow_run") {
         const runMethod = definition?.runHandler;
@@ -215,9 +215,9 @@ var PlexSpacesActor = class {
   /** WIT `set-state(state: payload) -> result<_, actor-error>`. */
   setState(stateJson) {
     try {
-      const text2 = decodeWitPayloadUtf8(stateJson);
-      if (text2.trim()) {
-        this.state = JSON.parse(text2);
+      const text3 = decodeWitPayloadUtf8(stateJson);
+      if (text3.trim()) {
+        this.state = JSON.parse(text3);
         this.cachedStateJson = null;
       }
     } catch {
@@ -1058,11 +1058,11 @@ function decodeMessagePayload(data) {
   }
   if (!payloadBytes || payloadBytes.length === 0)
     return {};
-  const text2 = enc.decode(payloadBytes);
+  const text3 = enc.decode(payloadBytes);
   try {
-    return JSON.parse(text2);
+    return JSON.parse(text3);
   } catch {
-    return text2;
+    return text3;
   }
 }
 function decodeScatterGatherStats(data) {
@@ -2341,6 +2341,164 @@ var Durability = class {
 };
 
 // ../../../../sdks/typescript/dist/host.js
+import * as hostTasks from "plexspaces:actor/host-tasks@0.1.0";
+
+// ../../../../sdks/typescript/dist/generated/proto/plexspaces/v1/tasks/tasks.js
+var TaskStatus;
+(function(TaskStatus2) {
+  TaskStatus2[TaskStatus2["TASK_STATUS_UNSPECIFIED"] = 0] = "TASK_STATUS_UNSPECIFIED";
+  TaskStatus2[TaskStatus2["TASK_STATUS_PENDING"] = 1] = "TASK_STATUS_PENDING";
+  TaskStatus2[TaskStatus2["TASK_STATUS_RUNNING"] = 2] = "TASK_STATUS_RUNNING";
+  TaskStatus2[TaskStatus2["TASK_STATUS_SUCCEEDED"] = 3] = "TASK_STATUS_SUCCEEDED";
+  TaskStatus2[TaskStatus2["TASK_STATUS_FAILED"] = 4] = "TASK_STATUS_FAILED";
+  TaskStatus2[TaskStatus2["TASK_STATUS_CANCELLED"] = 5] = "TASK_STATUS_CANCELLED";
+  TaskStatus2[TaskStatus2["UNRECOGNIZED"] = -1] = "UNRECOGNIZED";
+})(TaskStatus || (TaskStatus = {}));
+var TaskServiceErrorCode;
+(function(TaskServiceErrorCode2) {
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_UNSPECIFIED"] = 0] = "TASK_SERVICE_ERROR_CODE_UNSPECIFIED";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_NOT_FOUND"] = 1] = "TASK_SERVICE_ERROR_CODE_NOT_FOUND";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_QUEUE_NOT_FOUND"] = 2] = "TASK_SERVICE_ERROR_CODE_QUEUE_NOT_FOUND";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_QUEUE_FULL"] = 3] = "TASK_SERVICE_ERROR_CODE_QUEUE_FULL";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_INVALID_SPEC"] = 4] = "TASK_SERVICE_ERROR_CODE_INVALID_SPEC";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_ALREADY_FINISHED"] = 5] = "TASK_SERVICE_ERROR_CODE_ALREADY_FINISHED";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_QUOTA_EXCEEDED"] = 6] = "TASK_SERVICE_ERROR_CODE_QUOTA_EXCEEDED";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_STORE_UNAVAILABLE"] = 7] = "TASK_SERVICE_ERROR_CODE_STORE_UNAVAILABLE";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_BACKEND"] = 8] = "TASK_SERVICE_ERROR_CODE_BACKEND";
+  TaskServiceErrorCode2[TaskServiceErrorCode2["UNRECOGNIZED"] = -1] = "UNRECOGNIZED";
+})(TaskServiceErrorCode || (TaskServiceErrorCode = {}));
+
+// ../../../../sdks/typescript/dist/wire/task-proto-wire.js
+var text2 = new TextDecoder("utf-8", { fatal: false });
+function readTag2(data, pos) {
+  const { value, n } = readVarint(data, pos);
+  return { field: Number(value >> 3n), wireType: Number(value & 7n), next: pos + n };
+}
+function decodeTimestamp2(data) {
+  let seconds = 0n;
+  let nanos = 0n;
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag2(data, pos);
+    pos = next;
+    if (wireType === 0 && (field === 1 || field === 2)) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      if (field === 1)
+        seconds = BigInt.asIntN(64, value);
+      else
+        nanos = BigInt.asIntN(32, value);
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return new Date(Number(seconds) * 1e3 + Number(nanos) / 1e6);
+}
+function decodeResult(data) {
+  const out = { success: false, payload: new Uint8Array(0), errorMessage: "" };
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag2(data, pos);
+    pos = next;
+    if (field === 1 && wireType === 0) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      out.success = value !== 0n;
+    } else if (wireType === 2 && (field === 2 || field === 3)) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      if (field === 2)
+        out.payload = slice;
+      else
+        out.errorMessage = text2.decode(slice);
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return out;
+}
+function decodeTaskRecord(data) {
+  const out = {
+    taskId: "",
+    status: TaskStatus.TASK_STATUS_UNSPECIFIED,
+    attempts: 0,
+    tenantId: "",
+    namespace: ""
+  };
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag2(data, pos);
+    pos = next;
+    if ((field === 3 || field === 4) && wireType === 0) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      if (field === 3)
+        out.status = Number(BigInt.asIntN(32, value));
+      else
+        out.attempts = Number(BigInt.asUintN(32, value));
+    } else if (wireType === 2 && field >= 1 && field <= 10) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      if (field === 1)
+        out.taskId = text2.decode(slice);
+      else if (field === 5)
+        out.result = decodeResult(slice);
+      else if (field === 6)
+        out.tenantId = text2.decode(slice);
+      else if (field === 7)
+        out.namespace = text2.decode(slice);
+      else if (field === 8)
+        out.submittedAt = decodeTimestamp2(slice);
+      else if (field === 9)
+        out.startedAt = decodeTimestamp2(slice);
+      else if (field === 10)
+        out.finishedAt = decodeTimestamp2(slice);
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return out;
+}
+
+// ../../../../sdks/typescript/dist/tasks.js
+function hostError2(e) {
+  if (typeof e === "string")
+    return new Error(e);
+  const payload = e?.payload;
+  if (typeof payload === "string")
+    return new Error(payload);
+  return e instanceof Error ? e : new Error(String(e));
+}
+function call2(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    throw hostError2(e);
+  }
+}
+var Tasks = class {
+  constructor(imports) {
+    this.imports = imports;
+  }
+  /** Queue `method` with `payload` on `queue`; returns the task id. */
+  submit(queue, method, payload, options = {}) {
+    const delay = options.delayMs ?? 0;
+    if (!Number.isSafeInteger(delay) || delay < 0) {
+      throw new Error("delayMs must be a non-negative integer");
+    }
+    return call2(() => this.imports.taskSubmit(queue, method, payload, options.idempotencyKey ?? "", BigInt(delay)));
+  }
+  /** The task's record: status, attempts and, once finished, its result. */
+  get(taskId) {
+    return decodeTaskRecord(call2(() => this.imports.taskGet(taskId)));
+  }
+  /** Cancel a task that has not started; a running or finished one is an error. */
+  cancel(taskId) {
+    call2(() => this.imports.taskCancel(taskId));
+  }
+};
+
+// ../../../../sdks/typescript/dist/host.js
 import { channelSend as hostChannelSend, channelSendWithOptions as hostChannelSendWithOptions, channelReceive as hostChannelReceive, channelPublish as hostChannelPublish, channelSubscribe as hostChannelSubscribe, channelUnsubscribe as hostChannelUnsubscribe, channelAck as hostChannelAck, channelNack as hostChannelNack, channelCreate as hostChannelCreate, channelDelete as hostChannelDelete, channelDepth as hostChannelDepth } from "plexspaces:actor/channels@0.1.0";
 import { outboxDispatch as hostOutboxDispatch, outboxStatus as hostOutboxStatus } from "plexspaces:actor/outbox@0.1.0";
 import { register as hostRegistryRegister, unregister as hostRegistryUnregister, lookup as hostRegistryLookup, lookupByAlias as hostRegistryLookupByAlias, discover as hostRegistryDiscover, heartbeat as hostRegistryHeartbeat } from "plexspaces:actor/registry@0.1.0";
@@ -2940,6 +3098,7 @@ var Host = class {
     this.channel = new Channel();
     this.outbox = new Outbox();
     this.durability = new Durability(hostDurability);
+    this.tasks = new Tasks(hostTasks);
   }
   /**
    * Create an ergonomic HTTP client for a named service link.
@@ -3068,8 +3227,8 @@ var Host = class {
    * WIT `payload` is opaque bytes; pass UTF-8 JSON bytes so the host matches Go/Rust guest JSON.
    */
   sendAfter(delayMs, msgType, payload) {
-    const text2 = payload !== void 0 ? JSON.stringify(payload) : "{}";
-    const payloadBytes = new TextEncoder().encode(text2);
+    const text3 = payload !== void 0 ? JSON.stringify(payload) : "{}";
+    const payloadBytes = new TextEncoder().encode(text3);
     const raw = safeCall(hostSendAfter, BigInt(delayMs), msgType, payloadBytes);
     if (typeof raw === "string") {
       return raw;
@@ -3458,8 +3617,8 @@ var ActorRouter = class {
   }
   /** WIT `init(config: payload) -> result<_, actor-error>` */
   init(configJson) {
-    const text2 = decodeWitPayloadUtf8(configJson);
-    const config = text2.trim() ? JSON.parse(text2) : {};
+    const text3 = decodeWitPayloadUtf8(configJson);
+    const config = text3.trim() ? JSON.parse(text3) : {};
     const actorType = config.actor_type || "";
     const role = config.role || "";
     let factory = actorType ? this.factories[actorType] : void 0;
@@ -3470,7 +3629,7 @@ var ActorRouter = class {
       throw new Error(`ERROR: no actor registered for actor_type='${actorType}' role='${role}'`);
     }
     this.active = factory();
-    this.active.init(text2);
+    this.active.init(text3);
   }
   /** WIT `handle(...) -> result<payload, actor-error>` */
   handle(fromActor, msgType, payloadJson) {
@@ -3659,14 +3818,14 @@ var SessionActor = class extends PlexSpacesActor {
       return { error: "session_not_connected" };
     }
     const channelId = String(payload.channel_id ?? "");
-    const text2 = String(payload.text ?? "");
+    const text3 = String(payload.text ?? "");
     return host.ask(
       channelActorId(this.state.guild_id, channelId),
       "post_message",
       {
         user_id: this.state.user_id,
         session_id: this.state.session_id,
-        text: text2
+        text: text3
       },
       5e3
     );
@@ -3689,7 +3848,7 @@ var SessionActor = class extends PlexSpacesActor {
     const channelId = String(payload.channel_id ?? "");
     const messageId = String(payload.message_id ?? "");
     const fromUser = String(payload.from_user ?? "");
-    const text2 = String(payload.text ?? "");
+    const text3 = String(payload.text ?? "");
     const deliveredAtMs = Number(payload.delivered_at_ms ?? 0);
     const eventType = String(payload.event_type ?? "message");
     const event = {
@@ -3698,7 +3857,7 @@ var SessionActor = class extends PlexSpacesActor {
       channel_id: channelId,
       message_id: messageId,
       from_user: fromUser,
-      text: text2,
+      text: text3,
       delivered_at_ms: deliveredAtMs
     };
     const recent = [...this.state.delivered_events, event];
@@ -3978,7 +4137,7 @@ var ChannelActor = class extends PlexSpacesActor {
   }
   onPost_message(payload) {
     const userId = String(payload.user_id ?? "");
-    const text2 = String(payload.text ?? "");
+    const text3 = String(payload.text ?? "");
     const sessionId = String(payload.session_id ?? "");
     if (!(userId in this.state.member_index)) {
       return { error: "user_not_in_channel", user_id: userId };
@@ -3990,7 +4149,7 @@ var ChannelActor = class extends PlexSpacesActor {
       guild_id: this.state.guild_id,
       channel_id: this.state.channel_id,
       user_id: userId,
-      text: text2,
+      text: text3,
       session_id: sessionId,
       message_id: messageId,
       stored_at_ms: storedAtMs
@@ -4000,7 +4159,7 @@ var ChannelActor = class extends PlexSpacesActor {
       channel_id: this.state.channel_id,
       message_id: messageId,
       from_user: userId,
-      text: text2,
+      text: text3,
       delivered_at_ms: storedAtMs,
       event_type: "message"
     };
@@ -4071,7 +4230,7 @@ var MessageStoreActor = class extends PlexSpacesActor {
     const guildId = String(payload.guild_id ?? "");
     const channelId = String(payload.channel_id ?? "");
     const userId = String(payload.user_id ?? "");
-    const text2 = String(payload.text ?? "");
+    const text3 = String(payload.text ?? "");
     const sessionId = String(payload.session_id ?? "");
     const messageIdArg = String(payload.message_id ?? "");
     const storedAtMsArg = Number(payload.stored_at_ms ?? 0);
@@ -4084,7 +4243,7 @@ var MessageStoreActor = class extends PlexSpacesActor {
       guild_id: this.state.guild_id,
       channel_id: this.state.channel_id,
       user_id: userId,
-      text: text2,
+      text: text3,
       session_id: sessionId,
       stored_at_ms: resolvedStoredAtMs
     };
@@ -4140,7 +4299,7 @@ var FanoutActor = class extends PlexSpacesActor {
     const channelId = String(payload.channel_id ?? "");
     const messageId = String(payload.message_id ?? "");
     const fromUser = String(payload.from_user ?? "");
-    const text2 = String(payload.text ?? "");
+    const text3 = String(payload.text ?? "");
     const deliveredAtMs = Number(payload.delivered_at_ms ?? 0);
     const eventType = String(payload.event_type ?? "message");
     const group = channelGroup(guildId, channelId);
@@ -4156,7 +4315,7 @@ var FanoutActor = class extends PlexSpacesActor {
         channel_id: channelId,
         message_id: messageId,
         from_user: fromUser,
-        text: text2,
+        text: text3,
         delivered_at_ms: deliveredAtMs,
         event_type: eventType
       });

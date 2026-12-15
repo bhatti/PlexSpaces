@@ -551,7 +551,7 @@ impl DashboardServiceImpl {
         let results: Vec<PeerAnswers> = futures::stream::iter(by_node)
             .map(|(node_id, queries)| async move {
                 let mut answered = Vec::new();
-                let outcome = Self::within_node_budget(
+                let outcome = self.within_node_budget(
                     "Remote application status",
                     &node_id,
                     PEER_CALL_TIMEOUT,
@@ -614,14 +614,15 @@ impl DashboardServiceImpl {
             .get_grpc_connection_manager()
             .await
             .ok_or_else(|| Status::internal("GrpcConnectionManager not available"))?;
-        let channel = Self::peer_connect(
-            node_id,
-            conn_mgr.get_application_service_connection(node_id, &first.address),
-        )
-        .await?;
+        let channel = self
+            .peer_connect(
+                node_id,
+                conn_mgr.get_application_service_connection(node_id, &first.address),
+            )
+            .await?;
         let mut client = plexspaces_actor::grpc_client!(ApplicationServiceClient, channel);
         for query in queries {
-            match Self::remote_application_status(&mut client, node_id, query).await {
+            match self.remote_application_status(&mut client, node_id, query).await {
                 Ok(status) => answered.push((query.index, status)),
                 // The peer answered for this row only: it keeps its registry status and the
                 // node's other rows are still asked.
@@ -639,6 +640,7 @@ impl DashboardServiceImpl {
     /// One application status from a peer, in the scope the row is registered under, sent as a
     /// node-to-node call so the peer applies exactly that scope.
     async fn remote_application_status(
+        &self,
         client: &mut ApplicationServiceClient<plexspaces_actor::NodeChannel>,
         node_id: &str,
         query: &PeerQuery,
@@ -650,7 +652,7 @@ impl DashboardServiceImpl {
             },
         );
         *request.metadata_mut() = Self::remote_metadata(&query.scope);
-        let response = Self::peer_call(
+        let response = self.peer_call(
             "Remote application status",
             node_id,
             client.get_application_status(request),

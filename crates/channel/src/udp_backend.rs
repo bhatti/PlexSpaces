@@ -345,6 +345,11 @@ impl Channel for UdpChannel {
         Err(ChannelError::NotSupported("UDP delivery is best-effort; messages cannot be redelivered".to_string()))
     }
 
+    /// This backend has no deferral to clear.
+    async fn expedite(&self) -> ChannelResult<u64> {
+        Err(ChannelError::NotSupported("expedite".to_string()))
+    }
+
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         let mut stats = self.shared.telemetry.snapshot(0);
         stats.backend_stats = HashMap::from([(

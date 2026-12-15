@@ -316,22 +316,6 @@ fn new_service_with_spec(
         );
     }
 
-    #[test]
-    fn test_seeded_node_registration_uses_unknown_node_id() {
-        let service_locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
-        let service = new_service(service_locator, "test-node".to_string());
-        let registration = service.seeded_node_registration("localhost:8093", "cluster-a");
-
-        assert!(registration
-            .node_id
-            .starts_with(NodeServiceImpl::UNKNOWN_NODE_ID_PREFIX));
-        assert_eq!(registration.node_address, "http://localhost:8093");
-        assert_eq!(
-            registration.capabilities.get("cluster"),
-            Some(&"cluster-a".to_string())
-        );
-    }
-
     #[tokio::test]
     async fn test_connect_nodes_empty_addresses() {
         use tonic::Request;
@@ -749,14 +733,18 @@ fn new_service_with_spec(
         assert!(response.connected.is_empty(), "{:?}", response.connected);
         let reason = response.failed.get(&peer_address).expect("the silent peer is reported failed");
         assert!(reason.contains("timed out after 3s"), "{reason}");
-        // It stays registered under its placeholder id, so the periodic probes keep trying it.
+        // A seed that has not answered is a probe target, not a node: it is neither listed nor
+        // found by address, and no placeholder id is ever registered.
         let system = RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
         let (registered, _) = node_registry.list_nodes(&system, None, 10, "").await.unwrap();
-        let seed = registered
-            .iter()
-            .find(|node| node_addresses_equivalent(&node.node_address, &peer_address))
-            .expect("the seed is in the node registry");
-        assert!(seed.node_id.starts_with(NodeServiceImpl::UNKNOWN_NODE_ID_PREFIX));
+        assert!(
+            registered.iter().all(|node| {
+                !node.node_id.starts_with(NodeServiceImpl::UNKNOWN_NODE_ID_PREFIX)
+                    && !node_addresses_equivalent(&node.node_address, &peer_address)
+            }),
+            "{registered:?}"
+        );
+        assert!(node_registry.lookup_node(&system, &peer_address).await.unwrap().is_none());
     }
 
     #[tokio::test]

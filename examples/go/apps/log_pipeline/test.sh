@@ -61,40 +61,6 @@ ENTRY_HOST="${ENTRY_NODE%%:*}"
 ENTRY_PORT="${ENTRY_NODE##*:}"
 LEADER_ACTOR="leader"
 
-grpc_seed_nodes() {
-  local joined=""
-  local sep=""
-  for entry in "${NODE_LIST[@]}"; do
-    joined="${joined}${sep}\"${entry}\""
-    sep=", "
-  done
-  printf '%s' "$joined"
-}
-
-render_config() {
-  local temp_config="$1"
-  local seeds
-  seeds="$(grpc_seed_nodes)"
-  python3 - "$CONFIG_FILE" "$temp_config" "$seeds" <<'PY'
-import pathlib
-import sys
-
-source = pathlib.Path(sys.argv[1]).read_text()
-seed_nodes = sys.argv[3]
-lines = []
-seed_replaced = False
-for line in source.splitlines():
-    if line.startswith("seed_nodes = "):
-        lines.append(f"seed_nodes = [{seed_nodes}]")
-        seed_replaced = True
-    else:
-        lines.append(line)
-if not seed_replaced:
-    lines.insert(3, f"seed_nodes = [{seed_nodes}]")
-pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n")
-PY
-}
-
 require_nonempty() {
   local label="$1"
   local response="$2"
@@ -148,13 +114,12 @@ TEMP_CONFIG="$TEMP_DIR/app-config.toml"
 trap 'rm -rf "${TEMP_DIR:-}" "${APP_ZIP:-}"' EXIT
 APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
-render_config "$TEMP_CONFIG"
+render_app_config "$CONFIG_FILE" "$TEMP_CONFIG" "${NODE_LIST[@]}"
 zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
 
 "$SCRIPT_DIR/undeploy.sh" $NODES
 
-# Wait until the app is no longer visible on all nodes, then add a buffer for
-# the internal registration table to be fully cleaned up before redeploying.
+# Wait until the app is no longer visible on all nodes before redeploying.
 for node in "${NODE_LIST[@]}"; do
   h="${node%%:*}"; p="${node##*:}"
   for _w in $(seq 1 20); do
@@ -165,59 +130,8 @@ for node in "${NODE_LIST[@]}"; do
     sleep 1
   done
 done
-sleep 5  # internal registration cleanup is async; status 404 ≠ fully de-registered
 
-# Deploy to non-entry nodes first, entry node last
-for node in "${NODE_LIST[@]}"; do
-  if [ "$node" = "$ENTRY_NODE" ]; then continue; fi
-  host="${node%%:*}"
-  port="${node##*:}"
-  _deployed=0
-  for _attempt in 1 2 3 4 5; do
-    response=$(curl -s --connect-timeout 10 --max-time 180 -w "\n%{http_code}" -X POST \
-      "http://${host}:${port}/api/v1/applications/deploy" \
-      ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-      -F "application_id=$APP_ID" \
-      -F "name=$APP_NAME" \
-      -F "version=1.0.0" \
-      -F "app_file=@$APP_ZIP" 2>&1) || true
-    http_code=$(echo "$response" | tail -n1)
-    body=$(echo "$response" | sed '$d')
-    if [ "$http_code" = "200" ] && echo "$body" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-      _deployed=1; break
-    fi
-    echo "  Deploy attempt $_attempt to ${host}:${port} failed, retrying in 5s..."
-    sleep 5
-  done
-  if [ "$_deployed" -eq 0 ]; then
-    echo -e "${RED}Deploy to ${host}:${port} failed: $body${NC}"; exit 1
-  fi
-done
-
-# Deploy to entry node last
-_deployed=0
-for _attempt in 1 2 3 4 5; do
-  APP_ZIP="$(mktemp).zip"
-  rm -f "$APP_ZIP"
-  zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
-  response=$(curl -s --connect-timeout 10 --max-time 180 -w "\n%{http_code}" -X POST \
-    "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/applications/deploy" \
-    ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-    -F "application_id=$APP_ID" \
-    -F "name=$APP_NAME" \
-    -F "version=1.0.0" \
-    -F "app_file=@$APP_ZIP" 2>&1) || true
-  http_code=$(echo "$response" | tail -n1)
-  body=$(echo "$response" | sed '$d')
-  if [ "$http_code" = "200" ] && echo "$body" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-    _deployed=1; break
-  fi
-  echo "  Deploy attempt $_attempt to ${ENTRY_HOST}:${ENTRY_PORT} failed, retrying in 5s..."
-  sleep 5
-done
-if [ "$_deployed" -eq 0 ]; then
-  echo -e "${RED}Deploy to ${ENTRY_HOST}:${ENTRY_PORT} failed: $body${NC}"; exit 1
-fi
+deploy_app_to_nodes "$APP_ID" "$APP_NAME" "$APP_ZIP" "${NODE_LIST[@]}" || exit 1
 echo -e "${GREEN}Deployed to all nodes${NC}"
 
 if [ "${#NODE_LIST[@]}" -gt 1 ]; then
@@ -316,7 +230,7 @@ if ! echo "$SCALING_RESPONSE" | grep -q '"status":"ok"'; then
 fi
 
 RUN_RESPONSE="$SCALING_RESPONSE" python3 - <<'SCALING_PY'
-import json, os
+import json, os, sys
 raw = json.loads(os.environ["RUN_RESPONSE"])
 r = raw.get("payload", raw)
 if isinstance(r, str):
@@ -488,38 +402,9 @@ echo -e "${GREEN}Step 5 passed${NC}"
 #  Step 6: Application Metrics
 # ═══════════════════════════════════════════════════════════════════════════════
 
-echo -e "\n${BOLD}Step 6: Application metrics check${NC}"
+echo -e "\n${BOLD}Step 6: Node metrics check${NC}"
 
-APP_STATUS=$(curl -s --max-time 10 \
-  "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/applications/${APP_ID}/status" \
-  ${AUTH_HEADER:+-H "$AUTH_HEADER"} 2>/dev/null || echo '{}')
-
-python3 - "$APP_STATUS" <<'STATUS_PY'
-import json
-import sys
-
-raw = sys.argv[1]
-try:
-    r = json.loads(raw)
-except Exception:
-    print("WARNING: could not parse application status")
-    sys.exit(0)
-
-print(f"  Application: {r.get('application_id', 'unknown')}")
-print(f"  Status:      {r.get('status', 'unknown')}")
-metrics = r.get("metrics", {})
-if metrics:
-    msg_count = metrics.get("message_count", 0)
-    counters = metrics.get("counter_metrics", {})
-    latencies = metrics.get("latency_totals_ms", {})
-    print(f"  Messages:    {msg_count}")
-    if counters:
-        for k, v in sorted(counters.items())[:10]:
-            print(f"    {k}: {v}")
-    if latencies:
-        for k, v in sorted(latencies.items())[:10]:
-            print(f"    {k}: {v}ms")
-STATUS_PY
+assert_node_metrics "$ENTRY_HOST" "$ENTRY_PORT" || exit 1
 
 echo -e "${GREEN}Step 6 passed${NC}"
 

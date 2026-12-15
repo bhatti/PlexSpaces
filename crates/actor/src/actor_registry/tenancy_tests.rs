@@ -314,6 +314,31 @@ async fn unregistering_a_namespace_leaves_other_tenants_registrations() {
     assert!(f.manager.is_virtual(&ctx("tenant-b"), &counter_id()).await);
 }
 
+/// An actor activated on demand from a type-level definition has an inventory slot but no
+/// instance metadata; the undeploy of its namespace must still free the slot, and only for the
+/// tenant that undeploys.
+#[tokio::test]
+async fn unregistering_a_namespace_frees_inventory_slots_of_that_tenant_only() {
+    let f = fixture().await;
+    for tenant in ["tenant-a", "tenant-b"] {
+        f.registry
+            .register_virtual_actor_index(&ctx(tenant), counter_id(), "counter".to_string())
+            .await
+            .unwrap();
+    }
+
+    f.manager.unregister_namespace("tenant-a", NS).await;
+
+    let remaining: Vec<String> = f
+        .registry
+        .registered_actor_entries()
+        .await
+        .into_iter()
+        .map(|(tenant, _, _)| tenant)
+        .collect();
+    assert_eq!(remaining, vec!["tenant-b".to_string()]);
+}
+
 /// Registers `counter_id()` for `tenant` with a config, type index entry, parent and facets.
 async fn populate(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
     let scope = ctx(tenant);

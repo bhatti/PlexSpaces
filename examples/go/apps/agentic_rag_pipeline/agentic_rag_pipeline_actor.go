@@ -975,6 +975,8 @@ func extractBool(v any, key string) bool {
 		return b
 	case float64:
 		return b != 0
+	case int64:
+		return b != 0
 	}
 	return false
 }
@@ -984,8 +986,11 @@ func extractFloat(v any, key string) float64 {
 	if !ok {
 		return 0
 	}
-	if f, ok := m[key].(float64); ok {
+	switch f := m[key].(type) {
+	case float64:
 		return f
+	case int64:
+		return float64(f)
 	}
 	return 0
 }
@@ -1032,6 +1037,8 @@ func intVal(m map[string]any, key string, def int) int {
 		return int(v)
 	case int:
 		return v
+	case int64:
+		return int(v)
 	case string:
 		if parsed, err := strconv.Atoi(v); err == nil {
 			return parsed

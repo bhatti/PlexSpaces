@@ -74,7 +74,10 @@ var orderStatuses = []string{"pending", "processing", "shipped", "delivered", "c
 var categories = []string{"electronics", "clothing", "food", "books", "tools", "home"}
 var warehouses = []string{"us-east-1", "us-west-2", "eu-west-1", "ap-south-1"}
 
-func generateWALEvents(count int, seed int64) []WALEvent {
+// generateWALEvents makes count events whose LSNs start at first. A caller that needs many
+// events asks for one batch at a time: a guest instance has a fixed memory limit, and holding
+// every event of a large run (each is a few maps) at once exhausts it after a few runs.
+func generateWALEvents(first, count int, seed int64) []WALEvent {
 	events := make([]WALEvent, 0, count)
 	rng := seed
 	baseLSN := int64(1000000)
@@ -93,7 +96,7 @@ func generateWALEvents(count int, seed int64) []WALEvent {
 			op = "DELETE"
 		}
 
-		lsn := baseLSN + int64(i)
+		lsn := baseLSN + int64(first+i)
 		eventID := fmt.Sprintf("evt-%d-%d", lsn, rng%10000)
 		rng = (rng*1103515245 + 12345) & 0x7FFFFFFF
 
@@ -417,7 +420,7 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 	}
 	coordCreate := pxHost.NowMs() - coordStart
 
-	events := generateWALEvents(eventCount, int64(pxHost.NowMs()%100000))
+	seed := int64(pxHost.NowMs() % 100000)
 
 	var totalComputeMs, totalCoordMs int64
 	totalCoordMs = int64(coordCreate)
@@ -427,15 +430,15 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 	opCounts := map[string]int{}
 	sinkTotals := SinkStats{}
 
-	for i := 0; i < len(events); i += batchSize {
+	for i := 0; i < eventCount; i += batchSize {
 		end := i + batchSize
-		if end > len(events) {
-			end = len(events)
+		if end > eventCount {
+			end = eventCount
 		}
-		batch := events[i:end]
+		batch := generateWALEvents(i, end-i, seed+int64(i))
 
 		batchPayload := map[string]interface{}{
-			"op": "process_batch", "events": batch,
+			"op": "process_batch", "events": walEventsToWire(batch),
 		}
 		sgStart := pxHost.NowMs()
 		sgResult, sgErr := pxHost.ScatterGather(plexspaces.ScatterGatherRequest{
@@ -451,7 +454,7 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 		}
 
 		for _, resp := range sgResult.ShardResponses {
-			result := unwrapPayload(resp)
+			result := plexspaces.ShardResponseBody(resp)
 			if _, hasErr := result["error"]; hasErr {
 				errorCount++
 				continue
@@ -520,7 +523,11 @@ func (l *LeaderActor) OnRunScalingBenchmark(payload map[string]interface{}) map[
 	benchmarkRounds := intVal(payload["benchmark_rounds"], 2)
 
 	var results []map[string]interface{}
-	var baselineWall int64
+	// Speedup and efficiency are relative to the first shard count of a series. A guest instance
+	// lives for one message and has a fixed memory limit, so a caller runs a long series one
+	// shard count per message and hands the first row back as baseline_wall_ms/baseline_shards.
+	baselineWall := int64(intVal(payload["baseline_wall_ms"], 0))
+	baselineShards := intVal(payload["baseline_shards"], 0)
 
 	for _, sc := range shardCounts {
 		for w := 0; w < warmupRounds; w++ {
@@ -547,12 +554,13 @@ func (l *LeaderActor) OnRunScalingBenchmark(payload map[string]interface{}) map[
 		}
 		if baselineWall == 0 {
 			baselineWall = aw
+			baselineShards = sc
 		}
 		speedup := 1.0
 		if aw > 0 {
 			speedup = float64(baselineWall) / float64(aw)
 		}
-		eff := speedup / (float64(sc) / float64(shardCounts[0])) * 100
+		eff := speedup / (float64(sc) / float64(baselineShards)) * 100
 		gran := 0.0
 		if aco > 0 {
 			gran = math.Round(float64(ac)/float64(aco)*10) / 10
@@ -786,18 +794,34 @@ func marshal(v interface{}) string {
 	return string(b)
 }
 
-func unwrapPayload(resp map[string]interface{}) map[string]interface{} {
-	if r, ok := resp["result"].(map[string]interface{}); ok {
-		return r
-	}
-	return resp
-}
-
 func strVal(v interface{}) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
 	return ""
+}
+
+// walEventsToWire turns events into the JSON shape the workers read. The WASM SafeMarshal
+// writes a slice of structs as null, so a batch sent as []WALEvent reached every worker empty.
+func walEventsToWire(events []WALEvent) []any {
+	out := make([]any, 0, len(events))
+	for _, e := range events {
+		m := map[string]any{
+			"event_id":  e.EventID,
+			"lsn":       e.LSN,
+			"table":     e.Table,
+			"operation": e.Operation,
+			"timestamp": e.Timestamp,
+		}
+		if e.Before != nil {
+			m["before"] = e.Before
+		}
+		if e.After != nil {
+			m["after"] = e.After
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 func walEventFromMap(m map[string]interface{}) WALEvent {

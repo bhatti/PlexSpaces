@@ -246,9 +246,10 @@ impl ActorRegistry {
         Ok(())
     }
 
-    /// Drops the inventory entries (and type index entries) of virtual actors whose metadata was
-    /// removed (an application undeploy), freeing their slots of the actor cap. An actor that
-    /// still has a live sender is skipped.
+    /// Drops the inventory entries (and type index entries) of the given actors of an undeployed
+    /// application namespace, freeing their slots of the actor cap. These are virtual actors
+    /// with instance metadata and those activated on demand from a type-level definition. An
+    /// actor that still has a live sender is skipped.
     pub(crate) async fn forget_virtual_entries(&self, tenant_id: &str, actor_ids: &[ActorId]) {
         let mut forgotten = Vec::new();
         {
@@ -262,8 +263,13 @@ impl ActorRegistry {
                 }
             }
         }
-        for key in forgotten {
-            self.deindex_actor_type(&key, None).await;
+        // The type index entry leaves under the index lock, and only while the inventory still
+        // lacks the actor: a registration of the same id that came in after the removal above
+        // has put its inventory entry first and its index entry after, and keeps both.
+        let mut index = self.actor_type_index.write().await;
+        let inventory = self.registered_actor_entries.read().await;
+        for key in forgotten.iter().filter(|key| !inventory.contains(key)) {
+            remove_from_type_index(&mut index, key, None);
         }
     }
 
@@ -355,16 +361,7 @@ impl ActorRegistry {
     /// (falling back to the type in its id).
     async fn deindex_actor_type(&self, key: &ScopedActorKey, registered_type: Option<String>) {
         let mut index = self.actor_type_index.write().await;
-        let id_type = key.actor_id.actor_type().to_string();
-        for actor_type in registered_type.into_iter().chain(std::iter::once(id_type)) {
-            let index_key = (key.tenant_id.clone(), key.namespace.clone(), actor_type);
-            if let Some(actor_ids) = index.get_mut(&index_key) {
-                actor_ids.swap_remove(&key.actor_id);
-                if actor_ids.is_empty() {
-                    index.remove(&index_key);
-                }
-            }
-        }
+        remove_from_type_index(&mut index, key, registered_type);
     }
 
     /// Detaches the actor from its parent's children list. Its own children stay listed until
@@ -388,4 +385,23 @@ impl ActorRegistry {
 /// duplicated across codegen units).
 pub(super) fn same_sender(a: &Arc<dyn MessageSender>, b: &Arc<dyn MessageSender>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+/// Removes `key` from its list of the type index, under the type it was registered with (and the
+/// type in its id).
+fn remove_from_type_index(
+    index: &mut std::collections::HashMap<(String, String, String), indexmap::IndexSet<ActorId>>,
+    key: &ScopedActorKey,
+    registered_type: Option<String>,
+) {
+    let id_type = key.actor_id.actor_type().to_string();
+    for actor_type in registered_type.into_iter().chain(std::iter::once(id_type)) {
+        let index_key = (key.tenant_id.clone(), key.namespace.clone(), actor_type);
+        if let Some(actor_ids) = index.get_mut(&index_key) {
+            actor_ids.swap_remove(&key.actor_id);
+            if actor_ids.is_empty() {
+                index.remove(&index_key);
+            }
+        }
+    }
 }

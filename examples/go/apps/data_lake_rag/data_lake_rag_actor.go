@@ -1073,6 +1073,8 @@ func anyToFloat(value any, fallback float64) float64 {
 		return v
 	case int:
 		return float64(v)
+	case int64:
+		return float64(v)
 	case json.Number:
 		if parsed, err := v.Float64(); err == nil {
 			return parsed

@@ -35,7 +35,8 @@ impl ActorRegistry {
     /// one: a replacement under the same id is never touched), unregisters it from the object
     /// registry, then notifies monitors and links ([`Self::handle_actor_termination`]). The
     /// unregistration comes first, so a monitor that restarts the actor on DOWN finds the id free.
-    /// Idempotent: a second run finds no monitors or links to notify.
+    /// Also drops a virtual actor from the manager's eviction tracking. Idempotent: a second run
+    /// finds no monitors or links to notify.
     pub(crate) async fn teardown_actor(
         &self,
         scope: &RequestContext,
@@ -51,6 +52,12 @@ impl ActorRegistry {
                 );
             }
             return;
+        }
+        // A virtual actor that stopped on its own (its owner stopped it, it crashed, its app was
+        // undeployed) is no longer an eviction candidate; the explicit stop untracks too, this
+        // covers every other cause. A no-op for an actor the manager does not track.
+        if let Some(manager) = self.virtual_manager() {
+            manager.remove_from_active_tracking(scope, actor_id).await;
         }
         self.unregister_from_object_registry(scope, actor_id).await;
         self.handle_actor_termination(scope, actor_id, reason).await;
@@ -220,8 +227,6 @@ impl ActorRegistry {
 
         // Propagate to each linked actor
         for linked_id in &linked_actors {
-            let exit_message = create_exit_message(actor_id.to_string(), &reason_str);
-
             if tracing::enabled!(tracing::Level::DEBUG) {
                 tracing::debug!(
                     from = %actor_id,
@@ -238,7 +243,18 @@ impl ActorRegistry {
                 ctx.tenant_id().to_string(),
                 linked_id.namespace().to_string(),
             );
-            if let Err(e) = self.tell(&exit_ctx, linked_id, exit_message).await {
+            let delivered = if linked_id.is_on_node(&self.local_node_id) {
+                let exit_message = create_exit_message(actor_id.to_string(), &reason_str);
+                self.tell_framework(&exit_ctx, linked_id, exit_message).await
+            } else {
+                // Cross-node: the peer-only call, which the other node checks against its
+                // recorded link.
+                let svc = self.actor_service.read().await.clone();
+                svc.notify_actor_down(&exit_ctx, linked_id.as_ref(), actor_id.as_ref(), &reason_str, "", true)
+                    .await
+                    .map_err(|e| Self::remote_hop_error(linked_id, e.to_string()))
+            };
+            if let Err(e) = delivered {
                 tracing::warn!(
                     from = %actor_id,
                     to = %linked_id,
@@ -280,21 +296,24 @@ impl ActorRegistry {
     /// Sends the `__DOWN__` message to one monitoring actor, locally or through the actor
     /// service. Delivery failure is logged: the monitored actor is already gone.
     async fn deliver_down(&self, actor_id: &ActorId, monitor_link: &MonitorLink, reason_str: &str) {
-        let down_msg = create_down_message(actor_id, &monitor_link.monitor_ref, reason_str);
         let monitoring_id = &monitor_link.monitoring_actor_id;
 
         let delivery_result = if monitoring_id.is_on_node(&self.local_node_id) {
+            let down_msg = create_down_message(actor_id, &monitor_link.monitor_ref, reason_str);
             self.dispatch_local_message(&monitor_link.monitoring_context, monitoring_id, down_msg)
                 .await
         } else {
+            // Cross-node: the peer-only call, answered once per monitor this node recorded.
             let svc = self.actor_service.read().await.clone();
-            svc.send(
+            svc.notify_actor_down(
                 &monitor_link.monitoring_context,
                 monitoring_id.as_ref(),
-                down_msg,
+                actor_id.as_ref(),
+                reason_str,
+                &monitor_link.monitor_ref,
+                false,
             )
             .await
-            .map(|_| ())
             .map_err(|e| ActorRegistryError::SendFailed(e.to_string()))
         };
         if let Err(e) = delivery_result {

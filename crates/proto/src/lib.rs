@@ -163,6 +163,18 @@ pub mod pool {
     }
 }
 
+pub mod events {
+    pub mod v1 {
+        include!("generated/plexspaces/events/v1/plexspaces.events.v1.rs");
+    }
+}
+
+pub mod tasks {
+    pub mod v1 {
+        include!("generated/plexspaces/tasks/v1/plexspaces.tasks.v1.rs");
+    }
+}
+
 pub mod workflow {
     pub mod v1 {
         include!("generated/plexspaces/workflow/v1/plexspaces.workflow.v1.rs");
@@ -255,6 +267,7 @@ pub mod v1 {
     pub use super::channel::v1 as channel;
     pub use super::circuitbreaker::prv as circuitbreaker;
     pub use super::common::v1 as common;
+    pub use super::events::v1 as events;
     pub use super::facets::v1 as facets;
     pub use super::journaling::v1 as journaling;
     pub use super::keyvalue::v1 as keyvalue;
@@ -266,6 +279,7 @@ pub mod v1 {
     pub use super::security::v1 as security;
     pub use super::storage::v1 as storage;
     pub use super::supervision::v1 as supervision;
+    pub use super::tasks::v1 as tasks;
     pub use super::timer::v1 as timer;
     pub use super::tuplespace::v1 as tuplespace;
     pub use super::wasm::v1 as wasm;

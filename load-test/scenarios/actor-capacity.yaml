@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Spawn actors until the memory limit; reports bytes per actor
+kind: actor-capacity
+actor: regular,virtual
+mem_limit_mb: 2048

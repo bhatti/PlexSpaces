@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost_types::Timestamp;
 
@@ -35,7 +35,7 @@ use plexspaces_proto::node::v1::{NodeRegistration, PingResponse};
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 
 use super::config::{
-    NodeRegistryRuntimeConfig, DEFAULT_ACTIVE_NODE_WINDOW, DEFAULT_CACHE_TTL_SECONDS, MAX_PROBE_AGE,
+    NodeRegistryRuntimeConfig, DEFAULT_ACTIVE_NODE_WINDOW, DEFAULT_CACHE_TTL_SECONDS,
     SWIM_NODE_TYPE_KEY, SWIM_NODE_TYPE_THIN,
 };
 use super::registry::NodeRegistry;
@@ -186,6 +186,64 @@ use super::swim::{NodeState, SwimMember};
             .unwrap()
             .expect("address lookup should resolve canonical loopback alias");
         assert_eq!(result.node_id, "node-loopback");
+    }
+
+    #[tokio::test]
+    async fn a_seed_is_a_probe_target_and_never_a_listed_or_found_node() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+
+        // The same address, written two ways and connected twice: one target.
+        registry.track_seed_target("_unknown_a", "http://localhost:8117").await;
+        registry.track_seed_target("_unknown_b", "localhost:8117").await;
+
+        let targets = registry.swim.active_members().await;
+        assert_eq!(targets.len(), 1, "one probe target per canonical address: {targets:?}");
+        let (nodes, _) = registry.list_nodes(&ctx, None, 100, "").await.unwrap();
+        assert!(nodes.is_empty(), "a seed is not a node: {nodes:?}");
+        for target in ["_unknown_a", "http://localhost:8117", "localhost:8117"] {
+            assert!(
+                registry.lookup_node(&ctx, target).await.unwrap().is_none(),
+                "a seed is not found by {target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_connects_of_one_seed_leave_one_probe_target() {
+        let registry = create_test_node_registry().await;
+
+        let (first, second) = tokio::join!(
+            registry.swim.add_probe_target(SwimMember::new("_unknown_a".to_string(), "localhost:8119".to_string())),
+            registry.swim.add_probe_target(SwimMember::new("_unknown_b".to_string(), "http://127.0.0.1:8119".to_string())),
+        );
+
+        assert!(first ^ second, "exactly one call adds the target: {first} {second}");
+        assert_eq!(registry.swim.active_members().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_node_that_answers_a_seed_replaces_its_probe_target() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+        registry.track_seed_target("_unknown_a", "http://localhost:8118").await;
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-real".to_string(),
+                    node_address: "http://localhost:8118".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (nodes, _) = registry.list_nodes(&ctx, None, 100, "").await.unwrap();
+        assert_eq!(nodes.len(), 1, "{nodes:?}");
+        assert_eq!(nodes[0].node_id, "node-real");
+        assert!(registry.swim.get_member("_unknown_a").await.is_none(), "the target is gone");
     }
 
     #[tokio::test]
@@ -371,6 +429,97 @@ use super::swim::{NodeState, SwimMember};
 
         let result = registry.lookup_node(&ctx, "node-2").await.unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_node_has_left_and_is_not_probed() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-2".to_string(),
+                    node_address: "http://localhost:8002".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(registry.swim().due_probe_targets().await.iter().any(|m| m.node_id == "node-2"));
+
+        registry.unregister_node(&ctx, "node-2").await.unwrap();
+
+        let member = registry.swim().get_member("node-2").await.unwrap();
+        assert_eq!(member.state, NodeState::Left);
+        assert!(registry.swim().due_probe_targets().await.is_empty());
+    }
+
+    #[test]
+    fn gossip_stays_on_unless_the_config_turns_it_off() {
+        let block = plexspaces_proto::node::v1::NodeRegistryConfig::default();
+        assert!(NodeRegistry::config_from_proto(Some(&block)).gossip_enabled);
+        let off = plexspaces_proto::node::v1::NodeRegistryConfig { gossip_enabled: Some(false), ..Default::default() };
+        assert!(!NodeRegistry::config_from_proto(Some(&off)).gossip_enabled);
+    }
+
+    #[tokio::test]
+    async fn registering_an_unregistered_node_again_makes_it_probe_able() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        let registration = NodeRegistration {
+            node_id: "node-2".to_string(),
+            node_address: "http://localhost:8002".to_string(),
+            ..Default::default()
+        };
+        registry.register_node(&ctx, registration.clone()).await.unwrap();
+        registry.unregister_node(&ctx, "node-2").await.unwrap();
+
+        registry.register_node(&ctx, registration).await.unwrap();
+
+        let member = registry.swim().get_member("node-2").await.unwrap();
+        assert_eq!(member.state, NodeState::Alive);
+        assert!(registry.swim().due_probe_targets().await.iter().any(|m| m.node_id == "node-2"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_another_node_than_the_probed_one_is_an_error() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx = RequestContext::system_admin();
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-2".to_string(),
+                    node_address: "http://localhost:8002".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let target = registry.swim.get_member("node-2").await.unwrap();
+
+        let result = NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-9".to_string(),
+                cluster_name: "cluster-a".to_string(),
+                node_address: "http://localhost:9009".to_string(),
+                request_id: ulid::Ulid::new().to_string(),
+                ..Default::default()
+            },
+            "cluster-a",
+        )
+        .await;
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("node-9") && message.contains("node-2"), "{message}");
     }
 
     #[tokio::test]
@@ -630,7 +779,7 @@ use super::swim::{NodeState, SwimMember};
     }
 
     #[tokio::test]
-    async fn test_list_nodes_prefers_concrete_node_id_over_unknown_loopback_alias() {
+    async fn test_list_nodes_lists_one_node_for_a_loopback_alias_of_one_address() {
         let registry = create_test_node_registry_with_db().await;
         let ctx =
             RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
@@ -644,7 +793,7 @@ use super::swim::{NodeState, SwimMember};
 
         for (object_id, address) in [
             (
-                "_unknown_loopback".to_string(),
+                "db-node-alias".to_string(),
                 "http://localhost:8114".to_string(),
             ),
             (
@@ -680,8 +829,7 @@ use super::swim::{NodeState, SwimMember};
             .list_nodes(&ctx, Some("heat"), 100, "")
             .await
             .unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].node_id, "db-node-concrete");
+        assert_eq!(nodes.len(), 1, "one canonical address is one node: {nodes:?}");
     }
 
     #[tokio::test]
@@ -746,12 +894,112 @@ use super::swim::{NodeState, SwimMember};
         assert!(!nodes.iter().any(|node| node.node_id == "swim-only-node"));
     }
 
-    #[test]
-    fn test_should_probe_member_skips_old_heartbeat() {
-        let mut member = SwimMember::new("node-1".to_string(), "http://localhost:8001".to_string());
-        member.last_probe_success = Some(Instant::now() - (MAX_PROBE_AGE + Duration::from_secs(1)));
+    /// A registry that publishes to a real bus, plus streams of its reachability events.
+    async fn registry_with_bus() -> (
+        NodeRegistry,
+        futures::stream::BoxStream<'static, plexspaces_proto::events::v1::NodeReachableEvent>,
+        futures::stream::BoxStream<'static, plexspaces_proto::events::v1::NodeUnreachableEvent>,
+    ) {
+        let registry = create_test_node_registry().await;
+        let bus = Arc::new(plexspaces_common::event_bus::EventBus::new(Arc::new(
+            plexspaces_channel::ChannelServiceImpl::new(),
+        )));
+        let reachable = bus.subscribe_system().await.unwrap();
+        let unreachable = bus.subscribe_system().await.unwrap();
+        registry
+            .swim
+            .set_reachability(plexspaces_common::reachability::ReachabilitySink::spawn(bus));
+        (registry, reachable, unreachable)
+    }
 
-        assert!(!NodeRegistry::should_probe_member(&member));
+    async fn answer_probe(registry: &NodeRegistry, node_id: &str) {
+        let target = SwimMember::new(node_id.to_string(), "http://localhost:8200".to_string());
+        NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: node_id.to_string(),
+                cluster_name: "cluster-a".to_string(),
+                node_address: "http://localhost:8200".to_string(),
+                request_id: ulid::Ulid::new().to_string(),
+                ..Default::default()
+            },
+            "cluster-a",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_probe_answer_from_an_unknown_peer_publishes_one_swim_probe_event() {
+        use futures::StreamExt;
+        let (registry, mut reachable, _unreachable) = registry_with_bus().await;
+        answer_probe(&registry, "peer-1").await;
+
+        let event = reachable.next().await.unwrap();
+        assert_eq!(event.node_id, "peer-1");
+        assert_eq!(
+            event.source,
+            plexspaces_proto::events::v1::NodeReachableSource::NodeReachableSourceSwimProbe as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_probes_of_a_live_peer_publish_nothing_more() {
+        use futures::StreamExt;
+        let (registry, mut reachable, _unreachable) = registry_with_bus().await;
+        answer_probe(&registry, "peer-a").await;
+        answer_probe(&registry, "peer-a").await;
+        answer_probe(&registry, "peer-b").await;
+
+        assert_eq!(reachable.next().await.unwrap().node_id, "peer-a");
+        assert_eq!(
+            reachable.next().await.unwrap().node_id,
+            "peer-b",
+            "the second probe of peer-a published nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn gossip_alone_publishes_nothing() {
+        use futures::StreamExt;
+        let (registry, mut reachable, _unreachable) = registry_with_bus().await;
+        registry.swim.process_alive("gossiped", 1, "http://localhost:8300").await;
+        answer_probe(&registry, "probed").await;
+
+        assert_eq!(
+            reachable.next().await.unwrap().node_id,
+            "probed",
+            "learning of a node by gossip is not a reachability event"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_death_publishes_unreachable_once_and_a_probe_after_it_publishes_reachable_again() {
+        use futures::StreamExt;
+        let (registry, mut reachable, mut unreachable) = registry_with_bus().await;
+        answer_probe(&registry, "peer-d").await;
+        registry.swim.declare_dead("peer-d").await;
+        registry.swim.declare_dead("peer-d").await; // already dead: no second event
+        registry.swim.declare_dead("unknown-peer").await; // unknown member: nothing
+        answer_probe(&registry, "peer-d").await; // a probe answered after the death
+        answer_probe(&registry, "sentinel").await;
+        registry.swim.declare_dead("sentinel").await;
+
+        assert_eq!(reachable.next().await.unwrap().node_id, "peer-d");
+        assert_eq!(reachable.next().await.unwrap().node_id, "peer-d", "reachable again after death");
+        assert_eq!(reachable.next().await.unwrap().node_id, "sentinel");
+        assert_eq!(unreachable.next().await.unwrap().node_id, "peer-d");
+        assert_eq!(
+            unreachable.next().await.unwrap().node_id,
+            "sentinel",
+            "peer-d's repeated and unknown deaths published nothing"
+        );
     }
 
     #[tokio::test]
@@ -875,6 +1123,360 @@ use super::swim::{NodeState, SwimMember};
             .unwrap()
             .unwrap();
         assert_eq!(object_registration.last_heartbeat, Some(heartbeat));
+    }
+
+    #[tokio::test]
+    async fn a_later_probe_answer_refreshes_the_heartbeat_and_keeps_the_registered_capabilities() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx = RequestContext::system_admin();
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-4".to_string(),
+                    node_address: "http://localhost:8004".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let answer = |seconds: i64| PingResponse {
+            node_id: "node-4".to_string(),
+            cluster_name: "cluster-a".to_string(),
+            node_address: "http://localhost:8004".to_string(),
+            last_heartbeat: Some(Timestamp { seconds, nanos: 0 }),
+            request_id: ulid::Ulid::new().to_string(),
+            ..Default::default()
+        };
+        let reconcile = |response: PingResponse| {
+            let registry = &registry;
+            async move {
+                let target = registry.swim.get_member("node-4").await.unwrap();
+                NodeRegistry::reconcile_ping_response(
+                    &registry.cache,
+                    &registry.swim,
+                    &registry.object_registry,
+                    &registry.clock,
+                    &registry.service_locator,
+                    registry.config.cache_ttl,
+                    &target,
+                    &response,
+                    "cluster-a",
+                )
+                .await
+                .unwrap();
+            }
+        };
+        reconcile(answer(1_700_000_000)).await;
+
+        // The row gains a capability that the probe does not know (a registration set it).
+        let cluster_ctx = RequestContext::new_without_auth(String::new(), "cluster-a".to_string())
+            .with_admin(true);
+        let mut row = registry
+            .object_registry
+            .lookup_full(&cluster_ctx, ObjectType::ObjectTypeNode, "node-4")
+            .await
+            .unwrap()
+            .unwrap();
+        row.metadata.get_or_insert_with(Default::default).labels.insert("gpu".into(), "yes".into());
+        registry.object_registry.register(&cluster_ctx, row).await.unwrap();
+
+        reconcile(answer(1_700_000_010)).await;
+
+        let row = registry
+            .object_registry
+            .lookup_full(&cluster_ctx, ObjectType::ObjectTypeNode, "node-4")
+            .await
+            .unwrap()
+            .unwrap();
+        // Stamped by this node's clock when the answer arrived, not the peer's report.
+        assert!(row.last_heartbeat.unwrap().seconds > 1_700_000_010);
+        let labels = row.metadata.unwrap().labels;
+        assert_eq!(labels.get("gpu").map(String::as_str), Some("yes"));
+        assert_eq!(labels.get("cluster").map(String::as_str), Some("cluster-a"));
+    }
+
+    #[tokio::test]
+    async fn a_protocol_round_probes_every_due_member_and_backs_off_the_ones_that_do_not_answer() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        for (id, port) in [("node-2", 8002), ("node-3", 8003)] {
+            registry
+                .register_node(
+                    &ctx,
+                    NodeRegistration {
+                        node_id: id.to_string(),
+                        node_address: format!("http://localhost:{port}"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(registry.swim().due_probe_targets().await.len(), 2);
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        NodeRegistry::protocol_round(
+            &registry.swim,
+            &registry.cache,
+            registry.config.cache_ttl,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            &registry.config.swim_config,
+            &shutdown_rx,
+        )
+        .await;
+
+        // This registry has no way to reach a peer, so both probes failed: each was counted and
+        // scheduled again, and neither is due at once.
+        for id in ["node-2", "node-3"] {
+            let member = registry.swim().get_member(id).await.unwrap();
+            assert_eq!(member.failed_probes, 1, "{id}");
+            assert_eq!(member.state, NodeState::Suspect, "{id}");
+        }
+        assert!(registry.swim().due_probe_targets().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_of_a_node_moves_its_swim_member_forward() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-2".to_string(),
+                    node_address: "http://localhost:8002".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let before = registry.swim().get_member("node-2").await.unwrap().last_probe_success;
+
+        registry.send_heartbeat(&ctx, "node-2", None).await.unwrap();
+
+        // The member is what answers a lookup once the cached registration has expired, and
+        // what a ping reports as the node's own heartbeat, so it must follow every heartbeat.
+        let after = registry.swim().get_member("node-2").await.unwrap().last_probe_success;
+        assert!(after.is_some() && after > before, "{before:?} -> {after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_does_not_undo_an_unregistration_but_revives_a_dead_member() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        for (id, port) in [("left", 8011), ("dead", 8012)] {
+            registry
+                .register_node(
+                    &ctx,
+                    NodeRegistration {
+                        node_id: id.to_string(),
+                        node_address: format!("http://localhost:{port}"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        registry.unregister_node(&ctx, "left").await.unwrap();
+        registry.swim().declare_dead("dead").await;
+        let changes = registry.swim().subscribe_changes();
+
+        registry.send_heartbeat(&ctx, "left", None).await.unwrap();
+        registry.send_heartbeat(&ctx, "dead", None).await.unwrap();
+
+        assert_eq!(registry.swim().get_member("left").await.unwrap().state, NodeState::Left);
+        assert_eq!(registry.swim().get_member("dead").await.unwrap().state, NodeState::Alive);
+        assert!(changes.has_changed().unwrap(), "the revival wakes subscribers");
+    }
+
+    #[tokio::test]
+    async fn a_registration_under_a_new_address_is_probed_at_that_address() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        let registration = |address: &str| NodeRegistration {
+            node_id: "node-2".to_string(),
+            node_address: address.to_string(),
+            ..Default::default()
+        };
+        registry.register_node(&ctx, registration("http://localhost:8002")).await.unwrap();
+
+        registry.register_node(&ctx, registration("http://localhost:9002")).await.unwrap();
+
+        let member = registry.swim().get_member("node-2").await.unwrap();
+        assert!(member.address.contains("9002"), "{}", member.address);
+    }
+
+    #[tokio::test]
+    async fn a_probe_answer_keeps_the_capabilities_a_node_registered_with() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx = RequestContext::system_admin();
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-4".to_string(),
+                    node_address: "http://localhost:8004".to_string(),
+                    capabilities: [("gpu".to_string(), "yes".to_string())].into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let target = registry.swim.get_member("node-4").await.unwrap();
+
+        let applied = NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-4".to_string(),
+                cluster_name: "cluster-a".to_string(),
+                node_address: "http://localhost:8004".to_string(),
+                request_id: ulid::Ulid::new().to_string(),
+                ..Default::default()
+            },
+            "cluster-a",
+        )
+        .await
+        .unwrap();
+
+        assert!(applied);
+        let cached = registry.lookup_node(&ctx, "node-4").await.unwrap().unwrap();
+        assert_eq!(cached.capabilities.get("gpu").map(String::as_str), Some("yes"));
+        let member = registry.swim().get_member("node-4").await.unwrap();
+        assert_eq!(member.metadata.get("gpu").map(String::as_str), Some("yes"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_probe_that_was_in_flight_when_the_node_left_is_dropped() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx = RequestContext::system_admin();
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-4".to_string(),
+                    node_address: "http://localhost:8004".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut target = registry.swim.get_member("node-4").await.unwrap();
+        // The probe started a moment before the node was unregistered.
+        target.state_changed_at = std::time::Instant::now() - Duration::from_secs(1);
+        registry.unregister_node(&ctx, "node-4").await.unwrap();
+
+        let applied = NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-4".to_string(),
+                cluster_name: "cluster-a".to_string(),
+                node_address: "http://localhost:8004".to_string(),
+                request_id: ulid::Ulid::new().to_string(),
+                ..Default::default()
+            },
+            "cluster-a",
+        )
+        .await
+        .unwrap();
+
+        assert!(!applied);
+        assert_eq!(registry.swim().get_member("node-4").await.unwrap().state, NodeState::Left);
+        assert!(registry.cache.read().await.get("node-4").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_row_written_for_a_peer_that_left_meanwhile_is_removed_again() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx = RequestContext::system_admin();
+        let registration = NodeRegistration {
+            node_id: "node-4".to_string(),
+            node_address: "http://localhost:8004".to_string(),
+            ..Default::default()
+        };
+        registry.register_node(&ctx, registration.clone()).await.unwrap();
+        // The peer is unregistered between the check before the persist and the write itself:
+        // its member is Left and its row is gone, then the probe's first write lands.
+        registry.unregister_node(&ctx, "node-4").await.unwrap();
+
+        NodeRegistry::persist_reconciled_peer(
+            &registry.swim,
+            &registry.object_registry,
+            registry.clock.as_ref(),
+            &registry.service_locator,
+            &registration,
+            "cluster-a",
+        )
+        .await
+        .unwrap();
+
+        let cluster_ctx = RequestContext::new_without_auth(String::new(), "cluster-a".to_string())
+            .with_admin(true);
+        assert!(registry
+            .object_registry
+            .lookup_full(&cluster_ctx, ObjectType::ObjectTypeNode, "node-4")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn the_probe_loop_ends_when_stopped_and_a_restart_starts_exactly_one_new_loop() {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let mut config = NodeRegistryRuntimeConfig::default();
+        config.gossip_enabled = true;
+        config.swim_config.protocol_period = Duration::from_millis(10);
+        let registry = NodeRegistry::new(
+            Arc::new(ObjectRegistryImpl::new(object_repo)),
+            "test-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        );
+        let take_loop = || registry.gossip_loop.lock().unwrap().take();
+
+        registry.start_gossip_protocol();
+        assert!(registry.is_gossip_running());
+        // A second start while it runs neither replaces nor duplicates the loop.
+        let first_shutdown = registry.gossip_loop.lock().unwrap().as_ref().unwrap().shutdown.clone();
+        registry.start_gossip_protocol();
+        assert!(registry.gossip_loop.lock().unwrap().as_ref().unwrap().shutdown.same_channel(&first_shutdown));
+
+        // Stop and start again at once: the first loop ends for good even though a loop runs
+        // again (its receiver is dropped only when it exits), and the new one runs.
+        registry.stop_gossip_protocol().await;
+        assert!(!registry.is_gossip_running());
+        // Stop waits for the loop: its receiver is already gone when it returns.
+        assert!(first_shutdown.is_closed(), "the loop had not ended when stop returned");
+        registry.start_gossip_protocol();
+        assert!(registry.is_gossip_running());
+        tokio::time::timeout(Duration::from_secs(10), first_shutdown.closed())
+            .await
+            .expect("the stopped loop ends");
+        let second = take_loop().expect("the restarted loop runs");
+        assert!(!second.task.is_finished());
+        assert!(!second.shutdown.same_channel(&first_shutdown));
+        second.shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), second.task).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1221,7 +1823,7 @@ use super::swim::{NodeState, SwimMember};
 
         let proto_config = ProtoNodeRegistryConfig {
             cache_ttl_seconds: 120,
-            gossip_enabled: true,
+            gossip_enabled: Some(true),
             swim: Some(ProtoSwimConfig {
                 protocol_period_ms: 2000,
                 probe_timeout_ms: 1000,
@@ -1232,6 +1834,8 @@ use super::swim::{NodeState, SwimMember};
                 dead_node_reap_seconds: 600,
                 max_piggyback_updates: 20,
                 broadcast_limit: 10,
+                probe_interval_ms: 8000,
+                probe_backoff_max_ms: 120000,
             }),
             use_shared_db: true,
             db_sync_interval_seconds: 60,
@@ -1283,6 +1887,8 @@ use super::swim::{NodeState, SwimMember};
         );
         assert_eq!(config.swim_config.max_piggyback_updates, 20);
         assert_eq!(config.swim_config.broadcast_limit, 10);
+        assert_eq!(config.swim_config.probe_interval, Duration::from_millis(8000));
+        assert_eq!(config.swim_config.probe_backoff_max, Duration::from_secs(120));
 
         // DB config
         assert!(config.use_shared_db);
@@ -1300,7 +1906,7 @@ use super::swim::{NodeState, SwimMember};
         // Only set some fields - others should use defaults
         let proto_config = ProtoNodeRegistryConfig {
             cache_ttl_seconds: 30,
-            gossip_enabled: false,
+            gossip_enabled: Some(false),
             ..Default::default()
         };
 
@@ -1330,6 +1936,8 @@ use super::swim::{NodeState, SwimMember};
             dead_node_reap_seconds: 120,
             max_piggyback_updates: 5,
             broadcast_limit: 3,
+            probe_interval_ms: 2500,
+            probe_backoff_max_ms: 30000,
         };
 
         let config = NodeRegistry::swim_config_from_proto(&proto);
@@ -1343,6 +1951,15 @@ use super::swim::{NodeState, SwimMember};
         assert_eq!(config.dead_node_reap_timeout, Duration::from_secs(120));
         assert_eq!(config.max_piggyback_updates, 5);
         assert_eq!(config.broadcast_limit, 3);
+        assert_eq!(config.probe_interval, Duration::from_millis(2500));
+        assert_eq!(config.probe_backoff_max, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn unset_probe_schedule_fields_keep_the_defaults() {
+        let config = NodeRegistry::swim_config_from_proto(&Default::default());
+        assert_eq!(config.probe_interval, Duration::from_secs(5));
+        assert_eq!(config.probe_backoff_max, Duration::from_secs(60));
     }
 
     #[test]
@@ -1376,7 +1993,7 @@ use super::swim::{NodeState, SwimMember};
             grpc_address: "http://localhost:8000".to_string(),
             node_registry: Some(ProtoNodeRegistryConfig {
                 cache_ttl_seconds: 90,
-                gossip_enabled: true,
+                gossip_enabled: Some(true),
                 swim: Some(ProtoSwimConfig {
                     protocol_period_ms: 1500,
                     indirect_ping_nodes: 4,

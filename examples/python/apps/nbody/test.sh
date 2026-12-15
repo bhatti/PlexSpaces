@@ -69,6 +69,7 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 trap 'rm -f "${APP_ZIP:-}"' EXIT
 APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
+zip -j "$APP_ZIP" "$WASM_FILE" >/dev/null
 HTTP_CHECK=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$HTTP_PORT/" 2>/dev/null) || HTTP_CHECK="000"
 
 if [ "$HTTP_CHECK" = "000" ]; then
@@ -93,7 +94,8 @@ for i in $(seq 0 $((BODY_COUNT - 1))); do
     APP_NAME="${BODY_NAMES[$i]}"
     
     # Clean up any existing deployment
-"$SCRIPT_DIR/undeploy.sh" "$HTTP_PORT"
+    curl -s -X DELETE "http://localhost:$HTTP_PORT/api/v1/applications/$APP_ID" \
+        ${AUTH_HEADER:+-H "$AUTH_HEADER"} >/dev/null 2>&1 || true
     sleep 1
     
     # Deploy via HTTP multipart (3 attempts)
@@ -104,7 +106,6 @@ for i in $(seq 0 $((BODY_COUNT - 1))); do
           -F "application_id=$APP_ID" \
           -F "name=$APP_ID" \
           -F "version=1.0.0" \
-          (cd "$(dirname "$WASM_FILE")" && zip -j "$APP_ZIP" "$WASM_FILE" 2>/dev/null) || zip -j "$APP_ZIP" "$WASM_FILE"
           -F "app_file=@$APP_ZIP" 2>&1) || DEPLOY_OUT=""
       _hc=$(echo "$DEPLOY_OUT" | tail -n1)
       RESPONSE=$(echo "$DEPLOY_OUT" | sed '$d')
@@ -117,7 +118,8 @@ for i in $(seq 0 $((BODY_COUNT - 1))); do
         echo -e "  ${GREEN}✓${NC} Deployed $APP_ID ($APP_NAME)"
         DEPLOYED=$((DEPLOYED + 1))
     else
-        echo -e "  ${YELLOW}⚠${NC} Deploy $APP_ID: $RESPONSE"
+        echo -e "  ${RED}Deploy $APP_ID failed: $RESPONSE${NC}"
+        exit 1
     fi
 done
 echo ""
@@ -137,7 +139,8 @@ send_post() {
     if echo "$RESPONSE" | grep -q '"success":true'; then
         echo -e "  ${GREEN}✓${NC} $desc"
     else
-        echo -e "  ${YELLOW}⚠${NC} $desc: $RESPONSE"
+        echo -e "  ${RED}FAIL${NC} $desc: $RESPONSE"
+        exit 1
     fi
 }
 
@@ -174,20 +177,14 @@ if [ $DEPLOYED -gt 0 ]; then
     done
     echo ""
     
-    echo "Step 6: Get final states (via GET)"
+    echo "Step 6: Get final states"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     
     for i in $(seq 0 $((DEPLOYED - 1))); do
         APP_ID="nbody-body-$i"
         BODY_NAME="${BODY_NAMES[$i]}"
         
-        RESPONSE=$(curl -s --max-time 10 -X GET "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$APP_ID?msg_type=get_state" 2>/dev/null) || RESPONSE=""
-        
-        if echo "$RESPONSE" | grep -q '"success":true'; then
-            echo -e "  ${GREEN}✓${NC} $BODY_NAME state retrieved"
-        else
-            echo -e "  ${YELLOW}⚠${NC} $BODY_NAME: $RESPONSE"
-        fi
+        send_post "$APP_ID" "$APP_ID" "$BODY_NAME state retrieved" '{"msg_type":"get_state","payload":{}}'
     done
     echo ""
 else

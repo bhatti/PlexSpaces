@@ -95,6 +95,120 @@ async fn tell_reliable_sets_receiver_id_on_fallback() {
     assert_eq!(received[0].receiver_id, actor_id.to_string());
 }
 
+/// Records enqueues as `(destination, receiver_id)`; fails every call when `fail` is set.
+struct RecordingOutbox {
+    enqueued: std::sync::Mutex<Vec<(String, String)>>,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl plexspaces_common::outbox_service::OutboxService for RecordingOutbox {
+    async fn enqueue(
+        &self,
+        _ctx: &RequestContext,
+        destination_node_id: &str,
+        message: Message,
+    ) -> Result<String, plexspaces_common::outbox_service::OutboxServiceError> {
+        if self.fail {
+            return Err(plexspaces_common::outbox_service::OutboxServiceError::Disabled);
+        }
+        self.enqueued
+            .lock()
+            .unwrap()
+            .push((destination_node_id.to_string(), message.receiver_id));
+        Ok("id".to_string())
+    }
+
+    async fn expedite(&self, _node: &str) -> Result<u64, plexspaces_common::outbox_service::OutboxServiceError> {
+        Ok(0)
+    }
+
+    async fn status(
+        &self,
+        _ctx: &RequestContext,
+    ) -> Result<plexspaces_proto::outbox::v1::OutboxStatus, plexspaces_common::outbox_service::OutboxServiceError> {
+        Ok(Default::default())
+    }
+
+    async fn shutdown(&self, _timeout: std::time::Duration) {}
+}
+
+#[tokio::test]
+async fn tell_reliable_via_service_enqueues_for_the_actors_node_on_failure() {
+    let registry = test_registry().await;
+    let actor_id = ActorId::new("ghost", "GenServer", "test-ns", "node-b").unwrap();
+    let outbox = RecordingOutbox { enqueued: Default::default(), fail: false };
+
+    let direct = registry
+        .tell_reliable_via_service(&test_ctx(), &actor_id, test_message(), &outbox)
+        .await
+        .unwrap();
+
+    assert!(!direct, "stored in the outbox, not delivered directly");
+    assert_eq!(
+        *outbox.enqueued.lock().unwrap(),
+        [("node-b".to_string(), actor_id.to_string())],
+        "destination is the actor's node; receiver id is filled in"
+    );
+}
+
+#[tokio::test]
+async fn tell_reliable_via_service_fails_when_the_outbox_refuses() {
+    let registry = test_registry().await;
+    let actor_id = ActorId::new("ghost", "GenServer", "test-ns", "node-b").unwrap();
+    let outbox = RecordingOutbox { enqueued: Default::default(), fail: true };
+
+    let err = registry
+        .tell_reliable_via_service(&test_ctx(), &actor_id, test_message(), &outbox)
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("outbox fallback also failed"), "{err}");
+}
+
+#[tokio::test]
+async fn tell_reliable_via_service_does_not_queue_a_permanent_failure() {
+    let registry = test_registry().await;
+    let actor_id = worker_id("ghost", "test-ns");
+    let outbox = RecordingOutbox { enqueued: Default::default(), fail: false };
+
+    let err = registry
+        .tell_reliable_via_service(&test_ctx(), &actor_id, test_message(), &outbox)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ActorRegistryError::ActorNotFound(_)), "{err}");
+    assert!(outbox.enqueued.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tell_refuses_control_messages_from_callers() {
+    let registry = test_registry().await;
+    let mut message = test_message();
+    message.message_type = "__EXIT__".to_string();
+
+    let err = registry
+        .tell(&test_ctx(), &worker_id("w", "test-ns"), message)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ActorRegistryError::InvalidOperation(_)), "{err}");
+}
+
+#[tokio::test]
+async fn ask_refuses_control_messages_from_callers() {
+    let registry = test_registry().await;
+    let mut message = test_message();
+    message.message_type = "__PING__".to_string();
+
+    let err = registry
+        .ask(&test_ctx(), &worker_id("w", "test-ns"), message, std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ActorRegistryError::InvalidOperation(_)), "{err}");
+}
+
 fn worker_id(name: &str, ns: &str) -> ActorId {
     ActorId::new(name, "worker", ns, "test-node").unwrap()
 }

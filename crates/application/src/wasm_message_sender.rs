@@ -153,6 +153,45 @@ impl ActorServiceMessageSender {
         dialable_node_address(address)
     }
 
+    /// The registry, the sender's scope, the resolved target and the message of a tell, shared
+    /// by the direct and the durable send so both carry the same message.
+    async fn prepare_tell(
+        &self,
+        from: &str,
+        to: &str,
+        message_type: &str,
+        message: &[u8],
+        idempotency_key: &str,
+        conflict_resolution: i32,
+    ) -> Result<
+        (
+            Arc<plexspaces_actor::ActorRegistry>,
+            plexspaces_actor::RequestContext,
+            plexspaces_actor::ActorId,
+            Message,
+        ),
+        String,
+    > {
+        let registry = self
+            .service_locator
+            .actor_registry()
+            .await
+            .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
+        let ctx = self.request_context_from_sender_actor(from)?;
+        let to_id = registry.resolve_actor_id(&ctx, to).await?;
+        let msg = Message {
+            id: ulid::Ulid::new().to_string(),
+            payload: message.to_vec(),
+            sender_id: from.to_string(),
+            receiver_id: to_id.to_string(),
+            message_type: message_type.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+            conflict_resolution,
+            ..Default::default()
+        };
+        Ok((registry, ctx, to_id, msg))
+    }
+
     /// Request scope of a WASM caller: the application's tenant and the namespace of the
     /// calling actor (taken from its canonical id). Used so monitor registration stores a real
     /// [`plexspaces_actor::RequestContext`] for cross-node `__DOWN__` routing.
@@ -172,6 +211,22 @@ impl ActorServiceMessageSender {
             sender_id.namespace().to_string(),
             &self.grant.allowed_namespaces,
         ))
+    }
+
+    /// The node's task service and the deployed-code scope of the calling actor.
+    async fn task_service_for(
+        &self,
+        from: &str,
+    ) -> Result<
+        (Arc<dyn plexspaces_common::task_service::BackgroundTaskService>, plexspaces_actor::RequestContext),
+        String,
+    > {
+        let tasks = self
+            .service_locator
+            .get_task_service()
+            .await
+            .ok_or_else(|| plexspaces_wasm_runtime::host_functions::TASKS_UNAVAILABLE.to_string())?;
+        Ok((tasks, self.request_context_from_sender_actor(from)?))
     }
 
     /// Every registered node, mapped to the error text of a failed listing.
@@ -391,28 +446,74 @@ impl GuestMessageSender for ActorServiceMessageSender {
         idempotency_key: &str,
         conflict_resolution: i32,
     ) -> Result<(), String> {
-        use plexspaces_actor::ActorRegistry;
-
         trace!(from = %from, to = %to, message_type = %message_type, idempotency_key = %idempotency_key, "WASM send_message_ex (tell with meta)");
 
-        let registry: Arc<ActorRegistry> = self
+        let (registry, ctx, to_id, msg) = self
+            .prepare_tell(from, to, message_type, message, idempotency_key, conflict_resolution)
+            .await?;
+        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure_text)
+    }
+
+    async fn send_message_durable(
+        &self,
+        from: &str,
+        to: &str,
+        message_type: &str,
+        message: &[u8],
+        idempotency_key: &str,
+        conflict_resolution: i32,
+    ) -> Result<(), String> {
+        let outbox = self
             .service_locator
-            .actor_registry()
+            .get_outbox_service()
             .await
-            .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
-        let ctx = self.request_context_from_sender_actor(from)?;
-        let to_id = registry.resolve_actor_id(&ctx, to).await?;
-        let msg = Message {
-            id: ulid::Ulid::new().to_string(),
-            payload: message.to_vec(),
-            sender_id: from.to_string(),
-            receiver_id: to_id.to_string(),
-            message_type: message_type.to_string(),
+            .ok_or_else(|| plexspaces_wasm_runtime::host_functions::OUTBOX_UNAVAILABLE.to_string())?;
+        let (_, ctx, to_id, msg) = self
+            .prepare_tell(from, to, message_type, message, idempotency_key, conflict_resolution)
+            .await?;
+        // The direct path checks this before it delivers; queueing must not widen it.
+        plexspaces_actor::ActorRegistry::authorize_target_namespace(&ctx, &to_id)
+            .map_err(tell_failure_text)?;
+        outbox
+            .enqueue(&ctx, to_id.node_id(), msg)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn task_submit(
+        &self,
+        from: &str,
+        queue: &str,
+        method: &str,
+        payload: &[u8],
+        idempotency_key: &str,
+        delay_ms: u64,
+    ) -> Result<String, String> {
+        let (tasks, ctx) = self.task_service_for(from).await?;
+        let spec = plexspaces_proto::tasks::v1::TaskSpec {
+            queue_name: queue.to_string(),
+            method: method.to_string(),
+            payload: payload.to_vec(),
             idempotency_key: idempotency_key.to_string(),
-            conflict_resolution,
+            initial_delay: (delay_ms > 0).then(|| prost_types::Duration {
+                seconds: (delay_ms / 1000) as i64,
+                nanos: ((delay_ms % 1000) * 1_000_000) as i32,
+            }),
             ..Default::default()
         };
-        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure_text)
+        tasks.submit(&ctx, spec).await.map_err(guest_task_error)
+    }
+
+    async fn task_get(&self, from: &str, task_id: &str) -> Result<Vec<u8>, String> {
+        let (tasks, ctx) = self.task_service_for(from).await?;
+        let record = tasks.get(&ctx, task_id).await.map_err(guest_task_error)?;
+        Ok(prost::Message::encode_to_vec(&record))
+    }
+
+    async fn task_cancel(&self, from: &str, task_id: &str) -> Result<(), String> {
+        let (tasks, ctx) = self.task_service_for(from).await?;
+        tasks.cancel(&ctx, task_id).await.map(|_| ()).map_err(guest_task_error)
     }
 
     #[instrument(skip(self, payload), fields(from = %from, to = %to, msg_type = %message_type))]
@@ -859,6 +960,19 @@ impl GuestMessageSender for ActorServiceMessageSender {
     }
 }
 
+/// The text a guest sees for a task error: backend and store detail (driver messages, paths)
+/// stays in the node's logs.
+fn guest_task_error(error: plexspaces_common::task_service::TaskServiceError) -> String {
+    use plexspaces_common::task_service::TaskServiceError as E;
+    match error {
+        E::Backend(detail) | E::StoreUnavailable(detail) => {
+            tracing::warn!(error = %detail, "guest task call failed");
+            "background tasks are temporarily unavailable".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ActorServiceMessageSender;
@@ -1062,7 +1176,7 @@ mod tests {
             Ok(())
         }
         fn start_gossip_protocol(&self) {}
-        fn stop_gossip_protocol(&self) {}
+        async fn stop_gossip_protocol(&self) {}
         fn is_gossip_running(&self) -> bool {
             false
         }

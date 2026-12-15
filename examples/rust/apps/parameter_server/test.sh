@@ -74,7 +74,7 @@ grpc_seed_nodes() {
     local _h="${_n%%:*}"
     local _p="${_n##*:}"
     [ -n "$result" ] && result="${result}, "
-    result="${result}\"http://${_h}:${_p}\""
+    result="${result}\"${_h}:${_p}\""
   done
   printf '%s' "$result"
 }

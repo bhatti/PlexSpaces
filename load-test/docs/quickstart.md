@@ -25,71 +25,49 @@ To force a rebuild of a specific artifact: `rm target/release/perf_actor` then `
 ## Step 1 — Smoke test (30 seconds, verify nothing is broken)
 
 ```bash
-bash load-test/k6/run.sh \
-  --start-server --no-auth \
-  --mode all --lang all \
-  --duration 30s --vus 10
+bash load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth
+bash load-test/k6/run.sh --list-scenarios     # every scenario and what it measures
 ```
 
-`--start-server` handles everything per language: wipes `~/plexspaces` state, starts a fresh server, warms up actors, runs k6, then stops. Each of the 5 languages runs sequentially in full isolation. At 30s / 10 VUs the whole smoke run completes in a few minutes.
+Every run is one scenario (`load-test/scenarios/<name>.yaml`) on one language; both flags are required. `--start-server` builds and starts the servers the language needs (rust-embedded needs only its own actor server; WASM languages also start the main server), warms up actors, runs k6, then stops them. Repeat the command with `--lang go`, `--lang python`, ... for the other languages.
 
-**Pass criteria**: 0% errors across all 5 languages.
+**Pass criteria**: 0% errors.
 
 ---
 
 ## Step 2 — Establish a baseline
 
-Run each language sequentially, fully isolated (fresh server + clean DB per language):
+One scenario per language, each with a fresh server and clean DB:
 
 ```bash
-bash load-test/k6/run.sh \
-  --start-server --no-auth \
-  --mode all --lang all \
-  --duration 2m --vus 100
+bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario tell-regular --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario actor-kinds --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario framework --no-auth
+bash load-test/k6/run.sh --lang go --scenario ask-regular --start-server --no-auth
 ```
 
-Output lands in `load-test-data/<run-id>/lang-<name>/` — one subdirectory per language with its own server log, metrics CSV, snapshots, and k6 output.
+Output lands in `load-test-data/<run-id>/lang-<name>/` (server log, metrics CSV, snapshots, k6 output) with `report.html` (the dashboard) and `report.md` next to it.
 
-To run a single language:
-```bash
-bash load-test/k6/run.sh --start-server --no-auth --mode all --lang rust-embedded --duration 2m --vus 100
-bash load-test/k6/run.sh --start-server --no-auth --mode all --lang go --duration 2m --vus 100
-```
-
-Valid `--lang` values: `rust-embedded`, `rust-wasm`, `go`, `typescript`, `python`, `all`.  
-There is no `--lang rust` shorthand.
+Valid `--lang` values: `rust-embedded`, `rust-wasm`, `go`, `typescript`, `python`. There is no
+`--lang all` and no `--lang rust` shorthand.
 
 ---
 
 ## Step 3 — Analyze the run
 
+`run.sh` prints the report at the end and saves it as `load-test-data/<run-id>/report.md`
+(`report.txt` is the same text). To print it again:
+
 ```bash
-# Analyze the latest run
-bash load-test/reports/analyze.sh
-
-# Or specify a run
-bash load-test/reports/analyze.sh load-test-data/20260728-143000
+python3 -I load-test/reports/report.py load-test-data/<run-id>
 ```
 
-Prints a per-language section for each language that ran, then a cross-language comparison table:
-
-```
-┌─ rust-embedded ──────────────────────────────────────────
-│  k6 kv_http_rust-embedded  p50=0ms  p95=1ms  RPS=1133892  Errors=0.00%
-│  RSS(embedded): min=19MB max=20MB delta=1MB  CPU peak=31%
-│  Server log: 0 errors  0 warnings
-└──────────────────────────────────────────────────────────
-
-╔═══════════════════════════ Language Comparison ══════════╗
-║  rust-embedded  kv_http  p95=1ms   RPS=1133892  (baseline)    ║
-║  rust-wasm      kv_http  p95=7ms   RPS=78363    7.0x slower   ║
-║  go             kv_http  p95=11ms  RPS=47006    11.0x slower  ║
-║  typescript     kv_http  p95=25ms  RPS=20846    25.0x slower  ║
-║  python         kv_http  p95=45ms  RPS=11107    45.0x slower  ║
-╚══════════════════════════════════════════════════════════╝
-```
-
-No Python, no jq required — only `awk`, `sed`, `python3`.
+The report has: latency percentiles of a request, how much of an `ask` is computation (the
+handler) versus coordination (the framework), RSS and CPU footprint with CPU time per request,
+and the in-process framework tables (bytes per actor, tell/ask, idempotency, outbox) when the
+scenario includes them. To compare languages, run the same scenario once per language and put
+the reports side by side.
 
 ---
 
@@ -120,12 +98,11 @@ Start with rust-embedded — it isolates framework overhead from WASM cost:
 ```bash
 bash load-test/k6/run.sh \
   --start-server --no-auth \
-  --mode echo --lang rust-embedded \
-  --scale-levels --duration 5m \
+  --lang rust-embedded --scenario ask-1000 \
   --profile --profile-interval 60
 ```
 
-Runs at 100 → 500 → 1000 → 5000 → 10000 VUs, 5 min each. Stops if the memory watchdog fires (default 4 GB). Flamegraphs captured every 60s.
+Runs 1000 VUs for the scenario's duration (copy `ask-1000.yaml` and raise `vus` to find the ceiling). Stops if the memory watchdog fires (default 4 GB). Flamegraphs captured every 60s.
 
 **Open the flamegraph**:
 ```bash
@@ -144,11 +121,8 @@ Wide horizontal bars = hot code paths. Look for: unexpected allocators, lock con
 
 ```bash
 # After your fix:
-bash load-test/k6/run.sh \
-  --start-server --no-auth \
-  --mode all --lang all \
-  --duration 2m --vus 100
-# → new run-id e.g. 20260728-160000
+bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth
+# → new run-id e.g. 20260728-160000 (use the same scenario and language as the baseline)
 
 # Compare — regressions >10% flagged ⚠, improvements marked ✓
 bash load-test/reports/compare.sh \
@@ -172,7 +146,7 @@ Exits with code 1 if any regressions found (CI-friendly).
 | Observation | Interpretation | Where to dig |
 |-------------|---------------|-------------|
 | RSS grows linearly at constant VUs | Memory leak | `delta=` in metrics.csv; flamegraph allocations |
-| rust-wasm 7–10× slower than rust-embedded | wasmtime#8943 Store-per-message cold start | WASM reinstantiations in `analyze.sh` |
+| rust-wasm 7–10× slower than rust-embedded | wasmtime#8943 Store-per-message cold start | WASM reinstantiations in the server log and the dashboard's server metrics |
 | go/typescript 10–25× slower | Same cold start + language interpreter | Same |
 | python 40–50× slower | Componentize-py interpreter on top of WASM cold start | Same |
 | All WASM variants equally slow | WASM sandbox cost, not language | PendingAsks contention, mailbox depth |
@@ -214,7 +188,7 @@ watch -n 2 'ps aux | grep -E "perf_actor|plexspaces" | grep -v grep | \
 ## Iteration cycle at a glance
 
 ```
-make fix  →  run.sh --start-server --lang all  →  analyze.sh  →  compare.sh  →  flamegraph  →  repeat
+make fix  →  run.sh --lang L --scenario S  →  report.md  →  compare.sh  →  flamegraph  →  repeat
 ```
 
-Each iteration takes 2–10 minutes (5 languages × 2 min each). The scale ramp (`--scale-levels`) is for finding the ceiling once the baseline is clean.
+Each iteration takes 2–5 minutes. A high-VU scenario (`ask-1000`) is for finding the ceiling once the baseline is clean.

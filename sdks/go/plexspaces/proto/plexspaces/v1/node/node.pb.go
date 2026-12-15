@@ -331,38 +331,43 @@ func (MemberState) EnumDescriptor() ([]byte, []int) {
 // Node represents a runtime host for actors
 // Can be a simple process, Kubernetes pod, or Firecracker VM
 type Node struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	NodeType      NodeType               `protobuf:"varint,2,opt,name=node_type,json=nodeType,proto3,enum=plexspaces.node.v1.NodeType" json:"node_type,omitempty"`
-	Status        NodeStatus             `protobuf:"varint,3,opt,name=status,proto3,enum=plexspaces.node.v1.NodeStatus" json:"status,omitempty"`
-	Capabilities  *NodeCapabilities      `protobuf:"bytes,4,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
-	Metadata      *common.Metadata       `protobuf:"bytes,5,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	LastHeartbeat *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=last_heartbeat,json=lastHeartbeat,proto3" json:"last_heartbeat,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Dialable gRPC address (host:port) of the node.
+	//
+	// Cluster topology: the dashboard fills it only for system-scope callers and leaves it empty
+	// for tenant-scoped callers.
+	NodeAddress   string                 `protobuf:"bytes,2,opt,name=node_address,json=nodeAddress,proto3" json:"node_address,omitempty"`
+	NodeType      NodeType               `protobuf:"varint,3,opt,name=node_type,json=nodeType,proto3,enum=plexspaces.node.v1.NodeType" json:"node_type,omitempty"`
+	Status        NodeStatus             `protobuf:"varint,4,opt,name=status,proto3,enum=plexspaces.node.v1.NodeStatus" json:"status,omitempty"`
+	Capabilities  *NodeCapabilities      `protobuf:"bytes,5,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	Metadata      *common.Metadata       `protobuf:"bytes,6,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	LastHeartbeat *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=last_heartbeat,json=lastHeartbeat,proto3" json:"last_heartbeat,omitempty"`
 	// Current actors hosted on this node
-	ActorIds []string `protobuf:"bytes,20,rep,name=actor_ids,json=actorIds,proto3" json:"actor_ids,omitempty"`
+	ActorIds []string `protobuf:"bytes,9,rep,name=actor_ids,json=actorIds,proto3" json:"actor_ids,omitempty"`
 	// Resource metrics
-	Metrics *NodeMetrics `protobuf:"bytes,21,opt,name=metrics,proto3" json:"metrics,omitempty"`
+	Metrics *NodeMetrics `protobuf:"bytes,10,opt,name=metrics,proto3" json:"metrics,omitempty"`
 	// mTLS identity for node-to-node communication
 	//
 	// Used for service-to-service authentication.
 	// Nodes register their public certificate in object-registry.
-	MtlsIdentity *security.ServiceIdentity `protobuf:"bytes,22,opt,name=mtls_identity,json=mtlsIdentity,proto3" json:"mtls_identity,omitempty"`
+	MtlsIdentity *security.ServiceIdentity `protobuf:"bytes,11,opt,name=mtls_identity,json=mtlsIdentity,proto3" json:"mtls_identity,omitempty"`
 	// Public certificate (PEM format) for object-registry registration
 	//
 	// Other nodes can fetch this certificate for mTLS verification.
 	// Stored in object-registry for service discovery.
-	PublicCertificate []byte `protobuf:"bytes,23,opt,name=public_certificate,json=publicCertificate,proto3" json:"public_certificate,omitempty"`
+	PublicCertificate []byte `protobuf:"bytes,12,opt,name=public_certificate,json=publicCertificate,proto3" json:"public_certificate,omitempty"`
 	// Auto-generate certificates if not provided (for local dev/testing)
 	//
 	// Security: Only for local development. Production should use proper cert management.
-	AutoGenerateCerts bool `protobuf:"varint,24,opt,name=auto_generate_certs,json=autoGenerateCerts,proto3" json:"auto_generate_certs,omitempty"`
+	AutoGenerateCerts bool `protobuf:"varint,13,opt,name=auto_generate_certs,json=autoGenerateCerts,proto3" json:"auto_generate_certs,omitempty"`
 	// Cluster name for grouping nodes that share UDP/ZeroMQ channels
 	//
 	// Nodes with the same cluster_name can communicate via UDP multicast
 	// or ZeroMQ channels. Used for service discovery and channel configuration.
 	// If empty, node is not part of any cluster.
-	ClusterName   string `protobuf:"bytes,25,opt,name=cluster_name,json=clusterName,proto3" json:"cluster_name,omitempty"`
+	ClusterName   string `protobuf:"bytes,14,opt,name=cluster_name,json=clusterName,proto3" json:"cluster_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -400,6 +405,13 @@ func (*Node) Descriptor() ([]byte, []int) {
 func (x *Node) GetId() string {
 	if x != nil {
 		return x.Id
+	}
+	return ""
+}
+
+func (x *Node) GetNodeAddress() string {
+	if x != nil {
+		return x.NodeAddress
 	}
 	return ""
 }
@@ -4304,22 +4316,24 @@ var File_plexspaces_v1_node_node_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_node_node_proto_rawDesc = "" +
 	"\n" +
-	"\x1dplexspaces/v1/node/node.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a(plexspaces/v1/actors/actor_runtime.proto\x1a!plexspaces/v1/common/common.proto\x1a plexspaces/v1/node/release.proto\x1a%plexspaces/v1/security/security.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x85\x06\n" +
+	"\x1dplexspaces/v1/node/node.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a(plexspaces/v1/actors/actor_runtime.proto\x1a!plexspaces/v1/common/common.proto\x1a plexspaces/v1/node/release.proto\x1a%plexspaces/v1/security/security.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xa8\x06\n" +
 	"\x04Node\x12\x13\n" +
-	"\x02id\x18\x01 \x01(\tB\x03\xe0A\x02R\x02id\x12>\n" +
-	"\tnode_type\x18\x02 \x01(\x0e2\x1c.plexspaces.node.v1.NodeTypeB\x03\xe0A\x02R\bnodeType\x12;\n" +
-	"\x06status\x18\x03 \x01(\x0e2\x1e.plexspaces.node.v1.NodeStatusB\x03\xe0A\x03R\x06status\x12H\n" +
-	"\fcapabilities\x18\x04 \x01(\v2$.plexspaces.node.v1.NodeCapabilitiesR\fcapabilities\x12:\n" +
-	"\bmetadata\x18\x05 \x01(\v2\x1e.plexspaces.common.v1.MetadataR\bmetadata\x12>\n" +
+	"\x02id\x18\x01 \x01(\tB\x03\xe0A\x02R\x02id\x12!\n" +
+	"\fnode_address\x18\x02 \x01(\tR\vnodeAddress\x12>\n" +
+	"\tnode_type\x18\x03 \x01(\x0e2\x1c.plexspaces.node.v1.NodeTypeB\x03\xe0A\x02R\bnodeType\x12;\n" +
+	"\x06status\x18\x04 \x01(\x0e2\x1e.plexspaces.node.v1.NodeStatusB\x03\xe0A\x03R\x06status\x12H\n" +
+	"\fcapabilities\x18\x05 \x01(\v2$.plexspaces.node.v1.NodeCapabilitiesR\fcapabilities\x12:\n" +
+	"\bmetadata\x18\x06 \x01(\v2\x1e.plexspaces.common.v1.MetadataR\bmetadata\x12>\n" +
 	"\n" +
-	"created_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03R\tcreatedAt\x12F\n" +
-	"\x0elast_heartbeat\x18\a \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03R\rlastHeartbeat\x12\x1b\n" +
-	"\tactor_ids\x18\x14 \x03(\tR\bactorIds\x129\n" +
-	"\ametrics\x18\x15 \x01(\v2\x1f.plexspaces.node.v1.NodeMetricsR\ametrics\x12L\n" +
-	"\rmtls_identity\x18\x16 \x01(\v2'.plexspaces.security.v1.ServiceIdentityR\fmtlsIdentity\x12-\n" +
-	"\x12public_certificate\x18\x17 \x01(\fR\x11publicCertificate\x12.\n" +
-	"\x13auto_generate_certs\x18\x18 \x01(\bR\x11autoGenerateCerts\x12!\n" +
-	"\fcluster_name\x18\x19 \x01(\tR\vclusterName:5\x92A2\n" +
+	"created_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03R\tcreatedAt\x12F\n" +
+	"\x0elast_heartbeat\x18\b \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03R\rlastHeartbeat\x12\x1b\n" +
+	"\tactor_ids\x18\t \x03(\tR\bactorIds\x129\n" +
+	"\ametrics\x18\n" +
+	" \x01(\v2\x1f.plexspaces.node.v1.NodeMetricsR\ametrics\x12L\n" +
+	"\rmtls_identity\x18\v \x01(\v2'.plexspaces.security.v1.ServiceIdentityR\fmtlsIdentity\x12-\n" +
+	"\x12public_certificate\x18\f \x01(\fR\x11publicCertificate\x12.\n" +
+	"\x13auto_generate_certs\x18\r \x01(\bR\x11autoGenerateCerts\x12!\n" +
+	"\fcluster_name\x18\x0e \x01(\tR\vclusterName:5\x92A2\n" +
 	"0*\x04Node2\x17Runtime host for actors\xd2\x01\x02id\xd2\x01\tnode_type\"\xfe\x01\n" +
 	"\x10NodeCapabilities\x12\x1d\n" +
 	"\n" +

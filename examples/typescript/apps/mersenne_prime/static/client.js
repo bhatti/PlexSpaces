@@ -1,9 +1,14 @@
 "use strict";
 (() => {
+  var __defProp = Object.defineProperty;
+  var __export = (target, all) => {
+    for (var name in all)
+      __defProp(target, name, { get: all[name], enumerable: true });
+  };
+
   // wit-stub:plexspaces:actor/host-logging@0.1.0
-  var _noop = () => void 0;
-  var log = _noop;
-  var nowMs = _noop;
+  var log = () => void 0;
+  var nowMs = () => void 0;
 
   // ../../../../sdks/typescript/dist/decorators.js
   var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
@@ -22,8 +27,8 @@
     }
     return "";
   }
-  function encodeWitPayloadUtf8(text) {
-    return new TextEncoder().encode(text);
+  function encodeWitPayloadUtf8(text3) {
+    return new TextEncoder().encode(text3);
   }
 
   // ../../../../sdks/typescript/dist/actor.js
@@ -80,13 +85,15 @@
     out.set(b, a.length);
     return out;
   }
+  var WireFormatError = class extends Error {
+  };
   function readVarint(data, pos) {
     let x = 0n;
     let s = 0n;
     const orig = pos;
     for (let i = 0; i < 10; i++) {
       if (pos >= data.length)
-        throw new Error("varint buffer underflow");
+        throw new WireFormatError("varint buffer underflow");
       const b = data[pos];
       pos++;
       if (b < 128) {
@@ -95,7 +102,7 @@
       x |= BigInt(b & 127) << s;
       s += 7n;
     }
-    throw new Error("varint too long");
+    throw new WireFormatError("varint too long");
   }
   function skipField(data, pos, wireType) {
     switch (wireType) {
@@ -105,26 +112,25 @@
       }
       case 1:
         if (pos + 8 > data.length)
-          throw new Error("fixed64 underflow");
+          throw new WireFormatError("fixed64 underflow");
         return pos + 8;
       case 2: {
-        const { value: ln, n } = readVarint(data, pos);
-        return pos + n + Number(ln);
+        return readLengthDelimited(data, pos).nextPos;
       }
       case 5:
         if (pos + 4 > data.length)
-          throw new Error("fixed32 underflow");
+          throw new WireFormatError("fixed32 underflow");
         return pos + 4;
       default:
-        throw new Error(`unknown wire type ${wireType}`);
+        throw new WireFormatError(`unknown wire type ${wireType}`);
     }
   }
   function readLengthDelimited(data, pos) {
     const { value: ln, n } = readVarint(data, pos);
     const start = pos + n;
+    if (ln > BigInt(data.length - start))
+      throw new WireFormatError("length-delimited field truncated");
     const end = start + Number(ln);
-    if (end > data.length)
-      throw new Error("length-delimited field truncated");
     const copy = new Uint8Array(end - start);
     copy.set(data.subarray(start, end));
     return { slice: copy, nextPos: end };
@@ -190,15 +196,15 @@
   }
   function encodeWriteRequest(tuple) {
     const tupleBody = encodeTupleFields(tuple, false);
-    return appendLengthDelimited(new Uint8Array(0), 1, tupleBody);
+    return appendLengthDelimited(new Uint8Array(0), 2, tupleBody);
   }
   function encodeReadRequest(pattern, take, maxResults) {
     const templateBody = encodeTupleFields(pattern, true);
-    let out = appendLengthDelimited(new Uint8Array(0), 1, templateBody);
+    let out = appendLengthDelimited(new Uint8Array(0), 2, templateBody);
     if (take) {
-      out = concatBytes(out, new Uint8Array([32, 1]));
+      out = concatBytes(out, new Uint8Array([40, 1]));
     }
-    out = concatBytes(out, new Uint8Array([40]));
+    out = concatBytes(out, new Uint8Array([48]));
     out = appendVarint(out, maxResults >>> 0);
     return out;
   }
@@ -265,7 +271,7 @@
       pos += tn;
       const fn = Number(tag >> 3n);
       const wt = Number(tag & 7n);
-      if (fn === 1 && wt === 2) {
+      if (fn === 2 && wt === 2) {
         const { slice, nextPos } = readLengthDelimited(data, pos);
         pos = nextPos;
         tuples.push(parseTupleMsg(slice));
@@ -492,15 +498,15 @@
       buf = appendUint32(buf, 2, shardCount);
     const ps = partitionStrategyEnum(cfg.partition_strategy);
     if (ps !== 0)
-      buf = appendUint32(buf, 4, ps);
+      buf = appendUint32(buf, 3, ps);
     const rp = rebalancePolicyEnum(cfg.rebalance_policy);
     if (rp !== 0)
-      buf = appendUint32(buf, 5, rp);
+      buf = appendUint32(buf, 4, rp);
     const placement = cfg.placement;
     if (placement && typeof placement === "object") {
       const placementBytes = encodeNodePlacement(placement);
       if (placementBytes.length > 0) {
-        buf = appendLengthDelimited(buf, 6, placementBytes);
+        buf = appendLengthDelimited(buf, 5, placementBytes);
       }
     }
     return buf;
@@ -519,15 +525,18 @@
     return id;
   }
   function encodeMessage(query) {
+    const op = query["op"] || query["message_type"] || "call";
     let buf = new Uint8Array(0);
     buf = appendString(buf, 1, ulid());
-    buf = appendString(buf, 5, "call");
-    const payloadBytes = new Uint8Array(encW.encode(JSON.stringify(query)));
+    buf = appendString(buf, 5, op);
+    const payloadObj = { ...query, message_type: op };
+    const payloadBytes = new Uint8Array(encW.encode(JSON.stringify(payloadObj)));
     buf = appendBytes(buf, 6, payloadBytes);
     return buf;
   }
   function encodeCreateShardGroupRequest(req) {
     let buf = new Uint8Array(0);
+    buf = appendString(buf, 1, ulid());
     const cfgFields = {
       group_id: req.group_id,
       shard_count: req.shard_count,
@@ -536,13 +545,22 @@
       placement: req.placement
     };
     const cfgBytes = encodeDataParallelConfig(cfgFields);
-    buf = appendLengthDelimited(buf, 1, cfgBytes);
-    buf = appendString(buf, 2, req.actor_type ?? "");
+    buf = appendLengthDelimited(buf, 2, cfgBytes);
+    buf = appendString(buf, 3, req.actor_type ?? "");
     const initialState = req.initial_state;
     if (initialState !== void 0 && initialState !== null) {
       const stateBytes = new Uint8Array(encW.encode(JSON.stringify(initialState)));
       if (stateBytes.length > 0) {
-        buf = appendBytes(buf, 4, stateBytes);
+        buf = appendBytes(buf, 5, stateBytes);
+      }
+    }
+    const metadata = req.metadata;
+    if (metadata && typeof metadata === "object") {
+      for (const [k, v] of Object.entries(metadata)) {
+        let entry = new Uint8Array(0);
+        entry = appendString(entry, 1, k);
+        entry = appendString(entry, 2, String(v));
+        buf = appendLengthDelimited(buf, 6, entry);
       }
     }
     return buf;
@@ -563,24 +581,25 @@
   }
   function encodeScatterGatherRequest(req) {
     let buf = new Uint8Array(0);
-    buf = appendString(buf, 1, req.group_id ?? "");
+    buf = appendString(buf, 1, ulid());
+    buf = appendString(buf, 2, req.group_id ?? "");
     const query = req.query;
     if (query && typeof query === "object") {
       const msgBytes = encodeMessage(query);
-      buf = appendLengthDelimited(buf, 2, msgBytes);
+      buf = appendLengthDelimited(buf, 3, msgBytes);
     }
     const timeoutMs = Number(req.timeout_ms ?? 3e4);
     if (timeoutMs > 0) {
       const durBytes = encodeDurationMs(timeoutMs);
       if (durBytes.length > 0)
-        buf = appendLengthDelimited(buf, 3, durBytes);
+        buf = appendLengthDelimited(buf, 4, durBytes);
     }
     const agg = aggregationStrategyEnum(req.aggregation);
     if (agg !== 0)
-      buf = appendUint32(buf, 4, agg);
+      buf = appendUint32(buf, 5, agg);
     const minResponses = Number(req.min_responses ?? 0) >>> 0;
     if (minResponses > 0)
-      buf = appendUint32(buf, 5, minResponses);
+      buf = appendUint32(buf, 6, minResponses);
     return buf;
   }
   function decodeShardGroup(data) {
@@ -639,11 +658,11 @@
         const { value, nextPos } = readUint32(data, pos);
         pos = nextPos;
         result.shard_count = value;
-      } else if (fn === 4 && wt === 0) {
+      } else if (fn === 3 && wt === 0) {
         const { value, nextPos } = readUint32(data, pos);
         pos = nextPos;
         result.partition_strategy = value;
-      } else if (fn === 5 && wt === 0) {
+      } else if (fn === 4 && wt === 0) {
         const { value, nextPos } = readUint32(data, pos);
         pos = nextPos;
         result.rebalance_policy = value;
@@ -661,7 +680,7 @@
       pos += tn;
       const fn = Number(tag >> 3n);
       const wt = Number(tag & 7n);
-      if (fn === 1 && wt === 2) {
+      if (fn === 2 && wt === 2) {
         const { slice, nextPos } = readLengthDelimited(data, pos);
         pos = nextPos;
         group = decodeShardGroup(slice);
@@ -689,12 +708,43 @@
     }
     if (!payloadBytes || payloadBytes.length === 0)
       return {};
-    const text = enc.decode(payloadBytes);
+    const text3 = enc.decode(payloadBytes);
     try {
-      return JSON.parse(text);
+      return JSON.parse(text3);
     } catch {
-      return text;
+      return text3;
     }
+  }
+  function decodeScatterGatherStats(data) {
+    const result = {
+      shards_queried: 0,
+      shards_responded: 0,
+      shards_failed: 0,
+      max_latency_ms: 0
+    };
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 1 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.shards_queried = value;
+        pos = nextPos;
+      } else if (fn === 2 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.shards_responded = value;
+        pos = nextPos;
+      } else if (fn === 3 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.shards_failed = value;
+        pos = nextPos;
+      } else {
+        pos = skipField(data, pos, wt);
+      }
+    }
+    return result;
   }
   function decodeShardQueryResponse(data) {
     const result = {
@@ -710,23 +760,23 @@
       pos += tn;
       const fn = Number(tag >> 3n);
       const wt = Number(tag & 7n);
-      if (fn === 1 && wt === 0) {
+      if (fn === 2 && wt === 0) {
         const { value, nextPos } = readUint32(data, pos);
         pos = nextPos;
         result.shard_id = value;
-      } else if (fn === 2 && wt === 2) {
+      } else if (fn === 3 && wt === 2) {
         const { value, nextPos } = readString(data, pos);
         pos = nextPos;
         result.shard_actor_id = value;
-      } else if (fn === 3 && wt === 2) {
+      } else if (fn === 4 && wt === 2) {
         const { slice, nextPos } = readLengthDelimited(data, pos);
         pos = nextPos;
         result.payload = decodeMessagePayload(slice);
-      } else if (fn === 5 && wt === 0) {
+      } else if (fn === 6 && wt === 0) {
         const { value, nextPos } = readUint32(data, pos);
         pos = nextPos;
         result.success = value !== 0;
-      } else if (fn === 6 && wt === 2) {
+      } else if (fn === 7 && wt === 2) {
         const { value, nextPos } = readString(data, pos);
         pos = nextPos;
         result.error = value;
@@ -738,6 +788,30 @@
   }
   function decodeScatterGatherResponse(data) {
     const shardResponses = [];
+    let stats = null;
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 3 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        shardResponses.push(decodeShardQueryResponse(slice));
+      } else if (fn === 4 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        stats = decodeScatterGatherStats(slice);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
+    }
+    return { shard_responses: shardResponses, stats: stats ?? {} };
+  }
+  function decodeBroadcastLikeResponse(data) {
+    const shardResponses = [];
+    let stats = null;
     let pos = 0;
     while (pos < data.length) {
       const { value: tag, n: tn } = readVarint(data, pos);
@@ -748,11 +822,15 @@
         const { slice, nextPos } = readLengthDelimited(data, pos);
         pos = nextPos;
         shardResponses.push(decodeShardQueryResponse(slice));
+      } else if (fn === 3 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        stats = decodeScatterGatherStats(slice);
       } else {
         pos = skipField(data, pos, wt);
       }
     }
-    return { shard_responses: shardResponses };
+    return { shard_responses: shardResponses, stats: stats ?? {} };
   }
   function decodeUint64MapEntry(data) {
     let pos = 0;
@@ -786,6 +864,14 @@
     }
     return result;
   }
+  function keepPrefixOnTruncation(loop) {
+    try {
+      loop();
+    } catch (error) {
+      if (!(error instanceof WireFormatError))
+        throw error;
+    }
+  }
   function decodeApplicationMetrics(data) {
     const actorCountEntries = [];
     const counterMetricEntries = [];
@@ -793,52 +879,60 @@
     const latencyMaxEntries = [];
     const latencySamplesEntries = [];
     let pos = 0;
+    let supervisorCount = 0;
     let messageCount = 0;
     let errorCount = 0;
     let uptimeSeconds = 0;
-    while (pos < data.length) {
-      const { value: tag, n: tn } = readVarint(data, pos);
-      pos += tn;
-      const fn = Number(tag >> 3n);
-      const wt = Number(tag & 7n);
-      if (fn === 1 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        actorCountEntries.push(slice);
-      } else if (fn === 3 && wt === 0) {
-        const { value, nextPos } = readUint32(data, pos);
-        pos = nextPos;
-        uptimeSeconds = value;
-      } else if (fn === 4 && wt === 0) {
-        const { value: v, n: m } = readVarint(data, pos);
-        pos += m;
-        messageCount = Number(v);
-      } else if (fn === 5 && wt === 0) {
-        const { value: v, n: m } = readVarint(data, pos);
-        pos += m;
-        errorCount = Number(v);
-      } else if (fn === 6 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        counterMetricEntries.push(slice);
-      } else if (fn === 7 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        latencyTotalsEntries.push(slice);
-      } else if (fn === 8 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        latencyMaxEntries.push(slice);
-      } else if (fn === 9 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        latencySamplesEntries.push(slice);
-      } else {
-        pos = skipField(data, pos, wt);
+    keepPrefixOnTruncation(() => {
+      while (pos < data.length) {
+        const { value: tag, n: tn } = readVarint(data, pos);
+        pos += tn;
+        const fn = Number(tag >> 3n);
+        const wt = Number(tag & 7n);
+        if (fn === 1 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          actorCountEntries.push(slice);
+        } else if (fn === 2 && wt === 0) {
+          const { value, nextPos } = readUint32(data, pos);
+          pos = nextPos;
+          supervisorCount = value;
+        } else if (fn === 3 && wt === 0) {
+          const { value, nextPos } = readUint32(data, pos);
+          pos = nextPos;
+          uptimeSeconds = value;
+        } else if (fn === 4 && wt === 0) {
+          const { value: v, n: m } = readVarint(data, pos);
+          pos += m;
+          messageCount = Number(v);
+        } else if (fn === 5 && wt === 0) {
+          const { value: v, n: m } = readVarint(data, pos);
+          pos += m;
+          errorCount = Number(v);
+        } else if (fn === 6 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          counterMetricEntries.push(slice);
+        } else if (fn === 7 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          latencyTotalsEntries.push(slice);
+        } else if (fn === 8 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          latencyMaxEntries.push(slice);
+        } else if (fn === 9 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          latencySamplesEntries.push(slice);
+        } else {
+          pos = skipField(data, pos, wt);
+        }
       }
-    }
+    });
     return {
       actor_counts: decodeUint64Map(actorCountEntries),
+      supervisor_count: supervisorCount,
       uptime_seconds: uptimeSeconds,
       message_count: messageCount,
       error_count: errorCount,
@@ -848,34 +942,68 @@
       latency_samples: decodeUint64Map(latencySamplesEntries)
     };
   }
+  var APPLICATION_STATUS_NAMES = [
+    "APPLICATION_STATUS_UNSPECIFIED",
+    "APPLICATION_STATUS_LOADING",
+    "APPLICATION_STATUS_STARTING",
+    "APPLICATION_STATUS_RUNNING",
+    "APPLICATION_STATUS_STOPPING",
+    "APPLICATION_STATUS_STOPPED",
+    "APPLICATION_STATUS_FAILED"
+  ];
+  function applicationStatusName(value) {
+    return APPLICATION_STATUS_NAMES[value] ?? `APPLICATION_STATUS_${value}`;
+  }
   function decodeApplicationInfo(data) {
     const result = {
       application_id: "",
       name: "",
+      tenant_id: "",
+      version: "",
+      status: applicationStatusName(0),
+      namespace: "",
       metrics: null
     };
     let pos = 0;
-    while (pos < data.length) {
-      const { value: tag, n: tn } = readVarint(data, pos);
-      pos += tn;
-      const fn = Number(tag >> 3n);
-      const wt = Number(tag & 7n);
-      if (fn === 1 && wt === 2) {
-        const { value, nextPos } = readString(data, pos);
-        pos = nextPos;
-        result.application_id = value;
-      } else if (fn === 2 && wt === 2) {
-        const { value, nextPos } = readString(data, pos);
-        pos = nextPos;
-        result.name = value;
-      } else if (fn === 8 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        result.metrics = decodeApplicationMetrics(slice);
-      } else {
-        pos = skipField(data, pos, wt);
+    keepPrefixOnTruncation(() => {
+      while (pos < data.length) {
+        const { value: tag, n: tn } = readVarint(data, pos);
+        pos += tn;
+        const fn = Number(tag >> 3n);
+        const wt = Number(tag & 7n);
+        if (fn === 1 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.application_id = value;
+        } else if (fn === 2 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.name = value;
+        } else if (fn === 3 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.tenant_id = value;
+        } else if (fn === 4 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.version = value;
+        } else if (fn === 5 && wt === 0) {
+          const { value, nextPos } = readUint32(data, pos);
+          pos = nextPos;
+          result.status = applicationStatusName(value);
+        } else if (fn === 8 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.namespace = value;
+        } else if (fn === 7 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          result.metrics = decodeApplicationMetrics(slice);
+        } else {
+          pos = skipField(data, pos, wt);
+        }
       }
-    }
+    });
     return result;
   }
   function decodeGetApplicationStatusResponse(data) {
@@ -886,31 +1014,33 @@
       error: null
     };
     let pos = 0;
-    while (pos < data.length) {
-      const { value: tag, n: tn } = readVarint(data, pos);
-      pos += tn;
-      const fn = Number(tag >> 3n);
-      const wt = Number(tag & 7n);
-      if (fn === 1 && wt === 2) {
-        const { slice, nextPos } = readLengthDelimited(data, pos);
-        pos = nextPos;
-        result.application = decodeApplicationInfo(slice);
-      } else if (fn === 3 && wt === 2) {
-        const { value, nextPos } = readString(data, pos);
-        pos = nextPos;
-        result.error = value;
-      } else if (fn === 4 && wt === 2) {
-        const { value, nextPos } = readString(data, pos);
-        pos = nextPos;
-        result.node_id = value;
-      } else if (fn === 5 && wt === 2) {
-        const { value, nextPos } = readString(data, pos);
-        pos = nextPos;
-        result.node_address = value;
-      } else {
-        pos = skipField(data, pos, wt);
+    keepPrefixOnTruncation(() => {
+      while (pos < data.length) {
+        const { value: tag, n: tn } = readVarint(data, pos);
+        pos += tn;
+        const fn = Number(tag >> 3n);
+        const wt = Number(tag & 7n);
+        if (fn === 2 && wt === 2) {
+          const { slice, nextPos } = readLengthDelimited(data, pos);
+          pos = nextPos;
+          result.application = decodeApplicationInfo(slice);
+        } else if (fn === 4 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.error = value;
+        } else if (fn === 5 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.node_id = value;
+        } else if (fn === 6 && wt === 2) {
+          const { value, nextPos } = readString(data, pos);
+          pos = nextPos;
+          result.node_address = value;
+        } else {
+          pos = skipField(data, pos, wt);
+        }
       }
-    }
+    });
     return result;
   }
   function appendUint64(buf, fieldNum, v) {
@@ -926,6 +1056,320 @@
     entry = appendString(entry, 1, key);
     entry = appendUint64(entry, 2, value);
     return entry;
+  }
+  function encodeBulkUpdateShardGroupRequest(req) {
+    let buf = new Uint8Array(0);
+    buf = appendString(buf, 1, req.request_id ?? "");
+    buf = appendString(buf, 2, req.group_id ?? "");
+    const rawUpdates = req.updates;
+    let items;
+    if (Array.isArray(rawUpdates)) {
+      items = rawUpdates;
+    } else if (rawUpdates && typeof rawUpdates === "object") {
+      items = Object.entries(rawUpdates).map(([k, v]) => ({
+        key: k,
+        payload: v
+      }));
+    } else {
+      items = [];
+    }
+    for (const entry of items) {
+      const partitionKey = String(entry.key ?? "");
+      const payload = entry.payload && typeof entry.payload === "object" ? entry.payload : {};
+      const msgBytes = encodeMessage(payload);
+      let mapEntry = new Uint8Array(0);
+      mapEntry = appendString(mapEntry, 1, partitionKey);
+      mapEntry = appendLengthDelimited(mapEntry, 2, msgBytes);
+      buf = appendLengthDelimited(buf, 3, mapEntry);
+    }
+    const consistencyLevel = Number(req.consistency_level ?? 0) >>> 0;
+    if (consistencyLevel !== 0)
+      buf = appendUint32(buf, 4, consistencyLevel);
+    const timeoutMs = Number(req.timeout_ms ?? 5e3);
+    if (timeoutMs > 0) {
+      const durBytes = encodeDurationMs(timeoutMs);
+      if (durBytes.length > 0)
+        buf = appendLengthDelimited(buf, 5, durBytes);
+    }
+    const waitForResponses = req.wait_for_responses !== false;
+    if (waitForResponses) {
+      buf = appendUint32(buf, 6, 1);
+    }
+    return buf;
+  }
+  function decodeBulkUpdateShardGroupResponse(data) {
+    const result = {
+      request_id: "",
+      updates_sent: 0,
+      updates_succeeded: 0,
+      updates_failed: 0,
+      shard_stats: [],
+      errors: []
+    };
+    if (!data || data.length === 0)
+      return result;
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tagVal, n: tagN } = readVarint(data, pos);
+      pos += tagN;
+      const fieldNum = Number(tagVal >> BigInt(3));
+      const wireType = Number(tagVal & BigInt(7));
+      if (fieldNum === 1 && wireType === 2) {
+        const { value, nextPos } = readString(data, pos);
+        result.request_id = value;
+        pos = nextPos;
+      } else if (fieldNum === 2 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.updates_sent = value;
+        pos = nextPos;
+      } else if (fieldNum === 3 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.updates_succeeded = value;
+        pos = nextPos;
+      } else if (fieldNum === 4 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.updates_failed = value;
+        pos = nextPos;
+      } else if (fieldNum === 5 && wireType === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        result.shard_stats.push(decodeShardUpdateStats(slice));
+        pos = nextPos;
+      } else if (fieldNum === 6 && wireType === 2) {
+        const { value, nextPos } = readString(data, pos);
+        result.errors.push(value);
+        pos = nextPos;
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return result;
+  }
+  function decodeShardUpdateStats(data) {
+    const result = {
+      shard_id: 0,
+      shard_actor_id: "",
+      updates_sent: 0,
+      updates_succeeded: 0,
+      updates_failed: 0
+    };
+    if (!data || data.length === 0)
+      return result;
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tagVal, n: tagN } = readVarint(data, pos);
+      pos += tagN;
+      const fieldNum = Number(tagVal >> BigInt(3));
+      const wireType = Number(tagVal & BigInt(7));
+      if (fieldNum === 1 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.shard_id = value;
+        pos = nextPos;
+      } else if (fieldNum === 2 && wireType === 2) {
+        const { value, nextPos } = readString(data, pos);
+        result.shard_actor_id = value;
+        pos = nextPos;
+      } else if (fieldNum === 3 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.updates_sent = value;
+        pos = nextPos;
+      } else if (fieldNum === 4 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.updates_succeeded = value;
+        pos = nextPos;
+      } else if (fieldNum === 5 && wireType === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        result.updates_failed = value;
+        pos = nextPos;
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return result;
+  }
+  function collectiveReductionEnum(s) {
+    switch ((s ?? "").toLowerCase()) {
+      case "sum":
+        return 1;
+      case "min":
+        return 2;
+      case "max":
+        return 3;
+      case "product":
+        return 4;
+      case "concat":
+        return 5;
+      case "bool_and":
+        return 6;
+      case "bool_or":
+        return 7;
+      default:
+        return 0;
+    }
+  }
+  function encodeBroadcastShardGroupRequest(req) {
+    let buf = new Uint8Array(0);
+    buf = appendString(buf, 1, ulid());
+    buf = appendString(buf, 2, req.group_id ?? "");
+    const message = req.message;
+    if (message && typeof message === "object") {
+      buf = appendLengthDelimited(buf, 3, encodeMessage(message));
+    }
+    const timeoutMs = Number(req.timeout_ms ?? 3e4);
+    if (timeoutMs > 0) {
+      const durBytes = encodeDurationMs(timeoutMs);
+      if (durBytes.length > 0)
+        buf = appendLengthDelimited(buf, 4, durBytes);
+    }
+    const minAcks = Number(req.min_acks ?? 0) >>> 0;
+    if (minAcks > 0)
+      buf = appendUint32(buf, 5, minAcks);
+    return buf;
+  }
+  function encodeReduceShardGroupRequest(req) {
+    let buf = new Uint8Array(0);
+    buf = appendString(buf, 1, ulid());
+    buf = appendString(buf, 2, req.group_id ?? "");
+    const mapFn = req.map_function;
+    if (mapFn && typeof mapFn === "object") {
+      buf = appendLengthDelimited(buf, 3, encodeMessage(mapFn));
+    }
+    const timeoutMs = Number(req.timeout_ms ?? 3e4);
+    if (timeoutMs > 0) {
+      const durBytes = encodeDurationMs(timeoutMs);
+      if (durBytes.length > 0)
+        buf = appendLengthDelimited(buf, 4, durBytes);
+    }
+    const minResponses = Number(req.min_responses ?? 0) >>> 0;
+    if (minResponses > 0)
+      buf = appendUint32(buf, 5, minResponses);
+    const reduction = collectiveReductionEnum(req.reduction);
+    if (reduction !== 0)
+      buf = appendUint32(buf, 6, reduction);
+    const target = req.target;
+    if (target) {
+      let targetField = new Uint8Array(0);
+      targetField = appendString(targetField, 1, target);
+      buf = appendLengthDelimited(buf, 7, targetField);
+    }
+    return buf;
+  }
+  function encodeAllReduceShardGroupRequest(req) {
+    return encodeReduceShardGroupRequest(req);
+  }
+  function encodeBarrierShardGroupRequest(req) {
+    let buf = new Uint8Array(0);
+    buf = appendString(buf, 1, ulid());
+    buf = appendString(buf, 2, req.group_id ?? "");
+    buf = appendString(buf, 3, req.barrier_id ?? "");
+    const round = Number(req.round ?? 0);
+    if (round > 0) {
+      buf = appendVarint(buf, 4 << 3 | 0);
+      buf = appendVarint(buf, round);
+    }
+    const timeoutMs = Number(req.timeout_ms ?? 3e4);
+    if (timeoutMs > 0) {
+      const durBytes = encodeDurationMs(timeoutMs);
+      if (durBytes.length > 0)
+        buf = appendLengthDelimited(buf, 5, durBytes);
+    }
+    const minAcks = Number(req.min_acks ?? 0) >>> 0;
+    if (minAcks > 0)
+      buf = appendUint32(buf, 6, minAcks);
+    return buf;
+  }
+  function encodeMapShardGroupRequest(req) {
+    let buf = new Uint8Array(0);
+    buf = appendString(buf, 1, ulid());
+    buf = appendString(buf, 2, req.group_id ?? "");
+    const mapFn = req.map_function;
+    if (mapFn && typeof mapFn === "object") {
+      buf = appendLengthDelimited(buf, 3, encodeMessage(mapFn));
+    }
+    const timeoutMs = Number(req.timeout_ms ?? 3e4);
+    if (timeoutMs > 0) {
+      const durBytes = encodeDurationMs(timeoutMs);
+      if (durBytes.length > 0)
+        buf = appendLengthDelimited(buf, 4, durBytes);
+    }
+    const minResponses = Number(req.min_responses ?? 0) >>> 0;
+    if (minResponses > 0)
+      buf = appendUint32(buf, 5, minResponses);
+    return buf;
+  }
+  function decodeBroadcastShardGroupResponse(data) {
+    return decodeBroadcastLikeResponse(data);
+  }
+  function decodeReduceShardGroupResponse(data) {
+    const shardResponses = [];
+    let result = {};
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 2 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        result = decodeMessagePayload(slice);
+      } else if (fn === 3 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        shardResponses.push(decodeShardQueryResponse(slice));
+      } else {
+        pos = skipField(data, pos, wt);
+      }
+    }
+    return { result, shard_responses: shardResponses };
+  }
+  function decodeAllReduceShardGroupResponse(data) {
+    return decodeReduceShardGroupResponse(data);
+  }
+  function decodeBarrierShardGroupResponse(data) {
+    const out = decodeBroadcastLikeResponse(data);
+    let round = 0;
+    let arrivedShards = 0;
+    const missingShardIds = [];
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if ((fn === 4 || fn === 5) && wt === 0) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        if (fn === 4)
+          round = Number(value);
+        else
+          arrivedShards = Number(value);
+      } else if (fn === 6 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        missingShardIds.push(value);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
+    }
+    return { ...out, round, arrived_shards: arrivedShards, missing_shard_ids: missingShardIds };
+  }
+  function decodeMapShardGroupResponse(data) {
+    const shardResults = [];
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 2 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        shardResults.push(decodeShardQueryResponse(slice));
+      } else {
+        pos = skipField(data, pos, wt);
+      }
+    }
+    return { shard_results: shardResults };
   }
   function encodeApplicationMetrics(metrics) {
     let buf = new Uint8Array(0);
@@ -1004,39 +1448,94 @@
   function objectTypeFromString(s) {
     switch (s) {
       case "actor":
+      case "OBJECT_TYPE_ACTOR":
         return 1;
       case "tuplespace":
+      case "OBJECT_TYPE_TUPLESPACE":
         return 2;
       case "service":
+      case "OBJECT_TYPE_SERVICE":
         return 3;
       case "vm":
+      case "OBJECT_TYPE_VM":
         return 4;
       case "application":
+      case "OBJECT_TYPE_APPLICATION":
         return 5;
       case "workflow":
+      case "OBJECT_TYPE_WORKFLOW":
         return 6;
       case "node":
+      case "OBJECT_TYPE_NODE":
         return 7;
       case "process_group":
+      case "OBJECT_TYPE_PROCESS_GROUP":
         return 8;
       default:
+        throw new Error(s ? `registry: unknown object_type "${s}"` : "registry: object_type is required");
+    }
+  }
+  function healthStatusToString(n) {
+    switch (n) {
+      case 0:
+        return "unknown";
+      case 1:
+        return "healthy";
+      case 2:
+        return "degraded";
+      case 3:
+        return "dead";
+      case 4:
+        return "starting";
+      case 5:
+        return "stopping";
+      default:
+        return "";
+    }
+  }
+  function requireObjectType(n) {
+    if (n === 0)
+      throw new Error("registry: object_type is required");
+    if (!Number.isInteger(n) || n < 1 || n > 8)
+      throw new Error(`registry: unknown object_type ${n}`);
+    return n;
+  }
+  function healthStatusFromString(s) {
+    switch (s) {
+      case "unknown":
+      case "HEALTH_STATUS_UNKNOWN":
         return 0;
+      case "healthy":
+      case "HEALTH_STATUS_HEALTHY":
+        return 1;
+      case "degraded":
+      case "HEALTH_STATUS_DEGRADED":
+        return 2;
+      case "dead":
+      case "HEALTH_STATUS_DEAD":
+        return 3;
+      case "starting":
+      case "HEALTH_STATUS_STARTING":
+        return 4;
+      case "stopping":
+      case "HEALTH_STATUS_STOPPING":
+        return 5;
+      default:
+        throw new Error(`registry: unknown health_status "${s}"`);
     }
   }
   function encodeObjectRegistration(reg) {
     let b = new Uint8Array(0);
     b = appendStringField(b, 1, reg.objectId);
-    const ot = objectTypeFromString(reg.objectType);
-    if (ot !== 0)
-      b = appendVarintField(b, 3, ot);
-    if (reg.grpcAddress)
-      b = appendStringField(b, 8, reg.grpcAddress);
-    if (reg.objectCategory)
-      b = appendStringField(b, 9, reg.objectCategory);
+    b = appendVarintField(b, 3, objectTypeFromString(reg.objectType));
     if (reg.tenantId)
       b = appendStringField(b, 5, reg.tenantId);
     if (reg.namespace)
       b = appendStringField(b, 6, reg.namespace);
+    if (reg.grpcAddress)
+      b = appendStringField(b, 8, reg.grpcAddress);
+    if (reg.objectCategory)
+      b = appendStringField(b, 9, reg.objectCategory);
     for (const cap of reg.capabilities ?? [])
       b = appendStringField(b, 10, cap);
     for (const lbl of reg.labels ?? [])
@@ -1047,61 +1546,116 @@
   }
   function encodeRegisterRequest(reg) {
     const inner = encodeObjectRegistration(reg);
-    return appendLengthDelimited(new Uint8Array(0), 1, inner);
+    return appendLengthDelimited(new Uint8Array(0), 2, inner);
   }
   function encodeUnregisterRequest(objectId, objectType, tenantId, namespace) {
+    requireObjectType(objectType);
     let b = new Uint8Array(0);
-    b = appendStringField(b, 1, objectId);
-    if (objectType !== 0)
-      b = appendVarintField(b, 2, objectType);
+    b = appendStringField(b, 2, objectId);
+    b = appendVarintField(b, 3, objectType);
     if (tenantId)
-      b = appendStringField(b, 3, tenantId);
+      b = appendStringField(b, 4, tenantId);
     if (namespace)
-      b = appendStringField(b, 4, namespace);
+      b = appendStringField(b, 5, namespace);
     return b;
   }
   function encodeLookupRequest(objectId, objectType, tenantId, namespace, alias) {
+    if (!alias || objectType !== 0)
+      requireObjectType(objectType);
     let b = new Uint8Array(0);
     if (objectId)
-      b = appendStringField(b, 1, objectId);
+      b = appendStringField(b, 2, objectId);
     if (objectType !== 0)
-      b = appendVarintField(b, 2, objectType);
+      b = appendVarintField(b, 3, objectType);
     if (tenantId)
-      b = appendStringField(b, 3, tenantId);
+      b = appendStringField(b, 4, tenantId);
     if (namespace)
-      b = appendStringField(b, 4, namespace);
+      b = appendStringField(b, 5, namespace);
     if (alias)
-      b = appendStringField(b, 5, alias);
+      b = appendStringField(b, 6, alias);
     return b;
   }
   function encodeDiscoverRequest(opts) {
+    const statuses = (opts.healthStatuses ?? []).map(healthStatusFromString);
+    const single = opts.healthStatus ? healthStatusFromString(opts.healthStatus) : 0;
+    if (opts.healthStatus && single === 0)
+      statuses.push(0);
     let b = new Uint8Array(0);
     if (opts.objectType)
-      b = appendVarintField(b, 1, opts.objectType);
+      b = appendVarintField(b, 2, requireObjectType(opts.objectType));
     if (opts.objectCategory)
-      b = appendStringField(b, 2, opts.objectCategory);
+      b = appendStringField(b, 3, opts.objectCategory);
     if (opts.tenantId)
-      b = appendStringField(b, 4, opts.tenantId);
+      b = appendStringField(b, 5, opts.tenantId);
     if (opts.namespace)
-      b = appendStringField(b, 5, opts.namespace);
+      b = appendStringField(b, 6, opts.namespace);
     for (const cap of opts.capabilities ?? [])
-      b = appendStringField(b, 6, cap);
+      b = appendStringField(b, 7, cap);
     for (const lbl of opts.labels ?? [])
-      b = appendStringField(b, 7, lbl);
+      b = appendStringField(b, 8, lbl);
+    if (single !== 0)
+      b = appendVarintField(b, 9, single);
     if (opts.pageSize && opts.pageSize > 0)
-      b = appendVarintField(b, 10, opts.pageSize);
+      b = appendVarintField(b, 11, opts.pageSize);
+    if (opts.pageToken)
+      b = appendStringField(b, 12, opts.pageToken);
+    if (statuses.length > 0) {
+      let packed = new Uint8Array(0);
+      for (const s of statuses)
+        packed = appendVarint(packed, s);
+      b = appendLengthDelimited(b, 15, packed);
+    }
     return b;
   }
+  function collectDiscoverPages(fetchPage, options, maxPages) {
+    if (options.pageToken)
+      throw new Error("registry: discoverAll manages pageToken itself");
+    const all = [];
+    let pageToken = "";
+    for (let i = 0; i < maxPages; i++) {
+      const page = fetchPage({ ...options, pageToken });
+      all.push(...page.registrations);
+      if (!page.nextPageToken) {
+        if (page.hasMore)
+          throw new Error("registry: has_more set without a next_page_token");
+        return all;
+      }
+      pageToken = page.nextPageToken;
+    }
+    throw new Error(`registry: discoverAll exceeded ${maxPages} pages; narrow the filters`);
+  }
   function encodeHeartbeatRequest(objectId, objectType, tenantId, namespace) {
+    requireObjectType(objectType);
     let b = new Uint8Array(0);
-    b = appendStringField(b, 1, objectId);
-    if (objectType !== 0)
-      b = appendVarintField(b, 2, objectType);
+    b = appendStringField(b, 2, objectId);
+    b = appendVarintField(b, 3, objectType);
     if (tenantId)
-      b = appendStringField(b, 3, tenantId);
+      b = appendStringField(b, 4, tenantId);
     if (namespace)
-      b = appendStringField(b, 4, namespace);
+      b = appendStringField(b, 5, namespace);
     return b;
+  }
+  function decodeTimestampMs(data) {
+    let seconds = 0n;
+    let nanos = 0n;
+    let pos = 0;
+    while (pos < data.length) {
+      const { value: tagVal, n } = readVarint(data, pos);
+      pos += n;
+      const fn_ = Number(tagVal >> 3n);
+      const wt = Number(tagVal & 7n);
+      if (wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
+        pos += m;
+        if (fn_ === 1)
+          seconds = BigInt.asIntN(64, v);
+        else if (fn_ === 2)
+          nanos = BigInt.asIntN(32, v);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
+    }
+    return Number(seconds * 1000n + nanos / 1000000n);
   }
   function decodeObjectRegistration(data) {
     const reg = { objectId: "", objectType: "" };
@@ -1112,11 +1666,8 @@
       const fn_ = Number(tagVal >> 3n);
       const wt = Number(tagVal & 7n);
       if (wt === 2) {
-        const { value: ln, n: m } = readVarint(data, pos);
-        pos += m;
-        const end = pos + Number(ln);
-        const chunk = data.slice(pos, end);
-        pos = end;
+        const { slice: chunk, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
         const str2 = dec.decode(chunk);
         switch (fn_) {
           case 1:
@@ -1140,6 +1691,15 @@
           case 13:
             (reg.labels ?? (reg.labels = [])).push(str2);
             break;
+          case 15:
+            reg.lastHeartbeatMs = decodeTimestampMs(chunk);
+            break;
+          case 16:
+            reg.createdAtMs = decodeTimestampMs(chunk);
+            break;
+          case 17:
+            reg.updatedAtMs = decodeTimestampMs(chunk);
+            break;
           case 18:
             reg.alias = str2;
             break;
@@ -1149,6 +1709,8 @@
         pos += m;
         if (fn_ === 3)
           reg.objectType = objectTypeToString(Number(v));
+        else if (fn_ === 12)
+          reg.healthStatus = healthStatusToString(Number(v));
       } else {
         pos = skipField(data, pos, wt);
       }
@@ -1164,12 +1726,11 @@
       pos += n;
       const fn_ = Number(tagVal >> 3n);
       const wt = Number(tagVal & 7n);
-      if (fn_ === 1 && wt === 2) {
-        const { value: ln, n: m } = readVarint(data, pos);
-        pos += m;
-        regBytes = data.slice(pos, pos + Number(ln));
-        pos += Number(ln);
-      } else if (fn_ === 2 && wt === 0) {
+      if (fn_ === 2 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        regBytes = slice;
+        pos = nextPos;
+      } else if (fn_ === 3 && wt === 0) {
         const { value: v, n: m } = readVarint(data, pos);
         pos += m;
         found = v !== 0n;
@@ -1182,24 +1743,34 @@
     return decodeObjectRegistration(regBytes);
   }
   function decodeDiscoverResponse(data) {
-    const results = [];
+    const page = { registrations: [], nextPageToken: "", hasMore: false, totalCount: 0 };
     let pos = 0;
     while (pos < data.length) {
       const { value: tagVal, n } = readVarint(data, pos);
       pos += n;
       const fn_ = Number(tagVal >> 3n);
       const wt = Number(tagVal & 7n);
-      if (fn_ === 1 && wt === 2) {
-        const { value: ln, n: m } = readVarint(data, pos);
+      if (fn_ === 2 && wt === 2) {
+        const { slice: regBytes, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        page.registrations.push(decodeObjectRegistration(regBytes));
+      } else if (fn_ === 3 && wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
         pos += m;
-        const regBytes = data.slice(pos, pos + Number(ln));
-        pos += Number(ln);
-        results.push(decodeObjectRegistration(regBytes));
+        page.totalCount = Number(v);
+      } else if (fn_ === 4 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        page.nextPageToken = dec.decode(slice);
+      } else if (fn_ === 5 && wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
+        pos += m;
+        page.hasMore = v !== 0n;
       } else {
         pos = skipField(data, pos, wt);
       }
     }
-    return results;
+    return page;
   }
 
   // ../../../../sdks/typescript/dist/process_groups.js
@@ -1215,91 +1786,481 @@
   }
 
   // wit-stub:plexspaces:actor/host-actor@0.1.0
-  var _noop2 = () => void 0;
-  var send = _noop2;
-  var ask = _noop2;
-  var selfId = _noop2;
-  var spawn = _noop2;
-  var stop = _noop2;
-  var link = _noop2;
-  var unlink = _noop2;
-  var monitor = _noop2;
-  var demonitor = _noop2;
-  var sendAfter = _noop2;
-  var pgJoin = _noop2;
-  var pgLeave = _noop2;
-  var pgMembers = _noop2;
-  var pgBroadcast = _noop2;
+  var send = () => void 0;
+  var ask = () => void 0;
+  var selfId = () => void 0;
+  var spawn = () => void 0;
+  var stop = () => void 0;
+  var link = () => void 0;
+  var unlink = () => void 0;
+  var monitor = () => void 0;
+  var demonitor = () => void 0;
+  var sendAfter = () => void 0;
+  var pgJoin = () => void 0;
+  var pgLeave = () => void 0;
+  var pgMembers = () => void 0;
+  var pgBroadcast = () => void 0;
 
   // wit-stub:plexspaces:actor/host-kv@0.1.0
-  var _noop3 = () => void 0;
-  var kvGet = _noop3;
-  var kvPut = _noop3;
-  var kvDelete = _noop3;
-  var kvList = _noop3;
-  var kvPutWithTtl = _noop3;
-  var kvGetTtl = _noop3;
-  var kvCas = _noop3;
-  var kvIncrement = _noop3;
-  var kvMultiGet = _noop3;
-  var kvMultiPut = _noop3;
-  var alarmSet = _noop3;
-  var alarmGet = _noop3;
-  var alarmDelete = _noop3;
+  var kvGet = () => void 0;
+  var kvPut = () => void 0;
+  var kvDelete = () => void 0;
+  var kvList = () => void 0;
+  var kvPutWithTtl = () => void 0;
+  var kvGetTtl = () => void 0;
+  var kvCas = () => void 0;
+  var kvIncrement = () => void 0;
+  var kvMultiGet = () => void 0;
+  var kvMultiPut = () => void 0;
+  var alarmSet = () => void 0;
+  var alarmGet = () => void 0;
+  var alarmDelete = () => void 0;
 
   // wit-stub:plexspaces:actor/host-ts@0.1.0
-  var _noop4 = () => void 0;
-  var tsWrite = _noop4;
-  var tsRead = _noop4;
-  var tsTake = _noop4;
-  var tsReadAll = _noop4;
+  var tsWrite = () => void 0;
+  var tsRead = () => void 0;
+  var tsTake = () => void 0;
+  var tsReadAll = () => void 0;
 
   // wit-stub:plexspaces:actor/host-locks@0.1.0
-  var _noop5 = () => void 0;
-  var lockAcquire = _noop5;
-  var lockRelease = _noop5;
-  var lockRenew = _noop5;
+  var lockAcquire = () => void 0;
+  var lockRelease = () => void 0;
+  var lockRenew = () => void 0;
 
   // wit-stub:plexspaces:actor/host-blob@0.1.0
-  var _noop6 = () => void 0;
-  var blobUpload = _noop6;
-  var blobDownload = _noop6;
-  var blobDelete = _noop6;
-  var blobList = _noop6;
+  var blobUpload = () => void 0;
+  var blobDownload = () => void 0;
+  var blobDelete = () => void 0;
+  var blobList = () => void 0;
 
   // wit-stub:plexspaces:actor/host-pool@0.1.0
-  var _noop7 = () => void 0;
-  var poolCheckout = _noop7;
-  var poolCheckin = _noop7;
-  var poolGetMetrics = _noop7;
+  var poolCheckout = () => void 0;
+  var poolCheckin = () => void 0;
+  var poolGetMetrics = () => void 0;
 
   // wit-stub:plexspaces:actor/host-shard@0.1.0
-  var _noop8 = () => void 0;
-  var createShardGroup = _noop8;
-  var bulkUpdateShardGroup = _noop8;
-  var mapShardGroup = _noop8;
-  var scatterGather = _noop8;
-  var broadcastShardGroup = _noop8;
-  var reduceShardGroup = _noop8;
-  var allReduceShardGroup = _noop8;
-  var barrierShardGroup = _noop8;
-  var spawnActors = _noop8;
-  var applicationMetricsAdd = _noop8;
-  var applicationGetMetrics = _noop8;
-  var applicationGetStatus = _noop8;
+  var createShardGroup = () => void 0;
+  var bulkUpdateShardGroup = () => void 0;
+  var mapShardGroup = () => void 0;
+  var broadcastShardGroup = () => void 0;
+  var reduceShardGroup = () => void 0;
+  var allReduceShardGroup = () => void 0;
+  var barrierShardGroup = () => void 0;
+  var scatterGather = () => void 0;
+  var spawnActors = () => void 0;
+  var applicationMetricsAdd = () => void 0;
+  var applicationGetMetrics = () => void 0;
+  var applicationGetStatus = () => void 0;
 
   // wit-stub:plexspaces:actor/host-http@0.1.0
-  var _noop9 = () => void 0;
-  var httpFetch = _noop9;
+  var httpFetch = () => void 0;
+
+  // wit-stub:plexspaces:actor/host-durability@0.1.0
+  var host_durability_0_1_exports = {};
+  __export(host_durability_0_1_exports, {
+    isReplaying: () => isReplaying,
+    journalAppend: () => journalAppend,
+    journalAppendBatch: () => journalAppendBatch,
+    journalCompact: () => journalCompact,
+    journalLastSequence: () => journalLastSequence,
+    journalRead: () => journalRead,
+    sideEffectLookup: () => sideEffectLookup,
+    sideEffectRecord: () => sideEffectRecord,
+    sideEffectRecordFailure: () => sideEffectRecordFailure
+  });
+  var journalAppend = () => void 0;
+  var journalAppendBatch = () => void 0;
+  var journalRead = () => void 0;
+  var journalLastSequence = () => void 0;
+  var journalCompact = () => void 0;
+  var isReplaying = () => void 0;
+  var sideEffectLookup = () => void 0;
+  var sideEffectRecord = () => void 0;
+  var sideEffectRecordFailure = () => void 0;
+
+  // ../../../../sdks/typescript/dist/wire/journal-proto-wire.js
+  var text = new TextDecoder("utf-8", { fatal: false });
+  function safeSequence(v) {
+    if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new WireFormatError("sequence exceeds the safe integer range");
+    }
+    return Number(v);
+  }
+  function readTag(data, pos) {
+    const { value, n } = readVarint(data, pos);
+    return { field: Number(value >> 3n), wireType: Number(value & 7n), next: pos + n };
+  }
+  function decodeTimestamp(data) {
+    let seconds = 0n;
+    let nanos = 0n;
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag(data, pos);
+      pos = next;
+      if (wireType === 0 && (field === 1 || field === 2)) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        if (field === 1)
+          seconds = BigInt.asIntN(64, value);
+        else
+          nanos = BigInt.asIntN(32, value);
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return new Date(Number(seconds) * 1e3 + Number(nanos) / 1e6);
+  }
+  function decodeMetadataEntry(data) {
+    let key = "";
+    let val = "";
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag(data, pos);
+      pos = next;
+      if (wireType === 2 && (field === 1 || field === 2)) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        if (field === 1)
+          key = text.decode(slice);
+        else
+          val = text.decode(slice);
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return [key, val];
+  }
+  function decodeActorEvent(data) {
+    const ev = {
+      id: "",
+      actorId: "",
+      sequence: 0,
+      eventType: "",
+      eventData: new Uint8Array(0),
+      timestamp: void 0,
+      causedBy: "",
+      metadata: {}
+    };
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag(data, pos);
+      pos = next;
+      if (field === 3 && wireType === 0) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        ev.sequence = safeSequence(value);
+      } else if (wireType === 2 && field >= 1 && field <= 8) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        if (field === 1)
+          ev.id = text.decode(slice);
+        else if (field === 2)
+          ev.actorId = text.decode(slice);
+        else if (field === 4)
+          ev.eventType = text.decode(slice);
+        else if (field === 5)
+          ev.eventData = slice;
+        else if (field === 6)
+          ev.timestamp = decodeTimestamp(slice);
+        else if (field === 7)
+          ev.causedBy = text.decode(slice);
+        else if (field === 8) {
+          const [k, v] = decodeMetadataEntry(slice);
+          ev.metadata[k] = v;
+        }
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return ev;
+  }
+  function decodeJournalReadResponse(data) {
+    const out = { events: [], nextSequence: 0 };
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag(data, pos);
+      pos = next;
+      if (field === 1 && wireType === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        out.events.push(decodeActorEvent(slice));
+      } else if (field === 2 && wireType === 0) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        out.nextSequence = safeSequence(value);
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return out;
+  }
+
+  // ../../../../sdks/typescript/dist/durability.js
+  function hostError(e) {
+    if (typeof e === "string")
+      return new Error(e);
+    const payload = e?.payload;
+    if (typeof payload === "string")
+      return new Error(payload);
+    return e instanceof Error ? e : new Error(String(e));
+  }
+  function call(fn) {
+    try {
+      return fn();
+    } catch (e) {
+      throw hostError(e);
+    }
+  }
+  var Durability = class {
+    constructor(imports) {
+      this.imports = imports;
+    }
+    /** Journal an event; returns its sequence (a no-op while replaying). */
+    append(eventType, data) {
+      return safeSequence(call(() => this.imports.journalAppend(eventType, data)));
+    }
+    /** Journal up to 100 events atomically; returns the last sequence. */
+    appendBatch(events) {
+      return safeSequence(call(() => this.imports.journalAppendBatch(events)));
+    }
+    /** Events with sequence >= fromSequence, at most `limit` (capped by the host). */
+    read(fromSequence, limit) {
+      return decodeJournalReadResponse(call(() => this.imports.journalRead(BigInt(fromSequence), limit)));
+    }
+    /** Sequence of the newest event, 0 when the log is empty. */
+    lastSequence() {
+      return safeSequence(call(() => this.imports.journalLastSequence()));
+    }
+    /** Delete events through `throughSequence` (the newest stays); returns how many went. */
+    compact(throughSequence) {
+      return safeSequence(call(() => this.imports.journalCompact(BigInt(throughSequence))));
+    }
+    /** True after a crash replay or while the instance is re-created (appends are suppressed). */
+    isReplaying() {
+      return this.imports.isReplaying();
+    }
+    /** The journaled outcome of effect `name`, or undefined when it must run and be recorded. */
+    sideEffectLookup(name) {
+      return call(() => this.imports.sideEffectLookup(name)) ?? void 0;
+    }
+    /** Journal the outcome of the effect the last lookup asked to run. */
+    sideEffectRecord(name, outcome) {
+      call(() => this.imports.sideEffectRecord(name, outcome));
+    }
+    /** Journal that the effect failed; a replay reports the same failure. */
+    sideEffectRecordFailure(name, message) {
+      call(() => this.imports.sideEffectRecordFailure(name, message));
+    }
+    /**
+     * Run `fn` at most once across replays: a journaled outcome or failure is returned or thrown
+     * instead. A lookup error (including a replayed "side-effect-failed: ...") is thrown unrun.
+     */
+    runSideEffect(name, fn) {
+      const journaled = this.sideEffectLookup(name);
+      if (journaled !== void 0)
+        return journaled;
+      let outcome;
+      try {
+        outcome = fn();
+      } catch (e) {
+        this.sideEffectRecordFailure(name, e instanceof Error ? e.message : String(e));
+        throw e;
+      }
+      this.sideEffectRecord(name, outcome);
+      return outcome;
+    }
+  };
+
+  // wit-stub:plexspaces:actor/host-tasks@0.1.0
+  var host_tasks_0_1_exports = {};
+  __export(host_tasks_0_1_exports, {
+    taskCancel: () => taskCancel,
+    taskGet: () => taskGet,
+    taskSubmit: () => taskSubmit
+  });
+  var taskSubmit = () => void 0;
+  var taskGet = () => void 0;
+  var taskCancel = () => void 0;
+
+  // ../../../../sdks/typescript/dist/generated/proto/plexspaces/v1/tasks/tasks.js
+  var TaskStatus;
+  (function(TaskStatus2) {
+    TaskStatus2[TaskStatus2["TASK_STATUS_UNSPECIFIED"] = 0] = "TASK_STATUS_UNSPECIFIED";
+    TaskStatus2[TaskStatus2["TASK_STATUS_PENDING"] = 1] = "TASK_STATUS_PENDING";
+    TaskStatus2[TaskStatus2["TASK_STATUS_RUNNING"] = 2] = "TASK_STATUS_RUNNING";
+    TaskStatus2[TaskStatus2["TASK_STATUS_SUCCEEDED"] = 3] = "TASK_STATUS_SUCCEEDED";
+    TaskStatus2[TaskStatus2["TASK_STATUS_FAILED"] = 4] = "TASK_STATUS_FAILED";
+    TaskStatus2[TaskStatus2["TASK_STATUS_CANCELLED"] = 5] = "TASK_STATUS_CANCELLED";
+    TaskStatus2[TaskStatus2["UNRECOGNIZED"] = -1] = "UNRECOGNIZED";
+  })(TaskStatus || (TaskStatus = {}));
+  var TaskServiceErrorCode;
+  (function(TaskServiceErrorCode2) {
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_UNSPECIFIED"] = 0] = "TASK_SERVICE_ERROR_CODE_UNSPECIFIED";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_NOT_FOUND"] = 1] = "TASK_SERVICE_ERROR_CODE_NOT_FOUND";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_QUEUE_NOT_FOUND"] = 2] = "TASK_SERVICE_ERROR_CODE_QUEUE_NOT_FOUND";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_QUEUE_FULL"] = 3] = "TASK_SERVICE_ERROR_CODE_QUEUE_FULL";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_INVALID_SPEC"] = 4] = "TASK_SERVICE_ERROR_CODE_INVALID_SPEC";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_ALREADY_FINISHED"] = 5] = "TASK_SERVICE_ERROR_CODE_ALREADY_FINISHED";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_QUOTA_EXCEEDED"] = 6] = "TASK_SERVICE_ERROR_CODE_QUOTA_EXCEEDED";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_STORE_UNAVAILABLE"] = 7] = "TASK_SERVICE_ERROR_CODE_STORE_UNAVAILABLE";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["TASK_SERVICE_ERROR_CODE_BACKEND"] = 8] = "TASK_SERVICE_ERROR_CODE_BACKEND";
+    TaskServiceErrorCode2[TaskServiceErrorCode2["UNRECOGNIZED"] = -1] = "UNRECOGNIZED";
+  })(TaskServiceErrorCode || (TaskServiceErrorCode = {}));
+
+  // ../../../../sdks/typescript/dist/wire/task-proto-wire.js
+  var text2 = new TextDecoder("utf-8", { fatal: false });
+  function readTag2(data, pos) {
+    const { value, n } = readVarint(data, pos);
+    return { field: Number(value >> 3n), wireType: Number(value & 7n), next: pos + n };
+  }
+  function decodeTimestamp2(data) {
+    let seconds = 0n;
+    let nanos = 0n;
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag2(data, pos);
+      pos = next;
+      if (wireType === 0 && (field === 1 || field === 2)) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        if (field === 1)
+          seconds = BigInt.asIntN(64, value);
+        else
+          nanos = BigInt.asIntN(32, value);
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return new Date(Number(seconds) * 1e3 + Number(nanos) / 1e6);
+  }
+  function decodeResult(data) {
+    const out = { success: false, payload: new Uint8Array(0), errorMessage: "" };
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag2(data, pos);
+      pos = next;
+      if (field === 1 && wireType === 0) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        out.success = value !== 0n;
+      } else if (wireType === 2 && (field === 2 || field === 3)) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        if (field === 2)
+          out.payload = slice;
+        else
+          out.errorMessage = text2.decode(slice);
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return out;
+  }
+  function decodeTaskRecord(data) {
+    const out = {
+      taskId: "",
+      status: TaskStatus.TASK_STATUS_UNSPECIFIED,
+      attempts: 0,
+      tenantId: "",
+      namespace: ""
+    };
+    let pos = 0;
+    while (pos < data.length) {
+      const { field, wireType, next } = readTag2(data, pos);
+      pos = next;
+      if ((field === 3 || field === 4) && wireType === 0) {
+        const { value, n } = readVarint(data, pos);
+        pos += n;
+        if (field === 3)
+          out.status = Number(BigInt.asIntN(32, value));
+        else
+          out.attempts = Number(BigInt.asUintN(32, value));
+      } else if (wireType === 2 && field >= 1 && field <= 10) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        if (field === 1)
+          out.taskId = text2.decode(slice);
+        else if (field === 5)
+          out.result = decodeResult(slice);
+        else if (field === 6)
+          out.tenantId = text2.decode(slice);
+        else if (field === 7)
+          out.namespace = text2.decode(slice);
+        else if (field === 8)
+          out.submittedAt = decodeTimestamp2(slice);
+        else if (field === 9)
+          out.startedAt = decodeTimestamp2(slice);
+        else if (field === 10)
+          out.finishedAt = decodeTimestamp2(slice);
+      } else {
+        pos = skipField(data, pos, wireType);
+      }
+    }
+    return out;
+  }
+
+  // ../../../../sdks/typescript/dist/tasks.js
+  function hostError2(e) {
+    if (typeof e === "string")
+      return new Error(e);
+    const payload = e?.payload;
+    if (typeof payload === "string")
+      return new Error(payload);
+    return e instanceof Error ? e : new Error(String(e));
+  }
+  function call2(fn) {
+    try {
+      return fn();
+    } catch (e) {
+      throw hostError2(e);
+    }
+  }
+  var Tasks = class {
+    constructor(imports) {
+      this.imports = imports;
+    }
+    /** Queue `method` with `payload` on `queue`; returns the task id. */
+    submit(queue, method, payload, options = {}) {
+      const delay = options.delayMs ?? 0;
+      if (!Number.isSafeInteger(delay) || delay < 0) {
+        throw new Error("delayMs must be a non-negative integer");
+      }
+      return call2(() => this.imports.taskSubmit(queue, method, payload, options.idempotencyKey ?? "", BigInt(delay)));
+    }
+    /** The task's record: status, attempts and, once finished, its result. */
+    get(taskId) {
+      return decodeTaskRecord(call2(() => this.imports.taskGet(taskId)));
+    }
+    /** Cancel a task that has not started; a running or finished one is an error. */
+    cancel(taskId) {
+      call2(() => this.imports.taskCancel(taskId));
+    }
+  };
+
+  // wit-stub:plexspaces:actor/channels@0.1.0
+  var channelSend = () => void 0;
+  var channelSendWithOptions = () => void 0;
+  var channelReceive = () => void 0;
+  var channelPublish = () => void 0;
+  var channelSubscribe = () => void 0;
+  var channelUnsubscribe = () => void 0;
+  var channelAck = () => void 0;
+  var channelNack = () => void 0;
+  var channelCreate = () => void 0;
+  var channelDelete = () => void 0;
+  var channelDepth = () => void 0;
+
+  // wit-stub:plexspaces:actor/outbox@0.1.0
+  var outboxDispatch = () => void 0;
+  var outboxStatus = () => void 0;
 
   // wit-stub:plexspaces:actor/registry@0.1.0
-  var _noop10 = () => void 0;
-  var register = _noop10;
-  var unregister = _noop10;
-  var lookup = _noop10;
-  var lookupByAlias = _noop10;
-  var discover = _noop10;
-  var heartbeat = _noop10;
+  var register = () => void 0;
+  var unregister = () => void 0;
+  var lookup = () => void 0;
+  var discover = () => void 0;
+  var heartbeat = () => void 0;
+  var lookupByAlias = () => void 0;
 
   // ../../../../sdks/typescript/dist/host.js
   function safeCall(fn, ...args) {
@@ -1465,6 +2426,7 @@
       return firstGroupMemberOrThrow(group, this.members(group));
     }
   };
+  var DEFAULT_MAX_DISCOVER_PAGES = 100;
   var Registry = class {
     /**
      * Register an object in the registry.
@@ -1489,7 +2451,7 @@
     /**
      * Look up an object by ID. Returns null if not found, throws on storage errors.
      */
-    lookup(objectId, objectType = 0, tenantId, namespace) {
+    lookup(objectId, objectType, tenantId, namespace) {
       const reqBytes = encodeLookupRequest(objectId, objectType, tenantId, namespace);
       const raw = safeCall(lookup, reqBytes);
       if (typeof raw === "string" && raw.startsWith("ERROR:")) {
@@ -1520,25 +2482,32 @@
       return decodeLookupResponse(bytes2);
     }
     /**
-     * Discover objects with optional filtering.
+     * Discover one page of objects with optional filtering. The host caps a page (100 by
+     * default, 1000 at most), so a page with `hasMore` set is incomplete: pass its
+     * `nextPageToken` as `pageToken` for the next page, or use `discoverAll`.
      */
     discover(options = {}) {
       const reqBytes = encodeDiscoverRequest(options);
       const raw = safeCall(discover, reqBytes);
-      if (!raw)
-        return [];
       if (typeof raw === "string" && raw.startsWith("ERROR:")) {
         throw new Error(raw);
       }
       const bytes2 = raw instanceof Uint8Array ? raw : new Uint8Array(0);
-      if (bytes2.length === 0)
-        return [];
       return decodeDiscoverResponse(bytes2);
+    }
+    /**
+     * Collect every match by following `nextPageToken` until the host reports none.
+     * `options.pageSize` is the size of each page and `options.pageToken` must be unset.
+     * Throws rather than return a truncated list when more than `maxPages` pages remain,
+     * which bounds a runaway or looping host.
+     */
+    discoverAll(options = {}, maxPages = DEFAULT_MAX_DISCOVER_PAGES) {
+      return collectDiscoverPages((o) => this.discover(o), options, maxPages);
     }
     /**
      * Update the heartbeat for a registered object.
      */
-    heartbeat(objectId, objectType = 0, tenantId, namespace) {
+    heartbeat(objectId, objectType, tenantId, namespace) {
       const reqBytes = encodeHeartbeatRequest(objectId, objectType, tenantId, namespace);
       const result = safeCall(heartbeat, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
@@ -1725,6 +2694,159 @@
       return [];
     }
   };
+  var Channel = class {
+    /** Send a message to a channel (queue semantics). Returns message ID. */
+    send(channelName, msgType, payload) {
+      const payloadBytes = encodeWitPayloadUtf8(payload !== void 0 ? JSON.stringify(payload) : "{}");
+      const result = safeCall(channelSend, "", channelName, msgType, payloadBytes);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+      return result;
+    }
+    /** Send with delay, TTL, and custom headers. Returns message ID. */
+    sendWithOptions(channelName, msgType, payload, delayMs = 0, ttlMs = 0, headers) {
+      const payloadBytes = encodeWitPayloadUtf8(payload !== void 0 ? JSON.stringify(payload) : "{}");
+      const headersJson = JSON.stringify(headers ?? {});
+      const result = safeCall(channelSendWithOptions, "", channelName, msgType, payloadBytes, BigInt(delayMs), BigInt(ttlMs), headersJson);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+      return result;
+    }
+    /** Receive one message from a channel. Returns null on timeout/empty. */
+    receive(channelName, timeoutMs = 0) {
+      const raw = safeCall(channelReceive, "", channelName, BigInt(timeoutMs));
+      if (!raw || raw === "" || raw === void 0)
+        return null;
+      if (typeof raw === "string") {
+        if (raw.startsWith("ERROR:"))
+          throw new Error(raw);
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return null;
+        }
+      }
+      const msg = raw;
+      if (!msg || !msg.id)
+        return null;
+      let decodedPayload;
+      try {
+        const payloadStr = decodeWitPayloadUtf8(msg.payload);
+        decodedPayload = JSON.parse(payloadStr);
+      } catch {
+        decodedPayload = msg.payload;
+      }
+      const hdrs = {};
+      if (Array.isArray(msg.headers)) {
+        for (const [k, v] of msg.headers) {
+          hdrs[k] = v;
+        }
+      }
+      return {
+        id: msg.id,
+        msgType: msg.msgType,
+        payload: decodedPayload,
+        timestamp: typeof msg.timestamp === "bigint" ? Number(msg.timestamp) : Number(msg.timestamp ?? 0),
+        deliveryCount: msg.deliveryCount,
+        headers: hdrs
+      };
+    }
+    /** Publish a message to a channel (pub/sub — all subscribers receive). Returns message ID. */
+    publish(channelName, msgType, payload) {
+      const payloadBytes = encodeWitPayloadUtf8(payload !== void 0 ? JSON.stringify(payload) : "{}");
+      const result = safeCall(channelPublish, "", channelName, msgType, payloadBytes);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+      return result;
+    }
+    /** Subscribe to a channel (pub/sub). Returns subscription ID. */
+    subscribe(channelName, filter = "") {
+      const result = safeCall(channelSubscribe, "", channelName, filter);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+      return result;
+    }
+    /** Cancel a subscription by ID. */
+    unsubscribe(subscriptionId) {
+      const result = safeCall(channelUnsubscribe, subscriptionId);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+    }
+    /** Acknowledge successful processing (prevents redelivery). */
+    ack(channelName, messageId) {
+      const result = safeCall(channelAck, "", channelName, messageId);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+    }
+    /** Negative-acknowledge a message. requeue=true retries; false sends to dead-letter. */
+    nack(channelName, messageId, requeue = true) {
+      const result = safeCall(channelNack, "", channelName, messageId, requeue);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+    }
+    /** Create a channel if it does not exist. maxSize=0 means unbounded. */
+    create(channelName, maxSize = 0, messageTtlMs = 0) {
+      const result = safeCall(channelCreate, "", channelName, maxSize, BigInt(messageTtlMs));
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+    }
+    /** Delete a channel and all pending messages. */
+    delete(channelName) {
+      const result = safeCall(channelDelete, "", channelName);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+    }
+    /** Return the number of pending (unacked) messages in a channel. */
+    depth(channelName) {
+      const result = safeCall(channelDepth, "", channelName);
+      if (typeof result === "bigint")
+        return Number(result);
+      if (typeof result === "number")
+        return result;
+      if (typeof result === "string") {
+        if (result.startsWith("ERROR:"))
+          throw new Error(result);
+        const n = parseInt(result, 10);
+        return isNaN(n) ? 0 : n;
+      }
+      return 0;
+    }
+  };
+  var Outbox = class {
+    /** Dispatch messages to target actors via the outbox relay. Returns [accepted, rejected]. */
+    dispatch(ctx, dispatcherID, targetActorIDs, payload, messageType = "cast", idempotencyKey = "", conflictResolution = "") {
+      const result = safeCall(outboxDispatch, ctx, dispatcherID, targetActorIDs, payload, messageType, idempotencyKey, conflictResolution);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+      if (typeof result === "string" && result.length > 0) {
+        try {
+          const parsed = JSON.parse(result);
+          return [parsed.accepted ?? 0, parsed.rejected ?? 0];
+        } catch (_) {
+          return [0, 0];
+        }
+      }
+      return [0, 0];
+    }
+    /** Get current status of a dispatcher. Returns JSON-encoded status string. */
+    status(ctx, dispatcherID) {
+      const result = safeCall(outboxStatus, ctx, dispatcherID);
+      if (typeof result === "string" && result.startsWith("ERROR:")) {
+        throw new Error(result);
+      }
+      return typeof result === "string" ? result : "";
+    }
+  };
   var Host = class {
     constructor() {
       this.processGroups = new ProcessGroups();
@@ -1734,6 +2856,10 @@
       this.alarm = new AlarmClient();
       this.locks = new LockClient();
       this.blob = new BlobClient();
+      this.channel = new Channel();
+      this.outbox = new Outbox();
+      this.durability = new Durability(host_durability_0_1_exports);
+      this.tasks = new Tasks(host_tasks_0_1_exports);
     }
     /**
      * Create an ergonomic HTTP client for a named service link.
@@ -1862,8 +2988,8 @@
      * WIT `payload` is opaque bytes; pass UTF-8 JSON bytes so the host matches Go/Rust guest JSON.
      */
     sendAfter(delayMs, msgType, payload) {
-      const text = payload !== void 0 ? JSON.stringify(payload) : "{}";
-      const payloadBytes = new TextEncoder().encode(text);
+      const text3 = payload !== void 0 ? JSON.stringify(payload) : "{}";
+      const payloadBytes = new TextEncoder().encode(text3);
       const raw = safeCall(sendAfter, BigInt(delayMs), msgType, payloadBytes);
       if (typeof raw === "string") {
         return raw;
@@ -1977,70 +3103,170 @@
       }
     }
     createShardGroup(request) {
-      const reqBytes = encodeCreateShardGroupRequest(request);
+      const wireReq = {
+        group_id: request.groupId,
+        actor_type: request.actorType,
+        shard_count: request.shardCount,
+        partition_strategy: request.partitionStrategy ?? "hash",
+        rebalance_policy: request.rebalancePolicy ?? "manual",
+        placement: request.placement ? {
+          strategy: request.placement.strategy ?? "from_registry",
+          node_ids: request.placement.nodeIds ?? [],
+          cluster: request.placement.cluster ?? ""
+        } : void 0,
+        initial_state: request.initialState,
+        metadata: request.metadata
+      };
+      const reqBytes = encodeCreateShardGroupRequest(wireReq);
       const result = safeCall(createShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
       const bytes2 = hostPayloadToBytes(result);
       if (bytes2.length === 0)
-        return { shard_actor_ids: [] };
+        return { groupId: "", actorType: "", shardActorIds: [], shardCount: 0 };
       const decoded = decodeCreateShardGroupResponse(bytes2);
       const group = decoded.group ?? {};
-      return { ...group, ...decoded };
+      const config = group.config ?? {};
+      return {
+        groupId: config.group_id ?? "",
+        actorType: group.actor_type ?? "",
+        shardActorIds: group.shard_actor_ids ?? [],
+        shardCount: config.shard_count ?? 0
+      };
     }
     bulkUpdateShardGroup(request) {
-      const result = safeCall(bulkUpdateShardGroup, JSON.stringify(request));
+      const wireReq = {
+        group_id: request.groupId,
+        updates: request.updates,
+        consistency_level: request.consistencyLevel === "strong" ? 2 : request.consistencyLevel === "sequential" ? 3 : 1,
+        timeout_ms: request.timeoutMs ?? 5e3,
+        wait_for_responses: request.waitForResponses ?? false
+      };
+      const reqBytes = encodeBulkUpdateShardGroupRequest(wireReq);
+      const result = safeCall(bulkUpdateShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
-      return JSON.parse(result);
+      const bytes2 = hostPayloadToBytes(result);
+      if (bytes2.length === 0)
+        return { updates_sent: 0, updates_succeeded: 0, updates_failed: 0, errors: [] };
+      return decodeBulkUpdateShardGroupResponse(bytes2);
     }
     mapShardGroup(request) {
-      const result = safeCall(mapShardGroup, JSON.stringify(request));
+      const wireReq = {
+        group_id: request.groupId,
+        map_function: request.mapFunction,
+        timeout_ms: request.timeoutMs ?? 3e4,
+        min_responses: request.minResponses ?? 0
+      };
+      const reqBytes = encodeMapShardGroupRequest(wireReq);
+      const result = safeCall(mapShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
-      return JSON.parse(result);
+      const bytes2 = hostPayloadToBytes(result);
+      if (bytes2.length === 0)
+        return { shard_results: [] };
+      return decodeMapShardGroupResponse(bytes2);
     }
     scatterGather(request) {
-      const reqBytes = encodeScatterGatherRequest(request);
+      const wireReq = {
+        group_id: request.groupId,
+        query: request.query,
+        aggregation: request.aggregation ?? "concat",
+        timeout_ms: request.timeoutMs ?? 3e4,
+        min_responses: request.minResponses ?? 0
+      };
+      const reqBytes = encodeScatterGatherRequest(wireReq);
       const result = safeCall(scatterGather, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
       const bytes2 = hostPayloadToBytes(result);
       if (bytes2.length === 0)
-        return { shard_responses: [] };
-      return decodeScatterGatherResponse(bytes2);
+        return { shardResponses: [] };
+      const decoded = decodeScatterGatherResponse(bytes2);
+      return { shardResponses: decoded.shard_responses.map((r) => ({
+        shardId: r.shard_id ?? 0,
+        shardActorId: r.shard_actor_id ?? "",
+        payload: r.payload ?? {},
+        success: r.success ?? false,
+        error: r.error ?? ""
+      })) };
     }
     broadcastShardGroup(request) {
-      const result = safeCall(broadcastShardGroup, JSON.stringify(request));
+      const wireReq = {
+        group_id: request.groupId,
+        message: request.message,
+        timeout_ms: request.timeoutMs ?? 3e4,
+        min_acks: request.minAcks ?? 0
+      };
+      const reqBytes = encodeBroadcastShardGroupRequest(wireReq);
+      const result = safeCall(broadcastShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
-      return JSON.parse(result);
+      const bytes2 = hostPayloadToBytes(result);
+      if (bytes2.length === 0)
+        return { shard_responses: [] };
+      return decodeBroadcastShardGroupResponse(bytes2);
     }
     reduceShardGroup(request) {
-      const result = safeCall(reduceShardGroup, JSON.stringify(request));
+      const wireReq = {
+        group_id: request.groupId,
+        map_function: request.mapFunction,
+        reduction: request.reduction,
+        target: request.target,
+        timeout_ms: request.timeoutMs ?? 3e4,
+        min_responses: request.minResponses ?? 0
+      };
+      const reqBytes = encodeReduceShardGroupRequest(wireReq);
+      const result = safeCall(reduceShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
-      return JSON.parse(result);
+      const bytes2 = hostPayloadToBytes(result);
+      if (bytes2.length === 0)
+        return { shard_responses: [] };
+      return decodeReduceShardGroupResponse(bytes2);
     }
     allReduceShardGroup(request) {
-      const result = safeCall(allReduceShardGroup, JSON.stringify(request));
+      const wireReq = {
+        group_id: request.groupId,
+        map_function: request.mapFunction,
+        reduction: request.reduction,
+        target: request.target,
+        timeout_ms: request.timeoutMs ?? 3e4,
+        min_responses: request.minResponses ?? 0
+      };
+      const reqBytes = encodeAllReduceShardGroupRequest(wireReq);
+      const result = safeCall(allReduceShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
-      return JSON.parse(result);
+      const bytes2 = hostPayloadToBytes(result);
+      if (bytes2.length === 0)
+        return { shard_responses: [] };
+      return decodeAllReduceShardGroupResponse(bytes2);
     }
     barrierShardGroup(request) {
-      const result = safeCall(barrierShardGroup, JSON.stringify(request));
+      const wireReq = {
+        group_id: request.groupId,
+        barrier_id: request.barrierId,
+        round: request.round ?? 0,
+        timeout_ms: request.timeoutMs ?? 3e4,
+        min_acks: request.minAcks ?? 0
+      };
+      const reqBytes = encodeBarrierShardGroupRequest(wireReq);
+      const result = safeCall(barrierShardGroup, reqBytes);
       if (typeof result === "string" && result.startsWith("ERROR:")) {
         throw new Error(result);
       }
-      return JSON.parse(result);
+      const bytes2 = hostPayloadToBytes(result);
+      if (bytes2.length === 0)
+        return { shard_responses: [] };
+      return decodeBarrierShardGroupResponse(bytes2);
     }
     spawnActors(request) {
       const result = safeCall(spawnActors, JSON.stringify(request));
@@ -2512,7 +3738,7 @@
     }
   }
 
-  // ../../../../sdks/typescript/dist/ws_thin_client.js
+  // ../../../../sdks/typescript/dist/ulid.js
   var CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
   function newUlid() {
     const now = Date.now();
@@ -2541,6 +3767,8 @@
     }
     return ts + rand;
   }
+
+  // ../../../../sdks/typescript/dist/ws_thin_client.js
   var WsThinClient = class {
     constructor(opts) {
       this.opts = opts;
@@ -2638,8 +3866,9 @@
       this.messageHandler = handler2;
     }
     /**
-     * Send a SWIM-compatible ping to a target node and return its resource hints.
-     * The target nodeId must be known to the server (registered in SWIM membership).
+     * Send a SWIM-compatible ping and return the resource hints of the answer. The server
+     * answers for itself whatever `targetNodeId` is; the id only names the node in the timeout
+     * error (the wire PingRequest has no target field).
      */
     async pingNode(targetNodeId, timeoutMs = 5e3) {
       const requestId = newUlid();
@@ -2838,10 +4067,10 @@
     9689,
     9941
   ];
-  function log2(text, cls = "info") {
+  function log2(text3, cls = "info") {
     const div = document.createElement("div");
     div.className = `log-entry ${cls}`;
-    div.textContent = `${(/* @__PURE__ */ new Date()).toLocaleTimeString()} ${text}`;
+    div.textContent = `${(/* @__PURE__ */ new Date()).toLocaleTimeString()} ${text3}`;
     logDiv.insertBefore(div, logDiv.firstChild);
     while (logDiv.children.length > 150)
       logDiv.removeChild(logDiv.lastChild);

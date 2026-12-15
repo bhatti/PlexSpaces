@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: In-process mailbox cost with deduplication off, on (unique keys) and on (duplicates)
+kind: bench
+langs: rust-embedded
+bench_sections: idempotency
+bench_messages: 200000

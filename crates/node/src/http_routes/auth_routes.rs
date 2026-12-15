@@ -448,6 +448,8 @@ async fn list_api_tokens(
                 "prefix": t.prefix,
                 "scopes": t.scopes,
                 "namespaces": t.namespaces,
+                "roles": t.roles,
+                "is_admin": t.is_admin,
                 "created_at": t.created_at.as_ref().map(|ts| ts.seconds),
                 "expires_at": t.expires_at.as_ref().map(|ts| ts.seconds),
                 "last_used_at": t.last_used_at.as_ref().map(|ts| ts.seconds),
@@ -475,6 +477,9 @@ struct CreateTokenRequest {
     /// Namespaces the token may reach; none (fail closed) when absent.
     #[serde(default)]
     namespaces: Vec<String>,
+    /// Roles the token carries (e.g. `admin`); none (a regular token) when absent.
+    #[serde(default)]
+    roles: Vec<String>,
 }
 
 /// Who a token is minted for: its user, tenant, admin flag and, when the user is not the
@@ -574,6 +579,7 @@ fn validate_token_request<'a>(
     })?;
     plexspaces_common::validate_namespace_entries(&body.namespaces)
         .map_err(|e| http_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    token_request::validate_roles(&body.roles).map_err(token_request_refused)?;
     Ok(ValidatedTokenRequest { jwt_key_pair, scopes: checked.scopes, ttl_secs: checked.ttl_secs })
 }
 
@@ -613,6 +619,15 @@ async fn mint_api_token(
     )
     .await?;
     let namespaces = granted_namespaces(claims, &subject, &body.namespaces)?;
+    let roles = token_request::grant_token_roles(&body.roles, &claims.roles, claims.is_admin)
+        .map_err(|e| http_error(StatusCode::FORBIDDEN, e.to_string()))?;
+    let is_admin = token_request::roles_make_admin(&roles);
+    if is_admin && !subject.is_admin {
+        return Err(http_error(
+            StatusCode::FORBIDDEN,
+            "a token is never more privileged than the user it is minted for",
+        ));
+    }
     let record = ApiToken {
         token_id: ulid::Ulid::new().to_string(),
         user_id: subject.user_id,
@@ -621,7 +636,8 @@ async fn mint_api_token(
         scopes,
         namespaces,
         expires_at: expires_at.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
-        is_admin: subject.is_admin,
+        is_admin,
+        roles,
         ..Default::default()
     };
 
@@ -645,6 +661,8 @@ async fn mint_api_token(
         "name": token.name,
         "scopes": token.scopes,
         "namespaces": token.namespaces,
+        "roles": token.roles,
+        "is_admin": token.is_admin,
         "token": jwt,
         "expires_at": token.expires_at.as_ref().map(|ts| ts.seconds),
     })))
@@ -740,6 +758,16 @@ mod tests {
             .await
             .unwrap();
         let repo = SqlUserRepository::new(pool);
+        // The first user of a tenant is its admin; the user returned is a member after it.
+        for email in ["first@example.com", "u@example.com"] {
+            repo.get_or_create_by_email(&GetOrCreateByEmailRequest {
+                email: email.to_string(),
+                tenant_id: tenant.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
         let (user, _) = repo
             .get_or_create_by_email(&GetOrCreateByEmailRequest {
                 email: "u@example.com".to_string(),

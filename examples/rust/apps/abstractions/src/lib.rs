@@ -604,8 +604,14 @@ use plexspaces::actor::host_ts::{ts_read, ts_read_all, ts_take, ts_write};
             .and_then(|value| value.as_str())
             .unwrap_or("");
         let init_config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
+        // Several specs share this class, so the node picks the spec by role; without one it
+        // falls back to the actor name, which matches none of them.
+        let role = init_config
+            .get("role")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
         let init_json = init_config.to_string();
-        match host_result(spawn(&module_ref, actor_id, "", &init_json), "spawn") {
+        match host_result(spawn(&module_ref, actor_id, role, &init_json), "spawn") {
             Ok(spawned_id) => {
                 with_state(|state| {
                     state.last_spawned_id = spawned_id.clone();

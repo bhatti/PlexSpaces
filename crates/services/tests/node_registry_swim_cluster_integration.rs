@@ -17,7 +17,7 @@ use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, node_service_server::NodeServiceServer,
     ConnectNodesRequest, ListConnectedNodesRequest, NodeConfig, ReleaseSpec, SecurityConfig,
 };
-use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
+use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig, NodeState};
 use plexspaces_services::node_service::NodeServiceImpl;
 use plexspaces_services::ServiceLocatorImpl;
 use tokio::net::TcpListener;
@@ -53,6 +53,8 @@ async fn spawn_gossip_node(
     nr_config.gossip_enabled = true;
     nr_config.swim_config.protocol_period = Duration::from_millis(20);
     nr_config.swim_config.probe_timeout = Duration::from_secs(2);
+    nr_config.swim_config.probe_interval = Duration::from_millis(50);
+    nr_config.swim_config.probe_backoff_max = Duration::from_millis(200);
 
     let node_registry = Arc::new(NodeRegistry::new(
         object_registry.clone(),
@@ -217,5 +219,109 @@ async fn swim_reconcile_stamps_local_cluster_when_peer_ping_omits_cluster_name(
          (peer returns empty cluster_name in PingResponse)"
     );
 
+    Ok(())
+}
+
+/// A seed that is not up when this node connects keeps its placeholder registration and is
+/// probed again and again (backed off), so the node finds it when it starts later and replaces
+/// the placeholder with the real identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seed_that_starts_after_the_connect_is_found_by_the_probe_loop(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // A free port that nothing listens on yet.
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let seed_addr = reserved.local_addr()?;
+    drop(reserved);
+
+    let observer = spawn_gossip_node("node-a", "127.0.0.1:0", "heat", Some("heat")).await?;
+    let mut client =
+        NodeServiceClient::connect(format!("http://127.0.0.1:{}", observer.grpc_addr.port()))
+            .await?;
+    let connect = client
+        .connect_nodes(Request::new(ConnectNodesRequest {
+            request_id: ulid::Ulid::new().to_string(),
+            node_addresses: vec![seed_addr.to_string()],
+            cluster: "heat".into(),
+            timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(connect.failed.len(), 1, "the seed is not up yet: {connect:?}");
+
+    observer.node_registry.start_gossip_protocol();
+    let _peer = spawn_gossip_node("node-b", &seed_addr.to_string(), "heat", Some("heat")).await?;
+
+    let mut changes = observer.node_registry.swim().subscribe_changes();
+    let found = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let list = client
+                .list_connected_nodes(Request::new(ListConnectedNodesRequest {
+                    request_id: ulid::Ulid::new().to_string(),
+                    cluster: "heat".into(),
+                    page_size: 100,
+                    page_token: String::new(),
+                    include_health: false,
+                }))
+                .await?
+                .into_inner();
+            if list.nodes.iter().any(|n| n.node_id == "node-b") {
+                return Ok::<bool, tonic::Status>(true);
+            }
+            if changes.changed().await.is_err() {
+                return Ok(false);
+            }
+        }
+    })
+    .await
+    .unwrap_or(Ok(false))?;
+    assert!(found, "the probe loop should find node-b once it listens on the seed address");
+
+    observer.node_registry.stop_gossip_protocol().await;
+    Ok(())
+}
+
+/// A live peer is probed again and again, not once: each answer is reconciled into the cache
+/// (waking subscribers) and moves the peer's last successful probe forward. This is what keeps
+/// its registration inside the heartbeat staleness window on a node with no shared database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_peer_is_probed_again_and_again(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let observer = spawn_gossip_node("node-a", "127.0.0.1:0", "heat", Some("heat")).await?;
+    let peer = spawn_gossip_node("node-b", "127.0.0.1:0", "heat", Some("heat")).await?;
+    let mut client =
+        NodeServiceClient::connect(format!("http://127.0.0.1:{}", observer.grpc_addr.port()))
+            .await?;
+    let connect = client
+        .connect_nodes(Request::new(ConnectNodesRequest {
+            request_id: ulid::Ulid::new().to_string(),
+            node_addresses: vec![peer.grpc_addr.to_string()],
+            cluster: "heat".into(),
+            timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+        }))
+        .await?
+        .into_inner();
+    assert!(connect.failed.is_empty(), "{connect:?}");
+
+    let mut changes = observer.node_registry.swim().subscribe_changes();
+    let first = observer
+        .node_registry
+        .swim()
+        .get_member("node-b")
+        .await
+        .and_then(|m| m.last_probe_success);
+    observer.node_registry.start_gossip_protocol();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // The first probe moves it off its start; three more answers show the loop keeps going.
+        for _ in 0..4 {
+            changes.changed().await.expect("the observer is alive");
+        }
+    })
+    .await?;
+
+    let member = observer.node_registry.swim().get_member("node-b").await.unwrap();
+    let last = member.last_probe_success.expect("node-b answered a probe");
+    assert!(first.map_or(true, |first| last > first));
+    assert_eq!(member.state, NodeState::Alive);
+    observer.node_registry.stop_gossip_protocol().await;
     Ok(())
 }

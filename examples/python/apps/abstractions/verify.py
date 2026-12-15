@@ -61,15 +61,15 @@ def main() -> None:
     mock_host = _get_host()
     host.kv.put("abstractions/config", "ready")
     host.ts.write(["abstractions", "task", "t-1"])
-    host.blob_upload("abstractions/blob-1", "aGVsbG8=", "text/plain")
+    mock_host.blob_upload("abstractions/blob-1", "aGVsbG8=", "text/plain")
     host.process_groups.join("abstractions-group")
     host.send("abstractions-channel", "publish", {"channel": "alerts", "body": "direct"})
     host.process_groups.broadcast("abstractions-group", "notify", {"ok": True})
     timer_id = host.send_after(250, "tick", {"kind": "timer"})
     spawned_id = host.spawn("abstractions", "abstractions-actor", "", {"count": "1"})
-    assert json.loads(host.kv.list("abstractions/")) == ["abstractions/config"]
+    assert host.kv.list("abstractions/") == ["abstractions/config"]
     assert host.ts.read(["abstractions", "task", None]) == ["abstractions", "task", "t-1"]
-    assert json.loads(host.blob_list("abstractions/")) == ["abstractions/blob-1"]
+    assert json.loads(mock_host.blob_list("abstractions/")) == ["abstractions/blob-1"]
     assert host.process_groups.members("abstractions-group") == ["mock-actor"]
     assert mock_host._sent_messages[-1]["to"] == "abstractions-channel"
     assert mock_host._sent_messages[-1]["msg_type"] == "publish"

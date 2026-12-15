@@ -4,10 +4,23 @@
 // Uses esbuild with browser platform so WebSocket global is not polyfilled.
 
 import * as esbuild from "esbuild";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// The virtual WIT imports (plexspaces:actor/...) exist only inside a WASM component, so the
+// browser bundle gets a no-op module per interface. Its export names come from the SDK's
+// generated .d.ts for that interface, which keeps the stubs in step with the WIT.
+const GENERATED = join(__dirname, "../../../../sdks/typescript/src/generated/interfaces");
+
+function witStub(specifier) {
+  const name = specifier.replace(/@.*$/, "").replace(/[:/]/g, "-");
+  const dts = readFileSync(join(GENERATED, `${name}.d.ts`), "utf8");
+  const fns = [...dts.matchAll(/^export function (\w+)/gm)].map((m) => m[1]);
+  return fns.map((fn) => `export const ${fn} = () => undefined;`).join("\n");
+}
 
 await esbuild.build({
   entryPoints: [join(__dirname, "static", "client.ts")],
@@ -32,36 +45,8 @@ await esbuild.build({
   plugins: [{
     name: "stub-wit",
     setup(build) {
-      build.onResolve({ filter: /^plexspaces:/ }, args => ({
-        path: args.path, namespace: "wit-stub",
-      }));
-      // Return a module that exports every name as a no-op function
-      build.onLoad({ filter: /.*/, namespace: "wit-stub" }, () => ({
-        contents: `
-const _noop = () => undefined;
-export default _noop;
-export const send = _noop, ask = _noop, log = _noop, nowMs = _noop,
-  selfId = _noop, spawn = _noop, stop = _noop, link = _noop, unlink = _noop,
-  monitor = _noop, demonitor = _noop, sendAfter = _noop,
-  kvGet = _noop, kvPut = _noop, kvDelete = _noop, kvList = _noop,
-  kvPutWithTtl = _noop, kvGetTtl = _noop, kvCas = _noop, kvIncrement = _noop,
-  kvMultiGet = _noop, kvMultiPut = _noop,
-  alarmSet = _noop, alarmGet = _noop, alarmDelete = _noop,
-  tsWrite = _noop, tsRead = _noop, tsTake = _noop, tsReadAll = _noop,
-  lockAcquire = _noop, lockRelease = _noop, lockRenew = _noop,
-  blobUpload = _noop, blobDownload = _noop, blobDelete = _noop, blobList = _noop,
-  pgJoin = _noop, pgLeave = _noop, pgMembers = _noop, pgBroadcast = _noop,
-  poolCheckout = _noop, poolCheckin = _noop, poolGetMetrics = _noop,
-  createShardGroup = _noop, bulkUpdateShardGroup = _noop, mapShardGroup = _noop,
-  scatterGather = _noop, broadcastShardGroup = _noop, reduceShardGroup = _noop,
-  allReduceShardGroup = _noop, barrierShardGroup = _noop, spawnActors = _noop,
-  applicationMetricsAdd = _noop, applicationGetMetrics = _noop,
-  applicationGetStatus = _noop, httpFetch = _noop,
-  register = _noop, unregister = _noop, lookup = _noop,
-  lookupByAlias = _noop, discover = _noop, heartbeat = _noop;
-`,
-        loader: "js",
-      }));
+      build.onResolve({ filter: /^plexspaces:/ }, args => ({ path: args.path, namespace: "wit-stub" }));
+      build.onLoad({ filter: /.*/, namespace: "wit-stub" }, args => ({ contents: witStub(args.path), loader: "js" }));
     },
   }],
 });

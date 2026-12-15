@@ -6,8 +6,6 @@
     <title>Application - PlexSpaces</title>
     <link rel="stylesheet" href="/static/dashboard.css">
     <script src="/static/dashboard/layout.js"></script>
-    <script src="https://unpkg.com/uplot@1.6.24/dist/uPlot.iife.min.js"></script>
-    <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.24/dist/uPlot.min.css">
 </head>
 <body>
     <div class="dashboard-container">
@@ -160,12 +158,6 @@
             avgLatency: [],
             maxLatency: [],
         };
-        const charts = {
-            actors: null,
-            messages: null,
-            latency: null,
-            supervisors: null,
-        };
 
         function escapeHtml(value) {
             return String(value ?? '')
@@ -232,45 +224,15 @@
             return Math.max(0, ...Object.values(metrics.latency_max_ms || {}).map(value => Number(value || 0)));
         }
 
-        function renderSingleChart(targetId, key, yLabel, seriesKeys, lines) {
-            const target = document.getElementById(targetId);
-            if (!target || metricHistory.time.length < 2 || typeof uPlot === 'undefined') {
-                return;
-            }
-            const width = Math.max(target.clientWidth || 420, 420);
-            const height = 220;
-            const data = [metricHistory.time, ...seriesKeys.map(seriesKey => metricHistory[seriesKey])];
-            const options = {
-                width,
-                height,
-                legend: { show: true },
-                scales: { x: { time: true } },
-                axes: [{ label: 'Time' }, { label: yLabel }],
-                series: [{}, ...lines],
-            };
-            if (charts[key]) {
-                charts[key].setData(data);
-                charts[key].setSize({ width, height });
-            } else {
-                charts[key] = new uPlot(options, data, target);
-            }
-        }
-
         function renderCharts() {
-            renderSingleChart('application-actors-chart', 'actors', 'Actors', ['actors'], [
-                { label: 'Actors', stroke: '#5B8C5A', width: 2 },
-            ]);
-            renderSingleChart('application-messages-chart', 'messages', 'Count', ['messages', 'errors'], [
-                { label: 'Messages', stroke: '#0097A7', width: 2 },
-                { label: 'Errors', stroke: '#E65100', width: 2 },
-            ]);
-            renderSingleChart('application-latency-chart', 'latency', 'ms', ['avgLatency', 'maxLatency'], [
-                { label: 'Average', stroke: '#2E86AB', width: 2 },
-                { label: 'Max', stroke: '#E63946', width: 2 },
-            ]);
-            renderSingleChart('application-supervisors-chart', 'supervisors', 'Supervisors', ['supervisors'], [
-                { label: 'Supervisors', stroke: '#F18F01', width: 2 },
-            ]);
+            const draw = (id, unit, lines) => PlexCharts.line(document.getElementById(id), {
+                time: metricHistory.time, unit,
+                series: lines.map(([label, key]) => ({ label, values: metricHistory[key] })),
+            });
+            draw('application-actors-chart', 'count', [['Actors', 'actors']]);
+            draw('application-messages-chart', 'count', [['Messages', 'messages'], ['Errors', 'errors']]);
+            draw('application-latency-chart', 'ms', [['Average', 'avgLatency'], ['Max', 'maxLatency']]);
+            draw('application-supervisors-chart', 'count', [['Supervisors', 'supervisors']]);
         }
 
         function trackAppMetrics(metrics) {
@@ -510,9 +472,7 @@
                     loadActors();
                 });
             });
-            refreshPage();
-            setInterval(refreshPage, 5000);
-            window.addEventListener('resize', renderCharts);
+            dashboardPoll(refreshPage, 5000);
         });
     </script>
 </body>

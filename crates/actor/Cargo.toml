@@ -14,7 +14,7 @@ plexspaces-service-traits = { path = "../service-traits" }
 plexspaces-facet = { workspace = true }
 plexspaces-proto = { workspace = true }
 plexspaces-keyvalue = { workspace = true }
-plexspaces-channel = { path = "../channel", features = ["sql-backend", "mailbox"] }
+plexspaces-channel = { path = "../channel", features = ["sql-backend", "mailbox", "channel-service"] }
 plexspaces-tuplespace = { workspace = true }
 plexspaces-journaling = { path = "../journaling" }
 plexspaces-common = { path = "../common" }

@@ -39,6 +39,10 @@ pub const MAX_TOKEN_NAME_BYTES: usize = 255;
 pub const MAX_TOKEN_SCOPES: usize = 32;
 /// Longest scope string.
 pub const MAX_SCOPE_BYTES: usize = 64;
+/// Most roles one token may carry (the proto's `max_items`).
+pub const MAX_TOKEN_ROLES: usize = 16;
+/// Longest role string (the proto's `max_len`).
+pub const MAX_ROLE_BYTES: usize = 64;
 
 /// Why a token request was refused; the text names the field and the limit.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -56,9 +60,82 @@ pub enum TokenRequestError {
     /// `A-Z a-z 0-9 : . _ -`.
     #[error("a scope is 1 to {MAX_SCOPE_BYTES} characters of A-Z a-z 0-9 : . _ -")]
     InvalidScope,
+    /// More than [`MAX_TOKEN_ROLES`] roles.
+    #[error("a token carries at most {MAX_TOKEN_ROLES} roles")]
+    TooManyRoles,
+    /// A role that is empty, longer than [`MAX_ROLE_BYTES`] or holds characters outside
+    /// `A-Z a-z 0-9 . _ -`.
+    #[error("a role is 1 to {MAX_ROLE_BYTES} characters of A-Z a-z 0-9 . _ -")]
+    InvalidRole,
     /// The lifetime is outside `1..=`[`MAX_TOKEN_TTL_SECS`].
     #[error("ttl must be between 1 and {MAX_TOKEN_TTL_SECS} seconds (365 days)")]
     TtlOutOfRange,
+}
+
+/// Checks the shape of the requested roles (count, length, characters), the same bounds the
+/// proto declares, so the HTTP door, which has no generated validator, enforces them too.
+///
+/// # Errors
+/// [`TokenRequestError::TooManyRoles`] or [`TokenRequestError::InvalidRole`].
+pub fn validate_roles(roles: &[String]) -> Result<(), TokenRequestError> {
+    if roles.len() > MAX_TOKEN_ROLES {
+        return Err(TokenRequestError::TooManyRoles);
+    }
+    let valid = |role: &String| {
+        (1..=MAX_ROLE_BYTES).contains(&role.len())
+            && role.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if roles.iter().all(valid) { Ok(()) } else { Err(TokenRequestError::InvalidRole) }
+}
+
+/// The role that makes a token an admin token (JWT `is_admin`).
+pub const ADMIN_ROLE: &str = "admin";
+
+/// Why a requested role was refused: the minter may not grant it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TokenRoleError {
+    /// The `admin` role was requested by a caller that is not an admin.
+    #[error("only an admin may create an admin token")]
+    AdminRoleNotAllowed,
+    /// A role the caller does not hold.
+    #[error("the caller does not hold the role '{0}'")]
+    RoleNotHeld(String),
+}
+
+/// The roles a new token carries, or the reason the minter may not grant them.
+///
+/// An admin may grant any role (the request-level limits are in the proto). Any other caller
+/// may grant only roles it holds itself and never `admin`, so a regular user mints regular
+/// tokens and cannot raise its own privilege through a token. Duplicates are dropped, order is
+/// kept.
+///
+/// # Errors
+/// [`TokenRoleError::AdminRoleNotAllowed`] or [`TokenRoleError::RoleNotHeld`].
+pub fn grant_token_roles(
+    requested: &[String],
+    caller_roles: &[String],
+    caller_is_admin: bool,
+) -> Result<Vec<String>, TokenRoleError> {
+    let mut granted: Vec<String> = Vec::with_capacity(requested.len());
+    for role in requested {
+        if !caller_is_admin {
+            if role == ADMIN_ROLE {
+                return Err(TokenRoleError::AdminRoleNotAllowed);
+            }
+            if !caller_roles.contains(role) {
+                return Err(TokenRoleError::RoleNotHeld(role.clone()));
+            }
+        }
+        if !granted.contains(role) {
+            granted.push(role.clone());
+        }
+    }
+    Ok(granted)
+}
+
+/// Whether a token with these roles is an admin token.
+pub fn roles_make_admin(roles: &[String]) -> bool {
+    roles.iter().any(|r| r == ADMIN_ROLE)
 }
 
 /// A token request that met the rules.
@@ -134,6 +211,36 @@ mod tests {
         assert_eq!(refused("n", &[""], None), Err(TokenRequestError::InvalidScope));
         assert_eq!(refused("n", &["a b"], None), Err(TokenRequestError::InvalidScope));
         assert_eq!(refused("n", &[&"s".repeat(65)], None), Err(TokenRequestError::InvalidScope));
+    }
+
+    #[test]
+    fn an_admin_grants_any_role_and_a_regular_user_only_its_own_without_admin() {
+        let roles = |items: &[&str]| scopes(items);
+        let admin = grant_token_roles(&roles(&["admin", "ci", "ci"]), &[], true).unwrap();
+        assert_eq!(admin, roles(&["admin", "ci"]));
+        assert!(roles_make_admin(&admin));
+
+        let held = roles(&["developer"]);
+        assert_eq!(grant_token_roles(&roles(&["developer"]), &held, false).unwrap(), roles(&["developer"]));
+        assert!(grant_token_roles(&[], &held, false).unwrap().is_empty());
+        assert_eq!(
+            grant_token_roles(&roles(&["admin"]), &roles(&["admin"]), false),
+            Err(TokenRoleError::AdminRoleNotAllowed)
+        );
+        assert_eq!(
+            grant_token_roles(&roles(&["billing"]), &held, false),
+            Err(TokenRoleError::RoleNotHeld("billing".to_string()))
+        );
+        assert!(!roles_make_admin(&roles(&["developer"])));
+    }
+
+    #[test]
+    fn roles_are_bounded_in_count_length_and_characters() {
+        assert!(validate_roles(&scopes(&["admin", "ci.runner-1"])).is_ok());
+        assert_eq!(validate_roles(&scopes(&["r"; 17])), Err(TokenRequestError::TooManyRoles));
+        for bad in ["", "a b", "a,b", &"r".repeat(65)] {
+            assert_eq!(validate_roles(&scopes(&[bad])), Err(TokenRequestError::InvalidRole), "{bad}");
+        }
     }
 
     #[test]

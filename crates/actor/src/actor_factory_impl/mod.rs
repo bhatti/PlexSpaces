@@ -40,6 +40,7 @@
 mod activation;
 mod built_actor;
 mod factory;
+mod idempotency;
 mod object_registry;
 mod scope;
 mod spawn;

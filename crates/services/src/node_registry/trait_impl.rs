@@ -97,12 +97,16 @@ impl NodeRegistryTrait for NodeRegistry {
         self.start_gossip_protocol_impl();
     }
 
-    fn stop_gossip_protocol(&self) {
-        self.stop_gossip_protocol_impl();
+    async fn stop_gossip_protocol(&self) {
+        self.stop_gossip_protocol_impl().await;
     }
 
     fn is_gossip_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.gossip_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
     }
 
     async fn kickoff_seed_reconcile_ping(
@@ -110,6 +114,7 @@ impl NodeRegistryTrait for NodeRegistry {
         node_id: String,
         node_address: String,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.track_seed_target(&node_id, &node_address).await;
         self.kickoff_seed_reconcile_ping_background(node_id, node_address);
         Ok(())
     }

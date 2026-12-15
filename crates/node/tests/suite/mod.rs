@@ -46,6 +46,7 @@ pub mod service_wrappers_tests;
 pub mod supervisor_tree_spawning_tests;
 pub mod system_service_test;
 pub mod tuplespace_service_test;
+pub mod virtual_actor_cleanup_tests;
 pub mod virtual_actor_comprehensive_tests;
 pub mod virtual_actor_get_or_activate_tests;
 pub mod virtual_actor_named_definition_tests;

@@ -62,6 +62,13 @@ pub enum ComponentBindings {
     SimpleActor(crate::simple_component_host::ActorWorld),
 }
 
+/// The text of a failed guest call: the error with its root cause. `Display` of a wasmtime
+/// error is only its outermost context (the backtrace), so the trap reason (out of fuel, memory
+/// limit, unreachable) would be lost.
+fn trap_chain(error: &wasmtime::Error) -> String {
+    format!("{error}\ncaused by: {}", error.root_cause())
+}
+
 /// Holds both component store and bindings together under a single lock
 /// This is needed because PlexspacesActor contains references to the store's WASI context
 /// which has non-Sync types (RngCore, clocks, stdio streams).
@@ -150,7 +157,7 @@ impl HostLinkers {
 }
 
 /// Add all simple actor (actor-world) host interfaces to the given component linker.
-/// Centralises the 10 `add_to_linker` calls that were previously duplicated across
+/// Centralises the 11 `add_to_linker` calls that were previously duplicated across
 /// three call-sites in this file.
 #[cfg(feature = "component-model")]
 fn add_simple_actor_interfaces_to_linker(
@@ -180,6 +187,7 @@ fn add_simple_actor_interfaces_to_linker(
     link_iface!(host_shard, "host-shard");
     link_iface!(host_http, "host-http");
     link_iface!(host_durability, "host-durability");
+    link_iface!(host_tasks, "host-tasks");
     Ok(())
 }
 
@@ -1843,7 +1851,7 @@ impl WasmInstance {
                 Err(e) => {
                     return Err(WasmError::ActorFunctionError(format!(
                         "Re-instantiation init() trapped: {}",
-                        e
+                        trap_chain(&e)
                     )));
                 }
             }
@@ -2123,7 +2131,7 @@ impl WasmInstance {
                         )))
                     }
                     Err(e) => {
-                        let error_msg = e.to_string();
+                        let error_msg = trap_chain(&e);
                         tracing::error!(
                             actor_id = %self.actor_id,
                             message_id = %message_id,
@@ -2229,7 +2237,7 @@ impl WasmInstance {
                         error_msg
                     ))),
                     Err(e) => {
-                        let error_msg = e.to_string();
+                        let error_msg = trap_chain(&e);
                         let message_pattern = if message_type_string.eq_ignore_ascii_case("call") {
                             "ask"
                         } else {
@@ -2513,7 +2521,7 @@ impl WasmInstance {
                 ))),
                 Err(e) => Err(WasmError::ActorFunctionError(format!(
                     "get-state() call failed: {}",
-                    e
+                    trap_chain(&e)
                 ))),
             },
             ComponentBindings::PlexspacesActor(plexspaces_bindings) => match plexspaces_bindings
@@ -2524,7 +2532,7 @@ impl WasmInstance {
                 Ok(state_string) => Ok(state_string.into_bytes()),
                 Err(e) => Err(WasmError::ActorFunctionError(format!(
                     "get-state() call failed: {}",
-                    e
+                    trap_chain(&e)
                 ))),
             },
         };
@@ -2620,7 +2628,7 @@ impl WasmInstance {
                 ))),
                 Err(e) => Err(WasmError::ActorFunctionError(format!(
                     "set-state() call failed: {}",
-                    e
+                    trap_chain(&e)
                 ))),
             },
             ComponentBindings::PlexspacesActor(_plexspaces_bindings) => {

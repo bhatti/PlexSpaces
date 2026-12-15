@@ -167,6 +167,11 @@ configurations the provider cannot honour.
 | UDP multicast | no | no | no | no | no | no | no | yes | no |
 | Process group | no | no | no | no | no | no | no | yes | no |
 
+`Channel::expedite` (make deferred, unclaimed messages deliverable now) is supported by the in-memory
+and SQL channels and answers `NotSupported` elsewhere; claimed messages are never touched. The SQL
+repository also offers `get_or_create_with_claim` (a channel with its own claim lease, delivery budget and dead-letter choice, `ClaimOptions`) and
+`pending_channels` (the cross-tenant sweep of channels that hold due work, addresses only).
+
 "Queue" means a message sent before any consumer exists is kept for the first consumer; the
 others are live fan-out where only subscribers present at send time see a message. NATS JetStream
 is not implemented (`jetstream_enabled` is rejected). Exactly-once delivery is not implemented by
@@ -338,7 +343,7 @@ the new incarnation is sent fail to persist.
 ### Idempotency lifecycle
 
 A data message with an `idempotency_key` (and not the `Overwrite` policy, whose key names the slot
-it replaces) is tracked through the node `IdempotencyStore`, scoped by tenant and namespace **and by
+it replaces) is tracked through the actor's opt-in `IdempotencyStore` (`ActorConfig.mailbox.idempotency`; none by default), scoped by tenant and namespace **and by
 mailbox**: the store key is `idempotency_store_key(mailbox_id, key)` (`<len>:<mailbox_id>:<key>`), so
 one client key sent to actor A and then to actor B is two independent entries and B's message is
 delivered. The same actor id after a restart shares its predecessor's keys.
@@ -551,6 +556,8 @@ When a PlexSpaces actor needs to send messages to millions of targets, doing so 
 | `PartitionedOutboxRelay` | Sharded relay: FNV-1a hash → N partitioned OutboxRelay instances | Sender-side |
 | `HashRouter` | Deterministic partition assignment by FNV-1a hash of target actor ID | Sender-side |
 | `dispatch_proto` | Proto encode/decode, config validation, status reporting | Shared |
+| `OutboxRelayService` (`outbox/service.rs`, needs `sql-backend`) | Node outbox: one relay per destination node and scope, started by events and a database sweep, expedited when the destination is seen reachable, retired when idle; implements `OutboxService`. A failed delivery is retried with `runtime.outbox.retry_policy`; unset, 300 attempts doubling from 1 s to a 5 min cap (about 24 h), then dead-lettered. The queued row is the whole proto `Message` | Node |
+| `wake` | `AdaptiveIdle` and `wait_for_wake`: the idle wait shared by the relay, the task workers and the durable mailbox pump | Shared |
 
 ### Architecture
 

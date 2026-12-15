@@ -5,8 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PlexSpaces Dashboard</title>
     <link rel="stylesheet" href="/static/dashboard.css">
-    <script src="https://unpkg.com/uplot@1.6.24/dist/uPlot.iife.min.js"></script>
-    <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.24/dist/uPlot.min.css">
     <script src="/static/dashboard/layout.js"></script>
 </head>
 <body>
@@ -29,7 +27,7 @@
                 <div class="widget-header">Applications</div>
                 <div class="widget-value" id="applications-count">-</div>
             </div>
-            <div class="widget widget-chart">
+            <div class="widget">
                 <div class="widget-header">Actor Messages</div>
                 <div class="widget-value" id="messages-count">-</div>
             </div>
@@ -37,8 +35,12 @@
 
         <section class="widgets-section">
             <div class="widget widget-chart">
-                <div class="widget-header">CPU And Memory</div>
-                <div id="cluster-cpu-memory-chart"></div>
+                <div class="widget-header">CPU</div>
+                <div id="cluster-cpu-chart"></div>
+            </div>
+            <div class="widget widget-chart">
+                <div class="widget-header">Memory</div>
+                <div id="cluster-memory-chart"></div>
             </div>
             <div class="widget widget-chart">
                 <div class="widget-header">Actors</div>
@@ -111,12 +113,6 @@
 
     <script>
         const clusterMetricHistory = { time: [], cpu: [], memory: [], actors: [], messages: [], errors: [], latency: [] };
-        const clusterCharts = {
-            cpuMemory: null,
-            actors: null,
-            messages: null,
-            latency: null,
-        };
         const tableState = {
             nodes: { offset: 0, limit: 10 },
             applications: { offset: 0, limit: 10 },
@@ -185,7 +181,7 @@
             document.getElementById('nodes-count').textContent = summary.total_nodes ?? 0;
             document.getElementById('tenants-count').textContent = summary.total_tenants ?? 0;
             document.getElementById('applications-count').textContent = summary.total_applications ?? 0;
-            document.getElementById('messages-count').textContent = totalMessages;
+            document.getElementById('messages-count').textContent = Number(totalMessages).toLocaleString();
         }
 
         function applicationAverageLatency(metrics) {
@@ -229,61 +225,16 @@
             renderClusterMetricsCharts();
         }
 
-        function renderSingleChart(targetId, key, series) {
-            const target = document.getElementById(targetId);
-            if (!target || clusterMetricHistory.time.length < 2 || typeof uPlot === 'undefined') {
-                return;
-            }
-            const width = Math.max(target.clientWidth || 420, 420);
-            const height = 220;
-            const options = {
-                width,
-                height,
-                legend: { show: true },
-                scales: { x: { time: true } },
-                axes: [{ label: 'Time' }, { label: series.yLabel }],
-                series: [{}, ...series.lines],
-            };
-            const data = [clusterMetricHistory.time, ...series.keys.map(seriesKey => clusterMetricHistory[seriesKey])];
-            if (clusterCharts[key]) {
-                clusterCharts[key].setData(data);
-                clusterCharts[key].setSize({ width, height });
-            } else {
-                clusterCharts[key] = new uPlot(options, data, target);
-            }
-        }
-
         function renderClusterMetricsCharts() {
-            renderSingleChart('cluster-cpu-memory-chart', 'cpuMemory', {
-                yLabel: 'CPU % / Memory bytes',
-                keys: ['cpu', 'memory'],
-                lines: [
-                    { label: 'CPU %', stroke: '#2E86AB', width: 2 },
-                    { label: 'Memory', stroke: '#F18F01', width: 2 },
-                ],
+            const time = clusterMetricHistory.time;
+            const draw = (id, unit, lines) => PlexCharts.line(document.getElementById(id), {
+                time, unit, series: lines.map(([label, key]) => ({ label, values: clusterMetricHistory[key] })),
             });
-            renderSingleChart('cluster-actors-chart', 'actors', {
-                yLabel: 'Actors',
-                keys: ['actors'],
-                lines: [
-                    { label: 'Actors', stroke: '#5B8C5A', width: 2 },
-                ],
-            });
-            renderSingleChart('cluster-messages-chart', 'messages', {
-                yLabel: 'Count',
-                keys: ['messages', 'errors'],
-                lines: [
-                    { label: 'Messages', stroke: '#0097A7', width: 2 },
-                    { label: 'Errors', stroke: '#E65100', width: 2 },
-                ],
-            });
-            renderSingleChart('cluster-latency-chart', 'latency', {
-                yLabel: 'ms',
-                keys: ['latency'],
-                lines: [
-                    { label: 'Avg Latency', stroke: '#7D6608', width: 2 },
-                ],
-            });
+            draw('cluster-cpu-chart', 'percent', [['CPU', 'cpu']]);
+            draw('cluster-memory-chart', 'bytes', [['Memory', 'memory']]);
+            draw('cluster-actors-chart', 'count', [['Actors', 'actors']]);
+            draw('cluster-messages-chart', 'count', [['Messages', 'messages'], ['Errors', 'errors']]);
+            draw('cluster-latency-chart', 'ms', [['Avg latency', 'latency']]);
         }
 
         function updateFooter(systemInfo) {
@@ -409,11 +360,7 @@
             }
         }
 
-        window.addEventListener('DOMContentLoaded', () => {
-            loadDashboard();
-            setInterval(loadDashboard, 5000);
-            window.addEventListener('resize', renderClusterMetricsCharts);
-        });
+        window.addEventListener('DOMContentLoaded', () => dashboardPoll(loadDashboard, 5000));
     </script>
 </body>
 </html>

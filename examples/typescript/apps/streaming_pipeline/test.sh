@@ -51,6 +51,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 read -ra NODE_LIST <<< "$NODES"
+source "$SCRIPT_DIR/../test-common.sh"
 ENTRY_NODE="${NODE_LIST[0]}"
 ENTRY_HOST="${ENTRY_NODE%%:*}"
 ENTRY_PORT="${ENTRY_NODE##*:}"
@@ -122,68 +123,6 @@ if not replaced:
     lines.insert(3, f"seed_nodes = [{seed_nodes}]")
 pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n")
 PY
-}
-
-list_registered_node_count() {
-  local host="$1" port="$2"
-  local raw
-  raw="$(curl -s --connect-timeout 5 --max-time 15 ${AUTH_HEADER:+-H "$AUTH_HEADER"} "http://${host}:${port}/api/v1/nodes?page_size=100" 2>/dev/null || true)"
-  RAW_RESPONSE="$raw" python3 - <<'PY'
-import json
-import os
-
-raw = os.environ.get("RAW_RESPONSE", "").strip()
-if not raw:
-    print(0)
-    raise SystemExit(0)
-try:
-    payload = json.loads(raw)
-except Exception:
-    print(0)
-    raise SystemExit(0)
-nodes = payload.get("nodes", [])
-if not isinstance(nodes, list):
-    print(0)
-    raise SystemExit(0)
-# Only count active nodes (status=2); disconnected/unknown nodes (status=3) must not count
-active = [n for n in nodes if n.get("status") == 2]
-print(len(active))
-PY
-}
-
-wait_for_registry_membership() {
-  local expected="$1"
-  local attempts="${2:-30}"
-  local sleep_s="${3:-2}"
-  local ready=false
-
-  for attempt in $(seq 1 "$attempts"); do
-    ready=true
-    for node in "${NODE_LIST[@]}"; do
-      local host="${node%%:*}"
-      local port="${node##*:}"
-      local count
-      count="$(list_registered_node_count "$host" "$port")"
-      if [[ "$count" -lt "$expected" ]]; then
-        ready=false
-        echo -e "  ${YELLOW}Registry on ${host}:${port} sees ${count}/${expected} nodes (attempt ${attempt}/${attempts})...${NC}"
-        break
-      fi
-    done
-    if [[ "$ready" == "true" ]]; then
-      return 0
-    fi
-    sleep "$sleep_s"
-  done
-
-  echo -e "${RED}Node registry did not converge to ${expected} nodes before the run${NC}"
-  for node in "${NODE_LIST[@]}"; do
-    local host="${node%%:*}"
-    local port="${node##*:}"
-    echo "  Registered nodes from http://${host}:${port}/api/v1/nodes"
-    curl -s --connect-timeout 5 --max-time 30 ${AUTH_HEADER:+-H "$AUTH_HEADER"} "http://${host}:${port}/api/v1/nodes?page_size=100" | sed 's/^/    /' || echo "    (request failed)"
-  done
-  exit 1
 }
 
 echo "Step 0: Build WASM"
@@ -273,16 +212,7 @@ rm -rf "$TEMP_DIR"
 TEMP_DIR=""
 
 echo "Step 1a: Wait for registry convergence"
-wait_for_registry_membership "${#NODE_LIST[@]}" "${STREAMING_PIPELINE_REGISTRY_ATTEMPTS:-5}" "${STREAMING_PIPELINE_REGISTRY_SLEEP_SECS:-2}"
-
-echo "Step 1b: ListConnectedNodes (GET /api/v1/nodes) per node"
-for node in "${NODE_LIST[@]}"; do
-  host="${node%%:*}"
-  port="${node##*:}"
-  echo "  Registered nodes from http://${host}:${port}/api/v1/nodes"
-  curl -s --connect-timeout 5 --max-time 30 ${AUTH_HEADER:+-H "$AUTH_HEADER"} "http://${host}:${port}/api/v1/nodes?page_size=100" | sed 's/^/    /' || echo "    (request failed)"
-done
-echo ""
+wait_for_registry_membership "${#NODE_LIST[@]}" "${STREAMING_PIPELINE_REGISTRY_ATTEMPTS:-5}" "${STREAMING_PIPELINE_REGISTRY_SLEEP_SECS:-2}" || exit 1
 
 BOLD='\033[1m'
 SCALING_SHARDS="${SCALING_SHARDS:-2,4,8,16}"

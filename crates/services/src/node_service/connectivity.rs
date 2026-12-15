@@ -21,18 +21,17 @@
 //! startup through [`NodeConnectivity`].
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 // The tokio clock is the real clock in production; tests pause and advance it.
 use tokio::time::Instant;
 
-use prost_types::Timestamp;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, trace, warn};
 
 use plexspaces_actor::{ConnectNodesResult, NodeConnectivity, NodeRegistryTrait, RequestContext};
 use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, ConnectNodesRequest, ConnectNodesResponse,
-    DisconnectNodesRequest, DisconnectNodesResponse, NodeRegistration, NodeStatus, PingRequest,
+    DisconnectNodesRequest, DisconnectNodesResponse, NodeRegistration, PingRequest,
 };
 
 use plexspaces_service_traits::NodeTransportClient;
@@ -42,7 +41,7 @@ use crate::node_address::{
     canonical_node_address_key, dialable_node_address, node_addresses_equivalent,
 };
 
-/// A seed registered under a placeholder node id, waiting for its reachability probe.
+/// A seed address queued under a placeholder node id, waiting for its reachability probe.
 struct PlaceholderSeed {
     /// The entry as the caller wrote it; the key in the `failed` map.
     entry: String,
@@ -293,36 +292,6 @@ impl NodeServiceImpl {
         format!("{}{}", Self::UNKNOWN_NODE_ID_PREFIX, ulid::Ulid::new())
     }
 
-    pub(super) fn seeded_node_registration(&self, address: &str, cluster_name: &str) -> NodeRegistration {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let mut capabilities = HashMap::new();
-        if !cluster_name.is_empty() {
-            capabilities.insert("cluster".to_string(), cluster_name.to_string());
-        }
-
-        NodeRegistration {
-            node_role: 0,
-            node_id: Self::unknown_node_id(),
-            node_address: dialable_node_address(address),
-            capabilities,
-            status: NodeStatus::NodeStatusReady as i32,
-            last_heartbeat: Some(Timestamp {
-                seconds: now.as_secs() as i64,
-                nanos: now.subsec_nanos() as i32,
-            }),
-            actor_count: 0,
-            message_count: 0,
-            error_count: 0,
-            registered_at: Some(Timestamp {
-                seconds: now.as_secs() as i64,
-                nanos: now.subsec_nanos() as i32,
-            }),
-            resource_hints: None,
-        }
-    }
-
     /// Notify a remote node that we are disconnecting (best-effort)
     pub(super) async fn notify_disconnect(&self, node_id: &str, remote_address: &str) -> Result<(), String> {
         let connections = self
@@ -403,27 +372,6 @@ impl NodeServiceImpl {
         Ok(None)
     }
 
-    /// The cluster this node belongs to: the release spec's, else the one configured at
-    /// construction, else the node config's.
-    async fn effective_local_cluster(&self) -> String {
-        let mut effective_local_cluster = self
-            .release_spec
-            .read()
-            .await
-            .as_ref()
-            .and_then(|s| s.node.as_ref())
-            .map(|n| n.cluster_name.clone())
-            .unwrap_or_else(|| self.local_cluster.clone());
-        if effective_local_cluster.is_empty() {
-            if let Some(cfg) = self.service_locator.get_node_config().await {
-                if !cfg.cluster_name.is_empty() {
-                    effective_local_cluster = cfg.cluster_name;
-                }
-            }
-        }
-        effective_local_cluster
-    }
-
     /// Internal implementation for connecting to node addresses or node_ids.
     /// - Address entries are registered synchronously so placement can see seeded nodes immediately.
     /// - Every registered placeholder is then pinged (all at once) and must answer within
@@ -459,7 +407,6 @@ impl NodeServiceImpl {
         )
         .increment(node_addresses.len() as u64);
 
-        let effective_local_cluster = self.effective_local_cluster().await;
         let local_address_keys = self.local_node_address_keys().await;
 
         // Only connect to nodes not already registered (lookup by address or node_id; node service logic)
@@ -472,7 +419,6 @@ impl NodeServiceImpl {
                 node_registry.as_ref(),
                 &ctx,
                 entry,
-                &effective_local_cluster,
                 &mut connected,
                 &mut failed,
                 &mut placeholders,
@@ -509,7 +455,6 @@ impl NodeServiceImpl {
         node_registry: &dyn NodeRegistryTrait,
         ctx: &RequestContext,
         entry: &str,
-        cluster: &str,
         connected: &mut HashMap<String, String>,
         failed: &mut HashMap<String, String>,
         placeholders: &mut Vec<PlaceholderSeed>,
@@ -521,19 +466,10 @@ impl NodeServiceImpl {
         };
         match already {
             Ok(Some(reg)) => {
-                self.adopt_registered_node(reg, entry, connected, placeholders);
+                self.adopt_registered_node(reg, entry, connected);
             }
             Ok(None) => {
-                self.register_unknown_entry(
-                    node_registry,
-                    ctx,
-                    entry,
-                    cluster,
-                    connected,
-                    failed,
-                    placeholders,
-                )
-                .await;
+                self.queue_seed_entry(entry, connected, failed, placeholders);
             }
             Err(e) => {
                 failed.insert(entry.to_string(), format!("lookup failed: {}", e));
@@ -561,14 +497,12 @@ impl NodeServiceImpl {
         true
     }
 
-    /// Records an already registered node as connected; one still registered under a placeholder
-    /// id is also queued for the reachability probe.
+    /// Records an already registered node as connected.
     fn adopt_registered_node(
         &self,
         reg: NodeRegistration,
         entry: &str,
         connected: &mut HashMap<String, String>,
-        placeholders: &mut Vec<PlaceholderSeed>,
     ) {
         info!(
             node_id = %reg.node_id,
@@ -577,27 +511,15 @@ impl NodeServiceImpl {
             local_node_id = %self.local_node_id,
             "Node already registered, skipping connect"
         );
-        if reg.node_id.starts_with(Self::UNKNOWN_NODE_ID_PREFIX) {
-            placeholders.push(PlaceholderSeed {
-                entry: entry.to_string(),
-                node_id: reg.node_id.clone(),
-                node_address: reg.node_address.clone(),
-            });
-        }
         connected.insert(reg.node_id, reg.node_address);
     }
 
-    /// Handles a seed entry the registry does not know: an address is registered under a
-    /// placeholder id (the SWIM probe later learns the real one) and queued for the reachability
-    /// probe, a node id is a failure.
-    // Why: the three out-maps are the caller's result accumulators; bundling them would only rename the arguments.
-    #[allow(clippy::too_many_arguments)]
-    async fn register_unknown_entry(
+    /// Handles a seed entry the registry does not know: an address is queued for the
+    /// reachability probe under a placeholder id (the answer carries the real id, and only then
+    /// is a node registered), a node id is a failure.
+    fn queue_seed_entry(
         &self,
-        node_registry: &dyn NodeRegistryTrait,
-        ctx: &RequestContext,
         entry: &str,
-        cluster: &str,
         connected: &mut HashMap<String, String>,
         failed: &mut HashMap<String, String>,
         placeholders: &mut Vec<PlaceholderSeed>,
@@ -612,37 +534,25 @@ impl NodeServiceImpl {
             .increment(1);
             return;
         }
-        let registration = self.seeded_node_registration(entry, cluster);
-        let node_id = registration.node_id.clone();
-        let node_address = registration.node_address.clone();
-        match node_registry.register_node(ctx, registration).await {
-            Ok(()) => {
-                if tracing::enabled!(tracing::Level::TRACE) {
-                    trace!(
-                        node_id = %node_id,
-                        node_address = %node_address,
-                        entry = %entry,
-                        local_node_id = %self.local_node_id,
-                        "Registered seed node for reachability probe"
-                    );
-                }
-                placeholders.push(PlaceholderSeed {
-                    entry: entry.to_string(),
-                    node_id: node_id.clone(),
-                    node_address: node_address.clone(),
-                });
-                connected.insert(node_id, node_address);
-            }
-            Err(e) => {
-                failed.insert(entry.to_string(), format!("registration failed: {}", e));
-                metrics::counter!(
-                    "plexspaces_node_connect_failures_total",
-                    "node_id" => self.local_node_id.clone(),
-                    "reason" => "registration_failed"
-                )
-                .increment(1);
-            }
+        // A seed is not a node: it gets a placeholder id for the probe and becomes a SWIM probe
+        // target (see `probe_placeholders`); a node is registered only when it answers.
+        let node_id = Self::unknown_node_id();
+        let node_address = dialable_node_address(entry);
+        if tracing::enabled!(tracing::Level::TRACE) {
+            trace!(
+                node_id = %node_id,
+                node_address = %node_address,
+                entry = %entry,
+                local_node_id = %self.local_node_id,
+                "Seed address queued for reachability probe"
+            );
         }
+        placeholders.push(PlaceholderSeed {
+            entry: entry.to_string(),
+            node_id: node_id.clone(),
+            node_address: node_address.clone(),
+        });
+        connected.insert(node_id, node_address);
     }
 }
 
@@ -687,6 +597,10 @@ impl NodeServiceImpl {
                     .increment(1);
                 }
                 Err(failure) => {
+                    // The seed may simply not be up yet: SWIM keeps probing its address.
+                    let _ = node_registry
+                        .kickoff_seed_reconcile_ping(seed.node_id.clone(), seed.node_address.clone())
+                        .await;
                     warn!(
                         entry = %seed.entry,
                         node_id = %seed.node_id,

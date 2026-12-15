@@ -6,8 +6,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WASM_FILE="$SCRIPT_DIR/redis_cluster_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
-HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
-HTTP_PORT2="${2:-8093}"
+
+# Nodes: ports or host:port items; the first is the entry node. The shards are placed across
+# the registry, so the application must be deployed on every node.
+if [[ -z "${1:-}" ]]; then NODES="localhost:8091 localhost:8094"
+elif [[ "$1" =~ ^[0-9]+$ ]]; then NODES=""; for _p in "$@"; do NODES="${NODES:+$NODES }localhost:$_p"; done
+else NODES="$*"; NODES="${NODES//,/ }"; fi
+read -ra NODE_LIST <<< "$NODES"
+HTTP_PORT="${NODE_LIST[0]##*:}"
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -20,6 +26,8 @@ BENCHMARK="redis-benchmark"
 
 # Auto-generate JWT if not provided
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/../test-common.sh"
 if [ -z "${PLEXSPACES_TEST_TOKEN:-}" ] && [ -f "$REPO_ROOT/scripts/gen-test-jwt.sh" ]; then
   source ~/venv/bin/activate 2>/dev/null || true
   echo "Generating JWT token..."
@@ -52,7 +60,7 @@ check() {
 redis_op() {
     local desc="$1"
     local payload="$2"
-    curl -s -X POST "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$COORDINATOR/ask?timeout=30" \
+    curl -s -X POST "http://${NODE_LIST[0]}/api/v1/actors/$APP_ID/$COORDINATOR/ask?timeout=30" \
         -H "Content-Type: application/json" \
         ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
         -d "$payload" 2>/dev/null || echo '{"error":"curl_failed"}'
@@ -61,7 +69,7 @@ redis_op() {
 benchmark_op() {
     local desc="$1"
     local payload="$2"
-    curl -s -X POST "http://localhost:$HTTP_PORT/api/v1/actors/$APP_ID/$BENCHMARK/ask?timeout=120" \
+    curl -s -X POST "http://${NODE_LIST[0]}/api/v1/actors/$APP_ID/$BENCHMARK/ask?timeout=120" \
         -H "Content-Type: application/json" \
         ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
         -d "$payload" 2>/dev/null || echo '{"error":"curl_failed"}'
@@ -81,7 +89,7 @@ echo ""
 # Check node
 echo "Step 1: Check node status"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-HTTP_CHECK=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$HTTP_PORT/" 2>/dev/null) || HTTP_CHECK="000"
+HTTP_CHECK=$(curl -s -o /dev/null -w "%{http_code}" "http://${NODE_LIST[0]}/" 2>/dev/null) || HTTP_CHECK="000"
 if [ "$HTTP_CHECK" = "000" ]; then
     echo -e "${RED}Cannot connect to node at localhost:$HTTP_PORT${NC}"
     exit 1
@@ -92,49 +100,15 @@ echo ""
 # Deploy
 echo "Step 2: Deploy Redis Cluster"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-"$SCRIPT_DIR/undeploy.sh" "$HTTP_PORT" 2>/dev/null || true
-"$SCRIPT_DIR/undeploy.sh" "$HTTP_PORT2" 2>/dev/null || true
-sleep 1
+TEMP_DIR="$(mktemp -d)"
+APP_ZIP="$TEMP_DIR/app.zip"
+trap 'rm -rf "$TEMP_DIR"' EXIT
+render_app_config "$CONFIG_FILE" "$TEMP_DIR/app-config.toml" "${NODE_LIST[@]}"
+zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_DIR/app-config.toml" >/dev/null
 
-APP_ZIP="$(mktemp).zip"
-trap 'rm -f "$APP_ZIP"' EXIT
-rm -f "$APP_ZIP"
-zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
-
-DEPLOY_OUT=""
-for attempt in 1 2 3; do
-    DEPLOY_OUT=$(curl -s -w "\n%{http_code}" -X POST "http://localhost:$HTTP_PORT/api/v1/applications/deploy" \
-        ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-        -F "application_id=$APP_ID" \
-        -F "name=$APP_ID" \
-        -F "version=1.0.0" \
-        -F "app_file=@$APP_ZIP" 2>&1) || true
-    HTTP_CODE=$(echo "$DEPLOY_OUT" | tail -n1)
-    RESPONSE=$(echo "$DEPLOY_OUT" | sed '$d')
-    if [ "$HTTP_CODE" = "200" ] && echo "$RESPONSE" | grep -q '"success".*true'; then
-        break
-    fi
-    echo "  Deploy attempt $attempt failed, retrying..."
-    sleep 3
-done
-
-if ! echo "$RESPONSE" | grep -q '"success".*true'; then
-    echo -e "${RED}Deploy failed: $RESPONSE${NC}"
-    exit 1
-fi
-echo -e "${GREEN}✓ Redis cluster deployed${NC}"
-sleep 2
-echo ""
-
-# Check second node is reachable
-echo "Step 2b: Verify second node reachable (multi-node cluster)"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-HTTP_CHECK2=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$HTTP_PORT2/" 2>/dev/null) || HTTP_CHECK2="000"
-if [ "$HTTP_CHECK2" = "000" ]; then
-    echo -e "${YELLOW}⚠ Second node at localhost:$HTTP_PORT2 not reachable — single-node mode${NC}"
-else
-    echo -e "${GREEN}✓ Second node is running${NC}"
-fi
+deploy_app_to_nodes "$APP_ID" "$APP_ID" "$APP_ZIP" "${NODE_LIST[@]}" || exit 1
+if [ "${#NODE_LIST[@]}" -gt 1 ]; then wait_for_registry_membership "${#NODE_LIST[@]}" 10 3; fi
+echo -e "${GREEN}✓ Redis cluster deployed on ${#NODE_LIST[@]} node(s)${NC}"
 echo ""
 
 # Setup cluster
@@ -145,16 +119,11 @@ check "create_shard_group: master + replica" "$R" '"status".*"ok"'
 check "replication handshake: PING->REPLCONF->PSYNC" "$R" '"masters"'
 
 # Verify multi-node: shards should span both node IDs in actor IDs
-if [ "$HTTP_CHECK2" != "000" ]; then
+if [ "${#NODE_LIST[@]}" -gt 1 ]; then
     check "shards distributed across both nodes" "$R" '"master_actor_ids"'
-    # Actor IDs contain @<node-id>; verify we see activity on both nodes
-    NODE1_IDS=$(echo "$R" | grep -o '@[^"]*' | grep -v "8093" | head -1) || true
-    NODE2_IDS=$(echo "$R" | grep -o '@[^"]*' | grep "8093\|replica\|node-2" | head -1) || true
-    if [ -n "$NODE2_IDS" ]; then
-        echo -e "  ${GREEN}✓ Shards confirmed on second node: $NODE2_IDS${NC}"
-    else
-        echo -e "  ${YELLOW}⚠ Could not confirm second-node shards in actor IDs (may need a moment to stabilize)${NC}"
-    fi
+    # Actor IDs end in @<node-id>; the shards must be placed on the second node too.
+    SECOND_PORT="${NODE_LIST[1]##*:}"
+    check "shards placed on the second node" "$R" "@[^\"]*$SECOND_PORT"
 fi
 echo ""
 

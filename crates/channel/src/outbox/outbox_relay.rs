@@ -41,6 +41,14 @@
 //!   retry budget and would fail on an expired claim anyway) but left to be redelivered when
 //!   their claims expire, and the estimate is corrected so the next batch is smaller.
 //!
+//! ## Idle waits
+//! When a read finds nothing (or fails) the relay waits for a wake-up ([`OutboxRelay::wake`]:
+//! an enqueue, or a destination coming back) and otherwise re-reads after a delay that starts at
+//! the configured `relay_interval_ms` (a floor, not a period) and doubles up to the idle
+//! ceiling, resetting on work. A lost wake therefore costs latency, never a message. When the
+//! limiter has no permits free the wait is the short fixed interval instead: permits come back
+//! when deliveries end, not on a wake.
+//!
 //! ## Permits and retries
 //! Permits are taken *before* claiming, one per message to claim, so a claimed message always
 //! has a permit and nothing is ever returned to the channel just because the limiter was busy.
@@ -51,14 +59,15 @@
 
 use crate::outbox::concurrency_limiter::{ConcurrencyLimiter, Permit};
 use crate::outbox::metrics::{scope_from_context, RelayMetrics};
+use crate::wake::{self, AdaptiveIdle};
 use crate::{visibility_timeout_from_config, Channel, ChannelError, ChannelResult};
-use plexspaces_common::retry::{compute_backoff, should_retry};
+use plexspaces_common::retry::{compute_backoff, default_outbox_retry_policy, should_retry};
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{Message, RetryPolicy};
 use plexspaces_proto::outbox::v1::OutboxConfig;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, Duration, Instant};
 
 /// Sentinel matched in the WASM outbox host and mapped to [`DeliveryError::Capacity`]; it is also
@@ -117,6 +126,10 @@ pub struct OutboxRelay {
     batch_size: u64,
     /// Share of the channel's visibility timeout a claimed batch may spend being delivered.
     lease_budget: Duration,
+    /// Longest an idle relay waits before re-reading (see "Idle waits" in the module docs).
+    idle_ceiling: Duration,
+    /// Rung when work may be available now: an enqueue or a destination that came back.
+    wake: Notify,
     /// True while `run` is looping (informational; `stop_signal` is what ends it).
     running: AtomicBool,
     /// Latched by `stop()`: a stop requested before `run` starts still ends it at once, and a
@@ -154,7 +167,10 @@ impl OutboxRelay {
                 limiter.scope().namespace
             )));
         }
-        let retry_policy = config.retry_policy.clone().unwrap_or_default();
+        let retry_policy = config
+            .retry_policy
+            .clone()
+            .unwrap_or_else(default_outbox_retry_policy);
         let interval_ms = if config.relay_interval_ms == 0 {
             DEFAULT_RELAY_INTERVAL_MS
         } else {
@@ -166,6 +182,7 @@ impl OutboxRelay {
             config.relay_batch_size
         };
         let lease_budget = visibility_timeout_from_config(channel.get_config())? / 2;
+        let idle_ceiling = AdaptiveIdle::for_visibility(lease_budget * 2).ceiling();
         Ok(Self {
             channel,
             limiter,
@@ -174,6 +191,8 @@ impl OutboxRelay {
             relay_interval: Duration::from_millis(interval_ms),
             batch_size: batch,
             lease_budget,
+            idle_ceiling,
+            wake: Notify::new(),
             running: AtomicBool::new(false),
             stop_signal: watch::Sender::new(false),
             stats: Arc::new(RelayStats::default()),
@@ -189,6 +208,19 @@ impl OutboxRelay {
     /// Get a reference to the limiter.
     pub fn limiter(&self) -> &Arc<ConcurrencyLimiter> {
         &self.limiter
+    }
+
+    /// Caps the idle wait (default: half the visibility timeout, between 1 s and 30 s). A ceiling
+    /// below the relay interval is raised to it.
+    pub fn with_idle_ceiling(mut self, ceiling: Duration) -> Self {
+        self.idle_ceiling = ceiling;
+        self
+    }
+
+    /// Wake an idle relay now. Safe from any task; a wake before the relay waits is kept, so one
+    /// that races the "channel empty" read is not lost.
+    pub fn wake(&self) {
+        self.wake.notify_one();
     }
 
     /// True while [`OutboxRelay::run`] is looping.
@@ -218,6 +250,7 @@ impl OutboxRelay {
         );
 
         let mut latency = DeliveryLatency::default();
+        let mut idle = AdaptiveIdle::new(self.relay_interval, self.idle_ceiling);
         while !*stop.borrow() {
             let mut permits = self.reserve_permits(latency.batch_for(self.lease_budget));
             if permits.is_empty() {
@@ -229,18 +262,19 @@ impl OutboxRelay {
                     self.stats.pending.store(0, Ordering::Release);
                     self.metrics.pending.set(0.0);
                     drop(permits);
-                    self.pause(&mut stop).await;
+                    wake::wait_for_wake(&mut idle, &self.wake, &mut stop).await;
                 }
                 Ok(messages) => {
                     let count = messages.len() as u64;
                     self.stats.pending.store(count, Ordering::Release);
                     self.metrics.pending.set(count as f64);
                     self.deliver_batch(messages, &mut permits, &mut latency).await;
+                    idle.reset();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "OutboxRelay channel receive error");
                     drop(permits);
-                    self.pause(&mut stop).await;
+                    wake::wait_for_wake(&mut idle, &self.wake, &mut stop).await;
                 }
             }
         }
@@ -249,7 +283,8 @@ impl OutboxRelay {
         tracing::info!("OutboxRelay stopped");
     }
 
-    /// Sleep one relay interval, or less if the relay is stopped meanwhile.
+    /// Sleep one relay interval, or less if the relay is stopped meanwhile. Used only while the
+    /// limiter has no free permit.
     async fn pause(&self, stop: &mut watch::Receiver<bool>) {
         tokio::select! {
             () = sleep(self.relay_interval) => {}
@@ -321,6 +356,7 @@ impl OutboxRelay {
 
                 let err_str = err.to_string();
                 let attempt = msg.delivery_count + 1;
+                tracing::debug!(msg_id = %msg_id, attempt, error = %err_str, "outbox delivery failed");
                 if should_retry(&self.retry_policy, attempt, &err_str) {
                     let backoff = {
                         let mut rng = rand::thread_rng();
@@ -494,6 +530,10 @@ mod tests {
         async fn close(&self) -> ChannelResult<()> {
             self.inner.close().await
         }
+        async fn expedite(&self) -> ChannelResult<u64> {
+            self.inner.expedite().await
+        }
+
         async fn get_stats(&self) -> ChannelResult<plexspaces_proto::channel::v1::ChannelStats> {
             self.inner.get_stats().await
         }
@@ -649,6 +689,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_wake_starts_an_idle_relay_without_waiting_out_its_idle_delay() {
+        let channel = RecordingChannel::new(&[]).await;
+        let delivery = ScriptedDelivery::ok(1);
+        let hour = Duration::from_secs(3600);
+        let cfg = OutboxConfig { relay_interval_ms: 3_600_000, ..config(10, 3) };
+        let limiter = Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let relay = Arc::new(
+            OutboxRelay::new(&ctx(), &cfg, channel.clone(), limiter, delivery.clone())
+                .unwrap()
+                .with_idle_ceiling(hour),
+        );
+        *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
+        let running = relay.clone();
+        let handle = tokio::spawn(async move { running.run().await });
+        tokio::task::yield_now().await; // the relay reads the empty channel and goes idle
+
+        channel.send(test_message("late")).await.unwrap();
+        relay.wake();
+
+        // Virtual time: without the wake the relay sleeps ~1 h and this bound fires first.
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the wake did not start the idle relay")
+            .unwrap();
+        assert_eq!(channel.acked(), ["late"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_wake_an_idle_relay_still_finds_work_after_its_delay() {
+        let channel = RecordingChannel::new(&[]).await;
+        let delivery = ScriptedDelivery::ok(1);
+        let (relay, _) = build(&config(10, 3), &channel, delivery.clone());
+        let running = relay.clone();
+        let handle = tokio::spawn(async move { running.run().await });
+        tokio::task::yield_now().await;
+
+        channel.send(test_message("sweep")).await.unwrap(); // no wake: the periodic read is the guarantee
+
+        tokio::time::timeout(Duration::from_secs(3600), handle)
+            .await
+            .expect("the periodic read never found the message")
+            .unwrap();
+        assert_eq!(channel.acked(), ["sweep"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_success_grows_limit() {
         let channel = RecordingChannel::new(&["g1"]).await;
         let delivery = ScriptedDelivery::ok(1);
@@ -706,6 +792,22 @@ mod tests {
         let dead = channel.inner.dead_letters();
         assert_eq!(dead.len(), 1, "the channel really dead-lettered it");
         assert_eq!((dead[0].id.as_str(), dead[0].delivery_count), ("r1", 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unset_retry_policy_keeps_retrying_instead_of_dead_lettering() {
+        let channel = RecordingChannel::new(&["u1"]).await;
+        let delivery = ScriptedDelivery::new_failing_transient(3);
+        let cfg = OutboxConfig { retry_policy: None, ..config(10, 1) };
+        let (relay, _) = build(&cfg, &channel, delivery.clone());
+
+        run_to_target(&relay).await;
+
+        assert_eq!(delivery.calls(), 3);
+        let delays = channel.delays();
+        assert!(delays.iter().all(Option::is_some), "every failure requeued: {delays:?}");
+        assert!(channel.inner.dead_letters().is_empty());
+        assert_eq!(relay.stats().dead_lettered.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]

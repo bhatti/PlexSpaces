@@ -27,9 +27,7 @@ use axum::{
     response::Json,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use plexspaces_actor::{RequestContextExt, ServiceLocator};
 use plexspaces_proto::dashboard::v1::{
     dashboard_service_server::DashboardService, GetNodeDashboardRequest, GetNodesRequest,
     GetSummaryRequest,
@@ -69,6 +67,10 @@ fn node_to_json(node: &plexspaces_proto::node::v1::Node) -> serde_json::Value {
     node_json.insert(
         "cluster_name".to_string(),
         serde_json::Value::String(node.cluster_name.clone()),
+    );
+    node_json.insert(
+        "node_address".to_string(),
+        serde_json::Value::String(node.node_address.clone()),
     );
     node_json.insert(
         "status".to_string(),
@@ -157,38 +159,9 @@ pub(super) async fn api_summary(
     Ok(Json(serde_json::Value::Object(json)))
 }
 
-/// Node id -> address for the nodes list. Node addresses are cluster topology: only the system
-/// view (a node without authentication) shows them; an authenticated caller sees the nodes of
-/// its tenant without addresses.
-///
-/// `auth_disabled` is the HTTP gateway's switch (the state every handler of this module gets),
-/// the same flag that stamps the request marker; the handlers do not read the locator's copy.
-async fn node_addresses(
-    service_locator: &Arc<dyn ServiceLocator>,
-    auth_disabled: bool,
-) -> HashMap<String, String> {
-    if !auth_disabled {
-        return HashMap::new();
-    }
-    let Some(node_registry) = service_locator.get_node_registry().await else {
-        return HashMap::new();
-    };
-    // system-scope: the node table is topology, shown in full only on a node without
-    // authentication, where the operator is the only caller.
-    let ctx = plexspaces_common::RequestContext::system_admin();
-    plexspaces_actor::list_all_nodes(node_registry.as_ref(), &ctx, None)
-        .await
-        .map(|regs| {
-            regs.into_iter()
-                .map(|r| (r.node_id, r.node_address))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// API: Get nodes
 pub(super) async fn api_nodes(
-    axum::extract::State((_, auth_disabled, _, service_locator, dashboard_service_opt, _)): axum::extract::State<
+    axum::extract::State((_, auth_disabled, _, _, dashboard_service_opt, _)): axum::extract::State<
         HttpGatewayState,
     >,
     Query(params): Query<HashMap<String, String>>,
@@ -212,19 +185,10 @@ pub(super) async fn api_nodes(
         .map_err(|status| http_status_of(&status))?
         .into_inner();
 
-    let address_map = node_addresses(&service_locator, auth_disabled).await;
-
     let nodes: Vec<serde_json::Value> = nodes_response
         .nodes
         .iter()
-        .map(|node| {
-            let mut json = node_to_json(node);
-            if let Some(obj) = json.as_object_mut() {
-                let addr = address_map.get(&node.id).cloned().unwrap_or_default();
-                obj.insert("node_address".to_string(), serde_json::Value::String(addr));
-            }
-            json
-        })
+        .map(node_to_json)
         .collect();
 
     let mut json = serde_json::Map::new();
@@ -234,34 +198,9 @@ pub(super) async fn api_nodes(
     Ok(Json(serde_json::Value::Object(json)))
 }
 
-/// Address of one node. Cluster topology is not shown to authenticated tenants; it is reached
-/// only on a node without authentication, where the operator is the only caller and the
-/// topology is theirs to see.
-async fn node_address(
-    service_locator: &Arc<dyn ServiceLocator>,
-    auth_disabled: bool,
-    node_id: &str,
-) -> String {
-    if !auth_disabled {
-        return String::new();
-    }
-    let Some(nr) = service_locator.get_node_registry().await else {
-        return String::new();
-    };
-    // system-scope: a node's address is topology, looked up only on a node without
-    // authentication (see above).
-    let ctx = plexspaces_common::RequestContext::system_admin();
-    nr.lookup_node(&ctx, node_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.node_address)
-        .unwrap_or_default()
-}
-
 /// API: Get node dashboard
 pub(super) async fn api_node_dashboard(
-    axum::extract::State((_, auth_disabled, _, service_locator, dashboard_service_opt, _)): axum::extract::State<
+    axum::extract::State((_, auth_disabled, _, _, dashboard_service_opt, _)): axum::extract::State<
         HttpGatewayState,
     >,
     Path(node_id): Path<String>,
@@ -289,12 +228,7 @@ pub(super) async fn api_node_dashboard(
     let mut json = serde_json::Map::new();
 
     if let Some(node) = &dashboard.node {
-        let mut node_json = node_to_json(node);
-        if let Some(obj) = node_json.as_object_mut() {
-            let addr = node_address(&service_locator, auth_disabled, &node.id).await;
-            obj.insert("node_address".to_string(), serde_json::Value::String(addr));
-        }
-        json.insert("node".to_string(), node_json);
+        json.insert("node".to_string(), node_to_json(node));
     }
 
     if let Some(metrics) = dashboard.node_metrics {
@@ -334,6 +268,7 @@ mod tests {
         let node = Node {
             id: "node-a".to_string(),
             cluster_name: "cluster-a".to_string(),
+            node_address: "http://node-a:9000".to_string(),
             status: 1,
             metrics: Some(NodeMetrics {
                 node_id: "node-a".to_string(),
@@ -353,6 +288,7 @@ mod tests {
 
         assert_eq!(value["id"], "node-a");
         assert_eq!(value["cluster_name"], "cluster-a");
+        assert_eq!(value["node_address"], "http://node-a:9000");
         assert_eq!(value["metrics"]["messages_routed"], 42);
         assert_eq!(value["metrics"]["active_actors"], 9);
         assert_eq!(value["metrics"]["failed_deliveries"], 3);

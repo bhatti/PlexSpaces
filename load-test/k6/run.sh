@@ -5,54 +5,40 @@
 # USAGE:
 #   ./load-test/k6/run.sh [OPTIONS]
 #
+# Every run is one scenario on one language:
+#   ./load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth
+#   ./load-test/k6/run.sh --list-scenarios
+# Scenarios are files in load-test/scenarios/ (what to run: operation, actor kinds, VUs, duration,
+# handler work, memory limit); see load-test/README.md.
+#
 # OPTIONS:
-#   --mode   MODE        Which test: echo | kv | spawn | ws-connections | max-actors | all
-#                          ws-connections: rust-embedded only — WS capacity ramp (k6)
-#                          max-actors: rust-embedded default, WASM optional (k6)
-#                          ws-capacity: custom Node.js script — open WS connections until RSS limit
-#                          actor-capacity: custom Node.js script — spawn actors until RSS limit
-#   --lang   LANG        Language: rust-embedded | rust-wasm | go | typescript | python | all
-#   --vus    N           Concurrent users for smoke run (default: 100)
-#   --duration D         Duration per level e.g. 30s, 2m, 5m (default: 2m)
-#   --scale-levels       Ramp through 100→500→1000→5000→10000 VUs x --duration each
-#   --actor-type TYPE    regular | virtual | both (default: both)
+#   --lang   LANG        REQUIRED. rust-embedded | rust-wasm | go | typescript | python
+#   --scenario NAME      REQUIRED. A file name in load-test/scenarios/ (without .yaml)
+#   --list-scenarios     Print the scenarios and exit
+#   --start-server       Build and start the servers the language needs, deploy its WASM app, stop
+#                        them on exit. rust-embedded starts only its own actor server; the WASM
+#                        languages also start the main PlexSpaces server. Without it, the servers
+#                        must already be running (--port / --embedded-port).
+#   --no-auth            Run without JWT auth (servers started with PLEXSPACES_DISABLE_AUTH=1)
 #   --port   PORT        Main server HTTP port (default: 8091)
 #   --embedded-port P    Embedded actor port (default: 8092)
-#   --mem-limit MB       Kill all tests if total load-test RSS exceeds this (default: 4096 = 4GB)
-#   --start-server       Build + start BOTH servers (embedded actor + main WASM server, release);
-#                        deploy WASM apps; stop all on exit
-#   --warm-count N       Number of pre-warmed actors for the embedded actor (default: 10)
-#   --profile            Capture CPU flamegraph periodically (every --profile-interval seconds)
-#   --profile-interval N Seconds between flamegraph captures (default: 30, requires --profile)
+#   --mem-limit MB       Memory budget of the whole run: servers, k6 and the benchmark together
+#                        (default 8192; the watchdog kills the run above it)
+#   --no-footprint       Skip the short actor/mailbox footprint measurement that precedes every scenario
+#   --allow-memory-pressure  Silence the warning shown when swap is already above 80%
+#   --cpus N             CPU budget of the whole run (default 8): the server gets N-2 worker
+#                        threads and k6 gets 2; a watchdog kills the run above N cores
+#   --warm-count N       Pre-warmed actors per kind for the embedded actor (default: 10)
+#   --profile            Capture CPU flamegraphs every --profile-interval seconds
+#   --profile-interval N Seconds between flamegraph captures (default: 30)
 #   --no-deploy          Skip WASM actor deployment
-#   --no-auth            Skip JWT auth (server must run with PLEXSPACES_DISABLE_AUTH=1)
-#   --max-wasm-instances N  Cap virtual actor pool for WASM langs (default: 10, ~137MB/Python actor)
-#   --output FILE        Write JSON summary to FILE
+#   --max-wasm-instances N  Cap the virtual actor pool for WASM languages (default: 3)
+#   --concurrency N      Parallel workers for the Node.js capacity scripts (default: 200)
 #   --help               Show this message
 #
-# QUICK PERF ITERATION CYCLE (single command, no pre-started server):
-#   # 1. Smoke (build + start + run + stop, no auth):
-#   ./load-test/k6/run.sh --start-server --no-auth --duration 30s --vus 10
-#
-#   # 2. Establish baseline before a fix:
-#   ./load-test/k6/run.sh --start-server --no-auth --mode all --duration 2m --vus 100
-#   # Note the run-id printed at the end (e.g. 20260728-143000)
-#
-#   # 3. Make your fix, then run again to compare:
-#   ./load-test/k6/run.sh --start-server --no-auth --mode all --duration 2m --vus 100
-#   bash load-test/reports/compare.sh load-test-data/20260728-143000 load-test-data/20260728-150000
-#
-#   # 4. Scale ramp to find the breaking point:
-#   ./load-test/k6/run.sh --start-server --no-auth --scale-levels --duration 5m --profile
-#
-#   # 5. Compare WASM vs embedded (--start-server starts both servers + deploys apps):
-#   ./load-test/k6/run.sh --start-server --no-auth --mode all --lang all --vus 100 --duration 2m
-#
-# WITH AUTH (production-like):
-#   # Start server with JWT cert, runner auto-generates and verifies the token:
-#   PLEXSPACES_JWT_PUBLIC_KEY_FILE=certs/jwt-es256-pub.pem \
-#     PERF_WARM_COUNT=10 RUST_LOG=warn target/release/perf_actor 8092 &
-#   ./load-test/k6/run.sh --mode echo --lang rust-embedded --duration 2m
+# A run writes load-test-data/<run-id>/: report.html (open in a browser: charts, scalability
+# curves, cost per actor), report.md and report.txt (the same numbers as text), raw k6
+# results, metrics.csv (RSS and CPU), server.log, and bench.json for in-process scenarios.
 
 set -euo pipefail
 
@@ -65,6 +51,18 @@ if [[ "$(uname)" == "Darwin" ]]; then
   launchctl limit maxfiles 200000 200000 2>/dev/null || true
 fi
 ulimit -n 200000 2>/dev/null || ulimit -n 65536 2>/dev/null || true
+
+# Stops every process this script started (k6, node capacity scripts, the benchmark, the
+# profiler): on Ctrl-C, on `kill`, and on normal exit. Processes of other programs are untouched.
+stop_load_generators() {
+  local pids; pids="$(pgrep -P $$ 2>/dev/null || true)"
+  [ -z "$pids" ] && return 0
+  local pid child
+  for pid in $pids; do
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do kill -TERM "$child" 2>/dev/null || true; done
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
 _FD_LIMIT="$(ulimit -n)"
 echo "  fd limit: ${_FD_LIMIT} (needed: 200000 for ws_capacity)"
 if [[ "$_FD_LIMIT" -lt 10000 ]] 2>/dev/null; then
@@ -79,18 +77,16 @@ SCENARIOS_DIR="$SCRIPT_DIR/scenarios"
 SCRIPTS_DIR="$LOAD_TEST_DIR/scripts"
 
 # ─── Defaults ────────────────────────────────────────────────────────────────
-MODE="echo"
-LANG="rust-embedded"
-# TRANSPORT variable removed — all scenarios use HTTP only
-VUS=100
-DURATION="2m"
-SCALE_LEVELS=0
-ACTOR_TYPE="both"
+TARGET_LANG=""
+SCENARIO=""
+LIST_SCENARIOS=0
 HTTP_PORT=8091
 EMBEDDED_PORT=8092
-MEM_LIMIT_MB=4096
+MEM_LIMIT_OVERRIDE=""
+CPUS=8
+ALLOW_MEMORY_PRESSURE=0
+NO_FOOTPRINT=0           # 1 = skip the short actor/mailbox footprint measurement before the scenario
 START_SERVER=0           # 1 = build+start both servers (embedded + main WASM), deploy apps, stop on exit
-CLEAN_START=0            # 1 = wipe ~/plexspaces/apps + DB before starting (fresh deploy)
 WARM_COUNT=10
 PROFILE=0
 PROFILE_INTERVAL=30
@@ -99,7 +95,6 @@ NO_DEPLOY=0
 NO_AUTH=0
 MAX_WASM_INSTANCES=3
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
-OUTPUT=""
 MANAGED_SERVER_PID=""
 MANAGED_MAIN_PID=""
 NODE_CONCURRENCY="${NODE_CONCURRENCY:-200}"   # parallel workers for Node.js capacity scripts
@@ -107,60 +102,104 @@ NODE_CONCURRENCY="${NODE_CONCURRENCY:-200}"   # parallel workers for Node.js cap
 # ─── Parse args ──────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode)           MODE="$2";            shift 2 ;;
-    --lang)           LANG="$2";            shift 2 ;;
-    --transport)      echo "NOTE: --transport ignored; gRPC removed, HTTP only"; shift 2 ;;
-    --vus)            VUS="$2";             shift 2 ;;
-    --duration)       DURATION="$2";        shift 2 ;;
-    --scale-levels)   SCALE_LEVELS=1;       shift   ;;
-    --actor-type)     ACTOR_TYPE="$2";      shift 2 ;;
+    --scenario)       SCENARIO="$2";        shift 2 ;;
+    --list-scenarios) LIST_SCENARIOS=1;     shift   ;;
+    --lang)           TARGET_LANG="$2";            shift 2 ;;
     --port)           HTTP_PORT="$2";       shift 2 ;;
     --embedded-port)  EMBEDDED_PORT="$2";   shift 2 ;;
-    --mem-limit)      MEM_LIMIT_MB="$2";    shift 2 ;;
+    --mem-limit)      MEM_LIMIT_OVERRIDE="$2"; shift 2 ;;
+    --cpus)           CPUS="$2"; shift 2 ;;
+    --allow-memory-pressure) ALLOW_MEMORY_PRESSURE=1; shift ;;
     --start-server)   START_SERVER=1;       shift   ;;
-    --clean)          CLEAN_START=1;       shift   ;;
     --warm-count)     WARM_COUNT="$2";     shift 2 ;;
     --profile)        PROFILE=1;            shift   ;;
     --profile-interval) PROFILE_INTERVAL="$2"; shift 2 ;;
-    --output)         OUTPUT="$2";          shift 2 ;;
     --no-deploy)      NO_DEPLOY=1;          shift   ;;
     --no-auth)        NO_AUTH=1;            shift   ;;
+    --no-footprint)   NO_FOOTPRINT=1;       shift   ;;
     --max-wasm-instances) MAX_WASM_INSTANCES="$2"; shift 2 ;;
     --concurrency)    NODE_CONCURRENCY="$2"; shift 2 ;;
     --help|-h)
-      sed -n '3,58p' "$0" | grep '^#' | sed 's/^# *//'
+      sed -n '3,/^set -euo/p' "$0" | grep '^#' | sed 's/^# *//'
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
 
+# ─── Scenario ─────────────────────────────────────────────────────────────────
+# The scenario file says what to run; --lang says on what. Both are required, and an invalid
+# combination stops here, before anything is built or started.
+SCENARIO_PY="$LOAD_TEST_DIR/scenarios/scenario.py"
+if [ "$LIST_SCENARIOS" -eq 1 ]; then
+  python3 -I "$SCENARIO_PY" --list
+  exit 0
+fi
+if [ -z "$TARGET_LANG" ] || [ -z "$SCENARIO" ]; then
+  echo "ERROR: --lang and --scenario are required (see --list-scenarios)"; exit 1
+fi
+SCENARIO_VARS="$(python3 -I "$SCENARIO_PY" "$SCENARIO" "$TARGET_LANG")" || exit 1
+eval "$SCENARIO_VARS"
+[ -n "$MEM_LIMIT_OVERRIDE" ] && MEM_LIMIT_MB="$MEM_LIMIT_OVERRIDE"
+
+# Warn (never refuse) when swap is already heavily used: macOS keeps swap pages allocated long
+# after the pressure is gone, so swap use alone is not a reason to block. Results taken on a
+# swapping machine are less trustworthy, and collect.sh still kills the run if the test itself
+# holds memory while swap grows. --allow-memory-pressure silences the warning.
+if [ "$ALLOW_MEMORY_PRESSURE" -eq 0 ]; then
+  if [ -r /proc/meminfo ]; then
+    _swap="$(awk '/SwapTotal/{t=$2} /SwapFree/{f=$2} END{printf "%d %d", (t-f)/1024, t/1024}' /proc/meminfo)"
+  else
+    _swap="$(sysctl -n vm.swapusage 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="total")t=$(i+2); if($i=="used")u=$(i+2)} gsub("M","",t); gsub("M","",u); printf "%d %d", u, t}')"
+  fi
+  _swap_used="${_swap% *}"; _swap_total="${_swap#* }"
+  if [ -n "$_swap_total" ] && [ "${_swap_total:-0}" -gt 0 ] && [ $(( _swap_used * 100 / _swap_total )) -ge 80 ]; then
+    echo "WARN: swap is heavily used (${_swap_used} of ${_swap_total} MB); timings may be noisy."
+  fi
+fi
+
+# CPU budget: the server under test and k6 share CPUS cores (k6 gets 2, the server the rest).
+# actor_bench runs alone, so it gets them all. collect.sh kills the run above CPUS cores.
+case "$CPUS" in ''|*[!0-9]*|0) echo "ERROR: --cpus must be a positive number"; exit 1 ;; esac
+K6_THREADS=$(( CPUS > 2 ? 2 : 1 ))
+SERVER_THREADS=$(( CPUS > K6_THREADS ? CPUS - K6_THREADS : 1 ))
+export TOKIO_WORKER_THREADS="$SERVER_THREADS" PLEXSPACES_WORKER_THREADS="$SERVER_THREADS"
+export GOMAXPROCS="$K6_THREADS" CPU_LIMIT_PCT=$(( CPUS * 100 ))
+
 # ─── Derived paths ───────────────────────────────────────────────────────────
 REPORT_DIR="$REPO_ROOT/load-test-data/$RUN_ID"
 mkdir -p "$REPORT_DIR"
-OUTPUT="${OUTPUT:-$REPORT_DIR/summary.json}"
+# What this run is, for the report.
+python3 -I - "$REPORT_DIR/scenario.json" "$SCENARIO" "$TARGET_LANG" "$SCENARIO_DESCRIPTION" \
+    op="$OP" actor="$ACTOR_KINDS" vus="$VUS" duration="$DURATION" work="$WORK_LIST" \
+    mem_limit_mb="$MEM_LIMIT_MB" setup.cpus="$CPUS" setup.warm_count="$WARM_COUNT" \
+    setup.server_threads="$(( CPUS > 2 ? CPUS - 2 : 1 ))" setup.k6_threads=2 \
+    setup.max_virtual_pool="${PERF_MAX_VIRTUAL_POOL-0}" setup.auth="$([ "$NO_AUTH" -eq 1 ] && echo off || echo jwt)" \
+    setup.host="$(uname -sm) / $(sysctl -n hw.ncpu 2>/dev/null || nproc) cores / $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GB" <<'PY'
+import json, sys
+path, scenario, lang, description, *pairs = sys.argv[1:]
+params, setup = {}, {}
+for pair in pairs:
+    key, value = pair.split("=", 1)
+    (setup if key.startswith("setup.") else params)[key.removeprefix("setup.")] = value
+json.dump({"scenario": scenario, "lang": lang, "description": description, "params": params,
+           "setup": setup}, open(path, "w"), indent=2)
+PY
 
 BASE_URL="http://localhost:$HTTP_PORT"
 EMBEDDED_URL="http://localhost:$EMBEDDED_PORT"
 
-# Expand language shorthands.
-# --lang all: all five languages, each in its own isolated run
-# rust-embedded: native actor (its own binary, own port)
-# rust-wasm / go / typescript / python: deployed to plexspaces WASM server
-ALL_LANGS="rust-embedded rust-wasm go typescript python"
-RUN_LANGS="$LANG"
-[ "$LANG" = "all" ] && RUN_LANGS="$ALL_LANGS"
+# One language per run. rust-embedded is a native actor server of its own (own binary, own port);
+# rust-wasm / go / typescript / python are deployed to the main PlexSpaces server.
+RUN_LANGS="$TARGET_LANG"
 
 echo "╔═══════════════════════════════════════════════════════════════╗"
 echo "║        PlexSpaces Load Test Runner                            ║"
 echo "╠═══════════════════════════════════════════════════════════════╣"
 printf "║  Run ID:   %-51s║\n" "$RUN_ID"
-printf "║  Mode:     %-10s  Lang: %-10s                     ║\n" "$MODE" "$LANG"
-if [ "$SCALE_LEVELS" -eq 1 ]; then
-  printf "║  Scale:    100→500→1000→5000→10000 VUs × %-18s║\n" "$DURATION each"
-else
-  printf "║  Load:     %-5s VUs × %-36s║\n" "$VUS" "$DURATION"
-fi
+printf "║  Scenario: %-51s║\n" "$SCENARIO"
+printf "║  Lang:     %-51s║\n" "$TARGET_LANG"
+printf "║  Load:     %-5s VUs × %-36s║\n" "$VUS" "$DURATION"
 printf "║  Servers:  HTTP:%-6s  Embedded:%-6s              ║\n" "$HTTP_PORT" "$EMBEDDED_PORT"
 printf "║  Mem limit:%-51s║\n" "${MEM_LIMIT_MB}MB (watchdog kills k6 if exceeded)"
 printf "║  Output:   %-51s║\n" "$REPORT_DIR"
@@ -214,11 +253,10 @@ start_embedded_actor() {
   local PERF_ACTOR_SRC="$LOAD_TEST_DIR/apps/rust/embedded/perf_actor"
   lsof -ti:"$EMBEDDED_PORT" 2>/dev/null | xargs kill -9 2>/dev/null || true
   sleep 0.3
-  if [ ! -f "$PERF_ACTOR_BIN" ]; then
-    echo "Building embedded actor (release)..."
-    CARGO_TARGET_DIR="$REPO_ROOT/target" \
-      cargo build --release --manifest-path "$PERF_ACTOR_SRC/Cargo.toml"
-  fi
+  # Always built: cargo skips an up-to-date build, and a stale binary would measure old code.
+  echo "Building embedded actor (release)..."
+  CARGO_TARGET_DIR="$REPO_ROOT/target" \
+    cargo build --release --manifest-path "$PERF_ACTOR_SRC/Cargo.toml"
   local HEARTBEAT_INTERVAL_MS="${PLEXSPACES_HEARTBEAT_INTERVAL_MS:-15000}"
   # PERF_MAX_VIRTUAL_POOL: cap for LRU eviction of virtual actors. 0 = unlimited.
   # Default 0 (unlimited) so lifecycle and throughput tests never hit an artificial cap.
@@ -353,6 +391,7 @@ except Exception:
 # When START_SERVER=0, just runs k6 (existing behaviour).
 # Current language dir (set inside run_lang_isolated, used by run_k6 and collect.sh).
 CURRENT_LANG_DIR=""
+FAILED_RUNS=()           # labels of k6 runs that exited non-zero (reported at the end)
 CURRENT_LANG_MONITOR_PID=""
 
 stop_lang_monitor() {
@@ -508,10 +547,10 @@ if [ "$START_SERVER" -eq 1 ]; then
 
   _needs_embedded_build=0
   _needs_wasm_build=0
-  echo "$RUN_LANGS" | grep -qw "rust-embedded" && _needs_embedded_build=1
+  [ "$MODE" != bench ] && echo "$RUN_LANGS" | grep -qw "rust-embedded" && _needs_embedded_build=1
   for _rl in $RUN_LANGS; do [ "$_rl" != "rust-embedded" ] && _needs_wasm_build=1; done
 
-  if [ "$_needs_embedded_build" -eq 1 ] && [ ! -f "$PERF_ACTOR_BIN" ]; then
+  if [ "$_needs_embedded_build" -eq 1 ]; then
     echo "Building embedded actor (release)..."
     CARGO_TARGET_DIR="$REPO_ROOT/target" \
       cargo build --release --manifest-path "$PERF_ACTOR_SRC/Cargo.toml"
@@ -521,11 +560,16 @@ if [ "$START_SERVER" -eq 1 ]; then
     cargo build --release -p plexspaces-cli
   fi
 
-  trap 'declare -f stop_lang_monitor         >/dev/null 2>&1 && stop_lang_monitor;
+  trap 'stop_load_generators;
+        declare -f stop_lang_monitor         >/dev/null 2>&1 && stop_lang_monitor;
         declare -f stop_monitoring             >/dev/null 2>&1 && stop_monitoring;
         declare -f stop_profiling              >/dev/null 2>&1 && stop_profiling;
         declare -f stop_managed_server         >/dev/null 2>&1 && stop_managed_server;
         declare -f stop_managed_main_server    >/dev/null 2>&1 && stop_managed_main_server' EXIT INT TERM
+else
+  trap 'stop_load_generators;
+        declare -f stop_lang_monitor >/dev/null 2>&1 && stop_lang_monitor;
+        declare -f stop_monitoring   >/dev/null 2>&1 && stop_monitoring' EXIT INT TERM
 fi
 
 # macOS ephemeral port exhaustion is prevented by using a per-VU _connected flag
@@ -538,8 +582,8 @@ if ! command -v k6 >/dev/null 2>&1; then
   exit 1
 fi
 
-# Node.js is needed for ws-capacity and actor-capacity modes.
-if [[ "$MODE" == "ws-capacity" || "$MODE" == "actor-capacity" ]]; then
+# Node.js runs the websocket, actor-capacity and spawn scenarios.
+if [[ "$MODE" == "ws-connections" || "$MODE" == "ws-capacity" || "$MODE" == "actor-capacity" || "$MODE" == "spawn" ]]; then
   if ! command -v node >/dev/null 2>&1; then
     echo "ERROR: node not found. Install Node.js 18+ to run capacity scripts."
     exit 1
@@ -556,7 +600,8 @@ _needs_wasm_check=0
 for _rl in $RUN_LANGS; do [ "$_rl" != "rust-embedded" ] && _needs_wasm_check=1; done
 
 # When START_SERVER=1, servers start per-language inside run_lang_isolated — skip pre-flight checks.
-if [ "$START_SERVER" -ne 1 ]; then
+# The in-process benchmark (kind bench) uses no server and no auth.
+if [ "$START_SERVER" -ne 1 ] && [ "$MODE" != "bench" ]; then
   # Check embedded actor (always required for rust-embedded tests)
   _needs_embedded_check=0
   echo "$RUN_LANGS" | grep -qw "rust-embedded" && _needs_embedded_check=1
@@ -578,7 +623,7 @@ if [ "$START_SERVER" -ne 1 ]; then
 fi
 
 # JWT token — auth is ON by default; use --no-auth only when server runs with PLEXSPACES_DISABLE_AUTH=1
-if [ "$NO_AUTH" -eq 0 ]; then
+if [ "$NO_AUTH" -eq 0 ] && [ "$MODE" != "bench" ]; then
   if [ -z "${PLEXSPACES_TEST_TOKEN:-}" ] && [ -f "$REPO_ROOT/scripts/gen-test-jwt.sh" ]; then
     source ~/venv/bin/activate 2>/dev/null || true
     JWT_OUTPUT="$(PLEXSPACES_JWT_PRIVATE_KEY_FILE="$REPO_ROOT/certs/jwt-es256.pem" \
@@ -633,11 +678,15 @@ stop_monitoring() {
 
 # Check if watchdog fired; call before starting a new scenario.
 check_oom() {
-  if [ -f "$KILL_FILE" ]; then
+  # The per-language monitor writes its reason into the language directory, the run-wide one into
+  # the run directory.
+  local kill_file="$KILL_FILE"
+  [ -f "$kill_file" ] || kill_file="${CURRENT_LANG_DIR:-$REPORT_DIR}/.oom_kill"
+  if [ -f "$kill_file" ]; then
     echo ""
     echo "╔═══════════════════════════════════════════════════════════════╗"
     echo "║  ⚠ MEMORY WATCHDOG FIRED — load test aborted                 ║"
-    printf "║  Reason: %-53s║\n" "$(cat "$KILL_FILE")"
+    printf "║  Reason: %-53s║\n" "$(cat "$kill_file")"
     echo "╠═══════════════════════════════════════════════════════════════╣"
     printf "║  Report saved: %-47s║\n" "$REPORT_DIR"
     echo "╚═══════════════════════════════════════════════════════════════╝"
@@ -777,7 +826,6 @@ run_k6() {
   local extra_args=("$@")
   local out_dir="${CURRENT_LANG_DIR:-$REPORT_DIR}"
   local log_file="$out_dir/${label}.log"
-  local json_file="$out_dir/${label}.json"
 
   local start_ts; start_ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   local start_epoch; start_epoch="$(date +%s)"
@@ -806,8 +854,7 @@ run_k6() {
   local snap_pid=$!
 
   local k6_exit_file; k6_exit_file="$(mktemp)"
-  { k6 run "${COMMON_ARGS[@]}" "${extra_args[@]}" \
-      --out "json=$json_file" \
+  { k6 run "${COMMON_ARGS[@]}" "${extra_args[@]}" -e "STARTED_AT_EPOCH_S=$start_epoch" \
       "$SCENARIOS_DIR/${scenario}.js" 2>&1; echo "$?" > "$k6_exit_file"; } | \
     tee "$log_file" | \
     grep -v "^running (" | \
@@ -821,7 +868,6 @@ run_k6() {
   local end_ts; end_ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   local elapsed_s=$(( $(date +%s) - start_epoch ))
   echo "  Saved: $log_file"
-  echo "  k6 JSON: $json_file"
   echo "  End: $end_ts  (${elapsed_s}s)"
   # Cooldown: skip for capacity tests (they run their own timing and have no immediate successor).
   # For regular scenarios, wait 7s for in-flight actor replies to expire (actor ask timeout = 5s).
@@ -829,6 +875,7 @@ run_k6() {
     actor_capacity|ws_connections) ;;
     *) sleep 7 ;;
   esac
+  check_oom   # the watchdog stopped this run: abort with its reason
   if [[ "$k6_exit" -ne 0 ]]; then
     echo ""
     echo "╔══════════════════════════════════════════════════════════════╗" >&2
@@ -840,27 +887,10 @@ run_k6() {
       | grep -v "reflect.methodValueCall" | grep -v "at default (file://" \
       | sort -u | head -10 | sed 's/^/║  /' >&2
     echo "╚══════════════════════════════════════════════════════════════╝" >&2
-    return "$k6_exit"
+    # A crossed threshold or a failed run must not stop the sweep: the remaining runs and the
+    # report are still wanted. The script exits non-zero at the end.
+    FAILED_RUNS+=("$label")
   fi
-  check_oom   # if watchdog fired while this scenario was running, abort now
-}
-
-# ─── Scale level runner ───────────────────────────────────────────────────────
-# Runs the same scenario at 100 → 500 → 1000 → 5000 → 10000 VUs, each for DURATION.
-run_scale() {
-  local scenario="$1"; shift
-  local label_prefix="$1"; shift
-  local base_extra=("$@")
-  local levels=(100 500 1000 5000 10000)
-
-  for level_vus in "${levels[@]}"; do
-    check_oom   # stop stepping up if watchdog fired mid-ramp
-    local label="${label_prefix}_${level_vus}vu"
-    echo ""
-    echo "  ▶ Scale level: ${level_vus} VUs × $DURATION"
-    run_k6 "$scenario" "$label" "${base_extra[@]}" \
-      -e "VUS=$level_vus" -e "DURATION=$DURATION"
-  done
 }
 
 # ─── Deploy WASM actors (skip for rust-embedded) ─────────────────────────────
@@ -920,7 +950,7 @@ fi
 # ─── Start monitoring + profiling ────────────────────────────────────────────
 # When START_SERVER=1, monitoring runs per-language inside run_lang_isolated.
 # Start global monitoring only when using a pre-running external server.
-[ "$START_SERVER" -ne 1 ] && start_monitoring
+{ [ "$START_SERVER" -ne 1 ] || [ "$MODE" = bench ]; } && start_monitoring
 start_profiling
 
 # ─── Which VUs list to run ───────────────────────────────────────────────────
@@ -981,36 +1011,41 @@ wait_memory_recovery() {
   capture_memory_snapshot "oom-wait-timeout"
 }
 
+# One k6 run per (actor kind, handler work size) of the scenario. Each leaves
+# <label>.result.json (read by reports/report.py) next to its log.
 run_echo() {
   local lang="$1"
+  local out_dir="${CURRENT_LANG_DIR:-$REPORT_DIR}"
   local wasm_pool="$MAX_WASM_INSTANCES"
-  local actor_types
-  if [[ "$lang" == "rust-embedded" ]]; then
-    # Embedded actors are always regular (pre-spawned); virtual not applicable
-    actor_types=("regular")
-  else
-    # WASM languages: respect --actor-type flag; default to virtual only
-    case "$ACTOR_TYPE" in
-      regular) actor_types=("regular"); wasm_pool=1 ;;
-      both)    actor_types=("regular" "virtual"); wasm_pool=1 ;;
-      *)       actor_types=("virtual"); wasm_pool=1 ;;
-    esac
-  fi
-
-  for at in "${actor_types[@]}"; do
-    local label_suffix="${lang}_${at}"
-    local ask_timeout=5
-    [[ "$at" == "virtual" ]] && ask_timeout=30
-    test_type_banner "echo/http (actor_type=$at)"
-    if [ "$SCALE_LEVELS" -eq 1 ]; then
-      run_scale "echo_http" "echo_http_${label_suffix}" \
-        -e "LANG=$lang" -e "ACTOR_TYPE=$at" -e "MAX_WASM_INSTANCES=$wasm_pool" \
-        -e "ASK_TIMEOUT=$ask_timeout"
-    else
-      run_k6 "echo_http" "echo_http_${label_suffix}" \
-        -e "LANG=$lang" -e "VUS=$VUS" -e "DURATION=$DURATION" -e "ACTOR_TYPE=$at" \
-        -e "MAX_WASM_INSTANCES=$wasm_pool" -e "ASK_TIMEOUT=$ask_timeout"
+  [[ "$lang" != "rust-embedded" ]] && wasm_pool=1
+  local kind work vus
+  for kind in ${ACTOR_KINDS//,/ }; do
+    # One unloaded run (a single client) per kind: its latency is the floor the report subtracts
+    # to separate the cost of a request from the time spent queueing behind other requests.
+    if [[ " ${VUS//,/ } " != *" 1 "* ]]; then
+      local ulabel="echo_http_${lang}_${OP}_${kind}_unloaded"
+      local uask=5
+      [[ "$kind" == "virtual" ]] && uask=30
+      test_type_banner "echo/http ($OP, actor=$kind, unloaded reference, 1 client)"
+      DURATION=10s run_k6 "echo_http" "$ulabel" \
+        -e "LANG=$lang" -e "VUS=1" -e "DURATION=10s" -e "ACTOR_TYPE=$kind" \
+        -e "MAX_WASM_INSTANCES=$wasm_pool" -e "ASK_TIMEOUT=$uask" -e "OP=$OP" \
+        -e "WORK=0" -e "CALIBRATION=1" -e "RESULT_FILE=$out_dir/${ulabel}.result.json"
     fi
+    for work in ${WORK_LIST//,/ }; do
+      for vus in ${VUS//,/ }; do
+        local label="echo_http_${lang}_${OP}_${kind}"
+        [[ "$WORK_LIST" == *,* ]] && label="${label}_work${work}"
+        [[ "$VUS" == *,* ]] && label="${label}_vus${vus}"
+        local ask_timeout=5
+        [[ "$kind" == "virtual" ]] && ask_timeout=30
+        test_type_banner "echo/http ($OP, actor=$kind, work=$work, vus=$vus)"
+        run_k6 "echo_http" "$label" \
+          -e "LANG=$lang" -e "VUS=$vus" -e "DURATION=$DURATION" -e "ACTOR_TYPE=$kind" \
+          -e "MAX_WASM_INSTANCES=$wasm_pool" -e "ASK_TIMEOUT=$ask_timeout" -e "OP=$OP" \
+          -e "WORK=$work" -e "RESULT_FILE=$out_dir/${label}.result.json"
+      done
+    done
   done
 }
 
@@ -1077,107 +1112,17 @@ _run_kv_for_lang() {
     prewarm_wasm "perf-${lang}" "$kv_pool" 5
   fi
   test_type_banner "kv/http"
-  if [ "$SCALE_LEVELS" -eq 1 ]; then
-    run_scale "kv_http" "kv_http_$lang" -e "LANG=$lang" -e "MAX_WASM_INSTANCES=$kv_pool"
-  else
-    run_k6 "kv_http" "kv_http_$lang" -e "LANG=$lang" -e "VUS=$VUS" -e "DURATION=$DURATION" -e "MAX_WASM_INSTANCES=$kv_pool"
-  fi
-}
-
-_run_all_for_lang() {
-  local lang="$1"
-  local cap="$NODE_CONCURRENCY"
-  [[ "$lang" != "rust-embedded" ]] && cap="$MAX_WASM_INSTANCES"
-  local target_url="$EMBEDDED_URL"
-  [[ "$lang" != "rust-embedded" ]] && target_url="$BASE_URL"
-
-  _ensure_server_alive "$lang"
-  run_echo "$lang"
-  local kv_pool
-  kv_pool=$(_kv_pool_for_lang "$lang")
-  _ensure_server_alive "$lang"
-  if [[ "$lang" != "rust-embedded" ]]; then
-    prewarm_wasm "perf-${lang}" "$kv_pool" 5
-  fi
-  test_type_banner "kv/http"
   run_k6 "kv_http" "kv_http_$lang" -e "LANG=$lang" -e "VUS=$VUS" -e "DURATION=$DURATION" -e "MAX_WASM_INSTANCES=$kv_pool"
-  if [[ "$lang" != "rust-embedded" ]]; then
-    capture_memory_snapshot "post-kv-${lang}"
-  fi
-  # ── Capacity tests (only for embedded; WASM capacity runs separately) ─────
-  if [[ "$lang" == "rust-embedded" ]]; then
-    # Ensure node deps are available.
-    if command -v node >/dev/null 2>&1; then
-      if [ ! -d "$SCRIPTS_DIR/node_modules" ]; then
-        echo "  Installing Node.js dependencies..."
-        npm --prefix "$SCRIPTS_DIR" install --quiet
-      fi
-
-      # actor/capacity regular: spawn unique actors until RSS limit (no eviction).
-      test_type_banner "actor/capacity (regular — accumulate to memory limit)"
-      _ensure_server_alive "$lang"
-      _restart_embedded_server_with_pool 0
-      run_node_script "actor_capacity.js" "actor_capacity_node_${lang}_regular" \
-        "ACTOR_LANG=$lang" "BASE_URL=$target_url" "ACTOR_MODE=regular" \
-        "CONCURRENCY=500" "MEMORY_LIMIT_MB=2048" "MAX_DURATION_S=1800"
-
-      # actor/capacity virtual: unique virtual actors with eager activation until RSS limit.
-      test_type_banner "actor/capacity (virtual — eager activation, accumulate to memory limit)"
-      _restart_embedded_server_with_pool 200000
-      run_node_script "actor_capacity.js" "actor_capacity_node_${lang}_virtual" \
-        "ACTOR_LANG=$lang" "BASE_URL=$target_url" "ACTOR_MODE=virtual" \
-        "CONCURRENCY=500" "MEMORY_LIMIT_MB=2048" "MAX_DURATION_S=1800"
-
-      # ws/capacity: ramp WebSocket thin-node connections to RSS memory limit.
-      test_type_banner "ws/capacity (ramp WS connections to memory limit)"
-      _restart_embedded_server_with_pool 0
-      run_node_script "ws_capacity.js" "ws_capacity_${lang}" \
-        "WS_URL=$(echo "$EMBEDDED_URL" | sed 's|^http|ws|')/ws" \
-        "TARGET=500000" "BATCH_SIZE=200" "RAMP_INTERVAL_MS=300" \
-        "HB_INTERVAL_MS=15000" "MEMORY_LIMIT_MB=$MEM_LIMIT_MB"
-    else
-      echo "  NOTE: node not found — skipping actor/capacity and ws/capacity tests"
-    fi
-  fi
-}
-
-_run_ws_for_lang() {
-  local lang="$1"
-  # ws-capacity: ramp WebSocket thin-node connections to RSS memory limit.
-  # Uses the Node.js ws_capacity.js script which ramps in batches until RSS > STOP_AT_MB.
-  # Each connection performs the thin-node registration handshake and holds open with heartbeats.
-  # This is the real capacity ceiling test — no artificial somaxconn cap.
-  test_type_banner "ws/capacity (rust-embedded — ramp to memory limit)"
-
-  # Ensure node deps are available (ws package).
-  if ! command -v node >/dev/null 2>&1; then
-    echo "  ERROR: node not found — cannot run ws/capacity. Install Node.js 18+."
-    return 1
-  fi
-  if [ ! -d "$SCRIPTS_DIR/node_modules" ]; then
-    echo "  Installing Node.js dependencies..."
-    npm --prefix "$SCRIPTS_DIR" install --quiet
-  fi
-
-  run_node_script "ws_capacity.js" "ws_capacity_${lang}" \
-    "WS_URL=$(echo "$EMBEDDED_URL" | sed 's|^http|ws|')/ws" \
-    "TARGET=500000" \
-    "BATCH_SIZE=200" \
-    "RAMP_INTERVAL_MS=300" \
-    "HB_INTERVAL_MS=15000" \
-    "MEMORY_LIMIT_MB=$MEM_LIMIT_MB"
 }
 
 _run_max_actors_for_lang() {
   local lang="$1"
   if [[ "$lang" == "rust-embedded" ]]; then
     # Embedded: full OOM ramp — spawn until memory limit, both eager and virtual.
-    local run_modes=()
-    case "${ACTOR_TYPE:-both}" in
-      virtual) run_modes=("virtual") ;;
-      regular) run_modes=("eager") ;;
-      *)       run_modes=("eager" "virtual") ;;
-    esac
+    local run_modes=() _k
+    for _k in ${ACTOR_KINDS//,/ }; do
+      [[ "$_k" == "regular" ]] && run_modes+=("eager") || run_modes+=("$_k")
+    done
     for _am in "${run_modes[@]}"; do
       test_type_banner "actor/capacity (lang=${lang} mode=${_am})"
       run_k6 "actor_capacity" "actor_capacity_${lang}_${_am}" \
@@ -1255,13 +1200,8 @@ _run_node_actor_capacity() {
   local cap="$NODE_CONCURRENCY"
   [[ "$lang" != "rust-embedded" ]] && cap="$MAX_WASM_INSTANCES"
 
-  # Determine which modes to run (respects --actor-type flag).
-  local run_modes=()
-  case "${ACTOR_TYPE:-both}" in
-    virtual) run_modes=("virtual") ;;
-    regular) run_modes=("regular") ;;
-    *)       run_modes=("regular" "virtual") ;;
-  esac
+  # The scenario's actor kinds (regular and/or virtual) are the modes to run.
+  local run_modes=(${ACTOR_KINDS//,/ })
 
   for _am in "${run_modes[@]}"; do
     test_type_banner "actor/capacity (node — ${_am}, spawn to memory limit)"
@@ -1296,7 +1236,33 @@ _run_node_actor_capacity() {
   done
 }
 
+# In-process framework benchmark: no server, no HTTP. Always rebuilt (cargo skips an up-to-date
+# build) so a stale binary never produces the numbers. Runs from a scratch directory so the
+# repository's release.yaml (service links that need API keys) is not picked up.
+run_bench() {
+  local sections="${1:-$BENCH_SECTIONS}" actors="${2:-$BENCH_ACTORS}" max_rss="${3:-$(( MEM_LIMIT_MB * 85 / 100 ))}"
+  local src="$LOAD_TEST_DIR/apps/rust/embedded/actor_bench"
+  echo "Building actor_bench (release)..."
+  CARGO_TARGET_DIR="$REPO_ROOT/target" cargo build --release --manifest-path "$src/Cargo.toml"
+  local scratch; scratch="$(mktemp -d)"
+  ( cd "$scratch" && PLEXSPACES_DISABLE_AUTH=1 TOKIO_WORKER_THREADS="$CPUS" PLEXSPACES_WORKER_THREADS="$CPUS" "$REPO_ROOT/target/release/actor_bench" \
+      --sections "$sections" --messages "${BENCH_MESSAGES:-0}" --actors "$actors" --max-rss-mb "$max_rss" --out "$REPORT_DIR/bench.json" \
+      2>"$REPORT_DIR/bench.stderr.log" ) | tee "$REPORT_DIR/bench.txt"
+  rm -rf "$scratch"
+}
+
+# Every scenario also gets the cost of one actor and one mailbox: a short in-process measurement
+# (1k, 10k and 50k actors, then idle and filled mailboxes) that runs before any server starts and
+# is capped at a quarter of the memory budget. The report's "Cost of an actor" section reads it.
+if [ "$MODE" != bench ] && [ "$NO_FOOTPRINT" -eq 0 ]; then
+  echo "Measuring actor and mailbox footprint (--no-footprint skips this)..."
+  run_bench footprint 1000,10000,50000 "$(( MEM_LIMIT_MB / 4 ))" || echo "WARN: footprint measurement failed; the report will not show it"
+fi
+
 case "$MODE" in
+  bench)
+    run_bench
+    ;;
   echo)
     for lang in $RUN_LANGS; do
       lang_banner_start "$lang"
@@ -1338,10 +1304,10 @@ case "$MODE" in
     done
     ;;
   ws-connections|ws-capacity)
-    # Both modes run the Node.js ws_capacity.js: ramp WS connections to RSS memory limit.
+    # Both scenarios run the Node.js ws_capacity.js: ramp WS connections to the memory limit.
     export PERF_MAX_VIRTUAL_POOL=0
     lang_banner_start "rust-embedded"
-    run_lang_isolated "rust-embedded" _run_ws_for_lang
+    run_lang_isolated "rust-embedded" _run_node_ws_capacity
     lang_banner_end "rust-embedded"
     ;;
   actor-capacity)
@@ -1363,15 +1329,6 @@ case "$MODE" in
     for lang in $RUN_LANGS; do
       lang_banner_start "$lang"
       run_lang_isolated "$lang" _run_max_actors_for_lang
-      lang_banner_end "$lang"
-    done
-    ;;
-  all)
-    # all mode: echo + kv + spawn/lifecycle + actor/capacity (regular+virtual) + ws/capacity.
-    # Capacity tests run last per language; embedded server restarts between capacity modes.
-    for lang in $RUN_LANGS; do
-      lang_banner_start "$lang"
-      run_lang_isolated "$lang" _run_all_for_lang
       lang_banner_end "$lang"
     done
     ;;
@@ -1407,10 +1364,18 @@ fi
   printf "║  Flamegraph:  %-47s║\n" "$REPORT_DIR/flamegraph-*/"
 echo "╠═══════════════════════════════════════════════════════════════╣"
 echo "║  Next steps:                                                  ║"
-printf "║    Analyze:  bash load-test/reports/analyze.sh %-13s║\n" "$RUN_ID"
+printf "║    Report:   %-49s║\n" "$REPORT_DIR/report.html"
 echo "║    Compare:  bash load-test/reports/compare.sh \\             ║"
 printf "║      <prev-run-dir> load-test-data/%-27s║\n" "$RUN_ID"
 echo "╚═══════════════════════════════════════════════════════════════╝"
 
 # Build per-run index for fast analysis
 "$REPO_ROOT/load-test/reports/build-index.sh" "$REPORT_DIR" 2>/dev/null || true
+
+# Report: the readable summary of this run, saved as report.html, report.md and report.txt; the text is printed.
+python3 -I "$REPO_ROOT/load-test/reports/report.py" "$REPORT_DIR" || \
+  echo "WARNING: report.py failed; raw results are in $REPORT_DIR"
+if [ "${#FAILED_RUNS[@]}" -gt 0 ]; then
+  echo "FAILED RUNS (k6 exited non-zero, e.g. a threshold was crossed): ${FAILED_RUNS[*]}"
+  exit 1
+fi

@@ -949,6 +949,8 @@ pub async fn tell_reliable(
 #[cfg(feature = "native")]
 pub mod elastic_pool_client;
 #[cfg(feature = "native")]
+pub mod task_client;
+#[cfg(feature = "native")]
 pub mod ws_thin_client;
 #[cfg(feature = "native")]
 pub use ws_thin_client::{ThinNodePingResult, WsThinClient, WsThinClientOptions};
@@ -967,6 +969,8 @@ pub mod parallel;
 
 #[cfg(feature = "native")]
 pub use elastic_pool_client::ElasticPoolClient;
+#[cfg(feature = "native")]
+pub use task_client::TaskClient;
 #[cfg(feature = "grpc")]
 pub use node_client::{HealthCheckConfig, NodeClient};
 /// Re-export pool service error for elastic pool client callers

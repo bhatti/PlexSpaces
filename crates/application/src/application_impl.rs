@@ -297,7 +297,7 @@ impl TreeBuild {
             namespace: app.spec.name.clone(),
             node_id: node_id.to_string(),
             factory: Arc::new(plexspaces_actor::actor_factory_impl::ActorFactoryImpl::new(
-                service_locator, None, None,
+                service_locator, None,
             )),
             scope,
         }
@@ -936,7 +936,7 @@ mod tests {
             // SpecApplication::initialize_supervisor_tree)
             use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
             let sl_trait: Arc<dyn plexspaces_actor::ServiceLocator> = service_locator.clone();
-            let actor_factory_impl = ActorFactoryImpl::new_arc(sl_trait, None, None).await;
+            let actor_factory_impl = ActorFactoryImpl::new_arc(sl_trait, None).await;
             let factory: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory_impl.clone();
             service_locator.register_actor_factory(factory).await;
 

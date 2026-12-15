@@ -39,7 +39,7 @@
 //! registry), paged with a keyset cursor ([`MAX_PAGE_SIZE`] at a time). A node is electable when
 //! it is HEALTHY, sent a heartbeat younger than [`ELECTABLE_FRESHNESS_HEARTBEATS`] intervals
 //! (so a dead node leaves the ring in about 1.5 intervals, not 3), runs a scan (thin nodes, see
-//! [`is_thin_node_id`], and `_unknown_` ids do not) and is not in this scan's stale set. The
+//! [`is_thin_node_id`], do not) and is not in this scan's stale set. The
 //! ring is built only when a stale peer exists; freshness is judged on this node's clock, so
 //! skew shifts the bound by the skew.
 //!
@@ -72,7 +72,6 @@ use plexspaces_common::{Clock, MAX_PAGE_SIZE};
 use plexspaces_proto::node::v1::NodeCapacity;
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectType};
 use plexspaces_common::is_thin_node_id;
-use plexspaces_services::node_registry::NodeRegistry;
 use plexspaces_services::ServiceLocatorImpl;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -133,7 +132,6 @@ fn is_electable(entry: &ObjectRegistration, now_ms: i64, interval_ms: u64) -> bo
         && entry.health_status == HealthStatus::HealthStatusHealthy as i32
         && fresh
         && !is_thin_node_id(&entry.node_id)
-        && !NodeRegistry::is_unknown_node_id(&entry.node_id)
 }
 
 /// Sorted, unique ids of the electable nodes among `entries` (see [`is_electable`]) that are not
@@ -734,7 +732,6 @@ mod tests {
             node_entry("dead", HealthStatus::HealthStatusDead, Some(RECENT_SECS), "http://n:9000", now),
             node_entry("degraded", HealthStatus::HealthStatusDegraded, Some(RECENT_SECS), "http://n:9000", now),
             live_entry("in-stale-set", RECENT_SECS, now),
-            live_entry("_unknown_01", RECENT_SECS, now),
             node_entry("thin:t:c1", healthy(), Some(RECENT_SECS), "http://n:9000", now),
             // Exactly at the bound is not younger than it.
             live_entry("at-bound", FRESHNESS_SECS, now),

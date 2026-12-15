@@ -76,6 +76,20 @@ pub struct ServiceLocatorImpl {
     /// This allows ActorContext::get_channel_service() to work without unsafe code
     pub(super) channel_service: Arc<RwLock<Option<Arc<dyn ChannelService>>>>,
 
+    /// The node's event bus: always present, built with the locator over its default channel
+    /// service (one per node), so no caller handles a missing bus.
+    pub(super) event_bus: Arc<plexspaces_common::event_bus::EventBus>,
+
+    /// The SQL channel store of durable mailboxes and the outbox (absent when the shared
+    /// database offers none).
+    pub(super) channel_repository: Arc<RwLock<Option<Arc<dyn plexspaces_channel::ChannelRepository>>>>,
+
+    /// The node outbox; present only when `runtime.outbox` is enabled.
+    pub(super) outbox_service: Arc<RwLock<Option<Arc<dyn plexspaces_common::outbox_service::OutboxService>>>>,
+
+    /// The background task service; present only when `runtime.tasks` configures queues.
+    pub(super) task_service: Arc<RwLock<Option<Arc<dyn plexspaces_common::task_service::BackgroundTaskService>>>>,
+
     /// Registered JournalStorage (stored separately for type-safe access)
     /// This allows components to retrieve JournalStorage as a trait object without knowing the concrete type
     pub(super) journal_storage: Arc<RwLock<Option<Arc<dyn JournalStorage + Send + Sync>>>>,
@@ -197,6 +211,11 @@ impl ServiceLocatorImpl {
     /// Lets tests drive time-based behavior (idle passivation) with a `ManualClock` instead of
     /// waiting.
     pub fn with_clock(clock: Arc<dyn plexspaces_common::Clock>) -> Self {
+        // The default channel service and the event bus over it exist from the start. The channel
+        // provider config decides whether topics stay in-process or cross the cluster.
+        let channel_service: Arc<dyn ChannelService> =
+            Arc::new(plexspaces_channel::ChannelServiceImpl::new());
+        let event_bus = Arc::new(plexspaces_common::event_bus::EventBus::new(channel_service.clone()));
         Self {
             clock,
             actor_registry: Arc::new(RwLock::new(None)),
@@ -208,7 +227,11 @@ impl ServiceLocatorImpl {
             metrics_service: Arc::new(RwLock::new(None)),
             actor_service: Arc::new(RwLock::new(None)),
             tuplespace_factory: Arc::new(RwLock::new(None)),
-            channel_service: Arc::new(RwLock::new(None)),
+            channel_service: Arc::new(RwLock::new(Some(channel_service))),
+            event_bus,
+            channel_repository: Arc::new(RwLock::new(None)),
+            outbox_service: Arc::new(RwLock::new(None)),
+            task_service: Arc::new(RwLock::new(None)),
             journal_storage: Arc::new(RwLock::new(None)),
             scoped_purge: Arc::new(RwLock::new(None)),
             lock_manager: Arc::new(RwLock::new(None)),

@@ -280,6 +280,10 @@ impl ActorServiceImpl {
 
     /// The ids of the nodes the node registry lists for the placement's cluster (the local
     /// cluster when the placement names none); more than [`MAX_PLACEMENT_NODE_IDS`] are refused.
+    ///
+    /// A seed node keeps its placeholder id until a probe has reached it and learned its real
+    /// one, so a placeholder is a node that has not answered yet: it is not a target, and a dead
+    /// seed cannot fail a placement that the live nodes could serve.
     async fn registry_node_ids(
         &self,
         ctx: &RequestContext,
@@ -313,7 +317,11 @@ impl ActorServiceImpl {
         if registrations.len() > MAX_PLACEMENT_NODE_IDS {
             return Err(failed_precondition(registry_nodes_bound_message()));
         }
-        Ok(registrations.into_iter().map(|registration| registration.node_id).collect())
+        Ok(registrations
+            .into_iter()
+            .map(|registration| registration.node_id)
+            .filter(|node_id| !crate::NodeRegistry::is_unknown_node_id(node_id))
+            .collect())
     }
 
     /// Internal implementation of create_shard_group (used by both gRPC and trait)

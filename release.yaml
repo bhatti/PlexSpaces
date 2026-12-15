@@ -67,6 +67,7 @@ runtime:
       publish_to_registry: false
       api_key_header_name: x-api-key
       api_key_env_var: ANTHROPIC_API_KEY
+      optional_credential: true   # the node starts without the key; calls on the link fail until set
       default_headers:
         anthropic-version: "2023-06-01"
         content-type: "application/json"

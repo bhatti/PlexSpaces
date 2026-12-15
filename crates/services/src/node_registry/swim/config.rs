@@ -20,6 +20,16 @@
 
 use std::time::Duration;
 
+use rand::Rng;
+
+/// Share of a delay that jitter adds or removes: a delay of `d` becomes a value in
+/// `[d * (1 - JITTER_RATIO), d * (1 + JITTER_RATIO)]`.
+const JITTER_RATIO: f64 = 0.2;
+
+/// Most doublings of the probe interval that [`SwimRuntimeConfig::probe_delay_ceiling`] applies;
+/// the cap normally ends the growth sooner, this keeps the shift in range.
+const MAX_BACKOFF_DOUBLINGS: u32 = 16;
+
 /// SWIM protocol configuration
 ///
 /// ## Tuning Guidelines
@@ -29,8 +39,12 @@ use std::time::Duration;
 /// - **Unstable networks**: Increase probe_timeout and suspicion times
 #[derive(Debug, Clone)]
 pub struct SwimRuntimeConfig {
-    /// Protocol period (how often to probe a random node)
+    /// Protocol period: how often a probe round runs; it probes every member that is due (jittered)
     pub protocol_period: Duration,
+    /// How long after a probe that was answered the member is probed again
+    pub probe_interval: Duration,
+    /// Longest wait between probes of a member that does not answer
+    pub probe_backoff_max: Duration,
     /// Direct probe timeout
     pub probe_timeout: Duration,
     /// Number of nodes to use for indirect ping
@@ -59,6 +73,8 @@ impl Default for SwimRuntimeConfig {
     fn default() -> Self {
         Self {
             protocol_period: Duration::from_secs(1),
+            probe_interval: Duration::from_secs(5),
+            probe_backoff_max: Duration::from_secs(60),
             probe_timeout: Duration::from_millis(500),
             indirect_ping_nodes: 3,
             suspicion_mult: 4,
@@ -75,9 +91,39 @@ impl Default for SwimRuntimeConfig {
 }
 
 impl SwimRuntimeConfig {
+    /// `delay` spread by up to [`JITTER_RATIO`] either way, so the nodes of a cluster do not
+    /// probe in lockstep.
+    pub fn jittered(delay: Duration) -> Duration {
+        let factor = rand::thread_rng().gen_range(1.0 - JITTER_RATIO..=1.0 + JITTER_RATIO);
+        delay.mul_f64(factor)
+    }
+
+    /// The longest wait before the next probe of a member after `failures` probes in a row
+    /// went unanswered: the probe interval doubled per failure, never above
+    /// `probe_backoff_max`. Never below the interval, so a cap set under it cannot make
+    /// an unreachable member probed faster than a healthy one.
+    pub fn probe_delay_ceiling(&self, failures: u32) -> Duration {
+        let doubled = self
+            .probe_interval
+            .saturating_mul(1u32 << failures.min(MAX_BACKOFF_DOUBLINGS));
+        doubled.min(self.probe_backoff_max).max(self.probe_interval)
+    }
+
+    /// The wait before the next probe of a member after `failures` unanswered probes in a row:
+    /// a jittered interval when it answered (`0`), else a random point between the interval and
+    /// [`Self::probe_delay_ceiling`] (full jitter, so members that failed together do not
+    /// retry together).
+    pub fn next_probe_delay(&self, failures: u32) -> Duration {
+        if failures == 0 {
+            return Self::jittered(self.probe_interval);
+        }
+        let ceiling = self.probe_delay_ceiling(failures);
+        rand::thread_rng().gen_range(self.probe_interval..=ceiling)
+    }
+
     /// Calculate suspicion timeout based on cluster size
     ///
-    /// Formula: suspicion_mult * log(n + 1) * probe_interval
+    /// Formula: suspicion_mult * log(n + 1) * protocol_period
     /// Bounded by [suspicion_min, suspicion_max]
     #[inline]
     pub fn suspicion_timeout(&self, cluster_size: usize) -> Duration {

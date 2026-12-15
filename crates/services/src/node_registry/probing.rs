@@ -20,28 +20,26 @@
 //! the reconciliation of a probed peer's reported identity with what the registry holds.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
 
 use plexspaces_actor::{ObjectRegistry, ServiceLocator};
 use plexspaces_common::{is_thin_node_id, Clock};
 use plexspaces_proto::node::v1::{NodeRegistration, PingResponse};
+use plexspaces_proto::object_registry::v1::ObjectType;
 
 use super::cache::CachedNodeRegistration;
-use super::config::MAX_PROBE_AGE;
 use super::registry::NodeRegistry;
-use super::swim::{SwimRuntimeConfig, SwimMember, SwimProtocol, METRIC_PEER_IDENTITY_REJECTED};
+use futures::stream::{FuturesUnordered, StreamExt};
 
-/// Result of a probe operation
-pub(super) enum ProbeResult {
-    Alive,
-    Suspect,
-    Failed,
-}
+use super::swim::{NodeState, SwimRuntimeConfig, SwimMember, SwimProtocol, METRIC_PEER_IDENTITY_REJECTED};
+
+/// Most probes of one protocol period that run at the same time: the due members are probed
+/// through a sliding window of this size, so one slow peer holds back one slot, not a batch.
+const MAX_CONCURRENT_PROBES: usize = 32;
 
 /// What a round of indirect probes (`PingReq` to intermediaries) established about a target.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,15 +75,10 @@ fn classify_indirect_probes(results: &[Result<(), IndirectProbeError>]) -> Indir
 type SharedServiceLocator = Arc<RwLock<Option<Arc<dyn ServiceLocator>>>>;
 
 impl NodeRegistry {
-    pub(super) fn should_probe_member(member: &SwimMember) -> bool {
-        member
-            .last_probe_success
-            .map(|instant| instant.elapsed() <= MAX_PROBE_AGE)
-            .unwrap_or(true)
-    }
-
     /// Applies a peer's probe answer: drops it on a cluster mismatch, swaps a placeholder
     /// `_unknown_` id for the reported one, and records it in SWIM, the cache and the registry.
+    /// Returns whether the answer was applied: `false` when the peer left on purpose while the
+    /// probe was in flight, so the answer proves nothing and is dropped.
     // Why: static helper over the registry's shared handles (cache, SWIM, registry, clock, locator), which are separate fields of the owner.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile_ping_response(
@@ -98,7 +91,7 @@ impl NodeRegistry {
         target: &SwimMember,
         response: &PingResponse,
         local_cluster: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let remote_cluster = response.cluster_name.clone();
         Self::reject_cluster_mismatch(
             cache,
@@ -118,6 +111,18 @@ impl NodeRegistry {
         };
         let (resolved_node_id, resolved_address) =
             Self::resolved_identity(target, response, swim.local_node_id(), known_claimed.as_ref());
+        if !response.node_id.is_empty()
+            && resolved_node_id == target.node_id
+            && response.node_id != target.node_id
+        {
+            // Another node (or a refused claim) answered at the probed address: the probed
+            // member did not answer, so it must not be confirmed alive or have its row refreshed.
+            return Err(format!(
+                "{} answered as {}, not as the probed node {}",
+                target.address, response.node_id, target.node_id
+            )
+            .into());
+        }
         let cluster_label = Self::cluster_label_for(&remote_cluster, local_cluster);
 
         if resolved_node_id != target.node_id && Self::is_unknown_node_id(&target.node_id) {
@@ -140,12 +145,34 @@ impl NodeRegistry {
             response.last_heartbeat,
         );
 
-        let member = SwimMember::new(resolved_node_id, resolved_address);
-        Self::record_in_swim_and_cache(cache, swim, cache_ttl, member, capabilities, &registration)
-            .await;
+        // The state the probe started from is the resolved member's own when it is not the
+        // probed one (a placeholder that answered as a node already known).
+        let observed_since = if resolved_node_id == target.node_id {
+            target.state_changed_at
+        } else {
+            swim.get_member(&resolved_node_id)
+                .await
+                .map_or(target.state_changed_at, |known| known.state_changed_at)
+        };
+        let member = SwimMember::new(resolved_node_id.clone(), resolved_address);
+        if !Self::record_in_swim_and_cache(
+            cache,
+            swim,
+            cache_ttl,
+            member,
+            observed_since,
+            capabilities,
+            &registration,
+        )
+        .await
+        {
+            return Ok(false);
+        }
 
-        // The cache write lock is released before the (slow) persist.
-        Self::persist_reconciled_peer(
+        // The cache write lock is released before the (slow) persist. The peer answered, so a
+        // registry that cannot be written is logged and counted, never held against the peer.
+        if let Err(error) = Self::persist_reconciled_peer(
+            swim,
             object_registry,
             clock.as_ref(),
             service_locator,
@@ -153,6 +180,11 @@ impl NodeRegistry {
             &cluster_label,
         )
         .await
+        {
+            warn!(node_id = %registration.node_id, error = %error, "Could not record a probe answer in the registry");
+            metrics::counter!("plexspaces_swim_registry_write_failures_total").increment(1);
+        }
+        Ok(true)
     }
 
     /// The cluster a probed peer is recorded under: the one it reports, else ours.
@@ -175,23 +207,67 @@ impl NodeRegistry {
         swim: &Arc<SwimProtocol>,
         cache_ttl: Duration,
         mut member: SwimMember,
+        observed_since: std::time::Instant,
         capabilities: HashMap<String, String>,
         registration: &NodeRegistration,
-    ) {
+    ) -> bool {
         let node_id = member.node_id.clone();
         member.metadata = capabilities;
-        swim.upsert_member(member).await;
+        // A direct probe was answered: that is a reachability transition only when the peer was
+        // unknown or not alive, so a healthy peer does not publish once per probe round.
+        let was_alive = swim
+            .get_member(&node_id)
+            .await
+            .is_some_and(|known| known.state == NodeState::Alive);
+        if !swim.confirm_probe_success(member, observed_since).await {
+            return false;
+        }
 
-        cache.write().await.insert(
-            node_id,
-            CachedNodeRegistration::new(registration.clone(), cache_ttl),
-        );
+        {
+            // A peer already cached keeps its registered capabilities and counters: the
+            // answer only carries its heartbeat and cluster label.
+            let mut cache = cache.write().await;
+            let refreshed = match cache.get(&node_id) {
+                Some(entry) => {
+                    let mut known = entry.registration.clone();
+                    known.last_heartbeat = registration.last_heartbeat;
+                    known.status = registration.status;
+                    known
+                }
+                None => registration.clone(),
+            };
+            cache.insert(node_id.clone(), CachedNodeRegistration::new(refreshed, cache_ttl));
+        }
+        // Unregistration marks the member `Left` before it clears the cache: a peer that left
+        // since the answer was confirmed must not stay cached.
+        if swim.get_member(&node_id).await.is_some_and(|known| known.state == NodeState::Left) {
+            cache.write().await.remove(&node_id);
+            return false;
+        }
         // After the cache insert, so a woken waiter sees the peer in every read path.
         swim.notify_changed();
+        if !was_alive {
+            swim.publish_probe_reachable(&node_id);
+        }
+        true
     }
 
     /// Writes the reconciled peer into the ObjectRegistry under the system context of its cluster.
-    async fn persist_reconciled_peer(
+    ///
+    /// A peer that already has its row only gets a heartbeat: one targeted update by id (the
+    /// registry's `heartbeat`, stamped with this node's clock: this node judges the row by when
+    /// it last heard from the peer, not by the peer's clock). The row keeps the capabilities its
+    /// registration gave it, no table scan is made per peer per probe, and the update cannot
+    /// create a row (a read-modify-write could bring back the row of a peer that was
+    /// unregistered in between). A peer without a row gets its full registration, which also
+    /// settles a row of the same address under another id.
+    ///
+    /// That first write can still race an unregistration (unregister marks the member `Left`,
+    /// then deletes the row): the member is checked again after the write and a row written
+    /// for a member that left is removed. Either the delete came after this write, or `Left` was
+    /// set before the delete and is seen here.
+    pub(super) async fn persist_reconciled_peer(
+        swim: &Arc<SwimProtocol>,
         object_registry: &Arc<dyn ObjectRegistry>,
         clock: &dyn Clock,
         service_locator: &SharedServiceLocator,
@@ -212,6 +288,14 @@ impl NodeRegistry {
             },
         )
         .await;
+        match object_registry
+            .heartbeat(&system_ctx, ObjectType::ObjectTypeNode, &registration.node_id)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if Self::is_registry_not_found(error.as_ref()) => {}
+            Err(error) => return Err(error),
+        }
         Self::persist_node_registration_with_registry(
             object_registry,
             clock,
@@ -219,7 +303,30 @@ impl NodeRegistry {
             registration,
             "",
         )
-        .await
+        .await?;
+        let left = swim
+            .get_member(&registration.node_id)
+            .await
+            .is_some_and(|member| member.state == NodeState::Left);
+        if left {
+            if let Err(error) = object_registry
+                .unregister(&system_ctx, ObjectType::ObjectTypeNode, &registration.node_id)
+                .await
+            {
+                if !Self::is_registry_not_found(error.as_ref()) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a registry error says the object does not exist.
+    fn is_registry_not_found(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        matches!(
+            error.downcast_ref::<plexspaces_actor::object_registry::ObjectRegistryError>(),
+            Some(plexspaces_actor::object_registry::ObjectRegistryError::ObjectNotFound(_))
+        )
     }
 
     /// Unregisters `target` and fails when the peer reports a cluster other than ours.
@@ -274,7 +381,7 @@ impl NodeRegistry {
             || (Self::is_unknown_node_id(&target.node_id)
                 && !is_thin_node_id(reported)
                 && reported != local_node_id
-                && known_claimed.is_none_or(|known| known.address == target.address));
+                && known_claimed.is_none_or(|known| Self::addresses_match(&known.address, &target.address)));
         if !acceptable {
             warn!(
                 probed = %target.node_id,
@@ -320,7 +427,9 @@ impl NodeRegistry {
         (registration, capabilities)
     }
 
-    /// Run the SWIM protocol loop
+    /// Run the SWIM protocol loop until `shutdown` is signalled or its sender is dropped.
+    // Why: static helper over the registry's shared handles (cache, SWIM, registry, clock, locator), which are separate fields of the owner.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_swim_loop(
         swim: Arc<SwimProtocol>,
         cache: Arc<RwLock<HashMap<String, CachedNodeRegistration>>>,
@@ -328,19 +437,23 @@ impl NodeRegistry {
         object_registry: Arc<dyn ObjectRegistry>,
         clock: Arc<dyn Clock>,
         service_locator: SharedServiceLocator,
-        running: Arc<AtomicBool>,
+        mut shutdown: watch::Receiver<bool>,
         config: SwimRuntimeConfig,
     ) {
-        let mut protocol_interval = tokio::time::interval(config.protocol_period);
-
         info!(
-            "Starting SWIM protocol loop: period={:?}, indirect_nodes={}",
-            config.protocol_period, config.indirect_ping_nodes
+            period = ?config.protocol_period,
+            indirect_nodes = config.indirect_ping_nodes,
+            "Starting SWIM protocol loop"
         );
 
         loop {
-            protocol_interval.tick().await;
-            if !running.load(Ordering::Relaxed) {
+            // Jittered, so the nodes of a cluster do not probe in lockstep.
+            tokio::select! {
+                () = tokio::time::sleep(SwimRuntimeConfig::jittered(config.protocol_period)) => {}
+                // A stop, or the registry going away (the sender dropped), ends the loop.
+                _ = shutdown.changed() => {}
+            }
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
                 info!("SWIM protocol loop stopping");
                 break;
             }
@@ -353,13 +466,19 @@ impl NodeRegistry {
                 &clock,
                 &service_locator,
                 &config,
+                &shutdown,
             )
             .await;
         }
     }
 
-    /// One protocol period: probe a random member, then expire suspects and reap the dead.
-    async fn protocol_round(
+    /// One protocol period: expire suspects and reap the dead, then probe every member whose
+    /// next probe is due (at most [`MAX_CONCURRENT_PROBES`] at a time) and expire and reap again.
+    /// A stop signalled meanwhile ends the round once the probes in flight are done (each is
+    /// bounded by the probe timeouts), so a stop never has to cancel a registry write.
+    // Why: static helper over the registry's shared handles (cache, SWIM, registry, clock, locator), which are separate fields of the owner.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn protocol_round(
         swim: &Arc<SwimProtocol>,
         cache: &Arc<RwLock<HashMap<String, CachedNodeRegistration>>>,
         cache_ttl: Duration,
@@ -367,40 +486,44 @@ impl NodeRegistry {
         clock: &Arc<dyn Clock>,
         service_locator: &SharedServiceLocator,
         config: &SwimRuntimeConfig,
+        shutdown: &watch::Receiver<bool>,
     ) {
-        // Select and probe a random node
-        if let Some(target) = swim.select_probe_target().await {
-            if Self::should_probe_member(&target) {
-                let local_cluster = Self::local_cluster_name(service_locator).await;
-                let probe_result = Self::probe_node(
-                    swim,
-                    cache,
-                    object_registry,
-                    clock,
-                    cache_ttl,
-                    &target,
-                    service_locator,
-                    &local_cluster,
-                    config,
-                )
-                .await;
+        // A suspicion that ran out during the previous round is acted on before this one's
+        // probes can take their time.
+        swim.check_suspect_timeouts().await;
+        swim.reap_dead_nodes().await;
 
-                match probe_result {
-                    ProbeResult::Alive => {}
-                    ProbeResult::Suspect => {
-                        swim.suspect_member(&target.node_id).await;
-                    }
-                    ProbeResult::Failed => {
-                        // Already handled in probe_node
-                    }
+        let due = swim.due_probe_targets().await;
+        if !due.is_empty() {
+            let local_cluster = Self::local_cluster_name(service_locator).await;
+            // Each probe records its own outcome (success reschedules, failure backs off), so
+            // the probes carry nothing back.
+            let mut pending = due.iter();
+            let mut in_flight = FuturesUnordered::new();
+            loop {
+                while in_flight.len() < MAX_CONCURRENT_PROBES && !*shutdown.borrow() {
+                    let Some(target) = pending.next() else {
+                        break;
+                    };
+                    in_flight.push(Self::probe_node(
+                        swim,
+                        cache,
+                        object_registry,
+                        clock,
+                        cache_ttl,
+                        target,
+                        service_locator,
+                        &local_cluster,
+                        config,
+                    ));
+                }
+                if in_flight.next().await.is_none() {
+                    break;
                 }
             }
         }
 
-        // Check suspect timeouts
         swim.check_suspect_timeouts().await;
-
-        // Reap dead nodes
         swim.reap_dead_nodes().await;
     }
 
@@ -417,11 +540,11 @@ impl NodeRegistry {
         service_locator: &SharedServiceLocator,
         local_cluster: &str,
         config: &SwimRuntimeConfig,
-    ) -> ProbeResult {
+    ) {
         // Try direct ping first
         match Self::direct_ping(target, service_locator, config.probe_timeout).await {
             Ok(response) => {
-                if let Err(e) = Self::reconcile_ping_response(
+                match Self::reconcile_ping_response(
                     cache,
                     swim,
                     object_registry,
@@ -434,39 +557,53 @@ impl NodeRegistry {
                 )
                 .await
                 {
-                    warn!(
-                        node_id = %target.node_id,
-                        address = %target.address,
-                        error = %e,
-                        "Failed to reconcile successful node ping"
-                    );
-                    return ProbeResult::Failed;
+                    Ok(true) => {}
+                    // The peer left on purpose while the probe was in flight: the answer was
+                    // dropped, so it is neither a success nor a failure of the member.
+                    Ok(false) => return,
+                    Err(e) => {
+                        warn!(
+                            node_id = %target.node_id,
+                            address = %target.address,
+                            error = %e,
+                            "Failed to reconcile successful node ping"
+                        );
+                        // The probed member did not answer as itself (or left the cluster): it
+                        // backs off like any other failed probe.
+                        swim.suspect_member(&target.node_id).await;
+                        swim.record_probe_failure(&target.node_id).await;
+                        return;
+                    }
                 }
                 metrics::counter!("plexspaces_swim_direct_ping_success").increment(1);
-                return ProbeResult::Alive;
+                return;
             }
             Err(_e) => {
                 metrics::counter!("plexspaces_swim_direct_ping_failed").increment(1);
             }
         }
 
-        Self::probe_indirectly(swim, target, service_locator, config).await
+        if Self::probe_indirectly(swim, target, service_locator, config).await {
+            swim.record_probe_failure(&target.node_id).await;
+        }
     }
 
-    /// Asks other members to ping `target` after its direct ping failed.
+    /// Asks other members to ping `target` after its direct ping failed. Returns whether the
+    /// probe failed (the caller schedules the failure); a target reached through an
+    /// intermediary is alive again, and one that left meanwhile needs nothing recorded.
     async fn probe_indirectly(
         swim: &Arc<SwimProtocol>,
         target: &SwimMember,
         service_locator: &SharedServiceLocator,
         config: &SwimRuntimeConfig,
-    ) -> ProbeResult {
+    ) -> bool {
         // Direct ping failed - try indirect ping through other nodes
         let indirect_targets = swim.select_indirect_targets(&target.node_id).await;
 
         if indirect_targets.is_empty() {
             // No indirect nodes available - mark as suspect immediately
             swim.suspect_member(&target.node_id).await;
-            return ProbeResult::Suspect;
+            return true;
         }
 
         // Try indirect pings in parallel
@@ -484,24 +621,34 @@ impl NodeRegistry {
 
         match classify_indirect_probes(&results) {
             IndirectProbeOutcome::Alive => {
-                swim.process_alive(&target.node_id, target.incarnation, &target.address)
-                    .await;
-                metrics::counter!("plexspaces_swim_indirect_ping_success").increment(1);
-                ProbeResult::Alive
+                // Reached through an intermediary: alive, and due again after the interval.
+                let was_alive = swim
+                    .get_member(&target.node_id)
+                    .await
+                    .is_some_and(|known| known.state == NodeState::Alive);
+                if swim.confirm_probe_success(target.clone(), target.state_changed_at).await {
+                    metrics::counter!("plexspaces_swim_indirect_ping_success").increment(1);
+                    swim.notify_changed();
+                    if !was_alive {
+                        swim.publish_probe_reachable(&target.node_id);
+                    }
+                }
+                false
             }
             IndirectProbeOutcome::Unavailable => {
                 // Design decision: no intermediary could probe, so the indirect round says
                 // nothing about the target. The failed direct ping stands alone, exactly as
-                // when there are no intermediaries; the suspicion timeout decides. It is not
-                // counted as a failed probe, which would suggest the target was tested.
+                // when there are no intermediaries; the suspicion timeout decides. The
+                // indirect-failed metric is not counted, which would suggest the target was
+                // tested; the probe still counts as failed for the schedule (`probe_node`).
                 swim.suspect_member(&target.node_id).await;
                 metrics::counter!("plexspaces_swim_indirect_ping_unavailable").increment(1);
-                ProbeResult::Suspect
+                true
             }
             IndirectProbeOutcome::Failed => {
                 swim.suspect_member(&target.node_id).await;
                 metrics::counter!("plexspaces_swim_indirect_ping_failed").increment(1);
-                ProbeResult::Suspect
+                true
             }
         }
     }
@@ -585,6 +732,16 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Makes a seed address a SWIM probe target: SWIM keeps probing it (at the backoff cap)
+    /// until it answers with its real id, and only that answer registers a node in the cache
+    /// and the ObjectRegistry. A seed is not a node, so it is never listed or looked up. One
+    /// target per canonical address, however often the seed is connected.
+    pub(super) async fn track_seed_target(&self, node_id: &str, node_address: &str) {
+        self.swim
+            .add_probe_target(SwimMember::new(node_id.to_string(), node_address.to_string()))
+            .await;
+    }
+
     /// Spawns [`Self::probe_node`] in a background task so a newly registered seed placeholder
     /// reconciles its `_unknown_` node ID to the remote's real identity asynchronously.
     ///
@@ -608,9 +765,6 @@ impl NodeRegistry {
 
         tokio::spawn(async move {
             let target = SwimMember::new(node_id, node_address);
-            if !Self::should_probe_member(&target) {
-                return;
-            }
             if tracing::enabled!(tracing::Level::TRACE) {
                 tracing::trace!(
                     node_id = %target.node_id,
@@ -619,7 +773,7 @@ impl NodeRegistry {
                 );
             }
             let local_cluster = Self::local_cluster_name(&service_locator).await;
-            let _ = Self::probe_node(
+            Self::probe_node(
                 &swim,
                 &cache,
                 &object_registry,

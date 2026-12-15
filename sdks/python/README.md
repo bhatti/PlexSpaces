@@ -333,6 +333,18 @@ page = host.durability.journal_read(1, 100)  # page.events, page.next_sequence
 
 Unit tests use the in-memory mock host: an effect recorded once replays on the next run.
 
+#### Background Tasks (`host.tasks`)
+
+Durable work run by the workers of an elastic pool, in the actor's own tenant and namespace
+(WIT `host-tasks`; the queue must be configured in `runtime.tasks`). Host errors propagate with
+the host's text.
+
+```python
+task_id = host.tasks.submit("jobs", "resize", payload, idempotency_key="order-42", delay_ms=5000)
+record = host.tasks.get(task_id)  # record.status, record.attempts, record.result once finished
+host.tasks.cancel(task_id)        # only before it starts
+```
+
 #### Blob Storage
 
 | Function | Description | Example |

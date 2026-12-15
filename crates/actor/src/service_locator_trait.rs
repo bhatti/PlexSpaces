@@ -110,6 +110,9 @@ pub trait ServiceLocator: Send + Sync {
         None
     }
 
+    /// The node's typed event bus (one per node, over its `ChannelService`). Always present.
+    fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus>;
+
     /// Get the factory that hands out tuple spaces per tenant and namespace
     async fn get_tuplespace_factory(&self) -> Option<Arc<TupleSpaceFactory>> {
         None
@@ -174,6 +177,20 @@ pub trait ServiceLocator: Send + Sync {
 
     /// Get WASM runtime
     async fn get_wasm_runtime(&self) -> Option<std::sync::Arc<dyn WasmRuntimeTrait>> {
+        None
+    }
+
+    /// The node outbox, or `None` when `runtime.outbox` is not enabled.
+    async fn get_outbox_service(
+        &self,
+    ) -> Option<std::sync::Arc<dyn plexspaces_common::outbox_service::OutboxService>> {
+        None
+    }
+
+    /// The background task service, or `None` when `runtime.tasks` configures no queues.
+    async fn get_task_service(
+        &self,
+    ) -> Option<std::sync::Arc<dyn plexspaces_common::task_service::BackgroundTaskService>> {
         None
     }
 
@@ -329,8 +346,9 @@ pub trait NodeRegistryTrait: Send + Sync {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
     /// Start the gossip protocol loop.
     fn start_gossip_protocol(&self);
-    /// Stop the gossip protocol loop.
-    fn stop_gossip_protocol(&self);
+    /// Stops the gossip protocol loop and waits (bounded) until its task has ended, so nothing
+    /// it was doing touches the registry once this returns.
+    async fn stop_gossip_protocol(&self);
     /// Returns true if gossip is currently running.
     fn is_gossip_running(&self) -> bool;
     /// Returns (total_entries, active_entries, oldest_entry_age) for the node cache.
@@ -490,7 +508,7 @@ mod tests {
             Ok(())
         }
         fn start_gossip_protocol(&self) {}
-        fn stop_gossip_protocol(&self) {}
+        async fn stop_gossip_protocol(&self) {}
         fn is_gossip_running(&self) -> bool {
             false
         }

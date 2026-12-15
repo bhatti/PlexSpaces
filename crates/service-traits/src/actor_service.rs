@@ -280,6 +280,22 @@ pub trait ActorService: Send + Sync {
         Err("peer_unlink_actor is not implemented".into())
     }
 
+    /// Deliver the end of `actor_id` to `supervisor_id` on the node that hosts it (the internal
+    /// `NotifyActorDown` call): a link `__EXIT__` when `is_link_signal`, otherwise the `__DOWN__`
+    /// of the monitor `monitor_ref`. The receiving node accepts it only for a recorded link or
+    /// monitor, so it is the one way a control signal crosses nodes.
+    async fn notify_actor_down(
+        &self,
+        _ctx: &RequestContext,
+        _supervisor_id: &str,
+        _actor_id: &str,
+        _reason: &str,
+        _monitor_ref: &str,
+        _is_link_signal: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("notify_actor_down is not implemented".into())
+    }
+
     /// Remove all shard groups of the caller's tenant (from `ctx`) in the given namespace.
     ///
     /// Called during application undeploy to prevent stale group registrations

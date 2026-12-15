@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // PerfActor — Rust embedded actor for PlexSpaces load testing.
 //
-// Provides two actor types for testing:
-//   PerfActor         — regular (pre-spawned) actor, tests steady-state throughput
-//   VirtualPerfActor  — virtual actor (spawns on first request), tests activation overhead
+// Actor kinds, selected by the instance-name prefix of the request:
+//   perf-vuN     regular (pre-spawned) actor, steady-state throughput
+//   virtual-vuN  virtual actor (activated on first request), activation overhead
+//   durable-vuN  actor with the durability facet (in-memory SQLite journal)
+//   idem-vuN     actor behind a SQLite mailbox with idempotency enabled
 //
 // These are the BASELINE: native Tokio actors with zero WASM overhead.
 // Compare latency/throughput against WASM variants to measure sandbox cost.
 
 use plexspaces_actor::{
-    behavior_factory::BehaviorRegistry, Actor as ActorTrait, InitializableServiceLocator,
-    RequestContext,
+    register_virtual_actor_definition, Actor as ActorTrait, ActorSpawnSpec, RequestContext,
+    ServiceLocator as _,
 };
 use plexspaces_node::NodeBuilder;
+use plexspaces_sdk::{spawn_with_storage, SqliteJournalStorage};
 use plexspaces_sdk::{
     gen_server_actor, json, plexspaces_handlers, spawn_with_facets, ActorContext,
     BehaviorError, Message, RequestContextExt, Value,
@@ -53,6 +56,42 @@ fn parse_or_default<T: serde::de::DeserializeOwned + Default>(payload: &[u8]) ->
     serde_json::from_slice(payload).unwrap_or_default()
 }
 
+/// The echo every actor kind serves. `handler_us` is the time spent inside the handler, so a
+/// client can split a round trip into compute (this) and coordination (the rest). An optional
+/// `payload.work` field spins that many loop iterations, to model a handler that does real computation.
+fn echo_reply(payload: &[u8], count: u64) -> Value {
+    let started = std::time::Instant::now();
+    let request: Value = serde_json::from_slice(payload).unwrap_or(json!({}));
+    let work = request.pointer("/payload/work").and_then(Value::as_u64).unwrap_or(0);
+    let mut acc = 0u64;
+    for i in 0..work {
+        acc = acc.wrapping_add(std::hint::black_box(i));
+    }
+    let handler_us = started.elapsed().as_nanos() as f64 / 1000.0;
+    json!({ "ok": true, "echo": request, "count": count, "work_acc": acc, "handler_us": handler_us })
+}
+
+// Durable actor: the `durability` facet journals its state to the storage given at spawn time.
+#[gen_server_actor(facets = ["durability"])]
+struct DurablePerfActor {
+    echo_count: u64,
+}
+
+impl DurablePerfActor {
+    fn new() -> Self {
+        DurablePerfActor { echo_count: 0 }
+    }
+}
+
+#[plexspaces_handlers(gen_server)]
+impl DurablePerfActor {
+    #[handler("echo")]
+    async fn handle_echo(&mut self, _ctx: &ActorContext, msg: &Message) -> Result<Value, BehaviorError> {
+        self.echo_count += 1;
+        Ok(echo_reply(&msg.payload, self.echo_count))
+    }
+}
+
 // ─── Regular actor (pre-spawned, tests steady-state throughput) ───────────────
 
 // virtual_actor facet: unknown actor IDs auto-activate on first request, deactivate when idle.
@@ -84,8 +123,7 @@ impl PerfActor {
     #[handler("echo")]
     async fn handle_echo(&mut self, _ctx: &ActorContext, msg: &Message) -> Result<Value, BehaviorError> {
         self.echo_count += 1;
-        let payload: Value = serde_json::from_slice(&msg.payload).unwrap_or(json!({}));
-        Ok(json!({ "ok": true, "echo": payload, "count": self.echo_count }))
+        Ok(echo_reply(&msg.payload, self.echo_count))
     }
 
     #[handler("compute")]
@@ -153,6 +191,30 @@ impl PerfActor {
 // actor instance names not in the pre-warmed pool (e.g. "virtual-vuN").
 // PerfActor with virtual_actor facet handles both: pre-warmed pool + on-demand.
 
+/// Actor config for a SQLite-backed mailbox that deduplicates by idempotency key.
+fn durable_mailbox_config(database_path: &str) -> plexspaces_proto::actor::v1::ActorConfig {
+    use plexspaces_proto::channel::v1::{channel_config::BackendConfig, ChannelConfig, ChannelProvider, SqliteConfig};
+    use plexspaces_proto::common::v1::IdempotencyConfig;
+    use plexspaces_proto::mailbox::v1::MailboxConfig;
+    plexspaces_proto::actor::v1::ActorConfig {
+        mailbox: Some(MailboxConfig {
+            channel_provider: ChannelProvider::ChannelProviderSqlite as i32,
+            channel_config: Some(ChannelConfig {
+                provider: ChannelProvider::ChannelProviderSqlite as i32,
+                backend_config: Some(BackendConfig::Sqlite(SqliteConfig {
+                    database_path: database_path.to_string(),
+                    table_name: "channel_messages".to_string(),
+                    wal_mode: true,
+                })),
+                ..Default::default()
+            }),
+            idempotency: Some(IdempotencyConfig { enabled: true, ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 // ─── Entry point ──────────────────────────────────────────────────────────────
 
 #[tokio::main]
@@ -184,15 +246,50 @@ async fn main() {
             .unwrap_or_else(|e| panic!("failed to pre-spawn perf actor {i}: {e}"));
     }
 
-    // Register BehaviorRegistry so the factory can instantiate PerfActor on-demand
-    // for virtual actor activation (unknown instance names like "virtual-vuN").
-    let registry = BehaviorRegistry::new();
-    registry
-        .register("gen_server".to_string(), |_| {
-            Box::pin(async { Ok(Box::new(PerfActor::new()) as Box<dyn ActorTrait>) })
+    // Durable actors (`durable-vuN`): journaled to an in-memory SQLite journal.
+    let storage: Arc<dyn plexspaces_sdk::JournalStorage> = Arc::new(
+        SqliteJournalStorage::new(":memory:").await.expect("in-memory journal storage"),
+    );
+    for i in 0..warm_count {
+        spawn_with_storage(
+            &ctx, sl.clone(), format!("durable-vu{i}"), "perf-embedded",
+            DurablePerfActor::new(), storage.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("failed to pre-spawn durable actor {i}: {e}"));
+    }
+
+    // Register the behavior in the node's registry so the factory can instantiate PerfActor
+    // on demand for virtual actor activation (unknown instance names like "virtual-vuN").
+    sl.get_behavior_registry()
+        .await
+        .expect("node has a behavior registry")
+        .register_simple(&ctx, "perf-embedded", "gen_server", || async {
+            Ok(Box::new(PerfActor::new()) as Box<dyn ActorTrait>)
         })
-        .await;
-    sl.register_behavior_registry(Arc::new(registry)).await;
+        .await
+        .unwrap_or_else(|e| panic!("failed to register the behavior: {e}"));
+
+    // Durable-mailbox actors (`idem-vuN`): SQLite-backed mailbox with idempotency on, so a
+    // message with the same key is delivered once and survives a restart.
+    let mailbox_db = format!("/tmp/perf-mailbox-{}.db", ulid::Ulid::new());
+    let factory = sl.get_actor_factory().await.expect("actor factory");
+    for i in 0..warm_count {
+        let spec = ActorSpawnSpec {
+            identity: Some(plexspaces_proto::common::v1::ActorIdentity {
+                name: format!("idem-vu{i}"),
+                actor_type: "gen_server".to_string(),
+            }),
+            namespace: "perf-embedded".to_string(),
+            tenant_id: ctx.tenant_id().to_string(),
+            config: Some(durable_mailbox_config(&mailbox_db)),
+            ..Default::default()
+        };
+        factory
+            .spawn_actor(&ctx, &spec, vec![])
+            .await
+            .unwrap_or_else(|e| panic!("failed to pre-spawn durable-mailbox actor {i}: {e}"));
+    }
 
     // PERF_MAX_VIRTUAL_POOL: max live virtual actor instances per type (LRU eviction limit).
     // 0 = unlimited (no eviction, actors accumulate until OOM — use for regular capacity test).
@@ -207,16 +304,20 @@ async fn main() {
     // Register "gen_server" as a virtual actor type so the HTTP routing layer
     // auto-activates any unknown instance name on first request (e.g. "virtual-vuN").
     if let Some(mgr) = sl.virtual_actor_manager().await {
-        mgr.register_virtual_actor_type(
-            "gen_server".to_string(),
-            None,
-            "perf-embedded".to_string(),
-            serde_json::json!({ "virtual_actor": { "idle_timeout": "10m", "activation_strategy": "eager" } }),
-            None,
-            None,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("failed to register virtual actor type: {e}"));
+        let mut spec = ActorSpawnSpec::default();
+        spec.identity = Some(Default::default());
+        if let Some(identity) = spec.identity.as_mut() {
+            identity.actor_type = "gen_server".to_string();
+        }
+        spec.namespace = "perf-embedded".to_string();
+        spec.tenant_id = ctx.tenant_id().to_string();
+        spec.facets = vec![Default::default()];
+        spec.facets[0].r#type = "virtual_actor".to_string();
+        spec.facets[0].config.insert("idle_timeout".to_string(), "10m".to_string());
+        spec.facets[0].config.insert("activation_strategy".to_string(), "eager".to_string());
+        register_virtual_actor_definition(&mgr, spec)
+            .await
+            .unwrap_or_else(|e| panic!("failed to register virtual actor type: {e}"));
 
         // 0 = unlimited: use u32::MAX sentinel so LRU tracking still has a finite cap field.
         let effective_cap = if max_virtual_pool == 0 { u32::MAX } else { max_virtual_pool };

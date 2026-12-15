@@ -244,6 +244,28 @@ impl Default for ConfigLoader {
 mod tests {
     use super::*;
 
+    /// The checked-in release configs must start on a machine that has none of the optional API
+    /// keys: every link that names a credential variable is marked `optional_credential`.
+    #[test]
+    fn the_checked_in_release_configs_start_without_any_api_key() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["release.yaml", "release-auth.yaml"] {
+            let text = std::fs::read_to_string(root.join(name)).expect(name);
+            let release: ReleaseYaml = serde_yaml::from_str(&text).expect(name);
+            let links = release.runtime.service_links;
+            assert!(!links.is_empty(), "{name}: no service links found, the test reads nothing");
+            for link in links {
+                let needs_credential =
+                    link.api_key_env_var.is_some() || link.bearer_token_env_var.is_some();
+                assert!(
+                    !needs_credential || link.optional_credential,
+                    "{name}: link {} requires its credential variable at startup",
+                    link.name
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_substitute_env_vars_simple() {
         env::set_var("TEST_VAR", "test-value");

@@ -209,8 +209,8 @@ class MailboxConfig(betterproto.Message):
     idempotency: "__common_v1__.IdempotencyConfig" = betterproto.message_field(14)
     """
     Idempotency store configuration for this mailbox.
-     When set, overrides the node-level IdempotencyConfig for this specific mailbox.
-     Omit to inherit node-level settings (recommended).
+     Idempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup
+     (the default). There is no node-level setting to inherit.
     """
 
 

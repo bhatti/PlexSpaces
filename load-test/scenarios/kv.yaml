@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Key-value reads and writes through the actor
+kind: kv
+vus: 100
+duration: 1m

@@ -33,11 +33,10 @@ pub fn new_message(payload: Vec<u8>) -> Message {
     }
 }
 
-/// True if `msg` is an EXIT signal (by payload, `message_type`, or the legacy `type` header).
+/// True if `msg` is an EXIT signal. Only `message_type` counts, the field the mailbox also uses to
+/// pick the control lane; a payload or header that spells `__EXIT__` is ordinary data.
 pub fn is_exit(msg: &Message) -> bool {
-    msg.payload == EXIT_TYPE.as_bytes()
-        || msg.message_type == EXIT_TYPE
-        || msg.headers.get("type").is_some_and(|t| t == EXIT_TYPE)
+    msg.message_type == EXIT_TYPE
 }
 
 /// Extract `(from_actor_id, exit_reason)` from an EXIT message; `None` for any other message.

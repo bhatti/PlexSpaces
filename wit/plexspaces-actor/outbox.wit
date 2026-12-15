@@ -1,8 +1,10 @@
 // PlexSpaces Actor Interface - Outbox (Flow-Controlled Messaging)
 //
 // Provides sender-side flow-controlled dispatch via the outbox pattern.
-// Messages are written to a DB-backed channel and delivered at AIMD-controlled
-// concurrency, protecting both sender and receiver from overload.
+// Messages are durably enqueued to the destination node's outbox channel and delivered by the
+// node's outbox relay at AIMD-controlled concurrency, protecting both sender and receiver from
+// overload. Delivery is at-least-once; a node that is unreachable is retried with backoff and
+// retried at once when it is observed reachable again.
 //
 // ## Context parameter
 // `ctx` is a JSON-encoded string the host ignores: the actor's own tenant and namespace apply.

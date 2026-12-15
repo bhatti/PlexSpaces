@@ -35,7 +35,6 @@ pub(crate) const SWIM_NODE_TYPE_KEY: &str = "node_type";
 pub(crate) const SWIM_NODE_TYPE_THIN: &str = "thin";
 
 pub(super) const UNKNOWN_NODE_ID_PREFIX: &str = "_unknown_";
-pub(super) const MAX_PROBE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const DEFAULT_ACTIVE_NODE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// NodeRegistry configuration
@@ -94,7 +93,9 @@ impl NodeRegistry {
             }
 
             // Gossip configuration
-            config.gossip_enabled = proto.gossip_enabled;
+            if let Some(gossip_enabled) = proto.gossip_enabled {
+                config.gossip_enabled = gossip_enabled;
+            }
 
             // SWIM configuration
             if let Some(swim_proto) = &proto.swim {
@@ -176,6 +177,12 @@ impl NodeRegistry {
         }
         if proto.broadcast_limit > 0 {
             config.broadcast_limit = proto.broadcast_limit;
+        }
+        if proto.probe_interval_ms > 0 {
+            config.probe_interval = Duration::from_millis(proto.probe_interval_ms as u64);
+        }
+        if proto.probe_backoff_max_ms > 0 {
+            config.probe_backoff_max = Duration::from_millis(proto.probe_backoff_max_ms as u64);
         }
 
         config

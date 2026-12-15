@@ -10,8 +10,8 @@
 //   Cloudflare Agents SDK                  | PlexSpaces Go
 //   ---------------------------------------|--------------------------------------------
 //   this.env.AI.run(model, {messages})     | plexspaces.NewServiceHTTPClient(host, link)
-//   await this.storage.get('history')      | host.KV().GetJSON("history", &v)
-//   await this.storage.put('history', v)   | host.KV().PutJSON("history", v)
+//   await this.storage.get('history')      | loadHistory()
+//   await this.storage.put('history', v)   | saveHistory(v)
 //   storage.setAlarm(ts)                   | host.Alarm().Set(ts)
 //   async onAlarm() { ... }                | Handle "__alarm__" message type
 //   connection.send(reply)                 | return JSON reply string
@@ -102,10 +102,7 @@ func (a *ChatAgentActor) handleChat(payloadJSON string) string {
 	}
 
 	// Load history from KV — equivalent to: await this.storage.get('history')
-	var history []ChatMessage
-	if _, err := host.KV().GetJSON("history", &history); err != nil {
-		history = nil
-	}
+	history := loadHistory()
 
 	history = append(history, ChatMessage{
 		Role:      "user",
@@ -123,8 +120,8 @@ func (a *ChatAgentActor) handleChat(payloadJSON string) string {
 	})
 
 	// Persist history — equivalent to: await this.storage.put('history', history)
-	if err := host.KV().PutJSON("history", history); err != nil {
-		host.Warn(fmt.Sprintf("ChatAgentActor: KV PutJSON failed: %v", err))
+	if err := saveHistory(history); err != nil {
+		host.Warn(fmt.Sprintf("ChatAgentActor: saving history failed: %v", err))
 	}
 
 	a.TotalMessages++
@@ -148,10 +145,7 @@ func (a *ChatAgentActor) handleChat(payloadJSON string) string {
 
 // handleGetHistory returns the stored conversation history from KV.
 func (a *ChatAgentActor) handleGetHistory() string {
-	var history []ChatMessage
-	if _, err := host.KV().GetJSON("history", &history); err != nil || history == nil {
-		history = []ChatMessage{}
-	}
+	history := loadHistory()
 	return okJSON(map[string]any{
 		"history": history,
 		"count":   len(history),
@@ -172,8 +166,8 @@ func (a *ChatAgentActor) handleClear() string {
 func (a *ChatAgentActor) handleAlarm() string {
 	host.Info("ChatAgentActor: alarm fired — summarizing history")
 
-	var history []ChatMessage
-	if _, err := host.KV().GetJSON("history", &history); err != nil || len(history) == 0 {
+	history := loadHistory()
+	if len(history) == 0 {
 		return okJSON(map[string]any{"action": "no_history_to_summarize"})
 	}
 
@@ -245,6 +239,38 @@ func (a *ChatAgentActor) callLLMMessages(messages []ChatMessage) string {
 }
 
 // ---- helpers ----
+
+// loadHistory reads the conversation from KV. In a WASM build KV().GetJSON cannot fill a struct
+// slice, so the stored JSON array is read with the SDK's reflection-free decoder.
+func loadHistory() []ChatMessage {
+	raw, err := host.KV().Get("history")
+	if err != nil || raw == "" {
+		return []ChatMessage{}
+	}
+	items := plexspaces.StateSlice(plexspaces.StateDecode(raw))
+	history := make([]ChatMessage, 0, len(items))
+	for _, item := range items {
+		m := plexspaces.StateMap(item)
+		history = append(history, ChatMessage{
+			Role:      plexspaces.StateString(m["role"]),
+			Content:   plexspaces.StateString(m["content"]),
+			Timestamp: plexspaces.StateUint64(m["timestamp"]),
+		})
+	}
+	return history
+}
+
+// saveHistory stores the conversation in KV as a JSON array. SafeMarshal writes a struct slice
+// as null in a WASM build, so each message goes in as a map.
+func saveHistory(history []ChatMessage) error {
+	items := make([]any, 0, len(history))
+	for _, m := range history {
+		items = append(items, map[string]any{
+			"role": m.Role, "content": m.Content, "timestamp": m.Timestamp,
+		})
+	}
+	return host.KV().Put("history", plexspaces.SafeMarshal(items))
+}
 
 func okJSON(data map[string]any) string {
 	data["status"] = "ok"

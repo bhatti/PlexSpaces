@@ -147,3 +147,25 @@ async fn test_node_registers_a_tenant_scoped_channel_service() {
     assert_eq!(got_a.unwrap().payload, b"for-a");
     assert_eq!(got_b.unwrap().payload, b"for-b");
 }
+
+#[tokio::test]
+async fn test_node_has_one_event_bus_over_its_channel_service() {
+    use futures::StreamExt;
+    use plexspaces_proto::events::v1::NodeReachableEvent;
+
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("bus-node")
+        .with_shared_db_connection_string(test_db.url())
+        .with_listen_addr("127.0.0.1:8000")
+        .build()
+        .await;
+    let bus = node.service_locator().event_bus();
+    let again = node.service_locator().event_bus();
+    assert!(std::sync::Arc::ptr_eq(&bus, &again), "exactly one bus per node");
+
+    let mut events = bus.subscribe_system::<NodeReachableEvent>().await.unwrap();
+    bus.publish_system(&NodeReachableEvent { node_id: "peer".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(events.next().await.unwrap().node_id, "peer");
+}

@@ -158,8 +158,9 @@ impl ActorServiceImpl {
         }
         // A link EXIT is delivered like any exit signal: the linked actor either traps it or
         // terminates, and its termination watcher then notifies its own monitors and links.
+        // Validated above, so it may use the framework path that `tell` closes to callers.
         registry
-            .tell(&routing_ctx, &supervisor_id, message)
+            .tell_framework(&routing_ctx, &supervisor_id, message)
             .await
             .map_err(Status::from)?;
 

@@ -53,6 +53,7 @@ import (
 	application "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/application"
 	channel "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/channel"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
+	outbox "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/outbox"
 	pool "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/pool"
 	security "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	storage "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/storage"
@@ -727,8 +728,8 @@ type NodeRegistryConfig struct {
 	//
 	// When enabled, nodes use SWIM for failure detection and membership
 	// propagation. Recommended when not using a shared database.
-	// Default: true
-	GossipEnabled bool `protobuf:"varint,10,opt,name=gossip_enabled,json=gossipEnabled,proto3" json:"gossip_enabled,omitempty"`
+	// Default: true (also when the field is left out of the block)
+	GossipEnabled *bool `protobuf:"varint,10,opt,name=gossip_enabled,json=gossipEnabled,proto3,oneof" json:"gossip_enabled,omitempty"`
 	// SWIM protocol configuration
 	Swim *SwimConfig `protobuf:"bytes,11,opt,name=swim,proto3" json:"swim,omitempty"`
 	// Use shared database as source of truth
@@ -794,8 +795,8 @@ func (x *NodeRegistryConfig) GetCacheTtlSeconds() uint32 {
 }
 
 func (x *NodeRegistryConfig) GetGossipEnabled() bool {
-	if x != nil {
-		return x.GossipEnabled
+	if x != nil && x.GossipEnabled != nil {
+		return *x.GossipEnabled
 	}
 	return false
 }
@@ -850,7 +851,8 @@ type SwimConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Protocol period in milliseconds
 	//
-	// How often to probe a random cluster member. Lower values mean faster
+	// How often the node runs a probe round (every member that is due is probed).
+	// Lower values mean faster
 	// failure detection but more network traffic.
 	// Default: 1000ms (1 second)
 	ProtocolPeriodMs uint32 `protobuf:"varint,1,opt,name=protocol_period_ms,json=protocolPeriodMs,proto3" json:"protocol_period_ms,omitempty"`
@@ -901,8 +903,24 @@ type SwimConfig struct {
 	// Calculated as broadcast_limit * log(cluster_size) in practice.
 	// Default: 5
 	BroadcastLimit uint32 `protobuf:"varint,9,opt,name=broadcast_limit,json=broadcastLimit,proto3" json:"broadcast_limit,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// How often a healthy member is probed, in milliseconds
+	//
+	// Each protocol period probes every member whose next probe is due. A member
+	// that answers is due again after this interval (with jitter, so the nodes of
+	// a cluster do not probe in lockstep). Keep it well below the node heartbeat
+	// staleness window (3 heartbeat intervals), because every answer refreshes the
+	// peer's registration.
+	// Default: 5000ms
+	ProbeIntervalMs uint32 `protobuf:"varint,10,opt,name=probe_interval_ms,json=probeIntervalMs,proto3" json:"probe_interval_ms,omitempty"`
+	// Longest wait between probes of an unreachable member, in milliseconds
+	//
+	// After each failed probe the wait before the next one grows (exponentially,
+	// with jitter) up to this cap. A dead member or a seed that never answered is
+	// still probed at this rate, so a node that restarts rejoins by itself.
+	// Default: 60000ms
+	ProbeBackoffMaxMs uint32 `protobuf:"varint,11,opt,name=probe_backoff_max_ms,json=probeBackoffMaxMs,proto3" json:"probe_backoff_max_ms,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SwimConfig) Reset() {
@@ -994,6 +1012,20 @@ func (x *SwimConfig) GetMaxPiggybackUpdates() uint32 {
 func (x *SwimConfig) GetBroadcastLimit() uint32 {
 	if x != nil {
 		return x.BroadcastLimit
+	}
+	return 0
+}
+
+func (x *SwimConfig) GetProbeIntervalMs() uint32 {
+	if x != nil {
+		return x.ProbeIntervalMs
+	}
+	return 0
+}
+
+func (x *SwimConfig) GetProbeBackoffMaxMs() uint32 {
+	if x != nil {
+		return x.ProbeBackoffMaxMs
 	}
 	return 0
 }
@@ -1201,7 +1233,15 @@ type RuntimeConfig struct {
 	PoolQuota *PoolQuotaConfig `protobuf:"bytes,24,opt,name=pool_quota,json=poolQuota,proto3" json:"pool_quota,omitempty"`
 	// Where guests and actors read secrets from (the SECRETS facet). Unset means the node has no
 	// secrets and the facet fails to attach.
-	Secrets       *SecretsConfig `protobuf:"bytes,25,opt,name=secrets,proto3" json:"secrets,omitempty"`
+	Secrets *SecretsConfig `protobuf:"bytes,25,opt,name=secrets,proto3" json:"secrets,omitempty"`
+	// Node-owned outbox relay: delivers messages parked for unreachable nodes. Unset means the
+	// relay does not run and an outbox enqueue fails as an invalid configuration.
+	Outbox *OutboxRuntimeConfig `protobuf:"bytes,26,opt,name=outbox,proto3" json:"outbox,omitempty"`
+	// Background task queues. Each is a channel (in-memory unless `durable`) served by the named
+	// elastic pool template. Empty means the node offers no task queues.
+	Tasks []*TaskQueueConfig `protobuf:"bytes,27,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	// Per-scope limits on background tasks; unset means every default of TaskQuotaConfig.
+	TaskQuota     *TaskQuotaConfig `protobuf:"bytes,28,opt,name=task_quota,json=taskQuota,proto3" json:"task_quota,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1411,6 +1451,296 @@ func (x *RuntimeConfig) GetSecrets() *SecretsConfig {
 	return nil
 }
 
+func (x *RuntimeConfig) GetOutbox() *OutboxRuntimeConfig {
+	if x != nil {
+		return x.Outbox
+	}
+	return nil
+}
+
+func (x *RuntimeConfig) GetTasks() []*TaskQueueConfig {
+	if x != nil {
+		return x.Tasks
+	}
+	return nil
+}
+
+func (x *RuntimeConfig) GetTaskQuota() *TaskQuotaConfig {
+	if x != nil {
+		return x.TaskQuota
+	}
+	return nil
+}
+
+// Settings of the node outbox relay (`runtime.outbox`).
+//
+// ## Design Decisions
+// One outbox channel per destination node. A wake (enqueue or reachability event) starts work at
+// once; `poll_interval_ms` is the safety-net sweep, so a lost wake costs latency, never messages.
+type OutboxRuntimeConfig struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// false: no relay runs.
+	Enabled bool `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	// Sweep period. 0 = 5000 (matches the scheduler).
+	PollIntervalMs uint64 `protobuf:"varint,2,opt,name=poll_interval_ms,json=pollIntervalMs,proto3" json:"poll_interval_ms,omitempty"`
+	// Longest wait of an idle destination relay. 0 = 30000.
+	IdleCeilingMs uint64 `protobuf:"varint,3,opt,name=idle_ceiling_ms,json=idleCeilingMs,proto3" json:"idle_ceiling_ms,omitempty"`
+	// Messages claimed per batch. 0 = 100.
+	BatchSize uint32 `protobuf:"varint,4,opt,name=batch_size,json=batchSize,proto3" json:"batch_size,omitempty"`
+	// Live destination relay pumps per node. 0 = 1024. Bounds pumps only: an enqueue never fails
+	// at the cap, the sweep delivers the overflow.
+	MaxDestinations uint32 `protobuf:"varint,5,opt,name=max_destinations,json=maxDestinations,proto3" json:"max_destinations,omitempty"`
+	// AIMD concurrency of delivery.
+	Concurrency *outbox.ConcurrencyConfig `protobuf:"bytes,6,opt,name=concurrency,proto3" json:"concurrency,omitempty"`
+	// Backoff for a message that could not be delivered. Unset = 300 attempts, the delay doubling
+	// from 1 s to a 5 min cap (about 24 hours in all).
+	RetryPolicy *common.RetryPolicy `protobuf:"bytes,7,opt,name=retry_policy,json=retryPolicy,proto3" json:"retry_policy,omitempty"`
+	// Channel provider holding the outbox rows. Empty = the node's shared database.
+	ChannelProvider string `protobuf:"bytes,8,opt,name=channel_provider,json=channelProvider,proto3" json:"channel_provider,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *OutboxRuntimeConfig) Reset() {
+	*x = OutboxRuntimeConfig{}
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OutboxRuntimeConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OutboxRuntimeConfig) ProtoMessage() {}
+
+func (x *OutboxRuntimeConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OutboxRuntimeConfig.ProtoReflect.Descriptor instead.
+func (*OutboxRuntimeConfig) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *OutboxRuntimeConfig) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *OutboxRuntimeConfig) GetPollIntervalMs() uint64 {
+	if x != nil {
+		return x.PollIntervalMs
+	}
+	return 0
+}
+
+func (x *OutboxRuntimeConfig) GetIdleCeilingMs() uint64 {
+	if x != nil {
+		return x.IdleCeilingMs
+	}
+	return 0
+}
+
+func (x *OutboxRuntimeConfig) GetBatchSize() uint32 {
+	if x != nil {
+		return x.BatchSize
+	}
+	return 0
+}
+
+func (x *OutboxRuntimeConfig) GetMaxDestinations() uint32 {
+	if x != nil {
+		return x.MaxDestinations
+	}
+	return 0
+}
+
+func (x *OutboxRuntimeConfig) GetConcurrency() *outbox.ConcurrencyConfig {
+	if x != nil {
+		return x.Concurrency
+	}
+	return nil
+}
+
+func (x *OutboxRuntimeConfig) GetRetryPolicy() *common.RetryPolicy {
+	if x != nil {
+		return x.RetryPolicy
+	}
+	return nil
+}
+
+func (x *OutboxRuntimeConfig) GetChannelProvider() string {
+	if x != nil {
+		return x.ChannelProvider
+	}
+	return ""
+}
+
+// One background task queue (`runtime.tasks`).
+type TaskQueueConfig struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// The pool template whose workers run this queue's tasks.
+	PoolName string `protobuf:"bytes,2,opt,name=pool_name,json=poolName,proto3" json:"pool_name,omitempty"`
+	// 0 = the pool's max_size.
+	MaxConcurrency uint32 `protobuf:"varint,3,opt,name=max_concurrency,json=maxConcurrency,proto3" json:"max_concurrency,omitempty"`
+	// false (default) = in-memory queue; true = durable channel provider.
+	Durable bool `protobuf:"varint,4,opt,name=durable,proto3" json:"durable,omitempty"`
+	// How long a finished task's record is kept. 0 = 3600.
+	ResultTtlSeconds uint64              `protobuf:"varint,5,opt,name=result_ttl_seconds,json=resultTtlSeconds,proto3" json:"result_ttl_seconds,omitempty"`
+	RetryPolicy      *common.RetryPolicy `protobuf:"bytes,6,opt,name=retry_policy,json=retryPolicy,proto3" json:"retry_policy,omitempty"`
+	// How long a claimed task may run before another worker claims it again (and runs it twice):
+	// the queue's lease. A run is cut off just under it. 0 = 30.
+	VisibilityTimeoutSeconds uint32 `protobuf:"varint,7,opt,name=visibility_timeout_seconds,json=visibilityTimeoutSeconds,proto3" json:"visibility_timeout_seconds,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
+}
+
+func (x *TaskQueueConfig) Reset() {
+	*x = TaskQueueConfig{}
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskQueueConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskQueueConfig) ProtoMessage() {}
+
+func (x *TaskQueueConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskQueueConfig.ProtoReflect.Descriptor instead.
+func (*TaskQueueConfig) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *TaskQueueConfig) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *TaskQueueConfig) GetPoolName() string {
+	if x != nil {
+		return x.PoolName
+	}
+	return ""
+}
+
+func (x *TaskQueueConfig) GetMaxConcurrency() uint32 {
+	if x != nil {
+		return x.MaxConcurrency
+	}
+	return 0
+}
+
+func (x *TaskQueueConfig) GetDurable() bool {
+	if x != nil {
+		return x.Durable
+	}
+	return false
+}
+
+func (x *TaskQueueConfig) GetResultTtlSeconds() uint64 {
+	if x != nil {
+		return x.ResultTtlSeconds
+	}
+	return 0
+}
+
+func (x *TaskQueueConfig) GetRetryPolicy() *common.RetryPolicy {
+	if x != nil {
+		return x.RetryPolicy
+	}
+	return nil
+}
+
+func (x *TaskQueueConfig) GetVisibilityTimeoutSeconds() uint32 {
+	if x != nil {
+		return x.VisibilityTimeoutSeconds
+	}
+	return 0
+}
+
+// What one (tenant, namespace) may hold in task queues, so one scope cannot exhaust the node.
+type TaskQuotaConfig struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Most queues a scope may submit to. 0 = unlimited.
+	MaxQueues uint32 `protobuf:"varint,1,opt,name=max_queues,json=maxQueues,proto3" json:"max_queues,omitempty"`
+	// Most pending tasks of one scope. 0 = the default (10000).
+	MaxPending    uint32 `protobuf:"varint,2,opt,name=max_pending,json=maxPending,proto3" json:"max_pending,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskQuotaConfig) Reset() {
+	*x = TaskQuotaConfig{}
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskQuotaConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskQuotaConfig) ProtoMessage() {}
+
+func (x *TaskQuotaConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskQuotaConfig.ProtoReflect.Descriptor instead.
+func (*TaskQuotaConfig) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TaskQuotaConfig) GetMaxQueues() uint32 {
+	if x != nil {
+		return x.MaxQueues
+	}
+	return 0
+}
+
+func (x *TaskQuotaConfig) GetMaxPending() uint32 {
+	if x != nil {
+		return x.MaxPending
+	}
+	return 0
+}
+
 // Read-only, tenant-scoped secrets.
 //
 // ## Purpose
@@ -1431,7 +1761,7 @@ type SecretsConfig struct {
 
 func (x *SecretsConfig) Reset() {
 	*x = SecretsConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[9]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1443,7 +1773,7 @@ func (x *SecretsConfig) String() string {
 func (*SecretsConfig) ProtoMessage() {}
 
 func (x *SecretsConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[9]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1456,7 +1786,7 @@ func (x *SecretsConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecretsConfig.ProtoReflect.Descriptor instead.
 func (*SecretsConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{9}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SecretsConfig) GetProvider() isSecretsConfig_Provider {
@@ -1523,7 +1853,7 @@ type EnvSecrets struct {
 
 func (x *EnvSecrets) Reset() {
 	*x = EnvSecrets{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[10]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1535,7 +1865,7 @@ func (x *EnvSecrets) String() string {
 func (*EnvSecrets) ProtoMessage() {}
 
 func (x *EnvSecrets) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[10]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1548,7 +1878,7 @@ func (x *EnvSecrets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvSecrets.ProtoReflect.Descriptor instead.
 func (*EnvSecrets) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{10}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *EnvSecrets) GetPrefix() string {
@@ -1569,7 +1899,7 @@ type DirectorySecrets struct {
 
 func (x *DirectorySecrets) Reset() {
 	*x = DirectorySecrets{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[11]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1581,7 +1911,7 @@ func (x *DirectorySecrets) String() string {
 func (*DirectorySecrets) ProtoMessage() {}
 
 func (x *DirectorySecrets) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[11]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1594,7 +1924,7 @@ func (x *DirectorySecrets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectorySecrets.ProtoReflect.Descriptor instead.
 func (*DirectorySecrets) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{11}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DirectorySecrets) GetPath() string {
@@ -1616,7 +1946,7 @@ type SecretGrant struct {
 
 func (x *SecretGrant) Reset() {
 	*x = SecretGrant{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1628,7 +1958,7 @@ func (x *SecretGrant) String() string {
 func (*SecretGrant) ProtoMessage() {}
 
 func (x *SecretGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1641,7 +1971,7 @@ func (x *SecretGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecretGrant.ProtoReflect.Descriptor instead.
 func (*SecretGrant) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{12}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *SecretGrant) GetTenantId() string {
@@ -1669,7 +1999,7 @@ type PoolTemplate struct {
 
 func (x *PoolTemplate) Reset() {
 	*x = PoolTemplate{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[13]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1681,7 +2011,7 @@ func (x *PoolTemplate) String() string {
 func (*PoolTemplate) ProtoMessage() {}
 
 func (x *PoolTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[13]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1694,7 +2024,7 @@ func (x *PoolTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PoolTemplate.ProtoReflect.Descriptor instead.
 func (*PoolTemplate) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{13}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *PoolTemplate) GetPool() *pool.PoolConfig {
@@ -1718,7 +2048,7 @@ type PoolQuotaConfig struct {
 
 func (x *PoolQuotaConfig) Reset() {
 	*x = PoolQuotaConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[14]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1730,7 +2060,7 @@ func (x *PoolQuotaConfig) String() string {
 func (*PoolQuotaConfig) ProtoMessage() {}
 
 func (x *PoolQuotaConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[14]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1743,7 +2073,7 @@ func (x *PoolQuotaConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PoolQuotaConfig.ProtoReflect.Descriptor instead.
 func (*PoolQuotaConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{14}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *PoolQuotaConfig) GetMaxPools() uint32 {
@@ -1836,7 +2166,7 @@ type WorkflowRunnerConfig struct {
 
 func (x *WorkflowRunnerConfig) Reset() {
 	*x = WorkflowRunnerConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[15]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1848,7 +2178,7 @@ func (x *WorkflowRunnerConfig) String() string {
 func (*WorkflowRunnerConfig) ProtoMessage() {}
 
 func (x *WorkflowRunnerConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[15]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1861,7 +2191,7 @@ func (x *WorkflowRunnerConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowRunnerConfig.ProtoReflect.Descriptor instead.
 func (*WorkflowRunnerConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{15}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *WorkflowRunnerConfig) GetStaleThresholdSeconds() uint32 {
@@ -1965,7 +2295,7 @@ type MetricsConfig struct {
 
 func (x *MetricsConfig) Reset() {
 	*x = MetricsConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[16]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1977,7 +2307,7 @@ func (x *MetricsConfig) String() string {
 func (*MetricsConfig) ProtoMessage() {}
 
 func (x *MetricsConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[16]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1990,7 +2320,7 @@ func (x *MetricsConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetricsConfig.ProtoReflect.Descriptor instead.
 func (*MetricsConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{16}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *MetricsConfig) GetQuantiles() []float64 {
@@ -2016,7 +2346,7 @@ type StaticDirMount struct {
 
 func (x *StaticDirMount) Reset() {
 	*x = StaticDirMount{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[17]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2028,7 +2358,7 @@ func (x *StaticDirMount) String() string {
 func (*StaticDirMount) ProtoMessage() {}
 
 func (x *StaticDirMount) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[17]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2041,7 +2371,7 @@ func (x *StaticDirMount) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StaticDirMount.ProtoReflect.Descriptor instead.
 func (*StaticDirMount) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{17}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *StaticDirMount) GetMountPath() string {
@@ -2101,7 +2431,7 @@ type GrpcConfig struct {
 
 func (x *GrpcConfig) Reset() {
 	*x = GrpcConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[18]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2113,7 +2443,7 @@ func (x *GrpcConfig) String() string {
 func (*GrpcConfig) ProtoMessage() {}
 
 func (x *GrpcConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[18]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2126,7 +2456,7 @@ func (x *GrpcConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrpcConfig.ProtoReflect.Descriptor instead.
 func (*GrpcConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{18}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GrpcConfig) GetEnabled() bool {
@@ -2210,7 +2540,7 @@ type GrpcCompressionConfig struct {
 
 func (x *GrpcCompressionConfig) Reset() {
 	*x = GrpcCompressionConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[19]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2222,7 +2552,7 @@ func (x *GrpcCompressionConfig) String() string {
 func (*GrpcCompressionConfig) ProtoMessage() {}
 
 func (x *GrpcCompressionConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[19]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2235,7 +2565,7 @@ func (x *GrpcCompressionConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrpcCompressionConfig.ProtoReflect.Descriptor instead.
 func (*GrpcCompressionConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{19}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GrpcCompressionConfig) GetMode() GrpcCompressionMode {
@@ -2276,7 +2606,7 @@ type GrpcRateLimitConfig struct {
 
 func (x *GrpcRateLimitConfig) Reset() {
 	*x = GrpcRateLimitConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[20]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2288,7 +2618,7 @@ func (x *GrpcRateLimitConfig) String() string {
 func (*GrpcRateLimitConfig) ProtoMessage() {}
 
 func (x *GrpcRateLimitConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[20]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2301,7 +2631,7 @@ func (x *GrpcRateLimitConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrpcRateLimitConfig.ProtoReflect.Descriptor instead.
 func (*GrpcRateLimitConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{20}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GrpcRateLimitConfig) GetRequestsPerSecond() float64 {
@@ -2346,7 +2676,7 @@ type GrpcTracingConfig struct {
 
 func (x *GrpcTracingConfig) Reset() {
 	*x = GrpcTracingConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[21]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2358,7 +2688,7 @@ func (x *GrpcTracingConfig) String() string {
 func (*GrpcTracingConfig) ProtoMessage() {}
 
 func (x *GrpcTracingConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[21]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2371,7 +2701,7 @@ func (x *GrpcTracingConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrpcTracingConfig.ProtoReflect.Descriptor instead.
 func (*GrpcTracingConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{21}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GrpcTracingConfig) GetOtlpEndpoint() string {
@@ -2410,7 +2740,7 @@ type HealthConfig struct {
 
 func (x *HealthConfig) Reset() {
 	*x = HealthConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[22]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2422,7 +2752,7 @@ func (x *HealthConfig) String() string {
 func (*HealthConfig) ProtoMessage() {}
 
 func (x *HealthConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[22]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2435,7 +2765,7 @@ func (x *HealthConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthConfig.ProtoReflect.Descriptor instead.
 func (*HealthConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{22}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *HealthConfig) GetHeartbeatIntervalSeconds() uint64 {
@@ -2529,13 +2859,21 @@ type SecurityConfig struct {
 	// at startup when authentication is on and this is empty). The release loader rejects an
 	// entry that is neither an IP nor a CIDR.
 	TrustedProxies []string `protobuf:"bytes,8,rep,name=trusted_proxies,json=trustedProxies,proto3" json:"trusted_proxies,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Addresses ("host:port") an application deployed through the API may list in its
+	// ApplicationSpec.seed_nodes (default: none). A deploy names addresses the node dials, so a
+	// tenant deployer may name only addresses the operator vetted here (plus none of its own
+	// choosing); any other address is PERMISSION_DENIED. A system administrator, the operator path
+	// and a node without authentication are not restricted. Matching is exact on the text, after
+	// the release loader checks each entry is "host:port". Decision: docs/security.md
+	// "Application seed nodes".
+	ApplicationSeedNodeAllowlist []string `protobuf:"bytes,9,rep,name=application_seed_node_allowlist,json=applicationSeedNodeAllowlist,proto3" json:"application_seed_node_allowlist,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *SecurityConfig) Reset() {
 	*x = SecurityConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[23]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2547,7 +2885,7 @@ func (x *SecurityConfig) String() string {
 func (*SecurityConfig) ProtoMessage() {}
 
 func (x *SecurityConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[23]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2560,7 +2898,7 @@ func (x *SecurityConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecurityConfig.ProtoReflect.Descriptor instead.
 func (*SecurityConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{23}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *SecurityConfig) GetServiceIdentity() *security.ServiceIdentity {
@@ -2619,6 +2957,13 @@ func (x *SecurityConfig) GetTrustedProxies() []string {
 	return nil
 }
 
+func (x *SecurityConfig) GetApplicationSeedNodeAllowlist() []string {
+	if x != nil {
+		return x.ApplicationSeedNodeAllowlist
+	}
+	return nil
+}
+
 // Shutdown configuration (node-level)
 //
 // ## Purpose
@@ -2648,7 +2993,7 @@ type ShutdownConfig struct {
 
 func (x *ShutdownConfig) Reset() {
 	*x = ShutdownConfig{}
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[24]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2660,7 +3005,7 @@ func (x *ShutdownConfig) String() string {
 func (*ShutdownConfig) ProtoMessage() {}
 
 func (x *ShutdownConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_node_release_proto_msgTypes[24]
+	mi := &file_plexspaces_v1_node_release_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2673,7 +3018,7 @@ func (x *ShutdownConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownConfig.ProtoReflect.Descriptor instead.
 func (*ShutdownConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{24}
+	return file_plexspaces_v1_node_release_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ShutdownConfig) GetGlobalTimeoutSeconds() uint64 {
@@ -2701,7 +3046,7 @@ var File_plexspaces_v1_node_release_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\n" +
-	" plexspaces/v1/node/release.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a+plexspaces/v1/application/application.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a!plexspaces/v1/node/outbound.proto\x1a\x1dplexspaces/v1/pool/pool.proto\x1a%plexspaces/v1/security/security.proto\x1a plexspaces/v1/storage/blob.proto\x1a*plexspaces/v1/storage/storage_config.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x83\x04\n" +
+	" plexspaces/v1/node/release.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a+plexspaces/v1/application/application.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a!plexspaces/v1/node/outbound.proto\x1a!plexspaces/v1/outbox/outbox.proto\x1a\x1dplexspaces/v1/pool/pool.proto\x1a%plexspaces/v1/security/security.proto\x1a plexspaces/v1/storage/blob.proto\x1a*plexspaces/v1/storage/storage_config.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x83\x04\n" +
 	"\vReleaseSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12 \n" +
@@ -2753,18 +3098,20 @@ const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\x10tenant_overrides\x18\x02 \x03(\v23.plexspaces.node.v1.ActorQuota.TenantOverridesEntryB\x13\xbaH\x10\x9a\x01\r\x10\x90N*\b*\x06\x18\xc0\x84= \x00R\x0ftenantOverrides\x1aB\n" +
 	"\x14TenantOverridesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\rR\x05value:\x028\x01\"\xe9\x05\n" +
+	"\x05value\x18\x02 \x01(\rR\x05value:\x028\x01\"\x81\x06\n" +
 	"\x12NodeRegistryConfig\x12[\n" +
-	"\x11cache_ttl_seconds\x18\x01 \x01(\rB/\x92A,2\x14Cache TTL in seconds:\x0260Y\x00\x00\x00\x00\x00 \xac@i\x00\x00\x00\x00\x00\x00\xf0?R\x0fcacheTtlSeconds\x12M\n" +
+	"\x11cache_ttl_seconds\x18\x01 \x01(\rB/\x92A,2\x14Cache TTL in seconds:\x0260Y\x00\x00\x00\x00\x00 \xac@i\x00\x00\x00\x00\x00\x00\xf0?R\x0fcacheTtlSeconds\x12R\n" +
 	"\x0egossip_enabled\x18\n" +
-	" \x01(\bB&\x92A#2\x1bEnable SWIM gossip protocol:\x04trueR\rgossipEnabled\x122\n" +
+	" \x01(\bB&\x92A#2\x1bEnable SWIM gossip protocol:\x04trueH\x00R\rgossipEnabled\x88\x01\x01\x122\n" +
 	"\x04swim\x18\v \x01(\v2\x1e.plexspaces.node.v1.SwimConfigR\x04swim\x12V\n" +
 	"\ruse_shared_db\x18\x14 \x01(\bB2\x92A/2&Use shared database as source of truth:\x05falseR\vuseSharedDb\x12@\n" +
 	"\n" +
 	"db_backoff\x18\x15 \x01(\v2!.plexspaces.common.v1.RetryPolicyR\tdbBackoff\x12o\n" +
 	"\x18db_sync_interval_seconds\x18\x16 \x01(\rB6\x92A32\x1bDB sync interval in seconds:\x0230Y\x00\x00\x00\x00\x00\xc0\x82@i\x00\x00\x00\x00\x00\x00\x14@R\x15dbSyncIntervalSeconds\x12\x8f\x01\n" +
 	"\x1aactive_node_window_seconds\x18\x17 \x01(\rBR\x92AO24Maximum age for active node registrations in seconds:\x0586400Y\x00\x00\x00\x00\x00u\"Ai\x00\x00\x00\x00\x00\x00N@R\x17activeNodeWindowSeconds:V\x92AS\n" +
-	"Q*\x1bNode Registry Configuration22Configuration for node discovery and SWIM protocol\"\xb8\b\n" +
+	"Q*\x1bNode Registry Configuration22Configuration for node discovery and SWIM protocolB\x11\n" +
+	"\x0f_gossip_enabled\"\xcc\n" +
+	"\n" +
 	"\n" +
 	"SwimConfig\x12j\n" +
 	"\x12protocol_period_ms\x18\x01 \x01(\rB<\x92A92\x1fProtocol period in milliseconds:\x041000Y\x00\x00\x00\x00\x00L\xed@i\x00\x00\x00\x00\x00\x00Y@R\x10protocolPeriodMs\x12c\n" +
@@ -2775,14 +3122,17 @@ const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\x10suspicion_max_ms\x18\x06 \x01(\rBG\x92AD2)Maximum suspicion timeout in milliseconds:\x0530000Y\x00\x00\x00\x00\x80O\x12Ai\x00\x00\x00\x00\x00\x88\xb3@R\x0esuspicionMaxMs\x12r\n" +
 	"\x16dead_node_reap_seconds\x18\a \x01(\rB=\x92A:2!Dead node reap timeout in seconds:\x03300Y\x00\x00\x00\x00\x00 \xac@i\x00\x00\x00\x00\x00\x00N@R\x13deadNodeReapSeconds\x12t\n" +
 	"\x15max_piggyback_updates\x18\b \x01(\rB@\x92A=2%Maximum piggyback updates per message:\x0210Y\x00\x00\x00\x00\x00\x00I@i\x00\x00\x00\x00\x00\x00\xf0?R\x13maxPiggybackUpdates\x12^\n" +
-	"\x0fbroadcast_limit\x18\t \x01(\rB5\x92A22\x1bBroadcast limit for updates:\x015Y\x00\x00\x00\x00\x00\x004@i\x00\x00\x00\x00\x00\x00\xf0?R\x0ebroadcastLimit:U\x92AR\n" +
+	"\x0fbroadcast_limit\x18\t \x01(\rB5\x92A22\x1bBroadcast limit for updates:\x015Y\x00\x00\x00\x00\x00\x004@i\x00\x00\x00\x00\x00\x00\xf0?R\x0ebroadcastLimit\x12|\n" +
+	"\x11probe_interval_ms\x18\n" +
+	" \x01(\rBP\x92AM23Probe interval for a healthy member in milliseconds:\x045000Y\x00\x00\x00\x00\x80O\x12Ai\x00\x00\x00\x00\x00\x00Y@R\x0fprobeIntervalMs\x12\x93\x01\n" +
+	"\x14probe_backoff_max_ms\x18\v \x01(\rBb\x92A_2DLongest wait between probes of an unreachable member in milliseconds:\x0560000Y\x00\x00\x00\x00@wKAi\x00\x00\x00\x00\x00@\x8f@R\x11probeBackoffMaxMs:U\x92AR\n" +
 	"P*\x1bSWIM Protocol Configuration21Configuration for SWIM failure detection protocol\"\xdf\x04\n" +
 	"\x19DefaultVirtualActorConfig\x12\x88\x01\n" +
 	"\fidle_timeout\x18\x01 \x01(\v2\x19.google.protobuf.DurationBJ\x92A725Idle timeout before deactivation (default: 5m / 300s)\xbaH\r\xaa\x01\n" +
 	"\"\x04\b\x80\xa3\x052\x02\b\x01R\vidleTimeout\x12\x95\x01\n" +
 	"\x17max_pool_per_actor_type\x18\x02 \x01(\rB_\x92AR29Max instances per actor type (LRU eviction when exceeded):\x03100Y\x00\x00\x00\x00\x00\x88\xc3@i\x00\x00\x00\x00\x00\x00\xf0?\xbaH\a*\x05\x18\x90N(\x01R\x13maxPoolPerActorType\x12\x9d\x01\n" +
 	"\x13activation_strategy\x18\x03 \x01(\x0e2(.plexspaces.common.v1.ActivationStrategyBB\x92A?2#Activation strategy (default: LAZY):\x18ACTIVATION_STRATEGY_LAZYR\x12activationStrategy:\x7f\x92A|\n" +
-	"z*#Default Virtual Actor Configuration2SRuntime defaults for virtual actor idle timeout, pool size, and activation strategy\"\xc5\x12\n" +
+	"z*#Default Virtual Actor Configuration2SRuntime defaults for virtual actor idle timeout, pool size, and activation strategy\"\x94\x14\n" +
 	"\rRuntimeConfig\x122\n" +
 	"\x04grpc\x18\x01 \x01(\v2\x1e.plexspaces.node.v1.GrpcConfigR\x04grpc\x128\n" +
 	"\x06health\x18\x02 \x01(\v2 .plexspaces.node.v1.HealthConfigR\x06health\x12>\n" +
@@ -2811,10 +3161,39 @@ const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\x05pools\x18\x17 \x03(\v2 .plexspaces.node.v1.PoolTemplateB\x03\xe0A\x01R\x05pools\x12G\n" +
 	"\n" +
 	"pool_quota\x18\x18 \x01(\v2#.plexspaces.node.v1.PoolQuotaConfigB\x03\xe0A\x01R\tpoolQuota\x12@\n" +
-	"\asecrets\x18\x19 \x01(\v2!.plexspaces.node.v1.SecretsConfigB\x03\xe0A\x01R\asecrets\x1au\n" +
+	"\asecrets\x18\x19 \x01(\v2!.plexspaces.node.v1.SecretsConfigB\x03\xe0A\x01R\asecrets\x12D\n" +
+	"\x06outbox\x18\x1a \x01(\v2'.plexspaces.node.v1.OutboxRuntimeConfigB\x03\xe0A\x01R\x06outbox\x12>\n" +
+	"\x05tasks\x18\x1b \x03(\v2#.plexspaces.node.v1.TaskQueueConfigB\x03\xe0A\x01R\x05tasks\x12G\n" +
+	"\n" +
+	"task_quota\x18\x1c \x01(\v2#.plexspaces.node.v1.TaskQuotaConfigB\x03\xe0A\x01R\ttaskQuota\x1au\n" +
 	"\x1cOutboundPolicyTemplatesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12?\n" +
-	"\x05value\x18\x02 \x01(\v2).plexspaces.node.v1.ClientTransportPolicyR\x05value:\x028\x01\"\xd9\x01\n" +
+	"\x05value\x18\x02 \x01(\v2).plexspaces.node.v1.ClientTransportPolicyR\x05value:\x028\x01\"\xb2\x03\n" +
+	"\x13OutboxRuntimeConfig\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x124\n" +
+	"\x10poll_interval_ms\x18\x02 \x01(\x04B\n" +
+	"\xbaH\a2\x05\x18\x80\xdd\xdb\x01R\x0epollIntervalMs\x122\n" +
+	"\x0fidle_ceiling_ms\x18\x03 \x01(\x04B\n" +
+	"\xbaH\a2\x05\x18\x80\xdd\xdb\x01R\ridleCeilingMs\x12'\n" +
+	"\n" +
+	"batch_size\x18\x04 \x01(\rB\b\xbaH\x05*\x03\x18\x90NR\tbatchSize\x12)\n" +
+	"\x10max_destinations\x18\x05 \x01(\rR\x0fmaxDestinations\x12I\n" +
+	"\vconcurrency\x18\x06 \x01(\v2'.plexspaces.outbox.v1.ConcurrencyConfigR\vconcurrency\x12D\n" +
+	"\fretry_policy\x18\a \x01(\v2!.plexspaces.common.v1.RetryPolicyR\vretryPolicy\x122\n" +
+	"\x10channel_provider\x18\b \x01(\tB\a\xbaH\x04r\x02\x18@R\x0fchannelProvider\"\xd8\x02\n" +
+	"\x0fTaskQueueConfig\x12\x1d\n" +
+	"\x04name\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\x04name\x12&\n" +
+	"\tpool_name\x18\x02 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\bpoolName\x12'\n" +
+	"\x0fmax_concurrency\x18\x03 \x01(\rR\x0emaxConcurrency\x12\x18\n" +
+	"\adurable\x18\x04 \x01(\bR\adurable\x12,\n" +
+	"\x12result_ttl_seconds\x18\x05 \x01(\x04R\x10resultTtlSeconds\x12D\n" +
+	"\fretry_policy\x18\x06 \x01(\v2!.plexspaces.common.v1.RetryPolicyR\vretryPolicy\x12G\n" +
+	"\x1avisibility_timeout_seconds\x18\a \x01(\rB\t\xbaH\x06*\x04\x18\xc0\xd1\x02R\x18visibilityTimeoutSeconds\"Q\n" +
+	"\x0fTaskQuotaConfig\x12\x1d\n" +
+	"\n" +
+	"max_queues\x18\x01 \x01(\rR\tmaxQueues\x12\x1f\n" +
+	"\vmax_pending\x18\x02 \x01(\rR\n" +
+	"maxPending\"\xd9\x01\n" +
 	"\rSecretsConfig\x122\n" +
 	"\x03env\x18\x01 \x01(\v2\x1e.plexspaces.node.v1.EnvSecretsH\x00R\x03env\x12D\n" +
 	"\tdirectory\x18\x02 \x01(\v2$.plexspaces.node.v1.DirectorySecretsH\x00R\tdirectory\x12B\n" +
@@ -2887,7 +3266,7 @@ const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\fHealthConfig\x12<\n" +
 	"\x1aheartbeat_interval_seconds\x18\x01 \x01(\x04R\x18heartbeatIntervalSeconds\x12:\n" +
 	"\x19heartbeat_timeout_seconds\x18\x02 \x01(\x04R\x17heartbeatTimeoutSeconds\x12!\n" +
-	"\fregistry_url\x18\x03 \x01(\tR\vregistryUrl\"\xe3\x03\n" +
+	"\fregistry_url\x18\x03 \x01(\tR\vregistryUrl\"\xaa\x04\n" +
 	"\x0eSecurityConfig\x12R\n" +
 	"\x10service_identity\x18\x01 \x01(\v2'.plexspaces.security.v1.ServiceIdentityR\x0fserviceIdentity\x126\n" +
 	"\x04mtls\x18\x02 \x01(\v2\".plexspaces.security.v1.MtlsConfigR\x04mtls\x123\n" +
@@ -2896,7 +3275,8 @@ const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\x04oidc\x18\x05 \x01(\v2\".plexspaces.security.v1.OidcConfigR\x04oidc\x12A\n" +
 	"\x1dallow_insecure_node_transport\x18\x06 \x01(\bR\x1aallowInsecureNodeTransport\x12I\n" +
 	"!allow_unauthenticated_public_bind\x18\a \x01(\bR\x1eallowUnauthenticatedPublicBind\x12'\n" +
-	"\x0ftrusted_proxies\x18\b \x03(\tR\x0etrustedProxies\"\xb5\x01\n" +
+	"\x0ftrusted_proxies\x18\b \x03(\tR\x0etrustedProxies\x12E\n" +
+	"\x1fapplication_seed_node_allowlist\x18\t \x03(\tR\x1capplicationSeedNodeAllowlist\"\xb5\x01\n" +
 	"\x0eShutdownConfig\x124\n" +
 	"\x16global_timeout_seconds\x18\x01 \x01(\x04R\x14globalTimeoutSeconds\x120\n" +
 	"\x14grace_period_seconds\x18\x02 \x01(\x04R\x12gracePeriodSeconds\x12;\n" +
@@ -2925,7 +3305,7 @@ func file_plexspaces_v1_node_release_proto_rawDescGZIP() []byte {
 }
 
 var file_plexspaces_v1_node_release_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_plexspaces_v1_node_release_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
+var file_plexspaces_v1_node_release_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_plexspaces_v1_node_release_proto_goTypes = []any{
 	(GrpcCompressionMode)(0),              // 0: plexspaces.node.v1.GrpcCompressionMode
 	(GrpcCompressionAlgorithm)(0),         // 1: plexspaces.node.v1.GrpcCompressionAlgorithm
@@ -2938,100 +3318,110 @@ var file_plexspaces_v1_node_release_proto_goTypes = []any{
 	(*SwimConfig)(nil),                    // 8: plexspaces.node.v1.SwimConfig
 	(*DefaultVirtualActorConfig)(nil),     // 9: plexspaces.node.v1.DefaultVirtualActorConfig
 	(*RuntimeConfig)(nil),                 // 10: plexspaces.node.v1.RuntimeConfig
-	(*SecretsConfig)(nil),                 // 11: plexspaces.node.v1.SecretsConfig
-	(*EnvSecrets)(nil),                    // 12: plexspaces.node.v1.EnvSecrets
-	(*DirectorySecrets)(nil),              // 13: plexspaces.node.v1.DirectorySecrets
-	(*SecretGrant)(nil),                   // 14: plexspaces.node.v1.SecretGrant
-	(*PoolTemplate)(nil),                  // 15: plexspaces.node.v1.PoolTemplate
-	(*PoolQuotaConfig)(nil),               // 16: plexspaces.node.v1.PoolQuotaConfig
-	(*WorkflowRunnerConfig)(nil),          // 17: plexspaces.node.v1.WorkflowRunnerConfig
-	(*MetricsConfig)(nil),                 // 18: plexspaces.node.v1.MetricsConfig
-	(*StaticDirMount)(nil),                // 19: plexspaces.node.v1.StaticDirMount
-	(*GrpcConfig)(nil),                    // 20: plexspaces.node.v1.GrpcConfig
-	(*GrpcCompressionConfig)(nil),         // 21: plexspaces.node.v1.GrpcCompressionConfig
-	(*GrpcRateLimitConfig)(nil),           // 22: plexspaces.node.v1.GrpcRateLimitConfig
-	(*GrpcTracingConfig)(nil),             // 23: plexspaces.node.v1.GrpcTracingConfig
-	(*HealthConfig)(nil),                  // 24: plexspaces.node.v1.HealthConfig
-	(*SecurityConfig)(nil),                // 25: plexspaces.node.v1.SecurityConfig
-	(*ShutdownConfig)(nil),                // 26: plexspaces.node.v1.ShutdownConfig
-	nil,                                   // 27: plexspaces.node.v1.ReleaseSpec.EnvEntry
-	nil,                                   // 28: plexspaces.node.v1.NodeConfig.MetadataEntry
-	nil,                                   // 29: plexspaces.node.v1.ActorQuota.TenantOverridesEntry
-	nil,                                   // 30: plexspaces.node.v1.RuntimeConfig.OutboundPolicyTemplatesEntry
-	(*application.ApplicationSpec)(nil),   // 31: plexspaces.application.v1.ApplicationSpec
-	(*common.RetryPolicy)(nil),            // 32: plexspaces.common.v1.RetryPolicy
-	(*durationpb.Duration)(nil),           // 33: google.protobuf.Duration
-	(common.ActivationStrategy)(0),        // 34: plexspaces.common.v1.ActivationStrategy
-	(*storage.BlobConfig)(nil),            // 35: plexspaces.storage.v1.BlobConfig
-	(*storage.SharedDbConfig)(nil),        // 36: plexspaces.storage.v1.SharedDbConfig
-	(*storage.StorageProviderConfig)(nil), // 37: plexspaces.storage.v1.StorageProviderConfig
-	(channel.ChannelProvider)(0),          // 38: plexspaces.channel.v1.ChannelProvider
-	(*storage.FrameworkInfo)(nil),         // 39: plexspaces.storage.v1.FrameworkInfo
-	(*ServiceLinkConfig)(nil),             // 40: plexspaces.node.v1.ServiceLinkConfig
-	(*ClientTransportPolicy)(nil),         // 41: plexspaces.node.v1.ClientTransportPolicy
-	(*pool.PoolConfig)(nil),               // 42: plexspaces.pool.v1.PoolConfig
-	(*security.ServiceIdentity)(nil),      // 43: plexspaces.security.v1.ServiceIdentity
-	(*security.MtlsConfig)(nil),           // 44: plexspaces.security.v1.MtlsConfig
-	(*security.JwtConfig)(nil),            // 45: plexspaces.security.v1.JwtConfig
-	(*security.OidcConfig)(nil),           // 46: plexspaces.security.v1.OidcConfig
+	(*OutboxRuntimeConfig)(nil),           // 11: plexspaces.node.v1.OutboxRuntimeConfig
+	(*TaskQueueConfig)(nil),               // 12: plexspaces.node.v1.TaskQueueConfig
+	(*TaskQuotaConfig)(nil),               // 13: plexspaces.node.v1.TaskQuotaConfig
+	(*SecretsConfig)(nil),                 // 14: plexspaces.node.v1.SecretsConfig
+	(*EnvSecrets)(nil),                    // 15: plexspaces.node.v1.EnvSecrets
+	(*DirectorySecrets)(nil),              // 16: plexspaces.node.v1.DirectorySecrets
+	(*SecretGrant)(nil),                   // 17: plexspaces.node.v1.SecretGrant
+	(*PoolTemplate)(nil),                  // 18: plexspaces.node.v1.PoolTemplate
+	(*PoolQuotaConfig)(nil),               // 19: plexspaces.node.v1.PoolQuotaConfig
+	(*WorkflowRunnerConfig)(nil),          // 20: plexspaces.node.v1.WorkflowRunnerConfig
+	(*MetricsConfig)(nil),                 // 21: plexspaces.node.v1.MetricsConfig
+	(*StaticDirMount)(nil),                // 22: plexspaces.node.v1.StaticDirMount
+	(*GrpcConfig)(nil),                    // 23: plexspaces.node.v1.GrpcConfig
+	(*GrpcCompressionConfig)(nil),         // 24: plexspaces.node.v1.GrpcCompressionConfig
+	(*GrpcRateLimitConfig)(nil),           // 25: plexspaces.node.v1.GrpcRateLimitConfig
+	(*GrpcTracingConfig)(nil),             // 26: plexspaces.node.v1.GrpcTracingConfig
+	(*HealthConfig)(nil),                  // 27: plexspaces.node.v1.HealthConfig
+	(*SecurityConfig)(nil),                // 28: plexspaces.node.v1.SecurityConfig
+	(*ShutdownConfig)(nil),                // 29: plexspaces.node.v1.ShutdownConfig
+	nil,                                   // 30: plexspaces.node.v1.ReleaseSpec.EnvEntry
+	nil,                                   // 31: plexspaces.node.v1.NodeConfig.MetadataEntry
+	nil,                                   // 32: plexspaces.node.v1.ActorQuota.TenantOverridesEntry
+	nil,                                   // 33: plexspaces.node.v1.RuntimeConfig.OutboundPolicyTemplatesEntry
+	(*application.ApplicationSpec)(nil),   // 34: plexspaces.application.v1.ApplicationSpec
+	(*common.RetryPolicy)(nil),            // 35: plexspaces.common.v1.RetryPolicy
+	(*durationpb.Duration)(nil),           // 36: google.protobuf.Duration
+	(common.ActivationStrategy)(0),        // 37: plexspaces.common.v1.ActivationStrategy
+	(*storage.BlobConfig)(nil),            // 38: plexspaces.storage.v1.BlobConfig
+	(*storage.SharedDbConfig)(nil),        // 39: plexspaces.storage.v1.SharedDbConfig
+	(*storage.StorageProviderConfig)(nil), // 40: plexspaces.storage.v1.StorageProviderConfig
+	(channel.ChannelProvider)(0),          // 41: plexspaces.channel.v1.ChannelProvider
+	(*storage.FrameworkInfo)(nil),         // 42: plexspaces.storage.v1.FrameworkInfo
+	(*ServiceLinkConfig)(nil),             // 43: plexspaces.node.v1.ServiceLinkConfig
+	(*ClientTransportPolicy)(nil),         // 44: plexspaces.node.v1.ClientTransportPolicy
+	(*outbox.ConcurrencyConfig)(nil),      // 45: plexspaces.outbox.v1.ConcurrencyConfig
+	(*pool.PoolConfig)(nil),               // 46: plexspaces.pool.v1.PoolConfig
+	(*security.ServiceIdentity)(nil),      // 47: plexspaces.security.v1.ServiceIdentity
+	(*security.MtlsConfig)(nil),           // 48: plexspaces.security.v1.MtlsConfig
+	(*security.JwtConfig)(nil),            // 49: plexspaces.security.v1.JwtConfig
+	(*security.OidcConfig)(nil),           // 50: plexspaces.security.v1.OidcConfig
 }
 var file_plexspaces_v1_node_release_proto_depIdxs = []int32{
 	3,  // 0: plexspaces.node.v1.ReleaseSpec.node:type_name -> plexspaces.node.v1.NodeConfig
 	10, // 1: plexspaces.node.v1.ReleaseSpec.runtime:type_name -> plexspaces.node.v1.RuntimeConfig
-	31, // 2: plexspaces.node.v1.ReleaseSpec.applications:type_name -> plexspaces.application.v1.ApplicationSpec
-	27, // 3: plexspaces.node.v1.ReleaseSpec.env:type_name -> plexspaces.node.v1.ReleaseSpec.EnvEntry
-	26, // 4: plexspaces.node.v1.ReleaseSpec.shutdown:type_name -> plexspaces.node.v1.ShutdownConfig
-	28, // 5: plexspaces.node.v1.NodeConfig.metadata:type_name -> plexspaces.node.v1.NodeConfig.MetadataEntry
+	34, // 2: plexspaces.node.v1.ReleaseSpec.applications:type_name -> plexspaces.application.v1.ApplicationSpec
+	30, // 3: plexspaces.node.v1.ReleaseSpec.env:type_name -> plexspaces.node.v1.ReleaseSpec.EnvEntry
+	29, // 4: plexspaces.node.v1.ReleaseSpec.shutdown:type_name -> plexspaces.node.v1.ShutdownConfig
+	31, // 5: plexspaces.node.v1.NodeConfig.metadata:type_name -> plexspaces.node.v1.NodeConfig.MetadataEntry
 	7,  // 6: plexspaces.node.v1.NodeConfig.node_registry:type_name -> plexspaces.node.v1.NodeRegistryConfig
 	6,  // 7: plexspaces.node.v1.NodeConfig.actor_quota:type_name -> plexspaces.node.v1.ActorQuota
 	5,  // 8: plexspaces.node.v1.NodeConfig.supervision_limits:type_name -> plexspaces.node.v1.SupervisionLimits
 	4,  // 9: plexspaces.node.v1.NodeConfig.scheduling_limits:type_name -> plexspaces.node.v1.SchedulingLimits
-	29, // 10: plexspaces.node.v1.ActorQuota.tenant_overrides:type_name -> plexspaces.node.v1.ActorQuota.TenantOverridesEntry
+	32, // 10: plexspaces.node.v1.ActorQuota.tenant_overrides:type_name -> plexspaces.node.v1.ActorQuota.TenantOverridesEntry
 	8,  // 11: plexspaces.node.v1.NodeRegistryConfig.swim:type_name -> plexspaces.node.v1.SwimConfig
-	32, // 12: plexspaces.node.v1.NodeRegistryConfig.db_backoff:type_name -> plexspaces.common.v1.RetryPolicy
-	33, // 13: plexspaces.node.v1.DefaultVirtualActorConfig.idle_timeout:type_name -> google.protobuf.Duration
-	34, // 14: plexspaces.node.v1.DefaultVirtualActorConfig.activation_strategy:type_name -> plexspaces.common.v1.ActivationStrategy
-	20, // 15: plexspaces.node.v1.RuntimeConfig.grpc:type_name -> plexspaces.node.v1.GrpcConfig
-	24, // 16: plexspaces.node.v1.RuntimeConfig.health:type_name -> plexspaces.node.v1.HealthConfig
-	25, // 17: plexspaces.node.v1.RuntimeConfig.security:type_name -> plexspaces.node.v1.SecurityConfig
-	35, // 18: plexspaces.node.v1.RuntimeConfig.blob:type_name -> plexspaces.storage.v1.BlobConfig
-	36, // 19: plexspaces.node.v1.RuntimeConfig.db:type_name -> plexspaces.storage.v1.SharedDbConfig
-	37, // 20: plexspaces.node.v1.RuntimeConfig.locks_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
-	38, // 21: plexspaces.node.v1.RuntimeConfig.channel_provider:type_name -> plexspaces.channel.v1.ChannelProvider
-	38, // 22: plexspaces.node.v1.RuntimeConfig.mailbox_provider:type_name -> plexspaces.channel.v1.ChannelProvider
-	39, // 23: plexspaces.node.v1.RuntimeConfig.framework_info:type_name -> plexspaces.storage.v1.FrameworkInfo
+	35, // 12: plexspaces.node.v1.NodeRegistryConfig.db_backoff:type_name -> plexspaces.common.v1.RetryPolicy
+	36, // 13: plexspaces.node.v1.DefaultVirtualActorConfig.idle_timeout:type_name -> google.protobuf.Duration
+	37, // 14: plexspaces.node.v1.DefaultVirtualActorConfig.activation_strategy:type_name -> plexspaces.common.v1.ActivationStrategy
+	23, // 15: plexspaces.node.v1.RuntimeConfig.grpc:type_name -> plexspaces.node.v1.GrpcConfig
+	27, // 16: plexspaces.node.v1.RuntimeConfig.health:type_name -> plexspaces.node.v1.HealthConfig
+	28, // 17: plexspaces.node.v1.RuntimeConfig.security:type_name -> plexspaces.node.v1.SecurityConfig
+	38, // 18: plexspaces.node.v1.RuntimeConfig.blob:type_name -> plexspaces.storage.v1.BlobConfig
+	39, // 19: plexspaces.node.v1.RuntimeConfig.db:type_name -> plexspaces.storage.v1.SharedDbConfig
+	40, // 20: plexspaces.node.v1.RuntimeConfig.locks_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
+	41, // 21: plexspaces.node.v1.RuntimeConfig.channel_provider:type_name -> plexspaces.channel.v1.ChannelProvider
+	41, // 22: plexspaces.node.v1.RuntimeConfig.mailbox_provider:type_name -> plexspaces.channel.v1.ChannelProvider
+	42, // 23: plexspaces.node.v1.RuntimeConfig.framework_info:type_name -> plexspaces.storage.v1.FrameworkInfo
 	9,  // 24: plexspaces.node.v1.RuntimeConfig.default_virtual_actor_config:type_name -> plexspaces.node.v1.DefaultVirtualActorConfig
-	40, // 25: plexspaces.node.v1.RuntimeConfig.service_links:type_name -> plexspaces.node.v1.ServiceLinkConfig
-	41, // 26: plexspaces.node.v1.RuntimeConfig.default_outbound_client_policy:type_name -> plexspaces.node.v1.ClientTransportPolicy
-	30, // 27: plexspaces.node.v1.RuntimeConfig.outbound_policy_templates:type_name -> plexspaces.node.v1.RuntimeConfig.OutboundPolicyTemplatesEntry
-	19, // 28: plexspaces.node.v1.RuntimeConfig.static_dirs:type_name -> plexspaces.node.v1.StaticDirMount
-	18, // 29: plexspaces.node.v1.RuntimeConfig.metrics:type_name -> plexspaces.node.v1.MetricsConfig
-	37, // 30: plexspaces.node.v1.RuntimeConfig.tuplespace_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
-	37, // 31: plexspaces.node.v1.RuntimeConfig.keyvalue_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
-	37, // 32: plexspaces.node.v1.RuntimeConfig.workflow_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
-	17, // 33: plexspaces.node.v1.RuntimeConfig.workflow_runner:type_name -> plexspaces.node.v1.WorkflowRunnerConfig
-	15, // 34: plexspaces.node.v1.RuntimeConfig.pools:type_name -> plexspaces.node.v1.PoolTemplate
-	16, // 35: plexspaces.node.v1.RuntimeConfig.pool_quota:type_name -> plexspaces.node.v1.PoolQuotaConfig
-	11, // 36: plexspaces.node.v1.RuntimeConfig.secrets:type_name -> plexspaces.node.v1.SecretsConfig
-	12, // 37: plexspaces.node.v1.SecretsConfig.env:type_name -> plexspaces.node.v1.EnvSecrets
-	13, // 38: plexspaces.node.v1.SecretsConfig.directory:type_name -> plexspaces.node.v1.DirectorySecrets
-	14, // 39: plexspaces.node.v1.SecretsConfig.grants:type_name -> plexspaces.node.v1.SecretGrant
-	42, // 40: plexspaces.node.v1.PoolTemplate.pool:type_name -> plexspaces.pool.v1.PoolConfig
-	22, // 41: plexspaces.node.v1.GrpcConfig.rate_limit:type_name -> plexspaces.node.v1.GrpcRateLimitConfig
-	21, // 42: plexspaces.node.v1.GrpcConfig.compression:type_name -> plexspaces.node.v1.GrpcCompressionConfig
-	23, // 43: plexspaces.node.v1.GrpcConfig.tracing:type_name -> plexspaces.node.v1.GrpcTracingConfig
-	0,  // 44: plexspaces.node.v1.GrpcCompressionConfig.mode:type_name -> plexspaces.node.v1.GrpcCompressionMode
-	1,  // 45: plexspaces.node.v1.GrpcCompressionConfig.algorithm:type_name -> plexspaces.node.v1.GrpcCompressionAlgorithm
-	43, // 46: plexspaces.node.v1.SecurityConfig.service_identity:type_name -> plexspaces.security.v1.ServiceIdentity
-	44, // 47: plexspaces.node.v1.SecurityConfig.mtls:type_name -> plexspaces.security.v1.MtlsConfig
-	45, // 48: plexspaces.node.v1.SecurityConfig.jwt:type_name -> plexspaces.security.v1.JwtConfig
-	46, // 49: plexspaces.node.v1.SecurityConfig.oidc:type_name -> plexspaces.security.v1.OidcConfig
-	41, // 50: plexspaces.node.v1.RuntimeConfig.OutboundPolicyTemplatesEntry.value:type_name -> plexspaces.node.v1.ClientTransportPolicy
-	51, // [51:51] is the sub-list for method output_type
-	51, // [51:51] is the sub-list for method input_type
-	51, // [51:51] is the sub-list for extension type_name
-	51, // [51:51] is the sub-list for extension extendee
-	0,  // [0:51] is the sub-list for field type_name
+	43, // 25: plexspaces.node.v1.RuntimeConfig.service_links:type_name -> plexspaces.node.v1.ServiceLinkConfig
+	44, // 26: plexspaces.node.v1.RuntimeConfig.default_outbound_client_policy:type_name -> plexspaces.node.v1.ClientTransportPolicy
+	33, // 27: plexspaces.node.v1.RuntimeConfig.outbound_policy_templates:type_name -> plexspaces.node.v1.RuntimeConfig.OutboundPolicyTemplatesEntry
+	22, // 28: plexspaces.node.v1.RuntimeConfig.static_dirs:type_name -> plexspaces.node.v1.StaticDirMount
+	21, // 29: plexspaces.node.v1.RuntimeConfig.metrics:type_name -> plexspaces.node.v1.MetricsConfig
+	40, // 30: plexspaces.node.v1.RuntimeConfig.tuplespace_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
+	40, // 31: plexspaces.node.v1.RuntimeConfig.keyvalue_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
+	40, // 32: plexspaces.node.v1.RuntimeConfig.workflow_provider:type_name -> plexspaces.storage.v1.StorageProviderConfig
+	20, // 33: plexspaces.node.v1.RuntimeConfig.workflow_runner:type_name -> plexspaces.node.v1.WorkflowRunnerConfig
+	18, // 34: plexspaces.node.v1.RuntimeConfig.pools:type_name -> plexspaces.node.v1.PoolTemplate
+	19, // 35: plexspaces.node.v1.RuntimeConfig.pool_quota:type_name -> plexspaces.node.v1.PoolQuotaConfig
+	14, // 36: plexspaces.node.v1.RuntimeConfig.secrets:type_name -> plexspaces.node.v1.SecretsConfig
+	11, // 37: plexspaces.node.v1.RuntimeConfig.outbox:type_name -> plexspaces.node.v1.OutboxRuntimeConfig
+	12, // 38: plexspaces.node.v1.RuntimeConfig.tasks:type_name -> plexspaces.node.v1.TaskQueueConfig
+	13, // 39: plexspaces.node.v1.RuntimeConfig.task_quota:type_name -> plexspaces.node.v1.TaskQuotaConfig
+	45, // 40: plexspaces.node.v1.OutboxRuntimeConfig.concurrency:type_name -> plexspaces.outbox.v1.ConcurrencyConfig
+	35, // 41: plexspaces.node.v1.OutboxRuntimeConfig.retry_policy:type_name -> plexspaces.common.v1.RetryPolicy
+	35, // 42: plexspaces.node.v1.TaskQueueConfig.retry_policy:type_name -> plexspaces.common.v1.RetryPolicy
+	15, // 43: plexspaces.node.v1.SecretsConfig.env:type_name -> plexspaces.node.v1.EnvSecrets
+	16, // 44: plexspaces.node.v1.SecretsConfig.directory:type_name -> plexspaces.node.v1.DirectorySecrets
+	17, // 45: plexspaces.node.v1.SecretsConfig.grants:type_name -> plexspaces.node.v1.SecretGrant
+	46, // 46: plexspaces.node.v1.PoolTemplate.pool:type_name -> plexspaces.pool.v1.PoolConfig
+	25, // 47: plexspaces.node.v1.GrpcConfig.rate_limit:type_name -> plexspaces.node.v1.GrpcRateLimitConfig
+	24, // 48: plexspaces.node.v1.GrpcConfig.compression:type_name -> plexspaces.node.v1.GrpcCompressionConfig
+	26, // 49: plexspaces.node.v1.GrpcConfig.tracing:type_name -> plexspaces.node.v1.GrpcTracingConfig
+	0,  // 50: plexspaces.node.v1.GrpcCompressionConfig.mode:type_name -> plexspaces.node.v1.GrpcCompressionMode
+	1,  // 51: plexspaces.node.v1.GrpcCompressionConfig.algorithm:type_name -> plexspaces.node.v1.GrpcCompressionAlgorithm
+	47, // 52: plexspaces.node.v1.SecurityConfig.service_identity:type_name -> plexspaces.security.v1.ServiceIdentity
+	48, // 53: plexspaces.node.v1.SecurityConfig.mtls:type_name -> plexspaces.security.v1.MtlsConfig
+	49, // 54: plexspaces.node.v1.SecurityConfig.jwt:type_name -> plexspaces.security.v1.JwtConfig
+	50, // 55: plexspaces.node.v1.SecurityConfig.oidc:type_name -> plexspaces.security.v1.OidcConfig
+	44, // 56: plexspaces.node.v1.RuntimeConfig.OutboundPolicyTemplatesEntry.value:type_name -> plexspaces.node.v1.ClientTransportPolicy
+	57, // [57:57] is the sub-list for method output_type
+	57, // [57:57] is the sub-list for method input_type
+	57, // [57:57] is the sub-list for extension type_name
+	57, // [57:57] is the sub-list for extension extendee
+	0,  // [0:57] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_node_release_proto_init() }
@@ -3040,7 +3430,8 @@ func file_plexspaces_v1_node_release_proto_init() {
 		return
 	}
 	file_plexspaces_v1_node_outbound_proto_init()
-	file_plexspaces_v1_node_release_proto_msgTypes[9].OneofWrappers = []any{
+	file_plexspaces_v1_node_release_proto_msgTypes[5].OneofWrappers = []any{}
+	file_plexspaces_v1_node_release_proto_msgTypes[12].OneofWrappers = []any{
 		(*SecretsConfig_Env)(nil),
 		(*SecretsConfig_Directory)(nil),
 	}
@@ -3050,7 +3441,7 @@ func file_plexspaces_v1_node_release_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_node_release_proto_rawDesc), len(file_plexspaces_v1_node_release_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   29,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

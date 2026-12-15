@@ -66,8 +66,8 @@ impl NodeServiceImpl {
         let req = request.into_inner();
         let request_id = req.request_id.clone();
 
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(source_node_id = %req.source_node_id, "Received ping");
+        if tracing::enabled!(tracing::Level::TRACE) {
+            tracing::trace!(source_node_id = %req.source_node_id, "Received ping");
         }
         metrics::counter!("plexspaces_swim_pings_received").increment(1);
 

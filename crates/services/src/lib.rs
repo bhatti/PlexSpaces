@@ -49,6 +49,8 @@ pub use plexspaces_actor::{
     request_context_from_grpc_request,
 };
 pub use service_locator::ServiceLocatorImpl;
+/// The background task service and its dependencies, built by the node from `runtime.tasks`.
+pub use plexspaces_elastic_pool::{TaskService, TaskServiceDeps};
 // ActorFactory is now in core crate - use ServiceLocator methods directly:
 // Example: service_locator.get_actor_factory().await
 // Re-export Service trait from core
@@ -74,6 +76,7 @@ pub mod node_registry;
 pub mod node_service;
 pub mod object_registry_service;
 pub mod pool_service;
+pub mod task_service;
 pub mod process_group_service;
 pub mod service_link_service;
 pub mod system_service;

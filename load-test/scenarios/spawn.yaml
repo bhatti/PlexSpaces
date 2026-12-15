@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Actor spawn and lifecycle cost
+kind: spawn
+vus: 10
+duration: 1m

@@ -305,8 +305,8 @@ func (a *webCrawlActor) handleBenchmark(payload map[string]any) string {
 	if wc, ok := payload["worker_counts"].([]any); ok && len(wc) > 0 {
 		workerCounts = workerCounts[:0]
 		for _, v := range wc {
-			if n, ok2 := v.(float64); ok2 {
-				workerCounts = append(workerCounts, int(n))
+			if n, ok2 := asInt(v); ok2 {
+				workerCounts = append(workerCounts, n)
 			}
 		}
 	}
@@ -419,8 +419,8 @@ func (a *webCrawlActor) handleBenchmark(payload map[string]any) string {
 					if m, ok := resp.(map[string]any); ok {
 						if wc, ok2 := m["word_counts"].(map[string]any); ok2 {
 							for _, c := range wc {
-								if v, ok3 := c.(float64); ok3 {
-									totalWordOccurrences += int(v)
+								if v, ok3 := asInt(c); ok3 {
+									totalWordOccurrences += v
 								}
 							}
 						}
@@ -574,6 +574,8 @@ func (a *webCrawlActor) handleAnalyze(payload map[string]any) string {
 						a.Index[word] += int(v)
 					case int:
 						a.Index[word] += v
+					case int64:
+						a.Index[word] += int(v)
 					}
 				}
 			}
@@ -750,6 +752,8 @@ func (a *webCrawlActor) handleCrawl(payload map[string]any) string {
 									globalCounts[word] += int(v)
 								case int:
 									globalCounts[word] += v
+								case int64:
+									globalCounts[word] += int(v)
 								}
 							}
 						}
@@ -761,8 +765,8 @@ func (a *webCrawlActor) handleCrawl(payload map[string]any) string {
 			for _, res := range chunk {
 				if wc, ok := res["word_counts"].(map[string]any); ok {
 					for w, c := range wc {
-						if count, ok := c.(float64); ok {
-							globalCounts[w] += int(count)
+						if count, ok := asInt(c); ok {
+							globalCounts[w] += count
 						}
 					}
 				}
@@ -887,12 +891,23 @@ func stringField(m map[string]any, key string) string {
 	return v
 }
 
-func intField(m map[string]any, key string, def int) int {
-	switch v := m[key].(type) {
+// asInt reads a decoded JSON number: SDK decoders give int64 for integers and float64 for the
+// rest.
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
 	case float64:
-		return int(v)
+		return int(n), true
 	case int:
-		return v
+		return n, true
+	case int64:
+		return int(n), true
+	}
+	return 0, false
+}
+
+func intField(m map[string]any, key string, def int) int {
+	if n, ok := asInt(m[key]); ok {
+		return n
 	}
 	return def
 }

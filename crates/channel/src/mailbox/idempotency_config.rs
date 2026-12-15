@@ -32,11 +32,11 @@ const MIN_CAPACITY_PER_BUCKET: u32 = 100;
 /// How long a processed key is remembered when the config leaves it unset.
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
-/// Creates the idempotency store a node injects into its actor mailboxes.
+/// Creates the idempotency store an actor's mailbox deduplicates through.
 ///
-/// `None` selects the defaults: in-memory, 10,000 entries per bucket, 300 s. A config with
-/// `enabled = false` creates no store, so mailboxes skip deduplication entirely. A zero
-/// `capacity_per_bucket` or `ttl_seconds` means the default.
+/// Deduplication is opt-in: `None` and a config with `enabled = false` both create no store, so
+/// the mailbox skips deduplication entirely. An enabled config with a zero `capacity_per_bucket`
+/// or `ttl_seconds` gets the default (in-memory, 10,000 entries per bucket, 300 s).
 ///
 /// # Errors
 /// [`IdempotencyError::Configuration`] for a capacity below 100, for SQLite without a
@@ -45,15 +45,9 @@ const DEFAULT_TTL: Duration = Duration::from_secs(300);
 pub async fn create_idempotency_store(
     config: Option<&IdempotencyConfig>,
 ) -> IdempotencyResult<Option<Arc<dyn IdempotencyStore>>> {
-    let Some(config) = config else {
-        return Ok(Some(Arc::new(InMemoryIdempotencyStore::new(
-            DEFAULT_CAPACITY_PER_BUCKET,
-            DEFAULT_TTL,
-        ))));
-    };
-    if !config.enabled {
+    let Some(config) = config.filter(|c| c.enabled) else {
         return Ok(None);
-    }
+    };
     if config.capacity_per_bucket != 0 && config.capacity_per_bucket < MIN_CAPACITY_PER_BUCKET {
         return Err(IdempotencyError::Configuration(format!(
             "capacity_per_bucket {} is below the minimum {MIN_CAPACITY_PER_BUCKET}",
@@ -112,8 +106,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_config_gives_the_in_memory_default() {
-        assert!(create_idempotency_store(None).await.unwrap().is_some());
+    async fn no_config_creates_no_store() {
+        assert!(create_idempotency_store(None).await.unwrap().is_none());
     }
 
     #[tokio::test]

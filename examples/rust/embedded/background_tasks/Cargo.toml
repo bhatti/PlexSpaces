@@ -1,0 +1,26 @@
+[package]
+name = "background_tasks"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "background_tasks"
+path = "src/main.rs"
+
+[dependencies]
+plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
+# The #[plexspaces_handlers] expansion refers to `plexspaces_actor::` and `serde_json::` by
+# absolute path, so the example crate must link both.
+plexspaces-actor = { path = "../../../../crates/actor" }
+plexspaces-proto = { path = "../../../../crates/proto" }
+plexspaces-common = { path = "../../../../crates/common" }
+
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+serde_json = "1.0"
+prost-types = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

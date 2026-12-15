@@ -19,6 +19,17 @@ import { authHeaders, BASE_URL, EMBEDDED_URL, APP_IDS, vuInstance, errorRate, ec
 const firstActivationLatency = new Trend("perf_echo_first_activation_ms", true);
 const steadyStateLatency     = new Trend("perf_echo_steady_state_ms",     true);
 
+// Where a request's time went. Compute is the handler time the actor reports; coordination is
+// the rest of the round trip (HTTP, routing, mailbox, scheduling, reply). Microseconds.
+const computeLatency      = new Trend("perf_compute_us");
+const coordinationLatency = new Trend("perf_coordination_us");
+// Requests the server refused because the actor's mailbox was full (HTTP 429): backpressure
+// working as designed, reported as its own rate instead of as an error or a latency sample.
+const rejectedRate = new Rate("perf_rejected_rate");
+// Wall-clock start of the run, passed by run.sh: k6 evaluates this script again for
+// handleSummary, so a timestamp taken here would be the end of the run.
+const STARTED_AT_EPOCH_S = parseInt(__ENV.STARTED_AT_EPOCH_S || "0");
+
 // Per-VU flag: has this VU already activated its virtual actor instance?
 const _vuActivated = {};
 
@@ -27,7 +38,16 @@ const VUS        = parseInt(__ENV.VUS        || "100");
 const ITERATIONS = parseInt(__ENV.ITERATIONS || "100");
 const DURATION   = __ENV.DURATION   || "";   // e.g. "2m" — overrides per-VU iterations
 // ACTOR_TYPE: "regular" = pre-spawned actors, "virtual" = on-demand activation
+// ACTOR_TYPE also names the embedded kinds "durable" (journaled) and "durable-mailbox" (SQLite
+// mailbox with idempotency), which are pre-spawned like "regular".
 const ACTOR_TYPE = __ENV.ACTOR_TYPE || "regular";
+const EMBEDDED_PREFIX = { regular: "perf-vu", durable: "durable-vu", "durable-mailbox": "idem-vu" };
+// WORK: loop iterations the handler spins per request, to model real computation.
+const WORK = parseInt(__ENV.WORK || "0");
+// CALIBRATION: this is the one-client reference run whose latency the report treats as the floor.
+const CALIBRATION = __ENV.CALIBRATION === "1";
+// RESULT_FILE: where the machine-readable summary is written (read by reports/report.py).
+const RESULT_FILE = __ENV.RESULT_FILE || "";
 // WARM_COUNT: number of pre-warmed embedded actors (perf-vu0..N-1); default matches perf_actor default
 const WARM_COUNT = parseInt(__ENV.WARM_COUNT || "10");
 // MAX_WASM_INSTANCES: cap the virtual actor pool for WASM languages to bound memory.
@@ -38,6 +58,12 @@ const LOG_ERRORS = parseInt(__ENV.LOG_ERRORS || "5");
 // ASK_TIMEOUT: server-side actor reply timeout in seconds.
 // Use 30 for virtual actors that need to activate (WASM load can take >5s).
 const ASK_TIMEOUT = parseInt(__ENV.ASK_TIMEOUT || "5");
+// OP: "ask" = request-reply (POST .../ask), "tell" = fire-and-forget (POST without /ask; the
+// reply only confirms the message was enqueued).
+const OP = __ENV.OP || "ask";
+if (OP !== "ask" && OP !== "tell") {
+  throw new Error(`OP must be ask or tell, got ${OP}`);
+}
 
 // Dedup log: only log each unique error body once up to LOG_ERRORS distinct messages.
 const _loggedErrors = new Map();
@@ -74,6 +100,8 @@ function buildScenario() {
 
 export const options = {
   scenarios: buildScenario(),
+  // k6 omits p(99) from the summary by default; the report needs the tail.
+  summaryTrendStats: ["avg", "min", "med", "max", "p(90)", "p(95)", "p(99)", "p(99.9)"],
   thresholds: {
     "perf_echo_latency_ms": ["p(99)<2000"],
     "perf_error_rate": ["rate<0.05"],
@@ -107,16 +135,22 @@ export function setup() {
   }
 }
 
+// The last seconds of a timed run only drain in-flight requests: a fixed 5 s, or a tenth of a
+// short run. Throughput is counted over the time before it (active_s).
+function graceSeconds() {
+  return DURATION ? Math.min(5, parseDurationSecs(DURATION) * 0.1) : 0;
+}
+
 export default function () {
   // In time-based runs: skip the last 5s to prevent in-flight requests from racing
   // the test deadline. Virtual actors are pre-warmed in setup(), so they respond
   // in normal time — we use a fixed 5s grace instead of scaling by ASK_TIMEOUT.
-  const GRACE_S = 5;
   let httpTimeout = `${ASK_TIMEOUT + 1}s`;
   if (DURATION) {
     const durSecs = parseDurationSecs(DURATION);
     const remaining = durSecs * (1 - exec.scenario.progress);
-    if (remaining <= GRACE_S) {
+    if (remaining <= graceSeconds()) {
+      sleep(0.1); // idle until the deadline, without spinning
       return;
     }
     // Clamp HTTP timeout so k6 never waits longer than remaining time.
@@ -135,23 +169,27 @@ export default function () {
     const poolIdx = ((__VU - 1) % MAX_WASM_INSTANCES) + 1;
     instance = `virtual-vu${poolIdx}`;
   } else if (LANG === "rust-embedded") {
-    instance = `perf-vu${(__VU - 1) % WARM_COUNT}`;
+    instance = `${EMBEDDED_PREFIX[ACTOR_TYPE]}${(__VU - 1) % WARM_COUNT}`;
   } else {
     instance = vuInstance();
   }
-  const url = `${serverUrl}/api/v1/actors/${appId}/${instance}:${actorType}/ask?timeout=${ASK_TIMEOUT}`;
-  const payload = JSON.stringify({ op: "echo", payload: { vu: __VU, iter: __ITER } });
+  const route = OP === "ask" ? `/ask?timeout=${ASK_TIMEOUT}` : "";
+  const url = `${serverUrl}/api/v1/actors/${appId}/${instance}:${actorType}${route}`;
+  const payload = JSON.stringify({ op: "echo", payload: { vu: __VU, iter: __ITER, work: WORK } });
 
-  const start = Date.now();
   const res = http.post(url, payload, {
     headers: authHeaders(),
-    tags: { transport: "http", lang: LANG, op: "echo" },
+    tags: { transport: "http", lang: LANG, op: OP },
     timeout: httpTimeout,
   });
-  const elapsed = Date.now() - start;
+  // k6's own timer has sub-millisecond resolution; Date.now() would round to whole ms.
+  const elapsed = res.timings.duration;
 
+  requestCounter.add(1, { transport: "http", lang: LANG, op: OP });
+  const rejected = res.status === 429;
+  rejectedRate.add(rejected);
+  if (rejected) return;
   echoLatency.add(elapsed, { transport: "http", lang: LANG });
-  requestCounter.add(1, { transport: "http", lang: LANG, op: "echo" });
 
   // For virtual actor runs: split first-activation vs steady-state latency.
   if (ACTOR_TYPE === "virtual") {
@@ -163,11 +201,20 @@ export default function () {
     }
   }
 
+  let body = null;
+  try { body = JSON.parse(res.body); } catch (_) { /* counted as an error below */ }
+  // The ask reply carries the handler time; a tell reply only acknowledges the enqueue.
+  const handlerUs = body && body.payload ? body.payload.handler_us : undefined;
+  if (typeof handlerUs === "number") {
+    computeLatency.add(handlerUs);
+    coordinationLatency.add(Math.max(0, elapsed * 1000 - handlerUs));
+  }
+
   const ok = check(res, {
     "HTTP 200":    (r) => r.status === 200,
     // The server wraps actor responses: { success: true, payload: { ok: true, ... } }
-    "success":     (r) => { try { const b = JSON.parse(r.body); return b.success === true || b.ok === true; } catch(_) { return false; } },
-    "no error":    (r) => { try { const b = JSON.parse(r.body); return !b.error && !b.error_message; } catch(_) { return false; } },
+    "success":     () => body !== null && (body.success === true || body.ok === true),
+    "no error":    () => body !== null && !body.error && !body.error_message,
   });
   errorRate.add(!ok);
 
@@ -201,7 +248,8 @@ export function handleSummary(data) {
   const maxVUs  = data.metrics["vus"]?.values?.max ?? VUS;
   const iters   = data.metrics["iterations"]?.values?.count ?? 0;
   const totalR  = data.metrics["perf_requests_total"]?.values?.count ?? 0;
-  const rps     = totalR > 0 ? (totalR / (data.state.testRunDurationMs / 1000)).toFixed(1) : "0";
+  const activeSec = Math.max(data.state.testRunDurationMs / 1000 - graceSeconds(), 1);
+  const rps     = totalR > 0 ? (totalR / activeSec).toFixed(1) : "0";
   const errPct  = ((data.metrics["perf_error_rate"]?.values?.rate ?? 0) * 100).toFixed(2);
   const failPct = ((data.metrics["http_req_failed"]?.values?.rate ?? 0) * 100).toFixed(2);
   const recvMB  = ((data.metrics["data_received"]?.values?.count ?? 0) / 1024 / 1024).toFixed(1);
@@ -213,7 +261,7 @@ export function handleSummary(data) {
   const lines = [
     "",
     `╔${HR}╗`,
-    row(`TEST: echo/http  │ LANG: ${LANG}  │ TYPE: ${ACTOR_TYPE}`),
+    row(`TEST: echo/http ${OP}  │ LANG: ${LANG}  │ TYPE: ${ACTOR_TYPE}`),
     row(`VUs: ${maxVUs}  │ duration: ${durSec}s  │ iters: ${iters}  │ RPS: ${rps}/s`),
     `╠${HR}╣`,
     row("LATENCY  (perf_echo_latency_ms — actor echo round-trip)"),
@@ -247,5 +295,28 @@ export function handleSummary(data) {
   }
 
   lines.push(`╚${HR}╝`, "");
-  return { stdout: lines.join("\n") };
+  const out = { stdout: lines.join("\n") };
+  if (RESULT_FILE) {
+    // Latencies in microseconds: echoLatency is in ms, the compute/coordination trends in µs.
+    const us = (m, scale) => !m ? null : {
+      avg: m.values.avg * scale, min: m.values.min * scale, p50: m.values.med * scale,
+      p90: m.values["p(90)"] * scale, p95: m.values["p(95)"] * scale,
+      p99: m.values["p(99)"] * scale, p999: m.values["p(99.9)"] * scale,
+      max: m.values.max * scale,
+    };
+    out[RESULT_FILE] = JSON.stringify({
+      scenario: "echo_http", lang: LANG, op: OP, actor_type: ACTOR_TYPE, vus: maxVUs,
+      calibration: CALIBRATION, work: WORK, duration_s: data.state.testRunDurationMs / 1000, started_at_epoch_s: STARTED_AT_EPOCH_S,
+      requests: totalR,
+      active_s: activeSec,
+      rps: totalR / activeSec,
+      rejected_rate: data.metrics["perf_rejected_rate"]?.values?.rate ?? 0,
+      actor_error_rate: data.metrics["perf_error_rate"]?.values?.rate ?? 0,
+      http_failed_rate: data.metrics["http_req_failed"]?.values?.rate ?? 0,
+      latency_us: us(em, 1000),
+      compute_us: us(data.metrics["perf_compute_us"], 1),
+      coordination_us: us(data.metrics["perf_coordination_us"], 1),
+    }, null, 2);
+  }
+  return out;
 }

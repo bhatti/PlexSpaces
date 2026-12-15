@@ -70,7 +70,7 @@ impl Node {
             .register_application_manager(app_manager)
             .await;
 
-        self.register_default_channel_service().await;
+        // The locator already owns the node's ChannelService and the EventBus over it.
         // Registered here so deploy_application works after build() (e.g. in tests); start()
         // finds it already registered.
         self.ensure_wasm_runtime().await?;
@@ -144,16 +144,6 @@ impl Node {
             actor_quota: self.config.actor_quota.clone(),
             supervision_limits: self.config.supervision_limits.clone(),
             scheduling_limits: self.config.scheduling_limits.clone(),
-        }
-    }
-
-    /// Actors and WASM host functions reach channels through the locator (tenant-scoped by
-    /// each caller's RequestContext); shutdown() closes them via the same lookup.
-    async fn register_default_channel_service(&self) {
-        if self.service_locator.get_channel_service().await.is_none() {
-            self.service_locator
-                .register_channel_service(Arc::new(plexspaces_channel::ChannelServiceImpl::new()))
-                .await;
         }
     }
 

@@ -291,7 +291,7 @@ func (am *ActorMessaging) Ask(to, msgType string, payload any, timeoutMs uint64)
 	if isHostError(result) {
 		return nil, &HostError{result}
 	}
-	return result, nil
+	return decodeAskReply(result), nil
 }
 func (am *ActorMessaging) SelfID() string { return hostSelfID() }
 func (am *ActorMessaging) Spawn(moduleRef, actorName, role string, args map[string]string) (string, error) {
@@ -371,12 +371,15 @@ func (h *Host) Send(to, msgType string, payload any) string {
 	return hostSend(to, msgType, marshalPayload(payload))
 }
 
+// Ask sends a request and waits for the reply, returned decoded like the Python and TypeScript
+// SDKs: a JSON object is a map[string]any (integers are int64), and a reply that is not JSON is
+// the raw string. timeoutMs is the maximum wait in milliseconds.
 func (h *Host) Ask(to, msgType string, payload any, timeoutMs uint64) (any, error) {
 	result := hostAsk(to, msgType, marshalPayload(payload), timeoutMs)
 	if isHostError(result) {
 		return nil, &HostError{result}
 	}
-	return result, nil
+	return decodeAskReply(result), nil
 }
 
 // Actor Identity
@@ -1077,11 +1080,12 @@ func wasmEncodeStringSliceJSON(ss []string) string {
 // wasmDecodeStringArrayJSON decodes a JSON array of strings (e.g. ["a","b","c"])
 // without importing encoding/json.
 func wasmDecodeStringArrayJSON(s string) ([]string, error) {
-	inner := WasmJSONBracketedContent(s, '[', ']')
-	if inner == "" {
+	array := WasmJSONBracketedContent(s, '[', ']')
+	if len(array) <= 2 {
 		return nil, nil
 	}
-	items := WasmJSONSplitArray(inner)
+	// The bracketed text includes both brackets; the split wants the elements only.
+	items := WasmJSONSplitArray(array[1 : len(array)-1])
 	result := make([]string, 0, len(items))
 	for _, item := range items {
 		item = strings.TrimSpace(item)

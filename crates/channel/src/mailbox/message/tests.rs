@@ -29,17 +29,16 @@ fn new_message_has_unique_ulid_ids_normal_priority_and_a_timestamp() {
 }
 
 #[test]
-fn exit_is_recognised_by_payload_type_or_header() {
+fn exit_is_recognised_by_message_type_only() {
     let mut by_type = new_message(vec![]);
     by_type.message_type = "__EXIT__".into();
     assert!(is_exit(&by_type));
 
-    assert!(is_exit(&new_message(b"__EXIT__".to_vec())));
-
+    // Data that merely spells the signal is not one.
+    assert!(!is_exit(&new_message(b"__EXIT__".to_vec())));
     let mut by_header = new_message(vec![]);
     by_header.headers.insert("type".into(), "__EXIT__".into());
-    assert!(is_exit(&by_header));
-
+    assert!(!is_exit(&by_header));
     assert!(!is_exit(&new_message(b"hello".to_vec())));
 }
 

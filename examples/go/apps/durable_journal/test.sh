@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../test-common.sh"
 WASM_FILE="$REPO_ROOT/target/examples/go/durable_journal/ledger_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
 HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
@@ -219,15 +221,7 @@ assert_field "history after compact" "$R" "events.0.sequence" "2"
 echo "  ✓ compaction deleted one event and kept the newest"
 
 echo "Step 7: Node metrics"
-M_CODE=$(curl -s -o /tmp/durable_journal_metrics.$$ -w "%{http_code}" --max-time 10 \
-  ${AUTH_HEADER:+-H "$AUTH_HEADER"} "http://localhost:$HTTP_PORT/api/v1/metrics" 2>/dev/null) || M_CODE="000"
-if [ "$M_CODE" != "200" ]; then
-  echo -e "${RED}FAIL [metrics]: /api/v1/metrics answered HTTP $M_CODE${NC}"
-  rm -f /tmp/durable_journal_metrics.$$
-  exit 1
-fi
-rm -f /tmp/durable_journal_metrics.$$
-echo "  ✓ metrics endpoint OK"
+assert_node_metrics localhost "$HTTP_PORT" || exit 1
 
 echo ""
 echo -e "${GREEN}Go durable journal example passed${NC}"

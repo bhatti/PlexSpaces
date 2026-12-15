@@ -24,6 +24,7 @@
 use plexspaces_proto::metrics::v1::{MetricDefinition, MetricType};
 
 const SCOPE: &[&str] = &["tenant_id", "namespace"];
+const SCOPE_OUTCOME: &[&str] = &["tenant_id", "namespace", "outcome"];
 const SCOPE_REASON: &[&str] = &["tenant_id", "namespace", "reason"];
 const SCOPE_ERROR_TYPE: &[&str] = &["tenant_id", "namespace", "error_type"];
 const CHANNEL_LABELS: &[&str] = &["tenant_id", "namespace", "operation", "backend"];
@@ -153,6 +154,7 @@ fn node_wide_metric_definitions() -> Vec<MetricDefinition> {
     defs.extend(application_shutdown_metric_definitions());
     defs.extend(application_supervisor_metric_definitions());
     defs.extend(outbox_metric_definitions());
+    defs.extend(task_metric_definitions());
     defs
 }
 
@@ -296,8 +298,26 @@ fn application_supervisor_metric_definitions() -> Vec<MetricDefinition> {
     ]
 }
 
+fn task_metric_definitions() -> Vec<MetricDefinition> {
+    vec![
+        counter("plexspaces_task_submitted_total", "Background tasks accepted by submit", SCOPE),
+        counter(
+            "plexspaces_task_completed_total",
+            "Background tasks that reached a terminal status",
+            SCOPE_OUTCOME,
+        ),
+        counter("plexspaces_task_retries_total", "Background task attempts requeued with backoff", SCOPE),
+    ]
+}
+
 fn outbox_metric_definitions() -> Vec<MetricDefinition> {
     vec![
+        counter("plexspaces_outbox_enqueued_total", "Messages stored in the node outbox", SCOPE),
+        counter(
+            "plexspaces_outbox_expedited_total",
+            "Deferred outbox messages made due by a reachability event",
+            &[],
+        ),
         counter("plexspaces_outbox_relay_delivered_total", "Outbox messages successfully delivered", SCOPE),
         counter("plexspaces_outbox_relay_errors_total", "Outbox non-backpressure delivery errors", SCOPE),
         counter(

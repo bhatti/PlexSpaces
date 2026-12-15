@@ -19,7 +19,6 @@
 //! Changing the membership: registering and unregistering nodes, heartbeats, and starting and
 //! stopping the gossip protocol.
 
-use std::sync::atomic::Ordering;
 
 use tracing::{debug, info, trace, warn, Level};
 
@@ -57,6 +56,9 @@ impl NodeRegistry {
         self.swim
             .upsert_member(Self::swim_member_of(&registration))
             .await;
+        // Registering a node again (by id) is the decision to talk to it: one that left or was
+        // dead is probe-able again, which `upsert_member` alone does not do for a known id.
+        self.swim.reactivate_member(&node_id, &registration.node_address).await;
 
         // Update cache
         self.update_cache(&node_id, registration.clone()).await;
@@ -130,8 +132,9 @@ impl NodeRegistry {
     }
 
     pub(super) async fn unregister_node_impl(&self, node_id: &str) -> RegistryResult<()> {
-        // Update SWIM - mark as left
-        self.swim.declare_dead(node_id).await;
+        // Update SWIM: the node left on purpose, so it is not probed (and not revived) as a
+        // failed one would be.
+        self.swim.leave_member(node_id).await;
 
         // Remove from cache
         self.remove_from_cache(node_id).await;
@@ -199,10 +202,28 @@ impl NodeRegistry {
     ) -> RegistryResult<()> {
         let heartbeat_timestamp = Self::now_timestamp(self.clock.as_ref());
 
-        // Update SWIM member status
-        if let Some(mut member) = self.swim.get_member(node_id).await {
-            member.record_probe_success();
-            self.swim.upsert_member(member).await;
+        // A heartbeat is first-hand proof of life and moves the SWIM member forward (through
+        // `confirm_probe_success`: `upsert_member` keeps the member it has unless the
+        // incarnation is higher). The member is what a lookup answers once the cached
+        // registration has expired, so it is what a ping reports as this node's heartbeat.
+        // A member that left on purpose stays left: a heartbeat already on the wire must not
+        // undo the unregistration. A suspect or dead one is alive again, and subscribers are
+        // woken for that change.
+        // Thin nodes are never probed and their liveness is their socket, so their heartbeats
+        // (the hot path at 100k connections) do not touch SWIM.
+        let member = if is_thin_node_id(node_id) {
+            None
+        } else {
+            self.swim.get_member(node_id).await
+        };
+        if let Some(member) = member {
+            if member.state != super::swim::NodeState::Left {
+                let was_alive = member.state == super::swim::NodeState::Alive;
+                let observed_since = member.state_changed_at;
+                if self.swim.confirm_probe_success(member, observed_since).await && !was_alive {
+                    self.swim.notify_changed();
+                }
+            }
         }
 
         {
@@ -285,7 +306,8 @@ impl NodeRegistry {
             return;
         }
 
-        if self.running.swap(true, Ordering::SeqCst) {
+        let mut slot = self.gossip_loop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|running| !running.task.is_finished()) {
             warn!("SWIM gossip protocol already running");
             return;
         }
@@ -296,10 +318,10 @@ impl NodeRegistry {
         let object_registry = self.object_registry.clone();
         let clock = self.clock.clone();
         let service_locator = self.service_locator.clone();
-        let running = self.running.clone();
         let config = self.config.swim_config.clone();
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             Self::run_swim_loop(
                 swim,
                 cache,
@@ -307,17 +329,39 @@ impl NodeRegistry {
                 object_registry,
                 clock,
                 service_locator,
-                running,
+                shutdown_rx,
                 config,
             )
             .await;
         });
+        self.swim.start();
+        *slot = Some(super::registry::GossipLoop { shutdown, task });
     }
 
-    pub(super) fn stop_gossip_protocol_impl(&self) {
-        if self.running.swap(false, Ordering::SeqCst) {
+    /// Stops the probe loop and waits for its task to end. A round in flight stops starting
+    /// probes and finishes the ones running (each is bounded by the probe timeouts and one
+    /// registry write); a task that has not ended after four probe timeouts is aborted. A
+    /// second concurrent stop returns at once, and a probe started by a connect to a seed node
+    /// (`kickoff_seed_reconcile_ping_background`) is not part of the loop.
+    pub(super) async fn stop_gossip_protocol_impl(&self) {
+        let task = {
+            // The slot stays locked until the running flag is cleared, so a start that follows
+            // cannot have its flag cleared by this stop. The lock is not held while waiting.
+            let mut slot =
+                self.gossip_loop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(running) = slot.take() else {
+                return;
+            };
             info!("Stopping SWIM gossip protocol");
+            running.shutdown.send_replace(true);
             self.swim.stop();
+            running.task
+        };
+        let limit = self.config.swim_config.probe_timeout * 4;
+        let abort = task.abort_handle();
+        if tokio::time::timeout(limit, task).await.is_err() {
+            warn!(?limit, "SWIM probe loop did not end in time; aborting it");
+            abort.abort();
         }
     }
 }

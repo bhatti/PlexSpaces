@@ -143,7 +143,7 @@ async fn a_ping_is_answered_with_a_pong_on_the_callers_correlation_id() {
     let actor = registered_actor("pinged", Box::new(RecordingBehavior { handled: handled_tx }), &registry).await;
     let mut pinged = start_registered(actor, registry).await;
 
-    let pong = pinged.ask(typed_message("__PING__", b"")).await;
+    let pong = pinged.ask_framework(typed_message("__PING__", b"")).await;
 
     assert_eq!(pong.message_type, "__PONG__");
     assert_eq!(pong.headers.get("type").map(String::as_str), Some("__PONG__"));

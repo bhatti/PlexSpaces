@@ -21,6 +21,8 @@ export {
   getActorDefinition,
 } from "./decorators.js";
 export { Host, ProcessGroups, TupleSpace, Channel, Outbox, host, pgFirst, pgFirstOrThrow, ServiceHttpClient, EventLog, ActorRef, getActorRef, RegistryObjectType } from "./host.js";
+export { Tasks, TaskStatus } from "./tasks.js";
+export type { SubmitOptions, TaskImports, TaskRecord, TaskResult } from "./tasks.js";
 export { Durability } from "./durability.js";
 export type { ActorEvent, DurabilityImports, JournalEvent, JournalReadResponse } from "./durability.js";
 export type { ChannelMessage, DiscoverOptions, DiscoverPage, ObjectRegistration } from "./host.js";

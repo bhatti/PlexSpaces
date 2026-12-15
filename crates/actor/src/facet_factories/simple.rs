@@ -19,9 +19,11 @@
 //! Factories for facets that need no injected service.
 
 use async_trait::async_trait;
+use std::sync::Arc;
 use plexspaces_facet::{Facet, FacetError, FacetFactory, FacetMetadata};
 use serde_json::Value;
 
+use crate::ServiceLocator;
 use super::config::{config_priority, default_metadata};
 
 /// Factory for creating KeyValueFacet instances
@@ -54,8 +56,17 @@ impl FacetFactory for KeyValueFacetFactory {
 /// Factory for creating EventEmitterFacet instances
 ///
 /// ## Purpose
-/// Creates EventEmitterFacet instances. EventEmitterFacet is simple and has no dependencies.
-pub struct EventEmitterFacetFactory;
+/// Creates EventEmitterFacet instances that publish through the node's event bus.
+pub struct EventEmitterFacetFactory {
+    service_locator: Arc<dyn ServiceLocator>,
+}
+
+impl EventEmitterFacetFactory {
+    /// Creates the factory over the node's locator.
+    pub fn new(service_locator: Arc<dyn ServiceLocator>) -> Self {
+        Self { service_locator }
+    }
+}
 
 #[async_trait]
 impl FacetFactory for EventEmitterFacetFactory {
@@ -63,8 +74,9 @@ impl FacetFactory for EventEmitterFacetFactory {
         use plexspaces_facet::{EventEmitterFacet, EVENT_EMITTER_FACET_DEFAULT_PRIORITY};
 
         let priority = config_priority(&config, EVENT_EMITTER_FACET_DEFAULT_PRIORITY);
+        let bus = self.service_locator.event_bus();
 
-        Ok(Box::new(EventEmitterFacet::new(config, priority)))
+        Ok(Box::new(EventEmitterFacet::new(config, priority, bus)))
     }
 
     fn metadata(&self) -> FacetMetadata {

@@ -145,6 +145,15 @@ pub struct RuntimeConfigYaml {
     /// Per-scope limits on pools; unset means the defaults
     #[serde(default)]
     pub pool_quota: Option<PoolQuotaYaml>,
+    /// The node outbox; unset means disabled
+    #[serde(default)]
+    pub outbox: Option<OutboxYaml>,
+    /// Background task queues, drained by the workers of the named pool templates
+    #[serde(default)]
+    pub tasks: Vec<TaskQueueYaml>,
+    /// Per-scope limits on task queues; unset means the defaults
+    #[serde(default)]
+    pub task_quota: Option<TaskQuotaYaml>,
     /// Where the SECRETS facet reads from and who may read what; unset means the node has none
     #[serde(default)]
     pub secrets: Option<SecretsYaml>,
@@ -195,6 +204,53 @@ pub struct PoolQuotaYaml {
     pub max_pools: u32,
     #[serde(default)]
     pub max_workers: u32,
+}
+
+/// `runtime.outbox`: durable store-and-forward to other nodes. Zero or unset values take the
+/// defaults of `OutboxRuntimeConfig`; AIMD concurrency and the retry policy use their defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxYaml {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub idle_ceiling_ms: u64,
+    #[serde(default)]
+    pub batch_size: u32,
+    #[serde(default)]
+    pub max_destinations: u32,
+}
+
+/// One `runtime.tasks` queue. Zero or unset values take the defaults of `TaskQueueConfig`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQueueYaml {
+    pub name: String,
+    pub pool_name: String,
+    #[serde(default)]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub durable: bool,
+    #[serde(default)]
+    pub result_ttl_seconds: u64,
+    /// Longest a task may run (the queue's claim lease)
+    #[serde(default)]
+    pub visibility_timeout_seconds: u32,
+    /// Attempts per task, including the first; 0 or 1 means no retry
+    #[serde(default)]
+    pub max_attempts: u32,
+}
+
+/// `runtime.task_quota`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQuotaYaml {
+    #[serde(default)]
+    pub max_queues: u32,
+    #[serde(default)]
+    pub max_pending: u32,
 }
 
 /// `runtime.secrets`: exactly one of `env` and `directory`, plus the grants
@@ -299,6 +355,9 @@ pub struct ServiceLinkConfigYaml {
     /// Tenants whose applications may use the link; empty allows every tenant.
     #[serde(default)]
     pub allowed_tenants: Vec<String>,
+    /// Start without the credential variable set; calls on the link fail until it is.
+    #[serde(default)]
+    pub optional_credential: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -411,6 +470,9 @@ pub struct SecurityConfigYaml {
     /// Proxies (IPs or CIDRs) whose `X-Forwarded-For` the failed-auth limiter trusts.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// `host:port` addresses an API-deployed application may list in its `seed_nodes`.
+    #[serde(default)]
+    pub application_seed_node_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]

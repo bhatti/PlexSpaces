@@ -21,7 +21,7 @@ use super::api_token_repository::ApiTokenRepositoryError;
 use super::repository::UserRepositoryError;
 use super::service::{build_page_response, page_bounds, UserServiceImpl};
 use super::tenant_scope::resolve_tenant_filter;
-use super::token_request::validate_token_request;
+use super::token_request::{grant_token_roles, roles_make_admin, validate_roles, validate_token_request};
 
 fn token_error_status(error: ApiTokenRepositoryError) -> Status {
     match error {
@@ -71,6 +71,11 @@ fn token_namespaces(
     };
     cap_requested_namespaces(&minter, ctx.tenant_id(), None, &req.namespaces)
         .map_err(|e| Status::permission_denied(e.to_string()))
+}
+
+/// The roles of the verified caller, from the comma-joined header the auth layer stamped.
+fn caller_roles(header: Option<&str>) -> Vec<String> {
+    header.map(|h| h.split(',').filter(|r| !r.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
 }
 
 /// Most roles, and most groups, one user may hold.
@@ -409,6 +414,11 @@ impl UserService for UserServiceImpl {
     ) -> Result<Response<CreateApiTokenResponse>, Status> {
         let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
         let user_id = caller_user_id(&ctx)?;
+        let request_metadata_roles = request
+            .metadata()
+            .get(plexspaces_common::ROLES_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
 
         let req = request.into_inner();
 
@@ -416,7 +426,14 @@ impl UserService for UserServiceImpl {
         // lifetime, and a negative or out-of-range value is refused, never wrapped.
         let checked = validate_token_request(&req.name, &req.scopes, req.ttl.as_ref().map(|d| d.seconds))
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        validate_roles(&req.roles).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let namespaces = token_namespaces(&ctx, &req)?;
+        let roles = grant_token_roles(
+            &req.roles,
+            &caller_roles(request_metadata_roles.as_deref()),
+            ctx.is_admin(),
+        )
+        .map_err(|e| Status::permission_denied(e.to_string()))?;
         let expires_at = chrono::Utc::now().timestamp().checked_add(checked.ttl_secs);
 
         let token_id = ulid::Ulid::new().to_string();
@@ -429,7 +446,8 @@ impl UserService for UserServiceImpl {
             scopes: checked.scopes,
             namespaces,
             expires_at: expires_at.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
-            is_admin: ctx.is_admin(),
+            is_admin: roles_make_admin(&roles),
+            roles,
             ..Default::default()
         };
         let token = self

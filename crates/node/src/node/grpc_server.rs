@@ -121,6 +121,7 @@ impl Node {
         use plexspaces_services::application_service::ApplicationDeployServiceImpl;
         use plexspaces_proto::keyvalue::v1::key_value_service_server::KeyValueServiceServer;
         use plexspaces_proto::pool::v1::pool_service_server::PoolServiceServer;
+        use plexspaces_proto::tasks::v1::task_service_server::TaskServiceServer;
         use plexspaces_proto::scheduling::v1::scheduling_service_server::SchedulingServiceServer;
         use plexspaces_proto::wasm::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
         use plexspaces_services::actor_service::ActorServiceWrapper;
@@ -133,6 +134,7 @@ impl Node {
         let builder = add_service!(builder, c, TupleSpaceServiceServer::new(workload.tuplespace));
         let builder = add_service!(builder, c, KeyValueServiceServer::new(workload.keyvalue));
         let builder = add_service!(builder, c, PoolServiceServer::new(workload.pools));
+        let builder = add_service!(builder, c, TaskServiceServer::new(workload.tasks));
         let builder = add_service!(builder, c, SchedulingServiceServer::new(workload.scheduling));
         let builder = add_service!(builder, c, WasmRuntimeServiceServer::new(workload.wasm_runtime));
         let builder = add_service!(

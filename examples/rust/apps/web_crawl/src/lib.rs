@@ -175,6 +175,7 @@ fn build_tuple(fields: Vec<TupleField>) -> Tuple {
 
 fn ts_write_4(f0: &str, f1: &str, f2: &str, f3: &str) {
     let req = WriteRequest {
+        request_id: String::new(),
         tuples: vec![build_tuple(vec![
             proto_string(f0),
             proto_string(f1),
@@ -188,6 +189,7 @@ fn ts_write_4(f0: &str, f1: &str, f2: &str, f3: &str) {
 
 fn ts_take_pending() -> Option<(String, String)> {
     let req = ReadRequest {
+        request_id: String::new(),
         template: Some(build_tuple(vec![
             proto_string("url_queue"),
             proto_wildcard(),
@@ -219,6 +221,7 @@ fn ts_take_pending() -> Option<(String, String)> {
 
 fn ts_read_any(url: &str) -> bool {
     let req = ReadRequest {
+        request_id: String::new(),
         template: Some(build_tuple(vec![
             proto_string("url_queue"),
             proto_string(url),
@@ -427,6 +430,7 @@ fn handle_benchmark(payload: &[u8]) -> Vec<u8> {
 
         // ── ScatterGather parallel dispatch ──
         let sg_req = CreateShardGroupRequest {
+            request_id: String::new(),
             config: Some(DataParallelConfig {
                 group_id: group_id.clone(),
                 shard_count: num_workers as u32,

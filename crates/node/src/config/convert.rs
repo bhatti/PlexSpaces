@@ -158,6 +158,34 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
             max_workers: quota.max_workers,
         }),
         secrets: yaml.secrets.map(convert_secrets).transpose()?,
+        outbox: yaml.outbox.map(|outbox| plexspaces_proto::node::v1::OutboxRuntimeConfig {
+            enabled: outbox.enabled,
+            poll_interval_ms: outbox.poll_interval_ms,
+            idle_ceiling_ms: outbox.idle_ceiling_ms,
+            batch_size: outbox.batch_size,
+            max_destinations: outbox.max_destinations,
+            ..Default::default()
+        }),
+        tasks: yaml
+            .tasks
+            .into_iter()
+            .map(|queue| plexspaces_proto::node::v1::TaskQueueConfig {
+                name: queue.name,
+                pool_name: queue.pool_name,
+                max_concurrency: queue.max_concurrency,
+                durable: queue.durable,
+                result_ttl_seconds: queue.result_ttl_seconds,
+                visibility_timeout_seconds: queue.visibility_timeout_seconds,
+                retry_policy: Some(plexspaces_proto::common::v1::RetryPolicy {
+                    max_attempts: queue.max_attempts,
+                    ..Default::default()
+                }),
+            })
+            .collect(),
+        task_quota: yaml.task_quota.map(|quota| plexspaces_proto::node::v1::TaskQuotaConfig {
+            max_queues: quota.max_queues,
+            max_pending: quota.max_pending,
+        }),
         channel_provider: parse_channel_provider("channel_provider", &yaml.channel_provider)?,
         mailbox_provider: parse_channel_provider("mailbox_provider", &yaml.mailbox_provider)?,
         framework_info: None,       // Set at runtime
@@ -427,6 +455,7 @@ fn convert_service_link_config(yaml: ServiceLinkConfigYaml) -> Result<ServiceLin
         bearer_token_env_var: yaml.bearer_token_env_var,
         policy_template: yaml.policy_template,
         allowed_tenants: yaml.allowed_tenants,
+        optional_credential: yaml.optional_credential,
     })
 }
 
@@ -447,6 +476,7 @@ fn convert_security_config(yaml: SecurityConfigYaml) -> Result<SecurityConfig, S
         allow_insecure_node_transport: yaml.allow_insecure_node_transport,
         allow_unauthenticated_public_bind: yaml.allow_unauthenticated_public_bind,
         trusted_proxies: yaml.trusted_proxies,
+        application_seed_node_allowlist: yaml.application_seed_node_allowlist,
     })
 }
 
@@ -791,6 +821,9 @@ mod tests {
                 workflow_runner: None,
                 pools: vec![],
                 pool_quota: None,
+                outbox: None,
+                tasks: vec![],
+                task_quota: None,
                 secrets: None,
                 channel_provider: None,
                 mailbox_provider: None,
@@ -808,6 +841,7 @@ mod tests {
                     bearer_token_env_var: None,
                     policy_template: None,
                     allowed_tenants: vec!["acme".to_string()],
+                    optional_credential: false,
                 }],
             },
             system_applications: vec![],
@@ -869,6 +903,7 @@ mod tests {
             bearer_token_env_var: None,
             policy_template: None,
             allowed_tenants: vec![],
+            optional_credential: false,
         };
 
         assert!(convert_service_link_config(link("https://api.example.com/v1")).is_ok());
@@ -978,6 +1013,13 @@ mod tests {
         assert!(none.trusted_proxies.is_empty());
         let some = security_of("    trusted_proxies: ['10.0.0.0/8', '192.0.2.7']\n");
         assert_eq!(some.trusted_proxies, vec!["10.0.0.0/8", "192.0.2.7"]);
+    }
+
+    #[test]
+    fn security_yaml_maps_the_seed_node_allowlist_and_defaults_it_empty() {
+        assert!(security_of("    disable_auth: true\n").application_seed_node_allowlist.is_empty());
+        let some = security_of("    application_seed_node_allowlist: ['localhost:8091']\n");
+        assert_eq!(some.application_seed_node_allowlist, vec!["localhost:8091"]);
     }
 
     /// Converts a `runtime.security` block (indented by 4 spaces) to its proto.
@@ -1361,6 +1403,9 @@ mod tests {
                 workflow_runner: None,
                 pools: vec![],
                 pool_quota: None,
+                outbox: None,
+                tasks: vec![],
+                task_quota: None,
                 secrets: None,
                 channel_provider: None,
                 mailbox_provider: None,
@@ -1378,6 +1423,7 @@ mod tests {
                     bearer_token_env_var: None,
                     policy_template: None,
                     allowed_tenants: vec![],
+                    optional_credential: false,
                 }],
             },
             system_applications: vec![],
@@ -1661,6 +1707,26 @@ mod tests {
         assert_eq!(pool.checkout_timeout.as_ref().unwrap().seconds, 5);
         assert_eq!(runtime.pool_quota.unwrap().max_pools, 3);
         assert!(runtime_of("").unwrap().pools.is_empty());
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_outbox_and_task_queues() {
+        let runtime = runtime_of(
+            "  outbox:\n    enabled: true\n    max_destinations: 7\n    poll_interval_ms: 250\n\
+             \x20 tasks:\n    - name: jobs\n      pool_name: workers\n      durable: true\n\
+             \x20     max_attempts: 4\n      visibility_timeout_seconds: 120\n\
+             \x20 task_quota:\n    max_pending: 50\n",
+        )
+        .unwrap();
+        let outbox = runtime.outbox.unwrap();
+        assert_eq!((outbox.enabled, outbox.max_destinations, outbox.poll_interval_ms), (true, 7, 250));
+        let queue = &runtime.tasks[0];
+        assert_eq!((queue.name.as_str(), queue.pool_name.as_str(), queue.durable), ("jobs", "workers", true));
+        assert_eq!(queue.retry_policy.as_ref().unwrap().max_attempts, 4);
+        assert_eq!(queue.visibility_timeout_seconds, 120);
+        assert_eq!(runtime.task_quota.unwrap().max_pending, 50);
+        let none = runtime_of("").unwrap();
+        assert!(none.outbox.is_none() && none.tasks.is_empty() && none.task_quota.is_none());
     }
 
     #[test]

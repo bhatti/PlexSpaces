@@ -107,6 +107,23 @@ pub enum ActorRegistryError {
 }
 
 impl ActorRegistryError {
+    /// Whether a retry later can succeed: congestion, an unreachable node or a stopped or
+    /// restarting actor. Denials, unknown targets and invalid requests stay failed however long
+    /// they wait, so store-and-forward callers return them instead of queueing.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::MailboxFull { .. }
+                | Self::TooManyAsksInFlight
+                | Self::RemoteNodeUnavailable
+                | Self::ActorStopped
+                | Self::Timeout
+                | Self::DependencyUnavailable(_)
+                | Self::LookupFailed(_)
+                | Self::SendFailed(_)
+        )
+    }
+
     /// The reference-level error for a failed registry send or ask.
     ///
     /// A not-found id that does not parse falls back to a placeholder id and finally to

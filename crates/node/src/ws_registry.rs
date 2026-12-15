@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use plexspaces_common::reachability::ReachabilitySink;
+use plexspaces_proto::events::v1::NodeReachableSource;
 use plexspaces_proto::node::v1::NodeRole;
 use tokio::sync::mpsc;
 
@@ -195,6 +197,9 @@ pub struct WsRegistry {
     sessions: DashMap<String, WsSession>,
     limits: SessionLimits,
     admitted: std::sync::Mutex<Admitted>,
+    /// Tells the event bus when a node connects or is lost. Set once at node start; a registry
+    /// without one (most tests) publishes nothing.
+    reachability: std::sync::OnceLock<ReachabilitySink>,
 }
 
 /// Default for `NodeConfig.max_thin_sessions_per_tenant` (0 selects it).
@@ -384,7 +389,13 @@ impl WsRegistry {
             sessions: DashMap::new(),
             limits,
             admitted: std::sync::Mutex::default(),
+            reachability: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Publish node (un)reachability through `sink` from now on. Only the first call takes effect.
+    pub fn set_reachability(&self, sink: ReachabilitySink) {
+        let _ = self.reachability.set(sink);
     }
 
     fn admitted_state(&self) -> std::sync::MutexGuard<'_, Admitted> {
@@ -466,10 +477,19 @@ impl WsRegistry {
         match removed {
             Some((_, session)) => {
                 let successor = session.lifecycle.successor_state().take();
+                let replaced = successor.is_some();
                 if let Some(successor) = successor {
                     self.transfer_slot(&session.lifecycle.slot, &successor);
                 }
                 session.lifecycle.removed.notify_waiters();
+                // A replaced session is not a lost node: its successor registers right after.
+                // This is also the one place the stale-session reaper's sessions end up, since
+                // the reaper only signals them.
+                if !replaced {
+                    if let Some(sink) = self.reachability.get() {
+                        sink.unreachable(node_id);
+                    }
+                }
                 true
             }
             None => false,
@@ -489,6 +509,10 @@ impl WsRegistry {
                         return Registration::DoesNotFitCaps(refusal);
                     }
                     slot.insert(session);
+                    // After the insert is visible, so a woken relay finds the route.
+                    if let Some(sink) = self.reachability.get() {
+                        sink.reachable(&node_id, NodeReachableSource::NodeReachableSourceWebsocketConnect);
+                    }
                     return Registration::Registered;
                 }
                 Entry::Occupied(held) => {
@@ -1350,5 +1374,91 @@ mod tests {
         }
 
         assert_eq!(registry.session_count().await, 8);
+    }
+
+    /// A registry whose reachability events can be read back from a real bus.
+    async fn registry_with_bus() -> (
+        Arc<WsRegistry>,
+        futures::stream::BoxStream<'static, plexspaces_proto::events::v1::NodeReachableEvent>,
+        futures::stream::BoxStream<'static, plexspaces_proto::events::v1::NodeUnreachableEvent>,
+    ) {
+        let bus = Arc::new(plexspaces_common::event_bus::EventBus::new(Arc::new(
+            plexspaces_channel::ChannelServiceImpl::new(),
+        )));
+        let reachable = bus.subscribe_system().await.unwrap();
+        let unreachable = bus.subscribe_system().await.unwrap();
+        let registry = Arc::new(WsRegistry::new());
+        registry.set_reachability(ReachabilitySink::spawn(bus));
+        (registry, reachable, unreachable)
+    }
+
+    #[tokio::test]
+    async fn a_connect_publishes_one_reachable_event_with_the_node_and_source() {
+        use futures::StreamExt;
+        let (registry, mut reachable, _unreachable) = registry_with_bus().await;
+        let (session, _rx) = make_session("node-r", NodeRole::NodeRoleThin);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
+
+        let event = reachable.next().await.unwrap();
+        assert_eq!(event.node_id, "node-r");
+        assert_eq!(event.source, NodeReachableSource::NodeReachableSourceWebsocketConnect as i32);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connect_publishes_nothing() {
+        use futures::StreamExt;
+        let (registry, mut reachable, _unreachable) = registry_with_bus().await;
+        let (held, _rx1) = make_session("node-h", NodeRole::NodeRoleThin);
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registered);
+        let (mut intruder, _rx2) = make_session("node-h", NodeRole::NodeRoleThin);
+        intruder.session_id = "intruder".into();
+        assert_eq!(registry.register_or_replace(intruder, Duration::ZERO).await, IdHeld);
+        let (other, _rx3) = make_session("node-next", NodeRole::NodeRoleThin);
+        assert_eq!(registry.register_or_replace(other, Duration::ZERO).await, Registered);
+
+        assert_eq!(reachable.next().await.unwrap().node_id, "node-h");
+        assert_eq!(reachable.next().await.unwrap().node_id, "node-next", "the refused one published nothing");
+    }
+
+    #[tokio::test]
+    async fn unregistering_publishes_unreachable_and_a_replaced_session_does_not() {
+        use futures::StreamExt;
+        let (registry, mut reachable, mut unreachable) = registry_with_bus().await;
+        let permit = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (old, _rx_old) = owned_session(&permit, "node-u", "old");
+        let mut old_end = old.lifecycle.subscribe();
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
+        let (new, _rx_new) = owned_session(&permit, "node-u", "new");
+        let old_handler = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                old_end.wait_for(|end| end.is_some()).await.unwrap();
+                assert!(registry.unregister("node-u", "old").await);
+            })
+        };
+        assert_eq!(registry.register_or_replace(new, Duration::from_secs(5)).await, Registered);
+        old_handler.await.unwrap();
+
+        assert!(registry.unregister("node-u", "new").await);
+        let (sentinel, _rx_s) = make_session("sentinel", NodeRole::NodeRoleThin);
+        assert_eq!(registry.register_or_replace(sentinel, Duration::ZERO).await, Registered);
+        assert!(registry.unregister("sentinel", "session-of-sentinel").await);
+
+        assert_eq!(reachable.next().await.unwrap().node_id, "node-u");
+        assert_eq!(reachable.next().await.unwrap().node_id, "node-u", "the replacement connected");
+        assert_eq!(unreachable.next().await.unwrap().node_id, "node-u", "only the final removal");
+        assert_eq!(
+            unreachable.next().await.unwrap().node_id,
+            "sentinel",
+            "the replaced session published no unreachable event"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registry_with_no_bus_does_not_panic() {
+        let registry = WsRegistry::new();
+        let (session, _rx) = make_session("quiet", NodeRole::NodeRoleThin);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
+        assert!(registry.unregister("quiet", "session-of-quiet").await);
     }
 }

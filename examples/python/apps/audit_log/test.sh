@@ -76,6 +76,8 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 # curl -s -X DELETE "http://localhost:$HTTP_PORT/api/v1/applications/$APP_ID" 2>/dev/null || true
 # sleep 1
 
+rm -f "$APP_ZIP"
+zip -j "$APP_ZIP" "$WASM_FILE" >/dev/null
 _deployed=0
 for _attempt in 1 2 3; do
   DEPLOY_OUT=$(curl -s -w "\n%{http_code}" -X POST "http://localhost:$HTTP_PORT/api/v1/applications/deploy" \
@@ -84,7 +86,6 @@ for _attempt in 1 2 3; do
     -F "name=$APP_ID" \
     -F "version=1.0.0" \
     -F "behavior_kind=GenEvent" \
-    (cd "$(dirname "$WASM_FILE")" && zip -j "$APP_ZIP" "$WASM_FILE" 2>/dev/null) || zip -j "$APP_ZIP" "$WASM_FILE"
     -F "app_file=@$APP_ZIP" 2>&1) || true
   HTTP_CODE=$(echo "$DEPLOY_OUT" | tail -n1)
   RESPONSE=$(echo "$DEPLOY_OUT" | sed '$d')

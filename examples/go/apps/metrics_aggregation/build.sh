@@ -36,6 +36,9 @@ for candidate in \
 done
 if [ -z "$ADAPTER" ]; then echo "ERROR: WASI adapter not found."; exit 1; fi
 
+# Write the WASM state snapshot code (a WASM instance is replaced after every message,
+# so an actor keeps its fields only through MarshalStateWASM/UnmarshalStateWASM).
+go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile
 HOME="$BUILD_HOME" tinygo build -target=wasi -o metrics_aggregation_actor_core.wasm .
 wasm-tools component embed "$WIT_DIR" -w actor-world metrics_aggregation_actor_core.wasm -o metrics_aggregation_actor_embedded.wasm
 wasm-tools component new metrics_aggregation_actor_embedded.wasm --adapt "wasi_snapshot_preview1=$ADAPTER" -o "$OUTPUT_WASM"

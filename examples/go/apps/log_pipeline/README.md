@@ -58,10 +58,10 @@ Sources (syslog, app_json, security, infra)
 The test script runs three benchmark suites:
 
 ### Strong Scaling
-Fixed 10K events, vary worker count [2, 4, 8, 16]. Measures speedup and parallel efficiency.
+Fixed 100K events, vary shard count [4, 8, 16]. Measures speedup and parallel efficiency.
 
 ### Weak Scaling
-5K events per shard, grow total with shard count. Efficiency should stay ~100%.
+10K events per shard, grow total with shard count. Efficiency should stay ~100%.
 
 ### Pipeline Depth
 Vary function chain length [1..5] with fixed workers. Measures throughput impact of pipeline complexity.

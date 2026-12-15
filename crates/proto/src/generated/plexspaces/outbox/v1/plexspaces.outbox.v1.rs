@@ -77,7 +77,9 @@ pub struct OutboxConfig {
     /// Underlying channel configuration for durable message storage.
     #[prost(message, optional, tag="3")]
     pub storage_channel: ::core::option::Option<super::super::channel::v1::ChannelConfig>,
-    /// How often the relay polls for pending messages (milliseconds, default 50).
+    /// Floor of the relay's pause between cycles that found work (milliseconds, default 50). An idle
+    /// relay waits for a wake and backs off adaptively up to its idle ceiling; it does not poll at
+    /// this rate.
     #[prost(uint64, tag="4")]
     pub relay_interval_ms: u64,
     /// Maximum messages dequeued per relay cycle (default 100).
@@ -137,6 +139,22 @@ pub struct DispatcherStatus {
     pub current_concurrency_limit: u32,
     #[prost(double, tag="8")]
     pub success_rate: f64,
+}
+/// Status of the node outbox relay for one scope (for monitoring and the dashboard).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OutboxStatus {
+    /// Messages durably enqueued and not yet delivered or dead-lettered.
+    #[prost(uint64, tag="1")]
+    pub pending_count: u64,
+    /// Messages currently claimed by a relay.
+    #[prost(uint64, tag="2")]
+    pub in_flight_count: u64,
+    /// Destination relay pumps alive on this node (node-wide, not per scope).
+    #[prost(uint32, tag="3")]
+    pub active_destinations: u32,
+    /// Messages moved to the dead-letter state.
+    #[prost(uint64, tag="4")]
+    pub dead_letter_count: u64,
 }
 /// Concurrency limiting strategy for the outbox relay.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -260,6 +278,48 @@ impl HashStrategy {
         match value {
             "HASH_STRATEGY_MODULO" => Some(Self::HashStrategyModulo),
             "HASH_STRATEGY_CONSISTENT" => Some(Self::HashStrategyConsistent),
+            _ => None,
+        }
+    }
+}
+/// Error codes of the node outbox service.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OutboxServiceErrorCode {
+    OutboxServiceErrorCodeUnspecified = 0,
+    /// runtime.outbox is not enabled on this node.
+    OutboxServiceErrorCodeDisabled = 1,
+    /// The destination node id is empty or not addressable.
+    OutboxServiceErrorCodeUnknownDestination = 2,
+    OutboxServiceErrorCodePayloadTooLarge = 3,
+    /// The request scope (tenant/namespace) is missing or invalid.
+    OutboxServiceErrorCodeScopeInvalid = 4,
+    OutboxServiceErrorCodeBackend = 5,
+}
+impl OutboxServiceErrorCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::OutboxServiceErrorCodeUnspecified => "OUTBOX_SERVICE_ERROR_CODE_UNSPECIFIED",
+            Self::OutboxServiceErrorCodeDisabled => "OUTBOX_SERVICE_ERROR_CODE_DISABLED",
+            Self::OutboxServiceErrorCodeUnknownDestination => "OUTBOX_SERVICE_ERROR_CODE_UNKNOWN_DESTINATION",
+            Self::OutboxServiceErrorCodePayloadTooLarge => "OUTBOX_SERVICE_ERROR_CODE_PAYLOAD_TOO_LARGE",
+            Self::OutboxServiceErrorCodeScopeInvalid => "OUTBOX_SERVICE_ERROR_CODE_SCOPE_INVALID",
+            Self::OutboxServiceErrorCodeBackend => "OUTBOX_SERVICE_ERROR_CODE_BACKEND",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OUTBOX_SERVICE_ERROR_CODE_UNSPECIFIED" => Some(Self::OutboxServiceErrorCodeUnspecified),
+            "OUTBOX_SERVICE_ERROR_CODE_DISABLED" => Some(Self::OutboxServiceErrorCodeDisabled),
+            "OUTBOX_SERVICE_ERROR_CODE_UNKNOWN_DESTINATION" => Some(Self::OutboxServiceErrorCodeUnknownDestination),
+            "OUTBOX_SERVICE_ERROR_CODE_PAYLOAD_TOO_LARGE" => Some(Self::OutboxServiceErrorCodePayloadTooLarge),
+            "OUTBOX_SERVICE_ERROR_CODE_SCOPE_INVALID" => Some(Self::OutboxServiceErrorCodeScopeInvalid),
+            "OUTBOX_SERVICE_ERROR_CODE_BACKEND" => Some(Self::OutboxServiceErrorCodeBackend),
             _ => None,
         }
     }

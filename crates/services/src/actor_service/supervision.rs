@@ -360,6 +360,29 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
         Ok(())
     }
 
+    async fn notify_actor_down(
+        &self,
+        ctx: &RequestContext,
+        supervisor_id: &str,
+        actor_id: &str,
+        reason: &str,
+        monitor_ref: &str,
+        is_link_signal: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let request = ActorDownNotification {
+            actor_id: actor_id.to_string(),
+            supervisor_id: supervisor_id.to_string(),
+            reason: reason.to_string(),
+            monitor_ref: monitor_ref.to_string(),
+            is_link_signal,
+        };
+        self.remote_call(ctx, supervisor_id, "notify_actor_down", request, |mut client, req| async move {
+            client.notify_actor_down(req).await
+        })
+        .await?;
+        Ok(())
+    }
+
     async fn purge_shard_groups_for_namespace(
         &self,
         ctx: &RequestContext,

@@ -254,7 +254,7 @@ def get_prometheus_for_window(snap_dir, label=None, t_start_str=None, t_end_str=
                 elif n == 'plexspaces_ws_thin_node_unregistered_total':
                     ws_unregistered_vals.append(v)
     # actor_spawn_total is cumulative since server start — store max across window snaps.
-    # The label in analyze.sh makes clear this is a server-lifetime counter.
+    # The label in report.py makes clear this is a server-lifetime counter.
     if spawn_total_vals:
         result['actor_spawn_total'] = max(spawn_total_vals)
     # Derive peak concurrent thin nodes: max(registered - unregistered) is not directly

@@ -272,8 +272,8 @@ mod tests {
         namespace: &str,
     ) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
         sqlx::query(
-            "INSERT INTO channel_messages (tenant_id, namespace, channel_name, id, payload, \
-             timestamp, created_at) VALUES (?, ?, 'q', 'm1', x'00', 0, 0)",
+            "INSERT INTO channel_messages (tenant_id, namespace, channel_name, id, message, \
+             created_at) VALUES (?, ?, 'q', 'm1', x'00', 0)",
         )
         .bind(tenant)
         .bind(namespace)

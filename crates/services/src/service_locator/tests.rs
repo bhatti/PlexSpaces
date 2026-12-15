@@ -287,7 +287,7 @@ use super::ServiceLocatorImpl;
             Ok(())
         }
         fn start_gossip_protocol(&self) {}
-        fn stop_gossip_protocol(&self) {}
+        async fn stop_gossip_protocol(&self) {}
         fn is_gossip_running(&self) -> bool {
             false
         }

@@ -432,6 +432,47 @@ func WasmJSONExtractInt(obj, key string) int {
 	return int(WasmJSONExtractInt64(obj, key))
 }
 
+// WasmJSONExtractBool returns the bool value for "key":true|false in obj; false when absent.
+func WasmJSONExtractBool(obj, key string) bool {
+	pos := wasmFindValueAt(obj, key)
+	return pos >= 0 && strings.HasPrefix(obj[pos:], "true")
+}
+
+// WasmJSONExtractFloat64 returns the number for "key":N in obj; 0 when absent or not a number.
+func WasmJSONExtractFloat64(obj, key string) float64 {
+	pos := wasmFindValueAt(obj, key)
+	if pos < 0 {
+		return 0
+	}
+	end := pos
+	for end < len(obj) && strings.IndexByte("+-0123456789.eE", obj[end]) >= 0 {
+		end++
+	}
+	value, err := strconv.ParseFloat(obj[pos:end], 64)
+	if err != nil {
+		return 0
+	}
+	return value
+}
+
+// WasmJSONExtractStringArray returns the string elements of the array at "key" in obj. An
+// absent, empty or non-array value gives an empty slice, never nil, so a restored field behaves
+// like a freshly constructed one.
+func WasmJSONExtractStringArray(obj, key string) []string {
+	result := []string{}
+	array := WasmJSONFindArray(obj, key)
+	if len(array) <= 2 {
+		return result
+	}
+	for _, item := range WasmJSONSplitArray(array[1 : len(array)-1]) {
+		if item = strings.TrimSpace(item); strings.HasPrefix(item, `"`) {
+			text, _ := WasmJSONConsumeParsedString(item)
+			result = append(result, text)
+		}
+	}
+	return result
+}
+
 // WasmJSONExtractNestedStr returns obj.key1.key2 as a string.
 func WasmJSONExtractNestedStr(obj, key1, key2 string) string {
 	inner := WasmJSONFindObject(obj, key1)

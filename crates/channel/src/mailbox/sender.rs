@@ -82,7 +82,7 @@ pub struct Mailbox {
     mailbox_id: String,
     settings: MailboxSettings,
     queue: Arc<MessageQueue>,
-    ctrl_tx: mpsc::UnboundedSender<ProtoMessage>,
+    ctrl_tx: mpsc::UnboundedSender<Box<ProtoMessage>>,
     ctrl_size: Arc<AtomicUsize>,
     /// Present for durable mailboxes only; in-memory mailboxes never touch a channel.
     durable: Option<DurableState>,
@@ -211,7 +211,7 @@ impl Mailbox {
     fn enqueue_ctrl(&self, message: ProtoMessage) {
         // Count before sending so the receiver's decrement can never run first and underflow.
         self.ctrl_size.fetch_add(1, Ordering::Release);
-        if self.ctrl_tx.send(message).is_err() {
+        if self.ctrl_tx.send(Box::new(message)).is_err() {
             // The actor is gone; nobody will ever read this signal.
             self.ctrl_size.fetch_sub(1, Ordering::Relaxed);
             return;

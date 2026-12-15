@@ -89,6 +89,13 @@ from .wire_journal import (
     decode_journal_read_response,
     encode_journal_read_response,
 )
+from .wire_task import (
+    TASK_CANCELLED,
+    TASK_PENDING,
+    TaskRecord,
+    decode_task_record,
+    encode_task_record,
+)
 
 # Global reference to actual host module (set by runtime)
 _host_impl = None
@@ -171,11 +178,18 @@ except ImportError:
     _wit_host_durability = None
     _host_durability_is_wit = False
 
+try:
+    from wit_world.imports import host_tasks as _wit_host_tasks
+    _host_tasks_is_wit = True
+except ImportError:
+    _wit_host_tasks = None
+    _host_tasks_is_wit = False
+
 _host_is_wit = (
     _host_logging_is_wit or _host_actor_is_wit or _host_kv_is_wit
     or _host_ts_is_wit or _host_locks_is_wit or _host_blob_is_wit
     or _host_pool_is_wit or _host_shard_is_wit or _host_http_is_wit
-    or _host_durability_is_wit
+    or _host_durability_is_wit or _host_tasks_is_wit
 )
 
 _channels_impl = None
@@ -314,6 +328,13 @@ def _get_host_durability():
     return _get_mock_host()
 
 
+def _get_host_tasks():
+    """Get the host_tasks WIT module, or mock."""
+    if _wit_host_tasks is not None:
+        return _wit_host_tasks
+    return _get_mock_host()
+
+
 def _get_channels():
     """Get the channels WIT import (real or mock fallback to _get_host_actor())."""
     global _channels_impl
@@ -361,6 +382,9 @@ class _MockHost:
         self._replaying = False
         # When set, every host-durability call fails with this host error text.
         self._durability_error: Optional[str] = None
+        # host-tasks mock: submitted tasks stay PENDING (nothing runs them under test).
+        self._tasks: Dict[str, TaskRecord] = {}
+        self._task_keys: Dict[str, str] = {}
 
     def _matches_tuple(self, tuple_value: List[Any], pattern: List[Any]) -> bool:
         if len(tuple_value) != len(pattern):
@@ -875,6 +899,44 @@ class _MockHost:
     def side_effect_record_failure(self, name: str, message: str) -> None:
         self._durability_check()
         self._effects[name] = (False, message)
+
+    # ========================================================================
+    # host-tasks mock: records only; a test moves a task on through ``_tasks``
+    # ========================================================================
+
+    _MAX_TASK_DELAY_MS = 7 * 24 * 3600 * 1000
+
+    def task_submit(self, queue: str, method: str, payload: bytes,
+                    idempotency_key: str, delay_ms: int) -> str:
+        if not queue:
+            raise RuntimeError("unknown task queue: ")
+        if not method or len(method) > 64:
+            raise RuntimeError("invalid task spec: method must be 1..64 characters")
+        if delay_ms > self._MAX_TASK_DELAY_MS:
+            raise RuntimeError("invalid task spec: initial_delay must be within 7 days")
+        key = f"{queue}/{idempotency_key}"
+        if idempotency_key and key in self._task_keys:
+            return self._task_keys[key]
+        task_id = f"mock-task-{len(self._tasks) + 1}"
+        self._tasks[task_id] = TaskRecord(task_id=task_id, status=TASK_PENDING)
+        if idempotency_key:
+            self._task_keys[key] = task_id
+        return task_id
+
+    def task_get(self, task_id: str) -> bytes:
+        if task_id not in self._tasks:
+            raise RuntimeError("task not found")
+        return encode_task_record(self._tasks[task_id])
+
+    def task_cancel(self, task_id: str) -> None:
+        record = self._tasks.get(task_id)
+        if record is None:
+            raise RuntimeError("task not found")
+        if record.status == TASK_CANCELLED:
+            return
+        if record.status != TASK_PENDING:
+            raise RuntimeError("task already running or finished")
+        record.status = TASK_CANCELLED
 
     # ========================================================================
     # Channel (queue + pub/sub) mock
@@ -1996,6 +2058,33 @@ class DurabilityClient:
         return outcome
 
 
+class TasksClient:
+    """Background tasks run by the workers of an elastic pool (WIT ``host-tasks``).
+
+    Tasks belong to the calling actor's own tenant and namespace. Host errors propagate with
+    the host's text unchanged (``unknown task queue: ...``, ``task not found``, ...).
+    """
+
+    def submit(self, queue: str, method: str, payload: bytes = b"", *,
+               idempotency_key: str = "", delay_ms: int = 0) -> str:
+        """Queue ``method`` with ``payload`` on ``queue``; returns the task id.
+
+        A repeated submit with one ``idempotency_key`` returns the first task id. ``delay_ms``
+        defers the first run (at most 7 days).
+        """
+        if delay_ms < 0:
+            raise ValueError("delay_ms must be non-negative")
+        return _get_host_tasks().task_submit(queue, method, payload, idempotency_key, delay_ms)
+
+    def get(self, task_id: str) -> TaskRecord:
+        """The task's record: status, attempts and, once finished, its result."""
+        return decode_task_record(bytes(_get_host_tasks().task_get(task_id)))
+
+    def cancel(self, task_id: str) -> None:
+        """Cancel a task that has not started; a running or finished one is an error."""
+        _get_host_tasks().task_cancel(task_id)
+
+
 class ActorRef:
     """Lightweight handle to a named virtual actor.
 
@@ -2057,6 +2146,7 @@ class Host:
         self.locks = LockClient()
         self.blob = BlobClient()
         self.durability = DurabilityClient()
+        self.tasks = TasksClient()
 
     def send(self, to: str, msg_type: str, payload: Optional[Union[str, Dict[str, Any], List[Any]]] = None) -> str:
         """
@@ -2457,13 +2547,13 @@ class Host:
         self, application_id: str, metrics: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Merge a node-local application metrics delta."""
-        h = _get_host_actor()
+        h = _get_host_shard()
         fn = getattr(h, "application_metrics_add", None) or getattr(
             h, "application-metrics-add", None
         )
         if fn is None:
             raise RuntimeError("application_metrics_add not available")
-        if _host_actor_is_wit:
+        if _host_shard_is_wit:
             wire = encode_application_metrics(metrics)
             raw = fn(application_id, wire)
             result_bytes = bytes(raw) if raw else b""
@@ -2477,14 +2567,14 @@ class Host:
 
     def application_get_metrics(self, application_id: str, node_id: str) -> Dict[str, Any]:
         """Get application metrics for a participating node."""
-        h = _get_host_actor()
+        h = _get_host_shard()
         fn = getattr(h, "application_get_metrics", None) or getattr(
             h, "application-get-metrics", None
         )
         if fn is None:
             raise RuntimeError("application_get_metrics not available")
         raw = fn(application_id, node_id)
-        if _host_actor_is_wit:
+        if _host_shard_is_wit:
             result_bytes = bytes(raw) if raw else b""
             return decode_application_metrics_response(result_bytes)
         else:
@@ -2495,14 +2585,14 @@ class Host:
 
     def application_get_status(self, application_id: str, node_id: str) -> Dict[str, Any]:
         """Get application status for a participating node."""
-        h = _get_host_actor()
+        h = _get_host_shard()
         fn = getattr(h, "application_get_status", None) or getattr(
             h, "application-get-status", None
         )
         if fn is None:
             raise RuntimeError("application_get_status not available")
         raw = fn(application_id, node_id)
-        if _host_actor_is_wit:
+        if _host_shard_is_wit:
             result_bytes = bytes(raw) if raw else b""
             return decode_application_get_status_response(result_bytes)
         else:

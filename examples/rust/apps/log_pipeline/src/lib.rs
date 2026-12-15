@@ -73,14 +73,14 @@ fn create_worker_group(group_id: &str, worker_count: u32) -> Result<Vec<String>,
 }
 
 /// Scatter `payload` to every shard of `group_id` and return each shard's JSON reply.
-fn scatter_batch(group_id: &str, payload: &Value) -> Result<Vec<Value>, String> {
+fn scatter_batch(group_id: &str, payload: &[u8]) -> Result<Vec<Value>, String> {
     let request = ScatterGatherRequest {
         request_id: String::new(),
         group_id: group_id.to_string(),
         query: Some(ProtoMessage {
             id: format!("req-{}", now_ms()),
             message_type: "call".to_string(),
-            payload: payload.to_string().into_bytes(),
+            payload: payload.to_vec(),
             ..Default::default()
         }),
         timeout: Some(prost_types::Duration {
@@ -93,11 +93,21 @@ fn scatter_batch(group_id: &str, payload: &Value) -> Result<Vec<Value>, String> 
     let bytes = scatter_gather(&request.encode_to_vec())?;
     let response = ScatterGatherResponse::decode(bytes.as_slice())
         .map_err(|err| format!("invalid ScatterGatherResponse: {err}"))?;
+    // A shard that failed or whose reply is not JSON is reported as an error entry, so the
+    // caller counts it instead of silently seeing fewer results.
     Ok(response
         .shard_responses
         .into_iter()
-        .filter_map(|shard| shard.response)
-        .filter_map(|message| serde_json::from_slice::<Value>(&message.payload).ok())
+        .map(|shard| {
+            let reply = shard
+                .response
+                .and_then(|message| serde_json::from_slice::<Value>(&message.payload).ok());
+            match reply {
+                Some(value) if shard.success => value,
+                Some(value) => json!({"error": format!("shard {} failed: {value}", shard.shard_id)}),
+                None => json!({"error": format!("shard {}: {}", shard.shard_id, shard.error)}),
+            }
+        })
         .collect())
 }
 
@@ -129,12 +139,21 @@ fn state() -> &'static Mutex<AppState> {
     STATE.get_or_init(|| Mutex::new(AppState::default()))
 }
 
+/// The namespace (the application id) of a canonical actor id `{name}//{type}::{namespace}@{node}`.
 fn application_id_from_actor(actor_id: &str) -> String {
-    actor_id.split('/').next().unwrap_or("").to_string()
+    actor_id
+        .split_once("::")
+        .and_then(|(_, rest)| rest.rsplit_once('@'))
+        .map(|(namespace, _)| namespace.to_string())
+        .unwrap_or_default()
 }
 
+/// The node id of a canonical actor id `{name}//{type}::{namespace}@{node}`.
 fn node_id_from_actor(actor_id: &str) -> String {
-    actor_id.split('/').last().unwrap_or("").to_string()
+    actor_id
+        .rsplit_once('@')
+        .map(|(_, node)| node.to_string())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -191,15 +210,37 @@ fn fn_regex_extract(events: Vec<LogEvent>) -> Vec<LogEvent> {
     }).collect()
 }
 
+/// Characters that end an e-mail address inside a log message.
+fn is_email_delimiter(c: char) -> bool {
+    c.is_whitespace() || c == '"' || c == ','
+}
+
+/// Replaces every e-mail address in `message` with `***@***.***`. The scan moves forward past
+/// each replacement, so the `@` of the mask itself is never found again.
+fn mask_emails(message: &str) -> String {
+    let mut masked = String::with_capacity(message.len());
+    let mut cursor = 0;
+    while let Some(offset) = message[cursor..].find('@') {
+        let at = cursor + offset;
+        let start = message[cursor..at]
+            .rfind(is_email_delimiter)
+            .map(|p| {
+                let delimiter = message[cursor + p..].chars().next().map_or(1, char::len_utf8);
+                cursor + p + delimiter
+            })
+            .unwrap_or(cursor);
+        let end = message[at..].find(is_email_delimiter).map_or(message.len(), |p| at + p);
+        masked.push_str(&message[cursor..start]);
+        masked.push_str("***@***.***");
+        cursor = end;
+    }
+    masked.push_str(&message[cursor..]);
+    masked
+}
+
 fn fn_mask_pii(events: Vec<LogEvent>) -> Vec<LogEvent> {
     events.into_iter().map(|mut evt| {
-        let mut msg = evt.message.clone();
-        // Mask emails (simple pattern)
-        while let Some(at_pos) = msg.find('@') {
-            let start = msg[..at_pos].rfind(|c: char| c.is_whitespace() || c == '"' || c == ',').map(|p| p + 1).unwrap_or(0);
-            let end = msg[at_pos..].find(|c: char| c.is_whitespace() || c == '"' || c == ',').map(|p| at_pos + p).unwrap_or(msg.len());
-            msg = format!("{}***@***.***{}", &msg[..start], &msg[end..]);
-        }
+        let msg = mask_emails(&evt.message);
         // Mask SSN-like patterns (###-##-####)
         let mut masked = String::with_capacity(msg.len());
         let chars: Vec<char> = msg.chars().collect();
@@ -445,8 +486,28 @@ fn handle_run(payload: &Value) -> Value {
     let app_id = st.application_id.clone();
     drop(st);
 
-    let events = generate_events(event_count, now_ms() % 100000);
-    let batches: Vec<Vec<LogEvent>> = events.chunks(batch_size).map(|c| c.to_vec()).collect();
+    // The run sends the same synthetic batch over and over: one full batch and, when the event
+    // count is not a multiple of the batch size, one shorter last batch. Each is generated and
+    // serialized once, so the leader's fuel and memory go to the scatter-gather calls being
+    // measured, not to rebuilding identical JSON for every call.
+    let batch_size = batch_size.max(1);
+    let batch_count = event_count.div_ceil(batch_size);
+    let base_seed = now_ms() % 100000;
+    let build_payload = |len: usize| -> Vec<u8> {
+        json!({
+            "op": "process_batch",
+            "events": generate_events(len, base_seed),
+            "pipeline_functions": func_list,
+            "sink_format": sink_format,
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let full_batch_len = batch_size.min(event_count);
+    let tail_batch_len = event_count - (batch_count.saturating_sub(1)) * batch_size;
+    let full_payload = build_payload(full_batch_len);
+    let tail_payload =
+        if tail_batch_len == full_batch_len { None } else { Some(build_payload(tail_batch_len)) };
 
     let mut total_events_out: u64 = 0;
     let mut total_events_dropped: u64 = 0;
@@ -457,25 +518,28 @@ fn handle_run(payload: &Value) -> Value {
     let mut worker_calls: u64 = 0;
     let mut route_distribution: HashMap<String, u64> = HashMap::new();
     let mut error_count: u64 = 0;
+    let mut first_error = String::new();
 
-    for batch in &batches {
-        let batch_payload = json!({
-            "op": "process_batch",
-            "events": batch,
-            "pipeline_functions": func_list,
-            "sink_format": sink_format,
-        });
+    for batch_index in 0..batch_count {
+        let is_tail = batch_index + 1 == batch_count;
+        let batch_payload = match (&tail_payload, is_tail) {
+            (Some(tail), true) => tail,
+            _ => &full_payload,
+        };
 
         let sg_start = now_ms();
-        let shard_results = scatter_batch(&group_id, &batch_payload);
+        let shard_results = scatter_batch(&group_id, batch_payload);
         let sg_elapsed = now_ms() - sg_start;
         total_coord_ms += sg_elapsed;
 
         match shard_results {
             Ok(results) => {
                 for result in results {
-                    if result.get("error").is_some() {
+                    if let Some(err) = result.get("error") {
                         error_count += 1;
+                        if first_error.is_empty() {
+                            first_error = err.to_string();
+                        }
                         continue;
                     }
                     total_events_out += result["events_out"].as_u64().unwrap_or(0);
@@ -493,7 +557,12 @@ fn handle_run(payload: &Value) -> Value {
                     }
                 }
             }
-            Err(_) => error_count += 1,
+            Err(err) => {
+                error_count += 1;
+                if first_error.is_empty() {
+                    first_error = err;
+                }
+            }
         }
     }
 
@@ -541,6 +610,7 @@ fn handle_run(payload: &Value) -> Value {
         "leader_node_id": leader_node_id,
         "nodes": nodes,
         "error_count": error_count,
+        "first_error": first_error,
     })
 }
 
@@ -861,3 +931,27 @@ impl Guest for Component {
 }
 
 export!(Component);
+
+#[cfg(test)]
+mod tests {
+    use super::mask_emails;
+
+    #[test]
+    fn every_email_is_masked_once_and_the_rest_is_kept() {
+        assert_eq!(
+            mask_emails("user a@b.com logged in, cc \"c@d.org\" done"),
+            "user ***@***.*** logged in, cc \"***@***.***\" done"
+        );
+    }
+
+    #[test]
+    fn a_message_without_an_email_is_unchanged() {
+        assert_eq!(mask_emails("no address here"), "no address here");
+    }
+
+    #[test]
+    fn a_bare_at_sign_and_a_multibyte_delimiter_do_not_panic() {
+        assert_eq!(mask_emails("@"), "***@***.***");
+        assert_eq!(mask_emails("x\u{a0}u@h.io"), "x\u{a0}***@***.***");
+    }
+}

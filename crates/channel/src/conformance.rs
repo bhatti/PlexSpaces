@@ -140,6 +140,7 @@ pub(crate) async fn run_all(fixture: &dyn Fixture) {
     closed_channel_rejects_send(fixture).await;
     if caps.queued {
         send_then_receive_round_trips_payload(fixture).await;
+        send_then_receive_returns_the_whole_message(fixture).await;
         messages_arrive_in_send_order(fixture).await;
         stats_count_sent_and_received(fixture).await;
         scopes_do_not_see_each_other(fixture).await;
@@ -177,6 +178,12 @@ async fn run_ack_cases(fixture: &dyn Fixture, caps: ChannelCapabilities) {
     }
     if caps.delayed_redelivery {
         nack_with_delay_hides_message(fixture).await;
+    }
+    if caps.expedite {
+        expedite_moves_deferred_unclaimed_messages(fixture).await;
+        expedite_leaves_claimed_messages_alone(fixture).await;
+    } else {
+        expedite_is_not_supported(fixture).await;
     }
     if caps.claim_expiry {
         run_expiry_cases(fixture, caps).await;
@@ -355,6 +362,40 @@ async fn nack_with_delay_hides_message(fixture: &dyn Fixture) {
     assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
 }
 
+/// A deferred, unclaimed message becomes receivable at once, and the count says how many moved;
+/// with nothing deferred the count is zero.
+async fn expedite_moves_deferred_unclaimed_messages(fixture: &dyn Fixture) {
+    let channel = fixture.open(&scope("t", "ns"), &unique("expedite"), &Options::default()).await;
+    assert_eq!(channel.expedite().await.expect("expedite on an empty channel"), 0);
+    channel.send(message("deferred")).await.expect("send");
+    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    channel
+        .nack(&first[0].id, true, Some(Duration::from_secs(3600)))
+        .await
+        .expect("nack");
+    assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
+
+    assert_eq!(channel.expedite().await.expect("expedite"), 1);
+    let again = guarded("receive", channel.receive(1)).await.expect("receive");
+    assert_eq!(again[0].id, first[0].id);
+    assert_eq!(channel.expedite().await.expect("second expedite"), 0, "nothing is deferred now");
+}
+
+/// A claimed (in-flight) message is not moved, so its delivery is not disturbed.
+async fn expedite_leaves_claimed_messages_alone(fixture: &dyn Fixture) {
+    let channel = fixture.open(&scope("t", "ns"), &unique("expedite-claimed"), &Options::default()).await;
+    channel.send(message("in-flight")).await.expect("send");
+    let claimed = guarded("receive", channel.receive(1)).await.expect("receive");
+    assert_eq!(channel.expedite().await.expect("expedite"), 0);
+    channel.ack(&claimed[0].id).await.expect("the claim is still valid");
+}
+
+/// A backend with no deferral says so instead of reporting zero.
+async fn expedite_is_not_supported(fixture: &dyn Fixture) {
+    let channel = fixture.open(&scope("t", "ns"), &unique("expedite-none"), &Options::default()).await;
+    assert!(matches!(channel.expedite().await, Err(ChannelError::NotSupported(_))));
+}
+
 fn dead_letter_options(max_retries: Option<u32>) -> Options {
     Options {
         dead_letter_queue: Some(unique("dlq")),
@@ -489,6 +530,30 @@ async fn expired_claims_dead_letter_after_the_retry_budget(fixture: &dyn Fixture
     assert!(fixture.advance(PAST_TIMEOUT).await);
     assert!(channel.try_receive(1).await.expect("after budget").is_empty());
     assert_eq!(fixture.dead_lettered(&s, &name, channel.as_ref()).await, 1);
+}
+
+/// A queued message comes back exactly as it was sent (the broker sets only `delivery_count`
+/// and `channel`), so routing fields such as `receiver_id` are never lost on the way through a
+/// store. Comparing whole messages also covers fields added to `Message` later.
+async fn send_then_receive_returns_the_whole_message(fixture: &dyn Fixture) {
+    let channel = fixture.open(&scope("t", "ns"), &unique("whole"), &Options::default()).await;
+    let sent = Message {
+        sender_id: "caller@node-a".to_string(),
+        receiver_id: "receiver@node-b".to_string(),
+        message_type: "order.created".to_string(),
+        correlation_id: "corr-1".to_string(),
+        idempotency_key: "key-1".to_string(),
+        priority: 7,
+        headers: [("k".to_string(), "v".to_string())].into(),
+        timestamp: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 5_000_000 }),
+        ..message("body")
+    };
+    channel.send(sent.clone()).await.expect("send");
+    let caps = capabilities(fixture.provider());
+    let mut received = receive_up_to(channel.as_ref(), caps, 1).await.remove(0);
+    received.delivery_count = sent.delivery_count;
+    received.channel = sent.channel.clone();
+    assert_eq!(received, sent);
 }
 
 async fn messages_survive_reopening(fixture: &dyn Fixture) {

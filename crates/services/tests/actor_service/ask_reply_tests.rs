@@ -181,7 +181,7 @@ async fn create_test_registry_with_actors(
         .await;
     service_locator.register_facet_manager(facet_manager).await;
 
-    let actor_factory = Arc::new(ActorFactoryImpl::new(service_locator.clone(), None, None));
+    let actor_factory = Arc::new(ActorFactoryImpl::new(service_locator.clone(), None));
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
         .await;

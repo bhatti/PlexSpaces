@@ -10,10 +10,14 @@ categories.workspace = true
 description = "Elastic worker pool with auto-scaling for PlexSpaces"
 
 [dependencies]
+metrics = { workspace = true }
 # PlexSpaces crates
 plexspaces-proto = { workspace = true }
 plexspaces-service-traits = { workspace = true }
 plexspaces-common = { workspace = true }
+plexspaces-channel = { workspace = true, features = ["outbox", "sql-backend"] }
+prost = { workspace = true }
+rand = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
@@ -28,5 +32,7 @@ tracing = { workspace = true }
 
 
 [dev-dependencies]
+plexspaces-channel = { workspace = true, features = ["channel-service"] }
+futures = { workspace = true }
 plexspaces-facet = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

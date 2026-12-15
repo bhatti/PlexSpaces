@@ -214,7 +214,7 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(get_req);
         *remote_req.metadata_mut() = Self::remote_metadata(&scope.caller);
-        let resp = Self::peer_call(
+        let resp = self.peer_call(
             "Remote metrics",
             &req.node_id,
             client.get_metrics(remote_req),

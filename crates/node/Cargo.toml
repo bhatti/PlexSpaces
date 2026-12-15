@@ -15,7 +15,7 @@ plexspaces-journaling = { workspace = true }
 plexspaces-tuplespace = { workspace = true, features = ["sql-backend"] }
 plexspaces-proto = { workspace = true }
 plexspaces-actor = { workspace = true }
-plexspaces-channel = { workspace = true, features = ["channel-service", "mailbox"] }
+plexspaces-channel = { workspace = true, features = ["channel-service", "mailbox", "outbox", "sql-backend"] }
 plexspaces-facet = { workspace = true }
 plexspaces-application = { path = "../application" }
 plexspaces-services = { path = "../services" }

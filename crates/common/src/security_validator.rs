@@ -57,6 +57,10 @@ pub enum SecurityValidationError {
     #[error("SecurityConfig.trusted_proxies: {0}")]
     InvalidTrustedProxy(#[from] crate::trusted_proxies::InvalidTrustedProxy),
 
+    /// An `application_seed_node_allowlist` entry is not a `host:port` address.
+    #[error("SecurityConfig.application_seed_node_allowlist: '{0}' is not a host:port address")]
+    InvalidSeedNodeAllowlistEntry(String),
+
     /// An HS256 shared secret was supplied, which is not supported.
     #[error("HS256 is not supported: PLEXSPACES_JWT_SECRET must be unset. Use an ES256 key via PLEXSPACES_JWT_PRIVATE_KEY_FILE")]
     UnsupportedJwtSecret,
@@ -113,6 +117,14 @@ pub async fn validate_security_config(
 ) -> Result<(), SecurityValidationError> {
     // A malformed proxy list is a configuration error whether or not auth is on.
     crate::trusted_proxies::TrustedProxies::parse(&config.trusted_proxies)?;
+    for entry in &config.application_seed_node_allowlist {
+        let valid = entry
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0));
+        if !valid {
+            return Err(SecurityValidationError::InvalidSeedNodeAllowlistEntry(entry.clone()));
+        }
+    }
 
     // Check if auth is disabled via env variable (for testing)
     // `debug!` is level-filtered by the subscriber; messages carry no interpolation.
@@ -782,6 +794,28 @@ mod tests {
                 validate_security_config(&config).await.unwrap_err(),
                 SecurityValidationError::InvalidTrustedProxy(_)
             ));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_seed_node_allowlist_entry_must_be_host_and_port() {
+        let ok = SecurityConfig {
+            disable_auth: true,
+            application_seed_node_allowlist: vec!["localhost:8091".to_string(), "10.0.0.2:8094".to_string()],
+            ..Default::default()
+        };
+        assert!(validate_security_config(&ok).await.is_ok());
+        for bad in ["localhost", "localhost:0", ":8091", "host:notaport", ""] {
+            let config = SecurityConfig {
+                disable_auth: true,
+                application_seed_node_allowlist: vec![bad.to_string()],
+                ..Default::default()
+            };
+            assert!(matches!(
+                validate_security_config(&config).await.unwrap_err(),
+                SecurityValidationError::InvalidSeedNodeAllowlistEntry(_)
+            ), "{bad}");
         }
     }
 

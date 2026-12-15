@@ -6,6 +6,8 @@
 --   visible_at  epoch milliseconds from which the message can be claimed. A claim sets it to
 --               claim time + visibility timeout; the message is visible again when it passes.
 --   claim_token non-empty while a consumer holds the message (unique per claim).
+--   message     the whole proto `Message` (payload, headers, routing fields), so a queued message
+--               comes back exactly as it was sent. `idempotency_key` repeats its key for the index.
 --   ack deletes the row, so there is no `acked` flag; `dead_lettered` rows stay for inspection.
 
 CREATE TABLE IF NOT EXISTS channel_messages (
@@ -13,11 +15,8 @@ CREATE TABLE IF NOT EXISTS channel_messages (
     namespace           TEXT        NOT NULL,
     channel_name        TEXT        NOT NULL,
     id                  TEXT        NOT NULL,
-    payload             BYTEA       NOT NULL,
-    headers_json        JSONB       NOT NULL DEFAULT '{}',
+    message             BYTEA       NOT NULL,
     idempotency_key     TEXT        NOT NULL DEFAULT '',
-    conflict_resolution SMALLINT    NOT NULL DEFAULT 0,
-    timestamp           TIMESTAMPTZ NOT NULL,
     dead_lettered       BOOLEAN     NOT NULL DEFAULT FALSE,
     delivery_count      INTEGER     NOT NULL DEFAULT 0,
     visible_at          BIGINT      NOT NULL DEFAULT 0,
@@ -35,6 +34,12 @@ CREATE INDEX IF NOT EXISTS idx_channel_visible
 CREATE INDEX IF NOT EXISTS idx_channel_claimed
     ON channel_messages(tenant_id, namespace, channel_name, visible_at)
     WHERE dead_lettered = FALSE AND claim_token <> '';
+
+-- Pending-work sweep and expedite: what is deliverable now. Leads with visible_at so a scan
+-- covers only rows due at or before the sweep time (deferred and leased rows sit beyond it).
+CREATE INDEX IF NOT EXISTS idx_channel_due
+    ON channel_messages(visible_at, channel_name, tenant_id, namespace)
+    WHERE dead_lettered = FALSE;
 
 -- Idempotency OVERWRITE: find the queued message with a key in O(log n).
 CREATE INDEX IF NOT EXISTS idx_channel_idempotency

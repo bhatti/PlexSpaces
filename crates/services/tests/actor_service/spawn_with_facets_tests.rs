@@ -100,8 +100,7 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
 
     // Register ActorFactory
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
-    )
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())

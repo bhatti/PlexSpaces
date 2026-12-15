@@ -259,6 +259,18 @@ Every `ConcurrencyLimiter` and `OutboxRelay` is built for the tenant scope of a 
 | `plexspaces_outbox_relay_dead_lettered_total` | counter | `tenant_id`, `namespace` | Messages dead-lettered after the retry budget. |
 | `plexspaces_outbox_relay_lease_abandoned_total` | counter | `tenant_id`, `namespace` | Claimed messages left undelivered because the batch outlived half the channel's visibility timeout; the channel redelivers them when their claims expire. |
 | `plexspaces_outbox_relay_pending` | gauge | `tenant_id`, `namespace` | Size of the last batch read from the channel. |
+| `plexspaces_outbox_enqueued_total` | counter | `tenant_id`, `namespace` | Messages stored by the node outbox service (`OutboxService::enqueue`). |
+| `plexspaces_outbox_expedited_total` | counter | none | Deferred messages made due because their destination was seen reachable (WebSocket connect or SWIM probe). |
+
+### Background tasks
+
+Emitted by the task service (`crates/elastic-pool/src/tasks`). Queue names are operator-configured and are not labels.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `plexspaces_task_submitted_total` | counter | `tenant_id`, `namespace` | Tasks accepted by `submit` (an idempotent resubmit is not counted). |
+| `plexspaces_task_completed_total` | counter | `tenant_id`, `namespace`, `outcome` (`succeeded`, `failed`, `cancelled`) | Tasks that reached a terminal status. |
+| `plexspaces_task_retries_total` | counter | `tenant_id`, `namespace` | Failed attempts requeued with backoff. |
 
 ### WASM outbox host calls
 

@@ -411,6 +411,10 @@ Equivalent to Cloudflare `env.AI.run(...)` or any env binding fetch.
 | `host.process_groups.members(group)` | `host.PG().Members(group)` | `host.processGroups.members(group)` | Get member IDs |
 | `host.process_groups.first(group)` | `host.PG().First(group)` | `host.processGroups.first(group)` | First member or None/null |
 
+**Background tasks.** `host-tasks` (`task-submit(queue, method, payload, idempotency-key, delay-ms)`, `task-get`, `task-cancel`) is part of `actor-world`: a guest submits to a queue configured in `runtime.tasks` in its own tenant and namespace and reads back an encoded `TaskRecord`; a node without task queues answers `background tasks are not enabled on this node`. The Rust embedded SDK has `TaskClient`; the guest SDKs wrap `host-tasks` as `host.tasks` (Python: `submit(queue, method, payload, idempotency_key=, delay_ms=)`, `get`, `cancel`), `host.Tasks()` (Go: `Submit(queue, method, payload, SubmitOptions{})`, `Get`, `Cancel`) and `host.tasks` (TypeScript: `submit(queue, method, payload, {idempotencyKey, delayMs})`, `get`, `cancel`). `get` returns the decoded record (status, attempts, result); host errors keep the host's text. The guest wrappers' mock hosts keep submitted tasks PENDING, since nothing runs them under test. See [Detailed design](detailed-design.md#background-tasks).
+
+**Outbox.** `outbox_dispatch` tries the direct send first. When that gives up and the node runs an outbox (`runtime.outbox`), the message is stored for relayed, at-least-once delivery and counted as `queued` next to `accepted` and `rejected`; without an outbox it is `rejected`, never silently lost.
+
 **Note:** `host-pool` and `host-shard` operations are currently accessible via flat methods on `Host` (e.g., `host.PoolCheckout(...)` in Go). Namespace accessor objects (`host.pool`, `host.shard`) will be added in a future release.
 
 ### Still available (deprecated)
@@ -2230,7 +2234,7 @@ Access PlexSpaces capabilities via the `Host` singleton:
 |----------|-------------|
 | **Messaging** | |
 | `host.Send(to, msgType, payload)` | Fire-and-forget message |
-| `host.Ask(to, msgType, payload, timeoutMs)` | Request-reply |
+| `host.Ask(to, msgType, payload, timeoutMs)` | Request-reply; the reply is decoded like Python/TypeScript: a JSON object is a `map[string]any` (integers are `int64`), text that is not JSON stays a string |
 | `host.SelfID()` | Get own actor ID |
 | **Actor Lifecycle** | |
 | `host.Spawn(moduleRef, actorName, role, args)` | Create actor; returns `(actorID, error)` |

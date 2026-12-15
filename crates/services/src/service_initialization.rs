@@ -238,20 +238,6 @@ async fn init_stores(
     }
 }
 
-/// Creates the idempotency store every actor mailbox deduplicates through: in-memory with the
-/// default capacity and TTL, so a message that carries no key never touches it.
-async fn init_idempotency_store() -> Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>> {
-    match plexspaces_channel::mailbox::create_idempotency_store(None).await {
-        Ok(store) => {
-            if store.is_some() {
-                tracing::trace!("IdempotencyStore created for actor mailboxes");
-            }
-            store
-        }
-        Err(e) => fatal("Failed to create the idempotency store", e),
-    }
-}
-
 /// Creates the tenant-isolated durable mailbox channel repository (optional).
 async fn init_channel_repository(
     shared_db: &SharedDbConfig,
@@ -326,6 +312,9 @@ async fn init_node_registry(
         Some(locator_trait),
         locator.clock(),
     ));
+    node_registry.swim().set_reachability(plexspaces_common::reachability::ReachabilitySink::spawn(
+        locator.event_bus(),
+    ));
     locator.register_node_registry(node_registry).await;
     tracing::info!("NodeRegistry initialized for node discovery and SWIM protocol");
 }
@@ -337,12 +326,11 @@ async fn init_actor_services(
     node_id: &str,
     node_config: &NodeConfig,
     channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
-    idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
     metrics_service: Arc<crate::metrics_service::MetricsServiceImpl>,
 ) -> ActorServices {
     let locator_trait: Arc<dyn ServiceLocator> = locator.clone();
     let actor_factory_impl =
-        ActorFactoryImpl::new_arc(locator_trait, channel_repository, idempotency_store).await;
+        ActorFactoryImpl::new_arc(locator_trait, channel_repository).await;
     locator
         .register_actor_factory_impl(actor_factory_impl.clone())
         .await;
@@ -442,7 +430,12 @@ fn register_core_facet_factories(
             locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
         )),
     );
-    registry.register("event_emitter".into(), Arc::new(EventEmitterFacetFactory));
+    registry.register(
+        "event_emitter".into(),
+        Arc::new(EventEmitterFacetFactory::new(
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        )),
+    );
     registry.register("logging".into(), Arc::new(LoggingFacetFactory));
     registry.register("metrics".into(), Arc::new(MetricsFacetFactory));
 }
@@ -748,7 +741,9 @@ pub(crate) async fn initialize_services_impl(
 
     let stores = init_stores(&locator, &config.runtime, shared_db, &node_id).await;
     let channel_repository = init_channel_repository(shared_db).await;
-    let idempotency_store = init_idempotency_store().await;
+    if let Some(repository) = &channel_repository {
+        locator.register_channel_repository(repository.clone()).await;
+    }
 
     // Built before the actor registry, which admits the scope of every registering actor.
     let metrics_service = Arc::new(crate::metrics_service::MetricsServiceImpl::new(
@@ -764,7 +759,6 @@ pub(crate) async fn initialize_services_impl(
         &node_id,
         &config.node,
         channel_repository,
-        idempotency_store,
         metrics_service.clone(),
     )
     .await;

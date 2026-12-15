@@ -99,6 +99,10 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
         self.get_channel_service().await
     }
 
+    fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus> {
+        self.event_bus()
+    }
+
     async fn get_tuplespace_factory(&self) -> Option<Arc<TupleSpaceFactory>> {
         self.tuplespace_factory.read().await.clone()
     }
@@ -187,6 +191,18 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
     ) -> Option<std::sync::Arc<dyn plexspaces_actor::WasmRuntimeTrait>> {
         let runtime = self.wasm_runtime.read().await;
         runtime.clone()
+    }
+
+    async fn get_outbox_service(
+        &self,
+    ) -> Option<std::sync::Arc<dyn plexspaces_common::outbox_service::OutboxService>> {
+        self.outbox_service.read().await.clone()
+    }
+
+    async fn get_task_service(
+        &self,
+    ) -> Option<std::sync::Arc<dyn plexspaces_common::task_service::BackgroundTaskService>> {
+        self.task_service.read().await.clone()
     }
 
     async fn get_elastic_pool_service(

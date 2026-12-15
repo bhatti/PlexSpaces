@@ -24,7 +24,7 @@
 //!
 //! | Stage | Label | Work |
 //! |-------|-------|------|
-//! | 0 | `prepare` | refuse new applications, stop the idle monitor and the stale scan, close the workflow runner (no new executions, no recovery scan) |
+//! | 0 | `prepare` | refuse new applications, stop the idle monitor, the stale scan and the SWIM probe loop, close the workflow runner (no new executions, no recovery scan) |
 //! | 1 | `quiesce` | NOT_SERVING, stop the health evaluator, stop the listener, reminders, scheduler |
 //! | 2 | `drain` | wait for the requests counted in flight, at most `grpc_drain_timeout_seconds` |
 //! | 3 | `applications` | FIRST abort, join and release the node's workflow runs, then stop the applications, then stop the worker pools (holders get what is left), all within `grace_period_seconds` |
@@ -527,6 +527,7 @@ impl Node {
         self.application_manager.request_shutdown().await;
         self.stop_idle_timeout_monitor().await;
         self.stop_stale_node_scan().await;
+        self.stop_swim_probing().await;
         // New workflow executions are refused and the recovery scan stops; the runs themselves
         // are stopped and released first thing in the applications stage
         self.close_workflow_runner().await;
@@ -669,10 +670,14 @@ impl Node {
     /// Stops the worker pools after the applications, which may hold checkouts and return them
     /// while they stop; holders still out when the grace period ends are cut off.
     async fn stop_pools(&self, grace_deadline: Instant) {
+        // Before the pools: a running task holds one of their workers.
+        self.stop_tasks(grace_deadline.saturating_duration_since(Instant::now())).await;
         if let Some(pools) = self.service_locator.get_elastic_pool_service().await {
             let left = grace_deadline.saturating_duration_since(Instant::now());
             pools.shutdown(pool_holder_wait(left)).await;
         }
+        // After the pools: their holders may enqueue while they stop. Before the channels close.
+        self.stop_outbox(grace_deadline.saturating_duration_since(Instant::now())).await;
     }
 
     /// The enabled, running applications of the release in reverse order, each in the tenant its

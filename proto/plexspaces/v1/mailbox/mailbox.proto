@@ -256,8 +256,8 @@ message MailboxConfig {
   map<string, string> metadata = 13;
 
   // Idempotency store configuration for this mailbox.
-  // When set, overrides the node-level IdempotencyConfig for this specific mailbox.
-  // Omit to inherit node-level settings (recommended).
+  // Idempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup
+  // (the default). There is no node-level setting to inherit.
   plexspaces.common.v1.IdempotencyConfig idempotency = 14 [(google.api.field_behavior) = OPTIONAL];
 }
 

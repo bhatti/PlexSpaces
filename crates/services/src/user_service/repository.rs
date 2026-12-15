@@ -126,21 +126,25 @@ impl SqlUserRepository {
         let namespaces_json =
             serde_json::to_string(&allowed_namespaces).unwrap_or_else(|_| "[]".into());
 
-        sqlx::query(
+        // The first user of a tenant is its admin. The check is part of the INSERT, so two first
+        // logins at once cannot both (or neither) become admin.
+        let admin: bool = sqlx::query_scalar(
             r#"INSERT INTO users (user_id, email, tenant_id, display_name, admin, roles_json, groups_json, avatar_url, provider, provider_sub, allowed_namespaces_json, last_login)
-               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))"#,
+               VALUES (?, ?, ?, ?, NOT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?), ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
+               RETURNING admin"#,
         )
         .bind(&user_id)
         .bind(&req.email)
         .bind(&req.tenant_id)
         .bind(&req.display_name)
+        .bind(&req.tenant_id)
         .bind(&roles_json)
         .bind(&groups_json)
         .bind(&req.avatar_url)
         .bind(&req.provider)
         .bind(&req.provider_sub)
         .bind(&namespaces_json)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
 
@@ -149,7 +153,7 @@ impl SqlUserRepository {
             email: req.email.clone(),
             tenant_id: req.tenant_id.clone(),
             display_name: req.display_name.clone(),
-            admin: false,
+            admin,
             last_login: None,
             created_at: None,
             updated_at: None,

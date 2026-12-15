@@ -66,8 +66,7 @@ class DashboardActor:
     def list_eval_runs(self, limit: int = 10) -> dict:
         """List recent eval runs."""
         try:
-            raw_keys = host.kv.list("eval_report:")
-            keys = json.loads(raw_keys) if raw_keys and not raw_keys.startswith("ERROR:") else []
+            keys = host.kv.list("eval_report:")
             run_ids = [k.replace("eval_report:", "") for k in keys[:limit]]
             reports = []
             for run_id in run_ids:
@@ -122,8 +121,7 @@ class DashboardActor:
     def summary(self) -> dict:
         """High-level system summary with aggregate stats."""
         try:
-            raw_keys = host.kv.list("eval_report:")
-            keys = json.loads(raw_keys) if raw_keys and not raw_keys.startswith("ERROR:") else []
+            keys = host.kv.list("eval_report:")
             total_evals = 0
             score_sum = 0.0
             for key in keys:

@@ -227,6 +227,7 @@ impl ServiceLinkView {
             api_key_header_name: _,
             api_key_env_var: _,
             bearer_token_env_var: _,
+            optional_credential: _,
             policy_template,
             allowed_tenants,
         } = link;

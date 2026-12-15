@@ -26,6 +26,7 @@ from ...application import v1 as __application_v1__
 from ...channel import v1 as __channel_v1__
 from ...circuitbreaker import prv as __circuitbreaker_prv__
 from ...common import v1 as __common_v1__
+from ...outbox import v1 as __outbox_v1__
 from ...pool import v1 as __pool_v1__
 from ...security import v1 as __security_v1__
 from ...storage import v1 as __storage_v1__
@@ -265,6 +266,13 @@ class ServiceLinkConfig(betterproto.Message):
     
      Enforced when an application declares the link in required_service_links (deploy is
      rejected for other tenants) and again on every http-fetch call.
+    """
+
+    optional_credential: bool = betterproto.bool_field(11)
+    """
+    false (default): an unset credential variable stops the node at startup, so a typo is caught
+     at boot. true: the node starts and every call on this link fails with an error naming the
+     missing variable, for links not every deployment uses (for example an LLM API).
     """
 
 
@@ -545,13 +553,13 @@ class NodeRegistryConfig(betterproto.Message):
      Default: 60 seconds
     """
 
-    gossip_enabled: bool = betterproto.bool_field(10)
+    gossip_enabled: Optional[bool] = betterproto.bool_field(10, optional=True)
     """
     Enable SWIM gossip protocol
     
      When enabled, nodes use SWIM for failure detection and membership
      propagation. Recommended when not using a shared database.
-     Default: true
+     Default: true (also when the field is left out of the block)
     """
 
     swim: "SwimConfig" = betterproto.message_field(11)
@@ -609,7 +617,8 @@ class SwimConfig(betterproto.Message):
     """
     Protocol period in milliseconds
     
-     How often to probe a random cluster member. Lower values mean faster
+     How often the node runs a probe round (every member that is due is probed).
+     Lower values mean faster
      failure detection but more network traffic.
      Default: 1000ms (1 second)
     """
@@ -683,6 +692,28 @@ class SwimConfig(betterproto.Message):
      How many times to broadcast an update before dropping it.
      Calculated as broadcast_limit * log(cluster_size) in practice.
      Default: 5
+    """
+
+    probe_interval_ms: int = betterproto.uint32_field(10)
+    """
+    How often a healthy member is probed, in milliseconds
+    
+     Each protocol period probes every member whose next probe is due. A member
+     that answers is due again after this interval (with jitter, so the nodes of
+     a cluster do not probe in lockstep). Keep it well below the node heartbeat
+     staleness window (3 heartbeat intervals), because every answer refreshes the
+     peer's registration.
+     Default: 5000ms
+    """
+
+    probe_backoff_max_ms: int = betterproto.uint32_field(11)
+    """
+    Longest wait between probes of an unreachable member, in milliseconds
+    
+     After each failed probe the wait before the next one grows (exponentially,
+     with jitter) up to this cap. A dead member or a seed that never answered is
+     still probed at this rate, so a node that restarts rejoins by itself.
+     Default: 60000ms
     """
 
 
@@ -929,6 +960,104 @@ class RuntimeConfig(betterproto.Message):
     Where guests and actors read secrets from (the SECRETS facet). Unset means the node has no
      secrets and the facet fails to attach.
     """
+
+    outbox: "OutboxRuntimeConfig" = betterproto.message_field(26)
+    """
+    Node-owned outbox relay: delivers messages parked for unreachable nodes. Unset means the
+     relay does not run and an outbox enqueue fails as an invalid configuration.
+    """
+
+    tasks: List["TaskQueueConfig"] = betterproto.message_field(27)
+    """
+    Background task queues. Each is a channel (in-memory unless `durable`) served by the named
+     elastic pool template. Empty means the node offers no task queues.
+    """
+
+    task_quota: "TaskQuotaConfig" = betterproto.message_field(28)
+    """
+    Per-scope limits on background tasks; unset means every default of TaskQuotaConfig.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class OutboxRuntimeConfig(betterproto.Message):
+    """
+    Settings of the node outbox relay (`runtime.outbox`).
+
+     ## Design Decisions
+     One outbox channel per destination node. A wake (enqueue or reachability event) starts work at
+     once; `poll_interval_ms` is the safety-net sweep, so a lost wake costs latency, never messages.
+    """
+
+    enabled: bool = betterproto.bool_field(1)
+    """false: no relay runs."""
+
+    poll_interval_ms: int = betterproto.uint64_field(2)
+    """Sweep period. 0 = 5000 (matches the scheduler)."""
+
+    idle_ceiling_ms: int = betterproto.uint64_field(3)
+    """Longest wait of an idle destination relay. 0 = 30000."""
+
+    batch_size: int = betterproto.uint32_field(4)
+    """Messages claimed per batch. 0 = 100."""
+
+    max_destinations: int = betterproto.uint32_field(5)
+    """
+    Live destination relay pumps per node. 0 = 1024. Bounds pumps only: an enqueue never fails
+     at the cap, the sweep delivers the overflow.
+    """
+
+    concurrency: "__outbox_v1__.ConcurrencyConfig" = betterproto.message_field(6)
+    """AIMD concurrency of delivery."""
+
+    retry_policy: "__common_v1__.RetryPolicy" = betterproto.message_field(7)
+    """
+    Backoff for a message that could not be delivered. Unset = 300 attempts, the delay doubling
+     from 1 s to a 5 min cap (about 24 hours in all).
+    """
+
+    channel_provider: str = betterproto.string_field(8)
+    """
+    Channel provider holding the outbox rows. Empty = the node's shared database.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class TaskQueueConfig(betterproto.Message):
+    """One background task queue (`runtime.tasks`)."""
+
+    name: str = betterproto.string_field(1)
+    pool_name: str = betterproto.string_field(2)
+    """The pool template whose workers run this queue's tasks."""
+
+    max_concurrency: int = betterproto.uint32_field(3)
+    """0 = the pool's max_size."""
+
+    durable: bool = betterproto.bool_field(4)
+    """false (default) = in-memory queue; true = durable channel provider."""
+
+    result_ttl_seconds: int = betterproto.uint64_field(5)
+    """How long a finished task's record is kept. 0 = 3600."""
+
+    retry_policy: "__common_v1__.RetryPolicy" = betterproto.message_field(6)
+    visibility_timeout_seconds: int = betterproto.uint32_field(7)
+    """
+    How long a claimed task may run before another worker claims it again (and runs it twice):
+     the queue's lease. A run is cut off just under it. 0 = 30.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class TaskQuotaConfig(betterproto.Message):
+    """
+    What one (tenant, namespace) may hold in task queues, so one scope cannot exhaust the node.
+    """
+
+    max_queues: int = betterproto.uint32_field(1)
+    """Most queues a scope may submit to. 0 = unlimited."""
+
+    max_pending: int = betterproto.uint32_field(2)
+    """Most pending tasks of one scope. 0 = the default (10000)."""
 
 
 @dataclass(eq=False, repr=False)
@@ -1386,6 +1515,17 @@ class SecurityConfig(betterproto.Message):
      entry that is neither an IP nor a CIDR.
     """
 
+    application_seed_node_allowlist: List[str] = betterproto.string_field(9)
+    """
+    Addresses ("host:port") an application deployed through the API may list in its
+     ApplicationSpec.seed_nodes (default: none). A deploy names addresses the node dials, so a
+     tenant deployer may name only addresses the operator vetted here (plus none of its own
+     choosing); any other address is PERMISSION_DENIED. A system administrator, the operator path
+     and a node without authentication are not restricted. Matching is exact on the text, after
+     the release loader checks each entry is "host:port". Decision: docs/security.md
+     "Application seed nodes".
+    """
+
 
 @dataclass(eq=False, repr=False)
 class ShutdownConfig(betterproto.Message):
@@ -1431,19 +1571,27 @@ class Node(betterproto.Message):
     """
 
     id: str = betterproto.string_field(1)
-    node_type: "NodeType" = betterproto.enum_field(2)
-    status: "NodeStatus" = betterproto.enum_field(3)
-    capabilities: "NodeCapabilities" = betterproto.message_field(4)
-    metadata: "__common_v1__.Metadata" = betterproto.message_field(5)
-    created_at: datetime = betterproto.message_field(6)
-    last_heartbeat: datetime = betterproto.message_field(7)
-    actor_ids: List[str] = betterproto.string_field(20)
+    node_address: str = betterproto.string_field(2)
+    """
+    Dialable gRPC address (host:port) of the node.
+    
+     Cluster topology: the dashboard fills it only for system-scope callers and leaves it empty
+     for tenant-scoped callers.
+    """
+
+    node_type: "NodeType" = betterproto.enum_field(3)
+    status: "NodeStatus" = betterproto.enum_field(4)
+    capabilities: "NodeCapabilities" = betterproto.message_field(5)
+    metadata: "__common_v1__.Metadata" = betterproto.message_field(6)
+    created_at: datetime = betterproto.message_field(7)
+    last_heartbeat: datetime = betterproto.message_field(8)
+    actor_ids: List[str] = betterproto.string_field(9)
     """Current actors hosted on this node"""
 
-    metrics: "NodeMetrics" = betterproto.message_field(21)
+    metrics: "NodeMetrics" = betterproto.message_field(10)
     """Resource metrics"""
 
-    mtls_identity: "__security_v1__.ServiceIdentity" = betterproto.message_field(22)
+    mtls_identity: "__security_v1__.ServiceIdentity" = betterproto.message_field(11)
     """
     mTLS identity for node-to-node communication
     
@@ -1451,7 +1599,7 @@ class Node(betterproto.Message):
      Nodes register their public certificate in object-registry.
     """
 
-    public_certificate: bytes = betterproto.bytes_field(23)
+    public_certificate: bytes = betterproto.bytes_field(12)
     """
     Public certificate (PEM format) for object-registry registration
     
@@ -1459,14 +1607,14 @@ class Node(betterproto.Message):
      Stored in object-registry for service discovery.
     """
 
-    auto_generate_certs: bool = betterproto.bool_field(24)
+    auto_generate_certs: bool = betterproto.bool_field(13)
     """
     Auto-generate certificates if not provided (for local dev/testing)
     
      Security: Only for local development. Production should use proper cert management.
     """
 
-    cluster_name: str = betterproto.string_field(25)
+    cluster_name: str = betterproto.string_field(14)
     """
     Cluster name for grouping nodes that share UDP/ZeroMQ channels
     

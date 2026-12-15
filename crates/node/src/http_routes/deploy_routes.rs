@@ -327,6 +327,9 @@ fn map_deploy_error(application_id: &str, e: &tonic::Status) -> (StatusCode, Str
         tonic::Code::ResourceExhausted => {
             (StatusCode::TOO_MANY_REQUESTS, format!("Deployment failed: {}", e.message()))
         }
+        tonic::Code::AlreadyExists => {
+            (StatusCode::CONFLICT, format!("Deployment failed: {}", e.message()))
+        }
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Deployment failed: internal error".to_string(),
@@ -1057,10 +1060,11 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_extra_namespace_or_seed_node_is_a_403_and_a_bad_request_a_400() {
+    fn a_refused_deploy_maps_to_403_400_409_or_429() {
         let cases = [
             (tonic::Status::permission_denied("seed_nodes may only be set"), StatusCode::FORBIDDEN),
             (tonic::Status::invalid_argument("bad"), StatusCode::BAD_REQUEST),
+            (tonic::Status::already_exists("an application with this id is already registered"), StatusCode::CONFLICT),
             (tonic::Status::internal("boom"), StatusCode::INTERNAL_SERVER_ERROR),
             (tonic::Status::resource_exhausted("the actor limit of the tenant is reached"), StatusCode::TOO_MANY_REQUESTS),
         ];

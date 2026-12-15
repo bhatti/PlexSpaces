@@ -195,7 +195,7 @@ func wasmEncodeDurationFromMs(ms uint64) []byte {
 }
 
 func wasmEncodeCommonMessage(messageType string, payload []byte) []byte {
-	var m []byte
+	m := make([]byte, 0, len(messageType)+len(payload)+32) // sized once: payloads can be large
 	if messageType != "" {
 		m = wasmAppendString(m, 5, messageType)
 	}
@@ -336,20 +336,19 @@ func encodeQueryPayload(q map[string]any) (msgType string, payload []byte) {
 		mt, _ = q["op"].(string)
 	}
 	base := SafeMarshal(q)
-	if mt != "" {
-		if _, exists := q["message_type"]; !exists {
-			// Inject message_type without mutating q.
-			if len(base) > 1 {
-				payload = []byte(`{"message_type":"` + mt + `",` + base[1:])
-			} else {
-				payload = []byte(`{"message_type":"` + mt + `"}`)
-			}
-		} else {
-			payload = []byte(base)
-		}
-	} else {
-		payload = []byte(base)
+	if _, hasType := q["message_type"]; mt == "" || hasType {
+		return mt, []byte(base)
 	}
+	// Inject message_type without mutating q, in one exactly sized allocation (guest memory is
+	// limited and a large query is copied several times on its way to the host).
+	prefix := `{"message_type":"` + mt + `"`
+	if len(base) <= 1 {
+		return mt, []byte(prefix + "}")
+	}
+	payload = make([]byte, 0, len(prefix)+len(base))
+	payload = append(payload, prefix...)
+	payload = append(payload, ',')
+	payload = append(payload, base[1:]...)
 	return mt, payload
 }
 
@@ -1107,7 +1106,7 @@ func hostWireScatterGatherRequest(req ScatterGatherRequest) (string, error) {
 		return "", fmt.Errorf("scatter_gather: missing query/message_type (set op or message_type in Query)")
 	}
 	qm := wasmEncodeCommonMessage(mt, payload)
-	var out []byte
+	out := make([]byte, 0, len(req.GroupID)+len(qm)+64) // sized once: the query can be large
 	out = wasmAppendString(out, 2, req.GroupID)
 	out = appendLengthDelimited(out, 3, qm)
 	if req.TimeoutMs > 0 {

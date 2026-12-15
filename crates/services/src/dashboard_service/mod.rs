@@ -51,6 +51,7 @@ mod node_dashboard;
 mod nodes;
 mod objects;
 mod paging;
+mod peer_health;
 mod remote;
 mod scope;
 mod service;

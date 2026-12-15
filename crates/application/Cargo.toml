@@ -14,7 +14,7 @@ plexspaces-common = { path = "../common" }
 plexspaces-proto = { workspace = true }
 plexspaces-actor = { path = "../actor" }
 plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"] }
-plexspaces-channel = { workspace = true, features = ["mailbox"] }
+plexspaces-channel = { workspace = true, features = ["mailbox", "channel-service"] }
 plexspaces-journaling = { path = "../journaling" }
 plexspaces-facet = { workspace = true }
 plexspaces-tuplespace = { path = "../tuplespace" }

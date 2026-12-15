@@ -64,7 +64,7 @@ impl ActorRegistry {
     /// the answer is identical for an existing and a missing target and a foreign node never sees
     /// the attempt. Rejected alternative: a per-registry global rule (it cannot tell guest code
     /// from the node's own sends).
-    pub(super) fn authorize_target_namespace(
+    pub fn authorize_target_namespace(
         ctx: &RequestContext,
         actor_id: &ActorId,
     ) -> Result<(), ActorRegistryError> {
@@ -88,7 +88,26 @@ impl ActorRegistry {
     /// or WASM application scope). For framework-internal fan-out where only the
     /// target namespace is known, use [`RequestContext::new_without_auth`] with the
     /// appropriate tenant and [`ActorId::namespace`].
+    ///
+    /// Control messages (`__` prefix: EXIT, DOWN, PING) are reserved for the framework: they
+    /// take the unbounded control lane and drive supervision, so a caller cannot send one.
     pub async fn tell(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+    ) -> Result<(), ActorRegistryError> {
+        if crate::actor_monitor::is_ctrl_message(&message.message_type) {
+            return Err(ActorRegistryError::InvalidOperation(
+                "control messages are reserved for the framework",
+            ));
+        }
+        self.tell_framework(ctx, actor_id, message).await
+    }
+
+    /// [`tell`](Self::tell) without the control-message check: the framework's own signals
+    /// (link EXIT) travel this way.
+    pub async fn tell_framework(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
@@ -169,6 +188,56 @@ impl ActorRegistry {
         }
     }
 
+    /// Like [`ActorRegistry::tell_reliable`], but the fallback is the node outbox: the message is
+    /// stored durably under the actor's node and relayed with backoff, sooner when that node is
+    /// seen reachable again. Delivery is at least once; see [`OutboxService`].
+    ///
+    /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in the outbox.
+    /// Returns `Err` only if both paths fail (including a disabled outbox).
+    pub async fn tell_reliable_via_service(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+        outbox: &dyn plexspaces_common::outbox_service::OutboxService,
+    ) -> Result<bool, ActorRegistryError> {
+        match self.tell(ctx, actor_id, message.clone()).await {
+            Ok(()) => {
+                self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Direct);
+                Ok(true)
+            }
+            Err(tell_err) if !tell_err.is_transient() => {
+                self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Failed);
+                Err(tell_err)
+            }
+            Err(tell_err) => {
+                tracing::debug!(
+                    actor_id = %actor_id,
+                    error = %tell_err,
+                    "tell_reliable: direct delivery failed, falling back to the outbox service"
+                );
+                let mut outbox_msg = message;
+                if outbox_msg.receiver_id.is_empty() {
+                    outbox_msg.receiver_id = actor_id.to_string();
+                }
+                match outbox.enqueue(ctx, actor_id.node_id(), outbox_msg).await {
+                    Ok(_) => {
+                        self.scope_metrics(ctx, actor_id)
+                            .record_tell_reliable(TellReliableOutcome::Outbox);
+                        Ok(false)
+                    }
+                    Err(outbox_err) => {
+                        self.scope_metrics(ctx, actor_id)
+                            .record_tell_reliable(TellReliableOutcome::Failed);
+                        Err(ActorRegistryError::SendFailed(format!(
+                            "tell_reliable: direct delivery failed ({tell_err}), outbox fallback also failed ({outbox_err})"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether `actor_id` must be reached through the actor service rather than a local
     /// mailbox: it names another node and has no local sender in the caller's tenant.
     ///
@@ -199,6 +268,24 @@ impl ActorRegistry {
     /// `message.sender_id` and `message.correlation_id` are set here; `message.receiver_id`
     /// defaults to `actor_id`.
     pub async fn ask_with_sender(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+        timeout: Duration,
+        correlation_id: String,
+    ) -> Result<Message, ActorRegistryError> {
+        if crate::actor_monitor::is_ctrl_message(&message.message_type) {
+            return Err(ActorRegistryError::InvalidOperation(
+                "control messages are reserved for the framework",
+            ));
+        }
+        self.ask_framework(ctx, actor_id, message, timeout, correlation_id).await
+    }
+
+    /// [`ask_with_sender`](Self::ask_with_sender) without the control-message check: the
+    /// framework's own probes (`__PING__`) travel this way.
+    pub async fn ask_framework(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,

@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../test-common.sh"
 TARGET_DIR="$REPO_ROOT/target/examples/go/web_crawl"
 WASM_FILE="$TARGET_DIR/web_crawl_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
@@ -28,10 +30,12 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 
+# Default: two nodes. The shard group is placed across the registry, so the application must
+# be deployed on every node.
 if [[ -z "${1:-}" ]]; then
-  NODES="localhost:8091"
+  NODES="localhost:8091 localhost:8094"
 elif [[ "$1" =~ ^[0-9]+$ ]]; then
-  NODES="localhost:$1"
+  NODES=""; for _p in "$@"; do NODES="${NODES:+$NODES }localhost:$_p"; done
 else
   NODES="$*"
   NODES="${NODES//,/ }"
@@ -89,35 +93,12 @@ TEMP_CONFIG="$TEMP_DIR/app-config.toml"
 trap 'rm -rf "${TEMP_DIR:-}" "${APP_ZIP:-}"' EXIT
 APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
-cp "$CONFIG_FILE" "$TEMP_CONFIG"
+render_app_config "$CONFIG_FILE" "$TEMP_CONFIG" "${NODE_LIST[@]}"
 zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
 
 echo "Step 1: Deploy to ${ENTRY_HOST}:${ENTRY_PORT}"
-curl -s -X DELETE "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/applications/$APP_ID" >/dev/null 2>&1 || true
-sleep 1
-_deployed=0
-for _attempt in 1 2 3; do
-  deploy_output=$(curl -s -w "\n%{http_code}" \
-    -X POST "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/applications/deploy" \
-    ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-    -F "application_id=$APP_ID" \
-    -F "name=$APP_NAME" \
-    -F "version=1.0.0" \
-    -F "app_file=@$APP_ZIP" 2>&1)
-  http_code=$(echo "$deploy_output" | tail -n1)
-  response=$(echo "$deploy_output" | sed '$d')
-  if [ "$http_code" = "200" ] && echo "$response" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-    _deployed=1
-    break
-  fi
-  echo "  Deploy attempt $_attempt failed, retrying in 3s..."
-  sleep 3
-done
-if [ "$_deployed" -eq 0 ]; then
-  echo -e "${RED}Deploy failed: $response${NC}"
-  exit 1
-fi
-echo -e "  ${GREEN}Deployed${NC}"
+deploy_app_to_nodes "$APP_ID" "$APP_NAME" "$APP_ZIP" "${NODE_LIST[@]}" || exit 1
+if [ "${#NODE_LIST[@]}" -gt 1 ]; then wait_for_registry_membership "${#NODE_LIST[@]}" 10 3; fi
 rm -rf "$TEMP_DIR"; TEMP_DIR=""
 sleep 2
 
@@ -230,19 +211,7 @@ done
 
 echo ""
 echo "Step 7: Node metrics"
-metrics_response=$(curl -s --max-time 10 \
-  "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/metrics" 2>/dev/null || echo '{}')
-RESP="$metrics_response" python3 - <<'PY'
-import json, os
-try:
-    d = json.loads(os.environ["RESP"])
-    actors   = d.get("actor_count", d.get("actors", "?"))
-    messages = d.get("messages_processed", d.get("total_messages", "?"))
-    print(f"  actors active : {actors}")
-    print(f"  messages      : {messages}")
-except Exception:
-    pass
-PY
+assert_node_metrics "${ENTRY_HOST}" "${ENTRY_PORT}" || exit 1
 
 send_actor() {
   local actor="$1" payload="$2" timeout="${3:-20}"

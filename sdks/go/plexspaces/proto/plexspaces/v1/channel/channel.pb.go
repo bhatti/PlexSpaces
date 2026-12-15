@@ -2110,7 +2110,7 @@ type NackRequest struct {
 	MessageId string                 `protobuf:"bytes,3,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
 	Requeue   bool                   `protobuf:"varint,4,opt,name=requeue,proto3" json:"requeue,omitempty"`
 	// Delay before the message becomes eligible for re-delivery.
-	// When set, the backend stores send_at = now + delay and the dequeue
+	// When set, the backend stores visible_at = now + delay and the dequeue
 	// query skips the message until that timestamp is reached.
 	// Ignored by backends that do not support delayed redelivery.
 	Delay         *durationpb.Duration `protobuf:"bytes,5,opt,name=delay,proto3" json:"delay,omitempty"`

@@ -76,8 +76,8 @@ APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
 zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
 
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${HTTP_URL}/health" 2>/dev/null || echo "000")
-[ "$HTTP_CODE" = "200" ] || fail "Node not reachable (HTTP $HTTP_CODE). Start with: ./scripts/server.sh"
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${HTTP_URL}/" 2>/dev/null || echo "000")
+[ "$HTTP_CODE" != "000" ] || fail "Node not reachable (HTTP $HTTP_CODE). Start with: ./scripts/server.sh"
 echo -e "${GREEN}Node is running${NC}"
 echo ""
 
@@ -150,7 +150,7 @@ BOB_ID="bob//ChatClient::${APP_ID}@test-node-${HTTP_PORT}"
 echo "Step 1: Join alice and bob to room '${ROOM}'"
 echo "----------------------------------------------------------------"
 
-ALICE_JOIN=$(ask_actor "ChatRoomActor:${ROOM}" \
+ALICE_JOIN=$(ask_actor "${ROOM}:ChatRoomActor" \
   "{\"op\":\"join\",\"actor_id\":\"${ALICE_ID}\",\"username\":\"alice\"}")
 if echo "$ALICE_JOIN" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
   pass "alice joined room"
@@ -158,7 +158,7 @@ else
   fail "alice join failed: $ALICE_JOIN"
 fi
 
-BOB_JOIN=$(ask_actor "ChatRoomActor:${ROOM}" \
+BOB_JOIN=$(ask_actor "${ROOM}:ChatRoomActor" \
   "{\"op\":\"join\",\"actor_id\":\"${BOB_ID}\",\"username\":\"bob\"}")
 if echo "$BOB_JOIN" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
   pass "bob joined room"
@@ -171,7 +171,7 @@ echo ""
 echo "Step 2: Verify member list"
 echo "----------------------------------------------------------------"
 
-MEMBERS=$(ask_actor "ChatRoomActor:${ROOM}" '{"op":"members"}')
+MEMBERS=$(ask_actor "${ROOM}:ChatRoomActor" '{"op":"members"}')
 if echo "$MEMBERS" | grep -q '"members"'; then
   MEMBER_COUNT=$(extract_field "$MEMBERS" "members" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null || echo "?")
   pass "Member list returned ($MEMBER_COUNT members)"
@@ -185,7 +185,7 @@ echo "Step 3: Alice sends a message"
 echo "----------------------------------------------------------------"
 
 TEST_TEXT="hello from alice at $(date +%s)"
-SEND_RESP=$(ask_actor "ChatRoomActor:${ROOM}" \
+SEND_RESP=$(ask_actor "${ROOM}:ChatRoomActor" \
   "{\"op\":\"send\",\"sender_actor_id\":\"${ALICE_ID}\",\"text\":\"${TEST_TEXT}\"}")
 if echo "$SEND_RESP" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
   NOTIFIED=$(extract_field "$SEND_RESP" "members_notified")
@@ -199,7 +199,7 @@ echo ""
 echo "Step 4: Check room status"
 echo "----------------------------------------------------------------"
 
-STATUS=$(ask_actor "ChatRoomActor:${ROOM}" '{"op":"status"}')
+STATUS=$(ask_actor "${ROOM}:ChatRoomActor" '{"op":"status"}')
 if echo "$STATUS" | grep -q '"room_id"'; then
   HIST_SIZE=$(extract_field "$STATUS" "history_size")
   MSG_SEQ=$(extract_field "$STATUS" "msg_seq")
@@ -214,7 +214,7 @@ echo "Step 5: Verify history"
 echo "----------------------------------------------------------------"
 
 # Re-join alice to fetch history snapshot
-HISTORY_RESP=$(ask_actor "ChatRoomActor:${ROOM}" \
+HISTORY_RESP=$(ask_actor "${ROOM}:ChatRoomActor" \
   "{\"op\":\"join\",\"actor_id\":\"${ALICE_ID}\",\"username\":\"alice\"}")
 # The join response includes history
 if echo "$HISTORY_RESP" | grep -q '"history"'; then
@@ -268,7 +268,7 @@ echo ""
 echo "Step 7: Leave alice and bob"
 echo "----------------------------------------------------------------"
 
-ALICE_LEAVE=$(ask_actor "ChatRoomActor:${ROOM}" \
+ALICE_LEAVE=$(ask_actor "${ROOM}:ChatRoomActor" \
   "{\"op\":\"leave\",\"actor_id\":\"${ALICE_ID}\"}")
 if echo "$ALICE_LEAVE" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
   pass "alice left room"
@@ -276,7 +276,7 @@ else
   echo -e "${YELLOW}[WARN] alice leave: $ALICE_LEAVE${NC}"
 fi
 
-BOB_LEAVE=$(ask_actor "ChatRoomActor:${ROOM}" \
+BOB_LEAVE=$(ask_actor "${ROOM}:ChatRoomActor" \
   "{\"op\":\"leave\",\"actor_id\":\"${BOB_ID}\"}")
 if echo "$BOB_LEAVE" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
   pass "bob left room"

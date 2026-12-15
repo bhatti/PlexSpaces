@@ -170,7 +170,7 @@ impl Counter {
 - **Timer/Reminder Facets**: TimerFacet, ReminderFacet
 - **Observability Facets**: MetricsFacet, LoggingFacet, ExecutionTraceFacet
 - **Safety Facets**: SchemaValidationFacet
-- **Event Facets**: EventEmitterFacet
+- **Event Facets**: EventEmitterFacet (typed `ActorEvent`s on the tenant topic `actor-events` of the node event bus)
 
 ### Capability Facets (Message Interception Pattern)
 

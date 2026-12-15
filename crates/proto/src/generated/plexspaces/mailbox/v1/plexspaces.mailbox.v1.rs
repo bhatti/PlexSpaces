@@ -68,8 +68,8 @@ pub struct MailboxConfig {
     #[prost(map="string, string", tag="13")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     /// Idempotency store configuration for this mailbox.
-    /// When set, overrides the node-level IdempotencyConfig for this specific mailbox.
-    /// Omit to inherit node-level settings (recommended).
+    /// Idempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup
+    /// (the default). There is no node-level setting to inherit.
     #[prost(message, optional, tag="14")]
     pub idempotency: ::core::option::Option<super::super::common::v1::IdempotencyConfig>,
 }

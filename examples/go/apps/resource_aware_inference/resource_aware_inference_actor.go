@@ -894,7 +894,10 @@ func (rw *RoutingWorkflow) Query(name, _ string) string {
 		if err != nil {
 			return marshal(map[string]any{"error": "cost_report failed: " + err.Error()})
 		}
-		respMap, _ := resp.(map[string]any)
+		respMap, ok := resp.(map[string]any)
+		if !ok {
+			return marshal(map[string]any{"error": "cost_report failed: reply is not an object"})
+		}
 		respMap["workflow_total_cost_usd"] = rw.TotalCost
 		return marshal(respMap)
 	default:

@@ -329,7 +329,7 @@ impl MessageLoop {
         let pong = crate::create_pong_message(ping);
         let sent = self
             .context
-            .send_reply(Some(&ping.correlation_id), &ping.sender_id, ActorId::clone(&self.actor_id), pong)
+            .send_ctrl_reply(Some(&ping.correlation_id), &ping.sender_id, ActorId::clone(&self.actor_id), pong)
             .await;
         match sent {
             Ok(()) => {

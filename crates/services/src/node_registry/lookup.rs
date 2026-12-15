@@ -54,12 +54,13 @@ impl NodeRegistry {
 
         // Check SWIM for liveness. SWIM's last_probe_success reflects probe timing, not the
         // application-level heartbeat.
-        let swim_active = self
-            .swim
-            .get_member(target)
-            .await
-            .map(|m| m.state.is_active())
-            .unwrap_or(false);
+        let swim_active = !Self::is_unknown_node_id(target)
+            && self
+                .swim
+                .get_member(target)
+                .await
+                .map(|m| m.state.is_active())
+                .unwrap_or(false);
 
         // Cache miss but SWIM knows it's alive — synthesize from SWIM state
         if swim_active {
@@ -206,6 +207,10 @@ impl NodeRegistry {
                 .await
                 .into_iter()
                 .filter_map(|member| {
+                    // An unanswered seed is a probe target, not a node.
+                    if Self::is_unknown_node_id(&member.node_id) {
+                        return None;
+                    }
                     if let Some(cluster_name) = cluster_filter {
                         if member.metadata.get("cluster") != Some(&cluster_name.to_string()) {
                             return None;

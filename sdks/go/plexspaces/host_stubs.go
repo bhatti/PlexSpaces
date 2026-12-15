@@ -93,6 +93,7 @@ func ResetStubs() {
 	stubState.nowMs = 0
 	stubState.useRealTime = false
 	resetStubJournal()
+	resetStubTasks()
 }
 
 // GetStubStoppedActors returns actor IDs passed to hostStop.

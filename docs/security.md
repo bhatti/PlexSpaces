@@ -805,7 +805,7 @@ A user's `roles`, `groups` and `allowed_namespaces` are privileges (they feed `a
 API tokens provide long-lived programmatic access for CI/CD pipelines, scripts, and SDKs. They follow the GitHub Personal Access Token (PAT) pattern:
 
 - **Format**: a signed ES256 JWT, the same token type as a session JWT, with the token's id as `jti`, the scopes as `roles` and the capped namespaces as `namespaces`
-- **Storage**: the `api_tokens` row holds the metadata (id, owner, tenant, name, id prefix, scopes, namespaces, expiry, admin flag, last use); the signed token itself is returned once at creation and is not stored. There is no hash column: the token is a signed JWT whose `jti` is the row's `token_id`, so the id is the lookup key (rejected: a `token_hash` column that only repeated the id). The `token_hash` column was dropped from the original `018_api_tokens` schema in place, so **an existing database must be recreated**
+- **Storage**: the `api_tokens` row holds the metadata (id, owner, tenant, name, id prefix, scopes, roles, namespaces, expiry, admin flag, last use); the signed token itself is returned once at creation and is not stored. There is no hash column: the token is a signed JWT whose `jti` is the row's `token_id`, so the id is the lookup key (rejected: a `token_hash` column that only repeated the id). The `token_hash` column was dropped from the original `018_api_tokens` schema in place, so **an existing database must be recreated**
 - **Last use**: each request authenticated with an unrevoked API token calls `record_use`, a conditional `UPDATE` that sets `last_used_at` only when it is empty or older than 60 s, so a busy token causes at most one write a minute and otherwise one cheap statement per request. It runs best effort after the revocation check: a failure is logged (`auth.api_token.record_use_failed`) and never fails the request, and a revoked token is never recorded. Rejected: a write per request, and a fire-and-forget task (it would drop the failure log's ordering and the node has no similar spawned work on this path)
 - **Display**: the token is shown exactly once at creation time
 - **Validation**: the signature and expiry are verified like any JWT, then the `jti` is checked against the revocation record in `api_tokens`; a token that cannot be proved unrevoked is refused
@@ -813,7 +813,11 @@ API tokens provide long-lived programmatic access for CI/CD pipelines, scripts, 
 ### Creating API Tokens
 
 **Via Dashboard:**
-Visit `/dashboard/tokens` → Click "Create Token" → Set name, scopes, and TTL → Copy the plaintext token immediately.
+Visit `/dashboard/tokens` → Click "Create Token" → Set name, scopes, roles, and TTL → Copy the plaintext token immediately.
+
+**Token roles.** `CreateApiTokenRequest.roles` (gRPC) and `roles` in the `POST /api/v1/auth/tokens` body (the page has a roles field and, for admins, an "Admin token" checkbox) set the token's roles, which become the JWT `roles` claim; the `admin` role makes the token an admin token (`is_admin`). Empty roles give a regular token. Decision: a token carries only roles its creator holds, and `admin` only when the creator is an admin of the tenant (`grant_token_roles`, shared by both doors; `PERMISSION_DENIED` / `403` otherwise), so a regular user creates regular tokens and never an admin one, while an admin creates either. Minting for another user keeps the existing cap: the token is never more privileged than that user. Scopes stay on the row and are not part of the JWT. The roles are bounded (16 entries of 1 to 64 characters `A-Z a-z 0-9 . _ -`).
+
+**First user.** The first user created in a tenant is its admin; the check is part of the `INSERT`, so two simultaneous first logins cannot both (or neither) become admin. Later users are regular until an admin changes them with `UpdateUser`. With authentication off every caller is an admin and none of this applies.
 
 **Via API (with session JWT or existing API token):**
 ```bash
@@ -1150,7 +1154,7 @@ treats the guest's request as untrusted:
 - **Credentials** come from the environment variables a link names (`api_key_env_var`,
   `bearer_token_env_var`). A variable that is unset or empty fails the node at startup with
   an error naming the link and the variable (never a value), so a link never sends requests
-  without the credential the operator configured. Every link header value is marked sensitive.
+  without the credential the operator configured. A link with `optional_credential: true` (for links not every deployment uses, such as an LLM API) starts anyway, logs a warning, and fails every call with an error naming the variable until it is set. Every link header value is marked sensitive.
 
 **SSRF trust model.** A guest never supplies a destination: it names a link, and the base URL
 of every link is operator configuration (a userinfo, query or fragment in it is refused). The
@@ -1286,18 +1290,27 @@ startup loader. Consequences:
 
 `ApplicationSpec.seed_nodes` makes the node dial the listed addresses at deploy time, so it is
 the address of an outbound connection chosen by whoever deploys. Decision: a deploy that arrives
-through the API (a request the auth layer processed) with non-empty `seed_nodes` is refused with
-`PERMISSION_DENIED` unless the caller is a system administrator or the node runs with
-authentication off (there is no tenant boundary to protect, so an API deploy may connect seed
-nodes); the operator path (the apps-directory loader, release config) still connects. The origin is
+through the API (a request the auth layer processed) may name only addresses the operator vetted in
+`SecurityConfig.application_seed_node_allowlist` (`runtime.security` in the release file, exact
+`host:port` text, validated at startup). Any other address is refused with `PERMISSION_DENIED`
+naming the address, unless the caller is a system administrator or the node runs with
+authentication off (there is no tenant boundary to protect); the operator path (the apps-directory
+loader, release config) still connects to anything. The list is empty by default, so a node
+that sets nothing refuses every tenant `seed_nodes`. Multi-node applications and the example
+`test.sh` scripts therefore need their peers listed once by the operator (`release-auth.yaml`
+lists the localhost nodes 8091 to 8094). The origin is
 typed: the `DeployApplication` RPC REQUIRES the auth-layer marker and answers `UNAUTHENTICATED`
 without it (fail closed), the apps-directory loader calls its own method with the spec and tenant
 (never a request), and both feed `DeployOrigin::{Api(ctx), Operator}` into `authorize_seed_nodes`,
 which runs before anything is registered or dialled. A missing marker is never read as "operator".
+No token can be a system administrator (a request-derived context always carries a tenant), so
+giving a test token more roles does not open `seed_nodes`; the allow-list does.
 Rejected alternatives: inferring the operator from a missing marker (one request that skipped the
 layer would become the operator), accepting
 only addresses of registered nodes (the registry holds addresses peers announced, not
-addresses an operator vetted), and silently ignoring the field
+addresses an operator vetted), refusing every tenant `seed_nodes` (multi-node applications could
+not be deployed through the API), letting a tenant admin name any address (an outbound-connection
+choice for every tenant admin), and silently ignoring the field
 (the deployer would believe the application is clustered).
 
 ## Local Testing

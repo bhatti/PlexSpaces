@@ -711,7 +711,7 @@ use super::*;
     }
 
     #[tokio::test]
-    async fn test_protocol_select_probe_target() {
+    async fn test_protocol_due_probe_targets() {
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
@@ -719,16 +719,16 @@ use super::*;
         );
 
         // No members - should return None
-        assert!(protocol.select_probe_target().await.is_none());
+        assert!(protocol.due_probe_targets().await.is_empty());
 
         // Add a member
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
         protocol.upsert_member(member).await;
 
         // Should return the member
-        let target = protocol.select_probe_target().await;
-        assert!(target.is_some());
-        assert_eq!(target.unwrap().node_id, "node-1");
+        let targets = protocol.due_probe_targets().await;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].node_id, "node-1");
     }
 
     #[tokio::test]
@@ -841,7 +841,7 @@ use super::*;
         );
 
         // Operations on empty cluster should not panic
-        assert!(protocol.select_probe_target().await.is_none());
+        assert!(protocol.due_probe_targets().await.is_empty());
         assert!(protocol.select_indirect_targets("any").await.is_empty());
         protocol.check_suspect_timeouts().await;
         protocol.reap_dead_nodes().await;
@@ -939,8 +939,7 @@ use super::*;
         protocol.upsert_member(self_member).await;
 
         // Self should not appear in probe targets
-        let target = protocol.select_probe_target().await;
-        assert!(target.is_none() || target.as_ref().unwrap().node_id != "local-node");
+        assert!(protocol.due_probe_targets().await.is_empty());
     }
 
     #[tokio::test]
@@ -1059,4 +1058,258 @@ use super::*;
         // full-1 is excluded (it's the target), full-2 must be a candidate
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].node_id, "full-2");
+    }
+
+    // ============================================================
+    // Probe scheduling: jitter, backoff, revival
+    // ============================================================
+
+    fn scheduling_config() -> SwimRuntimeConfig {
+        SwimRuntimeConfig {
+            probe_interval: Duration::from_secs(5),
+            probe_backoff_max: Duration::from_secs(60),
+            dead_node_reap_timeout: Duration::from_secs(1),
+            ..Default::default()
+        }
+    }
+
+    fn peer(id: &str) -> SwimMember {
+        SwimMember::new(id.to_string(), format!("localhost:{id}"))
+    }
+
+    #[test]
+    fn the_wait_after_failures_doubles_up_to_the_cap_and_never_drops_below_the_interval() {
+        let config = scheduling_config();
+        let ceilings: Vec<u64> = (0..6).map(|n| config.probe_delay_ceiling(n).as_secs()).collect();
+        assert_eq!(ceilings, vec![5, 10, 20, 40, 60, 60]);
+        assert_eq!(config.probe_delay_ceiling(u32::MAX), Duration::from_secs(60));
+
+        let capped_below_the_interval =
+            SwimRuntimeConfig { probe_backoff_max: Duration::from_secs(1), ..scheduling_config() };
+        assert_eq!(capped_below_the_interval.probe_delay_ceiling(3), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_next_probe_delay_is_jittered_within_its_bounds() {
+        let config = scheduling_config();
+        for _ in 0..500 {
+            let answered = config.next_probe_delay(0);
+            assert!(answered >= Duration::from_secs(4) && answered <= Duration::from_secs(6));
+            let failed = config.next_probe_delay(3);
+            assert!(failed >= config.probe_interval && failed <= config.probe_delay_ceiling(3));
+        }
+        // Spread: the delays after the same failures are not all one value.
+        let distinct: std::collections::HashSet<Duration> =
+            (0..50).map(|_| config.next_probe_delay(4)).collect();
+        assert!(distinct.len() > 1);
+    }
+
+    #[tokio::test]
+    async fn every_due_member_is_probed_the_longest_waiting_first() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        let now = Instant::now();
+        let mut later = peer("later");
+        later.next_probe_at = now + Duration::from_secs(30);
+        let mut oldest = peer("oldest");
+        oldest.next_probe_at = now - Duration::from_secs(20);
+        let mut recent = peer("recent");
+        recent.next_probe_at = now - Duration::from_secs(1);
+        for member in [later, oldest, recent] {
+            protocol.upsert_member(member).await;
+        }
+
+        let due: Vec<String> =
+            protocol.due_probe_targets().await.into_iter().map(|m| m.node_id).collect();
+        assert_eq!(due, vec!["oldest", "recent"]);
+        protocol.confirm_probe_success(peer("oldest"), Instant::now()).await;
+        protocol.confirm_probe_success(peer("recent"), Instant::now()).await;
+        assert!(protocol.due_probe_targets().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dead_member_is_still_probed_but_this_node_and_thin_nodes_are_not() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        protocol.upsert_member(peer("local")).await;
+        let mut thin = peer("thin");
+        thin.metadata.insert("node_type".into(), "thin".into());
+        protocol.upsert_member(thin).await;
+        protocol.upsert_member(peer("dead")).await;
+        protocol.declare_dead("dead").await;
+
+        let due = protocol.due_probe_targets().await;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].node_id, "dead");
+        assert_eq!(due[0].state, NodeState::Dead);
+    }
+
+    #[tokio::test]
+    async fn an_answered_probe_revives_a_suspect_or_dead_member_and_clears_its_failures() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        for id in ["suspect", "dead"] {
+            protocol.upsert_member(peer(id)).await;
+            protocol.record_probe_failure(id).await;
+        }
+        protocol.suspect_member("suspect").await;
+        protocol.declare_dead("dead").await;
+        assert_eq!(protocol.get_member("suspect").await.unwrap().failed_probes, 1);
+
+        for id in ["suspect", "dead"] {
+            protocol.confirm_probe_success(peer(id), Instant::now()).await;
+            let member = protocol.get_member(id).await.unwrap();
+            assert_eq!(member.state, NodeState::Alive, "{id}");
+            assert_eq!(member.failed_probes, 0, "{id}");
+            assert!(member.next_probe_at > Instant::now() + Duration::from_secs(3), "{id}");
+        }
+        let updates = protocol.get_piggyback_updates().await;
+        assert!(updates.iter().any(|u| u.node_id == "dead" && u.state == NodeState::Alive));
+    }
+
+    #[tokio::test]
+    async fn an_answered_probe_adds_an_unknown_member() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        protocol.confirm_probe_success(peer("new"), Instant::now()).await;
+        let member = protocol.get_member("new").await.unwrap();
+        assert_eq!(member.state, NodeState::Alive);
+        assert!(member.next_probe_at > Instant::now() + Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn an_alive_or_suspect_member_is_re_probed_within_a_protocol_period() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        let period = protocol.config().protocol_period;
+        protocol.upsert_member(peer("flaky")).await;
+        for failures in 1..=3u32 {
+            let before = Instant::now();
+            protocol.record_probe_failure("flaky").await;
+            if failures == 1 {
+                protocol.suspect_member("flaky").await;
+            }
+            let member = protocol.get_member("flaky").await.unwrap();
+            assert_eq!(member.failed_probes, failures);
+            let wait = member.next_probe_at.duration_since(before);
+            // Far below the backoff a dead member would get (the probe interval and more).
+            assert!(wait <= period.mul_f64(1.2) + Duration::from_secs(2), "{wait:?}");
+            assert!(wait < protocol.config().probe_interval, "{wait:?}");
+        }
+        protocol.record_probe_failure("nobody").await;
+        assert!(protocol.get_member("nobody").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_dead_member_is_probed_less_often_with_each_failure() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        protocol.upsert_member(peer("down")).await;
+        protocol.declare_dead("down").await;
+        for failures in 1..=4u32 {
+            let before = Instant::now();
+            protocol.record_probe_failure("down").await;
+            let member = protocol.get_member("down").await.unwrap();
+            assert_eq!(member.failed_probes, failures);
+            let wait = member.next_probe_at.duration_since(before);
+            assert!(wait >= Duration::from_secs(5), "failure {failures}: {wait:?}");
+            assert!(
+                wait <= protocol.config().probe_delay_ceiling(failures) + Duration::from_secs(1),
+                "failure {failures}: {wait:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_that_left_during_a_probe_stays_left_when_the_old_answer_arrives() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        protocol.upsert_member(peer("gone")).await;
+        // The probe started a moment before the member was unregistered.
+        let probe_started = Instant::now() - Duration::from_secs(1);
+        protocol.leave_member("gone").await;
+
+        assert!(!protocol.confirm_probe_success(peer("gone"), probe_started).await);
+        assert_eq!(protocol.get_member("gone").await.unwrap().state, NodeState::Left);
+    }
+
+    #[tokio::test]
+    async fn a_registration_under_a_new_address_moves_the_probe_to_it() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        protocol.upsert_member(peer("moved")).await;
+        protocol.record_probe_failure("moved").await;
+        protocol.members.write().await.get_mut("moved").unwrap().next_probe_at =
+            Instant::now() + Duration::from_secs(30);
+
+        protocol.reactivate_member("moved", "localhost:9999").await;
+
+        let member = protocol.get_member("moved").await.unwrap();
+        assert_eq!(member.address, "localhost:9999");
+        assert_eq!(member.failed_probes, 0);
+        assert!(member.next_probe_at <= Instant::now(), "probed at the new address at once");
+    }
+
+    #[tokio::test]
+    async fn an_answered_probe_keeps_the_metadata_the_member_registered_with() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        let mut registered = peer("gpu-node");
+        registered.metadata.insert("gpu".into(), "yes".into());
+        protocol.upsert_member(registered).await;
+        let mut answer = peer("gpu-node");
+        answer.metadata.insert("cluster".into(), "heat".into());
+
+        protocol.confirm_probe_success(answer, Instant::now()).await;
+
+        let metadata = protocol.get_member("gpu-node").await.unwrap().metadata;
+        assert_eq!(metadata.get("gpu").map(String::as_str), Some("yes"));
+        assert_eq!(metadata.get("cluster").map(String::as_str), Some("heat"));
+    }
+
+    #[tokio::test]
+    async fn registering_a_node_again_makes_a_left_or_dead_member_probe_able() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        for id in ["left", "dead", "alive"] {
+            protocol.upsert_member(peer(id)).await;
+        }
+        protocol.leave_member("left").await;
+        protocol.declare_dead("dead").await;
+        for id in ["left", "dead", "alive"] {
+            protocol.reactivate_member(id, &format!("localhost:{id}")).await;
+        }
+        protocol.reactivate_member("nobody", "localhost:1").await;
+
+        for id in ["left", "dead", "alive"] {
+            assert_eq!(protocol.get_member(id).await.unwrap().state, NodeState::Alive, "{id}");
+        }
+        assert!(protocol.get_member("nobody").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_dead_placeholder_is_never_reaped_but_a_dead_node_is() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        for id in ["_unknown_01SEED", "real-node"] {
+            protocol.upsert_member(peer(id)).await;
+            protocol.declare_dead(id).await;
+            protocol.members.write().await.get_mut(id).unwrap().state_changed_at =
+                Instant::now() - Duration::from_secs(10);
+        }
+
+        protocol.reap_dead_nodes().await;
+
+        assert!(protocol.get_member("_unknown_01SEED").await.is_some());
+        assert!(protocol.get_member("real-node").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_member_that_left_on_purpose_is_not_probed_until_it_answers_again() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:8000".into(), scheduling_config());
+        protocol.upsert_member(peer("gone")).await;
+
+        protocol.leave_member("gone").await;
+
+        let member = protocol.get_member("gone").await.unwrap();
+        assert_eq!(member.state, NodeState::Left);
+        assert!(!member.state.is_active());
+        assert!(protocol.due_probe_targets().await.is_empty());
+        // A second call changes nothing; an unknown member is ignored.
+        protocol.leave_member("gone").await;
+        protocol.leave_member("nobody").await;
+        assert!(protocol.get_member("nobody").await.is_none());
+
+        // The node is connected to again and answers: it is alive.
+        protocol.confirm_probe_success(peer("gone"), Instant::now()).await;
+        assert_eq!(protocol.get_member("gone").await.unwrap().state, NodeState::Alive);
     }

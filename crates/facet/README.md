@@ -18,7 +18,7 @@ and [Getting Started](../../docs/getting-started.md).
 | `FacetManager` | `src/facet_manager.rs` | Actor-id keyed storage of containers |
 | `capabilities::{keyvalue, locks, registry, process_groups, http_client}` | `src/capabilities/` | Capability facets that short-circuit well-known method names |
 | `capabilities::http_client::HttpClientFacet` | `src/capabilities/http_client.rs` | Tenant-scoped outbound HTTP through the node's service links (`request(link, req)`); see [Detailed Design - HttpClientFacet](../../docs/detailed-design.md#httpclientfacet) |
-| `EventEmitterFacet`, `VirtualActorLifecycleFacet`, `facet_helpers` | `src/` | Event fan-out, lifecycle trait for virtual actors, proto config helpers |
+| `EventEmitterFacet`, `VirtualActorLifecycleFacet`, `facet_helpers` | `src/` | Event fan-out (`EventEmitterFacet` publishes typed `ActorEvent`s on the node event bus topic `actor-events`), lifecycle trait for virtual actors, proto config helpers |
 
 ### Tenant scope
 

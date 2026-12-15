@@ -94,6 +94,8 @@ mod idle {
     struct StopRecorder {
         stops: Mutex<Vec<(String, String, ActorId)>>,
         fail: AtomicBool,
+        /// When set, a stop answers that the actor is already gone.
+        gone: AtomicBool,
         /// When set, a stop announces itself on `entered` and waits for `release`.
         gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     }
@@ -136,6 +138,11 @@ mod idle {
             if let Some((entered, release)) = &self.gate {
                 entered.notify_one();
                 release.notified().await;
+            }
+            if self.gone.load(Ordering::SeqCst) {
+                return Err(plexspaces_service_traits::ActorFactoryError::NotFound(
+                    actor_id.to_string(),
+                ));
             }
             if self.fail.load(Ordering::SeqCst) {
                 return Err("stop failed".into());
@@ -312,6 +319,88 @@ mod idle {
     }
 
     #[tokio::test]
+    async fn an_actor_that_is_already_gone_is_untracked_and_not_retried() {
+        let (manager, clock) = create_test_manager_with_clock().await;
+        lazy(&manager, "vanished").await;
+        clock.advance(TIMEOUT);
+
+        let manager = Arc::new(manager);
+        let factory = Arc::new(StopRecorder::default());
+        factory.gone.store(true, Ordering::SeqCst);
+        assert!(pass(&manager, &factory).await.is_empty());
+        assert_eq!(factory.stopped().len(), 1);
+
+        // Untracked: the next pass makes no stop call for it.
+        assert!(pass(&manager, &factory).await.is_empty());
+        assert_eq!(factory.stopped().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_actor_whose_type_bucket_is_missing_is_still_untracked_and_not_retried() {
+        let (manager, clock) = create_test_manager_with_clock().await;
+        let (ctx, actor_id) = lazy(&manager, "orphaned").await;
+        // The idle scan reads the access stamps; a stamp can outlive the type bucket that
+        // tracked its actor (the actor was tracked under another type than the one now computed
+        // from its metadata, or the bucket went with its namespace).
+        crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type).clear();
+        clock.advance(TIMEOUT);
+
+        let manager = Arc::new(manager);
+        let factory = Arc::new(StopRecorder::default());
+        factory.gone.store(true, Ordering::SeqCst);
+        assert!(pass(&manager, &factory).await.is_empty());
+        assert_eq!(factory.stopped().len(), 1);
+        assert!(manager.access_stamp(&ctx, &actor_id).is_none());
+
+        // Untracked: the passes after it make no stop call for it.
+        assert!(pass(&manager, &factory).await.is_empty());
+        assert_eq!(factory.stopped().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn untracking_drops_the_instance_from_whichever_type_bucket_holds_it() {
+        let (manager, _clock) = create_test_manager_with_clock().await;
+        let (ctx, actor_id) = lazy(&manager, "misfiled").await;
+        {
+            // Filed under a type other than the one its metadata names.
+            let mut by_type = crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type);
+            let (key, instances) = by_type.drain().next().unwrap();
+            let other = crate::virtual_actor_manager::types::TypeKey::new(&key.tenant_id, &key.namespace, "SomeOtherType");
+            by_type.insert(other, instances);
+        }
+
+        manager.remove_from_active_tracking(&ctx, &actor_id).await;
+
+        assert!(manager.access_stamp(&ctx, &actor_id).is_none());
+        assert!(crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_actor_that_ends_on_its_own_is_untracked_by_the_teardown() {
+        let (manager, clock) = create_test_manager_with_clock().await;
+        let manager = Arc::new(manager);
+        manager.actor_registry.set_virtual_actor_manager(Arc::clone(&manager)).await;
+        let (ctx, actor_id) = lazy(&manager, "ended").await;
+        let (_, other) = lazy(&manager, "alive").await;
+        assert!(manager.access_stamp(&ctx, &actor_id).is_some());
+
+        // The teardown every stop cause ends in (here with no explicit stop before it).
+        manager
+            .actor_registry
+            .teardown_actor(&ctx, &actor_id, None, crate::ExitReason::Normal)
+            .await;
+
+        assert!(manager.access_stamp(&ctx, &actor_id).is_none());
+        // Only the ended actor leaves the tracking; the pass finds no stop to attempt for it.
+        assert!(manager.access_stamp(&ctx, &other).is_some());
+        clock.advance(TIMEOUT);
+        let factory = Arc::new(StopRecorder::default());
+        pass(&manager, &factory).await;
+        let stopped: Vec<_> = factory.stopped().into_iter().map(|s| s.2.name().to_string()).collect();
+        assert_eq!(stopped, vec!["alive".to_string()]);
+    }
+
+    #[tokio::test]
     async fn failed_stop_keeps_the_actor_tracked_for_the_next_pass() {
         let (manager, clock) = create_test_manager_with_clock().await;
         lazy(&manager, "stuck").await;
@@ -370,6 +459,33 @@ mod idle {
         assert!(manager.access_stamp(&ctx, &actor_id).is_none());
         clock.advance(TIMEOUT);
         assert!(idle_ids(&manager).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_actor_activated_again_during_its_stop_stays_tracked() {
+        let (manager, clock) = create_test_manager_with_clock().await;
+        let (ctx, actor_id) = lazy(&manager, "reborn").await;
+        clock.advance(TIMEOUT);
+        let manager = Arc::new(manager);
+        let factory = Arc::new(StopRecorder {
+            gate: Some((tokio::sync::Notify::new(), tokio::sync::Notify::new())),
+            ..StopRecorder::default()
+        });
+        let passing = {
+            let (manager, factory) = (Arc::clone(&manager), Arc::clone(&factory));
+            tokio::spawn(async move { pass(&manager, &factory).await })
+        };
+
+        // The stop is in progress: the old incarnation is torn down and a new one is activated
+        // before the pass finishes its bookkeeping.
+        let (entered, release) = factory.gate.as_ref().unwrap();
+        entered.notified().await;
+        manager.remove_from_active_tracking(&ctx, &actor_id).await;
+        manager.mark_activated(&ctx, &actor_id).await.unwrap();
+        release.notify_one();
+        passing.await.unwrap();
+
+        assert!(manager.access_stamp(&ctx, &actor_id).is_some(), "the new incarnation is tracked");
     }
 
     #[tokio::test]

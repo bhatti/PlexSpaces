@@ -253,9 +253,9 @@ func (j *JobQueueLeader) handleUpgradeWorkers(payloadJSON string) string {
 		if err != nil {
 			replies = append(replies, map[string]any{"worker_id": workerID, "error": err.Error()})
 		} else {
-			replyStr, _ := reply.(string)
-			status := plexspaces.WasmJSONExtractStr(replyStr, "status")
-			version := plexspaces.WasmJSONExtractStr(replyStr, "version")
+			replyMap, _ := reply.(map[string]any)
+			status, _ := replyMap["status"].(string)
+			version, _ := replyMap["version"].(string)
 			replies = append(replies, map[string]any{
 				"worker_id": workerID,
 				"status":    status,

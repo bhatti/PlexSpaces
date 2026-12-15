@@ -36,7 +36,7 @@ async fn enable_persistence_spawns_a_durable_actor_on_the_nodes_channel_reposito
     .await
     .expect("an in-memory channel repository");
     let factory =
-        ActorFactoryImpl::new_arc(create_test_service_locator().await, Some(repository), None).await;
+        ActorFactoryImpl::new_arc(create_test_service_locator().await, Some(repository)).await;
     let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
     let spec = make_spawn_spec(&test_actor_id("durable-actor"), "test-type", persistent_config(), HashMap::new());
 
@@ -61,6 +61,23 @@ impl plexspaces_channel::ChannelRepository for InMemoryOnlyRepository {
         };
         Ok(Arc::from(plexspaces_channel::create_channel(ctx, config).await?))
     }
+
+    async fn get_or_create_with_claim(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+        _options: plexspaces_channel::ClaimOptions,
+    ) -> plexspaces_channel::ChannelResult<Arc<dyn plexspaces_channel::Channel>> {
+        self.get_or_create(ctx, name).await
+    }
+
+    async fn pending_channels(
+        &self,
+        _prefix: &str,
+        _limit: u32,
+    ) -> plexspaces_channel::ChannelResult<Vec<plexspaces_channel::PendingChannel>> {
+        Ok(Vec::new())
+    }
 }
 
 #[tokio::test]
@@ -73,7 +90,6 @@ async fn enable_persistence_with_a_non_durable_channel_fails_with_a_persistence_
     let factory = ActorFactoryImpl::new_arc(
         locator as Arc<dyn plexspaces_actor::ServiceLocator>,
         Some(Arc::new(InMemoryOnlyRepository)),
-        None,
     )
     .await;
     let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
@@ -96,6 +112,23 @@ impl plexspaces_channel::ChannelRepository for ScopeRecordingRepository {
         self.0.lock().unwrap().push((ctx.tenant_id().to_string(), ctx.namespace().to_string()));
         Err(plexspaces_channel::ChannelError::BackendError("recording only".to_string()))
     }
+
+    async fn get_or_create_with_claim(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+        _options: plexspaces_channel::ClaimOptions,
+    ) -> plexspaces_channel::ChannelResult<Arc<dyn plexspaces_channel::Channel>> {
+        self.get_or_create(ctx, name).await
+    }
+
+    async fn pending_channels(
+        &self,
+        _prefix: &str,
+        _limit: u32,
+    ) -> plexspaces_channel::ChannelResult<Vec<plexspaces_channel::PendingChannel>> {
+        Ok(Vec::new())
+    }
 }
 
 async fn factory_with_repository(repo: Arc<dyn plexspaces_channel::ChannelRepository>) -> Arc<ActorFactoryImpl> {
@@ -103,7 +136,7 @@ async fn factory_with_repository(repo: Arc<dyn plexspaces_channel::ChannelReposi
     use plexspaces_node::create_default_service_locator;
     let locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     register_test_type(locator.get_behavior_registry().await.unwrap()).await;
-    ActorFactoryImpl::new_arc(locator as Arc<dyn plexspaces_actor::ServiceLocator>, Some(repo), None).await
+    ActorFactoryImpl::new_arc(locator as Arc<dyn plexspaces_actor::ServiceLocator>, Some(repo)).await
 }
 
 /// Registers `test-type` in every scope these tests spawn in (the registry is keyed by scope).

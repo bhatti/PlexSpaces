@@ -24,6 +24,20 @@ Structured errors from the host can be parsed with **`HostError.ParseErrorDetail
 
 Convenience wrappers over the raw WIT host functions, available without extra imports.
 
+### Actor state snapshots (`plexspaces-statefile`)
+
+A WASM actor instance is replaced after every message, so an actor that embeds `BaseActor` keeps its
+fields only if it defines `MarshalStateWASM`/`UnmarshalStateWASM`. `cmd/plexspaces-statefile` writes both
+from the struct; run it in the actor package before `tinygo build`:
+
+```bash
+go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile   # writes plexspaces_state_wasm.go
+go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile -n # check only, write nothing
+```
+
+Supported field types and limits: [polyglot guide](../../docs/polyglot.md) ("State persistence").
+Reading is done by `StateDecode` and the `State*` helpers (`state_decode.go`).
+
 ### Process Groups
 
 ```go
@@ -98,6 +112,23 @@ page, err := d.Read(1, 100)
 ```
 
 See [docs/sdk.md](../../docs/sdk.md) for the replay semantics.
+
+### Background tasks (`host.Tasks()`)
+
+Durable work run by the workers of an elastic pool, in the actor's own tenant and namespace
+(WIT `host-tasks`; the queue must be configured in `runtime.tasks`). Host errors arrive as
+`*HostError` with the host's text.
+
+```go
+tasks := plexspaces.NewHost().Tasks()
+id, err := tasks.Submit("jobs", "resize", payload, plexspaces.SubmitOptions{
+    IdempotencyKey: "order-42", Delay: 5 * time.Second, // optional; delay at most 7 days
+})
+rec, err := tasks.Get(id) // rec.Status, rec.Attempts, rec.Result once finished
+err = tasks.Cancel(id)    // only before it starts
+```
+
+Under test the stub keeps tasks PENDING; `SetStubTaskStatus` moves one on.
 
 ### Object Registry
 

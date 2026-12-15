@@ -523,6 +523,16 @@ use super::{
     #[tokio::test]
     async fn narrowing_grants_revokes_only_the_tokens_no_longer_covered() {
         let f = fixture().await;
+        // The tenant's first user is an admin, whose tokens are never narrowed; this is about a member.
+        f.service
+            .user_repo
+            .update_user(&UpdateUserRequest {
+                user_id: f.user_a.user_id.clone(),
+                admin: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let admin = (f.tenant_a.as_str(), "admin", true);
         let (wide, narrow, none, all) = (
             mint_token(&f, &["a", "b"]).await,
@@ -633,6 +643,68 @@ use super::{
 
         let invalid = mint(&["a/b"], true).await.unwrap_err();
         assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn the_first_user_of_each_tenant_is_its_admin_and_later_users_are_not() {
+        let f = fixture().await;
+        assert!(f.user_a.admin && f.user_b.admin, "each tenant's first user is its admin");
+        let (second, created) = f
+            .service
+            .user_repo
+            .get_or_create_by_email(&GetOrCreateByEmailRequest {
+                email: "second@example.com".to_string(),
+                tenant_id: f.tenant_a.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(created && !second.admin);
+        let stored = f.service.user_repo.find_by_id(&second.user_id).await.unwrap().unwrap();
+        assert!(!stored.admin);
+    }
+
+    /// Roles a token carries are capped by what the minter holds: a regular user mints regular
+    /// tokens (or ones with roles it holds) and never an admin token; an admin may mint either.
+    #[tokio::test]
+    async fn token_roles_are_capped_by_the_minters_roles_and_admin_status() {
+        let f = fixture().await;
+        let mint = |roles: &[&str], admin: bool, caller_roles: &str| {
+            let mut req = request(
+                CreateApiTokenRequest {
+                    name: "ci".to_string(),
+                    roles: strings(roles),
+                    ..Default::default()
+                },
+                &f.tenant_a,
+                &f.user_a.user_id,
+                admin,
+            );
+            req.metadata_mut().insert("x-user-roles", MetadataValue::try_from(caller_roles).unwrap());
+            f.service.create_api_token(req)
+        };
+
+        let regular = mint(&[], false, "developer").await.unwrap().into_inner().token.unwrap();
+        assert!(regular.roles.is_empty() && !regular.is_admin);
+        let held = mint(&["developer"], false, "developer").await.unwrap().into_inner().token.unwrap();
+        assert_eq!(held.roles, strings(&["developer"]));
+        assert!(!held.is_admin);
+
+        assert_eq!(
+            mint(&["admin"], false, "developer,admin").await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            mint(&["billing"], false, "developer").await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(mint(&["a b"], true, "").await.unwrap_err().code(), tonic::Code::InvalidArgument);
+
+        let admin = mint(&["admin", "ops"], true, "admin").await.unwrap().into_inner().token.unwrap();
+        assert_eq!(admin.roles, strings(&["admin", "ops"]));
+        assert!(admin.is_admin);
+        let stored = f.service.token_repo.list_for_user(&f.user_a.user_id, 0, 10).await.unwrap().0;
+        assert!(stored.iter().any(|t| t.is_admin && t.roles == strings(&["admin", "ops"])));
     }
 
     /// The minter cap comes from the grant the auth layer stamped on the request.

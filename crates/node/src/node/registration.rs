@@ -141,6 +141,24 @@ impl Node {
         Ok(())
     }
 
+    /// Starts the SWIM probe loop of the node registry: peers are pinged for as long as the node
+    /// runs, which keeps their registrations fresh (a probe answer refreshes the heartbeat the
+    /// stale-registration scan reads) and finds a peer that restarts. Call once the node is
+    /// listening; [`Self::stop_swim_probing`] ends it at shutdown.
+    pub(super) async fn start_swim_probing(&self) {
+        match self.service_locator.get_node_registry().await {
+            Some(node_registry) => node_registry.start_gossip_protocol(),
+            None => tracing::warn!("No NodeRegistry: peers will not be probed"),
+        }
+    }
+
+    /// Stops the probe loop started by [`Self::start_swim_probing`].
+    pub(super) async fn stop_swim_probing(&self) {
+        if let Some(node_registry) = self.service_locator.get_node_registry().await {
+            node_registry.stop_gossip_protocol().await;
+        }
+    }
+
     /// Connect to cluster_seed_nodes if configured (non-blocking; the node is already listening).
     pub(super) fn spawn_seed_node_connection(
         &self,

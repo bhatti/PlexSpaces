@@ -84,6 +84,8 @@ struct ResolvedLink {
     breaker: Arc<CircuitBreaker>,
     /// Headers the link sets on every request (parsed once at startup).
     link_headers: HeaderMap,
+    /// Set when an optional credential variable was unset at startup: every call fails with it.
+    missing_credential: Option<String>,
     /// Tenants allowed to use the link; empty allows all.
     allowed_tenants: Vec<String>,
 }
@@ -180,13 +182,23 @@ impl ResolvedLink {
         })?;
         let cb_cfg = circuit_breaker_for_link(&link.name, &policy);
         let breaker = Arc::new(CircuitBreaker::new(cb_cfg));
-        let link_headers = resolve_link_headers(link)?;
+        let (link_headers, missing_credential) = match resolve_link_headers(link) {
+            Ok(headers) => (headers, None),
+            Err(error @ OutboundHttpConfigError::MissingCredential { .. })
+                if link.optional_credential =>
+            {
+                tracing::warn!(link = %link.name, %error, "optional credential unset; calls on this link will fail");
+                (HeaderMap::new(), Some(error.to_string()))
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Some(Self {
             base_url: link.base_url.trim_end_matches('/').to_string(),
             policy,
             reqwest,
             breaker,
             link_headers,
+            missing_credential,
             allowed_tenants: link.allowed_tenants.clone(),
         }))
     }
@@ -396,6 +408,9 @@ impl OutboundHttpClient for ResilientOutboundHttpClient {
             .links
             .get(link_name)
             .ok_or_else(|| CoreOutboundError::UnknownLink(link_name.to_string()))?;
+        if let Some(missing) = &link.missing_credential {
+            return Err(CoreOutboundError::RequestFailed(missing.clone()));
+        }
         let validated = validate_request(link, &request)?;
 
         // Created after validation so nothing guest-supplied and unchecked reaches the logs.
@@ -1028,6 +1043,22 @@ mod tests {
         );
         assert!(!error.to_string().contains("key-value"), "{error}");
         std::env::remove_var(KEY_VAR);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_optional_link_starts_without_its_credential_and_fails_its_calls() {
+        std::env::remove_var(KEY_VAR);
+        std::env::set_var(TOKEN_VAR, "token-value");
+        let mut link = credential_link();
+        link.optional_credential = true;
+
+        let client = build_with(link).expect("optional link starts");
+        let resolved = client.links.get("billing").expect("link kept");
+
+        let missing = resolved.missing_credential.as_deref().expect("recorded");
+        assert!(missing.contains(KEY_VAR) && !missing.contains("token-value"), "{missing}");
+        std::env::remove_var(TOKEN_VAR);
     }
 
     #[test]

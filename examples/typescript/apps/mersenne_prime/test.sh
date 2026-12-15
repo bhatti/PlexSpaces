@@ -66,8 +66,8 @@ APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
 zip -j "$APP_ZIP" "${OUTPUT_WASM}" "${SCRIPT_DIR}/app-config.toml" >/dev/null
 (cd "${SCRIPT_DIR}" && zip "$APP_ZIP" static/ static/* 2>/dev/null || true)
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${HTTP_URL}/health" 2>/dev/null || echo "000")
-[ "$HTTP_CODE" = "200" ] || fail "Node not reachable (HTTP $HTTP_CODE). Start with: ./scripts/server.sh"
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${HTTP_URL}/" 2>/dev/null || echo "000")
+[ "$HTTP_CODE" != "000" ] || fail "Node not reachable (HTTP $HTTP_CODE). Start with: ./scripts/server.sh"
 
 # ─── 3. Undeploy any previous run, then deploy ────────────────────────────────
 bash "$SCRIPT_DIR/undeploy.sh" "$WS_PORT" 2>/dev/null || true

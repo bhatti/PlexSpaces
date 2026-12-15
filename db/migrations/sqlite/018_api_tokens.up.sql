@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     -- The namespaces the token is restricted to: a JSON array like scopes_json and the user's
     -- allowed_namespaces_json (rejected: a delimited string and a join table, see 016_users).
     namespaces_json TEXT NOT NULL DEFAULT '[]',
+    -- The roles the token carries (the JWT roles claim), a JSON array; "admin" makes it an admin
+    -- token and only an admin minter may grant it.
+    roles_json   TEXT NOT NULL DEFAULT '[]',
     expires_at   INTEGER,
     created_at   INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
     last_used_at INTEGER,

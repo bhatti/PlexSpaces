@@ -116,7 +116,14 @@ impl ApplicationServiceImpl {
         // this one authorized id.
         authorize(&ctx, &req.application_id)?;
         authorize_extra_namespaces(&origin, &req)?;
-        authorize_seed_nodes(&origin, &req)?;
+        let seed_allowlist = self
+            .service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.security)
+            .map(|security| security.application_seed_node_allowlist)
+            .unwrap_or_default();
+        authorize_seed_nodes(&origin, &req, &seed_allowlist)?;
 
         if let Some(wasm_module) = req.wasm_module.take() {
             let response = self.deploy_wasm(&origin, &req, wasm_module).await?;
@@ -567,20 +574,27 @@ fn validate_deploy_request(req: &DeployApplicationRequest) -> Result<(), Status>
     Ok(())
 }
 
-/// Refuses `seed_nodes` from a tenant API caller; a system admin, the operator and any caller of
-/// a node with authentication off may name addresses the node dials. Authentication is read from
-/// the request's own marker (`ctx.auth_enabled`), the layer's decision for this call. Decision
-/// and rejected alternatives: docs/security.md "Application seed nodes".
+/// Refuses `seed_nodes` a tenant API caller may not name: a tenant deployer may list only
+/// addresses the operator vetted in `SecurityConfig.application_seed_node_allowlist`; a system
+/// admin, the operator and any caller of a node with authentication off may name any address.
+/// Authentication is read from the request's own marker (`ctx.auth_enabled`), the layer's
+/// decision for this call. Decision and rejected alternatives: docs/security.md "Application
+/// seed nodes".
 fn authorize_seed_nodes(
     origin: &DeployOrigin,
     req: &DeployApplicationRequest,
+    allowlist: &[String],
 ) -> Result<(), Status> {
-    let has_seeds = req.config.as_ref().is_some_and(|c| !c.seed_nodes.is_empty());
+    let seeds = req.config.as_ref().map(|c| c.seed_nodes.as_slice()).unwrap_or_default();
     match origin {
-        DeployOrigin::Api(ctx) if has_seeds && ctx.is_scoped_to_tenant() => {
-            Err(Status::permission_denied(
-                "seed_nodes may only be set by a system administrator or the node operator",
-            ))
+        DeployOrigin::Api(ctx) if ctx.is_scoped_to_tenant() => {
+            match seeds.iter().find(|seed| !allowlist.contains(seed)) {
+                Some(seed) => Err(Status::permission_denied(format!(
+                    "seed node '{seed}' is not in the node's application_seed_node_allowlist; \
+                     only a system administrator or the node operator may name other addresses"
+                ))),
+                None => Ok(()),
+            }
         }
         DeployOrigin::Api(_) | DeployOrigin::Operator(_) => Ok(()),
     }
@@ -1220,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_nodes_are_for_a_system_admin_the_operator_or_a_node_without_authentication() {
+    fn seed_nodes_are_for_vetted_addresses_a_system_admin_the_operator_or_a_node_without_authentication() {
         let mut request = request_with_start_timeout(0);
         request.config.as_mut().unwrap().seed_nodes = vec!["10.0.0.1:8091".to_string()];
         let tenant = || {
@@ -1246,14 +1260,23 @@ mod tests {
                 .with_admin(true),
         );
 
-        let denied = authorize_seed_nodes(&tenant(), &request).unwrap_err();
+        let none: &[String] = &[];
+        let denied = authorize_seed_nodes(&tenant(), &request, none).unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-        let denied = authorize_seed_nodes(&tenant_admin, &request).unwrap_err();
+        let denied = authorize_seed_nodes(&tenant_admin, &request, none).unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-        assert!(authorize_seed_nodes(&admin, &request).is_ok());
-        assert!(authorize_seed_nodes(&operator, &request).is_ok());
-        assert!(authorize_seed_nodes(&auth_off, &request).is_ok());
-        assert!(authorize_seed_nodes(&tenant(), &request_with_start_timeout(0)).is_ok());
+        assert!(authorize_seed_nodes(&admin, &request, none).is_ok());
+        assert!(authorize_seed_nodes(&operator, &request, none).is_ok());
+        assert!(authorize_seed_nodes(&auth_off, &request, none).is_ok());
+        assert!(authorize_seed_nodes(&tenant(), &request_with_start_timeout(0), none).is_ok());
+
+        // An address the operator vetted is allowed for a tenant deployer; any other is not.
+        let vetted = vec!["10.0.0.1:8091".to_string()];
+        assert!(authorize_seed_nodes(&tenant(), &request, &vetted).is_ok());
+        request.config.as_mut().unwrap().seed_nodes.push("10.9.9.9:1".to_string());
+        let denied = authorize_seed_nodes(&tenant(), &request, &vetted).unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert!(denied.message().contains("10.9.9.9:1"));
     }
 
     #[tokio::test]

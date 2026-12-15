@@ -1,4 +1,4 @@
-# PlexSpaces Release Configuration - Full Auth (OAuth/OIDC + ES256 JWT + node token over TLS + API Tokens)
+# PlexSpaces Release Configuration - Full Auth (OAuth/OIDC + ES256 JWT + API Tokens; node token over plaintext between local nodes)
 #
 # All secrets are read from environment variables. Never hardcode secrets here.
 # Empty string values in this file trigger env var fallback in the config loader.
@@ -35,12 +35,19 @@
 
 name: my-cluster
 version: 1.0.0
-description: "PlexSpaces release with full auth (OIDC + ES256 JWT + node token over TLS + API tokens)"
+description: "PlexSpaces release with full auth (OIDC + ES256 JWT + API tokens; plaintext node transport for local nodes)"
 
 node:
   id: my-node
   listen_addr: 0.0.0.0:8091
-  cluster_seed_nodes: []
+  # The two nodes the example scripts start (8091 and 8094). With allow_insecure_node_transport
+  # (below) the node token is sent in plaintext to these peers only; a peer not listed here gets
+  # no token, so its calls (the deploy's seed_nodes probe, remote shards) fail with "node token
+  # withheld". A listed node that is down keeps a placeholder id and is skipped by shard
+  # placement until a probe reaches it.
+  cluster_seed_nodes:
+    - "localhost:8091"
+    - "localhost:8094"
 
 runtime:
   # Directory of WASM applications to auto-deploy on startup (empty = use the default).
@@ -70,6 +77,7 @@ runtime:
       publish_to_registry: false
       api_key_header_name: x-api-key
       api_key_env_var: ANTHROPIC_API_KEY
+      optional_credential: true   # the node starts without the key; calls on the link fail until set
       default_headers:
         anthropic-version: "2023-06-01"
         content-type: "application/json"
@@ -111,6 +119,16 @@ runtime:
     # PLEXSPACES_MTLS_* variables instead.
     allow_insecure_node_transport: true
 
+    # Addresses an application deployed through the API may list in its seed_nodes (a tenant
+    # deployer may name only these; a system admin and the operator are unrestricted). These are
+    # the localhost nodes the example test.sh scripts start (8091 to 8094).
+    application_seed_node_allowlist:
+      - "localhost:8091"
+      - "localhost:8092"
+      - "localhost:8093"
+      - "localhost:8094"
+      - "127.0.0.1:8091"
+
     # ─── JWT (session tokens + validation) ─────────────────────────────
     # ES256 (asymmetric) is preferred. Set private key via env var:
     #   PLEXSPACES_JWT_PRIVATE_KEY       - inline PEM (for Docker/K8s secrets)
@@ -131,19 +149,16 @@ runtime:
         - "plexspaces-api"
       # Claim names are fixed (tenant_id, sub); there are no tenant_id_claim/user_id_claim keys.
 
-    # ─── mTLS startup check (development certificates) ─────────────────
-    # This block does NOT turn on inbound mTLS (the node never requests client certificates).
-    # enable_mtls: true is also the switch for OUTBOUND TLS, but only once the CA certificate,
-    # certificate and key are named (ca_certificate, client_certificate, client_private_key here,
-    # or the PLEXSPACES_MTLS_CA_CERT, PLEXSPACES_MTLS_SERVER_CERT and PLEXSPACES_MTLS_SERVER_KEY
-    # variables) and exist; with none named the node stays on plaintext. With enable_mtls: true
-    # the node exits at startup unless those files exist, or auto_generate_certs: true makes it
-    # write a development CA and server certificate (ca.crt, ca.key, server.crt, server.key)
-    # into cert_dir. Name them to use them. Use real certificates in production.
+    # ─── mTLS (off for local development) ──────────────────────────────
+    # Outbound TLS without inbound TLS makes every peer call fail ("received corrupt message of
+    # type InvalidContentType": the node dials TLS and the peer's port, which also serves the
+    # example scripts' plain HTTP, answers plaintext). This file is the local multi-node test
+    # configuration, so TLS stays off and `allow_insecure_node_transport` above lets the node
+    # token travel in plaintext to the seed nodes. For a real deployment set enable_mtls: true
+    # with real certificates (or auto_generate_certs: true for development CA files in cert_dir)
+    # and terminate TLS inbound too (`inbound_tls: tls`), or put a TLS proxy in front.
     mtls:
-      enable_mtls: true
-      auto_generate_certs: true
-      cert_dir: "./certs"                    # PLEXSPACES_MTLS_CERT_DIR is used only when this is blank
+      enable_mtls: false
 
     # ─── OAuth/OIDC (browser-based dashboard login) ────────────────────
     # Users authenticate via OIDC provider → PlexSpaces issues a session JWT

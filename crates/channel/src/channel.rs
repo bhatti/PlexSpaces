@@ -350,6 +350,17 @@ pub trait Channel: Send + Sync {
     ///   that cannot redeliver or dead-letter (see [`capabilities`]).
     async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()>;
 
+    /// Make every deferred, unclaimed message visible now and return how many were moved.
+    ///
+    /// Used when a retry's backoff no longer applies (a destination node became reachable). A
+    /// claimed (in-flight) message is never touched, so a delivery in progress is not disturbed.
+    ///
+    /// ## Errors
+    /// - [`ChannelError::NotSupported`]: the backend has no deferral to clear
+    ///   ([`ChannelCapabilities::expedite`] is false). Required, not defaulted: a default
+    ///   `Ok(0)` would be indistinguishable from "nothing was deferred".
+    async fn expedite(&self) -> ChannelResult<u64>;
+
     /// Get channel statistics
     ///
     /// ## Returns
@@ -398,6 +409,9 @@ pub struct ChannelCapabilities {
     pub dead_letter: bool,
     /// [`Channel::nack`] honours the redelivery `delay`.
     pub delayed_redelivery: bool,
+    /// [`Channel::expedite`] can make deferred messages visible at once. Implies
+    /// `delayed_redelivery`; the outbox relay requires it.
+    pub expedite: bool,
     /// [`Channel::subscribe`] and [`Channel::publish`] are implemented.
     pub publish_subscribe: bool,
     /// Messages survive a restart of the process that sent them.
@@ -415,6 +429,7 @@ const NONE: ChannelCapabilities = ChannelCapabilities {
     redelivery: false,
     dead_letter: false,
     delayed_redelivery: false,
+    expedite: false,
     publish_subscribe: false,
     durable: false,
 };
@@ -427,6 +442,7 @@ const IN_MEMORY: ChannelCapabilities = ChannelCapabilities {
     redelivery: true,
     dead_letter: true,
     delayed_redelivery: true,
+    expedite: true,
     publish_subscribe: true,
     ..NONE
 };
@@ -445,6 +461,7 @@ const SQL: ChannelCapabilities = ChannelCapabilities {
     redelivery: true,
     dead_letter: true,
     delayed_redelivery: true,
+    expedite: true,
     durable: true,
     ..NONE
 };
@@ -752,18 +769,18 @@ mod tests {
     fn capability_table_covers_every_provider() {
         use ChannelProvider::*;
         // Columns: queued, explicit_ack, competing_consumers, claim_expiry, redelivery,
-        // dead_letter, delayed_redelivery, publish_subscribe, durable.
+        // dead_letter, delayed_redelivery, expedite, publish_subscribe, durable.
         let table = [
-            (ChannelProviderInMemory, [1, 1, 1, 1, 1, 1, 1, 1, 0]),
-            (ChannelProviderUdp, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
-            (ChannelProviderNats, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
-            (ChannelProviderProcessGroup, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
-            (ChannelProviderCustom, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
-            (ChannelProviderSqlite, [1, 1, 1, 1, 1, 1, 1, 0, 1]),
-            (ChannelProviderPostgres, [1, 1, 1, 1, 1, 1, 1, 0, 1]),
-            (ChannelProviderRedis, [1, 1, 1, 1, 1, 1, 0, 1, 1]),
-            (ChannelProviderKafka, [1, 1, 0, 0, 1, 1, 0, 1, 1]),
-            (ChannelProviderSqs, [1, 1, 1, 1, 1, 1, 1, 0, 1]),
+            (ChannelProviderInMemory, [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]),
+            (ChannelProviderUdp, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderNats, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderProcessGroup, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderCustom, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderSqlite, [1, 1, 1, 1, 1, 1, 1, 1, 0, 1]),
+            (ChannelProviderPostgres, [1, 1, 1, 1, 1, 1, 1, 1, 0, 1]),
+            (ChannelProviderRedis, [1, 1, 1, 1, 1, 1, 0, 0, 1, 1]),
+            (ChannelProviderKafka, [1, 1, 0, 0, 1, 1, 0, 0, 1, 1]),
+            (ChannelProviderSqs, [1, 1, 1, 1, 1, 1, 1, 0, 0, 1]),
         ];
         for (provider, expected) in table {
             let c = capabilities(provider.clone());
@@ -775,6 +792,7 @@ mod tests {
                 c.redelivery,
                 c.dead_letter,
                 c.delayed_redelivery,
+                c.expedite,
                 c.publish_subscribe,
                 c.durable,
             ]

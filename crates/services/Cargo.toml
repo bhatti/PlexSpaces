@@ -14,7 +14,7 @@ description = "Centralized service infrastructure and implementations for PlexSp
 plexspaces-service-traits = { path = "../service-traits" }
 plexspaces-proto = { workspace = true }
 plexspaces-tuplespace = { path = "../tuplespace", features = ["sql-backend"] }
-plexspaces-channel = { workspace = true, features = ["sqlite-backend", "mailbox"] }
+plexspaces-channel = { workspace = true, features = ["sqlite-backend", "mailbox", "channel-service"] }
 plexspaces-common = { path = "../common" }
 plexspaces-keyvalue = { workspace = true, features = ["sql-backend"] }
 plexspaces-facet = { workspace = true }

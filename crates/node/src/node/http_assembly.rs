@@ -110,6 +110,9 @@ impl Node {
                 self.config.max_thin_sessions,
             ),
         ));
+        ws_registry.set_reachability(plexspaces_common::reachability::ReachabilitySink::spawn(
+            self.service_locator.event_bus(),
+        ));
         WsRegistry::spawn_reaper(
             ws_registry.clone(),
             std::time::Duration::from_millis(heartbeat_interval_ms(&self.config) * 3),

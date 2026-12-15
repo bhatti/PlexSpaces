@@ -8,7 +8,8 @@ Dashboard service and UI for monitoring PlexSpaces nodes, applications, tenants,
 - **Node Page**: Detailed metrics and data for an individual node
 - **Application Page**: Full-page application view with namespace-first identity, application metrics, and filtered actors
 - **Tenant Page**: Full-page tenant view with application inventory and filtered actors
-- **Real-time Updates**: Embedded JavaScript polling for live data and chart refresh
+- **Real-time Updates**: Embedded JavaScript polling for live data and chart refresh; polling stops while the tab is hidden (`dashboardPoll` in `layout.js`)
+- **Design**: one stylesheet (`static/dashboard.css`): dark navigation rail, KPI tiles, cards, tables; charts are drawn by a small dependency-free SVG helper (`PlexCharts` in `layout.js`), so the pages need no external scripts and work offline
 - **Search & Filter**: Filter by tenant, node, cluster with datetime support
 - **Pagination**: Support for large datasets
 - **Actor Actions**: View actor metrics and stop actors directly from node, tenant, and application tables
@@ -59,7 +60,7 @@ plexspaces-node = { path = "../node" }  # "dashboard" is a default feature
 ## Routes
 
 The routes are registered by `create_dashboard_router` in `src/dashboard_handlers.rs` and
-declared once more as `DASHBOARD_HTTP_ROUTES` (`plexspaces_common::RouteDecl` rows: the 12 pages
+declared once more as `DASHBOARD_HTTP_ROUTES` (`plexspaces_common::RouteDecl` rows: the 11 pages
 and assets are `Public`, the 20 `/api/v1/dashboard/*` rows need a token). The node's gateway reads
 the `Public` rows; tests compare the table with the registrations in both directions and with the
 live router, and a secondary lint checks that the body of a public handler names no state, headers or identity (it does not follow helper calls it makes). See
@@ -77,7 +78,6 @@ Pages:
 Static assets:
 
 - `GET /static/dashboard.css` - CSS styles
-- `GET /static/dashboard.js` - JavaScript for charts and interactivity
 - `GET /static/dashboard/layout.js` - Shared page layout script
 
 API: the `/api/v1/dashboard/*` routes listed below.
@@ -186,7 +186,7 @@ Service links are stored in the canonical form of their `base_url` (trimmed, par
 ## Dependencies
 
 - Embedded HTML/CSS/JavaScript - Dashboard pages and table actions
-- uPlot - Fast time-series charts for metrics visualization
+- Charts: the in-house SVG helper `PlexCharts` in `static/dashboard/layout.js` (no external library)
 
 ## Testing
 
@@ -416,7 +416,7 @@ list before slicing; that is a known backlog item.
 Open browser developer console (F12) and verify:
 - No JavaScript errors
 - HTMX requests completing successfully
-- Charts rendering (if uPlot is configured)
+- Charts rendering (PlexCharts, no external script)
 - Real-time updates working (if polling enabled)
 
 ### Step 9: Test Multi-Node Aggregation

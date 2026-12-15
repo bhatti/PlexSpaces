@@ -1424,11 +1424,12 @@ use super::service::DashboardServiceImpl;
         }
     }
 
-    #[test]
-    fn a_failed_peer_call_reaches_the_caller_as_fixed_text_without_the_peers_message() {
+    #[tokio::test]
+    async fn a_failed_peer_call_reaches_the_caller_as_fixed_text_without_the_peers_message() {
+        let service = dashboard_of_a_node_with_a_peer(true).await;
         let detail = "connect to 10.0.0.7:9000 refused; tenant globex";
 
-        let status = DashboardServiceImpl::peer_failure(
+        let status = service.peer_failure(
             "Remote blob list",
             "node-2",
             &tonic::Status::internal(detail),
@@ -1438,8 +1439,9 @@ use super::service::DashboardServiceImpl;
         assert_eq!(status.message(), "Remote blob list failed");
     }
 
-    #[test]
-    fn a_peer_status_the_caller_can_act_on_keeps_its_kind_with_fixed_text() {
+    #[tokio::test]
+    async fn a_peer_status_the_caller_can_act_on_keeps_its_kind_with_fixed_text() {
+        let service = dashboard_of_a_node_with_a_peer(true).await;
         let detail = "tenant globex has no such blob at 10.0.0.7";
         let kept = [
             Code::PermissionDenied,
@@ -1449,7 +1451,7 @@ use super::service::DashboardServiceImpl;
             Code::ResourceExhausted,
         ];
         for code in kept {
-            let status = DashboardServiceImpl::peer_failure(
+            let status = service.peer_failure(
                 "Remote blob list",
                 "node-2",
                 &tonic::Status::new(code, detail),
@@ -1460,7 +1462,7 @@ use super::service::DashboardServiceImpl;
         // Everything else is a server fault from the caller's point of view; a peer refusing
         // THIS node's credentials is not the caller failing to log in.
         for code in [Code::Unauthenticated, Code::Unknown, Code::DataLoss, Code::InvalidArgument] {
-            let status = DashboardServiceImpl::peer_failure(
+            let status = service.peer_failure(
                 "Remote blob list",
                 "node-2",
                 &tonic::Status::new(code, detail),
@@ -1481,10 +1483,11 @@ use super::service::DashboardServiceImpl;
         assert_eq!(status.message(), "Object registry query failed");
     }
 
-    #[test]
-    fn an_unknown_invisible_and_unreachable_node_read_the_same() {
+    #[tokio::test]
+    async fn an_unknown_invisible_and_unreachable_node_read_the_same() {
+        let service = dashboard_of_a_node_with_a_peer(true).await;
         let unknown = DashboardServiceImpl::node_not_found();
-        let unreachable = DashboardServiceImpl::peer_unreachable("node-9", &"connection refused");
+        let unreachable = service.peer_unreachable("node-9", &"connection refused");
 
         assert_eq!(unknown.code(), Code::NotFound);
         assert_eq!((unreachable.code(), unreachable.message()), (unknown.code(), unknown.message()));
@@ -1835,6 +1838,32 @@ use super::service::DashboardServiceImpl;
     }
 
     #[tokio::test]
+    async fn a_tenant_does_not_see_the_address_of_a_node_but_the_system_scope_does() {
+        use plexspaces_proto::dashboard::v1::GetNodesRequest;
+        let tenant_service = dashboard_of_a_node_with_a_peer(false).await;
+        register_node_of(&tenant_service, "t1-node", "c1").await;
+        let mut request = Request::new(GetNodesRequest::default());
+        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+        request.metadata_mut().insert("x-tenant-id", "t1".parse().unwrap());
+
+        let nodes = tenant_service.get_nodes(request).await.unwrap().into_inner().nodes;
+
+        assert!(nodes.iter().any(|node| node.id == "t1-node"));
+        assert!(nodes.iter().all(|node| node.node_address.is_empty()), "{nodes:?}");
+
+        let open_service = dashboard_of_a_node_with_a_peer(true).await;
+        register_node_of(&open_service, "sys-node", "c1").await;
+        let nodes = open_service
+            .get_nodes(Request::new(GetNodesRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .nodes;
+        let row = nodes.iter().find(|node| node.id == "sys-node").expect("the registered node");
+        assert!(!row.node_address.is_empty(), "the system scope sees the address: {row:?}");
+    }
+
+    #[tokio::test]
     async fn the_node_table_is_sorted_and_paged_before_anything_else() {
         use plexspaces_proto::dashboard::v1::GetNodesRequest;
         let service = dashboard_of_a_node_with_a_peer(true).await;
@@ -1862,7 +1891,8 @@ use super::service::DashboardServiceImpl;
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_never_answers_is_given_up_on_at_the_deadline() {
-        let status = DashboardServiceImpl::peer_call::<()>(
+        let service = bare_dashboard();
+        let status = service.peer_call::<()>(
             "Remote blob list",
             "node-2",
             std::future::pending(),
@@ -1876,13 +1906,14 @@ use super::service::DashboardServiceImpl;
 
     #[tokio::test(start_paused = true)]
     async fn one_budget_covers_all_the_calls_to_a_node_and_keeps_the_answers_so_far() {
+        let service = bare_dashboard();
         use std::time::Duration;
         let budget = Duration::from_secs(5);
         let started = tokio::time::Instant::now();
         let mut answered = Vec::new();
         // Each call takes 2 s: two fit in the budget, the third is cut off, and the later
         // calls are never made.
-        let outcome = DashboardServiceImpl::within_node_budget("Remote x", "node-2", budget, async {
+        let outcome = service.within_node_budget("Remote x", "node-2", budget, async {
             for n in 0..1000 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 answered.push(n);
@@ -1899,9 +1930,10 @@ use super::service::DashboardServiceImpl;
 
     #[tokio::test(start_paused = true)]
     async fn a_node_that_answers_within_its_budget_is_not_cut_off() {
+        let service = bare_dashboard();
         use std::time::Duration;
         let mut answered = Vec::new();
-        let outcome = DashboardServiceImpl::within_node_budget(
+        let outcome = service.within_node_budget(
             "Remote x",
             "node-2",
             Duration::from_secs(5),
@@ -1918,15 +1950,36 @@ use super::service::DashboardServiceImpl;
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_answer_inside_the_deadline_passes_through_and_a_failure_is_fixed_text() {
-        let answered = DashboardServiceImpl::peer_call("Remote x", "node-2", async { Ok(7) }).await;
+        let service = bare_dashboard();
+        let answered = service.peer_call("Remote x", "node-2", async { Ok(7) }).await;
         assert_eq!(answered.unwrap(), 7);
 
-        let failed = DashboardServiceImpl::peer_call::<()>("Remote x", "node-2", async {
+        let failed = service.peer_call::<()>("Remote x", "node-2", async {
             Err(tonic::Status::unavailable("10.0.0.7 refused"))
         })
         .await
         .unwrap_err();
         assert_eq!((failed.code(), failed.message()), (Code::Unavailable, "Remote x failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_peer_is_not_called_again_until_its_cooldown_passes() {
+        let service = bare_dashboard();
+        let refuse = || async { Err::<(), _>(tonic::Status::unauthenticated("token withheld")) };
+
+        service.peer_call("Remote x", "node-2", refuse()).await.unwrap_err();
+        let refused = service.peer_call("Remote y", "node-2", refuse()).await.unwrap_err();
+        assert_eq!((refused.code(), refused.message()), (Code::Internal, "Remote y failed"));
+
+        // While the breaker is open the peer is not called at all.
+        let skipped = service
+            .peer_call::<()>("Remote z", "node-2", async { panic!("called an open peer") })
+            .await;
+        assert_eq!(skipped.unwrap_err().code(), Code::Internal);
+
+        tokio::time::advance(super::peer_health::PEER_FAILURE_COOLDOWN).await;
+        service.peer_call("Remote x", "node-2", async { Ok(()) }).await.unwrap();
+        assert!(!service.peer_health.record_success("node-2"), "the answer closed the breaker");
     }
 
     // ---- Peer reads over a real stub gRPC peer ----

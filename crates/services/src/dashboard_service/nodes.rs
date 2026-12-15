@@ -49,6 +49,7 @@ fn node_from_registration(reg: NodeRegistration) -> ProtoNode {
         public_certificate: vec![],
         auto_generate_certs: false,
         cluster_name: reg.capabilities.get("cluster").cloned().unwrap_or_default(),
+        node_address: reg.node_address.clone(),
         actor_ids: vec![],
     }
 }
@@ -80,6 +81,7 @@ impl DashboardServiceImpl {
             for node in &mut paginated_nodes {
                 node.metrics = node.metrics.take().map(tenant_view_of_node_metrics);
                 node.cluster_name.clear();
+                node.node_address.clear();
             }
         }
 
@@ -127,6 +129,11 @@ impl DashboardServiceImpl {
             public_certificate: vec![],
             auto_generate_certs: false,
             cluster_name: metrics.cluster_name.clone(),
+            node_address: plexspaces_common::dialable_node_address(if cfg.grpc_address.is_empty() {
+                &cfg.listen_addr
+            } else {
+                &cfg.grpc_address
+            }),
         })
     }
 
@@ -164,6 +171,8 @@ impl DashboardServiceImpl {
                 || scope.system_scope
                 || crate::node_registry::context_owns_node(&scope.caller, &reg.node_id)
         });
+        self.peer_health
+            .retain_known(&registrations.iter().map(|reg| reg.node_id.as_str()).collect());
         let mut nodes: Vec<ProtoNode> =
             registrations.iter().cloned().map(node_from_registration).collect();
 
@@ -269,7 +278,7 @@ impl DashboardServiceImpl {
 
         let channel = self.connect_to_node(reg, ServiceType::ServiceNameNodeService).await?;
         let mut client = plexspaces_actor::grpc_client!(NodeServiceClient, channel);
-        Self::peer_call(
+        self.peer_call(
             "Remote node metrics",
             &reg.node_id,
             client.get_metrics(plexspaces_actor::internal_request(GetMetricsRequest {

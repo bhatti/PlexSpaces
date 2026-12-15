@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Fire-and-forget (enqueue) latency on pre-spawned in-memory actors, ladder 1 to 1000 VUs
+kind: echo
+op: tell
+actor: regular
+vus: 1,10,50,100,200,500,1000
+duration: 15s

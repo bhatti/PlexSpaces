@@ -41,29 +41,26 @@ pub struct ActorFactoryImpl {
     /// Opens the durable channel of an actor that sets `enable_persistence`; `None` when the
     /// node has no channel repository, which makes such a spawn fail.
     pub(super) channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
-    /// Deduplicates the messages that carry an `idempotency_key` in every actor mailbox;
-    /// `None` disables deduplication.
-    pub(super) idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
+    /// The idempotency stores of the actors that opted in to deduplication.
+    pub(super) idempotency: super::idempotency::IdempotencyStoreProvider,
 }
 
 impl ActorFactoryImpl {
     /// Create a new `ActorFactoryImpl` backed by the given service locator, with the durable
-    /// mailbox repository and the idempotency store its mailboxes use (each optional).
+    /// mailbox repository its mailboxes use (optional).
     pub fn new(
         service_locator: Arc<dyn ServiceLocatorTrait>,
         channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
-        idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
     ) -> Self {
-        Self { service_locator, channel_repository, idempotency_store }
+        Self { service_locator, channel_repository, idempotency: Default::default() }
     }
 
     /// Create a new `ActorFactoryImpl` wrapped in an `Arc`.
     pub async fn new_arc(
         service_locator: Arc<dyn ServiceLocatorTrait>,
         channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
-        idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
     ) -> Arc<Self> {
-        Arc::new(Self::new(service_locator, channel_repository, idempotency_store))
+        Arc::new(Self::new(service_locator, channel_repository))
     }
 
     /// The node's actor registry.

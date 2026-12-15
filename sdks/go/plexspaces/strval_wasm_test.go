@@ -42,3 +42,25 @@ func TestStrValMapReturnsEmptyString(t *testing.T) {
 		t.Errorf("strVal(map) should return empty string to avoid WASM crash, got %q", result)
 	}
 }
+
+func TestWasmDecodeStringArrayJSONReturnsEachElement(t *testing.T) {
+	got, err := wasmDecodeStringArrayJSON(`["research_agent//app::x@node","a,b","say \"hi\""]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"research_agent//app::x@node", "a,b", `say "hi"`}
+	if len(got) != len(want) {
+		t.Fatalf("got %d elements %q, want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("element %d: got %q, want %q", i, got[i], want[i])
+		}
+	}
+	for _, empty := range []string{"[]", "", `[ ]`} {
+		got, err := wasmDecodeStringArrayJSON(empty)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("%q: got %q, %v; want no elements", empty, got, err)
+		}
+	}
+}

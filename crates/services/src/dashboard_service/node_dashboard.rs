@@ -163,6 +163,8 @@ impl DashboardServiceImpl {
         if !system_scope {
             node.metrics = node.metrics.take().map(tenant_view_of_node_metrics);
             node.cluster_name.clear();
+            // Node addresses are cluster topology: only the system scope sees them.
+            node.node_address.clear();
             node_metrics = node_metrics.map(tenant_view_of_node_metrics);
         }
         Ok((node, node_metrics))

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+
+// PlexSpaces Typed Event Bodies
+//
+// ## Purpose
+// Typed payloads published on the node-local event bus (decision D11): the bus sends the
+// existing `plexspaces.common.v1.Message` with `message_type` = topic and the encoded event
+// here in `payload`. There is deliberately no envelope message, because `Message` already
+// carries id, type, payload, timestamp, headers and correlation id.
+//
+// ## Architecture Context
+// Publishers: WebSocket registry and SWIM probe (reachability), outbox enqueue (pending).
+// Subscriber: the node outbox relay, which expedites retries when a node becomes reachable.
+// Adding an event later means adding one message here and one `BusEvent` impl in Rust.
+// Topic names are Rust constants (wire addresses, not data); `sys/` is reserved for the framework.
+
+syntax = "proto3";
+
+package plexspaces.events.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/events/events;plexspaces_events_v1";
+
+// How a node was observed reachable. Only sources this framework acts on are listed: an enum
+// value nothing publishes is a defect, so gossip-learned liveness is absent by decision D10.
+enum NodeReachableSource {
+  NODE_REACHABLE_SOURCE_UNSPECIFIED = 0;
+  // A WebSocket session was opened (the reliable source).
+  NODE_REACHABLE_SOURCE_WEBSOCKET_CONNECT = 1;
+  // This node's own SWIM probe reconciled the peer.
+  NODE_REACHABLE_SOURCE_SWIM_PROBE = 2;
+}
+
+// A node became reachable; pending messages for it should retry now instead of at backoff.
+message NodeReachableEvent {
+  string node_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  NodeReachableSource source = 2;
+  google.protobuf.Timestamp observed_at = 3;
+}
+
+// A node became unreachable. Informational: the relay only expedites on reachability.
+message NodeUnreachableEvent {
+  string node_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  google.protobuf.Timestamp observed_at = 2;
+}
+
+// Published after a message is durably enqueued. Carries only addressing: the relay re-reads
+// the channel, so a stale or duplicated event costs one empty claim at most.
+message OutboxPendingEvent {
+  string destination_node_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string tenant_id = 2 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string namespace = 3 [(buf.validate.field).string.max_len = 255];
+}
+
+// An event an actor emitted through its EventEmitterFacet, published on the tenant topic
+// `actor-events` in the actor's own tenant and namespace (never on a `sys/` topic).
+message ActorEvent {
+  // Application-defined type, e.g. "method.order_completed".
+  string event_type = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  // JSON-encoded event data.
+  bytes data = 2 [(buf.validate.field).bytes.max_len = 65536];
+  // Canonical id of the emitting actor.
+  string source_actor_id = 3 [(buf.validate.field).string.max_len = 255];
+  google.protobuf.Timestamp emitted_at = 4;
+  // Small labels (at most 16 entries; keys and values at most 256 bytes).
+  map<string, string> metadata = 5 [(buf.validate.field).map.max_pairs = 16];
+}

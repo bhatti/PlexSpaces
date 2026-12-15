@@ -811,6 +811,7 @@ impl ActorServiceImpl {
                 .map(|reply| (message_id, Some(reply)))
                 .map_err(Status::from)
         } else {
+            // Control messages are refused: cross-node EXIT/DOWN arrive through NotifyActorDown.
             registry
                 .tell(ctx, target_id, message)
                 .await

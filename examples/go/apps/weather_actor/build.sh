@@ -61,6 +61,9 @@ if [ -z "$ADAPTER" ]; then
 fi
 
 echo "Building Weather Actor (Go WASM)..."
+# Write the WASM state snapshot code (a WASM instance is replaced after every message,
+# so an actor keeps its fields only through MarshalStateWASM/UnmarshalStateWASM).
+GOFLAGS="-mod=mod" go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile
 HOME="$BUILD_HOME" GOFLAGS="-mod=mod" tinygo build -target=wasi -o "$CORE_WASM" .
 wasm-tools component embed "$WIT_DIR" -w actor-world "$CORE_WASM" -o "$EMBEDDED_WASM"
 wasm-tools component new "$EMBEDDED_WASM" --adapt "wasi_snapshot_preview1=$ADAPTER" -o "$OUTPUT_WASM"

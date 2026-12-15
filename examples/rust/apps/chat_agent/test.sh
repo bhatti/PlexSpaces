@@ -34,6 +34,22 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 
+source "$SCRIPT_DIR/../test-common.sh"
+
+echo "Step 0: Build and deploy"
+"$SCRIPT_DIR/build.sh"
+WASM_FILE="$SCRIPT_DIR/chat_agent_actor.wasm"
+APP_DIR="$(mktemp -d)"
+trap 'rm -rf "$APP_DIR"' EXIT
+APP_ZIP="$APP_DIR/app.zip"
+zip -j "$APP_ZIP" "$WASM_FILE" "$SCRIPT_DIR/app-config.toml" >/dev/null
+HTTP_CHECK=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" 2>/dev/null) || HTTP_CHECK="000"
+if [ "$HTTP_CHECK" = "000" ]; then
+  echo -e "${RED}Cannot connect to node at $BASE_URL${NC}"
+  exit 1
+fi
+deploy_app_to_nodes "$APP_ID" "$APP_ID" "$APP_ZIP" "localhost:$HTTP_PORT" || exit 1
+
 send_op() {
   local actor="$1"
   local payload="$2"
@@ -48,7 +64,18 @@ send_op() {
 check_ok() {
   local resp="$1"
   local label="$2"
-  if echo "$resp" | python3 -c "import sys,json; d=json.load(sys.stdin); p=d.get('payload',d); assert p.get('status')=='ok' or 'error' not in p, p" 2>/dev/null; then
+  if echo "$resp" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+if d.get('code') and d.get('code') != 0:
+    raise AssertionError(d.get('message', 'gRPC error'))
+p = d.get('payload', d)
+if isinstance(p, str):
+    try: p = json.loads(p)
+    except: pass
+if isinstance(p, dict):
+    assert p.get('status') == 'ok' or 'error' not in p, p
+" 2>/dev/null; then
     echo -e "  ${GREEN}PASS${NC} $label"
   else
     echo -e "  ${RED}FAIL${NC} $label: $resp"

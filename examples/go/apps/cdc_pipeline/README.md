@@ -9,6 +9,13 @@ PostgreSQL-style WAL event capture, transformation with computed fields, fan-out
 - **LeaderActor**: Orchestrates WAL event generation, distributes batches to workers via shard groups
 - **WorkerActor**: Processes events — deduplication, position tracking, transformation, fan-out
 
+### Running the benchmarks
+
+`test.sh` asks the leader actor `leader` for one basic run and then one strong-scaling run per shard
+count in `SCALING_SHARDS` (default `2,4,8,16`). A leader instance lives for one message and has a
+fixed memory limit, so the series is not run in one message; the first row is the baseline for speedup
+and efficiency (`baseline_wall_ms`, `baseline_shards`). Events are generated and sent one batch at a time.
+
 ### Pipeline Stages
 
 1. **WAL Event Generation**: INSERT/UPDATE/DELETE on 4 tables (users, orders, products, inventory)

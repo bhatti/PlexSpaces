@@ -19,6 +19,15 @@
 //! Event Emitter Facet - Replaces GenEventBehavior with a more flexible facet
 //!
 //! This demonstrates how to migrate from a behavior to a facet for optional capabilities.
+//!
+//! ## Publishing
+//! An emitted event passes the facet's filters and is then published as a typed
+//! [`ActorEvent`](plexspaces_proto::events::v1::ActorEvent) on the node's event bus, on the
+//! tenant topic [`ActorEvent::TOPIC`](plexspaces_common::event_bus::BusEvent::TOPIC) in the
+//! actor's own tenant and namespace (taken from the attach config, as the STREAMING facet does).
+//! It is never published on a `sys/` topic: those belong to the framework. A publish
+//! failure is logged and never fails the actor. Delivery is the bus's
+//! (a hint to subscribers present now), so a subscriber re-reads state it cares about.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -28,6 +37,16 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::{Facet, FacetError, InterceptResult};
+use plexspaces_common::event_bus::EventBus;
+use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_proto::events::v1::ActorEvent;
+
+/// Most metadata entries carried on a published event.
+const MAX_EVENT_METADATA_ENTRIES: usize = 16;
+/// Longest metadata key or value (bytes) carried on a published event.
+const MAX_EVENT_METADATA_BYTES: usize = 256;
+/// Largest `data` payload (bytes) of a published event (the `ActorEvent.data` proto limit).
+const MAX_EVENT_DATA_BYTES: usize = 65536;
 
 /// Event emitter facet - adds event emission capability to any actor
 pub struct EventEmitterFacet {
@@ -41,6 +60,12 @@ pub struct EventEmitterFacet {
     filters: Vec<EventFilter>,
     /// Configuration (parsed from config_value)
     config: EventEmitterConfig,
+    /// The node's event bus.
+    bus: Arc<EventBus>,
+    /// The actor's tenant and namespace, set on attach.
+    scope: Option<RequestContext>,
+    /// Canonical id of the actor this facet is attached to.
+    actor_id: String,
 }
 
 /// Default priority for EventEmitterFacet
@@ -121,15 +146,9 @@ pub struct Event {
     pub metadata: HashMap<String, String>,
 }
 
-impl Default for EventEmitterFacet {
-    fn default() -> Self {
-        Self::new(serde_json::json!({}), EVENT_EMITTER_FACET_DEFAULT_PRIORITY)
-    }
-}
-
 impl EventEmitterFacet {
-    /// Create a new event emitter facet
-    pub fn new(config: Value, priority: i32) -> Self {
+    /// Create an emitter that publishes its events through `bus`.
+    pub fn new(config: Value, priority: i32, bus: Arc<EventBus>) -> Self {
         let mut emitter_config = EventEmitterConfig::default();
         // Parse config values manually (EventEmitterConfig doesn't implement Deserialize)
         if let Some(max_subscribers) = config.get("max_subscribers").and_then(|v| v.as_u64()) {
@@ -150,6 +169,9 @@ impl EventEmitterFacet {
             subscribers: Arc::new(RwLock::new(Vec::new())),
             filters: Vec::new(),
             config: emitter_config,
+            bus,
+            scope: None,
+            actor_id: String::new(),
         }
     }
 
@@ -193,6 +215,8 @@ impl EventEmitterFacet {
             tracing::debug!(event_type = %event.event_type, "Event emitted");
         }
 
+        self.publish(&event).await;
+
         let subs = self.subscribers.read().await;
 
         for subscriber in subs.iter().filter(|s| s.active) {
@@ -227,6 +251,29 @@ impl EventEmitterFacet {
         Ok(())
     }
 
+    /// Publish `event` on the bus. A failure is logged at debug and never reaches the actor.
+    async fn publish(&self, event: &Event) {
+        let Some(scope) = &self.scope else {
+            // Only an emit before attach reaches here; attach sets the scope or fails.
+            return;
+        };
+        let data = serde_json::to_vec(&event.data).unwrap_or_default();
+        if data.len() > MAX_EVENT_DATA_BYTES {
+            tracing::debug!(event_type = %event.event_type, bytes = data.len(), "event data too large; not published");
+            return;
+        }
+        let published = ActorEvent {
+            event_type: event.event_type.clone(),
+            data,
+            source_actor_id: self.actor_id.clone(),
+            emitted_at: Some(plexspaces_proto::prost_types::Timestamp::from(std::time::SystemTime::now())),
+            metadata: bounded_metadata(&event.metadata),
+        };
+        if let Err(error) = self.bus.publish(scope, &published).await {
+            tracing::debug!(event_type = %event.event_type, %error, "event not published");
+        }
+    }
+
     fn should_emit(&self, event: &Event, filter: &EventFilter) -> bool {
         match filter {
             EventFilter::TypeFilter(types) => types.contains(&event.event_type),
@@ -250,8 +297,11 @@ impl Facet for EventEmitterFacet {
         self
     }
 
-    async fn on_attach(&mut self, actor_id: &str, _config: Value) -> Result<(), FacetError> {
-        // Use stored config, ignore parameter (config is set in constructor)
+    async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
+        // Settings come from the constructor; the attach config only carries the actor's scope.
+        self.actor_id = actor_id.to_string();
+        let (tenant_id, namespace) = crate::capabilities::attach_scope("EventEmitterFacet", &config)?;
+        self.scope = Some(RequestContext::new_without_auth(tenant_id, namespace));
         tracing::debug!(actor_id = %actor_id, "Event emitter facet attached to actor");
         Ok(())
     }
@@ -301,8 +351,23 @@ impl Facet for EventEmitterFacet {
     }
 }
 
+/// At most [`MAX_EVENT_METADATA_ENTRIES`] entries, dropping any whose key or value exceeds
+/// [`MAX_EVENT_METADATA_BYTES`]; the order is the sorted key order so the result is deterministic.
+fn bounded_metadata(metadata: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut entries: Vec<_> = metadata
+        .iter()
+        .filter(|(k, v)| k.len() <= MAX_EVENT_METADATA_BYTES && v.len() <= MAX_EVENT_METADATA_BYTES)
+        .collect();
+    entries.sort();
+    entries
+        .into_iter()
+        .take(MAX_EVENT_METADATA_ENTRIES)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// Migration helper to convert from GenEventBehavior
-pub fn migrate_from_gen_event(/* gen_event: GenEventBehavior */) -> EventEmitterFacet {
+pub fn migrate_from_gen_event(/* gen_event: GenEventBehavior */ bus: Arc<EventBus>) -> EventEmitterFacet {
     // This would convert GenEventBehavior handlers to EventEmitterFacet subscribers
 
     // Migration logic would go here:
@@ -310,7 +375,7 @@ pub fn migrate_from_gen_event(/* gen_event: GenEventBehavior */) -> EventEmitter
     // 2. Convert to EventSubscribers
     // 3. Add to facet
 
-    EventEmitterFacet::new(serde_json::json!({}), EVENT_EMITTER_FACET_DEFAULT_PRIORITY)
+    EventEmitterFacet::new(serde_json::json!({}), EVENT_EMITTER_FACET_DEFAULT_PRIORITY, bus)
 }
 
 #[cfg(test)]
@@ -319,10 +384,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_event_emitter_facet() {
-        let mut facet = EventEmitterFacet::new(serde_json::json!({}), 50);
+        let (mut facet, _bus) = emitter_over_real_bus(serde_json::json!({}));
 
         // Attach to actor
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", attach_config()).await.unwrap();
 
         // Add subscriber
         let subscriber = EventSubscriber {
@@ -348,12 +413,99 @@ mod tests {
         assert!(matches!(result, InterceptResult::Continue));
     }
 
+    fn emitter_over_real_bus(config: Value) -> (EventEmitterFacet, Arc<EventBus>) {
+        let bus = Arc::new(EventBus::new(Arc::new(plexspaces_channel::ChannelServiceImpl::new())));
+        (EventEmitterFacet::new(config, 50, bus.clone()), bus)
+    }
+
+    fn attach_config() -> Value {
+        serde_json::json!({"_tenant_id": "acme", "_namespace": "ns"})
+    }
+
+    async fn emit_completed(facet: &EventEmitterFacet, method: &str) {
+        facet.after_method(method, b"", b"", &HashMap::new()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_emitted_event_reaches_a_bus_subscriber_in_the_actors_scope() {
+        use futures::StreamExt;
+        let (mut facet, bus) = emitter_over_real_bus(serde_json::json!({}));
+        facet.on_attach("order-1@node", attach_config()).await.unwrap();
+        let scope = RequestContext::new_without_auth("acme".into(), "ns".into());
+        let mut events = bus.subscribe::<ActorEvent>(&scope).await.unwrap();
+
+        emit_completed(&facet, "order_completed").await;
+
+        let event = events.next().await.unwrap();
+        assert_eq!(event.event_type, "method.order_completed");
+        assert_eq!(event.source_actor_id, "order-1@node");
+        assert!(event.emitted_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn another_tenant_does_not_see_the_event() {
+        use futures::StreamExt;
+        let (mut facet, bus) = emitter_over_real_bus(serde_json::json!({}));
+        facet.on_attach("a@node", attach_config()).await.unwrap();
+        let other = RequestContext::new_without_auth("other".into(), "ns".into());
+        let mut theirs = bus.subscribe::<ActorEvent>(&other).await.unwrap();
+        let mine = RequestContext::new_without_auth("acme".into(), "ns".into());
+        let mut ours = bus.subscribe::<ActorEvent>(&mine).await.unwrap();
+
+        emit_completed(&facet, "event_one").await;
+        assert_eq!(ours.next().await.unwrap().event_type, "method.event_one");
+
+        // The other tenant's own event is the first thing its stream yields.
+        let mut theirs_facet = EventEmitterFacet::new(serde_json::json!({}), 50, bus.clone());
+        theirs_facet
+            .on_attach("b@node", serde_json::json!({"_tenant_id": "other", "_namespace": "ns"}))
+            .await
+            .unwrap();
+        emit_completed(&theirs_facet, "event_two").await;
+        assert_eq!(theirs.next().await.unwrap().event_type, "method.event_two");
+    }
+
+    #[tokio::test]
+    async fn a_filter_suppresses_publication() {
+        use futures::StreamExt;
+        let (mut facet, bus) = emitter_over_real_bus(serde_json::json!({}));
+        facet.filters.push(EventFilter::TypeFilter(vec!["method.wanted_completed".into()]));
+        facet.on_attach("a@node", attach_config()).await.unwrap();
+        let scope = RequestContext::new_without_auth("acme".into(), "ns".into());
+        let mut events = bus.subscribe::<ActorEvent>(&scope).await.unwrap();
+
+        emit_completed(&facet, "unwanted_completed").await;
+        emit_completed(&facet, "wanted_completed").await;
+
+        assert_eq!(events.next().await.unwrap().event_type, "method.wanted_completed");
+    }
+
+    #[tokio::test]
+    async fn attaching_with_a_bus_needs_the_actors_scope() {
+        let (mut facet, _bus) = emitter_over_real_bus(serde_json::json!({}));
+        assert!(matches!(
+            facet.on_attach("a@node", Value::Null).await,
+            Err(FacetError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn published_metadata_is_bounded() {
+        let mut metadata: HashMap<String, String> =
+            (0..40).map(|i| (format!("k{i:02}"), "v".to_string())).collect();
+        metadata.insert("long".into(), "x".repeat(MAX_EVENT_METADATA_BYTES + 1));
+        let bounded = bounded_metadata(&metadata);
+        assert_eq!(bounded.len(), MAX_EVENT_METADATA_ENTRIES);
+        assert!(!bounded.contains_key("long"));
+        assert!(bounded.contains_key("k00") && !bounded.contains_key("k39"), "sorted, deterministic");
+    }
+
     #[tokio::test]
     async fn test_max_subscribers() {
         let config_value = serde_json::json!({
             "max_subscribers": 2,
         });
-        let facet = EventEmitterFacet::new(config_value, 50);
+        let (facet, _bus) = emitter_over_real_bus(config_value);
 
         // Add first subscriber
         facet

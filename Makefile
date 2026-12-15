@@ -127,8 +127,8 @@ help:
 	@echo ""
 	@echo "📊 Load Testing:"
 	@echo "  make load-test-build  - Build all 5 perf actors (Python/Go/TS/Rust WASM + Rust embedded)"
-	@echo "  make load-test-baseline - Run baseline echo test (100 VUs, all languages, both transports)"
-	@echo "  make load-test        - Full load test suite (100 VUs, all modes)"
+	@echo "  make load-test-baseline - Ask-regular scenario on rust-embedded (starts its own server)"
+	@echo "  make load-test        - Ask-regular scenario on every language, one run each"
 	@echo "  (See load-test/README.md for all options)"
 	@echo ""
 	@echo "🐳 Docker:"
@@ -519,7 +519,7 @@ build-examples:
 	echo ""; \
 	echo "Building examples with shared target directory..."; \
 	PROJECT_ROOT=$$(pwd); \
-	EXAMPLES="rust/embedded/byzantine rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/heat_diffusion rust/embedded/matrix_multiply rust/embedded/matrix_vector_mpi rust/embedded/webhook_handler"; \
+	EXAMPLES="rust/embedded/byzantine rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/heat_diffusion rust/embedded/matrix_multiply rust/embedded/matrix_vector_mpi rust/embedded/webhook_handler rust/embedded/background_tasks"; \
 	for example in $$EXAMPLES; do \
 		if [ -d "examples/$$example" ] && [ -f "examples/$$example/Cargo.toml" ]; then \
 			echo "Building $$example..."; \
@@ -933,7 +933,7 @@ test-examples:
 	# Update after each example is marked as completed/rewritten in the plan \
 	# Include all Rust embedded examples that should be tested (exclude migrating_* comparison examples) \
 	# From plan: Completed (Verified Working) + Recently Completed sections \
-	EXAMPLES="rust/embedded/byzantine rust/embedded/matrix_vector_mpi rust/embedded/matrix_multiply rust/embedded/heat_diffusion rust/embedded/webhook_handler rust/embedded/timers rust/embedded/reminders rust/embedded/chat_room rust/embedded/document_approval rust/embedded/timeseries_forecasting rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/entity_recognition rust/embedded/player_session rust/embedded/web_crawl rust/embedded/event_analytics rust/embedded/metrics_aggregation rust/embedded/minipi rust/embedded/csp_channels rust/embedded/bank_account rust/embedded/realtime_stream_processor rust/embedded/redis_cluster rust/embedded/job_queue"; \
+	EXAMPLES="rust/embedded/byzantine rust/embedded/matrix_vector_mpi rust/embedded/matrix_multiply rust/embedded/heat_diffusion rust/embedded/webhook_handler rust/embedded/timers rust/embedded/reminders rust/embedded/chat_room rust/embedded/document_approval rust/embedded/timeseries_forecasting rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/entity_recognition rust/embedded/player_session rust/embedded/web_crawl rust/embedded/event_analytics rust/embedded/metrics_aggregation rust/embedded/minipi rust/embedded/csp_channels rust/embedded/bank_account rust/embedded/realtime_stream_processor rust/embedded/redis_cluster rust/embedded/job_queue rust/embedded/background_tasks"; \
 	FAILED=0; \
 	PIDS=(); \
 	EXAMPLE_NAMES=(); \
@@ -1124,14 +1124,14 @@ load-test-build:
 	CARGO_TARGET_DIR="$$PROJECT_ROOT/target" $(CARGO) build --manifest-path load-test/apps/rust/embedded/perf_actor/Cargo.toml --bin perf_actor && echo "✅ Rust Embedded" || echo "⚠️  Rust Embedded build failed"
 
 load-test-baseline: load-test-build
-	@echo "Running load-test baseline (100 VUs, echo, all languages, both transports)..."
-	@echo "Make sure the server is running first: ./scripts/server.sh"
-	@bash load-test/k6/run.sh --mode echo --lang all --transport both --vus 100 --iters 100
+	@echo "Running load-test baseline (scenario ask-regular on rust-embedded; it starts its own server)..."
+	@bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth
 
 load-test: load-test-build
-	@echo "Running full load-test suite (100 VUs, all modes, all languages)..."
-	@echo "Make sure the server is running first: ./scripts/server.sh"
-	@bash load-test/k6/run.sh --mode all --lang all --transport both --vus 100 --iters 100
+	@echo "Running the ask-regular scenario on every language (one run each)..."
+	@for lang in rust-embedded rust-wasm go typescript python; do \
+		bash load-test/k6/run.sh --lang $$lang --scenario ask-regular --start-server --no-auth || exit 1; \
+	done
 
 # Run benchmarks
 bench:

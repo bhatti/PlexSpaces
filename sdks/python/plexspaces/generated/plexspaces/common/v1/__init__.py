@@ -158,14 +158,15 @@ class OutboundHttpClientErrorCode(betterproto.Enum):
 @dataclass(eq=False, repr=False)
 class IdempotencyConfig(betterproto.Message):
     """
-    Configuration for the node-wide idempotency store.
+    Configuration for a mailbox idempotency store.
 
-     The store is created once at node startup by ServiceLocator and injected into
-     every Mailbox. Temporary-sender mailboxes (used for ask() internals) receive
-     no store (None), so they never allocate idempotency state.
+     Opt-in and per actor: set it on `MailboxConfig.idempotency` (reached through
+     `ActorConfig.mailbox`). An actor that sets nothing gets a mailbox with NO store and pays
+     nothing for dedup. Actors that ask for an identical configuration share one store.
+     Temporary-sender mailboxes (used for ask() internals) never get a store.
 
-     ## Defaults (all fields optional in YAML/TOML)
-     - enabled: true
+     ## Defaults (when a config is supplied)
+     - enabled: false (set true to create a store)
      - backend: IN_MEMORY
      - capacity_per_bucket: 10,000 (entries per tenant+namespace pair)
      - ttl_seconds: 300 (5 minutes)
@@ -174,8 +175,8 @@ class IdempotencyConfig(betterproto.Message):
     enabled: bool = betterproto.bool_field(1)
     """
     Whether idempotency deduplication is active.
-     Set to false to disable entirely (no store created, no dedup).
-     Default: true.
+     Unset, or false, means NO store is created and no dedup happens (the default): a store is
+     an opt-in cost, enabled per actor through `MailboxConfig.idempotency`.
     """
 
     backend: "IdempotencyBackend" = betterproto.enum_field(2)

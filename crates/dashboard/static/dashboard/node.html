@@ -6,8 +6,6 @@
     <title>Node Details - PlexSpaces</title>
     <link rel="stylesheet" href="/static/dashboard.css">
     <script src="/static/dashboard/layout.js"></script>
-    <script src="https://unpkg.com/uplot@1.6.24/dist/uPlot.iife.min.js"></script>
-    <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.24/dist/uPlot.min.css">
 </head>
 <body>
     <div class="dashboard-container">
@@ -54,8 +52,12 @@
 
         <section class="widgets-section">
             <div class="widget widget-chart">
-                <div class="widget-header">CPU And Memory</div>
-                <div id="node-cpu-memory-chart"></div>
+                <div class="widget-header">CPU</div>
+                <div id="node-cpu-chart"></div>
+            </div>
+            <div class="widget widget-chart">
+                <div class="widget-header">Memory</div>
+                <div id="node-memory-chart"></div>
             </div>
             <div class="widget widget-chart">
                 <div class="widget-header">Actors</div>
@@ -258,13 +260,6 @@
             maxLatency: [],
             supervisors: [],
         };
-        const charts = {
-            cpuMemory: null,
-            actors: null,
-            messages: null,
-            latency: null,
-            supervisors: null,
-        };
         const tableState = {
             applications: { offset: 0, limit: 10 },
             objects:       { offset: 0, limit: 20 },
@@ -402,49 +397,17 @@
             renderCharts();
         }
 
-        function renderSingleChart(targetId, key, yLabel, seriesKeys, lines) {
-            const target = document.getElementById(targetId);
-            if (!target || metricHistory.time.length < 2 || typeof uPlot === 'undefined') {
-                return;
-            }
-            const width = Math.max(target.clientWidth || 420, 420);
-            const height = 220;
-            const data = [metricHistory.time, ...seriesKeys.map(seriesKey => metricHistory[seriesKey])];
-            const options = {
-                width,
-                height,
-                legend: { show: true },
-                scales: { x: { time: true } },
-                axes: [{ label: 'Time' }, { label: yLabel }],
-                series: [{}, ...lines],
-            };
-            if (charts[key]) {
-                charts[key].setData(data);
-                charts[key].setSize({ width, height });
-            } else {
-                charts[key] = new uPlot(options, data, target);
-            }
-        }
-
         function renderCharts() {
-            renderSingleChart('node-cpu-memory-chart', 'cpuMemory', 'CPU % / Memory bytes', ['cpu', 'memory'], [
-                { label: 'CPU %', stroke: '#2E86AB', width: 2 },
-                { label: 'Memory', stroke: '#F18F01', width: 2 },
-            ]);
-            renderSingleChart('node-actors-chart', 'actors', 'Actors', ['actors'], [
-                { label: 'Actors', stroke: '#5B8C5A', width: 2 },
-            ]);
-            renderSingleChart('node-messages-chart', 'messages', 'Count', ['messages', 'errors'], [
-                { label: 'Messages', stroke: '#0097A7', width: 2 },
-                { label: 'Failed Deliveries', stroke: '#E65100', width: 2 },
-            ]);
-            renderSingleChart('node-latency-chart', 'latency', 'ms', ['avgLatency', 'maxLatency'], [
-                { label: 'Average', stroke: '#2E86AB', width: 2 },
-                { label: 'Max', stroke: '#E63946', width: 2 },
-            ]);
-            renderSingleChart('node-supervisors-chart', 'supervisors', 'Count', ['supervisors'], [
-                { label: 'Supervisors', stroke: '#F18F01', width: 2 },
-            ]);
+            const draw = (id, unit, lines) => PlexCharts.line(document.getElementById(id), {
+                time: metricHistory.time, unit,
+                series: lines.map(([label, key]) => ({ label, values: metricHistory[key] })),
+            });
+            draw('node-cpu-chart', 'percent', [['CPU', 'cpu']]);
+            draw('node-memory-chart', 'bytes', [['Memory', 'memory']]);
+            draw('node-actors-chart', 'count', [['Actors', 'actors']]);
+            draw('node-messages-chart', 'count', [['Messages', 'messages'], ['Failed deliveries', 'errors']]);
+            draw('node-latency-chart', 'ms', [['Average', 'avgLatency'], ['Max', 'maxLatency']]);
+            draw('node-supervisors-chart', 'count', [['Supervisors', 'supervisors']]);
         }
 
         function renderApplications(applications) {
@@ -744,9 +707,7 @@
                 element.addEventListener('input', () => { tableState.blobs.offset = 0; loadBlobs(); });
             });
 
-            refreshPage();
-            setInterval(refreshPage, 5000);
-            window.addEventListener('resize', renderCharts);
+            dashboardPoll(refreshPage, 5000);
         });
     </script>
 </body>

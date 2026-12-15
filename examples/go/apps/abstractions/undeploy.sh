@@ -5,7 +5,6 @@ set -euo pipefail
 HTTP_PORT="${1:-8091}"
 APP_ID="abstractions-go"
 
-exit
 AUTH_HEADER=""
 if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"

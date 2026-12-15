@@ -83,6 +83,9 @@
     },
     {
       "name": "UserService"
+    },
+    {
+      "name": "TaskService"
     }
   ],
   "schemes": [
@@ -7491,6 +7494,196 @@
         ]
       }
     },
+    "/api/v1/tasks": {
+      "get": {
+        "summary": "List the caller's tasks, paged.",
+        "operationId": "ListTasks",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ListTasksResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "page.requestId",
+            "description": "Offset for pagination (0-based, default: 0)",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "page.offset",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "page.limit",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "page.filter",
+            "description": "Filter string (optional)",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "page.orderBy",
+            "description": "Order by field (optional)",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "statusFilter",
+            "description": "Optional: only tasks in this status (UNSPECIFIED = all).\n\n - TASK_STATUS_PENDING: Queued, not yet claimed.\n - TASK_STATUS_RUNNING: Claimed, a worker is executing.\n - TASK_STATUS_FAILED: Attempt cap reached or permanent error.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "enum": [
+              "TASK_STATUS_UNSPECIFIED",
+              "TASK_STATUS_PENDING",
+              "TASK_STATUS_RUNNING",
+              "TASK_STATUS_SUCCEEDED",
+              "TASK_STATUS_FAILED",
+              "TASK_STATUS_CANCELLED"
+            ],
+            "default": "TASK_STATUS_UNSPECIFIED"
+          }
+        ],
+        "tags": [
+          "TaskService"
+        ]
+      },
+      "post": {
+        "summary": "Enqueue a task; returns its id.",
+        "operationId": "SubmitTask",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/SubmitTaskResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/SubmitTaskRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TaskService"
+        ]
+      }
+    },
+    "/api/v1/tasks/{taskId}": {
+      "get": {
+        "summary": "Read a task's status and result.",
+        "operationId": "GetTask",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/GetTaskResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "TaskService"
+        ]
+      }
+    },
+    "/api/v1/tasks/{taskId}/cancel": {
+      "post": {
+        "summary": "Cancel a task that has not started running.",
+        "operationId": "CancelTask",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/CancelTaskResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "taskId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CancelTaskBody"
+            }
+          }
+        ],
+        "tags": [
+          "TaskService"
+        ]
+      }
+    },
     "/api/v1/tuplespace/count": {
       "post": {
         "summary": "Count Tuples",
@@ -10499,6 +10692,13 @@
             "type": "string"
           },
           "description": "Namespaces the token reaches: namespace names or \"*\" (all). Empty = none. Capped at\ncreation by the minter's and the owner's namespaces. Same entry rule and 64-entry bound as\nUser.allowed_namespaces."
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Roles carried by the token (the JWT `roles` claim), e.g. \"admin\", \"developer\". The \"admin\"\nrole makes the token an admin of its tenant (JWT `is_admin`). Fixed at creation by the\nminter's own roles: see CreateApiTokenRequest.roles."
         }
       },
       "description": "Long-lived API token for programmatic access.",
@@ -11489,6 +11689,25 @@
         }
       }
     },
+    "CancelTaskBody": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        }
+      }
+    },
+    "CancelTaskResponse": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/TaskStatus"
+        }
+      }
+    },
     "CasRequest": {
       "type": "object",
       "properties": {
@@ -11974,6 +12193,41 @@
       "description": "## Purpose\nTracks PlexSpaces-specific component counts and sizes.\n\n## Design\nUses maps to support extensible actor types and component types without schema changes.\nActor types are strings (e.g., \"counter\", \"worker\", \"virtual_actor\", \"genserver\", \"workflow\").\n\n## Prometheus Mapping\n- `plexspaces_components_active_actors_by_type{actor_type=\"counter\"}` (gauge)\n- `plexspaces_components_active_actors_by_type{actor_type=\"worker\"}` (gauge)\n- `plexspaces_components_active_vms` (gauge)\n- `plexspaces_components_tuplespace_size` (gauge)\n- `plexspaces_components_active_subscriptions` (gauge)\n- `plexspaces_components_active_transactions` (gauge)",
       "title": "Component metrics (PlexSpaces-specific)"
     },
+    "ConcurrencyConfig": {
+      "type": "object",
+      "properties": {
+        "initialLimit": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Initial concurrency limit (default 100)."
+        },
+        "minLimit": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Minimum concurrency limit — AIMD will not go below this (default 1)."
+        },
+        "maxLimit": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Maximum concurrency limit — AIMD will not exceed this (default 10000)."
+        },
+        "strategy": {
+          "$ref": "#/definitions/ConcurrencyStrategy",
+          "description": "Strategy for adjusting the limit."
+        }
+      },
+      "description": "Controls how many messages the relay sends concurrently.",
+      "title": "Concurrency Config"
+    },
+    "ConcurrencyStrategy": {
+      "type": "string",
+      "enum": [
+        "CONCURRENCY_STRATEGY_AIMD",
+        "CONCURRENCY_STRATEGY_FIXED"
+      ],
+      "default": "CONCURRENCY_STRATEGY_AIMD",
+      "description": "Concurrency limiting strategy for the outbox relay.\n\n - CONCURRENCY_STRATEGY_AIMD: Additive Increase Multiplicative Decrease (TCP-style).\nOn success: limit += 1. On rejection: limit /= 2.\n - CONCURRENCY_STRATEGY_FIXED: Static fixed limit, no adaptation."
+    },
     "ConfigSetting": {
       "type": "object",
       "properties": {
@@ -12200,6 +12454,13 @@
             "type": "string"
           },
           "description": "Namespaces the token may reach: namespace names or \"*\" (all). Empty = none (fail closed).\nEvery entry must be allowed by the caller, else the request is refused. Same entry rule\nand 64-entry bound as User.allowed_namespaces."
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Roles for the token, e.g. \"admin\", \"developer\". Empty = no roles: a regular token. The\ntoken may carry only roles its creator holds, and \"admin\" only when the creator is an\nadmin of the tenant; a regular user can therefore mint regular tokens but never an admin\none. Max 16 entries of 1..64 characters."
         }
       },
       "description": "Create a long-lived API token.",
@@ -14055,6 +14316,17 @@
         }
       }
     },
+    "GetTaskResponse": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "task": {
+          "$ref": "#/definitions/TaskRecord"
+        }
+      }
+    },
     "GetTracingStatusResponse": {
       "type": "object",
       "properties": {
@@ -14428,7 +14700,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Whether idempotency deduplication is active.\nSet to false to disable entirely (no store created, no dedup).\nDefault: true."
+          "description": "Whether idempotency deduplication is active.\nUnset, or false, means NO store is created and no dedup happens (the default): a store is\nan opt-in cost, enabled per actor through `MailboxConfig.idempotency`."
         },
         "backend": {
           "$ref": "#/definitions/IdempotencyBackend",
@@ -14449,7 +14721,7 @@
           "description": "Connection string for persistent backends (SQLite path or Postgres DSN).\nLeave empty to reuse the node's shared DB pool (recommended).\nOnly used when backend is SQLITE or POSTGRES."
         }
       },
-      "description": "Node-wide idempotency deduplication store configuration.",
+      "description": "Mailbox idempotency deduplication store configuration (opt-in, per actor).",
       "title": "IdempotencyConfig"
     },
     "InMemoryConfig": {
@@ -15159,6 +15431,24 @@
       "description": "Paged list of shard groups",
       "title": "List Shard Groups Response"
     },
+    "ListTasksResponse": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/TaskRecord"
+          }
+        },
+        "page": {
+          "$ref": "#/definitions/PageResponse"
+        }
+      }
+    },
     "ListTenantsResponse": {
       "type": "object",
       "properties": {
@@ -15394,7 +15684,7 @@
         },
         "idempotency": {
           "$ref": "#/definitions/IdempotencyConfig",
-          "description": "Idempotency store configuration for this mailbox.\nWhen set, overrides the node-level IdempotencyConfig for this specific mailbox.\nOmit to inherit node-level settings (recommended)."
+          "description": "Idempotency store configuration for this mailbox.\nIdempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup\n(the default). There is no node-level setting to inherit."
         }
       },
       "description": "Configuration for actor mailboxes. Controls capacity, ordering, backpressure, and idempotency.",
@@ -15969,7 +16259,7 @@
         },
         "delay": {
           "type": "string",
-          "description": "Delay before the message becomes eligible for re-delivery.\nWhen set, the backend stores send_at = now + delay and the dequeue\nquery skips the message until that timestamp is reached.\nIgnored by backends that do not support delayed redelivery."
+          "description": "Delay before the message becomes eligible for re-delivery.\nWhen set, the backend stores visible_at = now + delay and the dequeue\nquery skips the message until that timestamp is reached.\nIgnored by backends that do not support delayed redelivery."
         }
       },
       "title": "Nack request"
@@ -16118,6 +16408,10 @@
       "properties": {
         "id": {
           "type": "string"
+        },
+        "nodeAddress": {
+          "type": "string",
+          "description": "Dialable gRPC address (host:port) of the node.\n\nCluster topology: the dashboard fills it only for system-scope callers and leaves it empty\nfor tenant-scoped callers."
         },
         "nodeType": {
           "$ref": "#/definitions/NodeType"
@@ -17055,6 +17349,48 @@
       ],
       "default": "OUTBOUND_TRANSPORT_UNSPECIFIED",
       "description": "Wire transport for an external service link (HTTP implemented first; GRPC/CHANNEL reserved)."
+    },
+    "OutboxRuntimeConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false: no relay runs."
+        },
+        "pollIntervalMs": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Sweep period. 0 = 5000 (matches the scheduler)."
+        },
+        "idleCeilingMs": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Longest wait of an idle destination relay. 0 = 30000."
+        },
+        "batchSize": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Messages claimed per batch. 0 = 100."
+        },
+        "maxDestinations": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Live destination relay pumps per node. 0 = 1024. Bounds pumps only: an enqueue never fails\nat the cap, the sweep delivers the overflow."
+        },
+        "concurrency": {
+          "$ref": "#/definitions/ConcurrencyConfig",
+          "description": "AIMD concurrency of delivery."
+        },
+        "retryPolicy": {
+          "$ref": "#/definitions/RetryPolicy",
+          "description": "Backoff for a message that could not be delivered. Unset = 300 attempts, the delay doubling\nfrom 1 s to a 5 min cap (about 24 hours in all)."
+        },
+        "channelProvider": {
+          "type": "string",
+          "description": "Channel provider holding the outbox rows. Empty = the node's shared database."
+        }
+      },
+      "description": "Settings of the node outbox relay (`runtime.outbox`).\n\n## Design Decisions\nOne outbox channel per destination node. A wake (enqueue or reachability event) starts work at\nonce; `poll_interval_ms` is the safety-net sweep, so a lost wake costs latency, never messages."
     },
     "PageRequest": {
       "type": "object",
@@ -18762,6 +19098,22 @@
         "secrets": {
           "$ref": "#/definitions/SecretsConfig",
           "description": "Where guests and actors read secrets from (the SECRETS facet). Unset means the node has no\nsecrets and the facet fails to attach."
+        },
+        "outbox": {
+          "$ref": "#/definitions/OutboxRuntimeConfig",
+          "description": "Node-owned outbox relay: delivers messages parked for unreachable nodes. Unset means the\nrelay does not run and an outbox enqueue fails as an invalid configuration."
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/TaskQueueConfig"
+          },
+          "description": "Background task queues. Each is a channel (in-memory unless `durable`) served by the named\nelastic pool template. Empty means the node offers no task queues."
+        },
+        "taskQuota": {
+          "$ref": "#/definitions/TaskQuotaConfig",
+          "description": "Per-scope limits on background tasks; unset means every default of TaskQuotaConfig."
         }
       },
       "description": "## Purpose\nDefines runtime services (gRPC, health monitoring, security, blob storage,\nand unified storage backends).",
@@ -19181,6 +19533,13 @@
             "type": "string"
           },
           "description": "Reverse proxies and load balancers whose X-Forwarded-For header the node trusts, as IP\naddresses or CIDR ranges (e.g. \"10.0.0.0/8\"). Empty = no proxy: the failed-authentication\nlimiter keys on the socket peer. Behind a load balancer set this, otherwise every client\nshares the balancer's address and one attacker can block them all (the node logs a warning\nat startup when authentication is on and this is empty). The release loader rejects an\nentry that is neither an IP nor a CIDR."
+        },
+        "applicationSeedNodeAllowlist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Addresses (\"host:port\") an application deployed through the API may list in its\nApplicationSpec.seed_nodes (default: none). A deploy names addresses the node dials, so a\ntenant deployer may name only addresses the operator vetted here (plus none of its own\nchoosing); any other address is PERMISSION_DENIED. A system administrator, the operator path\nand a node without authentication are not restricted. Matching is exact on the text, after\nthe release loader checks each entry is \"host:port\". Decision: docs/security.md\n\"Application seed nodes\"."
         }
       },
       "description": "## Purpose\nDefines authentication and authorization settings for the node.\nEach node can have its own security configuration (secrets/keys).\n\n## Design\n- Service-to-service: mTLS with X.509 certificates\n- Public APIs: JWT authentication\n- No static API keys: tokens are signed JWTs\n\n## Security Best Practices\n- Store secrets in environment variables or secret management systems\n- Use file paths for certificates (not inline in config)\n- Rotate certificates regularly\n- Auth enabled by default (can disable for local testing)",
@@ -19485,6 +19844,11 @@
             "type": "string"
           },
           "description": "Tenant ids allowed to use this link; empty allows all tenants."
+        },
+        "optionalCredential": {
+          "type": "boolean",
+          "default": "false",
+          "description": "Start without the credential variable set; calls on the link fail until it is."
         }
       },
       "description": "Named outbound service link (wasmCloud-style); resolved by ServiceLocator for HTTP/gRPC clients.",
@@ -20600,6 +20964,28 @@
       },
       "title": "Response for streaming messages"
     },
+    "SubmitTaskRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/definitions/TaskSpec"
+        }
+      }
+    },
+    "SubmitTaskResponse": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      }
+    },
     "SubscribeResponse": {
       "type": "object",
       "properties": {
@@ -20818,6 +21204,24 @@
           "title": "Broadcast limit for membership updates",
           "maximum": 20,
           "minimum": 1
+        },
+        "probeIntervalMs": {
+          "type": "integer",
+          "format": "int64",
+          "default": "5000",
+          "description": "Probe interval for a healthy member in milliseconds",
+          "title": "How often a healthy member is probed, in milliseconds",
+          "maximum": 300000,
+          "minimum": 100
+        },
+        "probeBackoffMaxMs": {
+          "type": "integer",
+          "format": "int64",
+          "default": "60000",
+          "description": "Longest wait between probes of an unreachable member in milliseconds",
+          "title": "Longest wait between probes of an unreachable member, in milliseconds",
+          "maximum": 3600000,
+          "minimum": 1000
         }
       },
       "description": "Configuration for SWIM failure detection protocol",
@@ -20896,6 +21300,170 @@
       },
       "description": "System performance metrics snapshot",
       "title": "System Metrics"
+    },
+    "TaskQueueConfig": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "poolName": {
+          "type": "string",
+          "description": "The pool template whose workers run this queue's tasks."
+        },
+        "maxConcurrency": {
+          "type": "integer",
+          "format": "int64",
+          "description": "0 = the pool's max_size."
+        },
+        "durable": {
+          "type": "boolean",
+          "description": "false (default) = in-memory queue; true = durable channel provider."
+        },
+        "resultTtlSeconds": {
+          "type": "string",
+          "format": "uint64",
+          "description": "How long a finished task's record is kept. 0 = 3600."
+        },
+        "retryPolicy": {
+          "$ref": "#/definitions/RetryPolicy"
+        },
+        "visibilityTimeoutSeconds": {
+          "type": "integer",
+          "format": "int64",
+          "description": "How long a claimed task may run before another worker claims it again (and runs it twice):\nthe queue's lease. A run is cut off just under it. 0 = 30."
+        }
+      },
+      "description": "One background task queue (`runtime.tasks`)."
+    },
+    "TaskQuotaConfig": {
+      "type": "object",
+      "properties": {
+        "maxQueues": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most queues a scope may submit to. 0 = unlimited."
+        },
+        "maxPending": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most pending tasks of one scope. 0 = the default (10000)."
+        }
+      },
+      "description": "What one (tenant, namespace) may hold in task queues, so one scope cannot exhaust the node."
+    },
+    "TaskRecord": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/definitions/TaskSpec"
+        },
+        "status": {
+          "$ref": "#/definitions/TaskStatus"
+        },
+        "attempts": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "result": {
+          "$ref": "#/definitions/TaskResult"
+        },
+        "tenantId": {
+          "type": "string",
+          "description": "Not an API input: from auth."
+        },
+        "namespace": {
+          "type": "string",
+          "description": "Not an API input: from the request scope."
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "finishedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "description": "The stored record. Status, attempts and result make a submitted task observable."
+    },
+    "TaskResult": {
+      "type": "object",
+      "properties": {
+        "success": {
+          "type": "boolean"
+        },
+        "payload": {
+          "type": "string",
+          "format": "byte"
+        },
+        "errorMessage": {
+          "type": "string"
+        }
+      },
+      "description": "Outcome of one task run."
+    },
+    "TaskSpec": {
+      "type": "object",
+      "properties": {
+        "queueName": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string",
+          "format": "byte",
+          "description": "1 MiB, the channel message limit."
+        },
+        "idempotencyKey": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "initialDelay": {
+          "type": "string",
+          "description": "Delay scheduling: becomes the row's visible_at at enqueue."
+        },
+        "deadline": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Past the deadline a pending task ends CANCELLED."
+        },
+        "retryPolicy": {
+          "$ref": "#/definitions/RetryPolicy"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "What to run. `queue_name` selects a configured queue (runtime.tasks), which fixes the pool\nthe work runs on; a caller never chooses worker counts (same rule as pool templates)."
+    },
+    "TaskStatus": {
+      "type": "string",
+      "enum": [
+        "TASK_STATUS_UNSPECIFIED",
+        "TASK_STATUS_PENDING",
+        "TASK_STATUS_RUNNING",
+        "TASK_STATUS_SUCCEEDED",
+        "TASK_STATUS_FAILED",
+        "TASK_STATUS_CANCELLED"
+      ],
+      "default": "TASK_STATUS_UNSPECIFIED",
+      "description": "Lifecycle of a task.\n\n - TASK_STATUS_PENDING: Queued, not yet claimed.\n - TASK_STATUS_RUNNING: Claimed, a worker is executing.\n - TASK_STATUS_FAILED: Attempt cap reached or permanent error."
     },
     "Tenant": {
       "type": "object",
@@ -22081,6 +22649,10 @@
             "type": "string"
           },
           "title": "Shard group IDs (for task routing and co-scheduling)"
+        },
+        "mailbox": {
+          "$ref": "#/definitions/MailboxConfig",
+          "description": "Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store\n(the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).\n`max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.\nFields 8-10 are intentionally unused and must not be reused."
         },
         "configSchemaVersion": {
           "type": "integer",

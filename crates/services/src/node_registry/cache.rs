@@ -88,44 +88,26 @@ impl NodeRegistry {
     ) -> Option<NodeRegistration> {
         let target_key = canonical_node_address_key(target);
 
-        let mut best_match = self
+        // A seed that has not answered is a SWIM probe target, not a node: it is never found here.
+        if let Some(confirmed) = self
             .swim
             .active_members()
             .await
             .into_iter()
             .filter(|member| Self::addresses_match(&member.address, &target_key))
             .map(|member| self.swim_member_to_node_registration(&member))
-            .find(|registration| !Self::is_unknown_node_id(&registration.node_id));
-
-        if best_match.is_none() {
-            best_match = self
-                .swim
-                .active_members()
-                .await
-                .into_iter()
-                .find(|member| Self::addresses_match(&member.address, &target_key))
-                .map(|member| self.swim_member_to_node_registration(&member));
-        }
-
-        if best_match.is_some() {
-            return best_match;
+            .find(|registration| !Self::is_unknown_node_id(&registration.node_id))
+        {
+            return Some(confirmed);
         }
 
         self.evict_expired().await;
         let cache = self.cache.read().await;
-        let mut fallback = None;
-        for entry in cache.values().filter(|entry| !entry.is_expired()) {
-            if !Self::addresses_match(&entry.registration.node_address, &target_key) {
-                continue;
-            }
-            if !Self::is_unknown_node_id(&entry.registration.node_id) {
-                return Some(entry.registration.clone());
-            }
-            if fallback.is_none() {
-                fallback = Some(entry.registration.clone());
-            }
-        }
-        fallback
+        cache
+            .values()
+            .filter(|entry| !entry.is_expired())
+            .find(|entry| Self::addresses_match(&entry.registration.node_address, &target_key))
+            .map(|entry| entry.registration.clone())
     }
 
     pub(super) async fn reconcile_local_registration_aliases(
@@ -159,16 +141,11 @@ impl NodeRegistry {
                 .collect()
         };
         for existing in cache_entries {
-            if existing.node_id == registration.node_id
-                || canonical_node_address_key(&existing.node_address) != target_key
+            if existing.node_id != registration.node_id
+                && canonical_node_address_key(&existing.node_address) == target_key
             {
-                continue;
-            }
-
-            if !Self::replaces_placeholder(&existing.node_id, &registration.node_id) {
                 return Ok(false);
             }
-            self.remove_from_cache(&existing.node_id).await;
         }
 
         Ok(true)

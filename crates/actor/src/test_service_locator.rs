@@ -25,14 +25,25 @@ use crate::ServiceLocator;
 use async_trait::async_trait;
 use plexspaces_common::{RequestContext, RequestContextExt};
 
-/// Locator that provisions no service: every optional getter returns `None`. Shutdown is never requested and authentication is enabled.
-#[derive(Clone, Default)]
-pub struct TestServiceLocatorStub;
+/// Locator that provisions no service: every optional getter returns `None`, except the event
+/// bus, which always exists (over an in-process channel service). Shutdown is never requested and
+/// authentication is enabled.
+#[derive(Clone)]
+pub struct TestServiceLocatorStub {
+    bus: std::sync::Arc<plexspaces_common::event_bus::EventBus>,
+}
+
+impl Default for TestServiceLocatorStub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl TestServiceLocatorStub {
     /// Creates the stub.
     pub fn new() -> Self {
-        Self
+        let channels = std::sync::Arc::new(plexspaces_channel::ChannelServiceImpl::new());
+        Self { bus: std::sync::Arc::new(plexspaces_common::event_bus::EventBus::new(channels)) }
     }
 }
 
@@ -40,6 +51,10 @@ impl TestServiceLocatorStub {
 impl ServiceLocator for TestServiceLocatorStub {
     fn is_shutdown_requested(&self) -> bool {
         false
+    }
+
+    fn event_bus(&self) -> std::sync::Arc<plexspaces_common::event_bus::EventBus> {
+        self.bus.clone()
     }
 
     async fn request_context_for_system_operations(&self) -> RequestContext {

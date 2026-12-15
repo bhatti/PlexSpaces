@@ -42,6 +42,7 @@ pub struct ScopeOutbox {
     pub limiter: ConcurrencyLimiter,
     dispatched: AtomicU64,
     accepted: AtomicU64,
+    queued: AtomicU64,
     rejected: AtomicU64,
     metrics: ScopeOutboxMetrics,
 }
@@ -62,6 +63,8 @@ pub struct ScopeOutboxStats {
     pub dispatched: u64,
     /// Messages delivered.
     pub accepted: u64,
+    /// Messages stored in the node outbox for relayed delivery (not counted in `accepted`).
+    pub queued: u64,
     /// Messages given up on.
     pub rejected: u64,
 }
@@ -86,6 +89,7 @@ impl ScopeOutbox {
             limiter,
             dispatched: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             metrics: ScopeOutboxMetrics {
                 dispatch: counter("plexspaces_wasm_outbox_dispatch_total"),
@@ -102,11 +106,13 @@ impl ScopeOutbox {
         self.metrics.dispatch.increment(1);
     }
 
-    /// Records the outcome of a dispatch of `total` messages of which `accepted` were delivered.
-    pub fn record_outcome(&self, total: u64, accepted: u64) {
+    /// Records the outcome of a dispatch of `total` messages: `accepted` were delivered,
+    /// `queued` were stored in the node outbox, the rest were given up on.
+    pub fn record_outcome(&self, total: u64, accepted: u64, queued: u64) {
         self.dispatched.fetch_add(total, Ordering::Relaxed);
         self.accepted.fetch_add(accepted, Ordering::Relaxed);
-        self.rejected.fetch_add(total - accepted, Ordering::Relaxed);
+        self.queued.fetch_add(queued, Ordering::Relaxed);
+        self.rejected.fetch_add(total - accepted - queued, Ordering::Relaxed);
         self.metrics.dispatch_success.increment(accepted);
     }
 
@@ -126,6 +132,7 @@ impl ScopeOutbox {
         ScopeOutboxStats {
             dispatched: self.dispatched.load(Ordering::Relaxed),
             accepted: self.accepted.load(Ordering::Relaxed),
+            queued: self.queued.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
         }
     }
@@ -273,10 +280,10 @@ mod tests {
         a.limiter.on_rejection(permit);
         assert_eq!(b.limiter.current_limit(), INITIAL_LIMIT / 2, "peer sees the halved limit");
 
-        a.record_outcome(5, 3);
+        a.record_outcome(5, 3, 0);
         assert_eq!(
             b.stats(),
-            ScopeOutboxStats { dispatched: 5, accepted: 3, rejected: 2 }
+            ScopeOutboxStats { dispatched: 5, accepted: 3, queued: 0, rejected: 2 }
         );
     }
 
@@ -289,7 +296,7 @@ mod tests {
 
         let permit = a.limiter.try_acquire().unwrap();
         a.limiter.on_rejection(permit);
-        a.record_outcome(4, 4);
+        a.record_outcome(4, 4, 0);
 
         for other in [&other_namespace, &other_tenant] {
             assert!(!Arc::ptr_eq(&a, other));
@@ -317,7 +324,7 @@ mod tests {
         assert_eq!(scopes.len(), 2);
 
         let old = scopes.outbox_for(&ctx("t", "old")).unwrap();
-        old.record_outcome(1, 1);
+        old.record_outcome(1, 1, 0);
         assert_eq!(old.stats().dispatched, 1, "kept scope retains its state");
         // "recent" was evicted, so re-creating it started from zero and evicted another scope.
         assert_eq!(scopes.outbox_for(&ctx("t", "recent")).unwrap().stats().dispatched, 0);
@@ -327,7 +334,7 @@ mod tests {
     fn an_invalid_context_does_not_evict_a_scope() {
         let scopes = OutboxScopes::new(1);
         let kept = scopes.outbox_for(&ctx("t", "a")).unwrap();
-        kept.record_outcome(1, 1);
+        kept.record_outcome(1, 1, 0);
         drop(kept);
         assert!(matches!(
             scopes.outbox_for(&ctx("", "b")),

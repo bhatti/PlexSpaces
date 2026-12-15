@@ -493,8 +493,8 @@ type MailboxConfig struct {
 	// Metadata
 	Metadata map[string]string `protobuf:"bytes,13,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Idempotency store configuration for this mailbox.
-	// When set, overrides the node-level IdempotencyConfig for this specific mailbox.
-	// Omit to inherit node-level settings (recommended).
+	// Idempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup
+	// (the default). There is no node-level setting to inherit.
 	Idempotency   *common.IdempotencyConfig `protobuf:"bytes,14,opt,name=idempotency,proto3" json:"idempotency,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

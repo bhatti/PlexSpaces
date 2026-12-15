@@ -125,14 +125,6 @@ pub(super) async fn serve_css() -> ([(header::HeaderName, &'static str); 1], &'s
     ([(header::CONTENT_TYPE, "text/css")], include_str!("../../static/dashboard.css"))
 }
 
-/// Serve JavaScript file
-pub(super) async fn serve_js() -> ([(header::HeaderName, &'static str); 1], &'static str) {
-    (
-        [(header::CONTENT_TYPE, "application/javascript")],
-        include_str!("../../static/dashboard.js"),
-    )
-}
-
 /// Serve shared layout JavaScript file
 pub(super) async fn serve_layout_js() -> ([(header::HeaderName, &'static str); 1], &'static str) {
     (

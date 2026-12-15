@@ -48,6 +48,9 @@ if [ -z "$ADAPTER" ]; then
 fi
 
 go mod tidy
+# Write the WASM state snapshot code (a WASM instance is replaced after every message,
+# so an actor keeps its fields only through MarshalStateWASM/UnmarshalStateWASM).
+go run github.com/bhatti/PlexSpaces/sdks/go/cmd/plexspaces-statefile
 tinygo build -target=wasi -o webhook_core.wasm .
 wasm-tools component embed "$WIT_DIR" -w actor-world webhook_core.wasm -o webhook_embedded.wasm
 wasm-tools component new webhook_embedded.wasm --adapt "wasi_snapshot_preview1=$ADAPTER" -o "$OUTPUT_WASM"

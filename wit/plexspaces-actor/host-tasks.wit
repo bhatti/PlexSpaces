@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Background tasks: submit work to a configured queue (runtime.tasks) and observe it.
+//
+// Every function returns a 4-byte-aligned result (string, list<u8> or unit inside result), so the
+// Go SDK's shared `retArea` needs no change (PROJECT_CONTEXT.md section 7, Canonical ABI).
+// Tenant and namespace are the calling actor's own; a guest cannot choose them.
+
+interface host-tasks {
+    use types.{payload, actor-error};
+
+    /// Enqueue a task on `queue`. Returns the task id. `delay-ms` of 0 runs as soon as possible.
+    /// Delivery is at-least-once: use `idempotency-key` for handlers that cannot repeat.
+    task-submit: func(queue: string, method: string, payload: payload, idempotency-key: string, delay-ms: u64) -> result<string, actor-error>;
+
+    /// Read a task: an encoded `plexspaces.tasks.v1.TaskRecord` (status, attempts, result).
+    task-get: func(task-id: string) -> result<payload, actor-error>;
+
+    /// Cancel a task that has not started running; a running or finished task is refused.
+    task-cancel: func(task-id: string) -> result<_, actor-error>;
+}

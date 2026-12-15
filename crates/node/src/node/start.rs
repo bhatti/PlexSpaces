@@ -170,6 +170,8 @@ impl Node {
         self.ensure_actor_service_registered().await;
         self.start_actor_registry_maintenance().await?;
         let scheduling_service = self.start_scheduling().await?;
+        self.start_outbox().await?;
+        self.start_tasks().await?;
 
         let listener_stop = self.install_listener_stop().await;
 
@@ -393,6 +395,7 @@ impl Node {
         control: &ListenerControl,
     ) {
         self.spawn_seed_node_connection(node_connectivity.clone());
+        self.start_swim_probing().await;
 
         let _blob_http_handle = self
             .start_blob_http_server(

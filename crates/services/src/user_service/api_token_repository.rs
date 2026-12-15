@@ -114,6 +114,12 @@ impl SqlApiTokenRepository {
         let last_used_at: Option<i64> = row.get("last_used_at");
         let revoked_at: Option<i64> = row.get("revoked_at");
         let is_admin: i64 = row.try_get("is_admin").unwrap_or(0);
+        let roles_json: String = row.get("roles_json");
+        let roles: Vec<String> = serde_json::from_str(&roles_json).unwrap_or_else(|_| {
+            // Fail closed: unreadable roles mean the token carries none.
+            tracing::warn!(token_id = %row.get::<String, _>("token_id"), "auth.api_token.roles_corrupt");
+            Vec::new()
+        });
 
         ApiToken {
             token_id: row.get("token_id"),
@@ -143,6 +149,7 @@ impl SqlApiTokenRepository {
             revoked: revoked_at.filter(|&t| t > 0).is_some(),
             is_admin: is_admin != 0,
             namespaces,
+            roles,
         }
     }
 }
@@ -154,14 +161,15 @@ impl ApiTokenRepository for SqlApiTokenRepository {
         let scopes_json = serde_json::to_string(&token.scopes).unwrap_or_else(|_| "[]".into());
         let namespaces_json =
             serde_json::to_string(&token.namespaces).unwrap_or_else(|_| "[]".into());
+        let roles_json = serde_json::to_string(&token.roles).unwrap_or_else(|_| "[]".into());
         let expires_at = token.expires_at.as_ref().map(|ts| ts.seconds);
 
         let prefix = &token_id[..8.min(token_id.len())];
 
         sqlx::query(
             r#"INSERT INTO api_tokens
-               (token_id, user_id, tenant_id, name, prefix, scopes_json, namespaces_json, expires_at, is_admin)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+               (token_id, user_id, tenant_id, name, prefix, scopes_json, namespaces_json, roles_json, expires_at, is_admin)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(token_id)
         .bind(&token.user_id)
@@ -170,6 +178,7 @@ impl ApiTokenRepository for SqlApiTokenRepository {
         .bind(prefix)
         .bind(&scopes_json)
         .bind(&namespaces_json)
+        .bind(&roles_json)
         .bind(expires_at)
         .bind(token.is_admin as i64)
         .execute(&self.pool)
@@ -329,6 +338,7 @@ mod tests {
                 prefix TEXT NOT NULL DEFAULT '',
                 scopes_json TEXT NOT NULL DEFAULT '[]',
                 namespaces_json TEXT NOT NULL DEFAULT '[]',
+                roles_json TEXT NOT NULL DEFAULT '[]',
                 expires_at INTEGER,
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
                 last_used_at INTEGER,

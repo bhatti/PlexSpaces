@@ -229,7 +229,7 @@
 //! - **Scaling decisions**: Every 10s (configurable via scaling_check_interval)
 //!
 //! ## Known Limitations
-//! - **No Watch Streaming Yet**: StreamMetrics RPC planned but not implemented
+//! - **Streaming**: `StreamMetrics` is served by `PoolService` in `plexspaces-services` (a polling stream)
 //! - **No Circuit Breaker Integration**: Planned for worker failure tracking
 //! - **No Custom Scaling Functions**: Only built-in strategies supported
 //! - **No Worker Affinity**: Round-robin distribution only (no sticky workers)
@@ -239,9 +239,11 @@
 
 mod elastic_pool;
 mod pool_registry;
+mod tasks;
 #[cfg(test)]
 mod test_support;
 
 pub use elastic_pool::*;
 pub use plexspaces_service_traits::PoolServiceError;
+pub use tasks::{TaskService, TaskServiceDeps, TASK_CHANNEL_PREFIX};
 pub use pool_registry::{PoolQuota, PoolRegistry, DEFAULT_MAX_POOLS, DEFAULT_MAX_WORKERS};

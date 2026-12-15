@@ -75,7 +75,21 @@ impl VirtualActorManager {
             .retain(|key, _| !in_scope(&key.tenant_id, key.actor_id.namespace()));
 
         let actor_ids: Vec<_> = actor_ids.into_iter().map(|key| key.actor_id).collect();
-        self.actor_registry.forget_virtual_entries(tenant_id, &actor_ids).await;
+        // Instances activated on demand from a type-level definition have no instance
+        // metadata but do hold an inventory slot, so the slots are found through the inventory
+        // of the scope, not through the instance metadata alone.
+        let mut forgettable = actor_ids.clone();
+        forgettable.extend(
+            self.actor_registry
+                .registered_actor_entries()
+                .await
+                .into_iter()
+                .filter(|(tenant, ns, _)| tenant == tenant_id && ns == namespace)
+                .map(|(_, _, actor_id)| actor_id),
+        );
+        forgettable.sort();
+        forgettable.dedup();
+        self.actor_registry.forget_virtual_entries(tenant_id, &forgettable).await;
         VirtualActorNamespaceCleanup {
             actor_ids,
             actor_types: type_keys.into_iter().map(|key| key.actor_type).collect(),

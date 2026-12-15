@@ -91,6 +91,12 @@ impl ServiceLocatorImpl {
         *channel_service = Some(service);
     }
 
+    /// The node's event bus. Always present: the locator builds it over its default channel
+    /// service, so there is nothing to register and nothing to check.
+    pub fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus> {
+        Arc::clone(&self.event_bus)
+    }
+
     /// Get ChannelService
     ///
     /// ## Purpose
@@ -102,6 +108,37 @@ impl ServiceLocatorImpl {
     pub async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>> {
         let channel_service = self.channel_service.read().await;
         channel_service.clone()
+    }
+
+    /// Register the SQL channel store shared by durable mailboxes and the outbox.
+    pub async fn register_channel_repository(
+        &self,
+        repository: Arc<dyn plexspaces_channel::ChannelRepository>,
+    ) {
+        *self.channel_repository.write().await = Some(repository);
+    }
+
+    /// The registered channel repository, if the shared database provides one.
+    pub async fn get_channel_repository(
+        &self,
+    ) -> Option<Arc<dyn plexspaces_channel::ChannelRepository>> {
+        self.channel_repository.read().await.clone()
+    }
+
+    /// Register the node outbox (done by the node when `runtime.outbox` is enabled).
+    pub async fn register_outbox_service(
+        &self,
+        service: Arc<dyn plexspaces_common::outbox_service::OutboxService>,
+    ) {
+        *self.outbox_service.write().await = Some(service);
+    }
+
+    /// Register the background task service (done by the node when `runtime.tasks` is set).
+    pub async fn register_task_service(
+        &self,
+        service: Arc<dyn plexspaces_common::task_service::BackgroundTaskService>,
+    ) {
+        *self.task_service.write().await = Some(service);
     }
 
     /// Register JournalStorage as a trait object

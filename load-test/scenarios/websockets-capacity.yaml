@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+description: Open WebSocket connections until the memory limit (Node.js client)
+kind: ws-capacity
+langs: rust-embedded
+mem_limit_mb: 2048

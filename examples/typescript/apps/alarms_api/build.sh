@@ -48,7 +48,7 @@ node_modules/.bin/jco componentize "${ACTOR_NAME}_bundle.mjs" \
     --wit "$WIT_DIR" \
     --world-name actor-world \
     --out "${ACTOR_NAME}.wasm" \
-    --disable http
+    --disable all
 
 echo ""
 echo "Built: ${ACTOR_NAME}.wasm ($(ls -lh ${ACTOR_NAME}.wasm | awk '{print $5}'))"

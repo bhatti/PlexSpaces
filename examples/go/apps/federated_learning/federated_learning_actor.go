@@ -315,7 +315,7 @@ func (a *AggregatorActor) OnRun(payload map[string]interface{}) map[string]inter
 		roundCompute := int64(0)
 
 		for _, resp := range sgResult.ShardResponses {
-			result := unwrapPayload(resp)
+			result := plexspaces.ShardResponseBody(resp)
 			if _, hasErr := result["error"]; hasErr {
 				continue
 			}
@@ -678,21 +678,6 @@ func safeFloat(f float64) float64 {
 func marshal(v interface{}) string {
 	b, _ := json.Marshal(v)
 	return string(b)
-}
-
-func unwrapPayload(resp map[string]interface{}) map[string]interface{} {
-	// Scatter-gather shard responses wrap actor output under "payload".
-	if r, ok := resp["payload"].(map[string]interface{}); ok {
-		return r
-	}
-	// Fallback: payload may be a JSON string; try to decode it.
-	if s, ok := resp["payload"].(string); ok && s != "" {
-		var m map[string]interface{}
-		if err := json.Unmarshal([]byte(s), &m); err == nil {
-			return m
-		}
-	}
-	return resp
 }
 
 func max(a, b int) int {

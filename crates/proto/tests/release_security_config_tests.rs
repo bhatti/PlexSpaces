@@ -72,6 +72,7 @@ mod tests {
             allow_insecure_node_transport: false,
             allow_unauthenticated_public_bind: false,
             trusted_proxies: vec![],
+            application_seed_node_allowlist: vec![],
         };
 
         assert!(security_config.service_identity.is_some());
@@ -96,6 +97,7 @@ mod tests {
             allow_insecure_node_transport: false,
             allow_unauthenticated_public_bind: false,
             trusted_proxies: vec![],
+            application_seed_node_allowlist: vec![],
         };
 
         let runtime_config = RuntimeConfig {
@@ -123,6 +125,9 @@ mod tests {
             workflow_runner: None,
             pools: vec![],
             pool_quota: None,
+            outbox: None,
+            tasks: vec![],
+            task_quota: None,
             secrets: None,
         };
 
@@ -152,6 +157,7 @@ mod tests {
             allow_insecure_node_transport: false,
             allow_unauthenticated_public_bind: false,
             trusted_proxies: vec![],
+            application_seed_node_allowlist: vec![],
         };
 
         let runtime_config = RuntimeConfig {
@@ -179,6 +185,9 @@ mod tests {
             workflow_runner: None,
             pools: vec![],
             pool_quota: None,
+            outbox: None,
+            tasks: vec![],
+            task_quota: None,
             secrets: None,
         };
 

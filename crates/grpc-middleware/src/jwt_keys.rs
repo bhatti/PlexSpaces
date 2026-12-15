@@ -237,7 +237,7 @@ impl JwtKeyPair {
             iat: now,
             iss: "plexspaces".to_string(),
             tenant_id: token.tenant_id.clone(),
-            roles: token.scopes.clone(),
+            roles: token.roles.clone(),
             is_admin: token.is_admin,
             jti: Some(token.token_id.clone()),
             namespaces: token.namespaces.clone(),

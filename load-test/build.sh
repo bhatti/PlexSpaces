@@ -151,4 +151,4 @@ fi
 
 echo ""
 echo "Done. To run load tests:"
-echo "  bash load-test/k6/run.sh --start-server --no-auth --mode all --lang all --transport both --vus 100 --duration 2m"
+echo "  bash load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth"

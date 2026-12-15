@@ -129,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use plexspaces_actor::{actor_factory_impl::ActorFactoryImpl, ActorFactory};
     // Cast to trait object for ActorFactoryImpl::new_arc (which needs ServiceLocator trait)
     let service_locator: Arc<dyn ServiceLocatorTrait> = service_locator_impl.clone();
-    let actor_factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let actor_factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
     // Use service_locator_impl for registration (has Sized constraint)
     service_locator_impl
         .register_actor_factory_impl(actor_factory.clone())

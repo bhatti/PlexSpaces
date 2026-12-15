@@ -718,6 +718,11 @@ impl Channel for RedisChannel {
         Ok(())
     }
 
+    /// This backend has no deferral to clear.
+    async fn expedite(&self) -> ChannelResult<u64> {
+        Err(ChannelError::NotSupported("expedite".to_string()))
+    }
+
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         let mut conn = self.connection.clone();
         let (ready, claimed, dead): (u64, u64, u64) = redis::pipe()

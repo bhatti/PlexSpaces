@@ -6,8 +6,6 @@
     <title>Metrics - PlexSpaces</title>
     <link rel="stylesheet" href="/static/dashboard.css">
     <script src="/static/dashboard/layout.js"></script>
-    <script src="https://unpkg.com/uplot@1.6.24/dist/uPlot.iife.min.js"></script>
-    <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.24/dist/uPlot.min.css">
 </head>
 <body>
     <div class="dashboard-container">
@@ -81,11 +79,6 @@
         <div id="last-updated">Last updated -</div>
     </footer>
 
-    <style>
-        .scope-btn { padding: 0.3rem 0.8rem; border: 1px solid #ccc; border-radius: 4px; cursor: pointer; background: #f5f5f5; }
-        .scope-btn.active { background: #5B8C5A; color: #fff; border-color: #5B8C5A; }
-        .metric-group-continuation td:first-child { color: #888; font-size: 0.85em; }
-    </style>
     <script>
         const nodeId = ':node_id';
         const effectiveNodeId = nodeId.includes('@') ? nodeId.split('@').pop() : nodeId;
@@ -207,7 +200,7 @@
                 return null;
             }
 
-            // Use simple HTML bar chart for metrics since uPlot is for time series
+            // A simple HTML bar list: these are current values, not a time series.
             const max = Math.max(...data.map(d => d.value));
             container.innerHTML = data.slice(0, 10).map(d => {
                 const pct = max > 0 ? (d.value / max * 100).toFixed(1) : 0;
@@ -217,8 +210,8 @@
                         <span title="${escapeHtml(d.name)}">${escapeHtml(shortName)}</span>
                         <span style="font-weight:bold">${d.value}</span>
                     </div>
-                    <div style="background:#eee;border-radius:2px;height:6px">
-                        <div style="background:#5B8C5A;width:${pct}%;height:6px;border-radius:2px"></div>
+                    <div style="background:#eef1f5;border-radius:2px;height:6px">
+                        <div style="background:#2f6fed;width:${pct}%;height:6px;border-radius:2px"></div>
                     </div>
                 </div>`;
             }).join('');
@@ -312,8 +305,7 @@
             document.getElementById('type-filter').addEventListener('change', () => {
                 renderMetrics(allMetrics);
             });
-            refreshPage();
-            setInterval(refreshPage, 10000);
+            dashboardPoll(refreshPage, 10000);
         });
     </script>
 </body>

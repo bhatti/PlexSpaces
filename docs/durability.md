@@ -327,7 +327,7 @@ A durable mailbox delivers **at least once**; an in-memory mailbox delivers at m
    when processing failed (delivery count + 1, then requeue or dead-letter per retry policy).
 3. If the process dies between hand-off and processing, nothing acks the message; its claim
    expires and the channel **redelivers** it (`delivery_count > 0`).
-4. With the node's idempotency store (registered at startup, in-memory by default), a redelivered message whose `idempotency_key` already completed is
+4. For an actor that opts in (`ActorConfig.mailbox.idempotency.enabled`; off by default, so an actor pays nothing for it), a redelivered message whose `idempotency_key` already completed is
    acked and skipped without running the handler (a read-only lookup, so a message that is
    delivered leaves no record behind). Keys are stored per mailbox: the same client key sent to two
    actors is two entries. Handlers must still be idempotent, because a crash can happen after the

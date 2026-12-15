@@ -56,41 +56,7 @@ read -ra NODE_LIST <<< "$NODES"
 ENTRY_NODE="${NODE_LIST[0]}"
 ENTRY_HOST="${ENTRY_NODE%%:*}"
 ENTRY_PORT="${ENTRY_NODE##*:}"
-LEADER_ACTOR_PATH="default:LeaderActor"
-
-grpc_seed_nodes() {
-  local joined=""
-  local sep=""
-  for entry in "${NODE_LIST[@]}"; do
-    joined="${joined}${sep}\"${entry}\""
-    sep=", "
-  done
-  printf '%s' "$joined"
-}
-
-render_config() {
-  local temp_config="$1"
-  local seeds
-  seeds="$(grpc_seed_nodes)"
-  python3 - "$CONFIG_FILE" "$temp_config" "$seeds" <<'PY'
-import pathlib
-import sys
-
-source = pathlib.Path(sys.argv[1]).read_text()
-seed_nodes = sys.argv[3]
-lines = []
-seed_replaced = False
-for line in source.splitlines():
-    if line.startswith("seed_nodes = "):
-        lines.append(f"seed_nodes = [{seed_nodes}]")
-        seed_replaced = True
-    else:
-        lines.append(line)
-if not seed_replaced:
-    lines.insert(3, f"seed_nodes = [{seed_nodes}]")
-pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n")
-PY
-}
+LEADER_ACTOR_PATH="leader:log_pipeline_wasm"
 
 require_nonempty() {
   local label="$1"
@@ -141,65 +107,12 @@ done
 echo -e "${BOLD}Step 1: Deploy${NC}"
 
 TEMP_DIR="$(mktemp -d)"
-TEMP_CONFIG="$TEMP_DIR/app-config.toml"
-trap 'rm -rf "${TEMP_DIR:-}" "${APP_ZIP:-}"' EXIT
-APP_ZIP="$(mktemp).zip"
-rm -f "$APP_ZIP"
-render_config "$TEMP_CONFIG"
-zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
+trap 'rm -rf "$TEMP_DIR"' EXIT
+APP_ZIP="$TEMP_DIR/app.zip"
+render_app_config "$CONFIG_FILE" "$TEMP_DIR/app-config.toml" "${NODE_LIST[@]}"
+zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_DIR/app-config.toml" >/dev/null
 
-"$SCRIPT_DIR/undeploy.sh" $NODES
-sleep 2
-
-for node in "${NODE_LIST[@]}"; do
-  if [ "$node" = "$ENTRY_NODE" ]; then continue; fi
-  host="${node%%:*}"
-  port="${node##*:}"
-  _deployed=0
-  for _attempt in 1 2 3; do
-    response=$(curl -s --connect-timeout 10 --max-time 180 -w "\n%{http_code}" -X POST \
-      "http://${host}:${port}/api/v1/applications/deploy" \
-      ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-      -F "application_id=$APP_ID" \
-      -F "name=$APP_NAME" \
-      -F "version=1.0.0" \
-      -F "app_file=@$APP_ZIP" 2>&1) || true
-    http_code=$(echo "$response" | tail -n1)
-    body=$(echo "$response" | sed '$d')
-    if [ "$http_code" = "200" ] && echo "$body" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-      _deployed=1; break
-    fi
-    echo "  Deploy attempt $_attempt to ${host}:${port} failed, retrying in 3s..."
-    sleep 3
-  done
-  if [ "$_deployed" -eq 0 ]; then
-    echo -e "${RED}Deploy to ${host}:${port} failed: $body${NC}"; exit 1
-  fi
-done
-
-_deployed=0
-for _attempt in 1 2 3; do
-  APP_ZIP="$(mktemp).zip"
-  rm -f "$APP_ZIP"
-  zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
-  response=$(curl -s --connect-timeout 10 --max-time 180 -w "\n%{http_code}" -X POST \
-    "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/applications/deploy" \
-    ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-    -F "application_id=$APP_ID" \
-    -F "name=$APP_NAME" \
-    -F "version=1.0.0" \
-    -F "app_file=@$APP_ZIP" 2>&1) || true
-  http_code=$(echo "$response" | tail -n1)
-  body=$(echo "$response" | sed '$d')
-  if [ "$http_code" = "200" ] && echo "$body" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
-    _deployed=1; break
-  fi
-  echo "  Deploy attempt $_attempt to ${ENTRY_HOST}:${ENTRY_PORT} failed, retrying in 3s..."
-  sleep 3
-done
-if [ "$_deployed" -eq 0 ]; then
-  echo -e "${RED}Deploy to ${ENTRY_HOST}:${ENTRY_PORT} failed: $body${NC}"; exit 1
-fi
+deploy_app_to_nodes "$APP_ID" "$APP_NAME" "$APP_ZIP" "${NODE_LIST[@]}" || exit 1
 echo -e "${GREEN}Deployed to all nodes${NC}"
 
 if [ "${#NODE_LIST[@]}" -gt 1 ]; then
@@ -226,7 +139,7 @@ for _attempt in $(seq 1 10); do
   if echo "$BASIC_RESPONSE" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
     break
   fi
-  echo "  Attempt $_attempt: placement not ready, retrying in 5s..."
+  echo "  Attempt $_attempt: placement not ready (${BASIC_RESPONSE:0:300}), retrying in 5s..."
   sleep 5
 done
 
@@ -238,7 +151,10 @@ import sys
 
 raw = sys.argv[1]
 try:
-    r = json.loads(raw)
+    outer = json.loads(raw)
+    r = outer.get("payload", outer)
+    if isinstance(r, str):
+        r = json.loads(r)
 except Exception as e:
     print(f"ERROR: failed to parse response: {e}")
     sys.exit(1)
@@ -265,7 +181,7 @@ print(f"  Throughput:    {r.get('events_per_sec', 0)} events/sec")
 print(f"  Events:        in={r.get('total_events_in', 0)}, out={r.get('total_events_out', 0)}, dropped={r.get('total_events_dropped', 0)}")
 print(f"  Worker lat:    avg={r.get('avg_worker_latency_ms', 0)}ms, max={r.get('max_worker_latency_ms', 0)}ms")
 print(f"  Routes:        {json.dumps(r.get('route_distribution', {}))}")
-print(f"  Errors:        {r.get('error_count', 0)}")
+print(f"  Errors:        {r.get('error_count', 0)} {r.get('first_error', '')}")
 print("═" * 72)
 
 assert r.get("total_events_out", 0) > 0, "events_out must be > 0"
@@ -306,13 +222,16 @@ import sys
 
 raw = sys.argv[1]
 try:
-    r = json.loads(raw)
+    outer = json.loads(raw)
+    r = outer.get("payload", outer)
+    if isinstance(r, str):
+        r = json.loads(r)
 except Exception as e:
     print(f"ERROR: failed to parse: {e}")
     sys.exit(1)
 
 if r.get("status") != "ok":
-    print(f"ERROR: status={r.get('status')}")
+    print(f"ERROR: status={r.get('status')} response={raw[:400]} ... {raw[400:2600]}")
     sys.exit(1)
 
 results = r.get("results", [])
@@ -382,13 +301,16 @@ import sys
 
 raw = sys.argv[1]
 try:
-    r = json.loads(raw)
+    outer = json.loads(raw)
+    r = outer.get("payload", outer)
+    if isinstance(r, str):
+        r = json.loads(r)
 except Exception as e:
     print(f"ERROR: failed to parse: {e}")
     sys.exit(1)
 
 if r.get("status") != "ok":
-    print(f"ERROR: status={r.get('status')}")
+    print(f"ERROR: status={r.get('status')} response={raw[:400]} ... {raw[400:2600]}")
     sys.exit(1)
 
 results = r.get("results", [])
@@ -444,7 +366,10 @@ import sys
 
 raw = sys.argv[1]
 try:
-    r = json.loads(raw)
+    outer = json.loads(raw)
+    r = outer.get("payload", outer)
+    if isinstance(r, str):
+        r = json.loads(r)
 except Exception as e:
     print(f"ERROR: failed to parse: {e}")
     sys.exit(1)

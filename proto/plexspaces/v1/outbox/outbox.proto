@@ -178,7 +178,9 @@ message OutboxConfig {
   // Underlying channel configuration for durable message storage.
   plexspaces.channel.v1.ChannelConfig storage_channel = 3;
 
-  // How often the relay polls for pending messages (milliseconds, default 50).
+  // Floor of the relay's pause between cycles that found work (milliseconds, default 50). An idle
+  // relay waits for a wake and backs off adaptively up to its idle ceiling; it does not poll at
+  // this rate.
   uint64 relay_interval_ms = 4 [(buf.validate.field).uint64 = {lte: 60000}];
 
   // Maximum messages dequeued per relay cycle (default 100).
@@ -258,4 +260,36 @@ message DispatcherStatus {
   uint64 dead_letter_count = 6;
   uint32 current_concurrency_limit = 7;
   double success_rate = 8;
+}
+
+// Status of the node outbox relay for one scope (for monitoring and the dashboard).
+message OutboxStatus {
+  option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
+    json_schema: {
+      title: "Outbox Status"
+      description: "Per-scope view of the node outbox relay."
+    }
+  };
+
+  // Messages durably enqueued and not yet delivered or dead-lettered.
+  uint64 pending_count = 1;
+  // Messages currently claimed by a relay.
+  uint64 in_flight_count = 2;
+  // Destination relay pumps alive on this node (node-wide, not per scope).
+  uint32 active_destinations = 3;
+  // Messages moved to the dead-letter state.
+  uint64 dead_letter_count = 4;
+}
+
+// Error codes of the node outbox service.
+enum OutboxServiceErrorCode {
+  OUTBOX_SERVICE_ERROR_CODE_UNSPECIFIED = 0;
+  // runtime.outbox is not enabled on this node.
+  OUTBOX_SERVICE_ERROR_CODE_DISABLED = 1;
+  // The destination node id is empty or not addressable.
+  OUTBOX_SERVICE_ERROR_CODE_UNKNOWN_DESTINATION = 2;
+  OUTBOX_SERVICE_ERROR_CODE_PAYLOAD_TOO_LARGE = 3;
+  // The request scope (tenant/namespace) is missing or invalid.
+  OUTBOX_SERVICE_ERROR_CODE_SCOPE_INVALID = 4;
+  OUTBOX_SERVICE_ERROR_CODE_BACKEND = 5;
 }

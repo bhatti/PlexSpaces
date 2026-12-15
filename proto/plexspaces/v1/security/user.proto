@@ -322,6 +322,14 @@ message ApiToken {
     max_items: 64
     items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
   }];
+
+  // Roles carried by the token (the JWT `roles` claim), e.g. "admin", "developer". The "admin"
+  // role makes the token an admin of its tenant (JWT `is_admin`). Fixed at creation by the
+  // minter's own roles: see CreateApiTokenRequest.roles.
+  repeated string roles = 13 [(buf.validate.field).repeated = {
+    max_items: 16
+    items: {string: {min_len: 1, max_len: 64, pattern: "^[A-Za-z0-9._-]+$"}}
+  }];
 }
 
 // Paginated user listing request. Admins can filter across all tenants.
@@ -376,6 +384,15 @@ message CreateApiTokenRequest {
   repeated string namespaces = 5 [(buf.validate.field).repeated = {
     max_items: 64
     items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+  }];
+
+  // Roles for the token, e.g. "admin", "developer". Empty = no roles: a regular token. The
+  // token may carry only roles its creator holds, and "admin" only when the creator is an
+  // admin of the tenant; a regular user can therefore mint regular tokens but never an admin
+  // one. Max 16 entries of 1..64 characters.
+  repeated string roles = 6 [(buf.validate.field).repeated = {
+    max_items: 16
+    items: {string: {min_len: 1, max_len: 64, pattern: "^[A-Za-z0-9._-]+$"}}
   }];
 }
 

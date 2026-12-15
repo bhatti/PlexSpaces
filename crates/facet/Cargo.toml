@@ -27,6 +27,8 @@ metrics = "0.23"
 
 [dev-dependencies]
 chrono = { workspace = true }
+# The real in-process channel service, so event emitter tests exercise the actual bus path.
+plexspaces-channel = { workspace = true, features = ["channel-service"] }
 
 [lib]
 name = "plexspaces_facet"

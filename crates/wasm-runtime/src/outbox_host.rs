@@ -54,9 +54,10 @@ pub async fn outbox_dispatch_impl(
 
     let total = target_actor_ids.len() as u64;
     let mut accepted: u64 = 0;
+    let mut queued: u64 = 0;
 
     for target_id in target_actor_ids {
-        let delivered = dispatch_single(
+        let outcome = dispatch_single(
             host_functions,
             outbox,
             retry_policy,
@@ -68,22 +69,38 @@ pub async fn outbox_dispatch_impl(
             conflict_resolution_i32,
         )
         .await;
-        if delivered {
-            accepted += 1;
+        match outcome {
+            Dispatched::Delivered => accepted += 1,
+            Dispatched::Queued => queued += 1,
+            Dispatched::Rejected => {}
         }
     }
 
-    let rejected = total - accepted;
-    outbox.record_outcome(total, accepted);
+    let rejected = total - accepted - queued;
+    outbox.record_outcome(total, accepted, queued);
 
     Ok(serde_json::json!({
         "accepted": accepted,
+        "queued": queued,
         "rejected": rejected,
         "aimd_limit": outbox.limiter.current_limit(),
     })
     .to_string())
 }
 
+/// How one message of a dispatch ended.
+enum Dispatched {
+    /// Handed to the target.
+    Delivered,
+    /// Stored in the node outbox; the relay delivers it.
+    Queued,
+    /// Neither delivered nor stored: lost to the sender (the outbox is unavailable or refused).
+    Rejected,
+}
+
+/// The fast path is the AIMD-paced direct tell. When it gives up (limiter saturated, target at
+/// capacity after the retries, or any other delivery failure) the message goes to the node
+/// outbox, as `tell_reliable` does, so the guest's message survives a down destination.
 async fn dispatch_single(
     host_functions: &HostFunctions,
     outbox: &ScopeOutbox,
@@ -94,18 +111,37 @@ async fn dispatch_single(
     payload: &[u8],
     idempotency_key: &str,
     conflict_resolution_i32: i32,
-) -> bool {
+) -> Dispatched {
     let max_retries = if retry_policy.max_attempts > 0 {
         retry_policy.max_attempts
     } else {
         DEFAULT_MAX_RETRIES
+    };
+    let queue = || async {
+        match host_functions
+            .send_message_durable(
+                actor_id,
+                target_id,
+                msg_type,
+                payload,
+                idempotency_key,
+                conflict_resolution_i32,
+            )
+            .await
+        {
+            Ok(()) => Dispatched::Queued,
+            Err(e) => {
+                tracing::warn!(target_id = %target_id, error = %e, "outbox_dispatch: not persisted");
+                Dispatched::Rejected
+            }
+        }
     };
 
     for attempt in 0..=max_retries {
         let Some(permit) = outbox.limiter.try_acquire() else {
             // At AIMD capacity: wait for in-flight sends to finish, then try again.
             if attempt == max_retries {
-                return false;
+                return queue().await;
             }
             outbox.record_limiter_wait();
             tokio::time::sleep(retry_backoff(retry_policy, attempt)).await;
@@ -125,13 +161,13 @@ async fn dispatch_single(
         {
             Ok(()) => {
                 outbox.limiter.on_success(permit);
-                return true;
+                return Dispatched::Delivered;
             }
             Err(e) if e.contains(RESOURCE_EXHAUSTED) => {
                 outbox.limiter.on_rejection(permit);
                 outbox.record_backpressure();
                 if attempt == max_retries {
-                    return false;
+                    return queue().await;
                 }
                 tokio::time::sleep(retry_backoff(retry_policy, attempt)).await;
             }
@@ -141,13 +177,13 @@ async fn dispatch_single(
                 tracing::warn!(
                     target_id = %target_id,
                     error = %e,
-                    "outbox_dispatch: delivery failed"
+                    "outbox_dispatch: delivery failed, handing the message to the outbox"
                 );
-                return false;
+                return queue().await;
             }
         }
     }
-    false
+    queue().await
 }
 
 /// Backoff before retry number `attempt + 1`; `compute_backoff` counts retries from 1.
@@ -168,6 +204,7 @@ pub fn outbox_status_impl(dispatcher_id: &str, outbox: &ScopeOutbox) -> String {
         "dispatcher_id": dispatcher_id,
         "dispatched": stats.dispatched,
         "accepted": stats.accepted,
+        "queued": stats.queued,
         "rejected": stats.rejected,
         "aimd_limit": outbox.limiter.current_limit(),
     })
@@ -251,8 +288,8 @@ mod tests {
     #[test]
     fn outbox_counters_accumulate_per_scope() {
         let outbox = test_outbox();
-        outbox.record_outcome(5, 3);
-        outbox.record_outcome(1, 1);
+        outbox.record_outcome(5, 3, 0);
+        outbox.record_outcome(1, 1, 0);
         let status: serde_json::Value =
             serde_json::from_str(&outbox_status_impl("c", &outbox)).unwrap();
         assert_eq!(status["dispatched"], 6);
@@ -292,6 +329,8 @@ mod tests {
     struct ScriptedSender {
         script: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
         calls: std::sync::atomic::AtomicU32,
+        /// Targets stored by `send_message_durable`; `None` = the node has no outbox.
+        stored: std::sync::Mutex<Option<Vec<String>>>,
     }
 
     impl ScriptedSender {
@@ -299,7 +338,18 @@ mod tests {
             Arc::new(Self {
                 script: std::sync::Mutex::new(script.into_iter().collect()),
                 calls: Default::default(),
+                stored: Default::default(),
             })
+        }
+
+        /// A sender whose node runs an outbox.
+        fn with_outbox(self: Arc<Self>) -> Arc<Self> {
+            *self.stored.lock().unwrap() = Some(Vec::new());
+            self
+        }
+
+        fn stored(&self) -> Option<Vec<String>> {
+            self.stored.lock().unwrap().clone()
         }
 
         fn calls(&self) -> u32 {
@@ -312,6 +362,24 @@ mod tests {
         async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.script.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+
+        async fn send_message_durable(
+            &self,
+            _: &str,
+            to: &str,
+            _: &str,
+            _: &[u8],
+            _: &str,
+            _: i32,
+        ) -> Result<(), String> {
+            match self.stored.lock().unwrap().as_mut() {
+                Some(stored) => {
+                    stored.push(to.to_string());
+                    Ok(())
+                }
+                None => Err(crate::host_functions::OUTBOX_UNAVAILABLE.to_string()),
+            }
         }
 
         async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, String> {
@@ -388,7 +456,7 @@ mod tests {
     async fn delivery_increases_the_limit_additively() {
         let (outbox, sender) = (test_outbox(), ScriptedSender::new([]));
         let result = dispatch(&sender, &outbox).await;
-        assert_eq!(result, serde_json::json!({"accepted": 1, "rejected": 0, "aimd_limit": 11}));
+        assert_eq!(result, serde_json::json!({"accepted": 1, "queued": 0, "rejected": 0, "aimd_limit": 11}));
         assert_eq!(outbox.limiter.in_flight(), 0);
     }
 
@@ -398,7 +466,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = dispatch(&sender, &outbox).await;
         // 10 halved to 5 by the rejection, then +1 by the delivery after the retry.
-        assert_eq!(result, serde_json::json!({"accepted": 1, "rejected": 0, "aimd_limit": 6}));
+        assert_eq!(result, serde_json::json!({"accepted": 1, "queued": 0, "rejected": 0, "aimd_limit": 6}));
         assert_eq!(sender.calls(), 2);
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(100));
         assert_eq!(outbox.limiter.in_flight(), 0);
@@ -414,7 +482,7 @@ mod tests {
         let result = dispatch(&sender, &outbox).await;
         // First send plus two retries; each rejection halves 10 -> 5 -> 2 -> 1.
         assert_eq!(sender.calls(), 3);
-        assert_eq!(result, serde_json::json!({"accepted": 0, "rejected": 1, "aimd_limit": 1}));
+        assert_eq!(result, serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 1}));
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(300));
     }
 
@@ -423,7 +491,7 @@ mod tests {
         let (outbox, sender) = (test_outbox(), ScriptedSender::new([Err("actor not found".into())]));
         let start = tokio::time::Instant::now();
         let result = dispatch(&sender, &outbox).await;
-        assert_eq!(result, serde_json::json!({"accepted": 0, "rejected": 1, "aimd_limit": 10}));
+        assert_eq!(result, serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 10}));
         assert_eq!(sender.calls(), 1);
         assert_eq!(start.elapsed(), std::time::Duration::ZERO, "no backoff for a permanent error");
         assert_eq!(outbox.limiter.in_flight(), 0, "the permit is released");
@@ -437,7 +505,7 @@ mod tests {
             .collect();
         let start = tokio::time::Instant::now();
         let result = dispatch(&sender, &outbox).await;
-        assert_eq!(result, serde_json::json!({"accepted": 0, "rejected": 1, "aimd_limit": 10}));
+        assert_eq!(result, serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 10}));
         assert_eq!(sender.calls(), 0);
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(300));
         drop(held);
@@ -453,5 +521,38 @@ mod tests {
         assert_eq!(status["dispatched"], 2);
         assert_eq!(status["accepted"], 1);
         assert_eq!(status["rejected"], 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dispatch_that_gives_up_is_stored_in_the_node_outbox() {
+        let (outbox, sender) = (
+            test_outbox(),
+            ScriptedSender::new([exhausted(), exhausted(), exhausted()]).with_outbox(),
+        );
+        let result = dispatch(&sender, &outbox).await;
+        assert_eq!(result["queued"], 1);
+        assert_eq!((result["accepted"].clone(), result["rejected"].clone()), (0.into(), 0.into()));
+        assert_eq!(sender.stored(), Some(vec!["target".to_string()]));
+        assert_eq!(outbox.stats().queued, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanent_failure_is_stored_in_the_node_outbox() {
+        let (outbox, sender) =
+            (test_outbox(), ScriptedSender::new([Err("destination down".into())]).with_outbox());
+        let result = dispatch(&sender, &outbox).await;
+        assert_eq!(result["queued"], 1);
+        assert_eq!(sender.calls(), 1, "not retried in process");
+        assert_eq!(outbox.limiter.current_limit(), 10, "no congestion signal");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_an_outbox_a_give_up_is_rejected_not_persisted() {
+        let (outbox, sender) = (test_outbox(), ScriptedSender::new([Err("destination down".into())]));
+        let result = dispatch(&sender, &outbox).await;
+        assert_eq!(result["queued"], 0);
+        assert_eq!(result["rejected"], 1);
+        assert_eq!(sender.stored(), None);
+        assert_eq!(outbox.stats().queued, 0);
     }
 }

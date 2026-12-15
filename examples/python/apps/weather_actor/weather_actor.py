@@ -166,12 +166,8 @@ class WeatherActor:
         self.cache_hits = 0
         self.cache_misses = 0
         prefix = self._cache_key_prefix()
-        keys_raw = host.kv.list(prefix) or "[]"
-        try:
-            keys = json.loads(keys_raw)
-        except json.JSONDecodeError:
-            keys = []
-        if isinstance(keys, list):
+        keys = host.kv.list(prefix)
+        if keys:
             for key in keys:
                 if isinstance(key, str):
                     host.kv.delete(key)

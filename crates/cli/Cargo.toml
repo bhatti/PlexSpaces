@@ -47,6 +47,12 @@ tempfile = "3.8"
 axum = { workspace = true }
 tokio = { workspace = true, features = ["net", "test-util"] }
 
+# jemalloc keeps per-thread arenas small and fragments less than the system allocator under
+# many short-lived tasks; only the binary installs it (never a library). Not built for MSVC.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+
 [features]
-default = []
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
 firecracker = ["plexspaces-node/firecracker", "dep:plexspaces-firecracker"]

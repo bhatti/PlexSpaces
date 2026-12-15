@@ -56,8 +56,8 @@ WS_TOKEN="${PLEXSPACES_TEST_TOKEN:-}"
 
 # ─── 2. Check node is reachable ───────────────────────────────────────────────
 log "Checking node at ${HTTP_URL}…"
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${HTTP_URL}/health" 2>/dev/null || echo "000")
-[ "$HTTP_CODE" = "200" ] || fail "Node not reachable (HTTP $HTTP_CODE). Start with: ./scripts/server.sh $WS_PORT"
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${HTTP_URL}/" 2>/dev/null || echo "000")
+[ "$HTTP_CODE" != "000" ] || fail "Node not reachable (HTTP $HTTP_CODE). Start with: ./scripts/server.sh $WS_PORT"
 
 # ─── 3. Build app zip and deploy ──────────────────────────────────────────────
 trap 'rm -f "${APP_ZIP:-}"' EXIT

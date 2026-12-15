@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../test-common.sh"
 TARGET_DIR="$REPO_ROOT/target/examples/typescript/web_crawl"
 WASM_FILE="$TARGET_DIR/web_crawl_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
@@ -28,8 +30,10 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 
+# Default: two nodes. The shard group is placed across the registry, so the application must
+# be deployed on every node.
 if [[ -z "${1:-}" ]]; then
-  NODES="localhost:8091"
+  NODES="localhost:8091 localhost:8094"
 elif [[ "$1" =~ ^[0-9]+$ ]]; then
   NODES=""
   for _p in "$@"; do NODES="${NODES:+$NODES }localhost:$_p"; done
@@ -90,7 +94,7 @@ TEMP_CONFIG="$TEMP_DIR/app-config.toml"
 trap 'rm -rf "${TEMP_DIR:-}" "${APP_ZIP:-}"' EXIT
 APP_ZIP="$(mktemp).zip"
 rm -f "$APP_ZIP"
-cp "$CONFIG_FILE" "$TEMP_CONFIG"
+render_app_config "$CONFIG_FILE" "$TEMP_CONFIG" "${NODE_LIST[@]}"
 zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
 
 echo "Step 1: Deploy to all nodes"
@@ -249,19 +253,7 @@ done
 
 echo ""
 echo "Step 7: Node metrics"
-metrics_response=$(curl -s --max-time 10 \
-  "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/metrics" 2>/dev/null || echo '{}')
-RESP="$metrics_response" python3 - <<'PY'
-import json, os
-try:
-    d = json.loads(os.environ["RESP"])
-    actors   = d.get("actor_count", d.get("actors", "?"))
-    messages = d.get("messages_processed", d.get("total_messages", "?"))
-    print(f"  actors active : {actors}")
-    print(f"  messages      : {messages}")
-except Exception:
-    pass
-PY
+assert_node_metrics "${ENTRY_HOST}" "${ENTRY_PORT}" || exit 1
 
 send_actor() {
   local actor="$1" payload="$2" timeout="${3:-20}"

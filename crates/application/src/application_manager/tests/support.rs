@@ -129,12 +129,17 @@ impl ApplicationNode for MockNode {
 /// registry writes can be read back.
 pub(super) struct RegistryLocator {
     registry: Arc<dyn plexspaces_actor::ObjectRegistry>,
+    bus: Arc<plexspaces_common::event_bus::EventBus>,
 }
 
 #[async_trait]
 impl plexspaces_actor::ServiceLocator for RegistryLocator {
     fn is_shutdown_requested(&self) -> bool {
         false
+    }
+
+    fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus> {
+        self.bus.clone()
     }
 
     async fn request_context_for_system_operations(&self) -> RequestContext {
@@ -181,7 +186,12 @@ pub(super) struct RegistryNode {
 impl RegistryNode {
     pub(super) fn new(registry: Arc<dyn plexspaces_actor::ObjectRegistry>) -> Self {
         Self {
-            locator: Arc::new(RegistryLocator { registry }),
+            locator: Arc::new(RegistryLocator {
+                registry,
+                bus: Arc::new(plexspaces_common::event_bus::EventBus::new(Arc::new(
+                    plexspaces_channel::ChannelServiceImpl::new(),
+                ))),
+            }),
         }
     }
 }

@@ -170,6 +170,17 @@ message ServiceLinkConfig {
     },
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Tenant ids allowed to use this link; empty allows all tenants."}
   ];
+
+  // false (default): an unset credential variable stops the node at startup, so a typo is caught
+  // at boot. true: the node starts and every call on this link fails with an error naming the
+  // missing variable, for links not every deployment uses (for example an LLM API).
+  bool optional_credential = 11 [
+    (google.api.field_behavior) = OPTIONAL,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Start without the credential variable set; calls on the link fail until it is."
+      default: "false"
+    }
+  ];
 }
 
 // ---------------------------------------------------------------------------

@@ -263,6 +263,11 @@ impl Channel for NatsChannel {
         ))
     }
 
+    /// This backend has no deferral to clear.
+    async fn expedite(&self) -> ChannelResult<u64> {
+        Err(ChannelError::NotSupported("expedite".to_string()))
+    }
+
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         Ok(self.telemetry.snapshot(0))
     }

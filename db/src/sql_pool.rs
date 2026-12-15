@@ -267,15 +267,6 @@ impl SqlPool {
         }
     }
 
-    /// Placeholder for a JSON text argument written to a JSON column (`JSONB` on PostgreSQL,
-    /// text on SQLite).
-    pub fn json_in(&self) -> &'static str {
-        match self {
-            Self::Postgres(_) => "CAST(? AS JSONB)",
-            Self::Sqlite(_) => "?",
-        }
-    }
-
     /// Literal for a boolean column, so a partial-index predicate such as `dead_lettered = 0`
     /// (SQLite integer) or `= FALSE` (PostgreSQL) matches the query text the planner sees.
     pub fn bool_lit(&self, value: bool) -> &'static str {
@@ -341,7 +332,6 @@ mod tests {
         assert_eq!(sqlite.sql("a = ? AND b = ?"), "a = ? AND b = ?");
         assert_eq!(sqlite.ms_in(), "?");
         assert_eq!(sqlite.ms_out("timestamp"), "timestamp");
-        assert_eq!(sqlite.json_in(), "?");
         assert_eq!(sqlite.skip_locked(), "");
         assert_eq!((sqlite.bool_lit(true), sqlite.bool_lit(false)), ("1", "0"));
 
@@ -349,7 +339,6 @@ mod tests {
         assert_eq!(postgres.sql("a = ? AND b = ?"), "a = $1 AND b = $2");
         assert!(postgres.ms_in().starts_with("TO_TIMESTAMP"));
         assert!(postgres.ms_out("timestamp").contains("EXTRACT(EPOCH FROM timestamp)"));
-        assert_eq!(postgres.json_in(), "CAST(? AS JSONB)");
         assert_eq!(postgres.skip_locked(), " FOR UPDATE SKIP LOCKED");
         assert_eq!((postgres.bool_lit(true), postgres.bool_lit(false)), ("TRUE", "FALSE"));
     }

@@ -356,6 +356,29 @@ impl ActorContext {
         correlation_id: Option<&str>,
         sender_id: &str,
         target_actor_id: ActorId,
+        reply_message: Message,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.deliver_reply(false, correlation_id, sender_id, target_actor_id, reply_message).await
+    }
+
+    /// [`send_reply`](Self::send_reply) for the runtime's own control replies (`__PONG__`),
+    /// which the public path refuses.
+    pub(crate) async fn send_ctrl_reply(
+        &self,
+        correlation_id: Option<&str>,
+        sender_id: &str,
+        target_actor_id: ActorId,
+        reply_message: Message,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.deliver_reply(true, correlation_id, sender_id, target_actor_id, reply_message).await
+    }
+
+    async fn deliver_reply(
+        &self,
+        framework: bool,
+        correlation_id: Option<&str>,
+        sender_id: &str,
+        target_actor_id: ActorId,
         mut reply_message: Message,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Set routing fields
@@ -384,10 +407,12 @@ impl ActorContext {
         // origin refuses a forged `sender_id` outside the sender's grant (see actor_visibility).
         let ctx = RequestContext::new_without_auth(self.tenant_id.clone(), self.namespace.clone());
 
-        registry
-            .tell(&ctx, &target, reply_message)
-            .await
-            .map_err(|e| format!("ActorRegistry::tell() failed in send_reply: {}", e).into())
+        let sent = if framework {
+            registry.tell_framework(&ctx, &target, reply_message).await
+        } else {
+            registry.tell(&ctx, &target, reply_message).await
+        };
+        sent.map_err(|e| format!("ActorRegistry::tell() failed in send_reply: {}", e).into())
     }
 
     /// Get ActorService from ServiceLocator
@@ -414,6 +439,11 @@ impl ActorContext {
     /// Reads the locator's typed channel-service slot, which node startup fills.
     pub async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>> {
         self.service_locator.get_channel_service().await
+    }
+
+    /// The node's typed event bus, for publishing and subscribing to events.
+    pub fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus> {
+        self.service_locator.event_bus()
     }
 
     /// Get the tuple space for this actor's tenant and namespace

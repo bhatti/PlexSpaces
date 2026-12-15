@@ -118,8 +118,7 @@ async fn test_spawn_actor_always_uses_local_node_id() {
         .await;
     service_locator.register_facet_manager(facet_manager).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
-    )
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -251,8 +250,7 @@ async fn test_spawn_actor_design_principle() {
         .await;
     service_locator.register_facet_manager(facet_manager).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
-    )
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -298,8 +296,7 @@ async fn test_spawn_actor_with_callback() {
     // Register ActorFactory (required for spawn_actor)
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
-    )
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -351,7 +348,7 @@ async fn locator_with_factory() -> (Arc<plexspaces_services::ServiceLocatorImpl>
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator.register_actor_registry(actor_registry.clone()).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None,
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None,
     )
     .await;
     service_locator.register_actor_factory_impl(actor_factory.clone()).await;

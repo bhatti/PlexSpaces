@@ -118,27 +118,6 @@ async fn forward_stops_and_releases_the_slot_when_the_actor_is_gone() {
     assert!(rig.pump.link.begin("m1"), "an undelivered message is not left marked as held");
 }
 
-#[test]
-fn idle_delay_doubles_to_its_ceiling_and_resets() {
-    let mut idle = IdleDelay { next: IDLE_MIN, ceiling: Duration::from_secs(2) };
-    let delays: Vec<_> = (0..4).map(|_| idle.take()).collect();
-    assert_eq!(
-        delays,
-        [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(2)]
-    );
-    idle.reset();
-    assert_eq!(idle.take(), IDLE_MIN);
-}
-
-#[test]
-fn jitter_spreads_delays_within_a_quarter_either_side() {
-    let base = Duration::from_secs(4);
-    assert_eq!(jittered(base, 0.0), Duration::from_secs(3));
-    assert_eq!(jittered(base, 0.5), base);
-    assert_eq!(jittered(base, 1.0), Duration::from_secs(5));
-    assert!(jittered(base, 0.2) < jittered(base, 0.8), "different draws give different wake-up times");
-}
-
 #[tokio::test]
 async fn the_idle_ceiling_is_half_the_visibility_timeout_within_bounds() {
     let ceiling_for = |seconds: Option<i64>| {
@@ -152,13 +131,13 @@ async fn the_idle_ceiling_is_half_the_visibility_timeout_within_bounds() {
                 ..Default::default()
             };
             let channel = create_channel(&ctx, config).await.unwrap();
-            IdleDelay::for_channel(channel.as_ref()).ceiling
+            idle_for(channel.as_ref()).ceiling()
         }
     };
     assert_eq!(ceiling_for(None).await, Duration::from_secs(15), "the 30 s default re-reads every 15 s at most");
     assert_eq!(ceiling_for(Some(20)).await, Duration::from_secs(10));
-    assert_eq!(ceiling_for(Some(1)).await, IDLE_FLOOR, "never below the floor");
-    assert_eq!(ceiling_for(Some(3600)).await, IDLE_CEILING, "never above the ceiling");
+    assert_eq!(ceiling_for(Some(1)).await, wake::IDLE_FLOOR, "never below the floor");
+    assert_eq!(ceiling_for(Some(3600)).await, wake::IDLE_CEILING, "never above the ceiling");
 }
 
 #[tokio::test]
@@ -231,6 +210,11 @@ impl Channel for FlakySend {
     async fn nack(&self, id: &str, requeue: bool, delay: Option<Duration>) -> crate::ChannelResult<()> {
         self.inner.nack(id, requeue, delay).await
     }
+    /// This backend has no deferral to clear.
+    async fn expedite(&self) -> crate::ChannelResult<u64> {
+        Err(ChannelError::NotSupported("expedite".to_string()))
+    }
+
     async fn get_stats(&self) -> crate::ChannelResult<plexspaces_proto::channel::v1::ChannelStats> {
         self.inner.get_stats().await
     }

@@ -156,7 +156,7 @@ ddb-backend = ["plexspaces-tuplespace/ddb-backend", "plexspaces-keyvalue/ddb-bac
 sql-backend = ["plexspaces-tuplespace/sql-backend", "plexspaces-keyvalue/sql-backend"]
 
 [workspace.package]
-version = "0.1.11"
+version = "0.1.12"
 authors = ["Shahzad A. Bhatti <bhatti@plexobject.com>"]
 edition = "2021"
 license = "AGPL-3.0-or-later"

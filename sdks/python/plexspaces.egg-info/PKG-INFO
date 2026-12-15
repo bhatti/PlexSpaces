@@ -1,12 +1,12 @@
 Metadata-Version: 2.4
 Name: plexspaces
-Version: 0.1.11
+Version: 0.1.12
 Summary: PlexSpaces Python SDK - Build actors with minimal boilerplate
 Author: PlexSpaces Contributors
 License: AGPL-3.0-or-later
-Project-URL: Homepage, https://github.com/plexspaces/plexspaces
+Project-URL: Homepage, https://github.com/bhatti/PlexSpaces
 Project-URL: Documentation, https://docs.plexspaces.io
-Project-URL: Repository, https://github.com/plexspaces/plexspaces
+Project-URL: Repository, https://github.com/bhatti/PlexSpaces
 Classifier: Development Status :: 3 - Alpha
 Classifier: Intended Audience :: Developers
 Classifier: License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)
@@ -18,7 +18,11 @@ Requires-Python: >=3.11
 Description-Content-Type: text/markdown
 Provides-Extra: proto
 Requires-Dist: betterproto>=2.0.0b7; extra == "proto"
+Provides-Extra: ws
+Requires-Dist: websockets>=13; extra == "ws"
+Requires-Dist: betterproto>=2.0.0b7; extra == "ws"
 Provides-Extra: dev
+Requires-Dist: websockets>=13; extra == "dev"
 Requires-Dist: pytest>=7.0; extra == "dev"
 Requires-Dist: pytest-asyncio>=0.21; extra == "dev"
 Requires-Dist: componentize-py>=0.12; extra == "dev"
@@ -82,10 +86,14 @@ plexspaces-py build bank_account.py -o bank_account_actor.wasm
 ### 3. Deploy
 
 ```bash
-curl -X POST http://localhost:8094/api/v1/deploy \
-  -F "namespace=default" \
-  -F "actor_type=bank_account" \
-  -F "wasm=@bank_account_actor.wasm"
+# The upload is a zip: the .wasm at the top level plus an optional app-config.toml.
+# With auth enabled add: -H "Authorization: Bearer $TOKEN"
+zip -j bank_account.zip bank_account_actor.wasm app-config.toml
+curl -X POST http://localhost:8094/api/v1/applications/deploy \
+  -F "application_id=bank-account" \
+  -F "name=bank-account" \
+  -F "version=1.0.0" \
+  -F "app_file=@bank_account.zip"
 ```
 
 ## Proto-generated types (optional)
@@ -239,14 +247,42 @@ class DurableAccount:
 ```python
 host.registry.register(ctx, actor_id, "actor", "", object_category="worker")
 reg = host.registry.lookup(ctx, "actor", actor_id)            # dict or None
-regs = host.registry.discover(ctx, object_category="worker")  # object_type omitted = no filter
+reg = host.registry.lookup_by_alias(ctx, "my-service-alias")  # dict or None
 host.registry.heartbeat(ctx, "actor", actor_id)
+
+# Every match (object_type omitted = no filter); follows next_page_token
+workers = host.registry.discover_all(ctx, object_category="worker", health_status="healthy")
+
+# One page; has_more says the result is incomplete
+page = host.registry.discover(ctx, object_category="worker", page_size=50)
+page.registrations      # list of registration dicts
+page.has_more           # True: more matches exist than this page returned
+page.next_page_token    # pass as page_token= to fetch the next page
+page.total_count        # registrations in this page (not a count of all matches)
 ```
 
-Requests are protobuf (`plexspaces.object_registry.v1`, encoded by `plexspaces/proto_wire.py`).
-`object_type` must be one of `actor`, `tuplespace`, `service`, `vm`, `application`, `workflow`, `node`,
-`process_group`; `register`, `unregister`, `lookup` and `heartbeat` raise `ValueError` before calling the
-host when it is empty or unknown. `discover` accepts `None` for no type filter.
+Requests are protobuf (`plexspaces.object_registry.v1`, encoded by `plexspaces/registry_wire.py`).
+
+- **Object types**: the lowercase names `actor`, `tuplespace`, `service`, `vm`, `application`, `workflow`,
+  `node`, `process_group`, or the exact proto names (`OBJECT_TYPE_ACTOR`, ...); nothing else (`ACTOR` is
+  rejected). `register`, `unregister`, `lookup` and `heartbeat` raise `ValueError` before calling the host
+  when it is empty or unknown; `discover` accepts `None` for no type filter.
+- **Health filters**: `health_status` and `health_statuses` take `healthy`, `degraded`, `dead`, `starting`,
+  `stopping`, `unknown` or the exact `HEALTH_STATUS_*` names; a registration matches if its status is in the
+  union.
+- **Paging**: `discover` returns one `DiscoverPage`. The host caps a page (100 by default, 1000 at most;
+  `page_size=0` selects the default), so a call with `has_more` set returned only part of the matches. Use
+  `discover_all` (follows `next_page_token`, raises `RuntimeError` instead of returning a truncated list when
+  more than `max_pages=100` pages remain) unless you only need the first few matches. The old `offset`/`limit`
+  arguments are gone: the wire has no offset.
+- **Tenant and namespace**: `register`, `unregister`, `lookup`, `heartbeat` and `discover` accept `tenant_id`
+  and `namespace`; the host takes the tenant from the deployment context and overrides any value passed.
+  `register` also takes `alias` (found later with `lookup_by_alias`).
+- **Outside a WASM host** `host.registry` runs against an in-memory single-tenant mock. It returns the same
+  `DiscoverPage` shape and pages by offset (the token is the next offset), but ignores `tenant_id` and
+  `namespace`.
+- The wire bytes are pinned against the Go and TypeScript SDKs by `sdks/testdata/registry_golden.json`.
+- `host.application_get_status` decodes `GetApplicationStatusResponse` (application id, name, tenant, version, status name, namespace, metrics with `supervisor_count`, error, node). A truncated field ends the decode with the fields before it kept, never an exception. The bytes are pinned against the Go and TypeScript SDKs and prost by `sdks/testdata/application_status_golden.json`.
 
 ### Host Functions (Capabilities)
 
@@ -303,6 +339,42 @@ PlexSpaces provides comprehensive host functions for WASM actors, following wasm
 | `host.kv_list(prefix)` | List keys with prefix (returns JSON array) | `keys = json.loads(host.kv_list("session:"))` |
 
 **Backends:** Redis, SQLite, DynamoDB, PostgreSQL, Memory
+
+#### Durable Journal and Side Effects (`host.durability`)
+
+Needs the application to declare the durability facet; otherwise calls fail with
+`not-configured`. Host errors keep their stable prefix (`invalid-argument`, `limit-exceeded`,
+`conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`). See the
+[SDK guide](../../docs/sdk.md).
+
+| Function | Description |
+|----------|-------------|
+| `journal_append(event_type, data)` | Append an event (bytes); returns its sequence |
+| `journal_append_batch([(type, data), ...])` | Append up to 100 events atomically; returns the last sequence |
+| `journal_read(from_sequence, limit)` | `JournalReadResponse(events=[ActorEvent], next_sequence)` |
+| `journal_last_sequence()` / `journal_compact(through)` | Newest sequence (0 if empty) / deleted count |
+| `is_replaying()` | True while the journal is replayed after a crash |
+| `side_effect_lookup(name)` / `side_effect_record(name, outcome)` / `side_effect_record_failure(name, message)` | The two-phase side effect |
+| `run_side_effect(name, fn)` | Lookup, else run `fn() -> bytes` and record its outcome or failure |
+
+```python
+charge = host.durability.run_side_effect("charge", lambda: bill_card(order).encode())
+page = host.durability.journal_read(1, 100)  # page.events, page.next_sequence
+```
+
+Unit tests use the in-memory mock host: an effect recorded once replays on the next run.
+
+#### Background Tasks (`host.tasks`)
+
+Durable work run by the workers of an elastic pool, in the actor's own tenant and namespace
+(WIT `host-tasks`; the queue must be configured in `runtime.tasks`). Host errors propagate with
+the host's text.
+
+```python
+task_id = host.tasks.submit("jobs", "resize", payload, idempotency_key="order-42", delay_ms=5000)
+record = host.tasks.get(task_id)  # record.status, record.attempts, record.result once finished
+host.tasks.cancel(task_id)        # only before it starts
+```
 
 #### Blob Storage
 
@@ -506,6 +578,23 @@ pytest
 cd examples
 plexspaces-py build chat_room.py -v
 ```
+
+### Wire codec layout
+
+Host payloads are raw protobuf, encoded without any protobuf library so they work inside
+componentize-py guests. The codecs are flat modules next to `host.py` (so the build's copy of the
+`plexspaces/` directory picks them up) and `plexspaces.proto_wire` re-exports every name:
+
+| Module | Contents |
+|--------|----------|
+| `wire_primitives` | varints, length-delimited fields, Duration, Timestamp, `common.v1.Message` |
+| `wire_tuplespace` | `ts-write` / `ts-read` requests and responses |
+| `wire_http_fetch` | `host.http-fetch` request and response |
+| `wire_journal` | `host-durability` `journal-read` response (`ActorEvent`, `JournalReadResponse`) |
+| `wire_lock` | lock results |
+| `wire_shard_group_encode`, `wire_shard_group_decode` | shard group and collective requests / responses |
+| `wire_application` | application metrics and status |
+| `registry_wire` | object registry |
 
 ## Comparison with Other Frameworks
 

@@ -1,5 +1,6 @@
 
 [dev]
+websockets>=13
 pytest>=7.0
 pytest-asyncio>=0.21
 componentize-py>=0.12
@@ -7,4 +8,8 @@ betterproto>=2.0.0b7
 grpcio-tools>=1.50
 
 [proto]
+betterproto>=2.0.0b7
+
+[ws]
+websockets>=13
 betterproto>=2.0.0b7

@@ -3920,7 +3920,7 @@ checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
 
 [[package]]
 name = "plexspaces"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3953,7 +3953,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-actor"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-application"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-channel"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-nats",
  "async-stream",
@@ -4102,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-cli"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "axum",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-common"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-dashboard"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "axum",
@@ -4191,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-db"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "plexspaces-common",
  "sqlx",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-elastic-pool"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "futures",
@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-facet"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-firecracker"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-http-client"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "axum",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-node"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4467,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-proto"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-service-traits"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4575,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-services"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4641,7 +4641,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-test-utils"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4659,7 +4659,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-tuplespace"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "aws-config",

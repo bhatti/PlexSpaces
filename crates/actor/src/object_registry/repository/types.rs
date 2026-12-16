@@ -121,6 +121,13 @@ impl From<PageTokenError> for RepositoryError {
     }
 }
 
+/// The value stored in each backend's address-key column for `registration`. Decision: stored at
+/// write time (not computed per query) so an index can serve the lookup; the canonical form
+/// ignores scheme and path, which a plain index on `grpc_address` could not.
+pub(crate) fn grpc_address_key(registration: &ObjectRegistration) -> String {
+    plexspaces_common::canonical_node_address_key(&registration.grpc_address)
+}
+
 /// Result type for repository operations.
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
 
@@ -133,6 +140,8 @@ pub struct DiscoverFilter {
     pub object_category: Option<String>,
     /// Filter by node ID
     pub node_id: Option<String>,
+    /// Filter by canonical gRPC address key (see `DiscoverOptions::grpc_address_key`)
+    pub grpc_address_key: Option<String>,
     /// Restrict to rows of these namespaces, applied in the query itself so keyset paging,
     /// `has_next` and counts stay exact. `None` filters nothing; `Some(empty)` matches no row
     /// and every backend answers `discover` and `count` with nothing, without querying

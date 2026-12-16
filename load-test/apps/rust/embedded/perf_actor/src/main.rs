@@ -217,18 +217,29 @@ fn durable_mailbox_config(database_path: &str) -> plexspaces_proto::actor::v1::A
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
 
+/// Allocation-site profile (`dhat-heap.json`), written when the profiler drops at the end of main.
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
+
 #[tokio::main]
 async fn main() {
+    #[cfg(feature = "heap-profile")]
+    let _heap_profiler = dhat::Profiler::new_heap();
     let port: u16 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(8091);
 
-    let node = NodeBuilder::new("perf-embedded-node")
+    // PERF_MAX_WS_SESSIONS raises the per-tenant and per-node `/ws` admission caps (security
+    // defaults 256 and 4096) so a capacity run measures memory, not the cap. Unset keeps them.
+    let mut builder = NodeBuilder::new("perf-embedded-node")
         .with_listen_addr(format!("0.0.0.0:{port}"))
-        .with_clustering_enabled(false)
-        .build_started()
-        .await;
+        .with_clustering_enabled(false);
+    if let Some(limit) = std::env::var("PERF_MAX_WS_SESSIONS").ok().and_then(|s| s.parse::<u32>().ok()) {
+        builder = builder.with_max_thin_sessions(limit, limit);
+    }
+    let node = builder.build_started().await;
 
     let ctx = RequestContext::new_without_auth("default".to_string(), "perf-embedded".to_string());
     let sl = node.service_locator();

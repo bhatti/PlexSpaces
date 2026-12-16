@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-bench
+description: ShardGroup scatter-gather, all-reduce and barrier in-process (500 shards, 20 rounds, every shard answer verified)
+bench_sections: shard-group

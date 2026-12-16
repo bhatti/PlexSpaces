@@ -25,6 +25,7 @@ use super::common::{
 use super::schema::ensure_schema;
 use crate::object_registry::repository::scope::own_tenant_only;
 use crate::object_registry::repository::{
+    grpc_address_key,
     fill_keyset_page, keyset_cursor, KeysetBatch, max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository,
     RepositoryError, RepositoryResult,
 };
@@ -52,13 +53,14 @@ const UPSERT: &str = r#"
         node_id, grpc_address, object_category, health_status,
         last_heartbeat, created_at, updated_at,
         alias, max_heartbeat_failures, heartbeat_failure_count,
-        registration_blob
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        registration_blob, grpc_address_key
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     ON CONFLICT(tenant_id, namespace, object_type, object_id) DO UPDATE SET
         object_name = excluded.object_name,
         version = excluded.version,
         node_id = excluded.node_id,
         grpc_address = excluded.grpc_address,
+        grpc_address_key = excluded.grpc_address_key,
         object_category = excluded.object_category,
         health_status = excluded.health_status,
         last_heartbeat = excluded.last_heartbeat,
@@ -240,6 +242,9 @@ pub(super) fn filter_clause(ctx: &RequestContext, filter: &DiscoverFilter) -> (S
     if let Some(node_id) = &filter.node_id {
         add("node_id = ?", node_id.clone());
     }
+    if let Some(key) = &filter.grpc_address_key {
+        add("grpc_address_key = ?", key.clone());
+    }
     if let Some(before) = filter.last_heartbeat_before {
         add("(last_heartbeat IS NULL OR last_heartbeat < ?)", before.to_string());
     }
@@ -321,6 +326,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             .bind(alias_column(registration))
             .bind(i64::from(max_heartbeat_failures(registration)))
             .bind(&blob)
+            .bind(grpc_address_key(registration))
             .execute(&self.pool)
             .await
             .map_err(|e| put_err(e, &registration.object_id))?;

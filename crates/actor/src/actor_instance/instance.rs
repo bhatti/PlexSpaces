@@ -261,7 +261,7 @@ impl ActorInstance {
                     actor_id: ActorId::clone(&self.id),
                     sender: Arc::new(actor_ref) as Arc<dyn MessageSender>,
                     actor_type: self.id.actor_type().to_string(),
-                    config: self.context.config.clone(),
+                    config: self.context.config.as_deref().cloned(),
                     instance: Some(Arc::new(self.runtime_handle())),
                     behavior_kind: Some(behavior_kind),
                 },

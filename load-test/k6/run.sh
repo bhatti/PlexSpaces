@@ -34,6 +34,9 @@
 #   --no-deploy          Skip WASM actor deployment
 #   --max-wasm-instances N  Cap the virtual actor pool for WASM languages (default: 3)
 #   --concurrency N      Parallel workers for the Node.js capacity scripts (default: 200)
+#   --repeat N           Run the whole scenario N times (default 1, at most 20) into rep-1 .. rep-N,
+#                        each a complete run directory; the report shows each metric's median and
+#                        spread, and compare.sh tests significance when both sides have N >= 3
 #   --help               Show this message
 #
 # A run writes load-test-data/<run-id>/: report.html (open in a browser: charts, scalability
@@ -98,6 +101,7 @@ RUN_ID="$(date +%Y%m%d-%H%M%S)"
 MANAGED_SERVER_PID=""
 MANAGED_MAIN_PID=""
 NODE_CONCURRENCY="${NODE_CONCURRENCY:-200}"   # parallel workers for Node.js capacity scripts
+REPEAT=1                  # --repeat N: whole-scenario repetitions, each in rep-<i>/
 
 # ─── Parse args ──────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -119,6 +123,7 @@ while [[ $# -gt 0 ]]; do
     --no-footprint)   NO_FOOTPRINT=1;       shift   ;;
     --max-wasm-instances) MAX_WASM_INSTANCES="$2"; shift 2 ;;
     --concurrency)    NODE_CONCURRENCY="$2"; shift 2 ;;
+    --repeat)         REPEAT="$2"; shift 2 ;;
     --help|-h)
       sed -n '3,/^set -euo/p' "$0" | grep '^#' | sed 's/^# *//'
       exit 0
@@ -141,6 +146,9 @@ fi
 SCENARIO_VARS="$(python3 -I "$SCENARIO_PY" "$SCENARIO" "$TARGET_LANG")" || exit 1
 eval "$SCENARIO_VARS"
 [ -n "$MEM_LIMIT_OVERRIDE" ] && MEM_LIMIT_MB="$MEM_LIMIT_OVERRIDE"
+if ! [[ "$REPEAT" =~ ^[0-9]+$ ]] || [ "$REPEAT" -lt 1 ] || [ "$REPEAT" -gt 20 ]; then
+  echo "ERROR: --repeat must be an integer from 1 to 20, got '$REPEAT'"; exit 1
+fi
 
 # Warn (never refuse) when swap is already heavily used: macOS keeps swap pages allocated long
 # after the pressure is gone, so swap use alone is not a reason to block. Results taken on a
@@ -173,7 +181,7 @@ mkdir -p "$REPORT_DIR"
 python3 -I - "$REPORT_DIR/scenario.json" "$SCENARIO" "$TARGET_LANG" "$SCENARIO_DESCRIPTION" \
     op="$OP" actor="$ACTOR_KINDS" vus="$VUS" duration="$DURATION" work="$WORK_LIST" \
     mem_limit_mb="$MEM_LIMIT_MB" setup.cpus="$CPUS" setup.warm_count="$WARM_COUNT" \
-    setup.server_threads="$(( CPUS > 2 ? CPUS - 2 : 1 ))" setup.k6_threads=2 \
+    setup.server_threads="$SERVER_THREADS" setup.k6_threads="$K6_THREADS" \
     setup.max_virtual_pool="${PERF_MAX_VIRTUAL_POOL-0}" setup.auth="$([ "$NO_AUTH" -eq 1 ] && echo off || echo jwt)" \
     setup.host="$(uname -sm) / $(sysctl -n hw.ncpu 2>/dev/null || nproc) cores / $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GB" <<'PY'
 import json, sys
@@ -863,7 +871,9 @@ run_k6() {
     grep -v "at default (file://" | \
     grep -v "^$" || true
   local k6_exit; k6_exit="$(cat "$k6_exit_file")"; rm -f "$k6_exit_file"
-  # Wait for snapshot to finish (it's fast — at most a few seconds behind k6).
+  # A timed run took its snapshot at 55% of the duration, long before k6 ended. An iteration-bound
+  # run can end before that, so cancel the pending timer instead of waiting for it.
+  pkill -P "$snap_pid" 2>/dev/null || true
   wait "$snap_pid" 2>/dev/null || true
   local end_ts; end_ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   local elapsed_s=$(( $(date +%s) - start_epoch ))
@@ -1187,6 +1197,7 @@ _run_node_ws_capacity() {
   test_type_banner "ws/capacity (node — ramp to memory limit)"
   run_node_script "ws_capacity.js" "ws_capacity_${lang}" \
     "WS_URL=$(echo "$EMBEDDED_URL" | sed 's|^http|ws|')/ws" \
+    "BASE_URL=$EMBEDDED_URL" \
     "TARGET=500000" \
     "BATCH_SIZE=200" \
     "RAMP_INTERVAL_MS=300" \
@@ -1252,13 +1263,14 @@ run_bench() {
 }
 
 # Every scenario also gets the cost of one actor and one mailbox: a short in-process measurement
-# (1k, 10k and 50k actors, then idle and filled mailboxes) that runs before any server starts and
+# (FOOTPRINT_LEVELS from scenario.py, then idle and filled mailboxes) that runs before any server starts and
 # is capped at a quarter of the memory budget. The report's "Cost of an actor" section reads it.
 if [ "$MODE" != bench ] && [ "$NO_FOOTPRINT" -eq 0 ]; then
   echo "Measuring actor and mailbox footprint (--no-footprint skips this)..."
-  run_bench footprint 1000,10000,50000 "$(( MEM_LIMIT_MB / 4 ))" || echo "WARN: footprint measurement failed; the report will not show it"
+  run_bench footprint "$FOOTPRINT_LEVELS" "$(( MEM_LIMIT_MB / 4 ))" || echo "WARN: footprint measurement failed; the report will not show it"
 fi
 
+run_mode() {
 case "$MODE" in
   bench)
     run_bench
@@ -1306,6 +1318,8 @@ case "$MODE" in
   ws-connections|ws-capacity)
     # Both scenarios run the Node.js ws_capacity.js: ramp WS connections to the memory limit.
     export PERF_MAX_VIRTUAL_POOL=0
+    # The default /ws admission caps (256 per tenant) would stop the ramp long before memory does.
+    export PERF_MAX_WS_SESSIONS="${PERF_MAX_WS_SESSIONS:-100000}"
     lang_banner_start "rust-embedded"
     run_lang_isolated "rust-embedded" _run_node_ws_capacity
     lang_banner_end "rust-embedded"
@@ -1335,6 +1349,26 @@ case "$MODE" in
   *)
     echo "Unknown mode: $MODE"; exit 1 ;;
 esac
+}
+
+# One run, or --repeat N runs in rep-1 .. rep-N, each laid out like a single run.
+if [ "$REPEAT" -gt 1 ]; then
+  BASE_REPORT_DIR="$REPORT_DIR"
+  for rep in $(seq 1 "$REPEAT"); do
+    REPORT_DIR="$BASE_REPORT_DIR/rep-$rep"
+    mkdir -p "$REPORT_DIR"
+    cp "$BASE_REPORT_DIR/scenario.json" "$REPORT_DIR/"
+    echo ""
+    echo "═══ repetition $rep of $REPEAT ═══"
+    run_mode
+    python3 -I "$REPO_ROOT/load-test/reports/report.py" "$REPORT_DIR" >/dev/null || \
+      echo "WARNING: report.py failed for repetition $rep; raw results are in $REPORT_DIR"
+    "$REPO_ROOT/load-test/reports/build-index.sh" "$REPORT_DIR" 2>/dev/null || true
+  done
+  REPORT_DIR="$BASE_REPORT_DIR"
+else
+  run_mode
+fi
 
 # ─── Stop monitoring + profiling ─────────────────────────────────────────────
 stop_monitoring

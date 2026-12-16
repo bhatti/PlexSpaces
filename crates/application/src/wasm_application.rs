@@ -420,7 +420,7 @@ async fn register_child_definition(
     namespace: &str,
     tenant_id: &str,
 ) {
-    let config_for_type = actor.context().config.clone();
+    let config_for_type = actor.context().config.as_deref().cloned();
     let Some(manager) = service_locator.virtual_actor_manager().await else {
         return;
     };

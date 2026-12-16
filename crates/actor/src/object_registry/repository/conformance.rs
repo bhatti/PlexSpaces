@@ -125,6 +125,38 @@ pub(super) async fn owner_node_id_round_trips(repo: &dyn ObjectRegistryRepositor
     assert_eq!(owner_of("plain").as_deref(), Some(""));
 }
 
+/// The address-key filter returns exactly the rows whose address has that canonical form,
+/// whatever scheme they were registered with, and follows a re-registration to a new address.
+pub(super) async fn address_key_filter_finds_one_address(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+    let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
+    let at = |id: &str, address: &str| {
+        let mut row = registration(&ctx, ObjectType::ObjectTypeNode, id);
+        row.grpc_address = address.to_string();
+        row
+    };
+    repo.put(&ctx, &at("a", "http://host-a:9000")).await.unwrap();
+    repo.put(&ctx, &at("b", "https://host-a:9000")).await.unwrap();
+    repo.put(&ctx, &at("c", "http://host-c:9000")).await.unwrap();
+
+    let by_key = |key: &str| DiscoverFilter {
+        object_type: Some(ObjectType::ObjectTypeNode),
+        grpc_address_key: Some(key.to_string()),
+        ..Default::default()
+    };
+    let ids = |rows: Vec<ObjectRegistration>| {
+        let mut ids: Vec<String> = rows.into_iter().map(|r| r.object_id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(repo.discover(&ctx, &by_key("host-a:9000"), 0, 10).await.unwrap()), ["a", "b"]);
+    assert_eq!(ids(repo.discover(&ctx, &by_key("host-c:9000"), 0, 10).await.unwrap()), ["c"]);
+    assert!(repo.discover(&ctx, &by_key("nowhere:1"), 0, 10).await.unwrap().is_empty());
+
+    repo.put(&ctx, &at("a", "http://host-z:9000")).await.unwrap();
+    assert_eq!(ids(repo.discover(&ctx, &by_key("host-a:9000"), 0, 10).await.unwrap()), ["b"]);
+    assert_eq!(ids(repo.discover(&ctx, &by_key("host-z:9000"), 0, 10).await.unwrap()), ["a"]);
+}
+
 /// Every discover path reports the live health columns, not the health the blob was stored
 /// with: a filter on DEAD returns registrations that say DEAD with their failure counts.
 pub(super) async fn discover_reports_live_health(repo: &dyn ObjectRegistryRepository, tenant: &str) {

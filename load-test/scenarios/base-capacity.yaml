@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Shared by the run-until-the-memory-limit scenarios.
+mem_limit_mb: 2048

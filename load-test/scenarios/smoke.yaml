@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-echo
 description: 30-second sanity check: ask on a regular actor, 10 VUs
-kind: echo
-op: ask
-actor: regular
 vus: 10
 duration: 30s

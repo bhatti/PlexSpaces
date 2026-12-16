@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-echo
 description: Throughput and latency as load grows (1 to 1000 VUs): finds the saturation point and the unloaded latency
-kind: echo
-op: ask
-actor: regular
-vus: 1,10,50,100,200,500,1000
 duration: 30s
 langs: rust-embedded

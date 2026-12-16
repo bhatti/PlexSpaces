@@ -64,3 +64,39 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-features --workspace -- -D warnings
+
+  # Cheap perf guards only: criterion microbenches and one footprint level. The full k6 load test
+  # needs a dedicated machine to mean anything and is not run here (load-test/README.md).
+  perf:
+    name: Perf guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      # Criterion baselines live in uncommitted target/criterion; restore the one saved on main.
+      - name: Restore criterion baseline
+        uses: actions/cache@v4
+        with:
+          path: target/criterion
+          key: criterion-${{ runner.os }}-${{ runner.arch }}-main-${{ github.sha }}
+          restore-keys: criterion-${{ runner.os }}-${{ runner.arch }}-main-
+
+      - name: Save baseline (main)
+        if: github.event_name == 'push'
+        run: cargo bench -p plexspaces-services --bench routing_bench -- --save-baseline main
+
+      # Informational: criterion prints regressions but exits 0; the hard gate is the footprint step.
+      - name: Compare to baseline (pull request)
+        if: github.event_name == 'pull_request'
+        run: cargo bench -p plexspaces-services --bench routing_bench -- --baseline main
+
+      # Fails when an idle actor costs more than the accepted bytes (baseline 16,260 at 50k).
+      - name: Footprint assertion
+        run: >
+          cargo run --release --manifest-path load-test/apps/rust/embedded/actor_bench/Cargo.toml --
+          --sections footprint --actors 10000 --assert-bytes-per-actor 20000

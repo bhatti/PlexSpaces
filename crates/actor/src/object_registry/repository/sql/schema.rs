@@ -31,12 +31,13 @@ const TABLE: &str = r#"CREATE TABLE IF NOT EXISTS object_registrations (
     last_heartbeat BIGINT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
     alias TEXT, max_heartbeat_failures INTEGER NOT NULL DEFAULT 3,
     heartbeat_failure_count INTEGER NOT NULL DEFAULT 0, failure_slot BIGINT,
-    registration_blob BLOB NOT NULL, PRIMARY KEY (tenant_id, namespace, object_type, object_id))"#;
+    registration_blob BLOB NOT NULL, grpc_address_key TEXT NOT NULL, PRIMARY KEY (tenant_id, namespace, object_type, object_id))"#;
 
 /// Indexes, in creation order.
-const INDEXES: [&str; 10] = [
+const INDEXES: [&str; 11] = [
     "CREATE INDEX IF NOT EXISTS idx_object_registrations_type ON object_registrations(tenant_id, namespace, object_type)",
     "CREATE INDEX IF NOT EXISTS idx_object_registrations_node ON object_registrations(tenant_id, namespace, node_id)",
+    "CREATE INDEX IF NOT EXISTS idx_object_registrations_address_key ON object_registrations(object_type, grpc_address_key, tenant_id, namespace)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_object_registrations_unique_node_registration ON object_registrations(tenant_id, namespace, node_id) WHERE object_type = 7 AND node_id IS NOT NULL AND node_id <> ''",
     "CREATE INDEX IF NOT EXISTS idx_object_registrations_heartbeat ON object_registrations(tenant_id, namespace, last_heartbeat)",
     "CREATE INDEX IF NOT EXISTS idx_object_registrations_health ON object_registrations(tenant_id, namespace, health_status)",
@@ -59,4 +60,31 @@ pub(super) async fn ensure_schema(pool: &Pool<Sqlite>) -> RepositoryResult<()> {
     }
     debug!("Object registry SQLite schema created");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Row;
+
+    async fn plan(pool: &Pool<Sqlite>, filter: &str) -> String {
+        let sql = format!("EXPLAIN QUERY PLAN SELECT registration_blob FROM object_registrations WHERE {filter}");
+        let rows = sqlx::query(&sql).fetch_all(pool).await.unwrap();
+        rows.iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<_>>().join(";")
+    }
+
+    /// The address lookup must seek on the index for tenant scope AND system scope (no tenant
+    /// predicate); a tenant-leading index would scan the node rows of every tenant.
+    #[tokio::test]
+    async fn address_lookup_uses_the_address_index_in_both_scopes() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().connect(":memory:").await.unwrap();
+        ensure_schema(&pool).await.unwrap();
+        for filter in [
+            "object_type = 7 AND grpc_address_key = 'h:1'",
+            "tenant_id = 't' AND namespace = 'n' AND object_type = 7 AND grpc_address_key = 'h:1'",
+        ] {
+            let plan = plan(&pool, filter).await;
+            assert!(plan.contains("idx_object_registrations_address_key"), "{filter}: {plan}");
+        }
+    }
 }

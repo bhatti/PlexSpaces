@@ -6,6 +6,14 @@ publish = false
 
 [workspace]
 
+# Allocator of the measurement. `jemalloc` (default) matches production (crates/cli);
+# `--no-default-features` measures the system allocator; `heap-profile` writes dhat-heap.json
+# with every allocation site (use with `--no-default-features`, the two are exclusive).
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+heap-profile = ["dep:dhat"]
+
 [[bin]]
 name = "actor_bench"
 path = "src/main.rs"
@@ -23,3 +31,7 @@ tokio  = { version = "1", features = ["full"] }
 serde_json = "1.0"
 ulid = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dhat = { version = "0.3", optional = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }

@@ -192,6 +192,16 @@ On WS close or error, the server:
 
 A session asked to end (reaper or replacement) is signalled first and is no longer routable: `get_route` returns `None` for it while it still holds the id.
 
+## Memory per Connection
+
+Measured with `websockets-capacity` (rust-embedded `perf_actor`, 1,500 idle thin-node connections, RSS growth per connection): **281-284 KB** with the library default 128 KiB read buffer, **172-174 KB** with the 16 KiB read buffer the server now sets (`read_buffer_size`, `ws_routes.rs`). tungstenite allocates that buffer eagerly per connection; the write buffer is lazy and the frame and message caps (256 KiB, 1 MiB) are unchanged. The admission caps (`max_thin_sessions_per_tenant` 256, `max_thin_sessions` 4096) are a denial-of-service control and apply to benchmarks too: `NodeBuilder::with_max_thin_sessions` raises them, and `perf_actor` reads `PERF_MAX_WS_SESSIONS` for that.
+
+Heap profile (dhat, differential between connection counts) found the larger cost: node registration looked up duplicates by address with an object-registry `discover` over every node row, so each connection cost O(connections) work and transient memory (172 KB/conn at 1,500 connections, 463 KB at 5,000). The object registry now keeps a `grpc_address_key` column (canonical address, indexed with tenant/namespace/type), and `DiscoverOptions::grpc_address_key` makes both address lookups (`lookup_node_in_object_registry`, duplicate check in `persist_node_registration_with_registry`) index reads. Result (marginal RSS per connection, baseline included): **40.7 KB at 1,500 and 38.6 KB at 5,000** (flat; the 172/463 KB figures above are the same measure before the fix). The saving is memory and work per registration: one row is read instead of every node row. The index leads with `object_type, grpc_address_key` because system-scope lookups carry no tenant predicate. Migration 002 was edited in place (pre-release), so delete existing dev databases. The DynamoDB backend has no secondary index for the key and filters server-side.
+
+Scale check (idle thin-node connections, one client machine): 15,000 connections cost 372 MB peak RSS, **22.5 KB/conn** marginal (the per-connection cost is flat or falling as the fixed baseline amortises: 40.7 KB at 1,500, 38.6 KB at 5,000). One client address is limited to about 16,000 connections by the ephemeral port range (49152-65535), so larger runs need several client addresses; nothing above 15,000 was measured. Extrapolation, not measurement: an 8 GB budget holds roughly 300,000 idle connections of memory, so 1,000,000 needs at least 3-4 nodes on memory alone, before CPU for heartbeats and traffic, which was not measured.
+
+To reproduce: `bash load-test/k6/run.sh --lang rust-embedded --scenario websockets-capacity --start-server --no-auth` (`run.sh` raises the admission caps through `PERF_MAX_WS_SESSIONS`; see `load-test/README.md`, "Verifying the performance work"). The latest run opened 16,222 connections at 387 MB peak (21.7 KB per connection, marginal).
+
 ## WsRegistry
 
 `WsRegistry` tracks live WebSocket sessions and is accessible via `ServiceLocator`:

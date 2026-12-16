@@ -122,6 +122,16 @@ impl NodeBuilder {
         self
     }
 
+    /// Raises the `/ws` admission caps: concurrent thin-node sessions per tenant and for the node.
+    ///
+    /// The defaults (256 and 4096) are a denial-of-service control, so only capacity benchmarks
+    /// and deployments that size their own fleet should lift them. 0 keeps a default.
+    pub fn with_max_thin_sessions(mut self, per_tenant: u32, per_node: u32) -> Self {
+        self.config.max_thin_sessions_per_tenant = per_tenant;
+        self.config.max_thin_sessions = per_node;
+        self
+    }
+
     /// Set the heartbeat interval in milliseconds
     ///
     /// ## Arguments
@@ -624,6 +634,19 @@ mod tests {
             .await;
 
         assert_eq!(node.config().max_connections, 200);
+    }
+
+    #[tokio::test]
+    async fn test_node_builder_with_max_thin_sessions() {
+        let test_db = TestDb::new();
+        let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .with_max_thin_sessions(1000, 50_000)
+            .build()
+            .await;
+
+        assert_eq!(node.config().max_thin_sessions_per_tenant, 1000);
+        assert_eq!(node.config().max_thin_sessions, 50_000);
     }
 
     #[tokio::test]

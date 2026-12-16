@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Shared by the HTTP ask/tell scenarios: a regular actor, a 1..1000 VU ladder of 15 s steps.
+kind: echo
+op: ask
+actor: regular
+vus: 1,10,50,100,200,500,1000
+duration: 15s

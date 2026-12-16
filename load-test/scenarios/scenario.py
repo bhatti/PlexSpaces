@@ -6,23 +6,38 @@ Usage: python3 -I scenario.py <scenario> <lang>   prints `NAME=value` shell assi
 
 A scenario is a flat `key: value` file (`#` starts a comment) next to this script. Errors go to
 stderr with exit status 2, so `run.sh` stops before it builds or starts anything.
+
+`extends: <name>` inherits every key of another file; a key in the child replaces the parent's
+value as a whole (comma lists are not merged). Files named `base-*` hold shared keys only and
+cannot be run. `retired_by: <name>` keeps a scenario runnable but lists it as superseded.
 """
 import pathlib
+import re
 import shlex
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 LANGS = ["rust-embedded", "rust-wasm", "go", "typescript", "python"]
-KINDS = ["echo", "kv", "spawn", "ws-connections", "ws-capacity", "actor-capacity", "max-actors", "bench"]
+KINDS = [
+    "echo", "kv", "spawn", "ws-connections", "ws-capacity", "actor-capacity", "max-actors", "bench",
+]
+BASE_PREFIX = "base-"
+MAX_EXTENDS_DEPTH = 4
+BENCH_SECTIONS = ["footprint", "tell", "ask", "idempotency", "outbox", "process-group", "elastic-pool", "shard-group"]
+DURATION = re.compile(r"[1-9][0-9]*[smh]")
 # Kinds that only spawn plain or virtual actors; the other actor kinds exist for echo scenarios.
 SPAWN_KINDS = {"actor-capacity", "max-actors"}
 ACTORS = ["regular", "virtual", "durable", "durable-mailbox"]
 EMBEDDED_ONLY_ACTORS = {"durable", "durable-mailbox"}
 OPS = ["ask", "tell"]
+# The footprint levels of every run; also the pre-run measurement `run.sh` makes (FOOTPRINT_LEVELS).
+FOOTPRINT_LEVELS = "1000,10000,50000"
 # key -> (shell variable, default)
 FIELDS = {
     "description": ("SCENARIO_DESCRIPTION", ""),
     "kind": (None, None),
+    "extends": (None, None),
+    "retired_by": (None, None),
     "op": ("OP", "ask"),
     "actor": ("ACTOR_KINDS", "regular"),
     "vus": ("VUS", "100"),
@@ -31,7 +46,7 @@ FIELDS = {
     "mem_limit_mb": ("MEM_LIMIT_MB", "8192"),
     "bench_sections": ("BENCH_SECTIONS", "footprint,tell,ask,idempotency,outbox"),
     "bench_messages": ("BENCH_MESSAGES", "200000"),
-    "bench_actors": ("BENCH_ACTORS", "1000,10000,50000"),
+    "bench_actors": ("BENCH_ACTORS", FOOTPRINT_LEVELS),
     "langs": (None, None),
 }
 
@@ -42,7 +57,8 @@ def fail(message):
 
 
 def names():
-    return sorted(p.stem for p in HERE.glob("*.yaml"))
+    """Runnable scenarios: every file except the `base-*` ones."""
+    return sorted(p.stem for p in HERE.glob("*.yaml") if not p.stem.startswith(BASE_PREFIX))
 
 
 def parse(path):
@@ -61,6 +77,30 @@ def parse(path):
     return values
 
 
+def resolve(name, chain=()):
+    """Keys of `name` over the keys of the scenarios it extends, nearest ancestor last."""
+    path = HERE / f"{name}.yaml"
+    if not path.exists():
+        fail(f"{chain[-1]}.yaml: extends unknown scenario {name!r}" if chain else f"unknown scenario {name!r}")
+    if name in chain:
+        fail(f"{path.name}: extends cycle {' -> '.join(chain + (name,))}")
+    if len(chain) > MAX_EXTENDS_DEPTH:
+        fail(f"{path.name}: extends chain deeper than {MAX_EXTENDS_DEPTH}: {' -> '.join(chain + (name,))}")
+    values = parse(path)
+    parent = values.pop("extends", None)
+    if parent is None:
+        return values
+    return {**resolve(parent, chain + (name,)), **values}
+
+
+def check_positive_ints(path, key, value, allow_empty=False):
+    items = [item.strip() for item in value.split(",")]
+    if allow_empty and value == "":
+        return
+    if not all(item.isdigit() and int(item) > 0 for item in items):
+        fail(f"{path.name}: {key} must be positive integers, got {value!r}")
+
+
 def check_list(what, value, allowed, path):
     items = [item.strip() for item in value.split(",") if item.strip()]
     bad = [item for item in items if item not in allowed]
@@ -73,9 +113,11 @@ def load(name, lang):
     if lang not in LANGS:
         fail(f"--lang {lang!r} is not one of {LANGS}")
     path = HERE / f"{name}.yaml"
+    if name.startswith(BASE_PREFIX):
+        fail(f"{path.name} is a base for `extends` and cannot be run; available: {', '.join(names())}")
     if not path.exists():
         fail(f"unknown scenario {name!r}; available: {', '.join(names())}")
-    values = parse(path)
+    values = resolve(name)
     kind = values.get("kind", "")
     if kind not in KINDS:
         fail(f"{path.name}: kind {kind!r} not in {KINDS}")
@@ -89,16 +131,14 @@ def load(name, lang):
         fail(f"{path.name}: actor kinds {sorted(EMBEDDED_ONLY_ACTORS & set(kinds))} exist only on rust-embedded")
     if kind in SPAWN_KINDS and not set(kinds) <= {"regular", "virtual"}:
         fail(f"{path.name}: {kind} spawns only regular and virtual actors, got {kinds}")
-    if not all(v.strip().isdigit() and int(v) > 0 for v in merged["vus"].split(",")):
-        fail(f"{path.name}: vus must be positive integers, got {merged['vus']!r}")
-    for key in ("mem_limit_mb", "bench_messages"):
-        if not merged[key].isdigit() or int(merged[key]) < 1:
-            fail(f"{path.name}: {key} must be a positive integer, got {merged[key]!r}")
-    if not all(a.strip().isdigit() and int(a) > 0 for a in merged["bench_actors"].split(",")):
-        fail(f"{path.name}: bench_actors must be positive integers, got {merged['bench_actors']!r}")
+    for key in ("vus", "mem_limit_mb", "bench_messages", "bench_actors"):
+        check_positive_ints(path, key, merged[key])
+    if not DURATION.fullmatch(merged["duration"]):
+        fail(f"{path.name}: duration must look like 30s, 2m or 1h, got {merged['duration']!r}")
+    check_list("bench_sections", merged["bench_sections"], BENCH_SECTIONS, path)
     if not all(w.strip().isdigit() for w in merged["work"].split(",")):
         fail(f"{path.name}: work must be integers, got {merged['work']!r}")
-    out = {"SCENARIO": name, "MODE": kind}
+    out = {"SCENARIO": name, "MODE": kind, "FOOTPRINT_LEVELS": FOOTPRINT_LEVELS}
     for key, (var, _) in FIELDS.items():
         if var:
             out[var] = merged[key]
@@ -108,7 +148,9 @@ def load(name, lang):
 def main(argv):
     if argv[1:2] == ["--list"]:
         for name in names():
-            print(f"  {name:24} {parse(HERE / (name + '.yaml')).get('description', '')}")
+            values = resolve(name)
+            note = f" (retired: use {values['retired_by']})" if "retired_by" in values else ""
+            print(f"  {name:24} {values.get('description', '')}{note}")
         return
     if len(argv) != 3:
         fail("usage: scenario.py <scenario> <lang> | --list")
@@ -116,4 +158,5 @@ def main(argv):
         print(f"{var}={shlex.quote(value)}")
 
 
-main(sys.argv)
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,0 +1,27 @@
+{
+  "machine_class": "darwin-arm64-14c-36g",
+  "captured": "2026-12-16",
+  "note": "Accepted numbers for regression checks; comparable only on the same machine class. null = not yet captured.",
+  "commands": {
+    "bytes_per_actor": "cargo build --release --manifest-path load-test/apps/rust/embedded/actor_bench/Cargo.toml; actor_bench --sections footprint --actors 50000 (jemalloc default)",
+    "ws_bytes_per_connection": "bash load-test/k6/run.sh --lang rust-embedded --scenario websockets-capacity --start-server --no-auth (see docs/websocket.md, Memory per Connection)",
+    "http_ask": "bash load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth",
+    "framework": "bash load-test/k6/run.sh --lang rust-embedded --scenario framework (1 ask client for ask; 8 senders for tell)"
+  },
+  "metrics": {
+    "bytes_per_actor_50k": 16260,
+    "bytes_per_queued_message": 907,
+    "in_process_ask_p50_us": 7.1,
+    "in_process_ask_p99_us": 10.0,
+    "tell_throughput_per_s": 1567548,
+    "spawn_rate_per_s": 35144,
+    "http_ask_p50_us": 233,
+    "http_ask_p99_us": 1175,
+    "http_ask_rps_smoke": 30200,
+    "cpu_us_per_request": 64,
+    "ws_bytes_per_connection_1500": 40700,
+    "ws_bytes_per_connection_5000": 38600,
+    "process_group_deliveries_per_s": 272000,
+    "elastic_pool_checkout_checkin_per_s": 428000
+  }
+}

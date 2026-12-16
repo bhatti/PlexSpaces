@@ -10,6 +10,10 @@ publish = false
 name = "perf_actor"
 path = "src/main.rs"
 
+# `heap-profile` writes dhat-heap.json (every allocation site) when the server stops on Ctrl-C.
+[features]
+heap-profile = ["dep:dhat"]
+
 [dependencies]
 plexspaces-sdk  = { path = "../../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
 plexspaces-node = { path = "../../../../../crates/node" }
@@ -20,3 +24,4 @@ serde_json = "1.0"
 tracing = "0.1"
 plexspaces-proto = { path = "../../../../../crates/proto" }
 ulid = "1"
+dhat = { version = "0.3", optional = true }

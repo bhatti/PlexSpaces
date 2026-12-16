@@ -139,8 +139,9 @@ pub struct ActorContext {
     pub namespace: String,
     /// Metadata (static)
     pub metadata: HashMap<String, String>,
-    /// Actor configuration (static)
-    pub config: Option<plexspaces_proto::v1::actor::ActorConfig>,
+    /// Actor configuration (static). Shared, not inline: the proto is ~1.4 KB, almost always unset,
+    /// and the context is cloned per child and per facet, so an inline copy cost every actor.
+    pub config: Option<Arc<plexspaces_proto::v1::actor::ActorConfig>>,
 
     /// Service locator for accessing system services (Akka-style)
     /// Actors can get services on-demand through the typed getters of the locator (e.g. `get_channel_service()`)
@@ -194,7 +195,7 @@ impl ActorContext {
         tenant_id: String,
         namespace: String,
         service_locator: Arc<dyn ServiceLocator>,
-        config: Option<plexspaces_proto::v1::actor::ActorConfig>,
+        config: Option<Arc<plexspaces_proto::v1::actor::ActorConfig>>,
     ) -> Self {
         Self {
             node_id,
@@ -461,6 +462,32 @@ mod tests {
     use std::sync::Mutex;
 
     const CALL: SideEffectType = SideEffectType::SideEffectTypeExternalCall;
+
+    /// The context lives in every actor and is cloned per facet, so growth shows up in the
+    /// per-actor footprint; the config proto must stay behind its `Arc`.
+    const MAX_CONTEXT_BYTES: usize = 400;
+
+    #[test]
+    fn the_context_stays_small() {
+        let size = std::mem::size_of::<ActorContext>();
+        // Every idle actor holds one; large config lives behind an Arc, so growth is a regression.
+        assert!(size <= MAX_CONTEXT_BYTES, "ActorContext grew to {size} bytes");
+    }
+
+    #[test]
+    fn a_cloned_context_shares_its_config() {
+        let service_locator: Arc<dyn ServiceLocator> = Arc::new(crate::TestServiceLocatorStub::new());
+        let config = Arc::new(plexspaces_proto::v1::actor::ActorConfig::default());
+        let original = ActorContext::new(
+            "node".to_string(),
+            "tenant".to_string(),
+            "ns".to_string(),
+            service_locator,
+            Some(Arc::clone(&config)),
+        );
+        let copy = original.clone();
+        assert!(Arc::ptr_eq(original.config.as_ref().expect("config"), copy.config.as_ref().expect("config")));
+    }
 
     fn context() -> ActorContext {
         let service_locator: Arc<dyn ServiceLocator> = Arc::new(crate::TestServiceLocatorStub::new());

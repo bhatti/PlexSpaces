@@ -375,7 +375,10 @@ async fn ws_upgrade_handler(
 
     // Bound frame and message sizes to prevent clients from exhausting server memory
     // by sending oversized payloads (no limits = up to 64 MB frames by default).
-    ws.max_frame_size(256 * 1024)         // 256 KiB per frame
+    // The read buffer is allocated eagerly per connection; 16 KiB keeps idle sessions cheap and
+    // larger frames are simply read in chunks (numbers: docs/websocket.md).
+    ws.read_buffer_size(16 * 1024)
+        .max_frame_size(256 * 1024)         // 256 KiB per frame
         .max_message_size(1024 * 1024)    // 1 MiB per reassembled message
         .on_upgrade(move |socket| {
             let who = SessionOwner { tenant_id, user_id, identity, permit };

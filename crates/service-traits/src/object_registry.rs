@@ -48,6 +48,11 @@ pub struct DiscoverOptions {
     /// Filter by owning node. Lets a node page only the entries it owns (the actor liveness
     /// sweep), so nobody judges an entry whose owner is another node.
     pub node_id: Option<String>,
+    /// Filter by the canonical form of the row's gRPC address (`canonical_node_address_key`:
+    /// host and port, scheme ignored). Served by an index, so finding the node that owns an
+    /// address does not read every node row (SQL backends; DynamoDB filters server-side, so it still
+    /// reads the node items of the type).
+    pub grpc_address_key: Option<String>,
     /// Restrict to rows of these namespaces, in the storage query itself, so keyset paging and
     /// totals stay exact (a service-side filter would shorten pages). `None` filters nothing;
     /// `Some(empty)` matches NO row and every backend answers it with an empty page without

@@ -23,7 +23,8 @@ load-test/
 │       ├── perf_actor/           Rust embedded actor server (native Tokio — the baseline); regular,
 │       │                         virtual, durable and durable-mailbox actor kinds
 │       └── actor_bench/          In-process framework benchmark (no HTTP)
-├── scenarios/                    One YAML file per scenario + scenario.py (loader and validator)
+├── scenarios/                    One YAML file per scenario, `base-*.yaml` shared keys, scenario.py (loader,
+│                                 validator), test_scenario.py (its tests)
 ├── k6/
 │   ├── common.js                 Shared helpers (auth, URLs, custom metrics)
 │   ├── run.sh                    Main runner — builds, deploys, runs, reports
@@ -32,9 +33,6 @@ load-test/
 │       ├── kv_http.js            KV put+get via HTTP
 │       ├── spawn_lifecycle.js    Spawn → call → stop lifecycle
 │       ├── ws_connections.js     WS capacity ramp via k6 (staged 50→2000)
-│       ├── process_group.js      ProcessGroup create/join/broadcast/delete
-│       ├── shard_group.js        ShardGroup HPC scatter-gather/all-reduce
-│       ├── elastic_pool.js       ElasticPool checkout/compute/checkin
 │       └── actor_capacity.js     Max actors capacity via k6
 ├── scripts/                      Custom Node.js capacity scripts (no k6 dependency)
 │   ├── package.json              npm manifest (ws dependency)
@@ -44,11 +42,27 @@ load-test/
 │   └── capture.sh                CPU flamegraph capture (samply/perf/macOS sample)
 ├── monitoring/
 │   ├── collect.sh                Writes RSS/CPU/actor metrics to CSV every 5s (used by run.sh)
+│   ├── guard.sh                  `guard.sh <limit_mb> <cmd...>`: kills the command's process tree above the RSS limit (ad-hoc runs, cargo-mutants); exit 137
 │   └── monitor.sh                Live terminal dashboard — refreshes every N seconds
 └── reports/
     ├── report.py                 The report of one run (report.html dashboard, report.md / report.txt), written by run.sh
-    ├── compare.sh                Diff two runs and flag regressions
+    ├── compare.sh                Diff two runs and flag regressions (significance test for --repeat runs)
+    ├── stats.py                  Median/IQR/Welch t-test for repeated runs (`--selftest`)
 ```
+
+### Not currently wired
+
+Seven k6 scripts in `k6/scenarios/` are kept but no scenario reaches them, so `run.sh` never runs them:
+
+| Script | Measures | To wire it |
+|--------|----------|------------|
+| `echo_grpc.js` | The echo round trip over gRPC (`ActorService.AskReply`), one connection per VU | a `kind` that runs it and the proto include paths (`PROTO_ROOT`, `PROTO_VALIDATE`, `PROTO_GOOGLEAPIS`, `PROTO_GRPC_GW`) |
+| `grpc_connections.js` | The inbound gRPC connection ceiling, ramp 50 to 2000 | the same proto paths and a `kind` |
+| `kv_grpc.js` | KV put and get over gRPC, to separate transport cost from `kv_http.js` | the same proto paths and a `kind` |
+| `process_group.js`, `elastic_pool.js`, `shard_group.js` | REST calls to `/api/v1/process-groups`, `/api/v1/pools` and `/api/v1/actors/shard-groups`, which no server serves (gRPC-only; `shard_group.js` got a 404 at setup) | superseded by the `process-group`, `elastic-pool` and `shard-group` `actor_bench` sections; delete the scripts, or rewrite over gRPC if an end-to-end number is needed |
+| `ws_connections.js` | WebSocket thin-node ramp through k6 | `kind: ws-connections` runs the Node.js client (`scripts/ws_capacity.js`) instead; point it here to use k6 |
+
+Direct use: `k6 run -e MAX_LEVEL=500 load-test/k6/scenarios/ws_connections.js` and the like.
 
 Reports land in **`load-test-data/<run-id>/lang-<name>/`** (gitignored) — one subdirectory per language, each with its own server log, metrics CSV, and k6 output files.
 
@@ -125,26 +139,41 @@ Go) is rejected before anything is built.
 |----------|------------------|
 | `smoke` | 30 s sanity check: ask on a regular actor, 10 VUs. |
 | `ask-regular`, `tell-regular` | Request-reply and fire-and-forget on pre-spawned in-memory actors, a VU ladder (1, 10, 50, 100, 200, 500, 1000; 15 s each) so the report shows latency, throughput, CPU and memory by client count and the knee. |
-| `ask-1000`, `tell-1000` | The same under 1000 concurrent clients. |
+| `ask-1000`, `tell-1000` | *Retired, still runnable:* 1000 clients for 2 minutes (a soak); the 1000-VU step of `ask-regular` / `tell-regular` is the current measurement. |
 | `actor-kinds` | Ask on **regular, virtual, durable and durable-mailbox** actors, side by side (rust-embedded). |
 | `tell-kinds` | Tell on regular, durable and durable-mailbox actors, side by side (rust-embedded). |
-| `compute-heavy` | Ask where the handler spins 100k iterations, so compute dominates. |
+| `compute-heavy` | *Retired, still runnable:* 100k handler iterations; `compute-vs-coordination` covers it. |
 | `compute-vs-coordination` | Ask at handler work 0, 1k, 10k and 100k: where the time goes as compute grows. |
-| `virtual-activation` | Virtual actors activated on demand: first request versus steady state. |
-| `websockets`, `websockets-capacity` | WebSocket connections until the memory limit (k6; Node.js client). |
-| `actor-capacity`, `max-actors` | Spawn actors until the memory limit: bytes per actor. |
+| `virtual-activation` | *Retired, still runnable:* the `virtual` kind of `actor-kinds` covers it. |
+| `websockets-capacity` | WebSocket connections until the memory limit (Node.js client). `websockets` is retired (`run.sh` runs the same Node.js client for both). |
+| `actor-capacity` | Spawn actors until the memory limit: bytes per actor. `max-actors` is retired (the same measurement through k6). |
+| `shard-group` | In-process (no HTTP): 500 shards, 20 rounds of scatter-gather, all-reduce (SUM) and barrier; every shard's answer and the sum are checked (rust-embedded). |
+| `process-group` | In-process (no HTTP): join 500 actors to a ProcessGroup, publish 100 messages to all, check every delivery (rust-embedded). |
+| `elastic-pool` | In-process (no HTTP): clients cycle checkout and checkin on an ElasticPool of 10 to 200 workers; checkout latency under contention (rust-embedded). The pool scales up only when clients outnumber the 10 initial workers. |
+
 | `kv`, `spawn` | Key-value operations; actor spawn and lifecycle. |
 | `vu-sweep` | **Scalability:** ask at 1, 10, 50, 100, 200, 500 and 1000 VUs (30 s each): throughput and latency curves, the saturation point, CPU per request and memory per load level (rust-embedded). |
 | `actor-sweep` | **Cost of an actor at scale:** idle actors from 1k up to 1M (stops at the memory budget): bytes per actor against the target, spawn rate, and whether ask latency degrades as the count grows (rust-embedded). |
 | `framework` | In-process (no HTTP): bytes per actor, tell, ask, idempotency, outbox. |
-| `idempotency`, `outbox` | In-process: deduplication on/off; DB-backed outbox versus direct tell. |
+| `idempotency`, `outbox` | *Retired, still runnable:* `framework` runs both sections. |
+
+Process groups and pools are gRPC-only (no REST route serves them), so `process-group` and
+`elastic-pool` are `actor_bench` sections like `framework`, not k6 runs; so is `shard-group`.
 
 Fields a scenario can set: `description`, `kind` (`echo`, `kv`, `spawn`, `ws-connections`,
 `ws-capacity`, `actor-capacity`, `max-actors`, `bench`), `op` (`ask` or `tell`), `actor`
-(comma list of `regular`, `virtual`, `durable`, `durable-mailbox`), `vus` (a comma list sweeps them one run each), `duration`, `work`
-(comma list of handler loop iterations), `mem_limit_mb`, `bench_sections`, `bench_messages`, `bench_actors` (idle-actor counts of the
+(comma list of `regular`, `virtual`, `durable`, `durable-mailbox`), `vus` (a comma list sweeps them one run each), `duration` (`30s`, `2m`, `1h`), `work`
+(comma list of handler loop iterations), `mem_limit_mb`, `bench_sections` (a list of `footprint`,
+`tell`, `ask`, `idempotency`, `outbox`, `process-group`, `elastic-pool`, `shard-group`), `bench_messages`, `bench_actors` (idle-actor counts of the
 footprint sweep),
-`langs` (languages it may run on). To add a scenario, copy a file and change it.
+`langs` (languages it may run on), `extends` and `retired_by`.
+
+**Composition.** `extends: <name>` inherits every key of another scenario file; a key in the child
+replaces the parent's value as a whole (comma lists are not merged), and a chain may be at most 4
+deep. Files named `base-*.yaml` (`base-echo`, `base-bench`, `base-capacity`) hold shared keys only
+and cannot be run or listed. `retired_by: <name>` keeps a scenario runnable and marks it in
+`--list-scenarios` as superseded. `python3 -I load-test/scenarios/test_scenario.py` runs the loader's
+tests. To add a scenario, copy a small one and change it, or extend a base.
 
 Actor kinds: **regular** is pre-spawned and in memory. **virtual** activates on demand and is
 deactivated when idle. **durable** journals its state (`durability` facet, SQLite journal).
@@ -301,6 +330,8 @@ All are available at `/api/v1/dashboard/metrics-table` (JSON). The `handleSummar
 ---
 
 ### Max Actors — k6 (`--scenario max-actors`, eager virtual actors)
+
+`PERF_MAX_WS_SESSIONS=N` (environment of the embedded server) raises the `/ws` admission caps to N so `websockets-capacity` measures memory, not the default per-tenant cap of 256; `run.sh` sets it to 100000 for the WebSocket capacity scenarios unless you set it. The WebSocket ramp is set by `TARGET`, `BATCH_SIZE`, `RAMP_INTERVAL_MS` when `scripts/ws_capacity.js` is run directly; `run.sh` sets its own.
 
 Finds the maximum number of actors the node can hold simultaneously before hitting the memory limit.
 
@@ -479,13 +510,18 @@ bash load-test/reports/compare.sh "$BASELINE" "$FIXED"
 --profile            Capture a CPU flamegraph every --profile-interval seconds (max 4 per run)
 --profile-interval N Seconds between flamegraph captures (default: 30)
 --no-deploy          Skip WASM actor deployment
---clean              Wipe ~/plexspaces apps and database before starting
 --max-wasm-instances N  Cap the virtual actor pool for WASM languages (default: 3)
---output FILE        Write the JSON summary to FILE
+--repeat N           Run the whole scenario N times (1 to 20, default 1) into rep-1 .. rep-N; the
+                     report shows each metric's median and spread (see "Repeated runs")
 ```
 
+`--start-server` deletes `~/plexspaces/apps` and `~/plexspaces/db/plexspaces.db*` before it starts
+(so a run is not affected by earlier state). Do not run it while a node of your own uses that
+directory. The cleanup follows `$HOME`, not the port, so run it with a scratch home:
+`mkdir -p /tmp/lt-home && HOME=/tmp/lt-home CARGO_HOME=$HOME/.cargo RUSTUP_HOME=$HOME/.rustup bash load-test/k6/run.sh ...`
+(set `CARGO_HOME`/`RUSTUP_HOME` from your real `$HOME` first, or the build cannot find its toolchain).
+
 Operation, actor kinds, VUs, duration and handler work are set by the scenario, not by flags.
-`--lang all` and `--mode` no longer exist: run one scenario on one language at a time.
 
 ## Footprint and allocator check (outbox, event bus, tasks, mailbox control lane, jemalloc)
 
@@ -502,7 +538,7 @@ Run this once after `make build`/`make test` pass. `run.sh` rebuilds `perf_actor
 | 7. WebSockets | `--scenario websockets` and `--scenario websockets-capacity` | Connections reached; RSS per connection. |
 | 8. Allocator A/B, main server | `--lang go --scenario ask-regular` (WASM, so it needs the main server), note the run id; then `cargo build --release -p plexspaces-cli --no-default-features`, run again, and compare with `bash load-test/reports/compare.sh load-test-data/<jemalloc-run> load-test-data/<system-allocator-run>` | RSS and latency with jemalloc (default build) vs the system allocator. |
 
-The jemalloc feature is in the `plexspaces` binary only (`crates/cli`); the embedded `perf_actor` keeps the system allocator, so steps 1-7 do not measure it. Capacity scenarios intentionally push RSS to the limit and can take long.
+The jemalloc feature is in the `plexspaces` binary only (`crates/cli`); the embedded `perf_actor` keeps the system allocator; `actor_bench` (the `framework` step) uses jemalloc by default. Capacity scenarios intentionally push RSS to the limit and can take long.
 
 ---
 
@@ -534,7 +570,7 @@ load-test-data/<run-id>/
 
 ---
 
-## In-process framework benchmark (`framework`, `idempotency`, `outbox` scenarios)
+## In-process framework benchmark (`framework`, `process-group`, `elastic-pool`, `shard-group` and the retired `idempotency`, `outbox` scenarios)
 
 `actor_bench` (`apps/rust/embedded/actor_bench`) measures the framework with no HTTP in the way. `run.sh` rebuilds it, runs it from a scratch directory with its own temporary databases (it never touches `~/plexspaces`), and saves `bench.txt` and `bench.json` in the run directory; the report includes the tables.
 
@@ -545,6 +581,28 @@ load-test-data/<run-id>/
 | `ask` | Full round-trip latency and throughput for 1 and N askers. |
 | `idempotency` | Mailbox cost with deduplication off, on with unique keys, and on with duplicates (duplicates are dropped at enqueue). Idempotency is off by default and enabled per actor (`ActorConfig.mailbox.idempotency`). |
 | `outbox` | Direct `tell` against the DB-backed outbox on the same node: enqueue latency and enqueue-to-handled latency. |
+| `process-group` | Join 500 actors to a ProcessGroup and publish 100 messages to all; every delivery is checked. Opt-in (own scenario). |
+| `elastic-pool` | Clients cycle checkout and checkin on a 10 to 200 worker pool; checkout latency under contention. Opt-in. |
+| `shard-group` | 500 shards, 20 rounds of scatter-gather, all-reduce (SUM) and barrier; every answer is checked. Opt-in. |
+
+**Allocator.** `actor_bench` is built with jemalloc by default, the allocator the server uses, so its
+bytes-per-actor match production. The system allocator and an allocation-site profile are
+build options (it is its own Cargo workspace, so build it by manifest path; output goes to the shared
+`target/`):
+
+```bash
+M=load-test/apps/rust/embedded/actor_bench/Cargo.toml
+cargo build --release --manifest-path $M                                          # jemalloc (default)
+cargo build --release --manifest-path $M --no-default-features                    # system allocator
+cargo build --release --manifest-path $M --no-default-features --features heap-profile   # dhat
+target/release/actor_bench --sections footprint --actors 2000 --max-rss-mb 1024  # heap-profile: writes ./dhat-heap.json
+```
+
+`dhat-heap.json` opens in <https://nnethercote.github.io/dh_view/dh_view.html> and lists every
+allocation site by bytes at peak. jemalloc's own profiler (`MALLOC_CONF=prof:true`) is Linux-only.
+`--assert-bytes-per-actor N` makes the run exit non-zero when the marginal bytes per actor at the
+largest footprint level exceed N, for use as a regression gate. `--max-rss-mb` stops spawning at
+100 % of the value (checked every 1 000 spawns), so set it below the memory you can spare.
 
 HTTP cannot set an idempotency key, so idempotency is measured in process only (the
 `durable-mailbox` actor kind in `actor-kinds` shows the same feature through HTTP, with the
@@ -578,7 +636,20 @@ bash load-test/reports/compare.sh \
 bash load-test/reports/compare.sh ... --threshold 5
 ```
 
-Compares p95 latency and RPS per scenario. Regression >10% (default) → `⚠ REGRESSION`. Improvements → `✓`. Exits with code 1 if any regressions (CI-friendly). Also prints RSS delta. No Python, no jq.
+Compares p95 latency and RPS per scenario. Regression >10% (default) → `⚠ REGRESSION`. Improvements → `✓`. Exits with code 1 if any regressions (CI-friendly). Also prints RSS delta. Two single runs are marked `low-confidence`: one measurement of each cannot tell a change from noise.
+
+### Repeated runs
+
+```bash
+bash load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth --repeat 3
+```
+
+writes `load-test-data/<run-id>/rep-1 .. rep-3`, each a complete run directory with its own
+`report.html`; the parent report lists, for every metric, the median, min, max and IQR across the
+repetitions and marks a metric `noisy` when its IQR is above 10 % of its median. With 3 or more
+repetitions on both sides `compare.sh` runs Welch's t-test per metric and reports a regression only
+when the difference is significant (p < 0.05) **and** beyond `--threshold`, so noise alone cannot
+fail a comparison. `python3 -I load-test/reports/stats.py --selftest` checks the statistics.
 
 ---
 
@@ -659,4 +730,64 @@ bash load-test/k6/run.sh --no-auth ...
 
 ## Actor and mailbox footprint in every report
 
-Before each scenario (except `actor-sweep`, which measures it at scale), `run.sh` runs `actor_bench` for the footprint section only: 1,000, 10,000 and 50,000 in-process actors, then 10,000 idle mailboxes and 50,000 queued messages, capped at a quarter of `--mem-limit`. The report's "Cost of an actor" section shows bytes per idle actor, per idle mailbox, per queued message and per actor without its mailbox. Pass `--no-footprint` to skip it.
+Before each scenario (except `kind: bench` scenarios such as `framework` and `actor-sweep`), `run.sh` runs `actor_bench` for the footprint section only: 1,000, 10,000 and 50,000 in-process actors, then 10,000 idle mailboxes and 50,000 queued messages, capped at a quarter of `--mem-limit`. The report's "Cost of an actor" section shows bytes per idle actor, per idle mailbox, per queued message and per actor without its mailbox. Pass `--no-footprint` to skip it.
+
+## CI guards and baselines
+
+CI (`.github/workflows/build.yml`, job `perf`) runs only cheap guards: the criterion `routing_bench` against a baseline saved on `main` (informational: criterion reports regressions but does not fail), and `actor_bench --sections footprint --actors 10000 --assert-bytes-per-actor 20000` (accepted: 16,260 B/actor, with headroom for runner noise). The k6 scenarios are not run in CI: their numbers only mean something on a dedicated machine.
+
+`baselines/<os>-<arch>-<cpus>c-<mem>g.json` (read by `reports/check_baseline.py`) holds the accepted numbers for one machine class (not comparable across machines). Refresh it by hand after an accepted improvement.
+
+## Verifying the performance work
+
+Run these from the repo root, one at a time (each takes under 5 minutes). Stop any node of your own first: `--start-server` deletes `~/plexspaces/apps` and `~/plexspaces/db/plexspaces.db*` (see "Managed servers" above) and uses ports 8091 and 8092 by default.
+
+```bash
+# 1. Actor and mailbox cost, in-process (no server needed), checked against the committed baseline
+bash load-test/k6/run.sh --lang rust-embedded --scenario framework
+python3 -I load-test/reports/check_baseline.py "$(ls -dt load-test-data/2* | head -1)"   # exit 1 on a regression
+
+# 2. Memory per WebSocket connection (the /ws admission caps are raised automatically for this scenario)
+bash load-test/k6/run.sh --lang rust-embedded --scenario websockets-capacity --start-server --no-auth
+
+# 3. HTTP ask and tell latency (add --repeat 3 for medians and a significance test)
+bash load-test/k6/run.sh --lang rust-embedded --scenario smoke --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario tell-regular --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario actor-kinds --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario tell-kinds --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario compute-vs-coordination --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario websockets --start-server --no-auth
+bash load-test/k6/run.sh --lang rust-embedded --scenario actor-capacity --start-server --no-auth
+
+# 4. Group primitives, in-process (no server needed)
+bash load-test/k6/run.sh --lang rust-embedded --scenario process-group
+bash load-test/k6/run.sh --lang rust-embedded --scenario elastic-pool
+bash load-test/k6/run.sh --lang rust-embedded --scenario shard-group
+
+# 5. Retired but runnable: `framework` already includes both
+bash load-test/k6/run.sh --lang rust-embedded --scenario idempotency
+bash load-test/k6/run.sh --lang rust-embedded --scenario outbox
+
+# 6. Footprint guard on its own (fails above 20,000 B/actor), registry lookups and the address index
+cargo run --release --manifest-path load-test/apps/rust/embedded/actor_bench/Cargo.toml -- \
+  --sections footprint --actors 10000 --assert-bytes-per-actor 20000
+cargo bench -p plexspaces-services --bench routing_bench
+cargo test -p plexspaces-actor --lib object_registry
+```
+
+Expected on the reference machine (`darwin-arm64-14c-36g`):
+
+| Step | Result |
+|---|---|
+| 1 | `check_baseline.py` prints `ok` for six metrics, exit 0: ~16,260 B/actor (was 27,795), ~907 B per queued message, in-process ask p50 ~7 µs |
+| 2 | ~16,200 connections open (client port limit), peak ~390 MB, ~22 KB per connection |
+| 3 | `smoke` p50 ~230 µs, ~30k req/s; the other scenarios show no significant change against an earlier run of the same scenario (`compare.sh`, "Comparing runs") |
+| 4 | process group ~270k deliveries/s; elastic pool ~430k checkout+checkin/s; shard group (500 shards) scatter-gather p50 ~1 ms, all-reduce ~2 ms, barrier ~1.1 ms, no assertion failure |
+| 6 | ~16,260 B/actor, exit 0; 170 `object_registry` tests pass; `routing_bench` lookups in the hundreds of nanoseconds |
+
+`check_baseline.py` compares to `baselines/<machine class>.json` (memory ±5 %, latency/throughput ±25 %); it only means something on the machine class that produced the baseline. After an accepted improvement, edit the baseline by hand (the file records the capture commands).
+
+**Memory safety**: `run.sh` runs `monitoring/collect.sh` (kills the run above 8,192 MB, 8 CPUs or on swap growth; the capacity scenarios use their own `mem_limit_mb`). For anything outside `run.sh` (cargo-mutants, ad-hoc benches) wrap the command: `load-test/monitoring/guard.sh 3072 <command...>`.
+
+**Not covered here**: the k6 HTTP scenarios other than `smoke` and `ask-regular` were never compared before and after the changes.

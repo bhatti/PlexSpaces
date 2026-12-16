@@ -121,7 +121,7 @@ impl ActorBuilder {
             tenant_id,
             namespace,
             service_locator,
-            spawn_spec.config,
+            spawn_spec.config.map(Arc::new),
         );
         let actor = ActorStruct::new(actor_id, self.behavior, mailbox_pair, context);
 

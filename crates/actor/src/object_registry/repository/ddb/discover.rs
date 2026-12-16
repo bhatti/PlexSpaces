@@ -169,6 +169,9 @@ pub(super) fn plan_scan(ctx: &RequestContext, filter: &DiscoverFilter) -> ScanPl
     if let Some(node_id) = &filter.node_id {
         add("node_id = :node_id", ":node_id", string(node_id));
     }
+    if let Some(key) = &filter.grpc_address_key {
+        add("grpc_address_key = :addr_key", ":addr_key", string(key));
+    }
     if let Some(before) = filter.last_heartbeat_before {
         add("last_heartbeat < :hb_before", ":hb_before", number(before));
     }
@@ -253,6 +256,10 @@ pub(super) fn plan_query(tenant_namespace: String, filter: &DiscoverFilter) -> Q
     if let Some(node_id) = &filter.node_id {
         parts.push("node_id = :nid".to_string());
         values.insert(":nid".to_string(), string(node_id));
+    }
+    if let Some(key) = &filter.grpc_address_key {
+        parts.push("grpc_address_key = :addr_key".to_string());
+        values.insert(":addr_key".to_string(), string(key));
     }
     if let Some((condition, health_values)) = health_condition(filter, ":hs") {
         parts.push(condition);

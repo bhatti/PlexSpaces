@@ -242,7 +242,7 @@ proto: proto-buf proto-polyglot
 ## Install buf plugin binaries required for polyglot proto generation.
 ## Must be run once before `make proto-polyglot` (or `make proto`).
 ##
-##   Python:     betterproto[compiler] installed into VENV_PATH (default: ~/venv)
+##   Python:     betterproto[compiler]==2.0.0b7, grpcio-tools and protobuf 6.x installed into VENV_PATH (default: ~/venv)
 ##   TypeScript: ts-proto installed globally via npm
 ##   Go:         protoc-gen-go installed via `go install`
 ##
@@ -257,7 +257,7 @@ proto-install-deps:
 	else \
 		echo "  Using existing venv at $(VENV_PATH)"; \
 	fi
-	@bash -c 'source "$(VENV_PATH)/bin/activate" && pip install -q "betterproto[compiler]>=2.0.0b7" "grpcio-tools>=1.50"'
+	@bash -c 'source "$(VENV_PATH)/bin/activate" && pip install -q "betterproto[compiler]==2.0.0b7" "grpcio-tools>=1.50" "protobuf>=6,<7"'
 	@echo "  ✓ protoc-gen-python_betterproto ready"
 	@echo ""
 	@echo "── TypeScript (ts-proto) ────────────────────────────────────────────"

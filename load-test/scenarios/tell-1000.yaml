@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-echo
 description: Fire-and-forget under 1000 concurrent clients on regular actors
-kind: echo
 op: tell
-actor: regular
 vus: 1000
 duration: 2m
+retired_by: tell-regular

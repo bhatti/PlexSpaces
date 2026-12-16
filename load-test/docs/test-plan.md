@@ -61,6 +61,8 @@ Note: some capabilities (like pg_broadcast via WIT) are in-process-only and do n
 | ProcessGroup | 500 / 1000 / 2000 members | Broadcast 100 messages, verify delivery |
 | ElasticPool | min=10, max=2000 | Concurrent checkout → compute → checkin |
 
+`--scenario process-group`, `--scenario elastic-pool` and `--scenario shard-group` (rust-embedded) run in-process through `actor_bench` (these groups are gRPC-only, no REST route serves them): 500 members and 100 broadcasts with every delivery checked, checkout/checkin on a 10 to 200 worker pool, and 500 shards with 20 rounds of scatter-gather, all-reduce and barrier (every answer and the SUM checked).
+
 ---
 
 ## Test Types Included

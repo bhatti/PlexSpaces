@@ -5009,6 +5009,19 @@ At actor spawn, the task samples `TracingGate::is_enabled()` once and installs e
 
 **Limitation**: the dispatcher is chosen at spawn time. Enabling tracing for a running actor requires restarting it.
 
+### Per-Actor Memory: What an Idle Actor Costs
+
+An idle actor (spawned, empty mailbox) costs about **16.3 KB** (jemalloc, measured by `actor_bench --sections footprint`; see the [load-test README](../load-test/README.md)). The allocator is ~7 % of that. The two Tokio task futures every actor owns (the message loop and the termination watcher) were the largest items, so the design keeps them small:
+
+- **Cold paths are boxed.** A future's size is the maximum over everything it can `.await` across, so a rarely-run branch inlined into the loop enlarges every live actor. The facet-reply, rejection, barrier-ack and ping-reply paths (`process_message.rs`, `message_loop.rs`) and the teardown call in the watcher (`termination_watch.rs`) are `Box::pin`ned: they allocate only when they run. Result: loop task 10.9 to 5.8 KB, watcher task 5.1 to 1.0 KB. The hot dispatch path stays inline, so a plain `tell`/`ask` is unchanged (verified with the `ask-regular` ladder, 3 repetitions, no significant change).
+- **`ActorContext.config` is `Option<Arc<ActorConfig>>`.** The proto is 1.4 KB, almost always unset, and the context is cloned per facet and child; sharing it makes a clone a refcount bump (-1.5 KB per actor).
+- **Not done, on purpose.** Measured savings of the remaining non-structural items (shutdown channel to a oneshot ~0.95 KB, per-actor map entries, lazy metrics, merged instance cells, lazy facet container: each 0.3-0.95 KB) are small against the cost of a second design each, and all of them sit inside the structural redesign the 2 KB goal needs anyway (no task per idle actor). Mailbox capacity allocates nothing up front, so shrinking it saves no bytes.
+
+Regression guard: `actor_bench --assert-bytes-per-actor N` exits non-zero above `N` bytes per actor.
+
+
+Reproduce and compare to the committed baseline: `load-test/README.md`, "Verifying the performance work" (`check_baseline.py`).
+
 ### Atomic Stats (No Mutex)
 
 `RedisOperationStats` and `SqlOperationStats` use `AtomicU64` with `Ordering::Relaxed` for all counters, instead of `Arc<Mutex<Stats>>`. `record_operation` is a single `fetch_add` with no lock acquisition.

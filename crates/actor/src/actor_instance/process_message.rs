@@ -126,7 +126,7 @@ impl MessageLoop {
         let slot = self.begin_message(message);
 
         if crate::parallel::is_barrier_ask(message) {
-            return self.acknowledge_barrier(message, slot, started).await;
+            return Box::pin(self.acknowledge_barrier(message, slot, started)).await;
         }
         let interception = match self.intercept_before(message).await {
             Ok(interception) => interception,
@@ -136,9 +136,15 @@ impl MessageLoop {
                 return Err(MessageFailure::recoverable(error));
             }
         };
+        // The reply paths are boxed: they run rarely, and inline they would enlarge the future of
+        // every idle actor's message loop, which stays allocated for the actor's whole life.
         match interception.dispatch {
-            Dispatch::ShortCircuit(reply) => self.finish_short_circuited(message, reply, slot, started).await,
-            Dispatch::Reject { facet, rejection } => self.finish_rejected(message, &facet, &rejection, slot).await,
+            Dispatch::ShortCircuit(reply) => {
+                Box::pin(self.finish_short_circuited(message, reply, slot, started)).await
+            }
+            Dispatch::Reject { facet, rejection } => {
+                Box::pin(self.finish_rejected(message, &facet, &rejection, slot)).await
+            }
             Dispatch::Call { replacement } => {
                 self.dispatch_to_behavior(message, replacement, interception.facets_attached, slot, started)
                     .await

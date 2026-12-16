@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-echo
 description: Ask with 100k loop iterations of handler work: compute should dominate coordination
-kind: echo
-op: ask
-actor: regular
 vus: 100
 duration: 1m
 work: 100000
+retired_by: compute-vs-coordination

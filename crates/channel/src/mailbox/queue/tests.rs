@@ -314,3 +314,38 @@ async fn writer_sees_none_after_close_and_drain() {
     assert!(q.next_for_persistence().await.is_none());
     assert!(q.is_closed_and_drained());
 }
+
+// Each operand of these predicates is pinned by its own test.
+
+#[test]
+fn intake_is_open_until_closed() {
+    let q = fifo(10, ERROR);
+    assert!(!q.is_intake_closed());
+    q.close_intake();
+    assert!(q.is_intake_closed());
+}
+
+#[test]
+fn an_open_empty_queue_is_not_closed_and_drained() {
+    assert!(!fifo(10, ERROR).is_closed_and_drained());
+}
+
+#[tokio::test]
+async fn drain_waits_for_every_in_flight_message_not_just_an_empty_queue() {
+    let q = Arc::new(fifo(10, ERROR));
+    q.offer(msg("a")).unwrap();
+    q.offer(msg("b")).unwrap();
+    q.next_for_persistence().await.unwrap();
+    q.next_for_persistence().await.unwrap();
+
+    let mut drained = tokio_test::task::spawn({
+        let q = Arc::clone(&q);
+        async move { q.wait_drained().await }
+    });
+    tokio_test::assert_pending!(drained.poll());
+    q.finish_persistence();
+    assert!(!drained.is_woken(), "one message is still mid-persistence");
+    q.finish_persistence();
+    assert!(drained.is_woken());
+    tokio_test::assert_ready!(drained.poll());
+}

@@ -791,6 +791,11 @@ async fn sqlite_discover_reports_live_health() {
 }
 
 #[tokio::test]
+async fn sqlite_address_key_filter_finds_one_address() {
+    conformance::address_key_filter_finds_one_address(&sqlite_repo().await, "t-address").await;
+}
+
+#[tokio::test]
 async fn sqlite_owner_node_id_round_trips() {
     conformance::owner_node_id_round_trips(&sqlite_repo().await, "t-owner").await;
 }
@@ -856,6 +861,7 @@ async fn postgres_cursor_conformance() {
     conformance::sparse_matches_still_fill_a_page(&repo, &format!("sparse-{run}")).await;
     conformance::discover_reports_live_health(&repo, &format!("live-{run}")).await;
     conformance::owner_node_id_round_trips(&repo, &format!("owner-{run}")).await;
+    conformance::address_key_filter_finds_one_address(&repo, &format!("address-{run}")).await;
     conformance::only_live_objects_take_heartbeat_failures(&repo, &format!("failures-{run}")).await;
     conformance::stale_failures_are_recorded_once_per_heartbeat_and_slot(&repo, &format!("stale-{run}"))
         .await;

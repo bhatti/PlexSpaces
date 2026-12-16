@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-bench
+description: ProcessGroup join and broadcast in-process (500 members, 100 broadcasts, delivery verified)
+bench_sections: process-group

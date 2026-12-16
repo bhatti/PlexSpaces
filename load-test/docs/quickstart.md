@@ -49,8 +49,7 @@ bash load-test/k6/run.sh --lang go --scenario ask-regular --start-server --no-au
 
 Output lands in `load-test-data/<run-id>/lang-<name>/` (server log, metrics CSV, snapshots, k6 output) with `report.html` (the dashboard) and `report.md` next to it.
 
-Valid `--lang` values: `rust-embedded`, `rust-wasm`, `go`, `typescript`, `python`. There is no
-`--lang all` and no `--lang rust` shorthand.
+Valid `--lang` values: `rust-embedded`, `rust-wasm`, `go`, `typescript`, `python`.
 
 ---
 
@@ -102,7 +101,7 @@ bash load-test/k6/run.sh \
   --profile --profile-interval 60
 ```
 
-Runs 1000 VUs for the scenario's duration (copy `ask-1000.yaml` and raise `vus` to find the ceiling). Stops if the memory watchdog fires (default 4 GB). Flamegraphs captured every 60s.
+Runs 1000 VUs for the scenario's duration (`ask-1000` is retired but still runnable; copy it and raise `vus` to find the ceiling). Stops if the memory watchdog fires (default 8192 MB). Flamegraphs captured every 60s.
 
 **Open the flamegraph**:
 ```bash
@@ -138,6 +137,19 @@ bash load-test/reports/compare.sh \
 
 `compare.sh` also prints the RSS delta for each language in both runs — the key proof a memory leak is fixed.  
 Exits with code 1 if any regressions found (CI-friendly).
+
+Two single runs differ by noise as well as by your change. To tell them apart, repeat each side:
+
+```bash
+bash load-test/k6/run.sh --lang rust-embedded --scenario ask-regular --start-server --no-auth --repeat 3
+# change the code, then the same command again, and compare the two run directories:
+bash load-test/reports/compare.sh load-test-data/<before> load-test-data/<after> --threshold 5
+```
+
+With 3 or more repetitions on both sides `compare.sh` flags a metric only when Welch's t-test finds
+the difference significant (p < 0.05) and it is beyond the threshold. The report of a repeated run
+shows each metric's median, min, max and IQR, and marks a metric `noisy` when its IQR is above 10 %
+of its median: do not trust a comparison on a noisy metric until the machine is quiet.
 
 ---
 

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Shared by the in-process actor_bench scenarios (no HTTP, no k6).
+kind: bench
+langs: rust-embedded

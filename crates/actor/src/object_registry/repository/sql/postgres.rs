@@ -27,6 +27,7 @@ use super::common::{
 };
 use crate::object_registry::repository::scope::own_tenant_only;
 use crate::object_registry::repository::{
+    grpc_address_key,
     fill_keyset_page, keyset_cursor, KeysetBatch, max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository,
     RepositoryError, RepositoryResult,
 };
@@ -48,13 +49,14 @@ const UPSERT: &str = r#"
         node_id, grpc_address, object_category, health_status,
         last_heartbeat, created_at, updated_at,
         alias, max_heartbeat_failures, heartbeat_failure_count,
-        registration_blob
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16)
+        registration_blob, grpc_address_key
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $17)
     ON CONFLICT(tenant_id, namespace, object_type, object_id) DO UPDATE SET
         object_name = EXCLUDED.object_name,
         version = EXCLUDED.version,
         node_id = EXCLUDED.node_id,
         grpc_address = EXCLUDED.grpc_address,
+        grpc_address_key = EXCLUDED.grpc_address_key,
         object_category = EXCLUDED.object_category,
         health_status = EXCLUDED.health_status,
         last_heartbeat = EXCLUDED.last_heartbeat,
@@ -241,6 +243,9 @@ pub(super) fn filter_clause(ctx: &RequestContext, filter: &DiscoverFilter) -> (S
     if filter.node_id.is_some() {
         add("node_id = ?");
     }
+    if filter.grpc_address_key.is_some() {
+        add("grpc_address_key = ?");
+    }
     if !filter.health_codes().is_empty() {
         add("health_status = ANY(?)");
     }
@@ -282,6 +287,9 @@ fn bind_filter<'q>(
     }
     if let Some(node_id) = &filter.node_id {
         query = query.bind(node_id);
+    }
+    if let Some(key) = &filter.grpc_address_key {
+        query = query.bind(key);
     }
     let health = filter.health_codes();
     if !health.is_empty() {
@@ -372,6 +380,7 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
             .bind(alias_column(registration))
             .bind(max_heartbeat_failures(registration) as i32)
             .bind(&blob)
+            .bind(grpc_address_key(registration))
             .execute(&self.pool)
             .await
             .map_err(|e| put_err(e, &registration.object_id))?;

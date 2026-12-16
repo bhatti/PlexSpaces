@@ -313,7 +313,8 @@ impl MessageLoop {
             return self.handle_exit_signal(&from, &reason).await;
         }
         if message.message_type == PING_MESSAGE_TYPE {
-            self.reply_to_ping(&message).await;
+            // Boxed like the other rare reply paths: inline it would size every idle actor's task.
+            Box::pin(self.reply_to_ping(&message)).await;
             return LoopControl::Continue;
         }
         self.process_and_settle(&message, cancel).await

@@ -28,7 +28,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, warn};
 
 use plexspaces_actor::{
-    DiscoverCursor, DiscoverOptions, ObjectRegistry, RequestContext, RequestContextExt, ServiceLocator,
+    DiscoverOptions, ObjectRegistry, RequestContext, RequestContextExt, ServiceLocator,
 };
 use plexspaces_common::Clock;
 use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
@@ -62,32 +62,27 @@ impl NodeRegistry {
             return Ok(None);
         }
 
-        // Address-based lookup: scan ObjectRegistry to find node by gRPC address
+        // Address-based lookup through the registry's address-key index: reading every node row
+        // made each registration, and so each thin WebSocket connection, cost O(nodes).
+        let target_address_key = canonical_node_address_key(target);
         let registrations = object_registry
             .discover(
                 ctx,
                 DiscoverOptions {
                     object_type: Some(ObjectType::ObjectTypeNode),
+                    grpc_address_key: Some(target_address_key.clone()),
                     limit: plexspaces_common::MAX_PAGE_SIZE,
                     ..Default::default()
                 },
             )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { format!("{}", e).into() })?;
-        let target_address_key = canonical_node_address_key(target);
         // A full row with a thin id is never a match (the caller refuses it); skipping it here
         // lets a genuine row at the same address still be found.
-        for registration in registrations
+        Ok(registrations
             .into_iter()
             .filter(is_system_node_row)
-            .filter(|registration| !Self::is_full_row_with_thin_id(registration))
-        {
-            if canonical_node_address_key(&registration.grpc_address) != target_address_key {
-                continue;
-            }
-            return Ok(Some(registration));
-        }
-        Ok(None)
+            .find(|registration| !Self::is_full_row_with_thin_id(registration)))
     }
 
     pub(super) async fn recent_node_registrations_from_registry(
@@ -139,43 +134,28 @@ impl NodeRegistry {
         owner_node_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let target_key = canonical_node_address_key(&registration.node_address);
-        // Every page is scanned (keyset cursor), so a duplicate past the first page is found and
-        // thin rows cannot crowd the full nodes out of the scan.
-        let mut cursor = DiscoverCursor::First;
-        loop {
-            let page = object_registry
-                .discover(
-                    registry_ctx,
-                    DiscoverOptions {
-                        object_type: Some(ObjectType::ObjectTypeNode),
-                        cursor: Some(cursor),
-                        limit: plexspaces_common::MAX_PAGE_SIZE,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-
-            // A NODE row of a tenant is not a node, so it cannot make a registration a duplicate.
-            for candidate in page.iter().filter(|row| is_system_node_row(row)) {
-                if candidate.object_id == registration.node_id {
-                    continue;
-                }
-                if canonical_node_address_key(&candidate.grpc_address) != target_key {
-                    continue;
-                }
-
-                // Two node ids share one canonical address: keep the existing registration and
-                // silently drop the new one. This handles eventual-consistency races where the
-                // same physical node re-registers under a slightly different address form.
-                return Ok(());
-            }
-
-            match page.last() {
-                Some(last) if page.len() >= plexspaces_common::MAX_PAGE_SIZE => {
-                    cursor = DiscoverCursor::after(last);
-                }
-                _ => break,
-            }
+        // Indexed by address key: scanning every node row made each registration (and so each
+        // thin WebSocket connection) cost O(nodes).
+        let same_address = object_registry
+            .discover(
+                registry_ctx,
+                DiscoverOptions {
+                    object_type: Some(ObjectType::ObjectTypeNode),
+                    grpc_address_key: Some(target_key),
+                    limit: plexspaces_common::MAX_PAGE_SIZE,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // A NODE row of a tenant is not a node, so it cannot make a registration a duplicate.
+        // Two node ids sharing one canonical address: keep the existing registration and silently
+        // drop the new one (handles eventual-consistency races where one physical node
+        // re-registers under a slightly different address form).
+        if same_address
+            .iter()
+            .any(|row| is_system_node_row(row) && row.object_id != registration.node_id)
+        {
+            return Ok(());
         }
 
         let obj_reg = Self::to_object_registration(clock, registration, registry_ctx, owner_node_id);

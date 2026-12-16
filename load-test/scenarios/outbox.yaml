@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-bench
 description: In-process DB-backed outbox versus direct tell
-kind: bench
-langs: rust-embedded
 bench_sections: outbox
 bench_messages: 20000
+retired_by: framework

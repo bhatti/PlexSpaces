@@ -116,7 +116,7 @@ impl ActorFactoryImpl {
             scope.tenant_id().to_string(),
             namespace.clone(),
             self.service_locator.clone(),
-            spawn_spec.config.clone(),
+            spawn_spec.config.clone().map(Arc::new),
         );
         let actor = ActorInstance::new(actor_id.clone(), behavior, mailbox, context);
         Ok(SpecBuild { actor, actor_id, scope, namespace })

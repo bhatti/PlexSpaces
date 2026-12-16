@@ -50,4 +50,6 @@ pub use types::{
     max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, RepositoryError, RepositoryResult,
 };
 #[cfg(any(feature = "sql-backend", feature = "ddb-backend"))]
+pub(crate) use types::grpc_address_key;
+#[cfg(any(feature = "sql-backend", feature = "ddb-backend"))]
 use types::{fill_keyset_page, keyset_cursor, KeysetBatch};

@@ -10,24 +10,44 @@
 //   idempotency  mailbox enqueue/dequeue with deduplication off, on (unique keys) and on
 //                (every message a duplicate)
 //   outbox       tell latency vs outbox enqueue latency and enqueue-to-handled latency
+//   process-group, elastic-pool, shard-group   group primitives (gRPC-only, so measured in-process;
+//                opt-in: not part of the default list)
 //
 // Output: a table on stdout and, with `--out FILE`, the same numbers as JSON (read by
 // load-test/reports/report.py). Every number is measured on this process: latencies with
 // `Instant`, memory from the process RSS (`ps`), CPU from the process CPU time (`ps`).
 
 use async_trait::async_trait;
-use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, ServiceLocator as _};
+use plexspaces_actor::{Actor, ActorContext, ActorRefError, BehaviorError, BehaviorType, ServiceLocator as _};
 use plexspaces_channel::mailbox::{create_idempotency_store, mailbox_config_default, Mailbox};
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::common::v1::{IdempotencyConfig, Message};
+use plexspaces_proto::actor::v1::{
+    AllReduceShardGroupRequest, BarrierShardGroupRequest, CollectiveReduction, CreateShardGroupRequest,
+    DataParallelConfig, ScatterGatherRequest,
+};
+use plexspaces_proto::pool::v1::{ActorConfig as PoolActorConfig, PoolConfig};
 use plexspaces_proto::node::v1::{OutboxRuntimeConfig, ReleaseSpec, RuntimeConfig};
 use plexspaces_sdk::{spawn_with_facets, ActorRef, RequestContext, RequestContextExt};
-use plexspaces_service_traits::ActorId;
+use plexspaces_service_traits::{ActorId, ProcessGroupService};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+#[cfg(all(feature = "jemalloc", feature = "heap-profile"))]
+compile_error!("features `jemalloc` and `heap-profile` are exclusive: build with --no-default-features --features heap-profile");
+
+/// Process-wide allocator, the same as production (see the `jemalloc` feature in Cargo.toml).
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Allocation-site profile (`dhat-heap.json`), written when the profiler drops at the end of main.
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 const TENANT: &str = "bench";
 const NAMESPACE: &str = "bench";
@@ -192,6 +212,8 @@ struct Options {
     max_rss_mb: f64,
     out: Option<String>,
     port: u16,
+    /// Exit non-zero when the marginal bytes per actor at the largest level exceed this.
+    assert_bytes_per_actor: Option<f64>,
 }
 
 fn parse_args() -> Options {
@@ -203,6 +225,7 @@ fn parse_args() -> Options {
         max_rss_mb: 4096.0,
         out: None,
         port: 8095,
+        assert_bytes_per_actor: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -216,6 +239,9 @@ fn parse_args() -> Options {
             "--max-rss-mb" => o.max_rss_mb = value.parse().expect("--max-rss-mb N"),
             "--out" => o.out = Some(value),
             "--port" => o.port = value.parse().expect("--port N"),
+            "--assert-bytes-per-actor" => {
+                o.assert_bytes_per_actor = Some(value.parse().expect("--assert-bytes-per-actor N"))
+            }
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -286,7 +312,7 @@ async fn footprint(node: &Node, sizes: &[usize], max_rss_mb: f64) -> Value {
             break;
         }
     }
-    json!({ "baseline_rss_mb": 0, "levels": rows, "mailbox": mailbox_footprint().await })
+    json!({ "levels": rows, "mailbox": mailbox_footprint().await })
 }
 
 /// Memory of the mailbox alone, apart from the actor around it: RSS growth per idle mailbox
@@ -319,9 +345,19 @@ async fn mailbox_footprint() -> Value {
             "bytes_per_queued_message": queued_bytes })
 }
 
+/// One sender, then `concurrency` senders; a single count when they are the same, so the run
+/// names stay unique.
+fn sender_counts(concurrency: usize) -> Vec<usize> {
+    if concurrency == 1 {
+        vec![1]
+    } else {
+        vec![1, concurrency]
+    }
+}
+
 async fn tell(node: &Node, messages: usize, concurrency: usize) -> Value {
     let mut runs = Vec::new();
-    for senders in [1, concurrency] {
+    for senders in sender_counts(concurrency) {
         let shared = Shared::new();
         let mut actors = Vec::new();
         for i in 0..senders {
@@ -347,7 +383,7 @@ async fn tell(node: &Node, messages: usize, concurrency: usize) -> Value {
                                         local.add(t.elapsed());
                                         break;
                                     }
-                                    Err(e) if format!("{e:?}").contains("MailboxFull") => {
+                                    Err(ActorRefError::MailboxFull { .. }) => {
                                         full += 1;
                                         tokio::task::yield_now().await;
                                     }
@@ -382,9 +418,234 @@ async fn tell(node: &Node, messages: usize, concurrency: usize) -> Value {
     json!({ "runs": runs })
 }
 
+/// Members of the benchmark process group and broadcasts sent to it.
+const GROUP_MEMBERS: usize = 500;
+const GROUP_BROADCASTS: usize = 100;
+
+/// Cost of a process group: join `GROUP_MEMBERS` actors, then publish `GROUP_BROADCASTS`
+/// messages to all of them. Delivery is checked against the handler count, so a publish that
+/// reports success but loses a message fails the run.
+async fn process_group(node: &Node) -> Value {
+    let groups = node.service_locator().process_group_service().await.expect("process group service");
+    let shared = Shared::new();
+    let mut members = Vec::new();
+    for i in 0..GROUP_MEMBERS {
+        members.push(spawn(node, &format!("pg-{i}"), &shared).await);
+    }
+    let group = "bench-group";
+    groups.create_group(&ctx(), group).await.expect("create group");
+    let (_, join_wall, _) = timed(async {
+        for member in &members {
+            groups.join_group(&ctx(), group, &member.id().to_string(), vec![]).await.expect("join");
+        }
+    })
+    .await;
+    shared.expect((GROUP_MEMBERS * GROUP_BROADCASTS) as u64);
+    let mut latency = Samples::default();
+    let (_, wall, cpu) = timed(async {
+        for _ in 0..GROUP_BROADCASTS {
+            let t = Instant::now();
+            let outcome = groups.publish_to_group(&ctx(), group, None, message(vec![0; 16])).await.expect("publish");
+            latency.add(t.elapsed());
+            assert_eq!(outcome.failed, 0, "publish could not reach every member");
+        }
+        shared.all_handled().await;
+    })
+    .await;
+    groups.delete_group(&ctx(), group).await.expect("delete group");
+    let deliveries = GROUP_MEMBERS * GROUP_BROADCASTS;
+    json!({
+        "members": GROUP_MEMBERS, "broadcasts": GROUP_BROADCASTS,
+        "join_per_sec": rate(GROUP_MEMBERS, join_wall),
+        "deliveries_per_sec": rate(deliveries, wall),
+        "cpu_us_per_delivery": cpu * 1e6 / deliveries as f64,
+        "publish_latency": latency.summary(),
+    })
+}
+
+/// Pool bounds and the class workers are created from.
+const POOL_MIN: u32 = 10;
+const POOL_MAX: u32 = 200;
+const POOL_CLASS: &str = "BenchWorker";
+
+/// Cost of an elastic pool under contention: `concurrency` clients each cycle checkout then
+/// checkin, so checkout latency shows queueing once clients outnumber workers, and the pool
+/// scales between `POOL_MIN` and `POOL_MAX`.
+async fn elastic_pool(node: &Node, messages: usize, concurrency: usize) -> Value {
+    let locator = node.service_locator();
+    let shared = Shared::new();
+    locator
+        .get_behavior_registry()
+        .await
+        .expect("behavior registry")
+        .register_simple(&ctx(), NAMESPACE, POOL_CLASS, move || {
+            let shared = shared.clone();
+            async move { Ok(Box::new(BenchActor { shared }) as Box<dyn Actor>) }
+        })
+        .await
+        .expect("register worker class");
+    let pools = locator.get_elastic_pool_service().await.expect("elastic pool service");
+    let config = PoolConfig {
+        name: "bench-pool".to_string(),
+        actor_config: Some(PoolActorConfig { actor_type: POOL_CLASS.to_string(), ..Default::default() }),
+        min_size: POOL_MIN,
+        max_size: POOL_MAX,
+        initial_size: POOL_MIN,
+        ..Default::default()
+    };
+    pools.create_pool(&ctx(), config).await.expect("create pool");
+    let cycles = (messages / 20 / concurrency).max(1);
+    let (parts, wall, cpu) = timed(async {
+        let tasks: Vec<_> = (0..concurrency)
+            .map(|_| {
+                let pools = pools.clone();
+                tokio::spawn(async move {
+                    let mut checkout = Samples::default();
+                    for _ in 0..cycles {
+                        let t = Instant::now();
+                        let handle = pools.checkout(&ctx(), "bench-pool", WAIT).await.expect("checkout");
+                        checkout.add(t.elapsed());
+                        pools
+                            .checkin(&ctx(), "bench-pool", &handle.actor_id, &handle.checkout_id, true)
+                            .await
+                            .expect("checkin");
+                    }
+                    checkout.0
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for task in tasks {
+            all.extend(task.await.expect("client"));
+        }
+        all
+    })
+    .await;
+    let metrics = pools.get_metrics(&ctx(), "bench-pool").await.expect("pool metrics");
+    pools.delete_pool(&ctx(), "bench-pool", true).await.expect("delete pool");
+    let total = cycles * concurrency;
+    let mut latency = Samples(parts);
+    json!({
+        "clients": concurrency, "cycles": total, "pool_min": POOL_MIN, "pool_max": POOL_MAX,
+        "cycles_per_sec": rate(total, wall), "cpu_us_per_cycle": cpu * 1e6 / total as f64,
+        "checkout_latency": latency.summary(), "workers_at_end": metrics.total_actors,
+    })
+}
+
+/// Shard group size and collective rounds per operation.
+const SHARD_COUNT: u32 = 500;
+const SHARD_ROUNDS: usize = 20;
+const SHARD_CLASS: &str = "BenchShard";
+
+/// Cost of the shard-group collectives over `SHARD_COUNT` in-process shards: scatter-gather,
+/// all-reduce (SUM of one number per shard) and barrier, each `SHARD_ROUNDS` times. Every
+/// response is checked for one answer per shard, so a lost shard fails the run.
+async fn shard_group(node: &Node) -> Value {
+    let locator = node.service_locator();
+    let shared = Shared::new();
+    locator
+        .get_behavior_registry()
+        .await
+        .expect("behavior registry")
+        .register_simple(&ctx(), NAMESPACE, SHARD_CLASS, move || {
+            let shared = shared.clone();
+            async move { Ok(Box::new(BenchActor { shared }) as Box<dyn Actor>) }
+        })
+        .await
+        .expect("register shard class");
+    let actors = locator.get_actor_service().await.expect("actor service");
+    let group = "bench-shards".to_string();
+    let (_, create_wall, _) = timed(async {
+        actors
+            .create_shard_group(
+                &ctx(),
+                CreateShardGroupRequest {
+                    config: Some(DataParallelConfig {
+                        group_id: group.clone(),
+                        shard_count: SHARD_COUNT,
+                        ..Default::default()
+                    }),
+                    actor_type: SHARD_CLASS.to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create shard group")
+    })
+    .await;
+    let timeout = Some(plexspaces_proto::prost_types::Duration { seconds: WAIT.as_secs() as i64, nanos: 0 });
+    // A shard echoes its payload, so a JSON number comes back as the number to reduce.
+    let query = || message(b"1".to_vec());
+    let expect_all = |answers: usize, what: &str| assert_eq!(answers, SHARD_COUNT as usize, "{what}: a shard did not answer");
+
+    let mut scatter = Samples::default();
+    let mut reduce = Samples::default();
+    let mut barrier = Samples::default();
+    let (_, wall, cpu) = timed(async {
+        for round in 0..SHARD_ROUNDS {
+            let t = Instant::now();
+            let sg = actors
+                .scatter_gather(
+                    &ctx(),
+                    ScatterGatherRequest { group_id: group.clone(), query: Some(query()), timeout, ..Default::default() },
+                )
+                .await
+                .expect("scatter_gather");
+            scatter.add(t.elapsed());
+            expect_all(sg.shard_responses.len(), "scatter_gather");
+
+            let t = Instant::now();
+            let ar = actors
+                .all_reduce_shard_group(
+                    &ctx(),
+                    AllReduceShardGroupRequest {
+                        group_id: group.clone(),
+                        map_function: Some(query()),
+                        timeout,
+                        reduction: CollectiveReduction::CollectiveReductionSum as i32,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("all_reduce");
+            reduce.add(t.elapsed());
+            expect_all(ar.shard_responses.len(), "all_reduce");
+            let sum: serde_json::Value = serde_json::from_slice(&ar.result.expect("reduced result").payload).expect("json sum");
+            assert_eq!(sum, json!(SHARD_COUNT), "SUM of one per shard");
+
+            let t = Instant::now();
+            let b = actors
+                .barrier_shard_group(
+                    &ctx(),
+                    BarrierShardGroupRequest {
+                        group_id: group.clone(),
+                        barrier_id: "bench".to_string(),
+                        round: round as u64,
+                        timeout,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("barrier");
+            barrier.add(t.elapsed());
+            expect_all(b.arrived_shards as usize, "barrier");
+        }
+    })
+    .await;
+    let operations = SHARD_ROUNDS * 3;
+    json!({
+        "shards": SHARD_COUNT, "rounds": SHARD_ROUNDS,
+        "create_per_sec": rate(SHARD_COUNT as usize, create_wall),
+        "operations_per_sec": rate(operations, wall),
+        "cpu_us_per_shard_answer": cpu * 1e6 / (operations * SHARD_COUNT as usize) as f64,
+        "scatter_gather_latency": scatter.summary(), "all_reduce_latency": reduce.summary(),
+        "barrier_latency": barrier.summary(),
+    })
+}
+
 async fn ask(node: &Node, messages: usize, concurrency: usize) -> Value {
     let mut runs = Vec::new();
-    for askers in [1, concurrency] {
+    for askers in sender_counts(concurrency) {
         let shared = Shared::new();
         let mut actors = Vec::new();
         for i in 0..askers {
@@ -598,6 +859,30 @@ fn print_report(report: &Value) {
             );
         }
     }
+    if let Some(pg) = report.get("process_group") {
+        println!("\nPROCESS GROUP  ({} members, {} broadcasts)", pg["members"], pg["broadcasts"]);
+        println!(
+            "  join {:>9.0}/s   deliver {:>9.0}/s   cpu {:>6.2}µs/delivery   publish {}",
+            pg["join_per_sec"].as_f64().unwrap_or(0.0), pg["deliveries_per_sec"].as_f64().unwrap_or(0.0),
+            pg["cpu_us_per_delivery"].as_f64().unwrap_or(0.0), lat(&pg["publish_latency"]),
+        );
+    }
+    if let Some(sg) = report.get("shard_group") {
+        println!("\nSHARD GROUP  ({} shards, {} rounds of scatter-gather, all-reduce, barrier)", sg["shards"], sg["rounds"]);
+        println!(
+            "  create {:>9.0} shards/s   cpu {:>6.3}µs/shard answer\n  scatter-gather {}\n  all-reduce     {}\n  barrier        {}",
+            sg["create_per_sec"].as_f64().unwrap_or(0.0), sg["cpu_us_per_shard_answer"].as_f64().unwrap_or(0.0),
+            lat(&sg["scatter_gather_latency"]), lat(&sg["all_reduce_latency"]), lat(&sg["barrier_latency"]),
+        );
+    }
+    if let Some(ep) = report.get("elastic_pool") {
+        println!("\nELASTIC POOL  ({} clients, workers {}..{})", ep["clients"], ep["pool_min"], ep["pool_max"]);
+        println!(
+            "  {:>9.0} checkout+checkin/s   cpu {:>6.2}µs/cycle   workers at end {}   checkout {}",
+            ep["cycles_per_sec"].as_f64().unwrap_or(0.0), ep["cpu_us_per_cycle"].as_f64().unwrap_or(0.0),
+            ep["workers_at_end"], lat(&ep["checkout_latency"]),
+        );
+    }
     if let Some(section) = report.get("outbox") {
         println!("\nOUTBOX  (direct tell vs the DB-backed outbox, same actor, same node)");
         for via in ["tell", "outbox"] {
@@ -612,8 +897,29 @@ fn print_report(report: &Value) {
     println!();
 }
 
+/// Starts a node on its own database, so the benchmark never touches the developer's
+/// `~/plexspaces`.
+async fn start_bench_node(port: u16) -> (Node, String) {
+    let db = format!("/tmp/actor-bench-{}.db", ulid::Ulid::new());
+    let node: Node = NodeBuilder::new("bench-node")
+        .with_shared_db_connection_string(db.clone())
+        .with_listen_addr(format!("127.0.0.1:{port}"))
+        .with_clustering_enabled(false)
+        .build_started()
+        .await;
+    node.wait_ready().await.expect("node ready");
+    (node, db)
+}
+
+async fn stop_bench_node(node: Node, db: &str) {
+    let _ = node.shutdown(Duration::from_secs(10)).await;
+    let _ = std::fs::remove_file(db);
+}
+
 #[tokio::main]
 async fn main() {
+    #[cfg(feature = "heap-profile")]
+    let _heap_profiler = dhat::Profiler::new_heap();
     // Framework logs go to stderr at the RUST_LOG level (default: warnings and errors).
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
@@ -626,28 +932,38 @@ async fn main() {
     report.insert("concurrency".into(), json!(options.concurrency));
     report.insert("baseline_rss_mb".into(), json!(rss_bytes() as f64 / 1_048_576.0));
 
-    if wants("footprint") || wants("tell") || wants("ask") {
-        // Its own database, so the benchmark never touches the developer's ~/plexspaces.
-        let db = format!("/tmp/actor-bench-{}.db", ulid::Ulid::new());
-        let node: Node = NodeBuilder::new("bench-node")
-            .with_shared_db_connection_string(db.clone())
-            .with_listen_addr(format!("127.0.0.1:{}", options.port))
-            .with_clustering_enabled(false)
-            .build_started()
-            .await;
-        node.wait_ready().await.expect("node ready");
+    // Footprint runs on a node of its own: tell and ask grow and recycle the allocator, which
+    // would distort bytes per actor if they shared one.
+    if wants("footprint") {
+        let (node, db) = start_bench_node(options.port).await;
         report.insert("node_idle_rss_mb".into(), json!(rss_bytes() as f64 / 1_048_576.0));
+        report.insert("footprint".into(), footprint(&node, &options.actors, options.max_rss_mb).await);
+        stop_bench_node(node, &db).await;
+    }
+    if wants("process-group") {
+        let (node, db) = start_bench_node(options.port).await;
+        report.insert("process_group".into(), process_group(&node).await);
+        stop_bench_node(node, &db).await;
+    }
+    if wants("shard-group") {
+        let (node, db) = start_bench_node(options.port).await;
+        report.insert("shard_group".into(), shard_group(&node).await);
+        stop_bench_node(node, &db).await;
+    }
+    if wants("elastic-pool") {
+        let (node, db) = start_bench_node(options.port).await;
+        report.insert("elastic_pool".into(), elastic_pool(&node, options.messages, options.concurrency).await);
+        stop_bench_node(node, &db).await;
+    }
+    if wants("tell") || wants("ask") {
+        let (node, db) = start_bench_node(options.port).await;
         if wants("tell") {
             report.insert("tell".into(), tell(&node, options.messages, options.concurrency).await);
         }
         if wants("ask") {
             report.insert("ask".into(), ask(&node, options.messages, options.concurrency).await);
         }
-        if wants("footprint") {
-            report.insert("footprint".into(), footprint(&node, &options.actors, options.max_rss_mb).await);
-        }
-        let _ = node.shutdown(Duration::from_secs(10)).await;
-        let _ = std::fs::remove_file(&db);
+        stop_bench_node(node, &db).await;
     }
     if wants("idempotency") {
         report.insert("idempotency".into(), idempotency(options.messages).await);
@@ -661,5 +977,16 @@ async fn main() {
     if let Some(path) = options.out {
         std::fs::write(&path, serde_json::to_string_pretty(&report).expect("json")).expect("write --out");
         println!("JSON: {path}");
+    }
+    if let Some(limit) = options.assert_bytes_per_actor {
+        let measured = report["footprint"]["levels"]
+            .as_array()
+            .and_then(|levels| levels.last())
+            .and_then(|level| level["bytes_per_actor"].as_f64())
+            .expect("--assert-bytes-per-actor needs the footprint section to reach a level");
+        if measured > limit {
+            eprintln!("FAIL: {measured:.0} bytes per actor exceeds the limit of {limit:.0}");
+            std::process::exit(1);
+        }
     }
 }

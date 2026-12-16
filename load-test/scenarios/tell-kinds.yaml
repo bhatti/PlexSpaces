@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-echo
 description: Same tell load on regular, durable and durable-mailbox actors, compared side by side
-kind: echo
 op: tell
 actor: regular,durable,durable-mailbox
-vus: 1,10,50,100,200,500,1000
-duration: 15s
 langs: rust-embedded

@@ -1,6 +1,3 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-bench
 description: In-process framework cost without HTTP: bytes per actor, tell, ask, idempotency, outbox
-kind: bench
-langs: rust-embedded
-bench_sections: footprint,tell,ask,idempotency,outbox
-bench_messages: 200000

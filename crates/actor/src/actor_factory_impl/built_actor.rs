@@ -167,7 +167,7 @@ impl ActorFactoryImpl {
             ),
             actor_type,
             labels,
-            config,
+            config: config.as_deref().cloned(),
         };
         Ok((actor, info))
     }

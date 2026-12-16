@@ -225,9 +225,9 @@ impl ActorRegistry {
                     "Actor task ended; tearing down"
                 );
             }
-            registry
-                .teardown_actor(&scope, &actor_id, instance.as_ref(), reason.clone())
-                .await;
+            // Boxed: teardown runs once, but inline it would size the watcher future that every
+            // live actor holds until it dies.
+            Box::pin(registry.teardown_actor(&scope, &actor_id, instance.as_ref(), reason.clone())).await;
             registry.disarm_watcher(&key, &slot);
             // The requester of a stop announces its own lifecycle events.
             if requested.is_none() {

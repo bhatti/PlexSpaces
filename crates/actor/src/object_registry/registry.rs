@@ -346,6 +346,7 @@ impl ObjectRegistryImpl {
                 object_type: opts.object_type,
                 object_category: opts.object_category,
                 node_id: opts.node_id,
+                grpc_address_key: opts.grpc_address_key,
                 namespaces: opts.namespaces,
                 health_status: opts.health_status,
                 health_statuses: opts.health_statuses,

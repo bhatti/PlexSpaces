@@ -4,13 +4,19 @@
 Usage: python3 -I report.py <run-dir>      writes <run-dir>/report.html (the dashboard), report.md and
                                            report.txt (the same numbers as text)
 
+A run made with `run.sh --repeat N` holds `rep-1 .. rep-N`, each a run directory of its own (run
+this script on each for its detailed report); on the parent it writes the spread of every metric
+across the repetitions instead (median, min, max, IQR, `noisy`).
+
 Reads what `run.sh` left in the run directory: `scenario.json` (what was run),
 `lang-*/<label>.result.json` (one per k6 echo run: latency percentiles in microseconds, split
 into compute and coordination), `metrics.csv` (RSS and CPU of the servers, per language directory or in the run directory),
 `bench.txt` (in-process framework benchmark) and the capacity logs.
 """
+import math
 import csv
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -236,8 +242,11 @@ def whole_run_resource_section(run_dir):
         return ""
     rss = [s[1] for s in samples]
     cpu = [s[2] for s in samples]
+    # In-process runs (actor_bench) have no monitored server: all-zero samples mean "not measured".
+    rss_cell = (f"{min(rss):.0f} / {max(rss):.0f} / {max(rss) - min(rss):.0f} MB"
+                if max(rss) > 0 else "n/a (in-process run; see the bench report)")
     rows = [
-        ["server RSS (min / max / growth)", f"{min(rss):.0f} / {max(rss):.0f} / {max(rss) - min(rss):.0f} MB"],
+        ["server RSS (min / max / growth)", rss_cell],
         ["CPU (mean / peak)", f"{sum(cpu) / len(cpu):.0f}% / {max(cpu):.0f}%"],
     ]
     return "## Resource footprint\n\nWhole run, server process only.\n\n" + table(["measure", "value"], rows)
@@ -278,7 +287,6 @@ def nice_max(value):
     """The next round number at or above value, for an axis end."""
     if value <= 0:
         return 1.0
-    import math
     mag = 10 ** math.floor(math.log10(value))
     for step in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10):
         if step * mag >= value:
@@ -296,7 +304,6 @@ def fmt_axis(v):
 
 def line_chart(title, series, xlabel, ylabel, logx=False, hline=None, bands=None, width=560, height=280):
     """series: {name: [(x, y), ...]}; hline: (y, label); bands: [(x0, x1, label)] shaded spans."""
-    import math
     pts = [p for ps in series.values() for p in ps]
     if not pts:
         return ""
@@ -1011,7 +1018,42 @@ def dashboard(run_dir, scenario, all_results):
             f'<span>{esc(scenario["description"])}</span><span>{esc(params)}</span></header><main>{body}</main></div></html>')
 
 
+def load_stats():
+    """stats.py next to this file, loaded by path because `python3 -I` leaves out the script's directory."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.py")
+    spec = importlib.util.spec_from_file_location("stats", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def replicate_main(run_dir, stats):
+    """The report of a repeated run: its scenario and the spread of every metric across repetitions."""
+    scenario = load_json(os.path.join(run_dir, "scenario.json"))
+    table_md = stats.replicate_table(run_dir)
+    params = ", ".join(f"{k}={v}" for k, v in scenario["params"].items() if v != "")
+    title = f"# {scenario['scenario']} on {scenario['lang']} ({os.path.basename(run_dir.rstrip('/'))})"
+    reps = ", ".join(os.path.basename(d) for d in stats.rep_dirs(run_dir))
+    parts = [title, scenario["description"], f"Parameters: {params}",
+             f"Repetitions (each has its own report.html): {reps}",
+             table_md or "No repetition produced a comparable result.", bench_section(run_dir)]
+    text = "\n\n".join(p for p in parts if p) + "\n"
+    for name in ("report.md", "report.txt"):
+        with open(os.path.join(run_dir, name), "w") as f:
+            f.write(text)
+    page = (f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{esc(scenario["scenario"])} · repeated</title>'
+            f'<style>{CSS}</style><div class="page"><header><b>{esc(scenario["scenario"])}</b>'
+            f'<span>{esc(scenario["lang"])}</span><span>{esc(scenario["description"])}</span></header>'
+            f'<main><div class="grid">{card("Repetitions", "<pre>" + esc(table_md) + "</pre>", wide=True)}</div></main></div></html>')
+    with open(os.path.join(run_dir, "report.html"), "w") as f:
+        f.write(page)
+    print(text)
+
+
 def main(run_dir):
+    stats = load_stats()
+    if stats.rep_dirs(run_dir):
+        return replicate_main(run_dir, stats)
     scenario = load_json(os.path.join(run_dir, "scenario.json"))
     every = echo_results(run_dir, scenario)
     results = [r for r in every if not r.get("calibration")]
@@ -1032,6 +1074,7 @@ def main(run_dir):
     print(text)
 
 
-if len(sys.argv) != 2:
-    sys.exit("usage: report.py <run-dir>")
-main(sys.argv[1])
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: report.py <run-dir>")
+    main(sys.argv[1])

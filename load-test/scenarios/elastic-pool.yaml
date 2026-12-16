@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-bench
+description: ElasticPool checkout and checkin under contention in-process (workers 10..200)
+bench_sections: elastic-pool

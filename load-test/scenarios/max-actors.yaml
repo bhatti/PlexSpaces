@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-capacity
 description: Eager and virtual actors spawned by k6 until the memory limit (WASM languages: a small sanity check)
 kind: max-actors
 actor: regular,virtual
-mem_limit_mb: 2048
+retired_by: actor-capacity

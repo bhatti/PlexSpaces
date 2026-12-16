@@ -19,7 +19,7 @@
 //! Item layout and key construction for the DynamoDB object-registry table.
 
 use crate::object_registry::repository::{
-    max_heartbeat_failures, DiscoverFilter, RepositoryError, RepositoryResult,
+    grpc_address_key, max_heartbeat_failures, DiscoverFilter, RepositoryError, RepositoryResult,
 };
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -233,6 +233,7 @@ fn state_attributes(registration: &ObjectRegistration, now: i64) -> Item {
         .map_or(now, |t| t.seconds);
     Item::from([
         ("grpc_address".to_string(), string(&registration.grpc_address)),
+        ("grpc_address_key".to_string(), string(&grpc_address_key(registration))),
         ("health_status".to_string(), number(registration.health_status)),
         ("last_heartbeat".to_string(), number(last_heartbeat)),
         (

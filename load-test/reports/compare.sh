@@ -7,6 +7,11 @@
 #   Run args can be full paths or bare run IDs (e.g. 20260731-143845).
 #
 # Default threshold: 10% (flag as regression if metric got >10% worse).
+#
+# Runs made with `run.sh --repeat N` (N >= 3 on both sides) are compared per metric with Welch's
+# t-test: a metric is a regression only when the difference is significant (p < 0.05) and larger
+# than the threshold. Single runs are compared on the threshold alone and reported as
+# low-confidence, because one measurement of each cannot separate a change from noise.
 
 set -euo pipefail
 
@@ -31,6 +36,21 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
+
+_reps() { find "$1" -mindepth 1 -maxdepth 1 -type d -name 'rep-*' | wc -l | tr -d ' '; }
+if [ "$(_reps "$DIR_A")" -gt 0 ] || [ "$(_reps "$DIR_B")" -gt 0 ]; then
+  echo ""
+  _replicated="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/stats.py" compare "$DIR_A" "$DIR_B" "$THRESHOLD")" || exit 1
+  echo "$_replicated" | grep -v '^REGRESSIONS'
+  regressions="$(echo "$_replicated" | awk '/^REGRESSIONS/{print $2}')"
+  echo ""
+  if [ "$regressions" -gt 0 ]; then
+    echo "  ⚠  $regressions significant regression(s) at ${THRESHOLD}% — review before merging."
+    exit 1
+  fi
+  echo "  ✓  No significant regression at ${THRESHOLD}%."
+  exit 0
+fi
 
 RUN_A="$(basename "${DIR_A%/}")"
 RUN_B="$(basename "${DIR_B%/}")"
@@ -98,7 +118,7 @@ echo "╔═══════════════════════�
 printf "║  Load Test Comparison                                                                         ║\n"
 printf "║  A (before): %-79s║\n" "$RUN_A"
 printf "║  B (after):  %-79s║\n" "$RUN_B"
-printf "║  Threshold:  %d%%   (⚠ regression / ✓ improvement)%-38s║\n" "$THRESHOLD" ""
+printf "║  Threshold:  %s%%   (⚠ regression / ✓ improvement)%-38s║\n" "$THRESHOLD" ""
 echo "╠═══════════════════════════════════════════════════════════════════════════════════════════════╣"
 printf "║  %-18s %-30s %10s %10s %9s %9s  %-18s║\n" \
   "Language" "Scenario" "A p95ms" "B p95ms" "A RPS" "B RPS" "Status"
@@ -171,36 +191,7 @@ done
 # ── Echo scenarios: <label>.result.json written by echo_http.js ─────────────
 echo ""
 echo "  Echo runs (k6 result files): throughput and latency per run"
-printf "  %-44s %-22s %-22s %-22s\n" "run" "req/s (A → B)" "p50 (A → B)" "p99 (A → B)"
-_echo_out="$(python3 -I - "$DIR_A" "$DIR_B" "$THRESHOLD" <<'PY'
-import glob, json, os, sys
-a_dir, b_dir, threshold = sys.argv[1], sys.argv[2], float(sys.argv[3])
-def load(d):
-    out = {}
-    for path in glob.glob(os.path.join(d, "lang-*", "*.result.json")):
-        r = json.load(open(path))
-        if r.get("latency_us") and not r.get("calibration"):
-            out[os.path.basename(path)[:-len(".result.json")]] = r
-    return out
-a, b = load(a_dir), load(b_dir)
-def us(v):
-    return f"{v:.0f}µs" if v < 1000 else f"{v / 1000:.2f}ms"
-regressions = 0
-for label in sorted(set(a) & set(b)):
-    ra, rb = a[label], b[label]
-    rate = lambda r: r["rps"] * (1 - r.get("rejected_rate", 0))
-    worse = []
-    if rate(rb) < rate(ra) * (1 - threshold / 100): worse.append("req/s")
-    if rb["latency_us"]["p50"] > ra["latency_us"]["p50"] * (1 + threshold / 100): worse.append("p50")
-    if rb["latency_us"]["p99"] > ra["latency_us"]["p99"] * (1 + threshold / 100): worse.append("p99")
-    regressions += bool(worse)
-    mark = "  ⚠ " + ",".join(worse) if worse else ""
-    print(f"  {label[-44:]:44} {rate(ra):>9,.0f} → {rate(rb):<9,.0f}  {us(ra['latency_us']['p50']):>8} → {us(rb['latency_us']['p50']):<8}  {us(ra['latency_us']['p99']):>8} → {us(rb['latency_us']['p99']):<8}{mark}")
-if not set(a) & set(b):
-    print("  (no echo run with the same label in both runs)")
-print(f"REGRESSIONS {regressions}")
-PY
-)"
+_echo_out="$(python3 -I "$(dirname "$0")/stats.py" single "$DIR_A" "$DIR_B" "$THRESHOLD")"
 echo "$_echo_out" | grep -v '^REGRESSIONS'
 regressions=$(( regressions + $(echo "$_echo_out" | awk '/^REGRESSIONS/{print $2}') ))
 
@@ -210,5 +201,6 @@ if [ "$regressions" -gt 0 ]; then
   exit 1
 else
   echo "  ✓  No regressions at ${THRESHOLD}% threshold."
-  exit 0
 fi
+echo "  low-confidence: one run each, no significance test (run.sh --repeat 3 on both sides)."
+exit 0

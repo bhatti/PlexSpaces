@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 # shellcheck source=/dev/null
-source "${SCRIPT_DIR}/../test-common.sh"
+source "$SCRIPT_DIR/../../../test-common.sh"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 WASM_FILE="$SCRIPT_DIR/web_crawl_actor.wasm"

@@ -122,26 +122,8 @@ impl ApplicationManagerImpl {
             return Err(already_registered(&name));
         }
 
-        if let Some(wasm_app) = app.as_any().downcast_ref::<WasmApplication>() {
-            wasm_app.set_tenant_namespace(tenant_id, name.clone()).await?;
-        } else if let Some(spec_app) = app.as_any().downcast_ref::<SpecApplication>() {
-            // Stamps the verified tenant into a spec that names none and refuses a spec that
-            // names another tenant (see `SpecApplication::bind_tenant`)
-            spec_app.bind_tenant(&tenant_id)?;
-        }
-        if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(
-                application_id = %name,
-                application_type = if app.as_any().is::<WasmApplication>() {
-                    "wasm"
-                } else if app.as_any().is::<SpecApplication>() {
-                    "native"
-                } else {
-                    "unknown"
-                },
-                "Registering application"
-            );
-        }
+        app.bind_registration(&tenant_id, &name).await?;
+        tracing::trace!(application_id = %name, "Registering application");
         Ok(Prepared {
             key,
             version: app.version().to_string(),

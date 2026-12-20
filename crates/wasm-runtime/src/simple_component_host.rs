@@ -33,7 +33,7 @@
 //! See: archived_docs/python-wasm-component-guide.md for details
 
 #[cfg(feature = "component-model")]
-use crate::channel_metrics::{self, ChannelOperation, ChannelOutcome, ACK_UNSUPPORTED, SUBSCRIBE_UNSUPPORTED};
+use crate::channel_metrics::{self, ChannelOperation, ChannelOutcome, ACK_UNSUPPORTED};
 use crate::HostFunctions;
 use plexspaces_actor::{
     ActorId, LockManager, RequestContext, RequestContextExt, TupleSpaceProvider,
@@ -64,7 +64,8 @@ use std::sync::Arc;
 wasmtime::component::bindgen!({
     world: "actor-world",
     path: "../../wit/plexspaces-actor",
-    async: true,
+    imports: { default: async },
+    exports: { default: async },
 });
 
 // Note: The bindgen macro generates types directly in this module:
@@ -113,6 +114,8 @@ pub struct SimpleHostImpl {
     pub blob_service: Option<Arc<dyn BlobServiceTrait>>,
     /// Retry policy for outbox dispatch
     pub outbox_retry_policy: plexspaces_proto::common::v1::RetryPolicy,
+    /// Topic subscriptions of the actor; dropped with the instance
+    subscriptions: crate::channel_subscriptions::ChannelSubscriptions,
 }
 
 #[cfg(feature = "component-model")]
@@ -125,6 +128,7 @@ impl SimpleHostImpl {
         let lock_manager = host_functions.lock_manager().cloned();
         let blob_service = host_functions.blob_service().cloned();
         let tenant_id = host_functions.tenant_id.clone();
+        let subscriptions = crate::channel_subscriptions::ChannelSubscriptions::new(actor_id.clone());
         Self {
             actor_id,
             tenant_id,
@@ -133,6 +137,7 @@ impl SimpleHostImpl {
             lock_manager,
             blob_service,
             outbox_retry_policy: plexspaces_common::retry::default_retry_policy(),
+            subscriptions,
         }
     }
 
@@ -144,6 +149,7 @@ impl SimpleHostImpl {
         blob_service: Option<Arc<dyn BlobServiceTrait>>,
     ) -> Self {
         let tenant_id = host_functions.tenant_id.clone();
+        let subscriptions = crate::channel_subscriptions::ChannelSubscriptions::new(actor_id.clone());
         Self {
             actor_id,
             tenant_id,
@@ -152,6 +158,7 @@ impl SimpleHostImpl {
             lock_manager,
             blob_service,
             outbox_retry_policy: plexspaces_common::retry::default_retry_policy(),
+            subscriptions,
         }
     }
 
@@ -237,7 +244,6 @@ impl SimpleHostImpl {
 
 /// Logging and time — host-logging interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_logging::Host for SimpleHostImpl {
     /// Log a message
     async fn log(&mut self, level: String, message: String) {
@@ -273,7 +279,6 @@ impl plexspaces::actor::host_logging::Host for SimpleHostImpl {
 
 /// Actor messaging, lifecycle, linking, timers, process groups — host-actor interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
     /// Send a message to another actor (fire-and-forget at the WIT boundary).
     async fn send(&mut self, to: String, msg_type: String, payload: Vec<u8>) -> Result<(), String> {
@@ -323,7 +328,7 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
                     error = %e,
                     "actor-world send failed"
                 );
-                Err(e)
+                Err(e.message)
             }
         }
     }
@@ -697,7 +702,6 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
 
 /// Key-value storage and durable alarms — host-kv interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
     /// Key-value get (string-only). Returns value or empty if not found.
     /// WIT: actor-world host.kv-get(key) -> string. Context uses the deploy-time tenant and the shared application namespace.
@@ -897,7 +901,6 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
 
 /// TupleSpace — host-ts interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_ts::Host for SimpleHostImpl {
     /// TupleSpace write using protobuf `WriteRequest` bytes.
     async fn ts_write(&mut self, tuple_data: Vec<u8>) -> Result<(), String> {
@@ -1004,7 +1007,6 @@ impl plexspaces::actor::host_ts::Host for SimpleHostImpl {
 
 /// Distributed locks — host-locks interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_locks::Host for SimpleHostImpl {
     // ========================================================================
     // Distributed Lock Operations
@@ -1166,7 +1168,6 @@ impl plexspaces::actor::host_locks::Host for SimpleHostImpl {
 
 /// Blob storage — host-blob interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
     // ========================================================================
     // Blob Storage Operations
@@ -1361,7 +1362,6 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
 
 /// Elastic pool — host-pool interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
     // ========================================================================
     // Elastic pool (checkout/checkin)
@@ -1450,7 +1450,6 @@ impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
 
 /// Shard groups and ML collectives — host-shard interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
     async fn create_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
         let req = Self::decode_proto::<CreateShardGroupRequest>(
@@ -1605,7 +1604,6 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
 
 /// Outbound HTTP — host-http interface
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_http::Host for SimpleHostImpl {
     /// Execute outbound HTTP request via named service link.
     /// Delegates to HostFunctions::http_fetch which refuses links the application did not
@@ -1642,7 +1640,6 @@ impl plexspaces::actor::host_http::Host for SimpleHostImpl {
 /// code's (deploy-time tenant, application namespace) and the actor is this instance's own, so
 /// a guest never names whose log it reads.
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
     async fn journal_append(&mut self, event_type: String, data: Vec<u8>) -> Result<u64, String> {
         let replaying = self.replaying();
@@ -1725,7 +1722,6 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
 /// `component_host.rs`. This keeps `actor-world` (Go/TinyGo/Python) on equal footing
 /// with native-actor components for channel operations.
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::channels::Host for SimpleHostImpl {
     // The WIT `ctx` string is ignored: the tenant and namespace of every channel call come from
     // the actor's `HostFunctions` (injected at deploy time), never from the guest.
@@ -1833,19 +1829,29 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
     async fn channel_subscribe(
         &mut self,
         _ctx: String,
-        _channel_name: String,
-        _filter: String,
+        channel_name: String,
+        filter: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
-        channel_metrics::record(&self.host_functions, ChannelOperation::Subscribe, ChannelOutcome::Unsupported);
-        Err(format!("not-supported: {SUBSCRIBE_UNSUPPORTED}"))
+        let result = self
+            .subscriptions
+            .subscribe(&self.host_functions, &channel_name, &filter)
+            .await;
+        channel_metrics::record_result(&self.host_functions, ChannelOperation::Subscribe, &result);
+        result.map_err(|e| format!("{}: {}", crate::component_host::channel_error_code(e.code), e.message))
     }
 
     async fn channel_unsubscribe(
         &mut self,
-        _subscription_id: String,
+        subscription_id: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        channel_metrics::record(&self.host_functions, ChannelOperation::Unsubscribe, ChannelOutcome::Unsupported);
-        Err(format!("not-supported: {SUBSCRIBE_UNSUPPORTED}"))
+        let ended = self.subscriptions.unsubscribe(&subscription_id);
+        let outcome = if ended { ChannelOutcome::Success } else { ChannelOutcome::Error };
+        channel_metrics::record(&self.host_functions, ChannelOperation::Unsubscribe, outcome);
+        if ended {
+            Ok(())
+        } else {
+            Err(format!("not-found: unknown subscription '{subscription_id}'"))
+        }
     }
 
     async fn channel_create(
@@ -1875,7 +1881,6 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
     }
 }
 
-#[async_trait::async_trait]
 impl plexspaces::actor::outbox::Host for SimpleHostImpl {
     async fn outbox_dispatch(
         &mut self,
@@ -1915,7 +1920,6 @@ impl plexspaces::actor::outbox::Host for SimpleHostImpl {
 
 /// Background tasks — host-tasks interface. The scope is the calling actor's own.
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::host_tasks::Host for SimpleHostImpl {
     async fn task_submit(
         &mut self,
@@ -1982,6 +1986,7 @@ pub fn is_simple_actor_component(component: &wasmtime::component::Component) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GuestSendError;
     use crate::simple_component_host::plexspaces::actor::host_http::Host as HostHttpTrait;
     use crate::simple_component_host::plexspaces::actor::host_shard::Host as HostShardTrait;
     use async_trait::async_trait;
@@ -2019,7 +2024,7 @@ mod tests {
             _to: &str,
             _message_type: &str,
             _message: &[u8],
-        ) -> Result<(), String> {
+        ) -> Result<(), GuestSendError> {
             Ok(())
         }
 
@@ -2030,7 +2035,7 @@ mod tests {
             _message_type: &str,
             _payload: Vec<u8>,
             _timeout_ms: u64,
-        ) -> Result<Vec<u8>, String> {
+        ) -> Result<Vec<u8>, GuestSendError> {
             Ok(Vec::new())
         }
 
@@ -2814,7 +2819,7 @@ mod tests {
 
     #[cfg(feature = "component-model")]
     #[tokio::test]
-    async fn test_actor_world_channel_ack_nack_and_subscribe_are_refused() {
+    async fn test_actor_world_channel_ack_nack_are_refused_and_subscribe_needs_a_sender() {
         use plexspaces::actor::channels::Host;
 
         let service = Arc::new(plexspaces_channel::ChannelServiceImpl::new());
@@ -2846,10 +2851,11 @@ mod tests {
         for refused in [
             host.channel_ack(String::new(), "jobs".to_string(), message.id.clone()).await,
             host.channel_nack(String::new(), "jobs".to_string(), message.id, true).await,
-            host.channel_unsubscribe("any".to_string()).await,
         ] {
             assert!(refused.unwrap_err().starts_with("not-supported"));
         }
+        assert!(host.channel_unsubscribe("any".to_string()).await.unwrap_err().starts_with("not-found"));
+        // Delivery goes through the node's message sender, which this host has none of.
         let subscribe = host
             .channel_subscribe(String::new(), "events".to_string(), String::new())
             .await;
@@ -3063,11 +3069,11 @@ mod tests {
 
     #[async_trait]
     impl crate::GuestMessageSender for SenderRecorder {
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
             Ok(())
         }
 
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, String> {
+        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
             Ok(Vec::new())
         }
 

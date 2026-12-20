@@ -101,9 +101,6 @@ impl Application for TestApp {
         HealthStatus::HealthStatusHealthy
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// An application of the release: its behaviour and its own limit in seconds (`None` = unset).
@@ -502,9 +499,6 @@ impl Application for ProbeApp {
         HealthStatus::HealthStatusHealthy
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// What an application sees of the node when its stop begins, after `shutdown` ran.
@@ -929,9 +923,6 @@ impl Application for OwnerProbe {
         HealthStatus::HealthStatusHealthy
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// Saves a workflow whose only step waits an hour and starts an execution of it through `runner`

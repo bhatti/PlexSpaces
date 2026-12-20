@@ -35,7 +35,7 @@ dashmap = "5"
 
 # Blob service dependencies
 bytes = { workspace = true }
-object_store = { version = "0.10", features = ["aws", "gcp", "azure"] }
+object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
 sha2 = "0.10"
 regex = "1.10"
 hex = "0.4"
@@ -67,7 +67,7 @@ sqlx = { workspace = true }
 
 # OIDC/OAuth
 reqwest = { workspace = true }
-jsonwebtoken = "9.3"
+jsonwebtoken = { workspace = true }
 urlencoding = "2.1"
 
 # Utilities
@@ -95,7 +95,7 @@ tokio-test = "0.4"
 tokio = { workspace = true, features = ["process"] }  # harness awaits a node_runner child's exit
 plexspaces-grpc-middleware = { path = "../grpc-middleware" }
 plexspaces-scheduler = { path = "../scheduler" }
-jsonwebtoken = "9.0"
+jsonwebtoken = { workspace = true }
 tempfile = "3.8"
 serial_test = "3.0"  # env-var tests run `#[serial]` with a scoped EnvGuard
 metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }  # Metric label assertions
@@ -109,7 +109,6 @@ ulid = { workspace = true }
 default = ["sqlite-backend"]
 sqlite-backend = []
 firecracker = ["plexspaces-firecracker"]
-wasm-runtime = []
 postgres-backend = []
 redis-backend = ["plexspaces-keyvalue/redis-backend", "plexspaces-tuplespace/redis-backend"]
 ddb-backend = ["plexspaces-keyvalue/ddb-backend", "plexspaces-tuplespace/ddb-backend", "plexspaces-workflow/ddb-backend"]

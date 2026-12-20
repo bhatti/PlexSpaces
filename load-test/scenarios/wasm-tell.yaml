@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+extends: base-echo
+description: Tell (fire-and-forget) on one actor at 1, 10 and 100 VUs; the same scenario on every language for the embedded-versus-WASM comparison
+op: tell
+vus: 1,10,100
+duration: 20s

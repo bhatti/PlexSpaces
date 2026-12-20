@@ -150,15 +150,11 @@ async fn a_spec_without_a_tenant_is_stamped_with_the_registering_tenant() {
     let app = native_app("stamped-app", "");
     assert_eq!(app.tenant_id(), "", "nothing is bound before registration");
 
-    manager.register(&app_ctx("stamped-app"), app).await.unwrap();
+    // The step of `register` that binds the application, on an instance we keep a handle to.
+    manager.prepare_registration(&app_ctx("stamped-app"), app.as_ref()).await.unwrap();
 
-    // Read back through the manager's own table: the instance holds the bound application
-    let guard = manager.applications.read().await;
-    let instance = guard.values().next().expect("registered");
-    let app = instance.app.lock().await;
-    let native = app.as_any().downcast_ref::<SpecApplication>().unwrap();
-    assert_eq!(native.tenant_id(), TENANT);
-    assert_eq!(native.spec().tenant_id, "", "the spec itself is not rewritten");
+    assert_eq!(app.tenant_id(), TENANT, "the registering tenant is bound");
+    assert_eq!(app.spec().tenant_id, "", "the spec itself is not rewritten");
 }
 
 #[tokio::test]
@@ -409,9 +405,6 @@ impl crate::Application for CleanupApplication {
             return Err(ApplicationError::Other("cleanup failed".to_string()));
         }
         Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 

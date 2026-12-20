@@ -35,7 +35,7 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 
-source "$PROJECT_ROOT/examples/rust/apps/test-common.sh"
+source "$PROJECT_ROOT/examples/test-common.sh"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'

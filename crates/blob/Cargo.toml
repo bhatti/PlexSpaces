@@ -24,7 +24,7 @@ which = "6"
 reqwest = { version = "0.12", features = ["json"] }
 
 # Object store for S3-compatible backends
-object_store = { version = "0.10", features = ["aws", "gcp", "azure"] }
+object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
 
 # AWS SDK for presigned URLs and DDB metadata (optional)
 aws-sdk-s3 = { version = "1.0", optional = true }

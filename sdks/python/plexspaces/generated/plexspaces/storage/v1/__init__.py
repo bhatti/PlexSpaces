@@ -198,6 +198,28 @@ class BlobConfig(betterproto.Message):
     azure_account_key: str = betterproto.string_field(11)
     """Azure-specific: Account key"""
 
+    expiry_sweep_interval_seconds: int = betterproto.uint32_field(12)
+    """
+    Seconds between sweeps that reclaim expired blobs; 0 selects the default (3600).
+     Reads and listings hide an expired blob immediately, so this only bounds how long its
+     bytes and metadata row remain.
+    """
+
+    expiry_sweep_batch_size: int = betterproto.uint32_field(13)
+    """
+    Most blobs one sweep batch reclaims; 0 selects the default (500). A sweep repeats
+     batches until none are left.
+    """
+
+    expiry_sweep_jitter_percent: Optional[int] = betterproto.uint32_field(
+        14, optional=True
+    )
+    """
+    Random spread of each sweep delay, as a percent of the interval (delay = interval +-
+     percent). Unset selects the default (10); 0 turns the spread off. It keeps the nodes of a
+     cluster, which start together, from sweeping the same rows in lockstep.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class UploadBlobRequest(betterproto.Message):

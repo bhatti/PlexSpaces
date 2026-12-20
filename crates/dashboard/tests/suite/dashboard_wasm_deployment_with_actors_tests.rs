@@ -214,7 +214,9 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
         node.service_locator().clone(),
         None,
         node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-    ));
+    )
+    .with_application_manager(node.application_manager())
+    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap()));
 
     let wasm_module = WasmModule {
         name: "test-wasm-app".to_string(),

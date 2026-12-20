@@ -147,24 +147,23 @@ impl Node {
         }
     }
 
-    /// Returns the WASM runtime of the locator, creating and registering it on first use
-    /// (the locator is idempotent for this).
-    pub(super) async fn ensure_wasm_runtime(
+    /// The node's WASM runtime, created on first use and registered with the locator as its
+    /// module-management trait. The node owns the concrete runtime; guests are instantiated
+    /// through it, never through the trait.
+    pub async fn ensure_wasm_runtime(
         &self,
-    ) -> Result<Arc<dyn plexspaces_actor::WasmRuntimeTrait>, NodeError> {
-        if let Some(runtime) = self.service_locator.get_wasm_runtime().await {
-            return Ok(runtime);
+    ) -> Result<Arc<plexspaces_wasm_runtime::WasmRuntime>, NodeError> {
+        let mut stored = self.wasm_runtime.write().await;
+        if let Some(runtime) = stored.as_ref() {
+            return Ok(runtime.clone());
         }
-        use plexspaces_wasm_runtime::WasmRuntime;
-        let wasm_runtime = Arc::new(WasmRuntime::new().await.map_err(|e| {
+        let runtime = Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.map_err(|e| {
             NodeError::ConfigError(format!("Failed to create WASM runtime: {}", e))
         })?);
-        let wasm_runtime_trait: Arc<dyn plexspaces_actor::WasmRuntimeTrait> = wasm_runtime.clone();
         self.service_locator
-            .register_wasm_runtime(wasm_runtime_trait.clone())
+            .register_wasm_runtime(runtime.clone())
             .await;
-        let mut stored_runtime = self.wasm_runtime.write().await;
-        *stored_runtime = Some(wasm_runtime);
-        Ok(wasm_runtime_trait)
+        *stored = Some(runtime.clone());
+        Ok(runtime)
     }
 }

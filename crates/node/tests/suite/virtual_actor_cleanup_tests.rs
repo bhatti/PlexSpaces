@@ -107,13 +107,15 @@ async fn node_with_clock(clock: &Arc<ManualClock>) -> Arc<Node> {
     node
 }
 
-fn application_service(node: &Node) -> ApplicationServiceImpl {
+async fn application_service(node: &Node) -> ApplicationServiceImpl {
     ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
         std::time::Duration::from_secs(60),
         Arc::new(plexspaces_actor::NoMetricScopes),
     )
+    .with_application_manager(node.application_manager())
+    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap())
 }
 
 /// The scope an application runs in: its tenant and its own name as the namespace.
@@ -224,7 +226,7 @@ async fn undeploy_leaves_no_live_or_registered_actor_of_the_application() {
     let node = node_with_clock(&Arc::new(ManualClock::new())).await;
     register_noop_class(&node, app_id, WORKER_CLASS).await;
     register_noop_class(&node, app_id, SESSION_CLASS).await;
-    let service = application_service(&node);
+    let service = application_service(&node).await;
     deployer(&service)
         .deploy_application(app_request_with_tenant(deploy_request(app_id)))
         .await

@@ -37,6 +37,11 @@ pub enum WasmError {
     #[error("Actor function call failed: {0}")]
     ActorFunctionError(String),
 
+    /// A guest call trapped (out of fuel or memory, `unreachable`, ...). The component instance
+    /// cannot be entered again, so the actor must be restarted with a fresh one.
+    #[error("Guest trapped: {0}")]
+    GuestTrapped(String),
+
     /// Module cache error
     #[error("Module cache error: {0}")]
     CacheError(String),
@@ -68,19 +73,14 @@ pub enum WasmError {
 
     /// wasmtime runtime error
     #[error("wasmtime error: {0}")]
-    WasmtimeError(#[from] anyhow::Error),
+    WasmtimeError(#[from] wasmtime::Error),
 }
-
-/// Text wasmtime reports when a component instance is entered after it trapped or while it is
-/// already entered; such an instance cannot serve further calls (wasmtime#8943).
-const CANNOT_ENTER_INSTANCE: &str = "cannot enter component instance";
 
 impl WasmError {
     /// Whether the instance behind this error can no longer run and the actor must be restarted
-    /// with a fresh one. Matches only the one phrase wasmtime emits for an unusable instance, so
-    /// unrelated failures that merely mention a trap are not treated as fatal.
+    /// with a fresh one: exactly the guest traps. A guest's own error is an ordinary failure.
     pub fn poisons_instance(&self) -> bool {
-        self.to_string().contains(CANNOT_ENTER_INSTANCE)
+        matches!(self, Self::GuestTrapped(_))
     }
 }
 
@@ -89,9 +89,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_cannot_enter_phrase_poisons_an_instance() {
-        let poisoned = WasmError::ActorFunctionError("handle() failed: cannot enter component instance".to_string());
-        assert!(poisoned.poisons_instance());
+    fn only_a_guest_trap_poisons_an_instance() {
+        assert!(WasmError::GuestTrapped("all fuel consumed".to_string()).poisons_instance());
         for text in ["bootstrap failed", "trapezoid out of range", "wasm trap: unreachable", ""] {
             assert!(!WasmError::ActorFunctionError(text.to_string()).poisons_instance(), "{text}");
         }
@@ -174,7 +173,7 @@ mod tests {
 
     #[test]
     fn test_wasmtime_error_conversion() {
-        let anyhow_err = anyhow::anyhow!("wasmtime failure");
+        let anyhow_err = wasmtime::Error::msg("wasmtime failure");
         let wasm_error: WasmError = anyhow_err.into();
         assert!(wasm_error.to_string().contains("wasmtime error"));
         assert!(wasm_error.to_string().contains("wasmtime failure"));

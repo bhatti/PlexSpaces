@@ -238,6 +238,37 @@ impl Node {
         stop_task(&self.stale_scan).await;
     }
 
+    /// Starts the periodic removal of expired blobs for `service`.
+    ///
+    /// ## Purpose
+    /// Reads already hide an expired blob, so the reaper only reclaims its object and row. It
+    /// runs at the service's configured sweep interval, first one period after start, on its own
+    /// task so a slow object store never delays node startup. Several nodes may sweep the same
+    /// store: a removal is idempotent. `shutdown` stops it before blob storage closes. Calling
+    /// it while the reaper already runs does nothing.
+    pub(super) fn start_blob_reaper(&self, service: Arc<plexspaces_blob::BlobService>) {
+        let mut running = self
+            .blob_reaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if running.is_some() {
+            return;
+        }
+        let delay_service = service.clone();
+        *running = Some(StoppableTask::spawn_jittered(
+            move || delay_service.expiry_sweep_delay(rand::random::<f64>()),
+            move || {
+                let service = service.clone();
+                async move { reap_expired_blobs(&service).await }
+            },
+        ));
+    }
+
+    /// Stops the blob reaper; a sweep in flight is abandoned and resumed by the next one.
+    pub(super) async fn stop_blob_reaper(&self) {
+        stop_task(&self.blob_reaper).await;
+    }
+
     /// Starts the health evaluator of `reporter`.
     ///
     /// ## Purpose
@@ -277,6 +308,16 @@ impl Node {
 /// intervals after its registration went stale.
 fn stale_scan_interval(heartbeat_interval_ms: u64) -> Duration {
     Duration::from_millis(heartbeat_interval_ms)
+}
+
+/// One reaper sweep. A failure is logged and the next period tries again: the store may be
+/// briefly unreachable, which must not end the loop.
+async fn reap_expired_blobs(service: &plexspaces_blob::BlobService) {
+    match service.reap_expired().await {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "Removed expired blobs"),
+        Err(e) => tracing::warn!(error = %e, "Expired-blob sweep failed; retrying next period"),
+    }
 }
 
 /// Takes the task out of `slot` and stops it.
@@ -337,6 +378,30 @@ impl StoppableTask {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {}
+                    _ = &mut stop => return,
+                }
+                tokio::select! {
+                    () = pass() => {}
+                    _ = &mut stop => return,
+                }
+            }
+        })
+    }
+
+    /// Runs `pass` after each delay `next_delay` returns, until stopped; the delay is drawn
+    /// again every round, so jittered rounds never settle into lockstep with other nodes. A
+    /// pass starts only after the previous one ended. Stopping drops a pass in flight, so a pass
+    /// must be safe to cancel.
+    fn spawn_jittered<D, F, Fut>(next_delay: D, pass: F) -> Self
+    where
+        D: Fn() -> Duration + Send + 'static,
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self::spawn(|mut stop| async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(next_delay()) => {}
                     _ = &mut stop => return,
                 }
                 tokio::select! {
@@ -498,6 +563,105 @@ mod tests {
         );
         node.stop_stale_node_scan().await;
         assert!(node.stale_scan.lock().unwrap().is_none());
+    }
+
+    type BlobFixture = (
+        Arc<plexspaces_blob::BlobService>,
+        Arc<plexspaces_blob::repository::sql::SqlBlobRepository>,
+        tempfile::TempDir,
+    );
+
+    async fn blob_fixture() -> BlobFixture {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = plexspaces_proto::storage::v1::BlobConfig {
+            backend: "local".into(),
+            prefix: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let repository =
+            Arc::new(plexspaces_blob::repository::sql::SqlBlobRepository::new(pool).await.unwrap());
+        let service =
+            plexspaces_blob::BlobService::new(config, repository.clone()).await.unwrap();
+        (Arc::new(service), repository, dir)
+    }
+
+    // The loop draws a fresh delay each round and runs a pass after it; stopping ends it. The
+    // paused clock jumps over each delay, and the pass signals through a channel.
+    #[tokio::test(start_paused = true)]
+    async fn a_jittered_task_draws_a_delay_per_round_and_stops_on_request() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let draws = Arc::new(AtomicU64::new(0));
+        let counted = draws.clone();
+        let (passes, mut ran) = tokio::sync::mpsc::unbounded_channel();
+        let task = StoppableTask::spawn_jittered(
+            move || Duration::from_secs(10 + counted.fetch_add(1, Ordering::SeqCst)),
+            move || {
+                let passes = passes.clone();
+                async move {
+                    let _ = passes.send(());
+                }
+            },
+        );
+
+        for _ in 0..3 {
+            ran.recv().await.expect("a pass runs after each delay");
+        }
+        task.stop().await;
+
+        assert!(draws.load(Ordering::SeqCst) >= 3, "each round draws its own delay");
+        assert!(ran.recv().await.is_none(), "no pass runs after stop");
+    }
+
+    // Real time: a paused clock would also expire the database pool's acquire timeout. The first
+    // sweep is at least 54 minutes away, so the test ends long before any sweep runs.
+    #[tokio::test]
+    async fn blob_reaper_start_is_idempotent_and_stop_clears_it() {
+        let node = Node::new(
+            super::super::types::NodeId::new("blob-reaper-node"),
+            super::super::config::default_node_config(),
+        );
+        let (service, _repository, _dir) = blob_fixture().await;
+        node.start_blob_reaper(service.clone());
+        node.start_blob_reaper(service);
+        assert!(node.blob_reaper.lock().unwrap().is_some());
+        node.stop_blob_reaper().await;
+        assert!(node.blob_reaper.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_removes_an_expired_blob_and_keeps_a_live_one() {
+        use plexspaces_blob::BlobRepository as _;
+        use plexspaces_common::RequestContextExt as _;
+        let (service, repository, _dir) = blob_fixture().await;
+        let ctx = plexspaces_common::RequestContext::new_without_auth("acme".into(), "ns".into());
+        let upload = |name: &str| plexspaces_common::blob::UploadBlobParams {
+            name: name.to_string(),
+            data: b"x".to_vec().into(),
+            ..Default::default()
+        };
+        let mut old = service.upload_blob(&ctx, upload("old.txt")).await.unwrap();
+        service.upload_blob(&ctx, upload("new.txt")).await.unwrap();
+        // Saving the same name replaces the row with one whose expiry has passed.
+        old.expires_at = Some(plexspaces_blob::helpers::datetime_to_timestamp(
+            chrono::Utc::now() - chrono::Duration::seconds(5),
+        ));
+        repository.save(&ctx, &old).await.unwrap();
+
+        reap_expired_blobs(&service).await;
+
+        assert!(repository.list_expired(chrono::Utc::now(), 10).await.unwrap().is_empty());
+        let (live, total) = repository
+            .list(&ctx, &plexspaces_blob::ListFilters::default(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!((live.len(), total), (1, 1));
+        assert_eq!(live[0].name, "new.txt");
     }
 
     /// Counts its runs and signals each one, so a test waits for a run instead of sleeping.

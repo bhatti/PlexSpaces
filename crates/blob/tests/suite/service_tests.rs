@@ -30,7 +30,7 @@ use super::service_scenarios::{
     self, assert_blob_not_found, service_scenarios, upload, walk_files,
 };
 use plexspaces_blob::{
-    repository::sql::SqlBlobRepository, repository::ListFilters, BlobError, BlobService,
+    repository::sql::SqlBlobRepository, repository::ListFilters, BlobError, BlobRepository, BlobService,
     UploadBlobParams,
 };
 use plexspaces_common::{RequestContext, RequestContextExt};
@@ -69,6 +69,9 @@ pub fn build_service(repository: Arc<SqlBlobRepository>) -> (Arc<BlobService>, T
         gcp_service_account_json: String::new(),
         azure_account_name: String::new(),
         azure_account_key: String::new(),
+        expiry_sweep_interval_seconds: 0,
+        expiry_sweep_batch_size: 0,
+        expiry_sweep_jitter_percent: None,
     };
 
     // Create service with custom object store (for testing)
@@ -565,11 +568,14 @@ impl ObjectStore for SwitchablePutStore {
         self.inner.get_opts(location, options).await
     }
 
-    async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
-        self.inner.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'_, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -580,16 +586,13 @@ impl ObjectStore for SwitchablePutStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         from: &ObjectPath,
         to: &ObjectPath,
+        options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -812,4 +815,60 @@ async fn test_presigned_urls_are_unavailable_for_local_backend() {
         .generate_presigned_url(&ctx, "nope", "GET", chrono::Duration::hours(1))
         .await;
     assert!(matches!(missing, Err(BlobError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn test_reaper_removes_expired_blobs_across_scopes_and_keeps_the_rest() {
+    init_sqlx_drivers();
+    let pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let repository = Arc::new(SqlBlobRepository::new(pool).await.unwrap());
+    let temp_dir = TempDir::new().unwrap();
+    let store = Arc::new(LocalFileSystem::new_with_prefix(temp_dir.path()).unwrap());
+    // A batch of one makes the sweep loop over several batches.
+    let config = ProtoBlobConfig {
+        backend: "local".to_string(),
+        prefix: "/plexspaces".to_string(),
+        expiry_sweep_batch_size: 1,
+        ..Default::default()
+    };
+    let service = BlobService::with_object_store(config, store, repository.clone());
+
+    let scopes = [("tenant-1", "ns-1"), ("tenant-2", "ns-2")];
+    let mut expired = Vec::new();
+    for (tenant, namespace) in scopes {
+        let ctx = create_test_context(tenant, namespace);
+        for name in ["a.txt", "b.txt"] {
+            let mut metadata = upload(&service, &ctx, name, b"data").await.unwrap();
+            // Re-saving under the same name replaces the row with one that already expired.
+            metadata.expires_at = Some(plexspaces_blob::helpers::datetime_to_timestamp(
+                chrono::Utc::now() - chrono::Duration::seconds(5),
+            ));
+            repository.save(&ctx, &metadata).await.unwrap();
+            expired.push((ctx.clone(), metadata.blob_id));
+        }
+    }
+    let ctx = create_test_context("tenant-1", "ns-1");
+    upload(&service, &ctx, "live.txt", b"data").await.unwrap();
+    assert_eq!(walk_files(temp_dir.path()), 5);
+
+    // Hidden from reads before the reaper runs.
+    for (ctx, blob_id) in &expired {
+        assert!(matches!(
+            service.download_blob(ctx, blob_id).await,
+            Err(BlobError::NotFound(_))
+        ));
+    }
+
+    assert_eq!(service.reap_expired().await.unwrap(), 4);
+    assert_eq!(walk_files(temp_dir.path()), 1, "only the live blob's object remains");
+    assert!(repository.list_expired(chrono::Utc::now(), 10).await.unwrap().is_empty());
+    assert_eq!(service.reap_expired().await.unwrap(), 0);
+    assert_eq!(
+        service.download_blob_by_name(&ctx, "live.txt").await.unwrap(),
+        b"data"
+    );
 }

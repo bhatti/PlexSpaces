@@ -18,8 +18,11 @@
 
 //! DynamoDB table creation for the blob metadata repository.
 //!
-//! Creates the `pk`/`sk` table with the `name_index` GSI (`tenant_namespace` hash, `name` range)
-//! when it does not exist yet, and waits for it to become active.
+//! Creates the `pk`/`sk` table with its two GSIs when it does not exist yet, and waits for it to
+//! become active: `name_index` (`tenant_namespace` hash, `name` range) lists a scope, and the
+//! sparse `expiry_index` (`expiry_shard` hash, `expires_at` range) lets the reaper find expired
+//! blobs of every scope. DynamoDB TTL is deliberately not enabled: it would delete a row without
+//! the object it points to, so the reaper owns expiry end to end.
 
 use crate::{BlobError, BlobResult};
 use aws_sdk_dynamodb::{
@@ -36,6 +39,14 @@ use tracing::{debug, error, instrument};
 /// GSI listing a scope's blobs ordered by name.
 pub(super) const NAME_INDEX: &str = "name_index";
 
+/// Sparse GSI of the blobs that expire, ordered by `expires_at` within an expiry shard.
+pub(super) const EXPIRY_INDEX: &str = "expiry_index";
+
+/// Partitions of [`EXPIRY_INDEX`]. A single hash key would make every expiring blob of every
+/// tenant share one partition's write throughput; sixteen spread it, and the reaper queries them
+/// all.
+pub(super) const EXPIRY_SHARDS: u32 = 16;
+
 fn build_error<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> BlobError {
     move |e| BlobError::StorageError(format!("Failed to build {what}: {e}"))
 }
@@ -44,6 +55,14 @@ fn attribute(name: &str) -> BlobResult<AttributeDefinition> {
     AttributeDefinition::builder()
         .attribute_name(name)
         .attribute_type(ScalarAttributeType::S)
+        .build()
+        .map_err(build_error("attribute definition"))
+}
+
+fn number_attribute(name: &str) -> BlobResult<AttributeDefinition> {
+    AttributeDefinition::builder()
+        .attribute_name(name)
+        .attribute_type(ScalarAttributeType::N)
         .build()
         .map_err(build_error("attribute definition"))
 }
@@ -70,7 +89,21 @@ fn name_index() -> BlobResult<GlobalSecondaryIndex> {
         .map_err(build_error("GSI"))
 }
 
-/// Ensure the table exists with its GSI.
+fn expiry_index() -> BlobResult<GlobalSecondaryIndex> {
+    GlobalSecondaryIndex::builder()
+        .index_name(EXPIRY_INDEX)
+        .key_schema(key("expiry_shard", KeyType::Hash)?)
+        .key_schema(key("expires_at", KeyType::Range)?)
+        .projection(
+            Projection::builder()
+                .projection_type(ProjectionType::All)
+                .build(),
+        )
+        .build()
+        .map_err(build_error("GSI"))
+}
+
+/// Ensure the table exists with its GSIs.
 #[instrument(skip(client), fields(table_name = %table_name))]
 pub(super) async fn ensure_table_exists(
     client: &DynamoDbClient,
@@ -104,13 +137,17 @@ pub(super) async fn ensure_table_exists(
         .attribute_definitions(attribute("sk")?)
         .attribute_definitions(attribute("tenant_namespace")?)
         .attribute_definitions(attribute("name")?)
+        .attribute_definitions(attribute("expiry_shard")?)
+        .attribute_definitions(number_attribute("expires_at")?)
         .global_secondary_indexes(name_index()?)
+        .global_secondary_indexes(expiry_index()?)
         .send()
         .await;
 
     match created {
         Ok(_) => wait_for_table_active(client, table_name).await,
-        Err(e) if e.to_string().contains("ResourceInUseException") => {
+        // The SDK's Display for a service error is just "service error"; the code is in the metadata.
+        Err(e) if e.code() == Some("ResourceInUseException") => {
             debug!(table_name = %table_name, "Table created concurrently, waiting for active");
             wait_for_table_active(client, table_name).await
         }

@@ -183,6 +183,7 @@
 // Module declarations
 #[cfg(feature = "component-model")]
 pub(crate) mod channel_metrics;
+pub(crate) mod channel_subscriptions;
 #[cfg(feature = "component-model")]
 pub mod component_host;
 pub mod deployment_service;
@@ -206,48 +207,14 @@ pub use module_cache::ModuleCache;
 pub use deployment_service::WasmDeploymentService;
 pub use error::{WasmError, WasmResult};
 pub use grpc_service::WasmRuntimeServiceImpl;
-pub use host_functions::{HostFunctions, GuestMessageSender, ALARM};
-pub use instance::{HostLinkers, InstanceContext, WasmInstance};
+pub use host_functions::{GuestMessageSender, GuestSendError, HostFunctions, SendErrorKind, ALARM};
+pub use instance::{ExecutionBudget, HostLinkers, InstanceContext, WasmInstance};
 pub use resource_limits::ResourceLimits;
 pub use runtime::{WasmModule, WasmRuntime};
 
 /// Canonical log message when a actor-world handle() fails.
 /// Used so tests and logs can assert/check for this message; full backtrace is only at DEBUG.
 pub const SIMPLE_ACTOR_HANDLE_FAILED_LOG_MESSAGE: &str = "Simple actor handle() call failed";
-
-/// Helper functions to extract concrete types from WasmRuntimeTrait
-/// These functions handle downcasting internally, so user code doesn't need to.
-pub mod wasm_runtime_helpers {
-    use super::*;
-    use std::sync::Arc;
-
-    /// Extract WasmModule from Arc<dyn Any>
-    pub fn extract_wasm_module(
-        module_any: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Arc<WasmModule>, WasmError> {
-        module_any
-            .downcast::<WasmModule>()
-            .map_err(|_| WasmError::CompilationError("Failed to downcast WasmModule".to_string()))
-    }
-
-    /// Extract WasmConfig from Arc<dyn Any>
-    pub fn extract_wasm_config(
-        config_any: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Arc<WasmConfig>, WasmError> {
-        config_any
-            .downcast::<WasmConfig>()
-            .map_err(|_| WasmError::CompilationError("Failed to downcast WasmConfig".to_string()))
-    }
-
-    /// Extract WasmInstance from Arc<dyn Any>
-    pub fn extract_wasm_instance(
-        instance_any: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Arc<WasmInstance>, WasmError> {
-        instance_any
-            .downcast::<WasmInstance>()
-            .map_err(|_| WasmError::CompilationError("Failed to downcast WasmInstance".to_string()))
-    }
-}
 
 /// Default cap on simultaneous Wasmtime instantiations per runtime: enough parallelism for a
 /// spawn burst without letting hundreds of compiles and linkers contend for CPU and memory.
@@ -261,9 +228,6 @@ pub struct WasmConfig {
 
     /// Configuration profile name (e.g., "default", "untrusted", "trusted")
     pub profile_name: String,
-
-    /// Enable ahead-of-time (AOT) compilation
-    pub enable_aot: bool,
 
     /// Enable checkpoint/restore durability (load on init, save on terminate).
     /// Off by default for performance; enable when actor state must survive restarts.
@@ -319,7 +283,6 @@ impl Default for WasmConfig {
                 max_table_elements: 10_000,
             },
             profile_name: "default".to_string(),
-            enable_aot: false,                      // JIT by default (faster deployment)
             durability_enabled: false,              // Off by default for performance
             max_concurrent_instantiations: Some(DEFAULT_MAX_CONCURRENT_INSTANTIATIONS),
             shared_timer_pool: None,
@@ -344,7 +307,6 @@ impl From<plexspaces_proto::wasm::v1::WasmConfig> for WasmConfig {
             } else {
                 p.profile_name
             },
-            enable_aot: p.enable_aot,
             durability_enabled: p.durability_enabled,
             max_concurrent_instantiations: if p.max_concurrent_instantiations > 0 {
                 Some(p.max_concurrent_instantiations)
@@ -370,7 +332,6 @@ mod tests {
     fn test_wasm_config_default() {
         let config = WasmConfig::default();
         assert_eq!(config.profile_name, "default");
-        assert!(!config.enable_aot);
         assert_eq!(config.limits.max_memory_bytes, 64 * 1024 * 1024); // 64MB (for Python)
     }
 

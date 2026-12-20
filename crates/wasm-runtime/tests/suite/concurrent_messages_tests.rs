@@ -46,10 +46,10 @@ mod tests {
         }
     }
 
-    /// Test: Concurrent messages to the same actor are serialized by re-instantiation lock
+    /// Test: Concurrent messages to the same actor are serialized per actor on its one Store
     ///
     /// This test verifies that:
-    /// 1. Multiple concurrent messages to the same actor don't cause concurrent re-instantiations
+    /// 1. Multiple concurrent messages to the same actor queue on its Store and never interleave
     /// 2. All messages are processed successfully, each with its own sum
     /// 3. No concurrent limit errors occur
     #[tokio::test(flavor = "multi_thread")]
@@ -62,10 +62,10 @@ mod tests {
         assert_concurrent_adds(&instance, pairs).await;
     }
 
-    /// Test: Concurrent messages to different actors can re-instantiate concurrently
+    /// Test: Concurrent messages to different actors run concurrently
     ///
     /// This test verifies that:
-    /// 1. Different actors can re-instantiate concurrently (no cross-actor blocking)
+    /// 1. Different actors run concurrently (no cross-actor blocking)
     /// 2. Every actor answers every message with the right sum
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_messages_different_actors() {
@@ -92,24 +92,24 @@ mod tests {
         futures::future::join_all(runs).await;
     }
 
-    /// Test: Re-instantiation lock prevents Wasmtime concurrent limit errors
+    /// Test: a burst of concurrent calls on one actor never errors
     ///
     /// This test verifies that even with many concurrent messages to the same actor,
-    /// we stay within the runtime's instantiation cap (default 7).
+    /// the per-actor Store serialises them without error.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_reinstantiation_lock_prevents_concurrent_limit() {
+    async fn test_many_concurrent_calls_on_one_actor_all_succeed() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
         let instance = instantiate(&runtime, module, "test-actor-lock").await;
 
-        // 50 concurrent calls exceed the instantiation cap (7); none may answer an error.
+        // 50 concurrent calls queue on one Store; none may answer an error.
         let pairs: Vec<(u64, u64)> = (0..50).map(|i| (i, i + 1)).collect();
         assert_concurrent_adds(&instance, pairs).await;
     }
 
-    /// Test: with a cap of one, many actors still activate and re-instantiate to completion
+    /// Test: with a cap of one, many actors still start and serve every message
     ///
-    /// The permit covers only the instantiate call, so a guest `init()` or a queued message never
+    /// The permit covers only instantiation at actor start, so a queued message never
     /// waits on a permit its own actor holds.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_cap_of_one_still_completes_every_actor_and_message() {

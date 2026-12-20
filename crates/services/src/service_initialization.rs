@@ -695,27 +695,6 @@ fn build_connection_manager(
     }
 }
 
-/// Creates and registers the WASM runtime when the `wasm-runtime` feature is enabled.
-/// Failure is non-fatal: the Node can register a runtime later.
-#[cfg(feature = "wasm-runtime")]
-async fn init_wasm_runtime(locator: &Arc<ServiceLocatorImpl>) {
-    match plexspaces_wasm_runtime::WasmRuntime::new().await {
-        Ok(runtime) => {
-            let runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait> = Arc::new(runtime);
-            locator.register_wasm_runtime(runtime).await;
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to create WASM runtime during service initialization: {}",
-                e
-            );
-        }
-    }
-}
-
-#[cfg(not(feature = "wasm-runtime"))]
-async fn init_wasm_runtime(_locator: &Arc<ServiceLocatorImpl>) {}
-
 /// Initializes all services and registers them in `locator`.
 ///
 /// Installs the process-wide Prometheus `metrics` recorder as soon as the runtime config is
@@ -805,7 +784,6 @@ pub(crate) async fn initialize_services_impl(
     ));
     init_outbound_http_client(&clients, &config.runtime).await;
     init.register_clients_manager(clients).await;
-    init_wasm_runtime(&locator).await;
     // The one metrics service of the node; the gRPC server shares it (and its admitted scopes)
     // instead of building a second one.
     locator.register_metrics_service(metrics_service).await;

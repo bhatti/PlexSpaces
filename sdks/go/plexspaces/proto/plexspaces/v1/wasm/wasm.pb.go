@@ -168,6 +168,11 @@ const (
 	// Causes: wasmtime internal error, runtime bug
 	// Recovery: Check logs, report bug, try different wasmtime version
 	WasmErrorCode_WASM_ERROR_CODE_WASMTIME_ERROR WasmErrorCode = 11
+	// A guest call trapped (out of fuel or memory, unreachable, ...)
+	//
+	// Causes: the guest hit a limit or a fatal condition; its instance cannot run again
+	// Recovery: the actor is restarted with a fresh instance by its supervisor
+	WasmErrorCode_WASM_ERROR_CODE_GUEST_TRAPPED WasmErrorCode = 12
 )
 
 // Enum value maps for WasmErrorCode.
@@ -185,6 +190,7 @@ var (
 		9:  "WASM_ERROR_CODE_MODULE_NOT_FOUND",
 		10: "WASM_ERROR_CODE_SERIALIZATION_ERROR",
 		11: "WASM_ERROR_CODE_WASMTIME_ERROR",
+		12: "WASM_ERROR_CODE_GUEST_TRAPPED",
 	}
 	WasmErrorCode_value = map[string]int32{
 		"WASM_ERROR_CODE_OK":                      0,
@@ -199,6 +205,7 @@ var (
 		"WASM_ERROR_CODE_MODULE_NOT_FOUND":        9,
 		"WASM_ERROR_CODE_SERIALIZATION_ERROR":     10,
 		"WASM_ERROR_CODE_WASMTIME_ERROR":          11,
+		"WASM_ERROR_CODE_GUEST_TRAPPED":           12,
 	}
 )
 
@@ -635,7 +642,9 @@ type ResourceLimits struct {
 	MaxFuel uint64 `protobuf:"varint,3,opt,name=max_fuel,json=maxFuel,proto3" json:"max_fuel,omitempty"`
 	// Maximum execution time per message (optional)
 	//
-	// If set, actor handler must complete within this duration.
+	// If set, each guest call (init, handle, state hooks) must complete within this duration,
+	// host calls it waits on included; fuel only bounds instructions the guest executes. On expiry
+	// the call fails and the instance is poisoned, so the supervisor restarts the actor.
 	// Default: None (rely on fuel metering instead)
 	MaxExecutionTime *durationpb.Duration `protobuf:"bytes,4,opt,name=max_execution_time,json=maxExecutionTime,proto3" json:"max_execution_time,omitempty"`
 	// Maximum table elements (for indirect calls)
@@ -734,22 +743,17 @@ type WasmConfig struct {
 	//
 	// Allows reusing configurations across actors.
 	ProfileName string `protobuf:"bytes,2,opt,name=profile_name,json=profileName,proto3" json:"profile_name,omitempty"`
-	// Enable ahead-of-time (AOT) compilation
-	//
-	// If true, compile module to native code on deployment.
-	// Trade-off: Deployment time vs execution speed.
-	EnableAot bool `protobuf:"varint,3,opt,name=enable_aot,json=enableAot,proto3" json:"enable_aot,omitempty"`
 	// Enable checkpoint/restore durability (load on init, save on terminate).
 	//
 	// Off by default for performance. When true, actor state is loaded from
 	// journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-	DurabilityEnabled bool `protobuf:"varint,4,opt,name=durability_enabled,json=durabilityEnabled,proto3" json:"durability_enabled,omitempty"`
-	// Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
+	DurabilityEnabled bool `protobuf:"varint,3,opt,name=durability_enabled,json=durabilityEnabled,proto3" json:"durability_enabled,omitempty"`
+	// Maximum concurrent Wasmtime instantiations (actor start and restart) per runtime.
 	//
 	// Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
-	// exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+	// exhausting CPU and memory.
 	// When 0, the code default (7) applies.
-	MaxConcurrentInstantiations uint32 `protobuf:"varint,5,opt,name=max_concurrent_instantiations,json=maxConcurrentInstantiations,proto3" json:"max_concurrent_instantiations,omitempty"`
+	MaxConcurrentInstantiations uint32 `protobuf:"varint,4,opt,name=max_concurrent_instantiations,json=maxConcurrentInstantiations,proto3" json:"max_concurrent_instantiations,omitempty"`
 	unknownFields               protoimpl.UnknownFields
 	sizeCache                   protoimpl.SizeCache
 }
@@ -796,13 +800,6 @@ func (x *WasmConfig) GetProfileName() string {
 		return x.ProfileName
 	}
 	return ""
-}
-
-func (x *WasmConfig) GetEnableAot() bool {
-	if x != nil {
-		return x.EnableAot
-	}
-	return false
 }
 
 func (x *WasmConfig) GetDurabilityEnabled() bool {
@@ -1159,15 +1156,13 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"\x0fmax_stack_bytes\x18\x02 \x01(\x04R\rmaxStackBytes\x12\x19\n" +
 	"\bmax_fuel\x18\x03 \x01(\x04R\amaxFuel\x12G\n" +
 	"\x12max_execution_time\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\x10maxExecutionTime\x12,\n" +
-	"\x12max_table_elements\x18\x05 \x01(\rR\x10maxTableElements\"\xfd\x01\n" +
+	"\x12max_table_elements\x18\x05 \x01(\rR\x10maxTableElements\"\xde\x01\n" +
 	"\n" +
 	"WasmConfig\x12:\n" +
 	"\x06limits\x18\x01 \x01(\v2\".plexspaces.wasm.v1.ResourceLimitsR\x06limits\x12!\n" +
-	"\fprofile_name\x18\x02 \x01(\tR\vprofileName\x12\x1d\n" +
-	"\n" +
-	"enable_aot\x18\x03 \x01(\bR\tenableAot\x12-\n" +
-	"\x12durability_enabled\x18\x04 \x01(\bR\x11durabilityEnabled\x12B\n" +
-	"\x1dmax_concurrent_instantiations\x18\x05 \x01(\rR\x1bmaxConcurrentInstantiations\"\xfe\x02\n" +
+	"\fprofile_name\x18\x02 \x01(\tR\vprofileName\x12-\n" +
+	"\x12durability_enabled\x18\x03 \x01(\bR\x11durabilityEnabled\x12B\n" +
+	"\x1dmax_concurrent_instantiations\x18\x04 \x01(\rR\x1bmaxConcurrentInstantiations\"\xfe\x02\n" +
 	"\x17DeployWasmModuleRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12;\n" +
@@ -1197,7 +1192,7 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"actualHash\x1a:\n" +
 	"\fDetailsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xd7\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xfa\x03\n" +
 	"\rWasmErrorCode\x12\x16\n" +
 	"\x12WASM_ERROR_CODE_OK\x10\x00\x12&\n" +
 	"\"WASM_ERROR_CODE_COMPILATION_FAILED\x10\x01\x12(\n" +
@@ -1211,7 +1206,8 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	" WASM_ERROR_CODE_MODULE_NOT_FOUND\x10\t\x12'\n" +
 	"#WASM_ERROR_CODE_SERIALIZATION_ERROR\x10\n" +
 	"\x12\"\n" +
-	"\x1eWASM_ERROR_CODE_WASMTIME_ERROR\x10\v2\x9c\x02\n" +
+	"\x1eWASM_ERROR_CODE_WASMTIME_ERROR\x10\v\x12!\n" +
+	"\x1dWASM_ERROR_CODE_GUEST_TRAPPED\x10\f2\x9c\x02\n" +
 	"\x12WasmRuntimeService\x12\x85\x02\n" +
 	"\fDeployModule\x12+.plexspaces.wasm.v1.DeployWasmModuleRequest\x1a,.plexspaces.wasm.v1.DeployWasmModuleResponse\"\x99\x01\x92Aw\n" +
 	"\x12WasmRuntimeService\x12\x1bDeploy a WebAssembly module\x1aDRegisters a WebAssembly module and optionally pre-warms node caches.\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/wasm/modulesB\xb1\x03\x92A\xcf\x01\x12h\n" +

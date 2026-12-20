@@ -166,7 +166,7 @@ impl SqlLockManager {
             "SELECT {LOCK_COLUMNS} FROM locks WHERE tenant_id = ? AND namespace = ? AND lock_key = ?"
         ));
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(lock_key)
@@ -202,7 +202,7 @@ impl SqlLockManager {
         ));
         let metadata = encode_metadata(&options.metadata)?;
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(&options.lock_key)
@@ -274,7 +274,7 @@ impl LockManager for SqlLockManager {
              RETURNING {LOCK_COLUMNS}"
         ));
         let renewed = on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(Ulid::new().to_string())
                 .bind(now + lease_secs)
                 .bind(lease_secs)
@@ -320,7 +320,7 @@ impl LockManager for SqlLockManager {
             "{action} WHERE tenant_id = ? AND namespace = ? AND lock_key = ? \
              AND holder_id = ? AND version = ?"
         ));
-        let changed = on_pool!(&self.pool, pool => sqlx::query(&sql)
+        let changed = on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(ctx.tenant_id())
             .bind(ctx.namespace())
             .bind(&options.lock_key)

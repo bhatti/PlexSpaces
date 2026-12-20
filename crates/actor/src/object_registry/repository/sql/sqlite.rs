@@ -167,8 +167,8 @@ impl SqliteObjectRegistryRepository {
         let (first_sql, next_sql) = (&first_sql, &next_sql);
         fill_keyset_page(filter, limit, after, |after, size| async move {
             let rows = match &after {
-                None => bind_all(sqlx::query(first_sql), bindings),
-                Some(key) => bind_all(sqlx::query(next_sql), bindings)
+                None => bind_all(sqlx::query(sqlx::AssertSqlSafe(first_sql.as_str())), bindings),
+                Some(key) => bind_all(sqlx::query(sqlx::AssertSqlSafe(next_sql.as_str())), bindings)
                     .bind(&key.tenant_id)
                     .bind(&key.namespace)
                     .bind(key.object_type)
@@ -277,9 +277,9 @@ pub(super) fn tenant_listing_clause(ctx: &RequestContext, object_type: ObjectTyp
 }
 
 fn bind_all<'q>(
-    mut query: Query<'q, Sqlite, SqliteArguments<'q>>,
+    mut query: Query<'q, Sqlite, SqliteArguments>,
     bindings: &'q [String],
-) -> Query<'q, Sqlite, SqliteArguments<'q>> {
+) -> Query<'q, Sqlite, SqliteArguments> {
     for binding in bindings {
         query = query.bind(binding);
     }
@@ -406,7 +406,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
              max_heartbeat_failures FROM object_registrations WHERE {where_clause} \
              ORDER BY created_at ASC LIMIT ? OFFSET ?"
         );
-        let rows = bind_all(sqlx::query(&sql), &bindings)
+        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), &bindings)
             .bind(limit as i64)
             .bind(offset as i64)
             .fetch_all(&self.pool)
@@ -498,7 +498,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
         }
         let (where_clause, bindings) = filter_clause(ctx, filter);
         let sql = format!("SELECT COUNT(*) as cnt FROM object_registrations WHERE {where_clause}");
-        let row = bind_all(sqlx::query(&sql), &bindings)
+        let row = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), &bindings)
             .fetch_one(&self.pool)
             .await
             .map_err(storage_err)?;
@@ -522,7 +522,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             "SELECT DISTINCT tenant_id FROM object_registrations WHERE {where_clause} \
              ORDER BY tenant_id ASC LIMIT ? OFFSET ?"
         );
-        let rows = bind_all(sqlx::query(&sql), &bindings)
+        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), &bindings)
             .bind(limit as i64)
             .bind(offset as i64)
             .fetch_all(&self.pool)
@@ -546,7 +546,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
         let sql = format!(
             "SELECT COUNT(DISTINCT tenant_id) AS cnt FROM object_registrations WHERE {where_clause}"
         );
-        let row = bind_all(sqlx::query(&sql), &bindings)
+        let row = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), &bindings)
             .fetch_one(&self.pool)
             .await
             .map_err(storage_err)?;
@@ -748,7 +748,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             "UPDATE object_registrations SET health_status = 3, updated_at = ? WHERE {}",
             conditions.join(" AND ")
         );
-        let result = bind_all(sqlx::query(&sql).bind(self.now_unix()), &bindings)
+        let result = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.now_unix()), &bindings)
             .execute(&self.pool)
             .await
             .map_err(storage_err)?;
@@ -781,7 +781,7 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             "SELECT registration_blob, health_status, heartbeat_failure_count, \
              max_heartbeat_failures FROM object_registrations WHERE {where_clause} LIMIT ?"
         );
-        let rows = bind_all(sqlx::query(&sql), &bindings)
+        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), &bindings)
             .bind(limit as i64)
             .fetch_all(&self.pool)
             .await

@@ -385,4 +385,34 @@ mod ddb_tests {
             .unwrap();
         assert!(repo.get(&second, "blob-1").await.unwrap().is_none());
     }
+    #[tokio::test]
+    async fn test_ddb_expired_blobs_are_hidden_and_found_by_the_reaper_query() {
+        if !check_ddb_available().await {
+            return;
+        }
+        let repo = create_ddb_repository().await;
+        let ctx = tenant1_ctx();
+        let now = chrono::Utc::now();
+        let at = |secs: i64| Timestamp { seconds: now.timestamp() + secs, nanos: 0 };
+        let suffix = ulid::Ulid::new().to_string();
+        let (gone, later) = (format!("gone-{suffix}"), format!("later-{suffix}"));
+
+        let mut expired = create_test_metadata(&ctx, &gone, "sha-gone");
+        expired.expires_at = Some(at(-60));
+        let mut live = create_test_metadata(&ctx, &later, "sha-later");
+        live.expires_at = Some(at(3600));
+        repo.save(&ctx, &expired).await.unwrap();
+        repo.save(&ctx, &live).await.unwrap();
+
+        assert!(repo.get(&ctx, &gone).await.unwrap().is_none());
+        assert!(repo.get(&ctx, &later).await.unwrap().is_some());
+        let (listed, total) = repo.list(&ctx, &ListFilters::default(), 10, 0).await.unwrap();
+        assert_eq!((listed.len(), total), (1, 1));
+
+        // The table is shared with other runs, so ask for plenty and look for ours.
+        // The global secondary index is eventually consistent, hence no assertion on absence.
+        let due = repo.list_expired(now, 1000).await.unwrap();
+        assert!(due.iter().all(|m| m.expires_at.as_ref().unwrap().seconds <= now.timestamp()));
+        assert!(due.iter().all(|m| m.blob_id != later));
+    }
 }

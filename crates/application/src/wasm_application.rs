@@ -47,7 +47,7 @@ use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::supervision::v1::SupervisorSpec;
 use plexspaces_proto::v1::application::HealthStatus;
-use plexspaces_wasm_runtime::{deployment_service::WasmDeploymentService, WasmInstance};
+use plexspaces_wasm_runtime::{deployment_service::WasmDeploymentService, WasmInstance, WasmRuntime};
 use prost::Message as ProstMessage;
 
 use crate::child_spec_util::{
@@ -402,7 +402,7 @@ pub struct GuestDurability {
 /// What building any child of one application shares: runtime, module and tenant scope.
 #[derive(Clone)]
 struct ChildBuildScope {
-    runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait>,
+    runtime: Arc<WasmRuntime>,
     module_hash: String,
     tenant_id: String,
     namespace: String,
@@ -645,7 +645,7 @@ pub struct WasmApplication {
     /// WASM module hash (content-addressed)
     module_hash: String,
     /// WASM runtime for instantiating actors
-    runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait>,
+    runtime: Arc<WasmRuntime>,
     /// Deployment service for module management
     _deployment_service: Arc<WasmDeploymentService>,
     /// Whether the application is running
@@ -690,7 +690,7 @@ impl WasmApplication {
         application_id: String,
         version: String,
         module_hash: String,
-        runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait>,
+        runtime: Arc<WasmRuntime>,
         spec: Option<ApplicationSpec>,
     ) -> Self {
         let deployment_service = Arc::new(WasmDeploymentService::new(runtime.clone()));
@@ -919,7 +919,7 @@ impl WasmApplication {
                 ApplicationError::StartupFailed("ServiceLocator not available".to_string())
             })?;
 
-        let module_any = Self::resolve_behavior_module(runtime.as_ref(), module_hash).await?;
+        let module = Self::resolve_behavior_module(&runtime, module_hash).await?;
 
         // Wire up all services (reused from build_wasm_actor)
         let channel_service = Self::behavior_channel_service(&service_locator).await?;
@@ -936,7 +936,7 @@ impl WasmApplication {
         let keyvalue_store = service_locator.get_keyvalue_store().await;
         let process_group_registry = Self::behavior_process_groups(&service_locator).await;
 
-        let config_any = Self::behavior_wasm_config(
+        let wasm_config = Self::behavior_wasm_config(
             &service_locator,
             spec,
             shared_timer_pool,
@@ -957,12 +957,15 @@ impl WasmApplication {
         };
         let elastic_pool_service = service_locator.get_elastic_pool_service().await;
 
-        let instance_any = runtime
+        let parsed_actor_id = plexspaces_actor::ActorId::from_canonical(actor_id).map_err(|e| {
+            ApplicationError::StartupFailed(format!("invalid actor id '{actor_id}': {e}"))
+        })?;
+        let instance = runtime
             .instantiate(
-                module_any,
-                actor_id.to_string(),
+                module,
+                parsed_actor_id,
                 init_payload,
-                config_any,
+                wasm_config,
                 Some(channel_service),
                 message_sender,
                 tuplespace_provider,
@@ -972,31 +975,24 @@ impl WasmApplication {
                 object_registry,
                 journal_storage,
                 blob_service,
-                outbound_http_client,
                 elastic_pool_service,
+                outbound_http_client,
             )
             .await
             .map_err(|e| {
                 ApplicationError::StartupFailed(format!("WASM instantiation failed: {}", e))
             })?;
-
-        Self::extract_behavior_instance(instance_any)
+        Ok(Arc::new(instance))
     }
 
-    /// The loaded WASM module of `module_hash`, type-erased as the runtime takes it.
+    /// The loaded WASM module of `module_hash`.
     async fn resolve_behavior_module(
-        runtime: &dyn plexspaces_actor::WasmRuntimeTrait,
+        runtime: &WasmRuntime,
         module_hash: &str,
-    ) -> Result<Arc<dyn std::any::Any + Send + Sync>, ApplicationError> {
-        // Resolve module by hash
-        let module_any = runtime.get_module(module_hash).await.ok_or_else(|| {
+    ) -> Result<plexspaces_wasm_runtime::WasmModule, ApplicationError> {
+        runtime.get_module(module_hash).await.ok_or_else(|| {
             ApplicationError::NotFound(format!("WASM module not found: {}", module_hash))
-        })?;
-        let module = plexspaces_wasm_runtime::wasm_runtime_helpers::extract_wasm_module(module_any)
-            .map_err(|e| {
-                ApplicationError::StartupFailed(format!("Failed to extract WasmModule: {}", e))
-            })?;
-        Ok(module)
+        })
     }
 
     /// The node-wide channel service. It isolates channels by the tenant/namespace the WASM
@@ -1007,22 +1003,6 @@ impl WasmApplication {
         service_locator.get_channel_service().await.ok_or_else(|| {
             ApplicationError::StartupFailed("ChannelService not registered on the node".to_string())
         })
-    }
-
-    /// Downcasts the runtime's type-erased instance to the `WasmInstance` the behavior wraps.
-    fn extract_behavior_instance(
-        instance_any: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Arc<WasmInstance>, ApplicationError> {
-        let wasm_instance =
-            plexspaces_wasm_runtime::wasm_runtime_helpers::extract_wasm_instance(instance_any)
-                .map_err(|e| {
-                    ApplicationError::StartupFailed(format!(
-                        "Failed to extract WasmInstance: {}",
-                        e
-                    ))
-                })?;
-
-        Ok(wasm_instance)
     }
 
     /// The tuple-space provider of the deploy scope, if the node has a tuple-space factory.
@@ -1038,17 +1018,13 @@ impl WasmApplication {
     }
 
     /// The ProcessGroupRegistry (registered during node startup from the shared KeyValueStore).
-    /// The runtime takes it type-erased and downcasts it (see wasm-runtime TODO).
     async fn behavior_process_groups(
         service_locator: &Arc<dyn plexspaces_actor::ServiceLocator>,
-    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        service_locator
-            .get_process_group_registry()
-            .await
-            .map(|registry| registry as Arc<dyn std::any::Any + Send + Sync>)
+    ) -> Option<Arc<plexspaces_actor::process_groups::ProcessGroupRegistry>> {
+        service_locator.get_process_group_registry().await
     }
 
-    /// Builds the type-erased `WasmConfig` of a behavior instance from the spec's facets, the
+    /// Builds the `WasmConfig` of a behavior instance from the spec's facets, the
     /// deploy scope and the node's identity.
     async fn behavior_wasm_config(
         service_locator: &Arc<dyn plexspaces_actor::ServiceLocator>,
@@ -1058,7 +1034,7 @@ impl WasmApplication {
         default_namespace: String,
         grant: AppGrant,
         reminder_wake: Option<Arc<tokio::sync::Notify>>,
-    ) -> Arc<dyn std::any::Any + Send + Sync> {
+    ) -> plexspaces_wasm_runtime::WasmConfig {
         // Without a node config both stay empty and a guest's application registration fails.
         let (node_id, node_grpc_address) = service_locator
             .get_node_config()
@@ -1068,7 +1044,7 @@ impl WasmApplication {
 
         // Derive WasmConfig from spec.facets — durability enabled when spec carries a
         // durability facet.
-        let wasm_config = plexspaces_wasm_runtime::WasmConfig {
+        plexspaces_wasm_runtime::WasmConfig {
             durability_enabled: spec.facets.iter().any(|f| f.r#type == "durability"),
             shared_timer_pool: Some(shared_timer_pool),
             tenant_id,
@@ -1078,26 +1054,23 @@ impl WasmApplication {
             node_grpc_address,
             reminder_wake,
             ..Default::default()
-        };
-        Arc::new(wasm_config)
+        }
     }
 
-    /// Builds the type-erased `MessageSender` for host.ask / host.tell, or `None` when the node
+    /// Builds the `GuestMessageSender` for host.ask / host.tell, or `None` when the node
     /// has no actor service.
     async fn behavior_message_sender(
         service_locator: &Arc<dyn plexspaces_actor::ServiceLocator>,
         tenant_id: String,
         grant: AppGrant,
-    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    ) -> Option<Arc<dyn plexspaces_wasm_runtime::GuestMessageSender>> {
         let actor_service = service_locator.get_actor_service().await?;
-        let sender: Arc<dyn plexspaces_wasm_runtime::GuestMessageSender> =
-            Arc::new(crate::wasm_message_sender::ActorServiceMessageSender::new(
+        Some(Arc::new(crate::wasm_message_sender::ActorServiceMessageSender::new(
                 actor_service,
                 service_locator.clone(),
                 tenant_id,
                 grant,
-            ));
-        Some(Arc::new(sender) as Arc<dyn std::any::Any + Send + Sync>)
+            )))
     }
 
     /// Register behaviors from supervisor tree in BehaviorRegistry
@@ -1194,13 +1167,9 @@ impl WasmApplication {
         if let Some(spec) = &self.spec {
             return Ok(spec.supervisor.clone());
         }
-        let Some(module_any) = self.runtime.get_module(&self.module_hash).await else {
+        let Some(module) = self.runtime.get_module(&self.module_hash).await else {
             return Ok(None);
         };
-        let module = plexspaces_wasm_runtime::wasm_runtime_helpers::extract_wasm_module(module_any)
-            .map_err(|e| {
-                ApplicationError::StartupFailed(format!("Failed to extract WASM module: {}", e))
-            })?;
         self.call_get_supervisor_tree(&module).await
     }
 
@@ -1431,15 +1400,7 @@ impl WasmApplication {
 
         // Strategy 2: Try to get supervisor tree from WASM function
         // Resolve module by hash and call get_supervisor_tree() function
-        if let Some(module_any) = self.runtime.get_module(&self.module_hash).await {
-            let module =
-                plexspaces_wasm_runtime::wasm_runtime_helpers::extract_wasm_module(module_any)
-                    .map_err(|e| {
-                        ApplicationError::StartupFailed(format!(
-                            "Failed to extract WasmModule: {}",
-                            e
-                        ))
-                    })?;
+        if let Some(module) = self.runtime.get_module(&self.module_hash).await {
             // Create a temporary instance to call get_supervisor_tree()
             // Function signature: get_supervisor_tree() -> (ptr: i32, len: i32)
             // Returns protobuf-encoded SupervisorSpec in WASM memory
@@ -1973,7 +1934,7 @@ impl WasmApplication {
     /// Parsed SupervisorSpec from WASM module
     async fn call_get_supervisor_tree(
         &self,
-        module: &Arc<plexspaces_wasm_runtime::WasmModule>,
+        module: &plexspaces_wasm_runtime::WasmModule,
     ) -> Result<Option<SupervisorSpec>, ApplicationError> {
         use plexspaces_wasm_runtime::WasmConfig;
 
@@ -1982,16 +1943,16 @@ impl WasmApplication {
         let config = WasmConfig::default();
 
         let temp_actor_id = self.temp_loader_actor_id().await?;
-        let module_any: Arc<dyn std::any::Any + Send + Sync> =
-            module.clone() as Arc<dyn std::any::Any + Send + Sync>;
-        let config_any: Arc<dyn std::any::Any + Send + Sync> = Arc::new(config);
-        let instance_any = self
+        let temp_actor_id = plexspaces_actor::ActorId::from_canonical(&temp_actor_id).map_err(|e| {
+            ApplicationError::StartupFailed(format!("invalid loader actor id: {e}"))
+        })?;
+        let instance = self
             .runtime
             .instantiate(
-                module_any,
+                module.clone(),
                 temp_actor_id,
                 &[], // No initial state needed
-                config_any,
+                config,
                 None, // No channel service for temporary instance
                 None, // No message sender for temporary instance
                 None, // No tuplespace provider for temporary instance
@@ -2001,8 +1962,8 @@ impl WasmApplication {
                 None, // No object registry for temporary instance
                 None, // No journal storage for temporary instance
                 None, // No blob service for temporary instance
-                None, // No outbound HTTP client for temporary instance
                 None, // No elastic pool for temporary instance
+                None, // No outbound HTTP client for temporary instance
             )
             .await
             .map_err(|e| {
@@ -2019,15 +1980,6 @@ impl WasmApplication {
                 );
                 ApplicationError::StartupFailed(error_msg)
             })?;
-        let instance =
-            plexspaces_wasm_runtime::wasm_runtime_helpers::extract_wasm_instance(instance_any)
-                .map_err(|e| {
-                    ApplicationError::StartupFailed(format!(
-                        "Failed to extract WasmInstance: {}",
-                        e
-                    ))
-                })?;
-
         // Call get_supervisor_tree() function
         let spec_bytes = instance.get_supervisor_tree().await.map_err(|e| {
             ApplicationError::StartupFailed(format!("Failed to call get_supervisor_tree: {}", e))
@@ -2629,8 +2581,12 @@ impl Application for WasmApplication {
         }
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    async fn bind_registration(&self, tenant_id: &str, name: &str) -> Result<(), ApplicationError> {
+        self.set_tenant_namespace(tenant_id.to_string(), name.to_string()).await
+    }
+
+    fn declared_spec(&self) -> Option<&ApplicationSpec> {
+        self.spec()
     }
 
     fn module_hash_for_cleanup(&self) -> Option<String> {
@@ -2832,7 +2788,7 @@ mod tests {
         }
     }
 
-    async fn create_test_runtime() -> Arc<dyn plexspaces_actor::WasmRuntimeTrait> {
+    async fn create_test_runtime() -> Arc<WasmRuntime> {
         Arc::new(
             WasmRuntime::new()
                 .await
@@ -3583,7 +3539,7 @@ mod tests {
     #[test]
     fn a_poisoned_instance_is_told_apart_from_a_plain_guest_failure() {
         use plexspaces_wasm_runtime::WasmError;
-        let poisoned = WasmError::ActorFunctionError("cannot enter component instance".into());
+        let poisoned = WasmError::GuestTrapped("handle-message: unreachable".into());
         let plain = WasmError::ActorFunctionError("handler raised".into());
 
         assert!(matches!(behavior_error_of(&poisoned), BehaviorError::InstancePoisoned(_)));

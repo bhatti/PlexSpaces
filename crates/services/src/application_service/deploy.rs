@@ -195,7 +195,7 @@ impl ApplicationServiceImpl {
         if self.is_registered(ctx, &req.application_id).await? {
             return Err(Status::already_exists(DUPLICATE_APPLICATION));
         }
-        let wasm_runtime = self.get_wasm_runtime().await?;
+        let wasm_runtime = self.get_wasm_runtime()?;
         // Decision: the module is scoped to the namespace of the application id (the one the
         // caller was authorized for), never to the caller's own namespace, which is empty for a
         // restricted token that sent no `x-namespace`. Rejected alternative: authorizing the
@@ -324,7 +324,7 @@ impl ApplicationServiceImpl {
     /// Deploys the WASM module bytes into the runtime and returns the module hash.
     async fn deploy_wasm_module(
         &self,
-        wasm_runtime: &std::sync::Arc<dyn plexspaces_actor::WasmRuntimeTrait>,
+        wasm_runtime: &std::sync::Arc<plexspaces_wasm_runtime::WasmRuntime>,
         wasm_module: &WasmModule,
         req: &DeployApplicationRequest,
         tenant_id: &str,
@@ -521,7 +521,7 @@ impl ApplicationServiceImpl {
 struct WasmApplicationParts {
     version: String,
     module_hash: String,
-    runtime: std::sync::Arc<dyn plexspaces_actor::WasmRuntimeTrait>,
+    runtime: std::sync::Arc<plexspaces_wasm_runtime::WasmRuntime>,
     spec: ApplicationSpec,
 }
 
@@ -829,7 +829,7 @@ mod tests {
             }))
             .await;
         service_locator
-            .register_application_manager(app_manager)
+            .register_application_manager(app_manager.clone())
             .await;
 
         let connectivity = Arc::new(RecordingNodeConnectivity::default());
@@ -837,7 +837,8 @@ mod tests {
             service_locator,
             Some(connectivity.clone() as Arc<dyn NodeConnectivity>),
             std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-        );
+        )
+        .with_application_manager(app_manager);
 
         // Use a minimal spec with no supervisor so start() doesn't try to spawn actors.
         let mut spec = ApplicationSpec {
@@ -909,7 +910,8 @@ mod tests {
             service_locator,
             Some(connectivity.clone() as Arc<dyn NodeConnectivity>),
             std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-        );
+        )
+        .with_application_manager(app_manager.clone());
 
         let mut request = Request::new(DeployApplicationRequest {
             application_id: "ssrf-app".to_string(),
@@ -964,8 +966,9 @@ mod tests {
                 service_locator: service_locator.clone(),
             }))
             .await;
-        service_locator.register_application_manager(app_manager).await;
-        let service = ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), metrics.clone());
+        service_locator.register_application_manager(app_manager.clone()).await;
+        let service = ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), metrics.clone())
+            .with_application_manager(app_manager);
 
         let mut request = Request::new(DeployApplicationRequest {
             application_id: "metered-app".to_string(),
@@ -1068,7 +1071,7 @@ mod tests {
             .set_node_context(Arc::new(TestNode { service_locator: service_locator.clone() }))
             .await;
         service_locator.register_application_manager(app_manager.clone()).await;
-        (ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)), app_manager)
+        (ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)).with_application_manager(app_manager.clone()), app_manager)
     }
 
     /// An API request of tenant `acme` in namespace `app` holding the namespace grant `grant`,
@@ -1106,8 +1109,7 @@ mod tests {
         let (service, manager) = native_fixture(false).await;
         let request = api_request("mine", "mine", &[], "").into_inner();
         let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "mine".into());
-        let runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait> =
-            Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap());
+        let runtime = Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap());
         let parts = WasmApplicationParts {
             version: request.version.clone(),
             module_hash: "hash".to_string(),
@@ -1284,7 +1286,8 @@ mod tests {
         let locator = Arc::new(ServiceLocatorImpl::new());
         let manager = Arc::new(ApplicationManagerImpl::new());
         locator.register_application_manager(manager.clone()).await;
-        let service = ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
+        let service = ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes))
+            .with_application_manager(manager.clone());
         let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".to_string(), "chat".to_string());
 
         assert!(!service.is_registered(&ctx, "chat").await.unwrap());

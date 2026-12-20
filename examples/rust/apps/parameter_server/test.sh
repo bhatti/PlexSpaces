@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _RUST_APPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
-source "${_RUST_APPS_ROOT}/test-common.sh"
+source "${_RUST_APPS_ROOT}/../../test-common.sh"
 WASM_FILE="$SCRIPT_DIR/parameter_server_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"

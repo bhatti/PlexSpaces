@@ -31,7 +31,7 @@ reqwest = { workspace = true, features = ["multipart"] }
 rcgen = "0.13"
 chrono = { workspace = true }
 # Builds the app zip that the node's deploy route reads (same crate and features as the node).
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [[bin]]
 name = "plexspaces"

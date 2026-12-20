@@ -637,7 +637,7 @@ mod upload_tests {
         let mut wasm = None;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
-            let name = entry.name().to_string();
+            let name = entry.name().unwrap().to_string();
             if name.ends_with(".wasm") && !name.contains('/') {
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).unwrap();
@@ -696,7 +696,7 @@ mod upload_tests {
                 let mut entry = archive.by_index(i).unwrap();
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).unwrap();
-                (entry.name().to_string(), bytes)
+                (entry.name().unwrap().to_string(), bytes)
             })
             .collect()
     }

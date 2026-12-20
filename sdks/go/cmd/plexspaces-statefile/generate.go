@@ -445,7 +445,7 @@ func (g *gen) helperBody(h *helper) (string, error) {
 func (g *gen) render(pkgName string, actors []actor) ([]byte, error) {
 	var b strings.Builder
 	for _, a := range actors {
-		fmt.Fprintf(&b, "\n// MarshalStateWASM snapshots %s after each message.\n", a.name)
+		fmt.Fprintf(&b, "\n// MarshalStateWASM snapshots %s for a checkpoint.\n", a.name)
 		fmt.Fprintf(&b, "func (a *%s) MarshalStateWASM() string {\n\treturn plexspaces.SafeMarshal(map[string]any{\n", a.name)
 		for _, f := range a.fields {
 			e, err := g.enc(f.typ, "a."+f.name)

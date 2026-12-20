@@ -88,6 +88,8 @@ pub struct Node {
     pub(super) idle_passivation: Arc<std::sync::Mutex<Option<super::background::StoppableTask>>>,
     /// The running stale-registration scan, so `shutdown` can stop it with the node.
     pub(super) stale_scan: Arc<std::sync::Mutex<Option<super::background::StoppableTask>>>,
+    /// The running expired-blob reaper, so `shutdown` stops it before blob storage closes.
+    pub(super) blob_reaper: Arc<std::sync::Mutex<Option<super::background::StoppableTask>>>,
     /// The running health evaluator (keeps the readiness results fresh and feeds `Watch`), so
     /// `shutdown` stops it after the final NOT_SERVING is published.
     pub(super) health_evaluator: Arc<std::sync::Mutex<Option<super::background::StoppableTask>>>,
@@ -152,6 +154,7 @@ impl Node {
             application_manager: Arc::new(ApplicationManager::new()), // ApplicationManager (NOT in ServiceLocator)
             idle_passivation: Arc::new(std::sync::Mutex::new(None)),
             stale_scan: Arc::new(std::sync::Mutex::new(None)),
+            blob_reaper: Arc::new(std::sync::Mutex::new(None)),
             health_evaluator: Arc::new(std::sync::Mutex::new(None)),
             workflow_runner: Arc::new(std::sync::Mutex::new(None)),
             shutdown_state: Arc::new(

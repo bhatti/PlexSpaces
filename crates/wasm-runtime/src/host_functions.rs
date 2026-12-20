@@ -38,6 +38,59 @@ pub const OUTBOX_UNAVAILABLE: &str = "outbox not available: message not persiste
 /// Error text of a task call when the node runs no task service (`runtime.tasks` is empty).
 pub const TASKS_UNAVAILABLE: &str = "background tasks are not enabled on this node";
 
+/// Why a tell or ask failed, as far as a guest or the outbox dispatcher acts on it.
+///
+/// The sender classifies at the source, where the typed registry error is still known, so no
+/// consumer has to guess from error text (an actor named `timeout-worker` is not a timeout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendErrorKind {
+    /// Backpressure: the target mailbox or the tenant's ask budget is full. Retry later.
+    ResourceExhausted,
+    /// No reply arrived in time.
+    Timeout,
+    /// The target does not exist.
+    ActorNotFound,
+    /// Anything else.
+    Internal,
+}
+
+/// A failed tell or ask: a [`SendErrorKind`] and the message a guest or log reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestSendError {
+    /// What went wrong.
+    pub kind: SendErrorKind,
+    /// Human-readable text; the polyglot world passes it to guests as is.
+    pub message: String,
+}
+
+impl GuestSendError {
+    /// An error of `kind` with `message`.
+    pub fn new(kind: SendErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for GuestSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GuestSendError {}
+
+/// An unclassified failure (setup, resolution, a missing dependency).
+impl From<String> for GuestSendError {
+    fn from(message: String) -> Self {
+        Self::new(SendErrorKind::Internal, message)
+    }
+}
+
+impl From<&str> for GuestSendError {
+    fn from(message: &str) -> Self {
+        Self::new(SendErrorKind::Internal, message)
+    }
+}
+
 /// Trait for sending messages from WASM actors to other actors
 ///
 /// ## Purpose
@@ -66,7 +119,7 @@ pub trait GuestMessageSender: Send + Sync {
         to: &str,
         message_type: &str,
         message: &[u8],
-    ) -> Result<(), String>;
+    ) -> Result<(), GuestSendError>;
 
     /// Extended send that carries idempotency metadata to the target mailbox.
     /// Default delegates to `send_message` (drops meta) — override to propagate.
@@ -78,7 +131,7 @@ pub trait GuestMessageSender: Send + Sync {
         message: &[u8],
         idempotency_key: &str,
         conflict_resolution: i32,
-    ) -> Result<(), String> {
+    ) -> Result<(), GuestSendError> {
         let _ = (idempotency_key, conflict_resolution);
         self.send_message(from, to, message_type, message).await
     }
@@ -143,7 +196,7 @@ pub trait GuestMessageSender: Send + Sync {
         message_type: &str,
         payload: Vec<u8>,
         timeout_ms: u64,
-    ) -> Result<Vec<u8>, String>;
+    ) -> Result<Vec<u8>, GuestSendError>;
 
     /// Spawn a new actor from a WASM module
     ///
@@ -807,7 +860,7 @@ impl HostFunctions {
         to: &str,
         message_type: &str,
         message: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), GuestSendError> {
         if let Some(sender) = &self.message_sender {
             sender.send_message(from, to, message_type, message).await
         } else {
@@ -832,7 +885,7 @@ impl HostFunctions {
         message: &[u8],
         idempotency_key: &str,
         conflict_resolution: i32,
-    ) -> Result<(), String> {
+    ) -> Result<(), GuestSendError> {
         if let Some(sender) = &self.message_sender {
             sender
                 .send_message_ex(from, to, message_type, message, idempotency_key, conflict_resolution)
@@ -1174,13 +1227,13 @@ impl HostFunctions {
         message_type: &str,
         payload: Vec<u8>,
         timeout_ms: u64,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, GuestSendError> {
         if let Some(sender) = &self.message_sender {
             sender
                 .ask(from, to, message_type, payload, timeout_ms)
                 .await
         } else {
-            Err("Message sender not configured for ask".to_string())
+            Err("Message sender not configured for ask".into())
         }
     }
 

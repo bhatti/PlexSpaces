@@ -16,7 +16,7 @@ mod tests {
     
     use plexspaces_wasm_runtime::component_host::MessagingImpl;
     use plexspaces_wasm_runtime::HostFunctions;
-    use plexspaces_wasm_runtime::GuestMessageSender;
+    use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError};
     use std::sync::Arc;
 
     /// Mock GuestMessageSender for testing
@@ -46,7 +46,7 @@ mod tests {
             _to: &str,
             _message_type: &str,
             _message: &[u8],
-        ) -> Result<(), String> {
+        ) -> Result<(), GuestSendError> {
             Ok(())
         }
 
@@ -57,7 +57,7 @@ mod tests {
             _message_type: &str,
             _payload: Vec<u8>,
             _timeout_ms: u64,
-        ) -> Result<Vec<u8>, String> {
+        ) -> Result<Vec<u8>, GuestSendError> {
             Ok(vec![])
         }
 
@@ -276,11 +276,11 @@ mod tests {
 
     #[async_trait]
     impl GuestMessageSender for SenderLog {
-        async fn send_message(&self, from: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+        async fn send_message(&self, from: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
             self.from.lock().unwrap().push(from.to_string());
             Ok(())
         }
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, String> {
+        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
             Ok(vec![])
         }
         async fn spawn_actor(&self, _: &str, _: &str, _: String, _: Vec<(String, String)>, _: Option<String>) -> Result<String, String> {

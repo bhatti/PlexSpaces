@@ -53,10 +53,14 @@
 
 use crate::config::{BootSource, Drive, MachineConfig, NetworkInterface};
 use crate::error::{FirecrackerError, FirecrackerResult};
-use hyper::{Body, Client, Method, Request, StatusCode};
-use hyperlocal::{UnixClientExt, Uri as UnixUri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, StatusCode};
+use hyper_util::client::legacy::Client;
+use hyperlocal::{UnixClientExt, UnixConnector, Uri as UnixUri};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 /// Firecracker API client for managing microVMs via Unix socket
 ///
@@ -95,8 +99,17 @@ pub struct FirecrackerApiClient {
     socket_path: String,
 
     /// Hyper HTTP client with Unix socket connector
-    client: Client<hyperlocal::UnixConnector>,
+    client: Client<UnixConnector, Full<Bytes>>,
+
+    /// Longest one request may take, from sending it to reading the whole response.
+    request_timeout: Duration,
 }
+
+/// How long one API request may take unless [`FirecrackerApiClient::with_request_timeout`]
+/// says otherwise. Firecracker answers its API in milliseconds; the bound only exists so a
+/// wedged VMM process cannot hang the caller forever (the VM lifecycle bounds the whole
+/// configuration with `VmTimeouts::configure`, and callers outside it have no other bound).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl FirecrackerApiClient {
     /// Create new API client connected to Firecracker Unix socket
@@ -121,7 +134,15 @@ impl FirecrackerApiClient {
         Self {
             socket_path: socket_path.as_ref().to_string_lossy().to_string(),
             client: Client::unix(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// Bounds every request of this client to `request_timeout` (connect, send and reading the
+    /// response). A request that exceeds it fails with [`FirecrackerError::ApiError`].
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
     }
 
     /// Set machine configuration (vCPU count, memory size)
@@ -446,90 +467,93 @@ impl FirecrackerApiClient {
     // Low-level HTTP methods
     // ========================================================================
 
+    /// Sends `request` and reads the whole response, within the request timeout.
+    ///
+    /// A timeout drops the exchange, but Firecracker may already have applied a PUT (for
+    /// example `InstanceStart`) whose answer never arrived: after a timeout read the VM's state
+    /// before repeating a non-idempotent action.
+    async fn round_trip(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> FirecrackerResult<(StatusCode, Bytes)> {
+        let exchange = async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|e| FirecrackerError::ApiError(format!("HTTP request failed: {}", e)))?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| FirecrackerError::ApiError(format!("Failed to read response: {}", e)))?
+                .to_bytes();
+            Ok((status, body))
+        };
+        tokio::time::timeout(self.request_timeout, exchange).await.map_err(|_| {
+            FirecrackerError::ApiError(format!(
+                "request timed out after {:?}",
+                self.request_timeout
+            ))
+        })?
+    }
+
+    /// Builds a request with an optional JSON body for `path` on the VM's socket.
+    fn build(&self, method: Method, path: &str, body: Option<String>) -> FirecrackerResult<Request<Full<Bytes>>> {
+        let builder = Request::builder().method(method).uri(UnixUri::new(&self.socket_path, path));
+        let request = match body {
+            Some(body) => builder
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body))),
+            None => builder.body(Full::new(Bytes::new())),
+        };
+        request.map_err(|e| FirecrackerError::ApiError(format!("Failed to build request: {}", e)))
+    }
+
     /// Send PUT request to Firecracker API
     async fn put(&self, path: &str, body: String) -> FirecrackerResult<()> {
-        let uri = UnixUri::new(&self.socket_path, path);
-        let request = Request::builder()
-            .method(Method::PUT)
-            .uri(uri)
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .map_err(|e| FirecrackerError::ApiError(format!("Failed to build request: {}", e)))?;
-
-        let response = self
-            .client
-            .request(request)
-            .await
-            .map_err(|e| FirecrackerError::ApiError(format!("HTTP request failed: {}", e)))?;
-
-        match response.status() {
+        let request = self.build(Method::PUT, path, Some(body))?;
+        let (status, body) = self.round_trip(request).await?;
+        let detail = String::from_utf8_lossy(&body);
+        match status {
             StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::CREATED => Ok(()),
-            StatusCode::BAD_REQUEST => Err(FirecrackerError::ConfigurationError(
-                "Invalid configuration".to_string(),
-            )),
+            StatusCode::BAD_REQUEST => Err(FirecrackerError::ConfigurationError(format!(
+                "Invalid configuration: {detail}"
+            ))),
             StatusCode::NOT_FOUND => Err(FirecrackerError::VmNotFound(path.to_string())),
             StatusCode::INTERNAL_SERVER_ERROR => Err(FirecrackerError::VmOperationFailed(
-                "Firecracker internal error".to_string(),
+                format!("Firecracker internal error: {detail}"),
             )),
             code => Err(FirecrackerError::ApiError(format!(
-                "Unexpected status code: {}",
-                code
+                "Unexpected status code: {code} - {detail}"
             ))),
         }
     }
 
     /// Send PATCH request to Firecracker API
     async fn patch(&self, path: &str, body: String) -> FirecrackerResult<()> {
-        let uri = UnixUri::new(&self.socket_path, path);
-        let request = Request::builder()
-            .method(Method::PATCH)
-            .uri(uri)
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .map_err(|e| FirecrackerError::ApiError(format!("Failed to build request: {}", e)))?;
-
-        let response = self
-            .client
-            .request(request)
-            .await
-            .map_err(|e| FirecrackerError::ApiError(format!("HTTP request failed: {}", e)))?;
-
-        match response.status() {
+        let request = self.build(Method::PATCH, path, Some(body))?;
+        let (status, body) = self.round_trip(request).await?;
+        let detail = String::from_utf8_lossy(&body);
+        match status {
             StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
-            StatusCode::BAD_REQUEST => Err(FirecrackerError::ConfigurationError(
-                "Invalid configuration".to_string(),
-            )),
+            StatusCode::BAD_REQUEST => Err(FirecrackerError::ConfigurationError(format!(
+                "Invalid configuration: {detail}"
+            ))),
             StatusCode::NOT_FOUND => Err(FirecrackerError::VmNotFound(path.to_string())),
             code => Err(FirecrackerError::ApiError(format!(
-                "Unexpected status code: {}",
-                code
+                "Unexpected status code: {code} - {detail}"
             ))),
         }
     }
 
     /// Send GET request to Firecracker API
     async fn get(&self, path: &str) -> FirecrackerResult<String> {
-        let uri = UnixUri::new(&self.socket_path, path);
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(uri)
-            .body(Body::empty())
-            .map_err(|e| FirecrackerError::ApiError(format!("Failed to build request: {}", e)))?;
-
-        let response = self
-            .client
-            .request(request)
-            .await
-            .map_err(|e| FirecrackerError::ApiError(format!("HTTP request failed: {}", e)))?;
-
-        let status = response.status();
-        let body_bytes = hyper::body::to_bytes(response.into_body())
-            .await
-            .map_err(|e| FirecrackerError::ApiError(format!("Failed to read response: {}", e)))?;
-
-        let body_str = String::from_utf8(body_bytes.to_vec())
+        let request = self.build(Method::GET, path, None)?;
+        let (status, body) = self.round_trip(request).await?;
+        let body_str = String::from_utf8(body.to_vec())
             .map_err(|e| FirecrackerError::ApiError(format!("Invalid UTF-8 response: {}", e)))?;
-
         match status {
             StatusCode::OK => Ok(body_str),
             StatusCode::NOT_FOUND => Err(FirecrackerError::VmNotFound(path.to_string())),
@@ -576,6 +600,34 @@ pub struct InstanceInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request to a socket whose server accepts the connection and never answers fails
+    /// at the client's bound instead of hanging. The clock is paused: the bound elapses at
+    /// once, with no real wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_the_server_never_answers_fails_at_the_request_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("fc.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // Holds every accepted connection open without reading or replying.
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = FirecrackerApiClient::new(&socket).with_request_timeout(Duration::from_secs(3));
+
+        let error = client.get_instance_info().await.unwrap_err();
+
+        match error {
+            FirecrackerError::ApiError(message) => {
+                assert!(message.contains("timed out after 3s"), "{message}")
+            }
+            other => panic!("expected a timeout ApiError, got {other:?}"),
+        }
+    }
+
 
     #[test]
     fn test_api_client_creation() {

@@ -16,7 +16,8 @@
 
 use base64::Engine;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use p256::{PublicKey, SecretKey};
 use plexspaces_proto::security::v1::ApiToken;
@@ -263,7 +264,8 @@ fn key_file_mode_too_open(mode: u32) -> bool {
 
 /// Generate an EC P-256 private key as a PKCS#8 PEM, using the operating system's RNG.
 fn generate_ec_private_key_pem() -> Result<String, JwtKeyError> {
-    let secret = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let secret = SecretKey::try_generate()
+        .map_err(|e| JwtKeyError::KeyGeneration(format!("operating system RNG failed: {e}")))?;
     let pem = secret
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|e| JwtKeyError::KeyGeneration(format!("EC key encoding failed: {e}")))?;
@@ -393,7 +395,7 @@ fn parse_private_key(text: &str) -> Result<SecretKey, JwtKeyError> {
 /// Returns the base64url (no padding) affine coordinates of a P-256 public key.
 fn public_coordinates(public: &PublicKey) -> Result<(String, String), JwtKeyError> {
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let point = public.to_encoded_point(false);
+    let point = public.to_sec1_point(false);
     match (point.x(), point.y()) {
         (Some(x), Some(y)) => Ok((engine.encode(x), engine.encode(y))),
         _ => Err(JwtKeyError::InvalidKey("EC public key has no affine coordinates".into())),

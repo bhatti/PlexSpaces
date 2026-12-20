@@ -102,7 +102,7 @@ impl SqlBlobRepository {
             })?;
 
         for (idx_name, idx_sql) in SQLITE_INDEXES {
-            sqlx::query(idx_sql)
+            sqlx::query(sqlx::AssertSqlSafe(idx_sql))
                 .execute(&mut *conn)
                 .await
                 .map_err(|e| {
@@ -141,11 +141,13 @@ const SQLITE_CREATE_TABLE: &str = r#"
                 "#;
 
 /// SQLite indexes as `(name for error logs, statement)`.
-const SQLITE_INDEXES: [(&str, &str); 3] = [
+const SQLITE_INDEXES: [(&str, &str); 4] = [
     ("idx_blob_metadata_tenant_namespace",
      "CREATE INDEX IF NOT EXISTS idx_blob_metadata_tenant_namespace ON blob_metadata(tenant_id, namespace)"),
     ("idx_blob_metadata_sha256",
      "CREATE INDEX IF NOT EXISTS idx_blob_metadata_sha256 ON blob_metadata(tenant_id, namespace, sha256)"),
+    ("idx_blob_metadata_expires_at",
+     "CREATE INDEX IF NOT EXISTS idx_blob_metadata_expires_at ON blob_metadata(expires_at) WHERE expires_at IS NOT NULL"),
     ("idx_blob_metadata_scope_name",
      "CREATE UNIQUE INDEX IF NOT EXISTS idx_blob_metadata_scope_name ON blob_metadata(tenant_id, namespace, name)"),
 ];
@@ -227,6 +229,11 @@ fn list_conditions(ctx: &RequestContext, filters: &ListFilters) -> (String, Vec<
             push(&|n| format!("{column} = ${n}"), vec![value.clone()]);
         }
     }
+    // `now` is a number, not user input, so it is inlined instead of taking a bind slot.
+    clauses.push(format!(
+        "(expires_at IS NULL OR expires_at > {})",
+        Utc::now().timestamp_millis()
+    ));
     (clauses.join(" AND "), binds)
 }
 
@@ -296,7 +303,7 @@ impl SqlBlobRepository {
             "SELECT {COLUMNS} FROM blob_metadata \
              WHERE tenant_id = $1 AND namespace = $2 AND name = $3"
         );
-        let existing = sqlx::query(&select)
+        let existing = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(ctx.tenant_id())
             .bind(ctx.namespace())
             .bind(&metadata.name)
@@ -368,12 +375,14 @@ impl BlobRepository for SqlBlobRepository {
     async fn get(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Option<BlobMetadata>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM blob_metadata \
-             WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3"
+             WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3 \
+             AND (expires_at IS NULL OR expires_at > $4)"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(blob_id)
             .bind(ctx.tenant_id())
             .bind(ctx.namespace())
+            .bind(Utc::now().timestamp_millis())
             .fetch_optional(&*self.pool)
             .await?;
         row.as_ref().map(row_to_metadata).transpose()
@@ -439,7 +448,7 @@ impl BlobRepository for SqlBlobRepository {
         let (where_clause, binds) = list_conditions(ctx, filters);
 
         let count_sql = format!("SELECT COUNT(*) FROM blob_metadata WHERE {where_clause}");
-        let mut count_query = sqlx::query(&count_sql);
+        let mut count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql));
         for bind in &binds {
             count_query = count_query.bind(bind);
         }
@@ -451,7 +460,7 @@ impl BlobRepository for SqlBlobRepository {
             binds.len() + 1,
             binds.len() + 2
         );
-        let mut list_query = sqlx::query(&list_sql);
+        let mut list_query = sqlx::query(sqlx::AssertSqlSafe(list_sql));
         for bind in &binds {
             list_query = list_query.bind(bind);
         }
@@ -466,6 +475,20 @@ impl BlobRepository for SqlBlobRepository {
             .map(row_to_metadata)
             .collect::<BlobResult<_>>()?;
         Ok((results, total_count))
+    }
+
+    async fn list_expired(&self, now: DateTime<Utc>, limit: i64) -> BlobResult<Vec<BlobMetadata>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM blob_metadata \
+             WHERE expires_at IS NOT NULL AND expires_at <= $1 \
+             ORDER BY expires_at, blob_id LIMIT $2"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now.timestamp_millis())
+            .bind(limit)
+            .fetch_all(&*self.pool)
+            .await?;
+        rows.iter().map(row_to_metadata).collect()
     }
 }
 

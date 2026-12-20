@@ -13,7 +13,7 @@ license.workspace = true
 description = "Unified database migrations for PlexSpaces (SQLite and PostgreSQL)"
 
 [dependencies]
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "sqlite", "postgres", "migrate"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite", "postgres", "migrate"] }
 tracing = "0.1"
 tokio = { version = "1", features = ["time"] }
 plexspaces-common = { path = "../crates/common" }

@@ -213,10 +213,12 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 `enabled`, `auto_start`, `type` and `metadata` are release-config (YAML) settings; they are not keys of this file and are rejected as unknown. A deploy through the API or the CLI starts the application immediately, and the apps-directory loader starts every application it registers, so neither key could change anything; they only control which release-config applications the node starts at boot. Rejected alternative: accepting them as inert keys, which is the bug class the strict parser removed (a file saying `auto_start = false` that still starts).
 
 **Resource Limits**:
-- Fuel limits are configured via `WasmConfig.limits.max_fuel` (default: 10 billion units). The budget applies to each message an actor handles (it is not used up over the actor's lifetime); a message that exceeds it fails with `wasm trap: all fuel consumed by WebAssembly` in the error text. Debug builds of a guest burn far more fuel than release builds, so a handler that loops over a large workload in one call (a benchmark) may need a release build or a smaller workload per call
+- Fuel limits are configured via `WasmConfig.limits.max_fuel` (default: 10 billion units). Fuel units are version-dependent: wasmtime 48 meters about 15x more units for the same work than wasmtime 25, so a `max_fuel` tuned on an older runtime may be too small after an upgrade (the Python guest's start-up alone costs 16 to 32 million units; a budget below that cannot even start it). Size `max_fuel` by measuring the guest's heaviest message on the runtime you deploy, then leave a wide margin; the default needs no change. The budget applies to each message an actor handles (it is not used up over the actor's lifetime); a message that exceeds it fails with `wasm trap: all fuel consumed by WebAssembly` in the error text. Debug builds of a guest burn far more fuel than release builds, so a handler that loops over a large workload in one call (a benchmark) may need a release build or a smaller workload per call
 - For operations requiring heavy JSON serialization or complex computations, increase fuel limits
 - Fuel is consumed during execution (ops, memory access, calls)
 - Zero = unlimited (not recommended for untrusted code)
+- Wall-clock limit: `WasmConfig.limits.max_execution_time` (unset or zero = none) bounds each guest call (`init`, `handle`, `get-state`, `set-state`) in real time, host calls it waits on included; fuel only counts instructions the guest executes, so a guest blocked in a host call (for example an ask with a long timeout) is stopped only by this limit. On expiry the instance is treated as trapped: the call fails with `exceeded max_execution_time`, the actor stops and its supervisor restarts it. Counted in `plexspaces_wasm_call_timeouts_total`
+- Modules are compiled once per node start and cached by content hash (measured 18 ms Rust, 64 ms Go, about 0.7 s TypeScript and Python); there is no ahead-of-time image setting
 
 **ApplicationSpec Usage**:
 - The ApplicationSpec is passed to `WasmApplication::new(application_id, version, module_hash, runtime, Some(spec))`, which implements the `Application` trait; the application's name, namespace and registry key all come from `application_id`
@@ -1549,28 +1551,37 @@ Float sanitization (converting floats to strings) is **only** applied in the `ge
 
 If you encounter `"unsupported operand type(s) for +=: 'float' and 'str'"` errors in inter-actor ask responses, ensure your WASM module is built with the latest SDK (>= v0.2.0) where this fix is applied.
 
-### Re-Instantiation After handle() (wasmtime Component Model)
+### Actor Instance Lifecycle (wasmtime Component Model)
 
-Component-model WASM actors are **re-instantiated after each `handle()` call**. This is required because wasmtime (version 25 in the workspace) raises a "cannot enter component instance" trap when a component is called a second time (see [wasmtime#8943](https://github.com/bytecodealliance/wasmtime/issues/8943)).
+A component-model actor owns **one component instance and one wasmtime Store for its whole
+life**. `init()` runs once at birth and every message is one guest call on the same instance, so
+the guest keeps its own state between messages and a message does not pay for a new store or a
+guest-runtime start (for Python, a whole interpreter). An instance is never shared or reused
+across actors, which keeps tenant isolation simple.
 
-**How it works:**
-1. Actor receives a message → `handle()` is called on the WASM instance
-2. After `handle()` returns, the runtime calls `get_state()` to capture actor state
-3. A new WASM instance is created from the same compiled module
-4. `set_state()` restores the captured state on the new instance
-5. The new instance is ready for the next message
+Decisions:
+1. **No per-message re-instantiation.** The old workaround (a fresh Store after every call, state
+   carried by `get_state()`/`set_state()`) was based on wasmtime#8943, which was a missing
+   `post_return` in the reporter's code, not a runtime defect: wasmtime 25 already serves
+   consecutive calls on one store (test `one_store_serves_consecutive_calls_and_keeps_guest_state`).
+   Removing it dropped per-message latency and per-actor memory (numbers in
+   [wasm-performance.md](wasm-performance.md)) and ended the loss of in-guest fields that
+   `state()` did not declare.
+2. **A trap crashes the actor** (let it crash). A guest *error* (the `Err` of `handle`) is an
+   ordinary failure and the actor continues. A *trap* (out of fuel, out of memory,
+   `unreachable`) leaves the component instance unusable by design, so the call fails with the
+   typed `WasmError::GuestTrapped` (`WASM_ERROR_CODE_GUEST_TRAPPED`), which poisons the actor;
+   its supervisor restarts it with a fresh instance (`init`, then durable-journal replay when
+   durability is on). A non-durable guest therefore loses its in-memory state on a trap.
+3. **Fuel is a per-message budget**, refilled before every call (`max_fuel`).
+4. **`get_state()`/`set_state()` remain** for checkpoints, durable recovery and migration; the
+   runtime no longer calls them around each message.
 
-**Concurrency Control:**
-- **Per-actor re-instantiation lock**: Each `WasmInstance` has a semaphore (permit count 1) that serializes re-instantiations per actor. Both must be held where applicable: drop any component_state lock before acquiring the per-actor lock to avoid deadlock (see `crates/wasm-runtime/tests/simple_actor_deadlock.rs`).
-- **Global instantiation cap**: `WasmRuntime` holds a global semaphore used for **both** initial instantiation (virtual actor activation) and re-instantiation (after `handle()`). The permit count is set by **`WasmConfig.max_concurrent_instantiations`** (default: 7) as back-pressure for spawn bursts: extra instantiations wait for a permit. Raise it if spawn latency under load matters more than CPU headroom.
-- **Sequential processing per actor**: Only one re-instantiation at a time per actor; messages queue in the mailbox.
-- **Observability**: Metrics track re-instantiation duration, errors, and queue depth (see `plexspaces_wasm_reinstantiation_*` metrics).
-
-**State preservation:** The `get_state()`/`set_state()` cycle preserves all `state()` fields. Fields **not** declared with `state()` are lost across re-instantiation. For large derived data (e.g., data shards), regenerate from deterministic seeds rather than persisting.
-
-**Dependency on wasmtime:** Re-instantiation is needed because the pinned wasmtime (25) cannot call a component a second time. A wasmtime version with re-entrant component calls (`component-model-async`) would make the re-instantiation step, and its per-message overhead, unnecessary.
-
-**Impact on performance:** Re-instantiation adds per-message overhead (typically 1-5ms for Python actors). The per-actor lock ensures reliable operation without hitting Wasmtime's concurrent limits, even under high message rates. For high-throughput single-actor scenarios, consider using traditional (non-component) WASM modules.
+**Concurrency control:**
+- **Global instantiation cap**: `WasmRuntime` holds a semaphore around every instantiation (actor
+  start or restart); its size is **`WasmConfig.max_concurrent_instantiations`**, so a spawn burst
+  cannot exhaust CPU and memory.
+- **Sequential processing per actor**: the Store is behind one lock; messages queue in the mailbox.
 
 ### Metrics
 

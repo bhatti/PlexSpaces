@@ -37,7 +37,11 @@ load-test/
 ├── scripts/                      Custom Node.js capacity scripts (no k6 dependency)
 │   ├── package.json              npm manifest (ws dependency)
 │   ├── actor_capacity.js         Spawn actors until RSS limit — N concurrent workers
-│   └── ws_capacity.js            Open WS connections until RSS limit — batched ramp
+│   ├── ws_capacity.js            Open WS connections until RSS limit — batched ramp
+│   ├── check_toolchains.sh       Lists every missing tool for the chosen languages, with its install command
+│   ├── core_api_matrix.sh        Ask, tell, spawn and memory per actor, embedded versus every guest, one report
+│   ├── wasm_vs_embedded.sh       Same ask scenario on every language, one markdown table (see below)
+│   └── summarize_matrix.py       Builds that table from the run reports (test_summarize_matrix.py)
 ├── profiling/
 │   └── capture.sh                CPU flamegraph capture (samply/perf/macOS sample)
 ├── monitoring/
@@ -50,19 +54,9 @@ load-test/
     ├── stats.py                  Median/IQR/Welch t-test for repeated runs (`--selftest`)
 ```
 
-### Not currently wired
+### Parked k6 scripts
 
-Seven k6 scripts in `k6/scenarios/` are kept but no scenario reaches them, so `run.sh` never runs them:
-
-| Script | Measures | To wire it |
-|--------|----------|------------|
-| `echo_grpc.js` | The echo round trip over gRPC (`ActorService.AskReply`), one connection per VU | a `kind` that runs it and the proto include paths (`PROTO_ROOT`, `PROTO_VALIDATE`, `PROTO_GOOGLEAPIS`, `PROTO_GRPC_GW`) |
-| `grpc_connections.js` | The inbound gRPC connection ceiling, ramp 50 to 2000 | the same proto paths and a `kind` |
-| `kv_grpc.js` | KV put and get over gRPC, to separate transport cost from `kv_http.js` | the same proto paths and a `kind` |
-| `process_group.js`, `elastic_pool.js`, `shard_group.js` | REST calls to `/api/v1/process-groups`, `/api/v1/pools` and `/api/v1/actors/shard-groups`, which no server serves (gRPC-only; `shard_group.js` got a 404 at setup) | superseded by the `process-group`, `elastic-pool` and `shard-group` `actor_bench` sections; delete the scripts, or rewrite over gRPC if an end-to-end number is needed |
-| `ws_connections.js` | WebSocket thin-node ramp through k6 | `kind: ws-connections` runs the Node.js client (`scripts/ws_capacity.js`) instead; point it here to use k6 |
-
-Direct use: `k6 run -e MAX_LEVEL=500 load-test/k6/scenarios/ws_connections.js` and the like.
+Seven scripts in `k6/scenarios/` are run by no scenario (`echo_grpc.js`, `grpc_connections.js`, `kv_grpc.js`: gRPC variants that need the proto include paths; `ws_connections.js`: the Node.js `ws-capacity` client replaced it; `process_group.js`, `elastic_pool.js`, `shard_group.js`: they call REST routes no server serves and are replaced by the in-process `actor_bench` sections). Run one directly with `k6 run -e MAX_LEVEL=500 load-test/k6/scenarios/ws_connections.js`.
 
 Reports land in **`load-test-data/<run-id>/lang-<name>/`** (gitignored) — one subdirectory per language, each with its own server log, metrics CSV, and k6 output files.
 
@@ -138,6 +132,7 @@ Go) is rejected before anything is built.
 | Scenario | What it measures |
 |----------|------------------|
 | `smoke` | 30 s sanity check: ask on a regular actor, 10 VUs. |
+| `wasm-matrix` | Ask on one actor at 1, 10 and 100 VUs, 20 s each, on every language: the embedded-versus-WASM comparison (see "Embedded Rust versus WASM"). |
 | `ask-regular`, `tell-regular` | Request-reply and fire-and-forget on pre-spawned in-memory actors, a VU ladder (1, 10, 50, 100, 200, 500, 1000; 15 s each) so the report shows latency, throughput, CPU and memory by client count and the knee. |
 | `ask-1000`, `tell-1000` | *Retired, still runnable:* 1000 clients for 2 minutes (a soak); the 1000-VU step of `ask-regular` / `tell-regular` is the current measurement. |
 | `actor-kinds` | Ask on **regular, virtual, durable and durable-mailbox** actors, side by side (rust-embedded). |
@@ -150,7 +145,6 @@ Go) is rejected before anything is built.
 | `shard-group` | In-process (no HTTP): 500 shards, 20 rounds of scatter-gather, all-reduce (SUM) and barrier; every shard's answer and the sum are checked (rust-embedded). |
 | `process-group` | In-process (no HTTP): join 500 actors to a ProcessGroup, publish 100 messages to all, check every delivery (rust-embedded). |
 | `elastic-pool` | In-process (no HTTP): clients cycle checkout and checkin on an ElasticPool of 10 to 200 workers; checkout latency under contention (rust-embedded). The pool scales up only when clients outnumber the 10 initial workers. |
-
 | `kv`, `spawn` | Key-value operations; actor spawn and lifecycle. |
 | `vu-sweep` | **Scalability:** ask at 1, 10, 50, 100, 200, 500 and 1000 VUs (30 s each): throughput and latency curves, the saturation point, CPU per request and memory per load level (rust-embedded). |
 | `actor-sweep` | **Cost of an actor at scale:** idle actors from 1k up to 1M (stops at the memory budget): bytes per actor against the target, spawn rate, and whether ask latency degrades as the count grows (rust-embedded). |
@@ -671,10 +665,10 @@ Before starting, `run.sh` prints a warning when swap is already above 80% (timin
 
 | Observation | Interpretation |
 |-------------|---------------|
-| rust-wasm 7–10× slower than rust-embedded | wasmtime#8943 Store-per-message cold start — every message recreates the WASM instance |
-| go/typescript 10–25× slower | Same cold start + language interpreter overhead |
-| python 40–50× slower | Componentize-py interpreter on top of WASM cold start |
-| WASM reinstantiations = message count | 100% cold start — pre-warming helps warmup but wasmtime#8943 is structural |
+| rust-wasm slower than rust-embedded | Guest call and host-call marshalling. The per-message instance re-creation (wasmtime#8943 workaround) was removed on 2026-12-17; earlier 7–10× figures predate that and need re-measuring |
+| go/typescript slower (earlier runs: 10–25×) | Language runtime inside the guest; re-measure after the persistent-store change |
+| python slower (earlier runs: 40–50×) | Componentize-py interpreter inside the guest; re-measure after the persistent-store change |
+| WASM reinstantiations = message count | Obsolete: actors no longer re-instantiate per message, and the `plexspaces_wasm_reinstantiation_*` metrics are gone |
 | All WASM equally slow | WASM sandbox cost, not language |
 | Memory flat under load | Healthy — no leak |
 | Memory growing per request | Leak — check snapshots/ and flamegraph allocations |
@@ -791,3 +785,77 @@ Expected on the reference machine (`darwin-arm64-14c-36g`):
 **Memory safety**: `run.sh` runs `monitoring/collect.sh` (kills the run above 8,192 MB, 8 CPUs or on swap growth; the capacity scenarios use their own `mem_limit_mb`). For anything outside `run.sh` (cargo-mutants, ad-hoc benches) wrap the command: `load-test/monitoring/guard.sh 3072 <command...>`.
 
 **Not covered here**: the k6 HTTP scenarios other than `smoke` and `ask-regular` were never compared before and after the changes.
+
+## Embedded Rust versus WASM (Rust, Python, Go, TypeScript)
+
+One command runs the same request-reply scenario (`wasm-matrix`: ask on one actor at 1, 10 and 100
+VUs, 20 s each) on every language and prints one table of throughput, p50/p99 latency, server RSS
+and CPU per request at the VU step you choose.
+
+**Where to run it.** Linux is the reference: macOS has no copy-on-write memory images and
+overstates WASM memory about 2.7 times. The container below is the reproducible setup; a macOS or
+Linux machine with the toolchains works too (use it for a smoke test, not for published numbers).
+
+### Option 1: the reference container (Linux)
+
+```bash
+# From the repository root. The image holds Rust 1.95, Go, TinyGo, wasm-tools, k6, Node and componentize-py.
+docker build -f load-test/Dockerfile.bench -t plexspaces-bench .
+docker run --rm -it -v "$PWD":/work -v plex-bench-target:/work/target -w /work plexspaces-bench bash
+
+# Inside the container:
+load-test/scripts/wasm_vs_embedded.sh --vus 10
+```
+
+### Option 2: your machine
+
+```bash
+# 1. See what is missing (prints an install command for each missing tool), install it, repeat until clean.
+load-test/scripts/check_toolchains.sh
+#    Typical fixes:
+#      rustup target add wasm32-wasip1
+#      cargo install wasm-tools
+#      brew install tinygo binaryen k6          (macOS)
+#      npm install -g @bytecodealliance/jco @bytecodealliance/componentize-js
+#      pip install componentize-py && pip install -e sdks/python
+
+# 2. Run every language, or a subset.
+load-test/scripts/wasm_vs_embedded.sh --vus 10
+load-test/scripts/wasm_vs_embedded.sh --langs "rust-embedded rust-wasm" --vus 10
+```
+
+The script checks the tools first and stops with the full list of missing ones; it also stops
+if a language's build or deploy fails (no report), so a table never silently omits a row.
+`--vus` must be a step of the scenario (1, 10 or 100). Each run starts its own servers with a
+scratch `HOME`, so your `~/plexspaces` state is never touched (`run.sh --start-server` wipes it).
+Output: one directory per language under `load-test-data/<run-id>/`, each with its `report.md`.
+
+```text
+# => | language | req/s | p50 | p99 | RSS max | CPU per request |
+```
+
+### Everything in one command
+
+`load-test/scripts/core_api_matrix.sh --vus 10` runs ask, tell, spawn and memory per actor and the embedded in-process benchmark, and prints all tables (about 10 minutes per language). Add `--langs "rust-embedded rust-wasm"` to limit it. `run.sh` builds the `plexspaces` server only when `target/release/plexspaces` is missing: delete it first after changing framework code, or you measure the old binary.
+
+### Per actor: memory and spawn time (in-process, no HTTP)
+
+```bash
+WASM_FOOTPRINT_GUEST=rust   cargo bench -p plexspaces-wasm-runtime --bench wasm_footprint
+WASM_FOOTPRINT_GUEST=python cargo bench -p plexspaces-wasm-runtime --bench wasm_footprint
+# Any load-test guest (build it first with `bash load-test/build.sh go`, `typescript`, `python` or `rust-wasm`):
+WASM_FOOTPRINT_MODULE=target/load-test/go/perf_actor/perf_actor.wasm WASM_FOOTPRINT_LABEL=go \
+  cargo bench -p plexspaces-wasm-runtime --bench wasm_footprint
+```
+
+Run this on Linux as well. See [WASM performance](../docs/wasm-performance.md) for the measured
+numbers and what they mean.
+
+### Troubleshooting
+
+| Message | Fix |
+|---------|-----|
+| `Rust target wasm32-wasip1 not installed` | `rustup target add wasm32-wasip1` |
+| `componentize-py` or `import plexspaces` fails | `pip install componentize-py && pip install -e sdks/python` (the Python build activates `$PLEXSPACES_VENV`, default `~/venv`, when it exists) |
+| `--vus N is not a step of wasm-matrix` | use 1, 10 or 100, or edit `vus:` in `scenarios/wasm-matrix.yaml` |
+| `run of <lang> produced no report` | read that language's build or deploy error just above it in the output |

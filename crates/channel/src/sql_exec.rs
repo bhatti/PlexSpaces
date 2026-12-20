@@ -65,9 +65,10 @@ fn backend_error(what: &str, e: sqlx::Error) -> ChannelError {
     ChannelError::BackendError(format!("{what}: {e}"))
 }
 
-/// Executes `sql` and returns the number of affected rows.
+/// Executes `sql` and returns the number of affected rows. Every `sql` here is built by this crate
+/// from fixed templates (values travel as binds), which is what `AssertSqlSafe` asserts.
 pub(crate) async fn execute(pool: &SqlPool, what: &str, sql: &str, args: &[Arg<'_>]) -> ChannelResult<u64> {
-    on_pool!(pool, p => bind_all!(sqlx::query(sql), args)
+    on_pool!(pool, p => bind_all!(sqlx::query(sqlx::AssertSqlSafe(sql)), args)
         .execute(p)
         .await
         .map(|r| r.rows_affected()))
@@ -81,7 +82,7 @@ pub(crate) async fn scalar(
     sql: &str,
     args: &[Arg<'_>],
 ) -> ChannelResult<Option<i64>> {
-    on_pool!(pool, p => bind_all!(sqlx::query_scalar::<_, i64>(sql), args)
+    on_pool!(pool, p => bind_all!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)), args)
         .fetch_optional(p)
         .await)
     .map_err(|e| backend_error(what, e))
@@ -94,7 +95,7 @@ pub(crate) async fn pair(
     sql: &str,
     args: &[Arg<'_>],
 ) -> ChannelResult<Option<(i64, String)>> {
-    on_pool!(pool, p => bind_all!(sqlx::query_as::<_, (i64, String)>(sql), args)
+    on_pool!(pool, p => bind_all!(sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(sql)), args)
         .fetch_optional(p)
         .await)
     .map_err(|e| backend_error(what, e))
@@ -107,7 +108,7 @@ pub(crate) async fn text_triples(
     sql: &str,
     args: &[Arg<'_>],
 ) -> ChannelResult<Vec<(String, String, String)>> {
-    on_pool!(pool, p => bind_all!(sqlx::query_as::<_, (String, String, String)>(sql), args)
+    on_pool!(pool, p => bind_all!(sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql)), args)
         .fetch_all(p)
         .await)
     .map_err(|e| backend_error(what, e))
@@ -121,7 +122,7 @@ pub(crate) async fn message_rows(
     args: &[Arg<'_>],
 ) -> ChannelResult<Vec<MessageRow>> {
     on_pool!(pool, p => {
-        let rows = bind_all!(sqlx::query(sql), args).fetch_all(p).await;
+        let rows = bind_all!(sqlx::query(sqlx::AssertSqlSafe(sql)), args).fetch_all(p).await;
         rows.map(|rows| rows.iter().map(|row| MessageRow {
             id: row.get(0),
             message: row.get(1),

@@ -118,9 +118,6 @@ impl Application for RecordingApp {
         plexspaces_proto::v1::application::HealthStatus::HealthStatusHealthy
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 fn app(name: &str, dependencies: &[&str], events: &Events) -> RecordingApp {

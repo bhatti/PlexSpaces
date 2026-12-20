@@ -267,10 +267,10 @@ impl PostgresJournalStorage {
     }
 
     async fn history_bounds(&self, scope: Scope<'_>, actor_id: &str) -> JournalResult<HistoryBounds> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT MAX(sequence) as max_seq, MIN({TIMESTAMP_MS}) as min_ts, MAX({TIMESTAMP_MS}) as max_ts \
              FROM actor_events WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3"
-        ))
+        )))
         .bind(scope.tenant)
         .bind(scope.namespace)
         .bind(actor_id)
@@ -381,12 +381,12 @@ impl CheckpointStore for PostgresJournalStorage {
         actor_id: &str,
     ) -> JournalResult<Checkpoint> {
         let scope = Scope::of(ctx)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT actor_id, sequence, {TIMESTAMP_MS} as timestamp_ms, \
              state_data, compression, metadata, state_schema_version \
              FROM checkpoints WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 \
              ORDER BY sequence DESC LIMIT 1"
-        ))
+        )))
         .bind(scope.tenant)
         .bind(scope.namespace)
         .bind(actor_id)
@@ -466,9 +466,9 @@ impl ScopedPurge for PostgresJournalStorage {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut deleted = 0;
         for table in ACTOR_TABLES {
-            deleted += sqlx::query(&format!(
+            deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3"
-            ))
+            )))
             .bind(scope.tenant)
             .bind(scope.namespace)
             .bind(actor_id)
@@ -486,9 +486,9 @@ impl ScopedPurge for PostgresJournalStorage {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut deleted = 0;
         for table in ACTOR_TABLES {
-            deleted += sqlx::query(&format!(
+            deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE tenant_id = $1 AND namespace = $2"
-            ))
+            )))
             .bind(scope.tenant)
             .bind(scope.namespace)
             .execute(&mut *tx)
@@ -565,11 +565,11 @@ impl EventStore for PostgresJournalStorage {
         from_sequence: u64,
     ) -> JournalResult<Vec<ActorEvent>> {
         let scope = Scope::of(ctx)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM actor_events \
              WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 AND sequence >= $4 \
              ORDER BY sequence ASC"
-        ))
+        )))
         .bind(scope.tenant)
         .bind(scope.namespace)
         .bind(actor_id)
@@ -589,11 +589,11 @@ impl EventStore for PostgresJournalStorage {
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)> {
         let scope = Scope::of(ctx)?;
         let window = PageWindow::from_request(page_request)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM actor_events \
              WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 AND sequence >= $4 \
              ORDER BY sequence ASC LIMIT $5 OFFSET $6"
-        ))
+        )))
         .bind(scope.tenant)
         .bind(scope.namespace)
         .bind(actor_id)

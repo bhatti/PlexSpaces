@@ -313,7 +313,7 @@ The two files use different `component` labels (`deployment-node`, `statefulset-
 
 #### Prerequisites
 
-- Rust 1.93.0 (pinned by `rust-toolchain.toml`; rustup installs it)
+- Rust 1.95.0 (pinned by `rust-toolchain.toml`; rustup installs it)
 - Protocol Buffers compiler (`buf` CLI recommended)
 - Git
 - **macOS only**: CA certificates for SSL (see SSL Certificate Configuration below)

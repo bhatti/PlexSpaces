@@ -194,7 +194,7 @@ mod tests {
             (BlobError::StorageError("x".into()), BlobErrorInternal),
             (BlobError::RepositoryError("x".into()), BlobErrorInternal),
             (BlobError::IoError(std::io::Error::other("x")), BlobErrorInternal),
-            (BlobError::ObjectStoreError(object_store::Error::NotImplemented), BlobErrorInternal),
+            (BlobError::ObjectStoreError(object_store::Error::NotImplemented { operation: "x".into(), implementer: "x".into() }), BlobErrorInternal),
             (
                 BlobError::SerializationError(serde_json::from_str::<u8>("x").unwrap_err()),
                 BlobErrorInternal,

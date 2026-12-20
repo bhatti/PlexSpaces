@@ -55,7 +55,7 @@ plexspaces-test-utils = { workspace = true }
 plexspaces-services = { path = "../services", features = ["test-support"] }
 reqwest = { version = "0.12", features = ["multipart", "json"] }
 # Builds the app zip that the node's deploy route reads (same crate and features as the node).
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 chrono = { workspace = true }

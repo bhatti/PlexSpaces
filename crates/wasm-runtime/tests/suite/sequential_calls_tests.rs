@@ -4,7 +4,7 @@
 // This file is part of PlexSpaces.
 
 //! Sequential handle() calls on one `WasmInstance` each succeed with their own result, and the
-//! component state survives the fresh Store created after every call.
+//! component state lives in the actor.s one Store across calls.
 //! The calculator is a checked-in fixture: a failed load, instantiation or call fails the test.
 
 #[cfg(test)]
@@ -18,7 +18,7 @@ mod tests {
 
     /// Test: Call handle_message() twice on the same WasmInstance
     ///
-    /// The runtime re-instantiates the component after every handle() call; two sequential
+    /// One Store serves every call; two sequential
     /// calls through the public API must both succeed with their own sums.
     #[tokio::test]
     async fn test_two_sequential_handle_calls_via_public_api() {
@@ -32,7 +32,7 @@ mod tests {
 
     /// Test: Verify state is preserved across handle() calls
     ///
-    /// Re-instantiation restores the saved state, so call 1 is visible after call 2.
+    /// The Store keeps guest state, so call 1 is visible after call 2.
     #[tokio::test]
     async fn test_state_preserved_across_handle_calls() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");

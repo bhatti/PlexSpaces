@@ -113,9 +113,6 @@ impl Application for MockTestApplication {
         HealthStatus::HealthStatusHealthy
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[tokio::test]
@@ -686,9 +683,6 @@ async fn test_shutdown_stops_all_applications() {
             HealthStatus::HealthStatusHealthy
         }
 
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     // Register and start multiple apps

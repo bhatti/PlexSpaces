@@ -1195,6 +1195,8 @@ pub async fn deploy_all_from_directory(
     shutdown_grace: std::time::Duration,
     metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
     durability: plexspaces_application::GuestDurability,
+    wasm_runtime: Arc<plexspaces_wasm_runtime::WasmRuntime>,
+    application_manager: Arc<plexspaces_application::ApplicationManagerImpl>,
 ) -> Result<LoaderReport, WasmAppsLoaderError> {
     let auth_enabled = !service_locator.is_auth_disabled().await;
     let apps = scan_wasm_apps_directory(base_path, auth_enabled)?;
@@ -1203,7 +1205,9 @@ pub async fn deploy_all_from_directory(
     }
 
     let app_service = ApplicationServiceImpl::new(service_locator, node_connectivity, shutdown_grace, metric_admission)
-        .with_durability(durability);
+        .with_application_manager(application_manager)
+        .with_durability(durability)
+        .with_wasm_runtime(wasm_runtime);
     let mut targets = Vec::new();
     let mut register_failures = Vec::new();
     for app in apps {
@@ -1796,6 +1800,9 @@ max_restarts = 1
         for app in ["db", "web", "cyc-a", "cyc-b", "bad", "needs-bad"] {
             write_app(dir.path(), "acme", app, None);
         }
+        // Magic and version, then a section the runtime cannot parse: the module is refused when
+        // it is compiled at registration.
+        std::fs::write(dir.path().join("acme/bad/app.wasm"), b"\0asm\x01\0\0\0\xff").unwrap();
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         let manager = Arc::new(plexspaces_application::ApplicationManagerImpl::new());
         manager.set_node_context(Arc::new(BootNode(locator.clone()))).await;
@@ -1816,7 +1823,7 @@ max_restarts = 1
     async fn a_run_starts_the_healthy_group_and_a_second_run_changes_nothing() {
         let (dir, manager, locator) = boot_fixture().await;
 
-        let first = deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
+        let first = deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
 
         assert_eq!(outcome_of(&first, "db"), &LoadOutcome::Started);
         assert_eq!(outcome_of(&first, "web"), &LoadOutcome::Started);
@@ -1839,7 +1846,7 @@ max_restarts = 1
         assert!(!first.is_success());
         assert_eq!(first.failed_apps().len(), 4, "{:?}", first.failed_apps());
 
-        let second = deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
+        let second = deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
 
         // Already registered applications are start candidates, not registered again: the
         // running ones are left alone, the failing ones fail the same way.
@@ -1855,9 +1862,9 @@ max_restarts = 1
     fn each_application_is_counted_once_per_run_under_its_outcome() {
         use plexspaces_actor::test_metrics::{counter_sum, counter_totals_async};
         let totals = counter_totals_async(async {
-            let (dir, _manager, locator) = boot_fixture().await;
-            deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
-            deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
+            let (dir, manager, locator) = boot_fixture().await;
+            deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
+            deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
         });
         let count = |outcome: &str| {
             counter_sum(&totals, "plexspaces_node_wasm_apps_loader_apps_total", "outcome", outcome)

@@ -128,10 +128,9 @@ mod tests {
     use wasmtime::{Config, Engine, Linker, Module};
 
     // Helper to create test memory
-    async fn create_test_memory<T: Default>() -> WasmResult<(Engine, Store<T>, Memory)> {
-        // Create engine without async support for tests (simpler, faster)
-        let mut config = Config::default();
-        config.async_support(false); // Disable async for test helper
+    async fn create_test_memory<T: Default + 'static>() -> WasmResult<(Engine, Store<T>, Memory)> {
+        // Plain engine for tests
+        let config = Config::default();
         let engine = Engine::new(&config)?;
         let mut store = Store::new(&engine, T::default());
 

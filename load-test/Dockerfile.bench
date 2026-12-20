@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Reference Linux environment for the embedded-versus-WASM benchmarks
+# (load-test/scripts/wasm_vs_embedded.sh and `cargo bench ... wasm_footprint`).
+#
+# Why a container: macOS has no copy-on-write memory images for WASM linear memory, so it
+# overstates per-actor memory about 2.7 times, and Linux gives the cgroup `memory.current`
+# figure that counts shared pages once. Numbers quoted in docs/wasm-performance.md come from
+# this environment.
+#
+# Build:  docker build -f load-test/Dockerfile.bench -t plexspaces-bench .
+# Run:    docker run --rm -it -v "$PWD":/work -v plex-bench-target:/work/target \
+#           -w /work plexspaces-bench load-test/scripts/wasm_vs_embedded.sh --vus 10
+#         (the volume holds the build output at the path run.sh starts the server from)
+FROM rust:1.95-bookworm
+
+ARG GO_VERSION=1.25.5
+ARG TINYGO_VERSION=0.40.1
+ARG WASM_TOOLS_VERSION=1.244.0
+ARG K6_VERSION=1.5.0
+ARG NODE_MAJOR=22
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    lld cmake clang libclang-dev protobuf-compiler pkg-config libssl-dev \
+    python3 python3-pip python3-venv curl ca-certificates xz-utils binaryen \
+    && rm -rf /var/lib/apt/lists/*
+
+# Architecture names differ between the tools: dpkg says arm64/amd64, the release assets
+# aarch64/x86_64.
+RUN set -eux; \
+    deb_arch="$(dpkg --print-architecture)"; \
+    case "$deb_arch" in arm64) rel_arch=aarch64 ;; amd64) rel_arch=x86_64 ;; *) exit 1 ;; esac; \
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${deb_arch}.tar.gz" | tar -C /usr/local -xz; \
+    curl -fsSL -o /tmp/tinygo.deb "https://github.com/tinygo-org/tinygo/releases/download/v${TINYGO_VERSION}/tinygo_${TINYGO_VERSION}_${deb_arch}.deb"; \
+    dpkg -i /tmp/tinygo.deb; rm /tmp/tinygo.deb; \
+    curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-${rel_arch}-linux.tar.gz" \
+      | tar -C /usr/local/bin --strip-components=1 -xz "wasm-tools-${WASM_TOOLS_VERSION}-${rel_arch}-linux/wasm-tools"; \
+    curl -fsSL "https://github.com/grafana/k6/releases/download/v${K6_VERSION}/k6-v${K6_VERSION}-linux-${deb_arch}.tar.gz" \
+      | tar -C /usr/local/bin --strip-components=1 -xz "k6-v${K6_VERSION}-linux-${deb_arch}/k6"; \
+    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash -; \
+    apt-get install -y --no-install-recommends nodejs; rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/usr/local/go/bin:$PATH
+# componentize-py builds the Python guests; the SDK installs from the mounted repository.
+RUN python3 -m pip install --break-system-packages componentize-py
+
+WORKDIR /work

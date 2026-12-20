@@ -120,9 +120,6 @@ impl Application for LimitRecordingApplication {
         }
         Ok(())
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -199,9 +196,6 @@ impl Application for SlowStopApplication {
             None => std::future::pending().await,
         }
         Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 
@@ -292,9 +286,6 @@ impl Application for TreeApplication {
     }
     async fn tree_failure(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         Some(self.failure.subscribe())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 
@@ -871,9 +862,6 @@ async fn test_app_start_may_reenter_manager() {
         async fn cleanup_for_undeploy(&mut self) -> Result<(), ApplicationError> {
             Ok(())
         }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     let manager = Arc::new(ApplicationManagerImpl::new());
@@ -920,9 +908,6 @@ impl Application for GatedApplication {
     }
     async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 
@@ -1124,9 +1109,6 @@ impl Application for OrderedApplication {
             Ok(())
         }
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[tokio::test]
@@ -1235,9 +1217,6 @@ impl Application for HangingHealthApplication {
     }
     async fn health_check(&self) -> HealthStatus {
         std::future::pending().await
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 

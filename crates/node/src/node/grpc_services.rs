@@ -233,7 +233,10 @@ impl Node {
             Some(node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>),
             self.configured_shutdown_grace().await,
             metrics.clone(),
-        ).with_durability(self.guest_durability().await));
+        )
+        .with_application_manager(self.application_manager())
+        .with_durability(self.guest_durability().await)
+        .with_wasm_runtime(self.ensure_wasm_runtime().await?));
         let workload = WorkloadServices {
             actor,
             tuplespace: TupleSpaceServiceImpl::new(self.service_locator.clone(), metrics),
@@ -470,10 +473,8 @@ impl Node {
     async fn create_wasm_runtime_service(
         &self,
     ) -> Result<plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl, NodeError> {
-        let wasm_runtime_trait_for_service = self.ensure_wasm_runtime().await?;
-        Ok(plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl::new(
-            wasm_runtime_trait_for_service,
-        ))
+        let runtime = self.ensure_wasm_runtime().await?;
+        Ok(plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl::new(runtime))
     }
 
     /// Create NodeService first so we can inject it into ApplicationService for seed_nodes on deploy.

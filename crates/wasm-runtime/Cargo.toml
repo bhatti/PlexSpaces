@@ -64,6 +64,9 @@ chrono = { workspace = true }
 # ID generation (ULID - CLAUDE.md Core Principle 0)
 ulid = { workspace = true }
 
+# Topic subscription pumps poll the channel service's stream (StreamExt::next)
+futures = { workspace = true }
+
 [dev-dependencies]
 # Testing
 tokio = { workspace = true, features = ["test-util"] }  # start_paused for backoff tests
@@ -71,11 +74,9 @@ tokio-stream = { workspace = true }  # For gRPC integration tests
 # Tests exercise the host functions against the real, tenant-scoped ChannelServiceImpl
 # (owned by this workspace) instead of hand-written mocks that could bypass scoping.
 plexspaces-channel = { workspace = true, features = ["channel-service"] }
-# Tests consume topic streams (StreamExt::next) and build empty streams for mocks.
-futures = { workspace = true }
 tempfile = "3.8"
 wat = "1.0"  # WebAssembly Text format for inline WASM tests
-object_store = { version = "0.10", features = ["aws"] }  # For blob integration tests (aws only)
+object_store = { version = "0.14", features = ["aws"] }  # For blob integration tests (aws only)
 plexspaces-journaling = { path = "../journaling" }
 plexspaces-test-utils = { workspace = true }  # Shared checked-in WASM fixture loader
 plexspaces-keyvalue = { path = "../keyvalue", features = ["sql-backend"] }
@@ -96,4 +97,8 @@ component-model = []
 
 [[bench]]
 name = "wasm_benchmarks"
+harness = false
+
+[[bench]]
+name = "wasm_footprint"
 harness = false

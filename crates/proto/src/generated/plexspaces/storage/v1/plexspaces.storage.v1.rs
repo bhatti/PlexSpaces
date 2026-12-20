@@ -95,6 +95,20 @@ pub struct BlobConfig {
     /// Azure-specific: Account key
     #[prost(string, tag="11")]
     pub azure_account_key: ::prost::alloc::string::String,
+    /// Seconds between sweeps that reclaim expired blobs; 0 selects the default (3600).
+    /// Reads and listings hide an expired blob immediately, so this only bounds how long its
+    /// bytes and metadata row remain.
+    #[prost(uint32, tag="12")]
+    pub expiry_sweep_interval_seconds: u32,
+    /// Most blobs one sweep batch reclaims; 0 selects the default (500). A sweep repeats
+    /// batches until none are left.
+    #[prost(uint32, tag="13")]
+    pub expiry_sweep_batch_size: u32,
+    /// Random spread of each sweep delay, as a percent of the interval (delay = interval +-
+    /// percent). Unset selects the default (10); 0 turns the spread off. It keeps the nodes of a
+    /// cluster, which start together, from sweeping the same rows in lockstep.
+    #[prost(uint32, optional, tag="14")]
+    pub expiry_sweep_jitter_percent: ::core::option::Option<u32>,
 }
 /// Upload blob request (HTTP multipart/form-data or raw body)
 #[derive(Clone, PartialEq, ::prost::Message)]

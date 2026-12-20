@@ -273,13 +273,13 @@ impl ApplicationManagerImpl {
     /// ## Arguments
     /// * `ctx` - Request context; only applications of its tenant are visible
     /// * `name` - Application name
-    /// * `f` - Closure that receives the application as `&dyn std::any::Any`
+    /// * `f` - Closure that receives the application as `&dyn Application`
     ///
     /// ## Returns
     /// Result of the closure, or None if the tenant has no such application
     pub async fn with_application<F, R>(&self, ctx: &RequestContext, name: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn std::any::Any) -> Option<R>,
+        F: FnOnce(&dyn Application) -> Option<R>,
     {
         let app = {
             let apps = self.applications.read().await;
@@ -287,7 +287,7 @@ impl ApplicationManagerImpl {
         };
         // Waits for an in-flight start or stop of this application, not for the table.
         let app = app.lock().await;
-        f(app.as_any())
+        f(app.as_ref())
     }
 
     /// Number of registered applications across all tenants. Node-internal accounting (shutdown

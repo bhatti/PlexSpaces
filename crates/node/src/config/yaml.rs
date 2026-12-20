@@ -678,6 +678,16 @@ pub struct BlobConfigYaml {
     pub use_ssl: bool,
     #[serde(default)]
     pub prefix: String,
+    /// Seconds between expired-blob sweeps; 0 selects the service default.
+    #[serde(default)]
+    pub expiry_sweep_interval_seconds: u32,
+    /// Most blobs one sweep batch reclaims; 0 selects the service default.
+    #[serde(default)]
+    pub expiry_sweep_batch_size: u32,
+    /// Spread of each sweep delay in percent of the interval; unset selects the default, 0
+    /// turns the spread off.
+    #[serde(default)]
+    pub expiry_sweep_jitter_percent: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Default)]

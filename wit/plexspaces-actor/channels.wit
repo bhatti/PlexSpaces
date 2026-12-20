@@ -115,12 +115,14 @@ interface channels {
 
     /// Subscribe to a channel (pub/sub — each subscriber gets every published message).
     ///
-    /// NOT SUPPORTED by the current host: this interface has no way to push messages to the
-    /// guest, so the host returns a `not-supported` `actor-error`. Poll a queue with
-    /// `channel-receive` instead.
+    /// Messages arrive in the actor's own mailbox: `handle-message` is called with the
+    /// publisher's message type, at-most-once (a full mailbox drops the message). At most 32
+    /// subscriptions per actor; all end when the actor stops. Without a node message sender the
+    /// host returns `not-supported`.
     ///
     /// # Arguments
-    /// - `filter`: Message-type filter pattern (e.g. "order.*"); empty string = all messages
+    /// - `filter`: Message-type filter: empty = all, an exact type, or a prefix ending in `*`
+    ///   (e.g. "order.*"); a `*` anywhere else is refused
     ///
     /// # Returns
     /// Subscription ID (string ULID) used with `channel-unsubscribe`.
@@ -130,8 +132,7 @@ interface channels {
         filter: string
     ) -> result<string, actor-error>;
 
-    /// Unsubscribe from a channel. NOT SUPPORTED (see `channel-subscribe`): returns a
-    /// `not-supported` `actor-error`.
+    /// Ends a subscription; an unknown id is `not-found`.
     channel-unsubscribe: func(subscription-id: string) -> result<_, actor-error>;
 
     // -------------------------------------------------------------------------

@@ -34,9 +34,10 @@ mod tests {
 
     use crate::suite::calculator_support::calculator::test_config;
 
-    /// Enough for the Python fixture to start and answer a small message, far less than the
-    /// messages of the first test cost together.
-    const FUEL_PER_MESSAGE: u64 = 2_000_000;
+    /// Enough for the Python fixture to start (16 to 32 million units under wasmtime 48; under 2
+    /// million under wasmtime 25: the fuel accounting changed between them) and answer a small message, far less
+    /// than the messages of the first test cost together and than the 8 MB echo needs.
+    const FUEL_PER_MESSAGE: u64 = 64_000_000;
 
     fn limited_config() -> WasmConfig {
         let mut config = test_config();
@@ -52,7 +53,11 @@ mod tests {
     /// Starts the fixture actor `class` (named like the class's handler role) under
     /// [`limited_config`].
     async fn start(class: &str) -> Arc<WasmInstance> {
-        let config = limited_config();
+        start_with(class, limited_config()).await
+    }
+
+    /// Starts the fixture actor `class` under `config`.
+    async fn start_with(class: &str, config: WasmConfig) -> Arc<WasmInstance> {
         let runtime = WasmRuntime::with_config(config.clone()).await.expect("runtime");
         let module = timeout(
             HANG_GUARD,
@@ -85,18 +90,23 @@ mod tests {
     }
 
     /// A long-lived actor handles many messages, each within the per-message fuel budget; the
-    /// budget is not used up by the earlier messages.
+    /// budget is not used up by the earlier messages. Each 256 KiB echo costs several million
+    /// units (a 1 MiB echo already exceeds the budget, as does the 8 MiB echo of the next test),
+    /// so twenty of them need more than one budget in total and pass only because the budget is
+    /// refilled per message.
     #[tokio::test]
     async fn every_message_of_a_long_lived_actor_gets_the_whole_fuel_budget() {
-        let instance = start("PingActor").await;
-        for expected in 1..=300u64 {
-            let call = instance.handle_message("sender", "call", br#"{"op":"ping"}"#.to_vec());
+        let instance = start("EchoActor").await;
+        let payload = serde_json::json!({"op": "echo", "message": "x".repeat(256 * 1024)})
+            .to_string()
+            .into_bytes();
+        for n in 1..=20 {
+            let call = instance.handle_message("sender", "call", payload.clone());
             let reply = timeout(HANG_GUARD, call)
                 .await
-                .expect("ping timed out")
-                .unwrap_or_else(|e| panic!("ping {expected} failed: {e}"));
-            let reply: serde_json::Value = serde_json::from_slice(&reply).expect("JSON reply");
-            assert_eq!(reply["count"], expected, "reply: {reply}");
+                .expect("echo timed out")
+                .unwrap_or_else(|e| panic!("echo {n} failed: {e}"));
+            assert!(reply.len() >= 256 * 1024, "echo {n} returned {} bytes", reply.len());
         }
     }
 
@@ -116,5 +126,22 @@ mod tests {
             error.to_string().contains("all fuel consumed"),
             "the error must carry the trap reason: {error}"
         );
+    }
+
+    /// A wall-clock limit that a message stays within does not change its result: the limit is
+    /// carried through the runtime into every guest call (init and handle) and only a call that
+    /// overruns it fails. (A guest blocked in a host call is covered by the `within_limit` unit
+    /// tests in `instance.rs`: no committed fixture blocks in a host call.)
+    #[tokio::test]
+    async fn a_message_within_the_wall_clock_limit_is_answered() {
+        let mut config = limited_config();
+        config.limits.max_execution_time = Some(prost_types::Duration { seconds: 60, nanos: 0 });
+        let instance = start_with("EchoActor", config).await;
+        let payload = serde_json::json!({"op": "echo", "message": "hello"}).to_string();
+        let reply = timeout(HANG_GUARD, instance.handle_message("sender", "call", payload.into_bytes()))
+            .await
+            .expect("echo timed out")
+            .expect("a message within the limit succeeds");
+        assert!(String::from_utf8_lossy(&reply).contains("hello"));
     }
 }

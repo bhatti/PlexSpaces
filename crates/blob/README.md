@@ -54,8 +54,16 @@ Data types come from `proto/plexspaces/v1/storage/blob.proto` and are used direc
   `limit`/`offset` with an exact total. Filters: exact `name`, case-sensitive literal
   `name_prefix` (`%` and `_` are not wildcards), `blob_group`, `kind`, `sha256`. `limit` must be
   positive and `offset` non-negative.
-- **Expiry**: `expires_after` is recorded in `BlobMetadata.expires_at`; there is no automatic
-  sweeper, expired blobs are not removed or hidden. Client-supplied durations (expiry and
+- **Expiry**: `expires_after` is recorded in `BlobMetadata.expires_at`. An expired blob does not
+  exist for get, download, list or presign (the repository hides it, so correctness never waits
+  for a sweep). The node's reaper (`BlobService::reap_expired`, every
+  `expiry_sweep_interval_seconds`, default 3600, each delay spread by
+  `expiry_sweep_jitter_percent`, default 10, so a cluster does not sweep in lockstep) then removes the object and the row, in batches of
+  `expiry_sweep_batch_size` (default 500). It finds due rows across scopes with the one
+  cross-scope read `BlobRepository::list_expired` (SQL: partial index on `expires_at`; DynamoDB:
+  sparse `expiry_index` over 16 shards) and removes each blob in its own scope, object first, so a
+  crash or a second node sweeping at once only repeats an idempotent removal. DynamoDB TTL is
+  not used: it would delete a row but not its object. Client-supplied durations (expiry and
   presigned-URL validity) are validated: negative, overflowing or beyond year 9999 is
   `INVALID_ARGUMENT`, never a panic.
 - **Requests carry no scope**: the gRPC requests have no `tenant_id` / `namespace` fields; the
@@ -231,6 +239,11 @@ Configuration comes from the node's release spec (`runtime.blob`) or from enviro
   with `EMBEDDED_OBJECT_STORE_BIN`)
 - `BLOB_ACCESS_KEY_ID` or `AWS_ACCESS_KEY_ID`, `BLOB_SECRET_ACCESS_KEY` or `AWS_SECRET_ACCESS_KEY`
 - `BLOB_PREFIX` (default `$HOME/plexspaces/blob`, `/tmp/plexspaces/blob` without `HOME`)
+
+The release spec also takes `expiry_sweep_interval_seconds`, `expiry_sweep_batch_size` and
+`expiry_sweep_jitter_percent` under `runtime.blob` (0 selects the defaults above for the first two;
+for the jitter, unset is 10 and 0 turns the spread off). DynamoDB tables created before the expiry index
+must be recreated; there is no migration.
 
 ## Testing
 

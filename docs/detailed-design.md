@@ -1430,8 +1430,21 @@ pub struct BlobConfig {
     access_key_id: String,        // Access credentials (optional for embedded)
     secret_access_key: String,    // Secret credentials (optional for embedded)
     prefix: String,               // Path prefix (default: "/plexspaces")
+    expiry_sweep_interval_seconds: u32, // Expired-blob sweep period (0 = 3600)
+    expiry_sweep_batch_size: u32,       // Blobs reclaimed per batch (0 = 500)
+    expiry_sweep_jitter_percent: Option<u32>, // Spread of each sweep delay (unset = 10, 0 = none)
 }
 ```
+
+**Expiry.** A blob past `expires_at` is absent for every read, list and presign (the repository
+filters it), and the node's reaper reclaims its object and row on the sweep interval. Decisions:
+(1) hide on read plus reclaim in the background, so correctness never depends on sweep timing;
+(2) one cross-scope repository read, `list_expired`, with each removal done in the blob's own
+scope, so tenant isolation of every write is unchanged; (3) object removed before the row, so a
+crash only repeats an idempotent step; (4) DynamoDB TTL is rejected because it deletes the row
+and orphans the object; the DynamoDB `expiry_index` is sparse and sharded 16 ways so expiring
+writes do not share one partition; (5) the sweep task is owned by the node like the other
+background tasks and stops at shutdown before blob storage closes.
 
 **Environment Variables**:
 - `BLOB_BACKEND`: Backend type (default: "embedded")
@@ -4085,10 +4098,17 @@ in-memory footprint is `channels x capacity x max message bytes`; see the
 [channel README](../crates/channel/README.md#channelservice-scoping-and-lifecycle).
 
 WASM guests reach the service through the `channels` WIT interface. `channel-receive` with
-`timeout-ms = 0` polls. `channel-ack`, `channel-nack`, `channel-subscribe` and
-`channel-unsubscribe` return a `not-supported` error: `channel-receive` consumes the message
-(at-most-once), so there is nothing to settle, and the guest ABI has no way to push
-subscription messages. A receipt-based ack/nack API (the trait would return a receipt id from
+`timeout-ms = 0` polls. `channel-ack` and `channel-nack` return a `not-supported` error:
+`channel-receive` consumes the message (at-most-once), so there is nothing to settle.
+`channel-subscribe` delivers topic messages to the subscribing actor's own mailbox, so the
+guest handles them in `handle-message` under the publisher's message type (a pump task per
+subscription, `crates/wasm-runtime/src/channel_subscriptions.rs`; both WASM worlds share it).
+Decisions: at-most-once like the topic itself, a full mailbox drops the message (counted) instead
+of blocking the topic's other subscribers (rejected: host-side buffering hides a slow actor); a
+subscriber the channel service ends for lagging ends its pump and the guest resubscribes; the
+table lives in the instance's host, so stop or restart ends every pump; 32 subscriptions per
+actor; `filter` is empty, an exact type or a `*`-terminated prefix (a `*` elsewhere is refused).
+A receipt-based ack/nack API (the trait would return a receipt id from
 receive) would be the path to at-least-once for guests on durable backends; it is not provided.
 
 ### Channel Backends
@@ -4398,12 +4418,11 @@ code uses the corresponding namespace accessors.
 
 ### State Preservation
 
-WASM components are re-instantiated after each `handle()` call (wasmtime Component Model re-entrancy guard). State is preserved via a `get_state` → drop → `set_state` cycle:
-
-1. After `handle()` completes, call `get_state()` on the current instance
-2. Drop the old Store and create a fresh WASM instance
-3. Call `init(config)` on the fresh instance
-4. Call `set_state(saved_state)` to restore actor state
+A component actor keeps one Store for its life, so the guest holds its own state between
+messages; `get_state`/`set_state` serve checkpoints, durable recovery and migration only. A guest
+trap makes the instance unusable and the actor restarts (see
+[wasm-deployment.md](wasm-deployment.md#actor-instance-lifecycle-wasmtime-component-model) and
+[wasm-performance.md](wasm-performance.md)).
 
 ### Design Decisions
 
@@ -4434,6 +4453,15 @@ All SDKs also expose the **outbox** (flow-controlled messaging) sub-API:
 | Rust (native) | `plexspaces_sdk::OutboxRelay` | Direct API — `OutboxRelay`, `ConcurrencyLimiter`, `DeliveryError` | `RelayStats` |
 
 See [SDK documentation](sdk.md) and [WASM deployment guide](wasm-deployment.md) for details.
+
+### Why Two Worlds Remain
+
+The package keeps two worlds on purpose (owner decision 2026-12-18; tracker entry of the same date):
+
+- **`plexspaces-actor`** (typed, `component_host.rs`): records, variants and typed `actor-error` codes (`resource-exhausted`, `timeout`, `actor-not-found`, ...) for guests that can bind them, so a Rust guest matches on a code instead of parsing text.
+- **`actor-world`** (polyglot, `simple_component_host.rs`): JSON or protobuf bytes in strings and `list<u8>`, which every guest toolchain (componentize-py, jco/StarlingMonkey, TinyGo) can bind without generated records; failures are plain strings (a full mailbox reads `RESOURCE_EXHAUSTED: ...`, an ask failure `Ask failed: ...`), which the SDKs parse.
+
+The two files are adapters over different `bindgen!` interfaces, not copies of each other: they define no helper twice (the polyglot file calls the typed file's `channel_error_code`), and every host call in both goes through the single `HostFunctions` layer (`host_functions.rs`), where tenant scoping, limits and the service calls live once. A shared layer over the two generated trait families would only wrap that glue, so none is added. The typed world maps the `SendErrorKind` of the node's `GuestSendError` to its `actor-error` code and never reads error text; the polyglot world passes the message text through unchanged (its guests cannot bind a kind), so a polyglot guest still tells a timeout from a missing actor by that text. Giving the polyglot string a code prefix from the kind is a possible follow-up. Rejected: dropping the typed world (Rust guests would lose typed error codes) and folding the polyglot world into the typed one (polyglot guests cannot bind its records).
 
 ### Multi-Actor WASM Modules
 

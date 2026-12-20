@@ -46,7 +46,7 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 export AUTH_HEADER
-source "$SCRIPT_DIR/../test-common.sh"
+source "$SCRIPT_DIR/../../../test-common.sh"
 
 get_time_ms() {
     # Try date with nanoseconds (Linux) - strip any trailing N

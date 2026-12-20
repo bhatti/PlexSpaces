@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _TS_APPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
-source "${_TS_APPS_ROOT}/test-common.sh"
+source "${_TS_APPS_ROOT}/../../test-common.sh"
 WASM_FILE="$SCRIPT_DIR/feature_store_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
 

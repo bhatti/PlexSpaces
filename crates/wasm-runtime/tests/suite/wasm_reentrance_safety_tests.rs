@@ -5,9 +5,8 @@
 
 //! Tests for WASM component re-entrance safety and post-init re-instantiation.
 //!
-//! The runtime gives the component a fresh Store after init() and after every handle(); the
-//! first, sequential, concurrent and post-error calls must never trap with "cannot enter
-//! component instance", and state must survive the fresh Store.
+//! An actor keeps one Store for its whole life; the first, sequential, concurrent and post-error
+//! calls must never trap with "cannot enter component instance", and state must survive them.
 //! The calculator is a checked-in fixture: a failed load, instantiation or call fails the test.
 
 #[cfg(test)]

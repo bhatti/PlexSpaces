@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 # shellcheck source=/dev/null
-source "${SCRIPT_DIR}/../test-common.sh"
+source "$SCRIPT_DIR/../../../test-common.sh"
 WASM_FILE="$REPO_ROOT/target/examples/go/durable_journal/ledger_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
 HTTP_PORT="${1:-${HTTP_PORT:-8091}}"

@@ -165,6 +165,8 @@ async fn the_guest_journals_charges_reads_them_back_and_compacts_through_the_hos
         None,
         node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
+    .with_application_manager(node.application_manager())
+    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap())
     .with_durability(plexspaces_application::GuestDurability {
         journal_storage: node.service_locator().get_journal_storage().await,
         reminder_wake: node.service_locator().get_reminder_wake_handle().await,

@@ -64,9 +64,6 @@ impl Application for TestApplication {
         self.health_status.clone()
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[tokio::test]

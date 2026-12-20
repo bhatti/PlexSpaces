@@ -177,10 +177,6 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
         apps.get(&key).map(|inst| inst.state.clone())
     }
 
-    fn as_any(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-
     async fn list_applications(&self, ctx: &RequestContext) -> Vec<String> {
         let tenant_id = ctx.tenant_id();
         let apps = self.applications.read().await;

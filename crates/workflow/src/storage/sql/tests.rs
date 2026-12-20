@@ -583,12 +583,12 @@ async fn insert_raw_row(
 ) -> String {
     let (status, input_json) = columns;
     let id = ulid::Ulid::new().to_string();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO workflow_executions
          (execution_id, definition_id, definition_version, status, input_json,
           tenant_id, namespace, last_heartbeat, updated_at)
          VALUES (?, 'wf', '1.0', ?, ?, ?, ?, {heartbeat_sql}, {updated_at_sql})"
-    ))
+    )))
     .bind(&id)
     .bind(status)
     .bind(input_json)

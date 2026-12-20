@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../../.." && pwd)"
 ACTOR_NAME="perf_actor"
 
-source "$HOME/venv/bin/activate" 2>/dev/null || true
+source "${PLEXSPACES_VENV:-$HOME/venv}/bin/activate" 2>/dev/null || true
 
 cd "$SCRIPT_DIR"
 

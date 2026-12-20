@@ -273,7 +273,9 @@ message ResourceLimits {
 
   // Maximum execution time per message (optional)
   //
-  // If set, actor handler must complete within this duration.
+  // If set, each guest call (init, handle, state hooks) must complete within this duration,
+  // host calls it waits on included; fuel only bounds instructions the guest executes. On expiry
+  // the call fails and the instance is poisoned, so the supervisor restarts the actor.
   // Default: None (rely on fuel metering instead)
   google.protobuf.Duration max_execution_time = 4;
 
@@ -307,24 +309,18 @@ message WasmConfig {
   // Allows reusing configurations across actors.
   string profile_name = 2;
 
-  // Enable ahead-of-time (AOT) compilation
-  //
-  // If true, compile module to native code on deployment.
-  // Trade-off: Deployment time vs execution speed.
-  bool enable_aot = 3;
-
   // Enable checkpoint/restore durability (load on init, save on terminate).
   //
   // Off by default for performance. When true, actor state is loaded from
   // journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-  bool durability_enabled = 4;
+  bool durability_enabled = 3;
 
-  // Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
+  // Maximum concurrent Wasmtime instantiations (actor start and restart) per runtime.
   //
   // Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
-  // exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+  // exhausting CPU and memory.
   // When 0, the code default (7) applies.
-  uint32 max_concurrent_instantiations = 5;
+  uint32 max_concurrent_instantiations = 4;
 }
 
 // Deploy WASM module request
@@ -479,6 +475,12 @@ enum WasmErrorCode {
   // Causes: wasmtime internal error, runtime bug
   // Recovery: Check logs, report bug, try different wasmtime version
   WASM_ERROR_CODE_WASMTIME_ERROR = 11;
+
+  // A guest call trapped (out of fuel or memory, unreachable, ...)
+  //
+  // Causes: the guest hit a limit or a fatal condition; its instance cannot run again
+  // Recovery: the actor is restarted with a fresh instance by its supervisor
+  WASM_ERROR_CODE_GUEST_TRAPPED = 12;
 }
 
 // WASM error details

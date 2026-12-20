@@ -148,7 +148,9 @@ pub struct ResourceLimits {
     pub max_fuel: u64,
     /// Maximum execution time per message (optional)
     ///
-    /// If set, actor handler must complete within this duration.
+    /// If set, each guest call (init, handle, state hooks) must complete within this duration,
+    /// host calls it waits on included; fuel only bounds instructions the guest executes. On expiry
+    /// the call fails and the instance is poisoned, so the supervisor restarts the actor.
     /// Default: None (rely on fuel metering instead)
     #[prost(message, optional, tag="4")]
     pub max_execution_time: ::core::option::Option<::prost_types::Duration>,
@@ -183,24 +185,18 @@ pub struct WasmConfig {
     /// Allows reusing configurations across actors.
     #[prost(string, tag="2")]
     pub profile_name: ::prost::alloc::string::String,
-    /// Enable ahead-of-time (AOT) compilation
-    ///
-    /// If true, compile module to native code on deployment.
-    /// Trade-off: Deployment time vs execution speed.
-    #[prost(bool, tag="3")]
-    pub enable_aot: bool,
     /// Enable checkpoint/restore durability (load on init, save on terminate).
     ///
     /// Off by default for performance. When true, actor state is loaded from
     /// journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-    #[prost(bool, tag="4")]
+    #[prost(bool, tag="3")]
     pub durability_enabled: bool,
-    /// Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
+    /// Maximum concurrent Wasmtime instantiations (actor start and restart) per runtime.
     ///
     /// Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
-    /// exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+    /// exhausting CPU and memory.
     /// When 0, the code default (7) applies.
-    #[prost(uint32, tag="5")]
+    #[prost(uint32, tag="4")]
     pub max_concurrent_instantiations: u32,
 }
 /// Deploy WASM module request
@@ -432,6 +428,11 @@ pub enum WasmErrorCode {
     /// Causes: wasmtime internal error, runtime bug
     /// Recovery: Check logs, report bug, try different wasmtime version
     WasmErrorCodeWasmtimeError = 11,
+    /// A guest call trapped (out of fuel or memory, unreachable, ...)
+    ///
+    /// Causes: the guest hit a limit or a fatal condition; its instance cannot run again
+    /// Recovery: the actor is restarted with a fresh instance by its supervisor
+    WasmErrorCodeGuestTrapped = 12,
 }
 impl WasmErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -452,6 +453,7 @@ impl WasmErrorCode {
             Self::WasmErrorCodeModuleNotFound => "WASM_ERROR_CODE_MODULE_NOT_FOUND",
             Self::WasmErrorCodeSerializationError => "WASM_ERROR_CODE_SERIALIZATION_ERROR",
             Self::WasmErrorCodeWasmtimeError => "WASM_ERROR_CODE_WASMTIME_ERROR",
+            Self::WasmErrorCodeGuestTrapped => "WASM_ERROR_CODE_GUEST_TRAPPED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -469,6 +471,7 @@ impl WasmErrorCode {
             "WASM_ERROR_CODE_MODULE_NOT_FOUND" => Some(Self::WasmErrorCodeModuleNotFound),
             "WASM_ERROR_CODE_SERIALIZATION_ERROR" => Some(Self::WasmErrorCodeSerializationError),
             "WASM_ERROR_CODE_WASMTIME_ERROR" => Some(Self::WasmErrorCodeWasmtimeError),
+            "WASM_ERROR_CODE_GUEST_TRAPPED" => Some(Self::WasmErrorCodeGuestTrapped),
             _ => None,
         }
     }

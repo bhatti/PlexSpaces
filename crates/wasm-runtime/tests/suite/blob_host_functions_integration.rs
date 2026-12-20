@@ -66,6 +66,9 @@ mod tests {
             gcp_service_account_json: String::new(),
             azure_account_name: String::new(),
             azure_account_key: String::new(),
+            expiry_sweep_interval_seconds: 0,
+            expiry_sweep_batch_size: 0,
+            expiry_sweep_jitter_percent: None,
         };
 
         // Create service with custom object store (for testing)
@@ -157,6 +160,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(own, b"a-secret".to_vec());
+    }
+
+    /// The polyglot (actor-world) host scopes blob calls to the deploy-time tenant as the typed
+    /// host does: another tenant's blob is not found by id or by name, and the owner reads it.
+    #[tokio::test]
+    async fn a_polyglot_guest_never_reads_another_tenants_blob() {
+        use plexspaces_wasm_runtime::simple_component_host::plexspaces::actor::host_blob::Host as SimpleBlobHost;
+        use plexspaces_wasm_runtime::simple_component_host::SimpleHostImpl;
+
+        let (service, _temp_dir) = create_test_blob_service().await;
+        let host_in = |tenant: &str| {
+            let functions = HostFunctions::with_all_services(
+                None, None, None, None, None, None, None,
+                Some(service.clone()),
+                None, None, None,
+            )
+            .with_tenant(tenant.to_string(), "test-ns".to_string());
+            SimpleHostImpl::new(
+                ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap(),
+                Arc::new(functions),
+                None,
+            )
+        };
+        let mut owner = host_in("tenant-a");
+        let mut other = host_in("tenant-b");
+
+        let blob_id = owner
+            .blob_upload("secret.txt".to_string(), b"a-secret".to_vec(), "text/plain".to_string())
+            .await
+            .unwrap();
+
+        for key in [blob_id.clone(), "secret.txt".to_string()] {
+            let refusal = other.blob_download(key).await.expect_err("tenant-b read tenant-a's blob");
+            assert!(refusal.starts_with("Blob not found"), "{refusal}");
+        }
+        assert_eq!(owner.blob_download(blob_id).await.unwrap(), b"a-secret".to_vec());
     }
 
     #[tokio::test]

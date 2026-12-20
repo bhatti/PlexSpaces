@@ -138,6 +138,14 @@ class WasmErrorCode(betterproto.Enum):
      Recovery: Check logs, report bug, try different wasmtime version
     """
 
+    GUEST_TRAPPED = 12
+    """
+    A guest call trapped (out of fuel or memory, unreachable, ...)
+    
+     Causes: the guest hit a limit or a fatal condition; its instance cannot run again
+     Recovery: the actor is restarted with a fresh instance by its supervisor
+    """
+
 
 class DeployWasmModuleRequestPreWarmStrategy(betterproto.Enum):
     """Pre-warm strategy"""
@@ -342,7 +350,9 @@ class ResourceLimits(betterproto.Message):
     """
     Maximum execution time per message (optional)
     
-     If set, actor handler must complete within this duration.
+     If set, each guest call (init, handle, state hooks) must complete within this duration,
+     host calls it waits on included; fuel only bounds instructions the guest executes. On expiry
+     the call fails and the instance is poisoned, so the supervisor restarts the actor.
      Default: None (rely on fuel metering instead)
     """
 
@@ -384,15 +394,7 @@ class WasmConfig(betterproto.Message):
      Allows reusing configurations across actors.
     """
 
-    enable_aot: bool = betterproto.bool_field(3)
-    """
-    Enable ahead-of-time (AOT) compilation
-    
-     If true, compile module to native code on deployment.
-     Trade-off: Deployment time vs execution speed.
-    """
-
-    durability_enabled: bool = betterproto.bool_field(4)
+    durability_enabled: bool = betterproto.bool_field(3)
     """
     Enable checkpoint/restore durability (load on init, save on terminate).
     
@@ -400,12 +402,12 @@ class WasmConfig(betterproto.Message):
      journal on init and saved on terminate (Cloudflare Durable Objects pattern).
     """
 
-    max_concurrent_instantiations: int = betterproto.uint32_field(5)
+    max_concurrent_instantiations: int = betterproto.uint32_field(4)
     """
-    Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
+    Maximum concurrent Wasmtime instantiations (actor start and restart) per runtime.
     
      Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
-     exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+     exhausting CPU and memory.
      When 0, the code default (7) applies.
     """
 

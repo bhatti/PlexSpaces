@@ -773,8 +773,14 @@ impl Application for SpecApplication {
         }
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    async fn bind_registration(&self, tenant_id: &str, _name: &str) -> Result<(), ApplicationError> {
+        // Stamps the verified tenant into a spec that names none and refuses a spec that names
+        // another tenant (see `SpecApplication::bind_tenant`).
+        self.bind_tenant(tenant_id)
+    }
+
+    fn declared_spec(&self) -> Option<&ApplicationSpec> {
+        Some(self.spec())
     }
 }
 

@@ -73,9 +73,6 @@ impl EntityRecognitionApplication {
 
 #[async_trait]
 impl Application for EntityRecognitionApplication {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 
     fn name(&self) -> &str {
         "entity-recognition"

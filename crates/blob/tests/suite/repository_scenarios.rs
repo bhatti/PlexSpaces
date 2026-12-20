@@ -467,6 +467,49 @@ pub async fn test_every_field_round_trips_with_millisecond_timestamps(repo: Arc<
         .is_none());
 }
 
+/// A blob saved with an expiry `secs` seconds from now (negative: already expired).
+fn expiring(blob_id: &str, tenant: &str, namespace: &str, secs: i64) -> BlobMetadata {
+    let mut m = create_test_metadata(blob_id, tenant, namespace);
+    m.name = format!("{blob_id}.txt");
+    m.expires_at = Some(datetime_to_timestamp(Utc::now() + chrono::Duration::seconds(secs)));
+    m
+}
+
+pub async fn test_expired_blobs_are_hidden_from_get_and_list(repo: Arc<SqlBlobRepository>) {
+    let ctx = create_test_context("tenant-1", "ns-1");
+    repo.save(&ctx, &expiring("gone", "tenant-1", "ns-1", -60)).await.unwrap();
+    repo.save(&ctx, &expiring("later", "tenant-1", "ns-1", 3600)).await.unwrap();
+    repo.save(&ctx, &create_test_metadata("forever", "tenant-1", "ns-1")).await.unwrap();
+
+    assert!(repo.get(&ctx, "gone").await.unwrap().is_none());
+    assert!(repo.get(&ctx, "later").await.unwrap().is_some());
+    let (listed, total) = repo.list(&ctx, &ListFilters::default(), 10, 0).await.unwrap();
+    let mut ids: Vec<_> = listed.iter().map(|m| m.blob_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!((ids, total), (vec!["forever", "later"], 2));
+}
+
+pub async fn test_list_expired_spans_scopes_oldest_first_within_the_limit(
+    repo: Arc<SqlBlobRepository>,
+) {
+    let a = create_test_context("tenant-a", "ns-1");
+    let b = create_test_context("tenant-b", "ns-2");
+    repo.save(&a, &expiring("newest", "tenant-a", "ns-1", -10)).await.unwrap();
+    repo.save(&b, &expiring("oldest", "tenant-b", "ns-2", -300)).await.unwrap();
+    repo.save(&a, &expiring("middle", "tenant-a", "ns-1", -100)).await.unwrap();
+    repo.save(&a, &expiring("live", "tenant-a", "ns-1", 3600)).await.unwrap();
+    repo.save(&a, &create_test_metadata("forever", "tenant-a", "ns-1")).await.unwrap();
+
+    let ids = |v: Vec<BlobMetadata>| v.into_iter().map(|m| m.blob_id).collect::<Vec<_>>();
+    let now = Utc::now();
+    assert_eq!(ids(repo.list_expired(now, 2).await.unwrap()), ["oldest", "middle"]);
+    assert_eq!(ids(repo.list_expired(now, 10).await.unwrap()), ["oldest", "middle", "newest"]);
+
+    // The reaper deletes through the blob's own scope; the rows then no longer list.
+    repo.delete(&b, "oldest").await.unwrap();
+    assert_eq!(ids(repo.list_expired(now, 10).await.unwrap()), ["middle", "newest"]);
+}
+
 /// Calls `$run!(scenario_name, ...)` with every repository scenario.
 macro_rules! repository_scenarios {
     ($run:ident) => {
@@ -489,7 +532,9 @@ macro_rules! repository_scenarios {
     test_admin_and_internal_contexts_do_not_widen_scope,
     test_save_replaces_the_blob_of_the_same_name_and_reports_it,
     test_same_name_in_other_scopes_is_not_replaced,
-    test_every_field_round_trips_with_millisecond_timestamps
+    test_every_field_round_trips_with_millisecond_timestamps,
+    test_expired_blobs_are_hidden_from_get_and_list,
+    test_list_expired_spans_scopes_oldest_first_within_the_limit
         );
     };
 }

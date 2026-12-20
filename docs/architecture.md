@@ -347,7 +347,7 @@ Portable, secure actors:
 - **Rich Host Interface**: Messaging (send, ask), actor lifecycle (spawn, stop), linking/monitoring, timers, process groups, elastic pool (checkout/checkin), KV store, TupleSpace, distributed locks, blob storage
 - **Portable**: Run anywhere WASM runs
 - **Secure**: WASM sandbox provides isolation
-- **State Preservation**: Automatic get_state/set_state cycle across WASM re-instantiation
+- **State**: one long-lived instance per actor, so the guest keeps its own state; a trap restarts the actor (get_state/set_state are for checkpoints and migration)
 - **Fast**: Near-native performance with wasmtime Component Model
 
 ### 5. Firecracker Isolation

@@ -37,7 +37,7 @@ fi
 
 _RUST_APPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
-source "${_RUST_APPS_ROOT}/test-common.sh"
+source "${_RUST_APPS_ROOT}/../../test-common.sh"
 
 export CARGO_TARGET_DIR="$REPO_ROOT/target"
 

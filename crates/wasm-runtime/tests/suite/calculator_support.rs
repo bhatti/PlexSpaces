@@ -29,7 +29,7 @@ pub mod calculator {
     use plexspaces_test_utils::fixtures::calculator_wasm_bytes;
     use plexspaces_test_utils::wait::HANG_GUARD;
     use plexspaces_wasm_runtime::{
-        GuestMessageSender, ResourceLimits, WasmConfig, WasmInstance, WasmModule, WasmRuntime,
+        GuestMessageSender, GuestSendError, ResourceLimits, WasmConfig, WasmInstance, WasmModule, WasmRuntime,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -51,7 +51,6 @@ pub mod calculator {
             },
             grant: Default::default(),
             profile_name: "default".to_string(),
-            enable_aot: false,
             durability_enabled: false,
             max_concurrent_instantiations: None,
             shared_timer_pool: None,
@@ -81,8 +80,8 @@ pub mod calculator {
             Ok(metrics)
         }
 
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
-            Err("send_message is not used by these tests".to_string())
+        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
+            Err("send_message is not used by these tests".into())
         }
 
         async fn ask(
@@ -92,8 +91,8 @@ pub mod calculator {
             _: &str,
             _: Vec<u8>,
             _: u64,
-        ) -> Result<Vec<u8>, String> {
-            Err("ask is not used by these tests".to_string())
+        ) -> Result<Vec<u8>, GuestSendError> {
+            Err("ask is not used by these tests".into())
         }
 
         async fn spawn_actor(

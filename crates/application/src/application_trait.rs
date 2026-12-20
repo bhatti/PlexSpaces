@@ -68,10 +68,6 @@
 //!         // Graceful shutdown: drain work, save state
 //!         Ok(())
 //!     }
-//!
-//!     fn as_any(&self) -> &dyn std::any::Any {
-//!         self
-//!     }
 //! }
 //! ```
 
@@ -190,14 +186,24 @@ pub trait Application: Send + Sync {
         HealthStatus::HealthStatusHealthy
     }
 
-    /// Get reference to Any for downcasting
+    /// Binds the application to the registering tenant and its name before it is stored.
     ///
     /// ## Purpose
-    /// Allows downcasting to concrete application types (SpecApplication, WasmApplication).
+    /// Each application kind stamps the verified tenant its own way (a spec application checks
+    /// the tenant its spec names, a WASM application records tenant and namespace for its
+    /// actors). Registration calls this instead of asking which concrete type it holds.
     ///
-    /// ## Returns
-    /// Reference to `std::any::Any` for type checking and downcasting
-    fn as_any(&self) -> &dyn std::any::Any;
+    /// ## Errors
+    /// `ConfigError` when the tenant is empty or conflicts with what the application declares.
+    async fn bind_registration(&self, tenant_id: &str, name: &str) -> Result<(), ApplicationError> {
+        let _ = (tenant_id, name);
+        Ok(())
+    }
+
+    /// The `ApplicationSpec` the application was built from, when it has one.
+    fn declared_spec(&self) -> Option<&ApplicationSpec> {
+        None
+    }
 
     /// Module hash for cleanup on undeploy (WASM applications only).
     ///
@@ -538,9 +544,6 @@ mod tests {
             Ok(())
         }
 
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     #[tokio::test]

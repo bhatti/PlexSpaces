@@ -296,7 +296,7 @@ will not find it and `make test-package` will run it. The actor throughput and l
    excluded). Run `make test` with services up or down and the result must mean the same thing.
    Example: the calculator component is a checked-in fixture
    (`plexspaces_test_utils::fixtures::calculator_wasm_bytes()`), so
-   `reinstantiation_lock_tests.rs`, `reinstantiation_tests.rs`, `wasm_reentrance_safety_tests.rs`
+   `concurrent_messages_tests.rs`, `sequential_calls_tests.rs`, `wasm_reentrance_safety_tests.rs`
    and `wasm_component_integration.rs` in `crates/wasm-runtime/tests/suite` fail hard on any load,
    instantiation, message or timeout error. Such tests assert observable results (each concurrent
    request gets the sum of its own operands) and never an elapsed duration; a tolerant "accept an

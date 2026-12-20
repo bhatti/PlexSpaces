@@ -54,9 +54,6 @@ impl ByzantineApplication {
 
 #[async_trait]
 impl Application for ByzantineApplication {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 
     async fn start(&mut self, node: Arc<dyn ApplicationNode>) -> Result<(), ApplicationError> {
         // Initialize tracing - use try_init() to avoid panic if already initialized

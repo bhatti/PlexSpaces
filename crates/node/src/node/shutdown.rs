@@ -527,6 +527,7 @@ impl Node {
         self.application_manager.request_shutdown().await;
         self.stop_idle_timeout_monitor().await;
         self.stop_stale_node_scan().await;
+        self.stop_blob_reaper().await;
         self.stop_swim_probing().await;
         // New workflow executions are refused and the recovery scan stops; the runs themselves
         // are stopped and released first thing in the applications stage
@@ -935,9 +936,6 @@ mod tests {
         }
         async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
             Ok(())
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
         }
     }
 

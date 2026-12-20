@@ -29,7 +29,6 @@ use crate::{JournalStats, ReminderRegistration, ReminderState};
 use plexspaces_common::RequestContext;
 use plexspaces_proto::prost_types::{Duration, Timestamp};
 use plexspaces_service_traits::{JournalError, JournalResult};
-use sqlx::database::HasArguments;
 use sqlx::query::Query;
 use sqlx::{ColumnIndex, Database, Decode, Encode, Executor, IntoArguments, Pool, Row, Type};
 use std::collections::HashMap;
@@ -514,7 +513,7 @@ impl<DB> SqlReminders<DB>
 where
     DB: Database,
     DB::QueryResult: RowsChanged,
-    for<'q> <DB as HasArguments<'q>>::Arguments: IntoArguments<'q, DB>,
+    <DB as Database>::Arguments: IntoArguments<DB>,
     for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
     for<'q> &'q str: Encode<'q, DB> + Type<DB>,
     for<'q> &'q [u8]: Encode<'q, DB> + Type<DB>,
@@ -538,9 +537,9 @@ where
 
     /// Binds the key and value columns of `row` (binds 1..=17).
     fn bind_row<'q>(
-        query: Query<'q, DB, <DB as HasArguments<'q>>::Arguments>,
+        query: Query<'q, DB, <DB as Database>::Arguments>,
         row: &'q ReminderRow,
-    ) -> Query<'q, DB, <DB as HasArguments<'q>>::Arguments> {
+    ) -> Query<'q, DB, <DB as Database>::Arguments> {
         query
             .bind(row.tenant_id.as_str())
             .bind(row.namespace.as_str())
@@ -572,7 +571,7 @@ where
         expected: Option<(i64, i32)>,
     ) -> JournalResult<u64> {
         let row = ReminderRow::from_state(scope, state)?;
-        let mut query = Self::bind_row(sqlx::query(sql), &row);
+        let mut query = Self::bind_row(sqlx::query(sqlx::AssertSqlSafe(sql)), &row);
         for stamp in stamps {
             query = query.bind(*stamp);
         }
@@ -585,7 +584,7 @@ where
 
     async fn fetch<'q>(
         &self,
-        query: Query<'q, DB, <DB as HasArguments<'q>>::Arguments>,
+        query: Query<'q, DB, <DB as Database>::Arguments>,
     ) -> JournalResult<Vec<ReminderState>> {
         let rows = query.fetch_all(&self.pool).await.map_err(db_err)?;
         rows.iter().map(|row| Ok(ReminderRow::from_db_row::<DB>(row)?.into_state())).collect()
@@ -601,7 +600,7 @@ where
         reminder_name: &str,
         expected: Option<(i64, i32)>,
     ) -> JournalResult<u64> {
-        let mut query = sqlx::query(sql)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(scope.tenant)
             .bind(scope.namespace)
             .bind(actor_id)
@@ -656,7 +655,7 @@ where
     pub(super) async fn load(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<Vec<ReminderState>> {
         let scope = Scope::of(ctx)?;
         self.fetch(
-            sqlx::query(&self.sql.load_active)
+            sqlx::query(sqlx::AssertSqlSafe(self.sql.load_active.as_str()))
                 .bind(scope.tenant)
                 .bind(scope.namespace)
                 .bind(actor_id),
@@ -682,7 +681,7 @@ where
         let scope = Scope::of(ctx)?;
         let (expected_seconds, expected_nanos) = checked_unix_ms_parts(expected_next_fire_ms)?;
         let (new_seconds, new_nanos) = checked_unix_ms_parts(new_next_fire_ms)?;
-        let result = sqlx::query(&self.sql.claim)
+        let result = sqlx::query(sqlx::AssertSqlSafe(self.sql.claim.as_str()))
             .bind(scope.tenant)
             .bind(scope.namespace)
             .bind(actor_id)
@@ -721,7 +720,7 @@ where
     ) -> JournalResult<Vec<ReminderState>> {
         let (seconds, nanos) = unix_ms_parts(system_time_to_unix_ms(before_time));
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.fetch(sqlx::query(&self.sql.due).bind(seconds).bind(nanos).bind(limit)).await
+        self.fetch(sqlx::query(sqlx::AssertSqlSafe(self.sql.due.as_str())).bind(seconds).bind(nanos).bind(limit)).await
     }
 }
 
@@ -742,7 +741,7 @@ pub(super) async fn collect_stats<DB>(
 ) -> JournalResult<JournalStats>
 where
     DB: Database,
-    for<'q> <DB as HasArguments<'q>>::Arguments: IntoArguments<'q, DB>,
+    <DB as Database>::Arguments: IntoArguments<DB>,
     for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
     for<'q> &'q str: Encode<'q, DB> + Type<DB>,
     for<'r> i64: Decode<'r, DB> + Type<DB>,
@@ -801,11 +800,11 @@ async fn fetch_scoped_row<DB>(
 ) -> JournalResult<DB::Row>
 where
     DB: Database,
-    for<'q> <DB as HasArguments<'q>>::Arguments: IntoArguments<'q, DB>,
+    <DB as Database>::Arguments: IntoArguments<DB>,
     for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
     for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 {
-    let mut query = sqlx::query(sql).bind(scope.tenant).bind(scope.namespace);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(scope.tenant).bind(scope.namespace);
     if let Some(aid) = actor_id {
         query = query.bind(aid);
     }
@@ -820,7 +819,7 @@ async fn actor_breakdown<DB>(
 ) -> JournalResult<HashMap<String, u64>>
 where
     DB: Database,
-    for<'q> <DB as HasArguments<'q>>::Arguments: IntoArguments<'q, DB>,
+    <DB as Database>::Arguments: IntoArguments<DB>,
     for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
     for<'q> &'q str: Encode<'q, DB> + Type<DB>,
     for<'r> i64: Decode<'r, DB> + Type<DB>,
@@ -828,11 +827,11 @@ where
     for<'a> &'a str: ColumnIndex<<DB as Database>::Row>,
 {
     let [tenant_param, namespace_param, _] = dialect.params;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT actor_id, COUNT(*) as count FROM journal_entries \
          WHERE tenant_id = {tenant_param} AND namespace = {namespace_param} \
          GROUP BY actor_id ORDER BY count DESC, actor_id LIMIT {STATS_ACTOR_LIMIT}"
-    ))
+    )))
     .bind(scope.tenant)
     .bind(scope.namespace)
     .fetch_all(pool)

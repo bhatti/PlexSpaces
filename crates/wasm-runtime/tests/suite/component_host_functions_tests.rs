@@ -156,7 +156,7 @@ mod tests {
     #[tokio::test]
     async fn test_messaging_impl_ask_with_mock_sender() {
         // ARRANGE: Create mock message sender that handles ask/reply
-        use plexspaces_wasm_runtime::GuestMessageSender;
+        use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError, SendErrorKind};
         use std::collections::HashMap;
         use std::sync::Arc;
         use tokio::sync::RwLock;
@@ -173,7 +173,7 @@ mod tests {
                 _to: &str,
                 _message_type: &str,
                 _message: &[u8],
-            ) -> Result<(), String> {
+            ) -> Result<(), GuestSendError> {
                 Ok(())
             }
 
@@ -184,10 +184,10 @@ mod tests {
                 message_type: &str,
                 payload: Vec<u8>,
                 timeout_ms: u64,
-            ) -> Result<Vec<u8>, String> {
+            ) -> Result<Vec<u8>, GuestSendError> {
                 // Simulate reply: echo back payload with prefix
                 if timeout_ms == 0 {
-                    return Err("Timeout".to_string());
+                    return Err(GuestSendError::new(SendErrorKind::Timeout, "Timeout"));
                 }
                 let reply_key = format!("{}:{}", to, message_type);
                 let mut replies = self.replies.write().await;
@@ -279,7 +279,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_messaging_impl_ask_timeout() {
         // ARRANGE: Create mock sender that simulates timeout
-        use plexspaces_wasm_runtime::GuestMessageSender;
+        use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError, SendErrorKind};
 
         struct TimeoutMessageSender;
 
@@ -291,7 +291,7 @@ mod tests {
                 _to: &str,
                 _message_type: &str,
                 _message: &[u8],
-            ) -> Result<(), String> {
+            ) -> Result<(), GuestSendError> {
                 Ok(())
             }
 
@@ -302,10 +302,10 @@ mod tests {
                 _message_type: &str,
                 _payload: Vec<u8>,
                 timeout_ms: u64,
-            ) -> Result<Vec<u8>, String> {
+            ) -> Result<Vec<u8>, GuestSendError> {
                 if timeout_ms < 100 {
                     tokio::time::sleep(tokio::time::Duration::from_millis(timeout_ms + 10)).await;
-                    Err("Timeout".to_string())
+                    Err(GuestSendError::new(SendErrorKind::Timeout, "Timeout"))
                 } else {
                     Ok(b"reply".to_vec())
                 }
@@ -471,7 +471,7 @@ mod tests {
             (Code::ChannelErrorNotFound, "internal"),
         ] {
             let host = Arc::new(HostFunctions::with_channel_service(Arc::new(FailingChannels(code.clone()))));
-            let mut channels = ChannelsImpl::new(host);
+            let mut channels = ChannelsImpl::new(test_actor_id(), host);
             let send = channels
                 .channel_send(String::new(), "q".into(), "t".into(), vec![1])
                 .await
@@ -491,7 +491,7 @@ mod tests {
     async fn test_channels_impl_send_to_queue() {
         // ARRANGE
         let host_functions = create_test_host_functions();
-        let channels = ChannelsImpl::new(host_functions);
+        let channels = ChannelsImpl::new(test_actor_id(), host_functions);
 
         // ACT: Test send_to_queue
         let result = channels
@@ -507,7 +507,7 @@ mod tests {
     async fn test_channels_impl_receive_from_queue() {
         // ARRANGE
         let host_functions = create_test_host_functions();
-        let channels = ChannelsImpl::new(host_functions);
+        let channels = ChannelsImpl::new(test_actor_id(), host_functions);
 
         // ACT: Test receive_from_queue (with timeout 0 = poll immediately)
         let result = channels
@@ -523,7 +523,7 @@ mod tests {
     async fn test_channels_impl_publish_to_topic() {
         // ARRANGE
         let host_functions = create_test_host_functions();
-        let channels = ChannelsImpl::new(host_functions);
+        let channels = ChannelsImpl::new(test_actor_id(), host_functions);
 
         // ACT: Test publish_to_topic
         let result = channels
@@ -535,12 +535,16 @@ mod tests {
         assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
     }
 
+    fn test_actor_id() -> ActorId {
+        ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap()
+    }
+
     /// `ChannelsImpl` on a real channel service, deployed for tenant `tenant-1` / `ns-1`.
     fn channels_on_real_service() -> ChannelsImpl {
         let service = Arc::new(plexspaces_channel::ChannelServiceImpl::new());
         let host_functions = HostFunctions::with_channel_service(service)
             .with_tenant("tenant-1".to_string(), "ns-1".to_string());
-        ChannelsImpl::new(Arc::new(host_functions))
+        ChannelsImpl::new(test_actor_id(), Arc::new(host_functions))
     }
 
     #[tokio::test]
@@ -573,7 +577,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_channels_impl_ack_nack_and_subscribe_are_refused_not_faked() {
+    async fn test_channels_impl_ack_nack_are_refused_and_subscribe_needs_a_sender() {
         let mut channels = channels_on_real_service();
         channels
             .channel_send(String::new(), "jobs".to_string(), "job".to_string(), vec![1])
@@ -600,8 +604,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(subscribe.contains("not-supported"), "{subscribe}");
+        // Delivery goes through the node's message sender, which this host has none of.
         let unsubscribe = channels.channel_unsubscribe("any".to_string()).await.unwrap_err();
-        assert!(unsubscribe.contains("not-supported"), "{unsubscribe}");
+        assert!(unsubscribe.contains("not-found"), "{unsubscribe}");
     }
 
     #[tokio::test]
@@ -679,7 +684,7 @@ mod tests {
     #[tokio::test]
     async fn test_messaging_impl_spawn_with_mock_sender() {
         // ARRANGE: Create mock message sender that handles spawn
-        use plexspaces_wasm_runtime::GuestMessageSender;
+        use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError};
 
         struct MockSpawnSender;
 
@@ -691,7 +696,7 @@ mod tests {
                 _to: &str,
                 _message_type: &str,
                 _message: &[u8],
-            ) -> Result<(), String> {
+            ) -> Result<(), GuestSendError> {
                 Ok(())
             }
 
@@ -702,8 +707,8 @@ mod tests {
                 _message_type: &str,
                 _payload: Vec<u8>,
                 _timeout_ms: u64,
-            ) -> Result<Vec<u8>, String> {
-                Err("Not implemented".to_string())
+            ) -> Result<Vec<u8>, GuestSendError> {
+                Err("Not implemented".into())
             }
 
             async fn spawn_actor(
@@ -811,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn test_messaging_impl_stop_with_mock_sender() {
         // ARRANGE: Create mock message sender that handles stop
-        use plexspaces_wasm_runtime::GuestMessageSender;
+        use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError};
 
         struct MockStopSender;
 
@@ -823,7 +828,7 @@ mod tests {
                 _to: &str,
                 _message_type: &str,
                 _message: &[u8],
-            ) -> Result<(), String> {
+            ) -> Result<(), GuestSendError> {
                 Ok(())
             }
 
@@ -834,8 +839,8 @@ mod tests {
                 _message_type: &str,
                 _payload: Vec<u8>,
                 _timeout_ms: u64,
-            ) -> Result<Vec<u8>, String> {
-                Err("Not implemented".to_string())
+            ) -> Result<Vec<u8>, GuestSendError> {
+                Err("Not implemented".into())
             }
 
             async fn spawn_actor(
@@ -846,7 +851,7 @@ mod tests {
                 _args: Vec<(String, String)>,
                 _actor_id: Option<String>,
             ) -> Result<String, String> {
-                Err("Not implemented".to_string())
+                Err("Not implemented".into())
             }
 
             async fn stop_actor(

@@ -23,7 +23,7 @@ NC='\033[0m'
 
 _RUST_APPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
-source "${_RUST_APPS_ROOT}/test-common.sh"
+source "${_RUST_APPS_ROOT}/../../test-common.sh"
 
 
 

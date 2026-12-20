@@ -34,7 +34,7 @@ use plexspaces_proto::application::v1::{
 };
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::node::v1::NodeRegistration;
-use plexspaces_wasm_runtime::GuestMessageSender;
+use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError, SendErrorKind};
 use std::sync::Arc;
 use tracing::{debug, instrument, trace, warn};
 
@@ -61,12 +61,12 @@ pub struct ActorServiceMessageSender {
 
 /// Turns the registry's ask outcome into the guest-facing payload or error text, logging
 /// either way. Owns the reply side of `ActorServiceMessageSender::ask`.
-fn ask_reply_payload<E: std::fmt::Display>(
-    outcome: Result<Message, E>,
+fn ask_reply_payload(
+    outcome: Result<Message, ActorRegistryError>,
     request_id: &str,
     from: &str,
     to: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, GuestSendError> {
     match outcome {
         Ok(reply) => {
             debug!(
@@ -89,9 +89,29 @@ fn ask_reply_payload<E: std::fmt::Display>(
                 error = %e,
                 "WASM ask: failed"
             );
-            Err(format!("Ask failed: {}", e))
+            let kind = send_error_kind(&e);
+            Err(GuestSendError::new(kind, format!("Ask failed: {}", e)))
         }
     }
+}
+
+/// What a guest or the outbox dispatcher can act on in a registry failure: backpressure
+/// (retry later), a missed reply deadline, a missing target, or anything else. Decided here,
+/// where the typed error is still known, so no consumer matches on error text.
+fn send_error_kind(error: &ActorRegistryError) -> SendErrorKind {
+    match error {
+        ActorRegistryError::MailboxFull { .. }
+        | ActorRegistryError::TooManyAsksInFlight
+        | ActorRegistryError::LimitReached(_) => SendErrorKind::ResourceExhausted,
+        ActorRegistryError::Timeout => SendErrorKind::Timeout,
+        ActorRegistryError::ActorNotFound(_) => SendErrorKind::ActorNotFound,
+        _ => SendErrorKind::Internal,
+    }
+}
+
+/// The classified error of a failed tell: [`send_error_kind`] plus [`tell_failure_text`].
+fn tell_failure(error: ActorRegistryError) -> GuestSendError {
+    GuestSendError::new(send_error_kind(&error), tell_failure_text(error))
 }
 
 /// The error text a WASM guest sees for a failed tell: a full mailbox keeps its retry hint
@@ -410,7 +430,7 @@ impl GuestMessageSender for ActorServiceMessageSender {
         to: &str,
         message_type: &str,
         message: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), GuestSendError> {
         use plexspaces_actor::ActorRegistry;
 
         trace!(from = %from, to = %to, message_type = %message_type, "WASM send_message (tell)");
@@ -434,7 +454,7 @@ impl GuestMessageSender for ActorServiceMessageSender {
             message_type: message_type.to_string(),
             ..Default::default()
         };
-        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure_text)
+        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure)
     }
 
     async fn send_message_ex(
@@ -445,13 +465,13 @@ impl GuestMessageSender for ActorServiceMessageSender {
         message: &[u8],
         idempotency_key: &str,
         conflict_resolution: i32,
-    ) -> Result<(), String> {
+    ) -> Result<(), GuestSendError> {
         trace!(from = %from, to = %to, message_type = %message_type, idempotency_key = %idempotency_key, "WASM send_message_ex (tell with meta)");
 
         let (registry, ctx, to_id, msg) = self
             .prepare_tell(from, to, message_type, message, idempotency_key, conflict_resolution)
             .await?;
-        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure_text)
+        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure)
     }
 
     async fn send_message_durable(
@@ -524,7 +544,7 @@ impl GuestMessageSender for ActorServiceMessageSender {
         message_type: &str,
         payload: Vec<u8>,
         timeout_ms: u64,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, GuestSendError> {
         // Build request message with req- prefix (ActorRef::ask will also add req- if missing)
         let request_id = format!("req-{}", ulid::Ulid::new());
 
@@ -1292,9 +1312,9 @@ mod tests {
         assert_eq!(sent.lock().await.len(), 2, "both tells were transported");
 
         let foreign = "peer//worker::other@n2";
-        assert_eq!(sender.send_message(CALLER, foreign, "tick", b"{}").await.unwrap_err(), DENIED);
+        assert_eq!(sender.send_message(CALLER, foreign, "tick", b"{}").await.unwrap_err().message, DENIED);
         let ask_error = sender.ask(CALLER, foreign, "ping", vec![], 1000).await.unwrap_err();
-        assert!(ask_error.ends_with(DENIED), "{ask_error}");
+        assert!(ask_error.message.ends_with(DENIED), "{ask_error}");
         assert_eq!(sent.lock().await.len(), 2, "nothing was forwarded for the foreign namespace");
     }
 
@@ -1529,5 +1549,29 @@ mod tests {
         assert!(mapped.contains("100"), "should include retry_after_ms");
         let other = super::tell_failure_text(ActorRegistryError::Timeout);
         assert!(!other.contains("RESOURCE_EXHAUSTED"), "mapped: {other}");
+    }
+
+    #[test]
+    fn registry_errors_are_classified_by_variant_not_by_text() {
+        use plexspaces_wasm_runtime::SendErrorKind::*;
+        let kind = |e: ActorRegistryError| super::tell_failure(e).kind;
+        assert_eq!(
+            kind(ActorRegistryError::MailboxFull { depth: 1, capacity: 1, retry_after_ms: 5 }),
+            ResourceExhausted
+        );
+        assert_eq!(kind(ActorRegistryError::TooManyAsksInFlight), ResourceExhausted);
+        assert_eq!(kind(ActorRegistryError::Timeout), Timeout);
+        assert_eq!(kind(ActorRegistryError::ActorNotFound("a//b::c@d".into())), ActorNotFound);
+        // An actor whose id contains "timeout" or "not found" is still just a failed send.
+        assert_eq!(kind(ActorRegistryError::SendFailed("timeout-worker not found".into())), Internal);
+    }
+
+    #[test]
+    fn a_missed_reply_deadline_reaches_the_guest_as_timeout() {
+        // Its Display ("Timed out waiting for reply") never matched the old text search.
+        let err = super::ask_reply_payload(Err(ActorRegistryError::Timeout), "r", "a", "b")
+            .unwrap_err();
+        assert_eq!(err.kind, plexspaces_wasm_runtime::SendErrorKind::Timeout);
+        assert!(err.message.starts_with("Ask failed"), "{}", err.message);
     }
 }

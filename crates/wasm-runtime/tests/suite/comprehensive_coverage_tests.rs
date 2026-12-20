@@ -238,11 +238,9 @@ async fn test_host_functions_receive_from_queue_error() {
     assert_eq!(result.unwrap_err().message, "Simulated receive error");
 }
 
-/// `WasmRuntimeTrait::instantiate` (the ServiceLocator path) honors
-/// `WasmConfig::durability_enabled` instead of forcing it off.
+/// `WasmRuntime::instantiate` honors `WasmConfig::durability_enabled` instead of forcing it off.
 #[tokio::test]
-async fn test_trait_instantiate_honors_durability_config() {
-    use plexspaces_actor::WasmRuntimeTrait;
+async fn test_instantiate_honors_durability_config() {
     use plexspaces_wasm_runtime::WasmConfig;
 
     let wat = r#"
@@ -257,9 +255,7 @@ async fn test_trait_instantiate_honors_durability_config() {
         .load_module("durable-actor", "1.0.0", &wasm_bytes)
         .await
         .expect("Failed to load module");
-    let actor_id = ActorId::new("durable-actor", "wasm-actor", "test", "local")
-        .unwrap()
-        .to_string();
+    let actor_id = ActorId::new("durable-actor", "wasm-actor", "test", "local").unwrap();
 
     for durability_enabled in [true, false] {
         let config = WasmConfig {
@@ -267,29 +263,26 @@ async fn test_trait_instantiate_honors_durability_config() {
             tenant_id: TENANT.to_string(),
             ..Default::default()
         };
-        let instance = WasmRuntimeTrait::instantiate(
-            &runtime,
-            Arc::new(module.clone()),
-            actor_id.clone(),
-            &[],
-            Arc::new(config),
-            None, // channel_service
-            None, // message_sender
-            None, // tuplespace_provider
-            None, // keyvalue_store
-            None, // process_group_registry
-            None, // lock_manager
-            None, // object_registry
-            None, // journal_storage
-            None, // blob_service
-            None, // outbound_http_client
-            None, // elastic_pool_service
-        )
-        .await
-        .expect("Failed to instantiate through the trait");
-        let instance = instance
-            .downcast::<WasmInstance>()
-            .unwrap_or_else(|_| panic!("the trait returns a WasmInstance"));
+        let instance = runtime
+            .instantiate(
+                module.clone(),
+                actor_id.clone(),
+                &[],
+                config,
+                None, // channel_service
+                None, // message_sender
+                None, // tuplespace_provider
+                None, // keyvalue_store
+                None, // process_group_registry
+                None, // lock_manager
+                None, // object_registry
+                None, // journal_storage
+                None, // blob_service
+                None, // elastic_pool_service
+                None, // outbound_http_client
+            )
+            .await
+            .expect("Failed to instantiate");
         assert_eq!(instance.durability_enabled(), durability_enabled);
     }
 }

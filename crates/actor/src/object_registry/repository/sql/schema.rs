@@ -56,7 +56,7 @@ const INDEXES: [&str; 11] = [
 pub(super) async fn ensure_schema(pool: &Pool<Sqlite>) -> RepositoryResult<()> {
     sqlx::query(TABLE).execute(pool).await.map_err(storage_err)?;
     for index in INDEXES {
-        sqlx::query(index).execute(pool).await.map_err(storage_err)?;
+        sqlx::query(sqlx::AssertSqlSafe(index)).execute(pool).await.map_err(storage_err)?;
     }
     debug!("Object registry SQLite schema created");
     Ok(())
@@ -69,7 +69,7 @@ mod tests {
 
     async fn plan(pool: &Pool<Sqlite>, filter: &str) -> String {
         let sql = format!("EXPLAIN QUERY PLAN SELECT registration_blob FROM object_registrations WHERE {filter}");
-        let rows = sqlx::query(&sql).fetch_all(pool).await.unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch_all(pool).await.unwrap();
         rows.iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<_>>().join(";")
     }
 

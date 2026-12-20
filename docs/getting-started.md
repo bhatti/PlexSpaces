@@ -9,7 +9,7 @@ This guide will help you get started with PlexSpaces in minutes. You'll learn ho
 
 ## Prerequisites
 
-- **Rust 1.93** (pinned in `rust-toolchain.toml`; rustup installs it on first build): [Install Rust](https://www.rust-lang.org/tools/install)
+- **Rust 1.95** (pinned in `rust-toolchain.toml`; rustup installs it on first build): [Install Rust](https://www.rust-lang.org/tools/install)
 - **Python 3.8+** with venv: Required for test JWT generation (ES256 signing)
   ```bash
   python3 -m venv ~/venv
@@ -631,7 +631,7 @@ See [SDK Documentation](sdk.md#node-connectivity-health-aware-connection) for he
 
 If you encounter build errors:
 
-1. Ensure the pinned toolchain (1.93.0, `rust-toolchain.toml`) is installed: `rustc --version`
+1. Ensure the pinned toolchain (1.95.0, `rust-toolchain.toml`) is installed: `rustc --version`
 2. Update dependencies: `cargo update`
 3. Clean and rebuild: `cargo clean && cargo build`
 

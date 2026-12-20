@@ -49,7 +49,7 @@ config = "0.14"
 ulid = { workspace = true }
 chrono = { workspace = true }
 sysinfo = "0.30"  # For system resource metrics (CPU, memory, disk)
-lru = "0.12"  # Bounded per-client-IP state of the failed-auth limiter
+lru = "0.19"  # Bounded per-client-IP state of the failed-auth limiter
 dashmap = "5"  # Sharded concurrent map for WsRegistry (replaces single RwLock<HashMap>)
 rand = "0.8"
 regex = "1.10"  # For config key pattern matching
@@ -78,8 +78,8 @@ base64 = "0.22"
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 clap = { version = "4.4", features = ["derive"] }
 anyhow = "1.0"
-jsonwebtoken = "9.3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+jsonwebtoken = { workspace = true }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
 default = ["dashboard"]

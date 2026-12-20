@@ -23,7 +23,7 @@
 //! `(tenant, namespace)` of the caller's [`RequestContext`].
 
 use chrono::{DateTime, Duration, Utc};
-use object_store::{GetResult, ObjectStore};
+use object_store::{GetResult, ObjectStore, ObjectStoreExt};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use ulid::Ulid;
@@ -230,6 +230,56 @@ impl BlobService {
     async fn remove_blob(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()> {
         self.delete_object(metadata).await?;
         self.repository.delete(ctx, &metadata.blob_id).await
+    }
+
+    /// Delay before the node's next [`reap_expired`](Self::reap_expired) call: the configured
+    /// interval spread by the configured jitter; `unit` is uniform in `[0, 1)`.
+    pub fn expiry_sweep_delay(&self, unit: f64) -> std::time::Duration {
+        self.config.expiry_sweep_delay(unit)
+    }
+
+    /// Removes every expired blob (object, then row) and returns how many were removed.
+    ///
+    /// Reads already treat an expired blob as absent, so this only reclaims space; it is safe to
+    /// run concurrently from several nodes and to repeat after a crash, because the object is
+    /// removed before the row and a missing object counts as removed. Each blob is removed in
+    /// its own `(tenant, namespace)` scope, so the sweep never widens a scope. A blob that
+    /// cannot be removed is logged and retried by the next sweep; a batch that removes nothing
+    /// ends the sweep so a persistent failure cannot spin it. Rows are listed oldest first, so
+    /// when at least a whole batch of them fails permanently (say, an object-store permission
+    /// error) newer expired rows wait until those are fixed; each failure is logged. The count
+    /// is approximate on DynamoDB, whose expiry index is eventually consistent: a row removed a
+    /// moment ago can be listed and removed (harmlessly) once more.
+    pub async fn reap_expired(&self) -> BlobResult<usize> {
+        let batch = self.config.expiry_sweep_batch();
+        let mut removed = 0;
+        loop {
+            let expired = self.repository.list_expired(Utc::now(), batch).await?;
+            if expired.is_empty() {
+                return Ok(removed);
+            }
+            let mut removed_in_batch = 0;
+            for metadata in &expired {
+                let scope = RequestContext::new_without_auth(
+                    metadata.tenant_id.clone(),
+                    metadata.namespace.clone(),
+                );
+                match self.remove_blob(&scope, metadata).await {
+                    Ok(()) => removed_in_batch += 1,
+                    Err(e) => tracing::warn!(
+                        blob_id = %metadata.blob_id,
+                        error = %e,
+                        "Failed to remove an expired blob; the next sweep retries it"
+                    ),
+                }
+            }
+            metrics::counter!("plexspaces_blob_expired_removed_total")
+                .increment(removed_in_batch as u64);
+            removed += removed_in_batch;
+            if removed_in_batch == 0 || (expired.len() as i64) < batch {
+                return Ok(removed);
+            }
+        }
     }
 
     /// Download a blob

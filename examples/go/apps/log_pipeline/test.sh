@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _GO_APPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
-source "${_GO_APPS_ROOT}/test-common.sh"
+source "${_GO_APPS_ROOT}/../../test-common.sh"
 WASM_FILE="$SCRIPT_DIR/log_pipeline_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
 

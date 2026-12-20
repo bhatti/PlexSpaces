@@ -45,7 +45,7 @@ impl SqlWorkflowStorage {
              WHERE execution_id = ?",
             self.last_seen_sql()
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(&*sql))
             .bind(secs)
             .bind(secs)
             .bind(execution_id)
@@ -260,14 +260,14 @@ impl SqlWorkflowStorage {
         let check_error = |e: sqlx::Error| storage_error_in("Failed to check signal", e);
         match &self.pool {
             SqlPool::Sqlite(pool) => {
-                let row = bind_values(sqlx::query(&sql), &binds)
+                let row = bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
                     .fetch_optional(pool)
                     .await
                     .map_err(check_error)?;
                 row.map(|row| Ok((column(&row, 0)?, column(&row, 1)?))).transpose()
             }
             SqlPool::Postgres(pool) => {
-                let row = bind_values(sqlx::query(&sql), &binds)
+                let row = bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
                     .fetch_optional(pool)
                     .await
                     .map_err(check_error)?;

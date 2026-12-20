@@ -225,7 +225,7 @@ impl SqlStorage {
         );
         let now = timestamp(Utc::now());
         on_pool!(&self.pool, pool => {
-            let mut rows = sqlx::query(&sql)
+            let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(&self.tenant_id)
                 .bind(&self.namespace)
                 .bind(&now)
@@ -279,7 +279,8 @@ impl SqlStorage {
     /// in-memory pool). A candidate another taker deleted first is skipped and the scan repeats
     /// for the shortfall; the repeat sees only rows that are still there, so it ends.
     async fn claim(&self, pattern: &Pattern, limit: usize) -> Result<Vec<Tuple>, TupleSpaceError> {
-        let delete = self.sql("DELETE FROM tuples WHERE id = ? AND tenant_id = ? AND namespace = ?");
+        let delete: Arc<str> =
+            self.sql("DELETE FROM tuples WHERE id = ? AND tenant_id = ? AND namespace = ?").into();
         let mut claimed = Vec::new();
         while claimed.len() < limit {
             let candidates = self.scan(pattern, limit - claimed.len()).await?;
@@ -287,7 +288,7 @@ impl SqlStorage {
                 break;
             }
             for candidate in candidates {
-                let removed = on_pool!(&self.pool, pool => sqlx::query(&delete)
+                let removed = on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&delete)))
                     .bind(&candidate.id)
                     .bind(&self.tenant_id)
                     .bind(&self.namespace)
@@ -319,7 +320,7 @@ impl TupleSpaceStorage for SqlStorage {
         let started = std::time::Instant::now();
         let row = Self::new_row(&tuple)?;
         let sql = self.insert_sql();
-        on_pool!(&self.pool, pool => sqlx::query(&sql)
+        on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&row.id)
             .bind(&row.data)
             .bind(&row.created_at)
@@ -340,11 +341,11 @@ impl TupleSpaceStorage for SqlStorage {
             .iter()
             .map(Self::new_row)
             .collect::<Result<Vec<_>, _>>()?;
-        let sql = self.insert_sql();
+        let sql: Arc<str> = self.insert_sql().into();
         on_pool!(&self.pool, pool => async {
             let mut tx = pool.begin().await?;
             for row in &rows {
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&sql)))
                     .bind(&row.id)
                     .bind(&row.data)
                     .bind(&row.created_at)
@@ -416,7 +417,7 @@ impl TupleSpaceStorage for SqlStorage {
              AND (expires_at IS NULL OR expires_at > ?)",
         );
         let data: String = on_pool!(&self.pool, pool => {
-            let row = sqlx::query(&select)
+            let row = sqlx::query(sqlx::AssertSqlSafe(select))
                 .bind(tuple_id)
                 .bind(&self.tenant_id)
                 .bind(&self.namespace)
@@ -453,7 +454,7 @@ impl TupleSpaceStorage for SqlStorage {
              WHERE id = ? AND tenant_id = ? AND namespace = ? \
              AND (expires_at IS NULL OR expires_at > ?)",
         );
-        let updated = on_pool!(&self.pool, pool => sqlx::query(&update)
+        let updated = on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(update))
             .bind(&data)
             .bind(timestamp(new_expiry))
             .bind(tuple_id)
@@ -473,7 +474,7 @@ impl TupleSpaceStorage for SqlStorage {
 
     async fn clear(&self) -> Result<(), TupleSpaceError> {
         let sql = self.sql("DELETE FROM tuples WHERE tenant_id = ? AND namespace = ?");
-        on_pool!(&self.pool, pool => sqlx::query(&sql)
+        on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&self.tenant_id)
             .bind(&self.namespace)
             .execute(pool)
@@ -488,7 +489,7 @@ impl TupleSpaceStorage for SqlStorage {
             "DELETE FROM tuples WHERE tenant_id = ? AND namespace = ? \
              AND expires_at IS NOT NULL AND expires_at <= ?",
         );
-        on_pool!(&self.pool, pool => sqlx::query(&purge)
+        on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(purge))
             .bind(&self.tenant_id)
             .bind(&self.namespace)
             .bind(&now)
@@ -498,7 +499,7 @@ impl TupleSpaceStorage for SqlStorage {
         .map_err(db_err("Cleanup failed"))?;
 
         let count = self.sql("SELECT COUNT(*) FROM tuples WHERE tenant_id = ? AND namespace = ?");
-        let tuple_count: i64 = on_pool!(&self.pool, pool => sqlx::query(&count)
+        let tuple_count: i64 = on_pool!(&self.pool, pool => sqlx::query(sqlx::AssertSqlSafe(count))
             .bind(&self.tenant_id)
             .bind(&self.namespace)
             .fetch_one(pool)
@@ -762,7 +763,7 @@ mod tests {
         assert_eq!(lease.expires_at(), renewed, "JSON lease matches the returned expiry");
         assert!(lease.is_renewable());
         let sql = root.sql("SELECT expires_at FROM tuples WHERE id = ?");
-        let stored: String = on_pool!(&root.pool, pool => sqlx::query_scalar(&sql)
+        let stored: String = on_pool!(&root.pool, pool => sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(&id)
             .fetch_one(pool)
             .await

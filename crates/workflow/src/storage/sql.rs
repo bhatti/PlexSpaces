@@ -107,9 +107,9 @@ enum Bind<'a> {
 
 /// Binds `binds` in order to `query`, for either backend.
 fn bind_values<'q, DB>(
-    mut query: sqlx::query::Query<'q, DB, <DB as sqlx::database::HasArguments<'q>>::Arguments>,
+    mut query: sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>,
     binds: &[Bind<'q>],
-) -> sqlx::query::Query<'q, DB, <DB as sqlx::database::HasArguments<'q>>::Arguments>
+) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>
 where
     DB: sqlx::Database,
     &'q str: sqlx::Encode<'q, DB> + Type<DB>,
@@ -259,7 +259,7 @@ const MEMORY_SCHEMA: &[&str] = &[
 /// Creates the workflow tables of a `:memory:` SQLite database.
 async fn run_workflow_memory_schema_sqlite(pool: &SqlitePool) -> Result<(), WorkflowError> {
     for statement in MEMORY_SCHEMA {
-        sqlx::query(statement)
+        sqlx::query(*statement)
             .execute(pool)
             .await
             .map_err(storage_error)?;
@@ -448,11 +448,11 @@ impl SqlWorkflowStorage {
         let sql = self.dialect(template);
         match &self.pool {
             SqlPool::Sqlite(pool) => {
-                let query = bind_values(sqlx::query(&sql), binds);
+                let query = bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), binds);
                 Ok(query.execute(pool).await?.rows_affected())
             }
             SqlPool::Postgres(pool) => {
-                let query = bind_values(sqlx::query(&sql), binds);
+                let query = bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), binds);
                 Ok(query.execute(pool).await?.rows_affected())
             }
         }
@@ -470,14 +470,14 @@ impl SqlWorkflowStorage {
     ) -> Result<Vec<T>, WorkflowError> {
         let sql = self.dialect(template);
         match &self.pool {
-            SqlPool::Sqlite(pool) => bind_values(sqlx::query(&sql), binds)
+            SqlPool::Sqlite(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), binds)
                 .fetch_all(pool)
                 .await
                 .map_err(storage_error)?
                 .iter()
                 .map(parse_sqlite)
                 .collect(),
-            SqlPool::Postgres(pool) => bind_values(sqlx::query(&sql), binds)
+            SqlPool::Postgres(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), binds)
                 .fetch_all(pool)
                 .await
                 .map_err(storage_error)?
@@ -571,14 +571,14 @@ impl SqlWorkflowStorage {
                 vec!["?"; ids.len()].join(",")
             ));
             let labels: Vec<(String, String, String)> = match &self.pool {
-                SqlPool::Sqlite(pool) => bind_values(sqlx::query(&sql), &binds)
+                SqlPool::Sqlite(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
                     .fetch_all(pool)
                     .await
                     .map_err(storage_error)?
                     .iter()
                     .map(|row| Ok((column(row, 0)?, column(row, 1)?, column(row, 2)?)))
                     .collect::<Result<_, WorkflowError>>()?,
-                SqlPool::Postgres(pool) => bind_values(sqlx::query(&sql), &binds)
+                SqlPool::Postgres(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
                     .fetch_all(pool)
                     .await
                     .map_err(storage_error)?
@@ -609,14 +609,14 @@ impl SqlWorkflowStorage {
     ) -> Result<Option<T>, WorkflowError> {
         let sql = self.dialect(template);
         match &self.pool {
-            SqlPool::Sqlite(pool) => bind_values(sqlx::query(&sql), binds)
+            SqlPool::Sqlite(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), binds)
                 .fetch_optional(pool)
                 .await
                 .map_err(storage_error)?
                 .as_ref()
                 .map(parse_sqlite)
                 .transpose(),
-            SqlPool::Postgres(pool) => bind_values(sqlx::query(&sql), binds)
+            SqlPool::Postgres(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), binds)
                 .fetch_optional(pool)
                 .await
                 .map_err(storage_error)?

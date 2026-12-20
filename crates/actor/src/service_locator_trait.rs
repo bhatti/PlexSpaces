@@ -288,8 +288,6 @@ pub trait ApplicationManager: Send + Sync {
         name: &str,
         metrics: plexspaces_proto::application::v1::ApplicationMetrics,
     ) -> Result<(), String>;
-    /// Upcast to `Any` for downcasting by concrete type consumers.
-    fn as_any(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn std::any::Any + Send + Sync>;
     /// Get the node execution context associated with this manager.
     async fn get_node_context(&self) -> Option<std::sync::Arc<dyn ApplicationNode>>;
 }

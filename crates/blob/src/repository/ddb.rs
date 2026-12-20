@@ -29,8 +29,10 @@
 //! Sort Key:      sk = "METADATA"
 //! Attributes:    blob_id, tenant_id, namespace, name, sha256, content_type, content_length,
 //!                etag, blob_group, kind, metadata_json, tags_json, expires_at (epoch seconds),
-//!                created_at_ms, updated_at_ms (epoch milliseconds), tenant_namespace
-//! GSI name_index: tenant_namespace = "{tenant}#{namespace}" (hash), name (range)
+//!                created_at_ms, updated_at_ms (epoch milliseconds), tenant_namespace,
+//!                expiry_shard (only when the blob expires)
+//! GSI name_index:   tenant_namespace = "{tenant}#{namespace}" (hash), name (range)
+//! GSI expiry_index: expiry_shard (hash), expires_at (range); sparse, expiring blobs only
 //! ```
 //! Segments are encoded with [`plexspaces_common::key_segment`], so `#` inside a tenant or
 //! namespace can never make two scopes share a key.
@@ -43,6 +45,12 @@
 //! removes all but the newest. Meanwhile every read picks the newest, so the outcome never
 //! depends on timing: "newest" is the greatest `(created_at_ms, blob_id)` pair, exact to the
 //! millisecond with the ULID `blob_id` breaking ties.
+//!
+//! ## Expiry
+//! `get` and `list` treat a blob at or past `expires_at` as absent. `list_expired` queries every
+//! shard of `expiry_index` for rows due at `now` and merges them oldest first; the shard is a
+//! stable hash of the `blob_id` so no single partition takes every expiring write. Expiry is in
+//! whole seconds, the DynamoDB number granularity used for `expires_at`.
 //!
 //! ## Listing
 //! A listing queries `name_index` for the scope (narrowed by an exact name or name prefix when
@@ -57,7 +65,7 @@ use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     error::DisplayErrorContext, types::AttributeValue, Client as DynamoDbClient,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use plexspaces_common::{key_segment, RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobMetadata;
 use prost_types::Timestamp;
@@ -200,6 +208,20 @@ fn item_to_metadata(item: &Item) -> BlobResult<BlobMetadata> {
     })
 }
 
+/// The `expiry_index` partition of `blob_id`: FNV-1a, which (unlike `DefaultHasher`) is stable
+/// across Rust versions, so a row is always written to and queried from the same shard.
+fn expiry_shard(blob_id: &str) -> String {
+    let hash = blob_id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    (hash % u64::from(ddb_schema::EXPIRY_SHARDS)).to_string()
+}
+
+/// True when `metadata` has no expiry or it lies after `now_secs`.
+fn is_live(metadata: &BlobMetadata, now_secs: i64) -> bool {
+    metadata.expires_at.as_ref().map_or(true, |at| at.seconds > now_secs)
+}
+
 fn metadata_to_item(ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<Item> {
     let now = Utc::now().timestamp_millis();
     let created_at = metadata.created_at.as_ref().map_or(now, timestamp_to_millis);
@@ -244,6 +266,7 @@ fn metadata_to_item(ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult
     }
     if let Some(expires_at) = &metadata.expires_at {
         item.insert("expires_at".to_string(), n(expires_at.seconds));
+        item.insert("expiry_shard".to_string(), s(&expiry_shard(&metadata.blob_id)));
     }
     Ok(item)
 }
@@ -375,6 +398,38 @@ impl DynamoDBBlobRepository {
         Ok(())
     }
 
+    /// Up to `limit` blobs due at `now_secs`, oldest expiry first, from every expiry shard.
+    async fn query_expired(&self, now_secs: i64, limit: i64) -> BlobResult<Vec<BlobMetadata>> {
+        let mut due = Vec::new();
+        for shard in 0..ddb_schema::EXPIRY_SHARDS {
+            // A shard can hold at most `limit` of the overall oldest `limit`, so no more is read.
+            let output = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .index_name(ddb_schema::EXPIRY_INDEX)
+                .key_condition_expression("expiry_shard = :shard AND expires_at <= :now")
+                .expression_attribute_values(":shard", AttributeValue::S(shard.to_string()))
+                .expression_attribute_values(":now", AttributeValue::N(now_secs.to_string()))
+                .limit(i32::try_from(limit).unwrap_or(i32::MAX))
+                .send()
+                .await
+                .map_err(storage_error("query_expired"))?;
+            for item in output.items() {
+                match item_to_metadata(item) {
+                    Ok(metadata) => due.push(metadata),
+                    Err(e) => warn!(error = %e, "Failed to parse blob metadata, skipping"),
+                }
+            }
+        }
+        due.sort_by(|a, b| {
+            let key = |m: &BlobMetadata| (m.expires_at.as_ref().map(|t| t.seconds), m.blob_id.clone());
+            key(a).cmp(&key(b))
+        });
+        due.truncate(usize::try_from(limit).unwrap_or(0));
+        Ok(due)
+    }
+
     /// Every blob of the context's scope that matches `filters`, in no particular order.
     async fn query_scope(
         &self,
@@ -429,7 +484,11 @@ impl DynamoDBBlobRepository {
 impl BlobRepository for DynamoDBBlobRepository {
     async fn get(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Option<BlobMetadata>> {
         let start = std::time::Instant::now();
-        let result = self.get_item(ctx, blob_id).await;
+        let now = Utc::now().timestamp();
+        let result = self
+            .get_item(ctx, blob_id)
+            .await
+            .map(|found| found.filter(|m| is_live(m, now)));
         observe("get", start, &result);
         result
     }
@@ -464,8 +523,19 @@ impl BlobRepository for DynamoDBBlobRepository {
         let result = self
             .query_scope(ctx, filters)
             .await
-            .map(|items| newest_first_page(items, page_size, offset));
+            .map(|mut items| {
+                let now = Utc::now().timestamp();
+                items.retain(|m| is_live(m, now));
+                newest_first_page(items, page_size, offset)
+            });
         observe("list", start, &result);
+        result
+    }
+
+    async fn list_expired(&self, now: DateTime<Utc>, limit: i64) -> BlobResult<Vec<BlobMetadata>> {
+        let start = std::time::Instant::now();
+        let result = self.query_expired(now.timestamp(), limit).await;
+        observe("list_expired", start, &result);
         result
     }
 }
@@ -604,6 +674,37 @@ mod tests {
             },
             &m
         ));
+    }
+
+    #[test]
+    fn expiry_shard_is_fnv1a_so_rows_are_found_in_the_shard_they_were_written_to() {
+        // Expected values come from an independent FNV-1a computation, not from this code.
+        assert_eq!(expiry_shard("01ARZ3NDEKTSV4RRFFQ69G5FAV"), "0");
+        assert_eq!(expiry_shard("blob-1"), "12");
+        assert_eq!(expiry_shard("a"), "12");
+    }
+
+    #[test]
+    fn only_blobs_expiring_after_now_are_live() {
+        let mut m = blob("id", "n", 1);
+        assert!(is_live(&m, 100), "no expiry never expires");
+        m.expires_at = Some(timestamp(101));
+        assert!(is_live(&m, 100));
+        m.expires_at = Some(timestamp(100));
+        assert!(!is_live(&m, 100), "expiry at now is expired");
+    }
+
+    #[test]
+    fn an_expiring_item_carries_its_shard_and_a_permanent_one_stays_out_of_the_index() {
+        let ctx = RequestContext::new_without_auth("t".into(), "ns".into());
+        let mut m = blob("blob-1", "n", 1);
+        m.tenant_id = "t".into();
+        m.namespace = "ns".into();
+        let permanent = metadata_to_item(&ctx, &m).unwrap();
+        assert!(!permanent.contains_key("expiry_shard"));
+        m.expires_at = Some(timestamp(50));
+        let expiring = metadata_to_item(&ctx, &m).unwrap();
+        assert_eq!(attr_s(&expiring, "expiry_shard").as_deref(), Some("12"));
     }
 
     #[test]

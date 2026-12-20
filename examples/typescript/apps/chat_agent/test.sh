@@ -35,7 +35,7 @@ if [ -n "${PLEXSPACES_TEST_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 fi
 
-source "$SCRIPT_DIR/../test-common.sh"
+source "$SCRIPT_DIR/../../../test-common.sh"
 
 echo "Step 0: Build and deploy"
 "$SCRIPT_DIR/build.sh"

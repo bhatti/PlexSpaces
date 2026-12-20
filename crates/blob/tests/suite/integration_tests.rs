@@ -88,6 +88,9 @@ async fn get_test_service() -> Option<Arc<BlobService>> {
         gcp_service_account_json: String::new(),
         azure_account_name: String::new(),
         azure_account_key: String::new(),
+        expiry_sweep_interval_seconds: 0,
+        expiry_sweep_batch_size: 0,
+        expiry_sweep_jitter_percent: None,
     };
 
     let svc = Arc::new(

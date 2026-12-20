@@ -11,7 +11,7 @@
 # unless Cargo.toml / Cargo.lock change.
 
 # ─── Stage 0: cargo-chef planner ────────────────────────────────────────────
-FROM rust:1.93.0-bookworm AS chef
+FROM rust:1.95.0-bookworm AS chef
 
 RUN cargo install cargo-chef --version 0.1.71 --locked
 
@@ -36,7 +36,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 
 # Install build-time system libraries once; layer is cached.
-# clang/llvm/libclang-dev are required by wasmtime's cranelift backend.
+# clang/llvm/libclang-dev are required by wasmtime's cranelift backend; lld is the linker that .cargo/config.toml selects on Linux. This image does not copy that file (it links with the default linker); lld is installed so a build context that does include it works unchanged.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
     pkg-config \
@@ -44,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     build-essential \
     clang \
+    lld \
     llvm \
     libclang-dev \
     git \

@@ -345,8 +345,19 @@ type BlobConfig struct {
 	AzureAccountName string `protobuf:"bytes,10,opt,name=azure_account_name,json=azureAccountName,proto3" json:"azure_account_name,omitempty"`
 	// Azure-specific: Account key
 	AzureAccountKey string `protobuf:"bytes,11,opt,name=azure_account_key,json=azureAccountKey,proto3" json:"azure_account_key,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Seconds between sweeps that reclaim expired blobs; 0 selects the default (3600).
+	// Reads and listings hide an expired blob immediately, so this only bounds how long its
+	// bytes and metadata row remain.
+	ExpirySweepIntervalSeconds uint32 `protobuf:"varint,12,opt,name=expiry_sweep_interval_seconds,json=expirySweepIntervalSeconds,proto3" json:"expiry_sweep_interval_seconds,omitempty"`
+	// Most blobs one sweep batch reclaims; 0 selects the default (500). A sweep repeats
+	// batches until none are left.
+	ExpirySweepBatchSize uint32 `protobuf:"varint,13,opt,name=expiry_sweep_batch_size,json=expirySweepBatchSize,proto3" json:"expiry_sweep_batch_size,omitempty"`
+	// Random spread of each sweep delay, as a percent of the interval (delay = interval +-
+	// percent). Unset selects the default (10); 0 turns the spread off. It keeps the nodes of a
+	// cluster, which start together, from sweeping the same rows in lockstep.
+	ExpirySweepJitterPercent *uint32 `protobuf:"varint,14,opt,name=expiry_sweep_jitter_percent,json=expirySweepJitterPercent,proto3,oneof" json:"expiry_sweep_jitter_percent,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *BlobConfig) Reset() {
@@ -454,6 +465,27 @@ func (x *BlobConfig) GetAzureAccountKey() string {
 		return x.AzureAccountKey
 	}
 	return ""
+}
+
+func (x *BlobConfig) GetExpirySweepIntervalSeconds() uint32 {
+	if x != nil {
+		return x.ExpirySweepIntervalSeconds
+	}
+	return 0
+}
+
+func (x *BlobConfig) GetExpirySweepBatchSize() uint32 {
+	if x != nil {
+		return x.ExpirySweepBatchSize
+	}
+	return 0
+}
+
+func (x *BlobConfig) GetExpirySweepJitterPercent() uint32 {
+	if x != nil && x.ExpirySweepJitterPercent != nil {
+		return *x.ExpirySweepJitterPercent
+	}
+	return 0
 }
 
 // Upload blob request (HTTP multipart/form-data or raw body)
@@ -1263,7 +1295,7 @@ const file_plexspaces_v1_storage_blob_proto_rawDesc = "" +
 	"\tTagsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:i\x92Af\n" +
-	"d*\rBlob Metadata2\x1cMetadata about a stored blob\xd2\x01\ablob_id\xd2\x01\ttenant_id\xd2\x01\x04name\xd2\x01\x06sha256\xd2\x01\x0econtent_length\"\xd4\x04\n" +
+	"d*\rBlob Metadata2\x1cMetadata about a stored blob\xd2\x01\ablob_id\xd2\x01\ttenant_id\xd2\x01\x04name\xd2\x01\x06sha256\xd2\x01\x0econtent_length\"\xd0\x06\n" +
 	"\n" +
 	"BlobConfig\x12<\n" +
 	"\abackend\x18\x01 \x01(\tB\"\xe0A\x02\xbaH\x1cr\x1aR\x02s3R\bembeddedR\x03gcpR\x05azureR\abackend\x12%\n" +
@@ -1277,8 +1309,12 @@ const file_plexspaces_v1_storage_blob_proto_rawDesc = "" +
 	"\x18gcp_service_account_json\x18\t \x01(\tB\t\xbaH\x06r\x04\x18\x80\x80\x01R\x15gcpServiceAccountJson\x126\n" +
 	"\x12azure_account_name\x18\n" +
 	" \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x10azureAccountName\x124\n" +
-	"\x11azure_account_key\x18\v \x01(\tB\b\xbaH\x05r\x03\x18\x80\x02R\x0fazureAccountKey:I\x92AF\n" +
-	"D*\x1aBlob Storage Configuration2&Configuration for blob storage backend\"\xf4\x04\n" +
+	"\x11azure_account_key\x18\v \x01(\tB\b\xbaH\x05r\x03\x18\x80\x02R\x0fazureAccountKey\x12L\n" +
+	"\x1dexpiry_sweep_interval_seconds\x18\f \x01(\rB\t\xbaH\x06*\x04\x18\x80\xa3\x05R\x1aexpirySweepIntervalSeconds\x12?\n" +
+	"\x17expiry_sweep_batch_size\x18\r \x01(\rB\b\xbaH\x05*\x03\x18\x90NR\x14expirySweepBatchSize\x12K\n" +
+	"\x1bexpiry_sweep_jitter_percent\x18\x0e \x01(\rB\a\xbaH\x04*\x02\x18dH\x00R\x18expirySweepJitterPercent\x88\x01\x01:I\x92AF\n" +
+	"D*\x1aBlob Storage Configuration2&Configuration for blob storage backendB\x1e\n" +
+	"\x1c_expiry_sweep_jitter_percent\"\xf4\x04\n" +
 	"\x11UploadBlobRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12!\n" +
@@ -1473,6 +1509,7 @@ func file_plexspaces_v1_storage_blob_proto_init() {
 	if File_plexspaces_v1_storage_blob_proto != nil {
 		return
 	}
+	file_plexspaces_v1_storage_blob_proto_msgTypes[1].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -308,7 +308,7 @@ fn test_es256_rejects_token_signed_with_different_algorithm() {
         tenant_id: "t1".to_string(),
     };
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-    let key = jsonwebtoken::EncodingKey::from_secret(b"secret");
+    let key = jsonwebtoken::EncodingKey::from_secret(b"secret").unwrap();
     let hs256_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
 
     // ES256 key should reject HS256 token

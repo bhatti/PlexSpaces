@@ -9,7 +9,6 @@
 use crate::host_functions::HostFunctions;
 use crate::outbox_scopes::ScopeOutbox;
 use plexspaces_common::retry::compute_backoff;
-use plexspaces_channel::outbox::RESOURCE_EXHAUSTED;
 use plexspaces_proto::v1::common::ConflictResolutionPolicy;
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -163,7 +162,7 @@ async fn dispatch_single(
                 outbox.limiter.on_success(permit);
                 return Dispatched::Delivered;
             }
-            Err(e) if e.contains(RESOURCE_EXHAUSTED) => {
+            Err(e) if e.kind == crate::host_functions::SendErrorKind::ResourceExhausted => {
                 outbox.limiter.on_rejection(permit);
                 outbox.record_backpressure();
                 if attempt == max_retries {
@@ -214,6 +213,7 @@ pub fn outbox_status_impl(dispatcher_id: &str, outbox: &ScopeOutbox) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_functions::{GuestSendError, SendErrorKind};
     use crate::outbox_scopes::OutboxScopes;
     use plexspaces_common::{RequestContext, RequestContextExt};
     use std::sync::Arc;
@@ -327,14 +327,14 @@ mod tests {
 
     /// Sender whose `send_message` results follow a script; once the script is empty it succeeds.
     struct ScriptedSender {
-        script: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
+        script: std::sync::Mutex<std::collections::VecDeque<Result<(), GuestSendError>>>,
         calls: std::sync::atomic::AtomicU32,
         /// Targets stored by `send_message_durable`; `None` = the node has no outbox.
         stored: std::sync::Mutex<Option<Vec<String>>>,
     }
 
     impl ScriptedSender {
-        fn new(script: impl IntoIterator<Item = Result<(), String>>) -> Arc<Self> {
+        fn new(script: impl IntoIterator<Item = Result<(), GuestSendError>>) -> Arc<Self> {
             Arc::new(Self {
                 script: std::sync::Mutex::new(script.into_iter().collect()),
                 calls: Default::default(),
@@ -359,7 +359,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::GuestMessageSender for ScriptedSender {
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.script.lock().unwrap().pop_front().unwrap_or(Ok(()))
         }
@@ -382,7 +382,7 @@ mod tests {
             }
         }
 
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, String> {
+        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
             Ok(Vec::new())
         }
 
@@ -418,8 +418,8 @@ mod tests {
         }
     }
 
-    fn exhausted() -> Result<(), String> {
-        Err(format!("{RESOURCE_EXHAUSTED}: mailbox full"))
+    fn exhausted() -> Result<(), GuestSendError> {
+        Err(GuestSendError::new(SendErrorKind::ResourceExhausted, "mailbox full"))
     }
 
     /// Two retries at 100 ms then 200 ms, no jitter.

@@ -319,7 +319,9 @@ async fn test_typescript_chat_room_pg_broadcast_fanout() {
         node.service_locator().clone(),
         None,
         node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-    );
+    )
+    .with_application_manager(node.application_manager())
+    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 
@@ -345,7 +347,9 @@ async fn test_go_chat_room_pg_broadcast_fanout() {
         node.service_locator().clone(),
         None,
         node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-    );
+    )
+    .with_application_manager(node.application_manager())
+    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 

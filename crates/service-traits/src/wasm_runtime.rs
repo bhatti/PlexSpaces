@@ -3,58 +3,34 @@
 //
 // This file is part of PlexSpaces.
 
-//! WasmRuntimeTrait — allows ServiceLocator to return WASM runtime without
-//! depending on the `wasm-runtime` crate.
+//! WasmRuntimeTrait: module management of the WASM runtime for callers that must not depend on
+//! the `wasm-runtime` crate (the ServiceLocator, the module gRPC service).
+//!
+//! Decision: instantiation is not part of this trait. It needs the concrete module, config and
+//! instance types, and the crates that instantiate guests (application, services, node) depend
+//! on `plexspaces-wasm-runtime` directly and call `WasmRuntime::instantiate`. Putting it here
+//! meant `Arc<dyn Any>` for every argument and the result.
 
 use async_trait::async_trait;
-use plexspaces_common::KeyValueStore;
-use std::sync::Arc;
 
-use crate::blob_service::BlobServiceTrait;
-use crate::ChannelService;
-use crate::journal_storage::JournalStorage;
-use crate::object_registry::ObjectRegistry;
-use crate::outbound_http::OutboundHttpClient;
-use plexspaces_tuplespace::TupleSpaceProvider;
-
-/// Allows ServiceLocator to return a WASM runtime without depending on `plexspaces-wasm-runtime`.
+/// Module cache management of a WASM runtime.
 #[async_trait]
 pub trait WasmRuntimeTrait: Send + Sync {
+    /// Number of cached modules.
     async fn module_count(&self) -> usize;
+    /// Drops every cached module.
     async fn clear_cache(&self);
+    /// Compiles and caches `bytes`; returns the content hash that keys the module.
     async fn load_module(
         &self,
         name: &str,
         version: &str,
         bytes: &[u8],
-    ) -> Result<Arc<dyn std::any::Any + Send + Sync>, Box<dyn std::error::Error + Send + Sync>>;
-    async fn get_module(&self, hash: &str) -> Option<Arc<dyn std::any::Any + Send + Sync>>;
-    async fn resolve_module(
-        &self,
-        module_ref: &str,
-    ) -> Option<Arc<dyn std::any::Any + Send + Sync>>;
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>>;
+    /// Whether the module with content hash `hash` is cached.
     async fn contains_module(&self, hash: &str) -> bool;
+    /// `(name, version, hash)` of every cached module.
     async fn list_modules(&self) -> Vec<(String, String, String)>;
+    /// Removes the module with content hash `hash`; false when it was not cached.
     async fn evict_module(&self, hash: &str) -> bool;
-    // Why: the instantiate signature mirrors the runtime's instantiation inputs one for one.
-    #[allow(clippy::too_many_arguments)]
-    async fn instantiate(
-        &self,
-        module: Arc<dyn std::any::Any + Send + Sync>,
-        actor_id: String,
-        initial_state: &[u8],
-        config: Arc<dyn std::any::Any + Send + Sync>,
-        channel_service: Option<Arc<dyn ChannelService>>,
-        message_sender: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        tuplespace_provider: Option<Arc<dyn TupleSpaceProvider>>,
-        keyvalue_store: Option<Arc<dyn KeyValueStore>>,
-        process_group_registry: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        lock_manager: Option<Arc<dyn plexspaces_keyvalue::locks::LockManager + Send + Sync>>,
-        object_registry: Option<Arc<dyn ObjectRegistry>>,
-        journal_storage: Option<Arc<dyn JournalStorage>>,
-        blob_service: Option<Arc<dyn BlobServiceTrait>>,
-        outbound_http_client: Option<Arc<dyn OutboundHttpClient>>,
-        elastic_pool_service: Option<Arc<dyn crate::elastic_pool::ElasticPoolService>>,
-    ) -> Result<Arc<dyn std::any::Any + Send + Sync>, Box<dyn std::error::Error + Send + Sync>>;
-    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }

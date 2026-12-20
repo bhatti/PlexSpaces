@@ -61,9 +61,6 @@ impl Application for TestApplication {
         HealthStatus::HealthStatusHealthy
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[tokio::test]

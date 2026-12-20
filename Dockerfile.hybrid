@@ -13,12 +13,13 @@
 # config/release.yaml, which reads its backends from the environment (see the ENV block).
 
 # Stage 1: Builder
-# Pin Rust version: rust:1-bookworm currently provides 1.93.0 (matches rust-toolchain.toml)
+# Pin Rust version: rust:1-bookworm follows the latest stable; the rustup step below installs
+# the exact toolchain of rust-toolchain.toml (1.95.0)
 # Install exact version via rustup for reproducibility
 FROM rust:1-bookworm AS builder
 
-# Install exact Rust version to match rust-toolchain.toml (1.93.0)
-RUN rustup install 1.93.0 && rustup default 1.93.0
+# Install exact Rust version to match rust-toolchain.toml (1.95.0)
+RUN rustup install 1.95.0 && rustup default 1.95.0
 
 WORKDIR /app
 
@@ -30,6 +31,7 @@ RUN apt-get update && apt-get install -y \
     cmake \
     build-essential \
     clang \
+    lld \
     llvm \
     libclang-dev \
     git \

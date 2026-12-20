@@ -615,10 +615,13 @@ mod tests {
     /// gated edge before it is listed here. The gRPC trait methods (deploy, undeploy, list,
     /// status) are not `pub` and are covered by the policy-table tests.
     /// `count_wasm_loader_outcome` only increments a metric for the boot loader. `new` and
-    /// `with_durability` only configure the service at construction.
-    const APPLICATION_SERVICE_ENTRY_POINTS: [&str; 6] = [
+    /// the `with_*` builders (durability, WASM runtime, application manager) only configure the
+    /// service at construction.
+    const APPLICATION_SERVICE_ENTRY_POINTS: [&str; 8] = [
         "new",
         "with_durability",
+        "with_wasm_runtime",
+        "with_application_manager",
         "register_wasm_deployment",
         "start_registered",
         "is_registered",

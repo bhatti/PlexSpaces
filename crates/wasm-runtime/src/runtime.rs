@@ -35,7 +35,7 @@ pub const MAX_TABLES_PER_STORE: usize = 128;
 pub(crate) fn store_limits(limits: &crate::ResourceLimits) -> wasmtime::StoreLimits {
     wasmtime::StoreLimitsBuilder::new()
         .memory_size(limits.max_memory_bytes as usize)
-        .table_elements(limits.max_table_elements)
+        .table_elements(limits.max_table_elements as usize)
         .instances(MAX_INSTANCES_PER_STORE)
         .memories(MAX_MEMORIES_PER_STORE)
         .tables(MAX_TABLES_PER_STORE)
@@ -195,9 +195,6 @@ impl WasmRuntime {
         #[cfg(feature = "component-model")]
         wasmtime_config.wasm_component_model(true);
 
-        // Enable async support for tokio integration
-        wasmtime_config.async_support(true);
-
         // Set async stack size (must be >= max_wasm_stack)
         // Python components need larger stacks
         wasmtime_config.async_stack_size(config.limits.max_stack_bytes as usize);
@@ -208,11 +205,6 @@ impl WasmRuntime {
         // Set memory limits
         if config.limits.max_memory_bytes > 0 {
             wasmtime_config.max_wasm_stack(config.limits.max_stack_bytes as usize);
-        }
-
-        // Enable ahead-of-time compilation if requested
-        if config.enable_aot {
-            // AOT compilation happens during module loading
         }
 
         // On-demand allocation: the pooling allocator's memory-stripe limit would cap concurrent
@@ -555,7 +547,12 @@ impl WasmRuntime {
             initial_state,
             config.grant,
             limits,
-            config.limits.max_fuel,
+            crate::ExecutionBudget {
+                fuel: config.limits.max_fuel,
+                wall_clock: plexspaces_common::release_config::positive_duration(
+                    config.limits.max_execution_time.as_ref(),
+                ),
+            },
             channel_service,
             message_sender,
             tuplespace_provider,
@@ -675,30 +672,8 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
         name: &str,
         version: &str,
         bytes: &[u8],
-    ) -> Result<
-        std::sync::Arc<dyn std::any::Any + Send + Sync>,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        let module = WasmRuntime::load_module(self, name, version, bytes).await?;
-        Ok(Arc::new(module) as Arc<dyn std::any::Any + Send + Sync>)
-    }
-
-    async fn get_module(
-        &self,
-        hash: &str,
-    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
-        self.get_module(hash)
-            .await
-            .map(|m| Arc::new(m) as Arc<dyn std::any::Any + Send + Sync>)
-    }
-
-    async fn resolve_module(
-        &self,
-        module_ref: &str,
-    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
-        self.resolve_module(module_ref)
-            .await
-            .map(|m| Arc::new(m) as Arc<dyn std::any::Any + Send + Sync>)
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(WasmRuntime::load_module(self, name, version, bytes).await?.hash)
     }
 
     async fn contains_module(&self, hash: &str) -> bool {
@@ -711,107 +686,6 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
 
     async fn evict_module(&self, hash: &str) -> bool {
         self.evict_module(hash).await
-    }
-
-    async fn instantiate(
-        &self,
-        module: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-        actor_id: String,
-        initial_state: &[u8],
-        config: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-        channel_service: Option<std::sync::Arc<dyn plexspaces_actor::ChannelService>>,
-        message_sender: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-        tuplespace_provider: Option<std::sync::Arc<dyn plexspaces_actor::TupleSpaceProvider>>,
-        keyvalue_store: Option<std::sync::Arc<dyn plexspaces_common::KeyValueStore>>,
-        process_group_registry: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-        lock_manager: Option<std::sync::Arc<dyn plexspaces_actor::LockManager + Send + Sync>>,
-        object_registry: Option<std::sync::Arc<dyn plexspaces_actor::ObjectRegistry>>,
-        journal_storage: Option<std::sync::Arc<dyn plexspaces_service_traits::JournalStorage>>,
-        blob_service: Option<std::sync::Arc<dyn plexspaces_actor::BlobServiceTrait>>,
-        outbound_http_client: Option<std::sync::Arc<dyn plexspaces_actor::OutboundHttpClient>>,
-        elastic_pool_service: Option<
-            std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>,
-        >,
-    ) -> Result<
-        std::sync::Arc<dyn std::any::Any + Send + Sync>,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        // Downcast module from Arc<dyn Any> to WasmModule
-        let wasm_module = crate::wasm_runtime_helpers::extract_wasm_module(module)?;
-
-        // Downcast config or use default
-        let wasm_config = config
-            .downcast::<WasmConfig>()
-            .map(|c| (*c).clone())
-            .unwrap_or_default();
-
-        let limits = store_limits(&wasm_config.limits);
-
-        // Downcast process_group_registry if provided
-        let pg_registry = process_group_registry.and_then(|pg| {
-            pg.downcast::<plexspaces_actor::process_groups::ProcessGroupRegistry>()
-                .ok()
-        });
-
-        // Downcast message_sender from Arc<dyn Any> to Arc<dyn GuestMessageSender>
-        // The caller passes Arc<dyn wasm_runtime::GuestMessageSender> wrapped in Arc<dyn Any>
-        let wasm_message_sender: Option<std::sync::Arc<dyn crate::GuestMessageSender>> =
-            message_sender.and_then(|ms| {
-                let result = ms.downcast::<std::sync::Arc<dyn crate::GuestMessageSender>>()
-                    .ok()
-                    .map(|inner| (*inner).clone());
-                if result.is_none() {
-                    tracing::warn!("Failed to downcast GuestMessageSender from Arc<dyn Any> - host.ask() will not work");
-                }
-                result
-            });
-
-        // Parse actor_id string to ActorId at the boundary
-        let parsed_actor_id =
-            plexspaces_actor::ActorId::from_canonical(&actor_id).map_err(|err| {
-                Box::new(WasmError::ActorFunctionError(format!(
-                    "invalid canonical actor id '{}': {err}",
-                    actor_id
-                ))) as Box<dyn std::error::Error + Send + Sync>
-            })?;
-
-        // Create the instance using WasmInstance::new
-        let instance = crate::WasmInstance::new(
-            &self.linkers,
-            (*wasm_module).clone(),
-            parsed_actor_id,
-            initial_state,
-            wasm_config.grant,
-            limits,
-            wasm_config.limits.max_fuel,
-            channel_service,
-            wasm_message_sender,
-            tuplespace_provider,
-            keyvalue_store,
-            pg_registry,
-            lock_manager,
-            object_registry,
-            journal_storage,
-            blob_service,
-            elastic_pool_service,
-            outbound_http_client,
-            wasm_config.durability_enabled,
-            Some(self.instantiation_cap.clone()),
-            wasm_config.shared_timer_pool,
-            wasm_config.tenant_id,
-            wasm_config.default_namespace,
-            wasm_config.node_id,
-            wasm_config.node_grpc_address,
-            Some(self.outbox_scopes.clone()),
-            wasm_config.reminder_wake,
-        )
-        .await?;
-
-        Ok(Arc::new(instance) as Arc<dyn std::any::Any + Send + Sync>)
-    }
-
-    fn as_any(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
-        self
     }
 }
 
@@ -850,7 +724,6 @@ mod tests {
                 max_execution_time: None,
                 max_table_elements: 10_000,
             },
-            enable_aot: false,
             ..Default::default()
         };
 

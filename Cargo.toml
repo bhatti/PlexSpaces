@@ -156,7 +156,7 @@ ddb-backend = ["plexspaces-tuplespace/ddb-backend", "plexspaces-keyvalue/ddb-bac
 sql-backend = ["plexspaces-tuplespace/sql-backend", "plexspaces-keyvalue/sql-backend"]
 
 [workspace.package]
-version = "0.1.12"
+version = "0.2.0"
 authors = ["Shahzad A. Bhatti <bhatti@plexobject.com>"]
 edition = "2021"
 license = "AGPL-3.0-or-later"
@@ -219,8 +219,9 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 
 
 # Database
-sqlx = { version = "0.7", features = [
-    "runtime-tokio-rustls",
+sqlx = { version = "0.9.1", features = [
+    "runtime-tokio",
+    "tls-rustls-aws-lc-rs",
     "postgres",
     "sqlite",
     "chrono",
@@ -235,15 +236,15 @@ sqlx = { version = "0.7", features = [
 redis = { version = "0.24", features = ["tokio-comp", "connection-manager", "aio"] }
 
 # WebAssembly runtime
-wasmtime = { version = "25", features = ["async", "pooling-allocator", "component-model", "cranelift"] }
-wasmtime-wasi = "25"
+wasmtime = { version = "48", features = ["async", "pooling-allocator", "component-model", "cranelift"] }
+wasmtime-wasi = "48"
 
 # Security and crypto
-jsonwebtoken = "9.2"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 argon2 = "0.5"
 ring = "0.17"
 # ES256 key parsing/encoding (SEC1, PKCS#8, SPKI, PEM); signing stays in jsonwebtoken.
-p256 = { version = "0.13", features = ["pem"] }
+p256 = { version = "0.14", features = ["pem", "getrandom"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-pemfile = "2.0"
 # TLS termination of the node's own listeners (same rustls 0.23 + ring as above)
@@ -310,7 +311,7 @@ overflow-checks = true
 # for their generated code without impacting our own debug experience.
 [profile.dev.package.wasmtime]
 opt-level = 1
-[profile.dev.package.wasmtime-cranelift]
+[profile.dev.package.wasmtime-internal-cranelift]
 opt-level = 2
 [profile.dev.package.wasmtime-environ]
 opt-level = 1
@@ -344,7 +345,7 @@ overflow-checks = true
 opt-level = 1
 [profile.test.package.wasmtime]
 opt-level = 1
-[profile.test.package.wasmtime-cranelift]
+[profile.test.package.wasmtime-internal-cranelift]
 opt-level = 2
 [profile.test.package.sqlx-macros]
 opt-level = 3

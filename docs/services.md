@@ -646,8 +646,8 @@ Queue and topic messaging with multiple backends. **Status**: defined in the pro
 Actors and WASM host functions use the in-process `ChannelService` trait, whose every method takes the caller's `RequestContext`: channels are scoped by tenant and namespace, so two tenants using the same channel name never share messages (see the [channel README](../crates/channel/README.md#channelservice-scoping-and-lifecycle)).
 The in-process service enforces per-scope and node-wide channel quotas and a maximum message
 size, treats `receive_from_queue(.., Some(Duration::ZERO))` as a non-blocking poll, consumes
-received messages (at-most-once; the WASM `channel-ack` / `channel-nack` /
-`channel-subscribe` calls return `not-supported`), and refuses every call after `shutdown`.
+received messages (at-most-once; the WASM `channel-ack` / `channel-nack` calls return
+`not-supported`; `channel-subscribe` delivers to the actor's mailbox), and refuses every call after `shutdown`.
 
 #### Supported Backends
 

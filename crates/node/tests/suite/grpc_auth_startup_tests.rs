@@ -517,9 +517,6 @@ impl plexspaces_application::Application for Idle {
     ) -> Result<(), plexspaces_application::ApplicationError> {
         Ok(())
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// `message` as a client sends it with `token`, naming `namespace` ("" = none) in `x-namespace`

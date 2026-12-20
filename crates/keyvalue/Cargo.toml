@@ -26,7 +26,7 @@ plexspaces-db = { path = "../../db", optional = true }
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
 
 # Optional object-storage backend (uses object_store directly; no SQL dependency)
-object_store = { version = "0.10", features = ["aws", "gcp", "azure"], optional = true }
+object_store = { version = "0.14", features = ["aws", "gcp", "azure"], optional = true }
 futures = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 

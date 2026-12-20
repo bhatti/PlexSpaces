@@ -39,7 +39,7 @@ if [[ "${1:-}" == "--contract-only" ]]; then
   HTTP_PORT=""
 fi
 
-source "$PROJECT_ROOT/examples/rust/apps/test-common.sh"
+source "$PROJECT_ROOT/examples/test-common.sh"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'

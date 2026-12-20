@@ -20,15 +20,20 @@
 
 use crate::{BlobError, BlobResult};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 pub use plexspaces_common::blob::ListFilters;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::storage::v1::BlobMetadata;
 
 /// Repository trait for blob metadata storage
 ///
-/// Every operation is scoped to exactly the `(tenant_id, namespace)` of the [`RequestContext`].
-/// An empty namespace is an ordinary scope of its own, never a tenant-wide wildcard, and no
-/// context (admin or internal included) can read or change another scope's rows.
+/// Every operation but [`list_expired`](BlobRepository::list_expired) is scoped to exactly the
+/// `(tenant_id, namespace)` of the [`RequestContext`]. An empty namespace is an ordinary scope
+/// of its own, never a tenant-wide wildcard, and no context (admin or internal included) can
+/// read or change another scope's rows.
+///
+/// A blob whose `expires_at` has passed does not exist for `get` and `list`; its row stays until
+/// the reaper removes it, so a read never depends on how recently the reaper ran.
 #[async_trait]
 pub trait BlobRepository: Send + Sync {
     /// Get blob metadata by ID within the context's tenant and namespace.
@@ -63,6 +68,15 @@ pub trait BlobRepository: Send + Sync {
         page_size: i64,
         offset: i64,
     ) -> BlobResult<(Vec<BlobMetadata>, i64)>;
+
+    /// Up to `limit` blobs of any scope whose `expires_at` is at or before `now`, oldest expiry
+    /// first.
+    ///
+    /// The one operation that reads across scopes: only the reaper may call it, to find rows
+    /// whose objects must be removed. It never changes a row; the reaper removes each blob
+    /// through [`delete`](BlobRepository::delete) in the blob's own scope, so a crash between
+    /// the object and the row only repeats the removal on the next pass.
+    async fn list_expired(&self, now: DateTime<Utc>, limit: i64) -> BlobResult<Vec<BlobMetadata>>;
 }
 
 /// Rejects a page window that cannot be served: `page_size` must be positive, `offset` non-negative.

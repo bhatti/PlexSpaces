@@ -314,7 +314,7 @@ impl WorkflowStorage for SqlWorkflowStorage {
         macro_rules! insert_in_transaction {
             ($pool:expr) => {{
                 let mut transaction = $pool.begin().await.map_err(storage_error)?;
-                let inserted = bind_values(sqlx::query(&insert), &binds)
+                let inserted = bind_values(sqlx::query(sqlx::AssertSqlSafe(&*insert)), &binds)
                     .execute(&mut *transaction)
                     .await
                     .map_err(storage_error)?
@@ -323,7 +323,7 @@ impl WorkflowStorage for SqlWorkflowStorage {
                     for (key, value) in &labels {
                         let label_binds =
                             [Bind::Text(&execution_id), Bind::Text(key), Bind::Text(value)];
-                        bind_values(sqlx::query(&insert_label), &label_binds)
+                        bind_values(sqlx::query(sqlx::AssertSqlSafe(&*insert_label)), &label_binds)
                             .execute(&mut *transaction)
                             .await
                             .map_err(storage_error)?;

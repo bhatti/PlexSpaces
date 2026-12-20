@@ -26,7 +26,7 @@ use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
 use std::sync::Arc;
 use wasmtime::Result as WasmtimeResult;
 
-use crate::channel_metrics::{self, ChannelOperation, ChannelOutcome, ACK_UNSUPPORTED, SUBSCRIBE_UNSUPPORTED};
+use crate::channel_metrics::{self, ChannelOperation, ChannelOutcome, ACK_UNSUPPORTED};
 
 // Note: bindgen! macro generates types under plexspaces::actor::registry
 // These are used in conversion functions below
@@ -61,7 +61,7 @@ fn make_actor_error(code: &str, message: impl Into<String>) -> String {
 /// or back off; a rejected message or a closed channel is not retryable and says so; everything
 /// else is `internal`.
 #[cfg(feature = "component-model")]
-fn channel_error_code(code: plexspaces_proto::channel::v1::ChannelErrorCode) -> &'static str {
+pub(crate) fn channel_error_code(code: plexspaces_proto::channel::v1::ChannelErrorCode) -> &'static str {
     use plexspaces_proto::channel::v1::ChannelErrorCode as Code;
     match code {
         Code::ChannelErrorFull => "resource-exhausted",
@@ -70,6 +70,19 @@ fn channel_error_code(code: plexspaces_proto::channel::v1::ChannelErrorCode) -> 
         Code::ChannelErrorClosed => "delivery-failed",
         Code::ChannelErrorNotSupported => "not-supported",
         _ => "internal",
+    }
+}
+
+/// The `actor-error` code a guest sees for a failed tell or ask: backpressure is
+/// `resource-exhausted` (retry later), so a guest can tell it from a fault.
+#[cfg(feature = "component-model")]
+fn send_error_code(error: &crate::host_functions::GuestSendError) -> &'static str {
+    use crate::host_functions::SendErrorKind;
+    match error.kind {
+        SendErrorKind::ResourceExhausted => "resource-exhausted",
+        SendErrorKind::Timeout => "timeout",
+        SendErrorKind::ActorNotFound => "actor-not-found",
+        SendErrorKind::Internal => "internal",
     }
 }
 
@@ -118,7 +131,8 @@ impl PlexspacesHost {
 wasmtime::component::bindgen!({
     world: "plexspaces-actor",
     path: "../../wit/plexspaces-actor",
-    async: true,
+    imports: { default: async },
+    exports: { default: async },
 });
 
 // Note: The bindgen macro generates types directly in this module:
@@ -144,64 +158,65 @@ pub fn add_plexspaces_host_to_linker(
     linker: &mut wasmtime::component::Linker<crate::instance::ComponentContext>,
 ) -> WasmtimeResult<()> {
     use crate::instance::ComponentContext;
+    use wasmtime::component::HasSelf;
 
     // Implement logging interface - use stored implementation from context
-    plexspaces::actor::logging::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::logging::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.logging_impl
     })?;
 
     // Implement messaging interface
-    plexspaces::actor::messaging::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::messaging::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.messaging_impl
     })?;
 
     // Implement tuplespace interface (placeholder)
-    plexspaces::actor::tuplespace::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::tuplespace::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.tuplespace_impl
     })?;
 
     // Implement channels interface
-    plexspaces::actor::channels::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::channels::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.channels_impl
     })?;
 
     // Implement durability interface (placeholder)
-    plexspaces::actor::durability::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::durability::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.durability_impl
     })?;
 
     // Implement workflow interface (placeholder)
-    plexspaces::actor::workflow::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::workflow::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.workflow_impl
     })?;
 
     // Implement blob interface (placeholder)
-    plexspaces::actor::blob::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::blob::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.blob_impl
     })?;
 
     // Implement keyvalue interface
-    plexspaces::actor::keyvalue::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::keyvalue::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.keyvalue_impl
     })?;
 
     // Implement process-groups interface
-    plexspaces::actor::process_groups::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::process_groups::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.process_groups_impl
     })?;
 
     // Implement locks interface
-    plexspaces::actor::locks::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::locks::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.locks_impl
     })?;
 
     // Implement registry interface
-    plexspaces::actor::registry::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::registry::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.registry_impl
     })?;
 
     // Implement outbox interface
-    plexspaces::actor::outbox::add_to_linker(linker, |ctx: &mut ComponentContext| {
+    plexspaces::actor::outbox::add_to_linker::<ComponentContext, HasSelf<_>>(linker, |ctx: &mut ComponentContext| {
         &mut ctx.outbox_impl
     })?;
 
@@ -214,7 +229,6 @@ pub struct LoggingImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::logging::Host for LoggingImpl {
     async fn trace(&mut self, message: String) {
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -337,7 +351,6 @@ impl MessagingImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::messaging::Host for MessagingImpl {
     async fn tell(
         &mut self,
@@ -379,7 +392,7 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
                     error = %e,
                     "Failed to send message via tell"
                 );
-                Err(make_actor_error("internal", e))
+                Err(make_actor_error(send_error_code(&e), e.message))
             }
         }
     }
@@ -442,13 +455,7 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
             }
             Err(e) => {
                 metrics::counter!("plexspaces_wasm_messaging_ask_errors_total").increment(1);
-                let error_code = if e.contains("Timeout") || e.contains("timeout") {
-                    "timeout"
-                } else if e.contains("not found") || e.contains("ActorNotFound") {
-                    "actor-not-found"
-                } else {
-                    "internal"
-                };
+                let error_code = send_error_code(&e);
                 tracing::warn!(
                     actor_id = %self.actor_id,
                     to = %to,
@@ -456,7 +463,7 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
                     error = %e,
                     "Ask request failed"
                 );
-                Err(make_actor_error(error_code, e))
+                Err(make_actor_error(error_code, e.message))
             }
         }
     }
@@ -1257,7 +1264,6 @@ impl TuplespaceImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::tuplespace::Host for TuplespaceImpl {
     async fn write(
         &mut self,
@@ -1826,12 +1832,16 @@ impl plexspaces::actor::tuplespace::Host for TuplespaceImpl {
 #[cfg(feature = "component-model")]
 pub struct ChannelsImpl {
     pub host_functions: Arc<HostFunctions>,
+    subscriptions: crate::channel_subscriptions::ChannelSubscriptions,
 }
 
 #[cfg(feature = "component-model")]
 impl ChannelsImpl {
-    pub fn new(host_functions: Arc<HostFunctions>) -> Self {
-        Self { host_functions }
+    pub fn new(actor_id: ActorId, host_functions: Arc<HostFunctions>) -> Self {
+        Self {
+            host_functions,
+            subscriptions: crate::channel_subscriptions::ChannelSubscriptions::new(actor_id),
+        }
     }
 }
 
@@ -1846,7 +1856,6 @@ fn channel_unsupported(operation: ChannelOperation, host_functions: &HostFunctio
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::channels::Host for ChannelsImpl {
     // The WIT `ctx` string is ignored: the tenant and namespace of every channel call come from
     // the actor's `HostFunctions` (injected at deploy time), never from the guest.
@@ -1997,17 +2006,29 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
     async fn channel_subscribe(
         &mut self,
         _ctx: String,
-        _channel_name: String,
-        _filter: String,
+        channel_name: String,
+        filter: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
-        Err(channel_unsupported(ChannelOperation::Subscribe, &self.host_functions, SUBSCRIBE_UNSUPPORTED))
+        let result = self
+            .subscriptions
+            .subscribe(&self.host_functions, &channel_name, &filter)
+            .await;
+        channel_metrics::record_result(&self.host_functions, ChannelOperation::Subscribe, &result);
+        result.map_err(|e| make_actor_error(channel_error_code(e.code), e.message))
     }
 
     async fn channel_unsubscribe(
         &mut self,
-        _subscription_id: String,
+        subscription_id: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        Err(channel_unsupported(ChannelOperation::Unsubscribe, &self.host_functions, SUBSCRIBE_UNSUPPORTED))
+        let ended = self.subscriptions.unsubscribe(&subscription_id);
+        let outcome = if ended { ChannelOutcome::Success } else { ChannelOutcome::Error };
+        channel_metrics::record(&self.host_functions, ChannelOperation::Unsubscribe, outcome);
+        if ended {
+            Ok(())
+        } else {
+            Err(make_actor_error("not-found", format!("unknown subscription '{subscription_id}'")))
+        }
     }
 
     async fn channel_create(
@@ -2050,7 +2071,6 @@ pub struct BlobImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::blob::Host for BlobImpl {
     async fn upload(
         &mut self,
@@ -2747,7 +2767,6 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 pub struct WorkflowImpl;
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::workflow::Host for WorkflowImpl {
     async fn start_workflow(
         &mut self,
@@ -2962,7 +2981,6 @@ impl DurabilityImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::durability::Host for DurabilityImpl {
     async fn persist(
         &mut self,
@@ -3615,7 +3633,6 @@ pub struct KeyValueImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
     async fn get(
         &mut self,
@@ -4086,7 +4103,6 @@ pub struct ProcessGroupsImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
     async fn create_group(
         &mut self,
@@ -4578,7 +4594,6 @@ pub struct LocksImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::locks::Host for LocksImpl {
     async fn acquire(
         &mut self,
@@ -5045,7 +5060,6 @@ pub(crate) fn admit_guest_registration(
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::registry::Host for RegistryImpl {
     async fn register(
         &mut self,
@@ -5346,7 +5360,6 @@ impl OutboxImpl {
 }
 
 #[cfg(feature = "component-model")]
-#[async_trait::async_trait]
 impl plexspaces::actor::outbox::Host for OutboxImpl {
     async fn outbox_dispatch(
         &mut self,
@@ -5414,6 +5427,34 @@ mod guest_object_type_tests {
                 r#"{"code":"invalid-input","message":"object_type is required"}"#,
                 "{unnamed} is refused, not treated as an actor"
             );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "component-model"))]
+mod send_error_code_tests {
+    use super::send_error_code;
+    use crate::host_functions::{GuestSendError, SendErrorKind};
+
+    #[test]
+    fn each_kind_has_its_own_guest_code() {
+        let code = |kind| send_error_code(&GuestSendError::new(kind, "x"));
+        assert_eq!(code(SendErrorKind::ResourceExhausted), "resource-exhausted");
+        assert_eq!(code(SendErrorKind::Timeout), "timeout");
+        assert_eq!(code(SendErrorKind::ActorNotFound), "actor-not-found");
+        assert_eq!(code(SendErrorKind::Internal), "internal");
+    }
+
+    #[test]
+    fn the_message_text_never_changes_the_code() {
+        // Unclassified errors are internal, whatever words the text happens to contain
+        // (an actor named `timeout-worker`, text that mentions RESOURCE_EXHAUSTED).
+        for text in [
+            "send to timeout-worker failed",
+            "actor not found: a//b::c@d",
+            "RESOURCE_EXHAUSTED: mailbox full (retry_after_ms=250)",
+        ] {
+            assert_eq!(send_error_code(&GuestSendError::from(text)), "internal", "{text}");
         }
     }
 }

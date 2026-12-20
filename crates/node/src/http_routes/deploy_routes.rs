@@ -715,7 +715,10 @@ fn extract_app_zip_with_cap(
             continue;
         }
 
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| format!("Invalid zip entry name at {}: {}", i, e))?
+            .to_string();
 
         // Reject entries with path traversal components, used or not.
         reject_traversal(&name)?;
@@ -1244,14 +1247,12 @@ mod tests {
     }
 
     #[test]
-    fn a_config_entry_whose_header_understates_its_size_is_cut_off_at_the_cap() {
-        // The header says 10 bytes; the entry inflates to cap + 2. Without the bounded read this
-        // would inflate everything; with it the node reads cap + 1 bytes and refuses.
+    fn a_config_entry_whose_header_understates_its_size_is_refused() {
+        // The header says 10 bytes; the entry inflates to cap + 2. The zip reader (v9+) stops
+        // such an entry at its declared size; the node's bounded read is the second line.
         let lying = declare_size(zip_with_config(MAX_APP_FILE_BYTES as usize + 2), "app-config.toml", 10);
-        assert_eq!(
-            extract_app_zip(&lying).unwrap_err(),
-            "app-config.toml is larger than 1048576 bytes"
-        );
+        let error = extract_app_zip(&lying).unwrap_err();
+        assert!(error.contains(UNDERSTATED), "{error}");
         let honest = declare_size(zip_with_config(100), "app-config.toml", 100);
         assert_eq!(extract_app_zip(&honest).unwrap().1.map(|c| c.len()), Some(100));
     }
@@ -1297,33 +1298,20 @@ mod tests {
     }
 
     const TOO_LARGE: &str = "Zip decompressed content exceeds 0 MB limit";
+    /// What the zip reader says of an entry that inflates past the size its header declares.
+    const UNDERSTATED: &str = "larger than its declared uncompressed size";
 
     #[test]
-    fn a_static_entry_whose_header_understates_its_size_is_cut_off_at_the_remaining_budget() {
-        let lying = declare_size(zip_of(&[("static/a.bin", &[7u8; 5000])]), "static/a.bin", 10);
-        assert_eq!(extract_app_zip_with_cap(&lying, 1000).unwrap_err(), TOO_LARGE);
-        // The same zip is fine under a cap that fits what it really holds.
-        let statics = extract_app_zip_with_cap(&lying, 5000).unwrap().2;
-        assert_eq!(statics[0].1.len(), 5000);
-    }
-
-    #[test]
-    fn a_wasm_entry_whose_header_understates_its_size_is_cut_off_at_the_remaining_budget() {
-        let lying = declare_size(zip_of(&[("app.wasm", &[7u8; 5000])]), "app.wasm", 10);
-        assert_eq!(extract_app_zip_with_cap(&lying, 1000).unwrap_err(), TOO_LARGE);
-    }
-
-    #[test]
-    fn a_lying_static_entry_inflating_to_exactly_the_remaining_budget_passes() {
-        let lying = declare_size(zip_of(&[("static/a.bin", &[7u8; 1000])]), "static/a.bin", 10);
-        let statics = extract_app_zip_with_cap(&lying, 1000).unwrap().2;
-        assert_eq!(statics[0].1.len(), 1000);
-    }
-
-    #[test]
-    fn a_lying_static_entry_inflating_one_byte_past_the_remaining_budget_is_refused() {
-        let lying = declare_size(zip_of(&[("static/a.bin", &[7u8; 1001])]), "static/a.bin", 10);
-        assert_eq!(extract_app_zip_with_cap(&lying, 1000).unwrap_err(), TOO_LARGE);
+    fn an_entry_whose_header_understates_its_size_is_refused_by_the_zip_reader() {
+        // Whatever the budget, an entry that inflates past its declared size is refused, even
+        // when what it really holds would fit.
+        for (name, size) in [("static/a.bin", 1000usize), ("static/a.bin", 1001), ("app.wasm", 5000)] {
+            let lying = declare_size(zip_of(&[(name, &vec![7u8; size])]), name, 10);
+            for cap in [1000, 5000] {
+                let error = extract_app_zip_with_cap(&lying, cap).unwrap_err();
+                assert!(error.contains(UNDERSTATED), "{name} {size} cap {cap}: {error}");
+            }
+        }
     }
 
     #[test]
@@ -1344,10 +1332,9 @@ mod tests {
 
     #[test]
     fn the_budget_is_shared_across_entries() {
-        // Each lying entry fits alone; together they pass the cap.
+        // Each entry fits alone; together they pass the cap.
         let zip = zip_of(&[("app.wasm", &[7u8; 600]), ("static/a.bin", &[7u8; 600])]);
-        let lying = declare_size(declare_size(zip, "app.wasm", 1), "static/a.bin", 1);
-        assert_eq!(extract_app_zip_with_cap(&lying, 1000).unwrap_err(), TOO_LARGE);
+        assert_eq!(extract_app_zip_with_cap(&zip, 1000).unwrap_err(), TOO_LARGE);
     }
 
     #[test]

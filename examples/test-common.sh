@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Shared helpers for examples/rust/apps/*/test.sh (deploy + application metrics).
+# Shared helpers for every examples/<lang>/apps/*/test.sh (deploy, registry wait, application metrics).
 # shellcheck shell=bash
 #
 # Source from a per-app test script:
 #   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-#   _RUST_APPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+#   _EXAMPLES_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 #   # shellcheck source=/dev/null
-#   source "${_RUST_APPS_ROOT}/test-common.sh"
+#   source "${_EXAMPLES_ROOT}/test-common.sh"
 #
 # Application list: use gRPC ApplicationService.ListApplications (see application.proto).
 # scripts/server.sh: gRPC and HTTP share a single port — grpc_port equals http_port.
@@ -27,7 +27,7 @@ fetch_applications_list_json() {
     echo '{"applications":[]}'
     return 0
   fi
-  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   cli="${PLEXSPACES:-$repo_root/target/debug/plexspaces}"
   if [ ! -f "$cli" ]; then
     echo "fetch_applications_list_json: CLI not found at $cli (set PLEXSPACES or cargo build -p plexspaces-cli)" >&2

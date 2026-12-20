@@ -25,9 +25,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # HTTP client for Firecracker API
-reqwest = { version = "0.11", features = ["json"] }
-hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp", "stream"] }
-hyperlocal = "0.8"  # Unix socket support for Firecracker API
+reqwest = { version = "0.12", features = ["json"] }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy"] }
+http-body-util = { workspace = true }
+hyperlocal = "0.9"  # Unix socket support for Firecracker API
 
 # Effective uid of the runtime-directory owner check, and the SIGKILL fallback of `VmRegistry::stop_vm`
 nix = { version = "0.27", features = ["user", "signal"] }

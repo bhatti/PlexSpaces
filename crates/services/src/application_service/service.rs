@@ -48,6 +48,15 @@ pub struct ApplicationServiceImpl {
     /// The journal and reminder wake handed to the guests of the WASM applications this
     /// service deploys (empty until [`Self::with_durability`]).
     pub(super) durability: plexspaces_application::GuestDurability,
+    /// The runtime that compiles and instantiates the guests this service deploys (none until
+    /// [`Self::with_wasm_runtime`]; a WASM deploy then fails as not ready). It is the concrete
+    /// type, not the locator's module-management trait: instantiation needs the module,
+    /// config and instance types.
+    pub(super) wasm_runtime: Option<Arc<plexspaces_wasm_runtime::WasmRuntime>>,
+    /// The node's concrete application manager. The locator holds only the introspection
+    /// trait; deploy, start and stop need `register` and friends, so the node hands the
+    /// concrete type over (no `Any` downcast).
+    pub(super) application_manager: Option<Arc<plexspaces_application::ApplicationManagerImpl>>,
 }
 
 impl ApplicationServiceImpl {
@@ -71,7 +80,26 @@ impl ApplicationServiceImpl {
             shutdown_grace,
             metric_admission,
             durability: plexspaces_application::GuestDurability::default(),
+            wasm_runtime: None,
+            application_manager: None,
         }
+    }
+
+    /// Hands the node's WASM runtime to the service. The node calls it once; without it a WASM
+    /// deploy is refused.
+    pub fn with_wasm_runtime(mut self, runtime: Arc<plexspaces_wasm_runtime::WasmRuntime>) -> Self {
+        self.wasm_runtime = Some(runtime);
+        self
+    }
+
+    /// Hands the node's application manager to the service. The node calls it once; without it
+    /// every application call is refused with `failed_precondition`.
+    pub fn with_application_manager(
+        mut self,
+        manager: Arc<plexspaces_application::ApplicationManagerImpl>,
+    ) -> Self {
+        self.application_manager = Some(manager);
+        self
     }
 
     /// Hands the node's journal storage and reminder wake handle to the guests of the
@@ -82,37 +110,22 @@ impl ApplicationServiceImpl {
         self
     }
 
-    /// Get ApplicationManager from ServiceLocator (as concrete type)
+    /// The node's application manager, or `failed_precondition` when the node did not hand it over.
     pub(super) async fn get_application_manager(
         &self,
     ) -> Result<Arc<plexspaces_application::ApplicationManagerImpl>, Status> {
-        let manager_trait = self
-            .service_locator
-            .application_manager()
-            .await
-            .ok_or_else(|| {
-                Status::failed_precondition("ApplicationManager not registered in ServiceLocator")
-            })?;
-        // Downcast to concrete type to access methods like register, start, stop
-        // Note: as_any takes self: Arc<Self>, so we pass the cloned Arc
-        let manager_any = plexspaces_actor::ApplicationManager::as_any(manager_trait.clone());
-        manager_any
-            .downcast::<plexspaces_application::ApplicationManagerImpl>()
-            .map_err(|_| Status::internal("Failed to downcast ApplicationManager to concrete type"))
+        self.application_manager.clone().ok_or_else(|| {
+            Status::failed_precondition("ApplicationManager not registered in ApplicationService")
+        })
     }
 
-    /// Get WASM runtime from ServiceLocator
-    pub(super) async fn get_wasm_runtime(
+    /// The WASM runtime this service deploys into.
+    pub(super) fn get_wasm_runtime(
         &self,
-    ) -> Result<Arc<dyn plexspaces_actor::WasmRuntimeTrait>, Status> {
-        self.service_locator
-            .get_wasm_runtime()
-            .await
-            .ok_or_else(|| {
-                Status::failed_precondition(
-                    "WASM runtime not initialized - node may not be started",
-                )
-            })
+    ) -> Result<Arc<plexspaces_wasm_runtime::WasmRuntime>, Status> {
+        self.wasm_runtime.clone().ok_or_else(|| {
+            Status::failed_precondition("WASM runtime not initialized - node may not be started")
+        })
     }
 }
 

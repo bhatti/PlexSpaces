@@ -64,7 +64,7 @@ wasmtime Component Model is the execution engine for non-Rust actors:
 - One canonical WIT package: `plexspaces:actor@0.1.0`
 - Two worlds (see Section 7 for details)
 - Polyglot support: Python, TypeScript, Go (TinyGo), Rust
-- `get_state`/`set_state` cycle preserves actor state across WASM store reinstantiations
+- One component instance and Store per actor for its life (guest keeps its own state); a guest trap crashes the actor and the supervisor restarts it; `get_state`/`set_state` serve checkpoints and migration
 - Host interfaces: logging, messaging (tell/ask/spawn/stop), tuplespace, channels, durability, workflow, blob, keyvalue, process-groups, locks, registry, outbound-http
 
 ### Pillar 4 — TupleSpace (Linda Model)
@@ -376,13 +376,15 @@ WIT files: `wit/plexspaces-actor/` (25 files).
 | `wasm-runtime/src/component_host.rs` | WIT bindgen! typed host trait implementations |
 | `wasm-runtime/src/simple_component_host.rs` | JSON-string polyglot host implementations |
 | `wasm-runtime/src/instance.rs` | Instance lifecycle; manages both module and component instances |
-| `wasm-runtime/src/instance.rs` (`HostLinkers`) | Host linkers built once per engine and reused by every instantiation and per-message re-instantiation; instances are never recycled between actors |
+| `wasm-runtime/src/instance.rs` (`HostLinkers`) | Host linkers built once per engine and reused by every instantiation; one Store serves an actor for its whole life and instances are never recycled between actors |
 | `wasm-runtime/src/host_functions.rs` | HostFunctions struct bridging WIT traits → Rust service implementations |
 
 ### Known WASM Bottlenecks
 
-- **Store reinstantiation per message** (3.5ms overhead): wasmtime issue #8943. Fix: check if wasmtime patched #8943; if so, remove `create_fresh_plexspaces_actor_state()` call after `handle_event()` in `instance.rs:~1966`.
-- **~137MB RSS per Python WASM actor**: CPython heap per Store; no sharing between instances. Near-term mitigation: `--max-wasm-instances N` cap.
+- **Store reinstantiation per message: FIXED (2026-12-17).** wasmtime#8943 was a missing `post_return` in the reporter's code, not a runtime bug; one Store now serves an actor for its life (`instance.rs` `handle_message_component`). See `docs/wasm-performance.md` for before/after numbers.
+- **Python interpreter memory per actor (measured 2026-12-18, Linux, wasmtime 48.0.12)**: 7.6 MiB RSS but 1.2 MiB physical (cgroup) per actor, because the copy-on-write image is shared; Rust is 188-227 KiB RSS and 79 KiB physical, and 40,000 Rust actors ran in one process. macOS overstates memory about 2.7x (no copy-on-write images). The owner stopped the memory experiments (pooling would cap concurrent actors); see "Experiments considered and not pursued" in `docs/wasm-performance.md`.
+- **Fuel is version-dependent**: wasmtime 48 meters about 15x more units than 25; the Python guest's start-up costs 16 to 32 million units. A tuned `max_fuel` must be re-measured after a runtime upgrade.
+- **Memory maps**: the 40,000-actor run used a container with `vm.max_map_count` 262,144. A host at the 65,530 default has not been tested and may need it raised before tens of thousands of actors per process.
 
 ### WASM Component Model — Canonical ABI Alignment Rules
 
@@ -743,8 +745,7 @@ From `PROJECT_TRACKER.md` (last updated 2026-09-03):
 
 | Issue | Location | Fix Path |
 |---|---|---|
-| WASM Store reinstantiation per message (3.5ms) | `wasm-runtime/src/instance.rs:~1966` | Check if wasmtime #8943 is patched; remove `create_fresh_plexspaces_actor_state()` call |
-| ~137MB RSS per Python WASM actor | wasmtime Store per actor | `--max-wasm-instances N` cap; long-term: shared CPython instance |
+| Python WASM actor memory (~20 MiB in the footprint bench) | interpreter image per Store | Measure first: `docs/wasm-performance.md`; candidates: pre-initialised snapshot, pooling allocator with CoW, idle hibernation |
 | Actor overhead ~19KB/actor (target 1-2KB) | Multiple: Tokio stack, mailbox pre-alloc, DashMap | Flamegraph at 100K/200K; reduce mailbox channel capacity; 64KB Tokio task stacks |
 | `ActorFactory::spawn_actor()` takes 7 params | actor crate | Migrate to `&ActorSpawnSpec` parameter (~50 mock impls to update) |
 
@@ -968,13 +969,13 @@ Ongoing crate-by-crate pass (plan: `~/.claude/plans/…`). Rules: every design d
 | `application` (tenant stamping) | `ApplicationManager::register(ctx, app)` binds a native application to the caller's tenant (a spec naming another tenant is refused). Caveat for failed registrations: [detailed-design.md](docs/detailed-design.md#application-tenant). |
 | `examples/genomics_pipeline`, `examples/genomic_workflow_pipeline` | `genomics_pipeline` runs as four authenticated nodes (local scripts or docker compose, per-node pool sizes through `APP_CONFIG_PATH`, one shared ES256 key, development key only); `genomic_workflow_pipeline` demonstrates workflow storage, resume and auto-recovery with its `scripts/`. See [genomics_pipeline](examples/rust/embedded/genomics_pipeline/README.md) and [genomic_workflow_pipeline](examples/rust/embedded/genomic_workflow_pipeline/README.md). |
 
-**Open items carried forward**: Node re-calls `install_metrics_recorder` only to fetch the handle (add a handle getter); tests for first-install-wins and `runtime.metrics` reaching the recorder; `docs/openapi.json` regeneration; single serde-on-proto loader to replace the YAML mirror structs (~1k LOC, node pass); `ExitReason` dedupe, persistence-vs-journaling stack, `test_helpers`/`config_manager` renames, moving `KeyValueStore` out of `common`. Crate-3 carry-overs: wasm-runtime `Any` downcast of `BlobServiceTrait` and empty-tenant blob calls from `simple_component_host.rs`; blob `expires_at` is never enforced; DynamoDB blob repo and S3 presigning are compile-checked only; `tuple_service`/`keyvalue_service` still hold a `ServiceLocator` for auth; coverage not measured.
+**Open items carried forward**: Node re-calls `install_metrics_recorder` only to fetch the handle (add a handle getter); tests for first-install-wins and `runtime.metrics` reaching the recorder; `docs/openapi.json` regeneration; single serde-on-proto loader to replace the YAML mirror structs (~1k LOC, node pass); `ExitReason` dedupe, persistence-vs-journaling stack, `test_helpers`/`config_manager` renames, moving `KeyValueStore` out of `common`. Crate-3 carry-overs (2026-12-17: the `Any` boundary of `WasmRuntimeTrait`, the BlobServiceTrait downcast and blob `expires_at` enforcement are done; the empty-tenant blob call was only a test mock): DynamoDB blob repo and S3 presigning are compile-checked only; `tuple_service`/`keyvalue_service` still hold a `ServiceLocator` for auth; coverage not measured.
 
 ---
 
 ## 23. WASM Examples — test harness and recurring failure classes (2026-12-15)
 
-`examples/test_all.sh [-c]` runs each `examples/{go,python,rust,typescript}/apps/<name>/test.sh` against the owner's nodes 8091/8094 (multi-node = the script mentions `8094`; it is passed `8091 8094`, else `8091`). Per-language `apps/test-common.sh` (four near-copies, dedupe is open) has `render_app_config`, `deploy_app_to_nodes` (entry node last), `wait_for_registry_membership`, `assert_node_metrics`. Run a test alone on a scratch pair (ports 8095/8096, separate `HOME` for the node process only, `release-auth.yaml` with ports sed-replaced) and pass the ports as args (`bash test.sh 8095 8096`); never touch 8091/8094. In zsh use `${=args}` to split. Rust `abstractions/test.sh` needs `plexspaces-node-<port>.meta` (binary path + mtime) and a node binary newer than the spawn/role sources. Run the whole run under `caffeinate -dimsu` (a sleeping Mac stalls deploys and makes every actor idle-passivate on wake; idle time is wall-clock).
+`examples/test_all.sh [-c]` runs each `examples/{go,python,rust,typescript}/apps/<name>/test.sh` against the owner's nodes 8091/8094 (multi-node = the script mentions `8094`; it is passed `8091 8094`, else `8091`). The single `examples/test-common.sh` (sourced by every language's `test.sh`) has `render_app_config`, `deploy_app_to_nodes` (entry node last), `wait_for_registry_membership`, `assert_node_metrics`. Run a test alone on a scratch pair (ports 8095/8096, separate `HOME` for the node process only, `release-auth.yaml` with ports sed-replaced) and pass the ports as args (`bash test.sh 8095 8096`); never touch 8091/8094. In zsh use `${=args}` to split. Rust `abstractions/test.sh` needs `plexspaces-node-<port>.meta` (binary path + mtime) and a node binary newer than the spawn/role sources. Run the whole run under `caffeinate -dimsu` (a sleeping Mac stalls deploys and makes every actor idle-passivate on wake; idle time is wall-clock).
 
 Failure classes already found (check these first in a new failing example):
 - **Deploys to one node only** while the app spreads shards over the registry (`from_registry`): deploy to every node with `render_app_config` + `deploy_app_to_nodes`. Hardcoded second ports (8093) are wrong.

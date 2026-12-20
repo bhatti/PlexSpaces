@@ -221,6 +221,20 @@ message BlobConfig {
 
   // Azure-specific: Account key
   string azure_account_key = 11 [(buf.validate.field).string = {max_len: 256}];
+
+  // Seconds between sweeps that reclaim expired blobs; 0 selects the default (3600).
+  // Reads and listings hide an expired blob immediately, so this only bounds how long its
+  // bytes and metadata row remain.
+  uint32 expiry_sweep_interval_seconds = 12 [(buf.validate.field).uint32 = {lte: 86400}];
+
+  // Most blobs one sweep batch reclaims; 0 selects the default (500). A sweep repeats
+  // batches until none are left.
+  uint32 expiry_sweep_batch_size = 13 [(buf.validate.field).uint32 = {lte: 10000}];
+
+  // Random spread of each sweep delay, as a percent of the interval (delay = interval +-
+  // percent). Unset selects the default (10); 0 turns the spread off. It keeps the nodes of a
+  // cluster, which start together, from sweeping the same rows in lockstep.
+  optional uint32 expiry_sweep_jitter_percent = 14 [(buf.validate.field).uint32 = {lte: 100}];
 }
 
 // Upload blob request (HTTP multipart/form-data or raw body)

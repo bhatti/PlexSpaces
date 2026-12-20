@@ -72,8 +72,7 @@ pub(crate) enum ChannelOutcome {
     Empty,
     /// The call failed.
     Error,
-    /// The call is not supported by the host and was refused (`channel-ack`, `channel-nack`,
-    /// `channel-subscribe`, `channel-unsubscribe`). Distinct from `Error` so a guest that keeps
+    /// The call is not supported by the host and was refused (`channel-ack`, `channel-nack`). Distinct from `Error` so a guest that keeps
     /// calling an unsupported operation is visible without being mistaken for backend failures.
     Unsupported,
 }
@@ -95,10 +94,6 @@ impl ChannelOutcome {
 /// (at-most-once), so there is nothing left to settle. Telling the guest beats a no-op that
 /// reports success while a nack(requeue) silently loses the message.
 pub(crate) const ACK_UNSUPPORTED: &str = "channel-ack and channel-nack are not supported: channel-receive consumes the message (at-most-once delivery), so there is nothing left to settle";
-
-/// Why `channel-subscribe` and `channel-unsubscribe` are refused: the guest ABI has no way to
-/// deliver pushed messages to a guest.
-pub(crate) const SUBSCRIBE_UNSUPPORTED: &str = "channel-subscribe is not supported: the guest ABI has no push delivery; poll the queue with channel-receive";
 
 const SERIES: usize = ChannelOperation::ALL.len() * ChannelOutcome::ALL.len();
 

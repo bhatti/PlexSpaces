@@ -152,7 +152,7 @@ impl SqlKVStore {
         let sql = self.sql(UPSERT);
         let now = now();
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(key)
@@ -178,7 +178,7 @@ impl SqlKVStore {
              AND expires_at IS NOT NULL AND expires_at <= ?",
         );
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(now())
@@ -200,7 +200,7 @@ impl SqlKVStore {
              WHERE tenant_id = ? AND namespace = ? AND key = ? AND {LIVE}"
         ));
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(key)
@@ -257,7 +257,7 @@ impl KeyValueStore for SqlKVStore {
         require_tenant(ctx)?;
         let sql = self.sql("DELETE FROM kv_store WHERE tenant_id = ? AND namespace = ? AND key = ?");
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(key)
@@ -285,7 +285,7 @@ impl KeyValueStore for SqlKVStore {
         ));
         let prefix_len = i32::try_from(prefix.chars().count()).unwrap_or(i32::MAX);
         on_pool!(&self.pool, pool => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(like_prefix(prefix))
@@ -328,7 +328,7 @@ impl KeyValueStore for SqlKVStore {
             ),
         };
         on_pool!(&self.pool, pool => {
-            let query = sqlx::query(&sql);
+            let query = sqlx::query(sqlx::AssertSqlSafe(sql));
             let query = match expected {
                 None => query
                     .bind(ctx.tenant_id())
@@ -375,7 +375,7 @@ impl KeyValueStore for SqlKVStore {
         let zero = 0i64.to_be_bytes().to_vec();
         on_pool!(&self.pool, pool => {
             let mut tx = pool.begin().await.map_err(storage_error("increment"))?;
-            sqlx::query(&claim)
+            sqlx::query(sqlx::AssertSqlSafe(claim))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(key)
@@ -387,7 +387,7 @@ impl KeyValueStore for SqlKVStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_error("increment"))?;
-            let row = sqlx::query(&read)
+            let row = sqlx::query(sqlx::AssertSqlSafe(read))
                 .bind(ctx.tenant_id())
                 .bind(ctx.namespace())
                 .bind(key)
@@ -398,7 +398,7 @@ impl KeyValueStore for SqlKVStore {
             let sum = decode_counter(&stored)?
                 .checked_add(delta)
                 .ok_or_else(counter_overflow)?;
-            sqlx::query(&write)
+            sqlx::query(sqlx::AssertSqlSafe(write))
                 .bind(sum.to_be_bytes().to_vec())
                 .bind(now)
                 .bind(ctx.tenant_id())
@@ -438,12 +438,13 @@ impl KeyValueStore for SqlKVStore {
     #[instrument(skip(self, ctx, pairs), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
     async fn multi_put(&self, ctx: &RequestContext, pairs: &[(&str, Vec<u8>)]) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
-        let sql = self.sql(UPSERT);
+        // Shared across the loop without copying the statement text.
+        let sql: Arc<str> = self.sql(UPSERT).into();
         let now = now();
         on_pool!(&self.pool, pool => {
             let mut tx = pool.begin().await.map_err(storage_error("multi_put"))?;
             for (key, value) in pairs {
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&sql)))
                     .bind(ctx.tenant_id())
                     .bind(ctx.namespace())
                     .bind(*key)

@@ -289,6 +289,9 @@ impl Node {
 
         // Optional; the node starts without blob storage if init fails
         let blob_service = self.init_optional_blob_service().await;
+        if let Some(service) = &blob_service {
+            self.start_blob_reaper(service.clone());
+        }
         let failed_auth =
             if auth_disabled { None } else { Some(self.failed_auth_guard().await?) };
         Ok(StartupContext {

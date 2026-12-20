@@ -15,9 +15,9 @@
     "@plexspaces/sdk": "^0.1"
   },
   "devDependencies": {
-    "@bytecodealliance/componentize-js": "^0.14.0",
-    "@bytecodealliance/jco": "^1.16.0",
-    "esbuild": "^0.24.0",
+    "@bytecodealliance/componentize-js": "^0.25.0",
+    "@bytecodealliance/jco": "^1.43.0",
+    "esbuild": "^0.28.0",
     "typescript": "^5.0.0",
     "ws": "^8.0.0"
   }

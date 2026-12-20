@@ -692,6 +692,9 @@ fn convert_blob_config(yaml: BlobConfigYaml) -> BlobConfig {
         gcp_service_account_json: String::new(), // Not in YAML, set via env var
         azure_account_name: String::new(),       // Not in YAML, set via env var
         azure_account_key: String::new(),        // Not in YAML, set via env var
+        expiry_sweep_interval_seconds: yaml.expiry_sweep_interval_seconds,
+        expiry_sweep_batch_size: yaml.expiry_sweep_batch_size,
+        expiry_sweep_jitter_percent: yaml.expiry_sweep_jitter_percent,
     }
 }
 

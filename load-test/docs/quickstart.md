@@ -158,9 +158,9 @@ of its median: do not trust a comparison on a noisy metric until the machine is 
 | Observation | Interpretation | Where to dig |
 |-------------|---------------|-------------|
 | RSS grows linearly at constant VUs | Memory leak | `delta=` in metrics.csv; flamegraph allocations |
-| rust-wasm 7–10× slower than rust-embedded | wasmtime#8943 Store-per-message cold start | WASM reinstantiations in the server log and the dashboard's server metrics |
-| go/typescript 10–25× slower | Same cold start + language interpreter | Same |
-| python 40–50× slower | Componentize-py interpreter on top of WASM cold start | Same |
+| rust-wasm several times slower than rust-embedded | Guest call and host-call marshalling overhead (the Store-per-message cold start was removed 2026-12-17) | `plexspaces_wasm_component_message_duration_seconds` and `docs/wasm-performance.md` |
+| go/typescript slower (earlier runs: 10–25×) | Language runtime inside the guest; re-measure after the persistent-store change | Same |
+| python slower (earlier runs: 40–50×) | Componentize-py interpreter inside the guest; re-measure after the persistent-store change | Same |
 | All WASM variants equally slow | WASM sandbox cost, not language | PendingAsks contention, mailbox depth |
 | p99 >> p95 (long tail) | Lock contention or GC pause | flamegraph: `parking_lot`, `tokio::sync` |
 | Error rate > 0 at low VUs | Actor not found or ask timeout | k6 log in `lang-<name>/*.log` |

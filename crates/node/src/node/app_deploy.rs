@@ -435,8 +435,10 @@ impl Node {
         let durability = self.guest_durability().await;
         let service_locator_for_deploy = self.service_locator.clone();
         let shutdown_grace = self.configured_shutdown_grace().await;
+        let wasm_runtime = self.ensure_wasm_runtime().await?;
         // Registered BEFORE the loader is spawned, so the checker exists whenever it finishes.
         let health = register_loader_health(self.health_reporter().await).await;
+        let application_manager = self.application_manager();
         let loader = tokio::spawn(async move {
             let wasm_apps_dir = std::path::PathBuf::from(&wasm_apps_dir_str);
             tracing::info!(
@@ -450,6 +452,8 @@ impl Node {
                 shutdown_grace,
                 metrics,
                 durability,
+                wasm_runtime,
+                application_manager,
             )
             .await
         });

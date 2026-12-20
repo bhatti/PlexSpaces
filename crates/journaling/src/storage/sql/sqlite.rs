@@ -464,9 +464,9 @@ impl ScopedPurge for SqliteJournalStorage {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut deleted = 0;
         for table in ACTOR_TABLES {
-            deleted += sqlx::query(&format!(
+            deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE tenant_id = ? AND namespace = ? AND actor_id = ?"
-            ))
+            )))
             .bind(scope.tenant)
             .bind(scope.namespace)
             .bind(actor_id)
@@ -484,9 +484,9 @@ impl ScopedPurge for SqliteJournalStorage {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut deleted = 0;
         for table in ACTOR_TABLES {
-            deleted += sqlx::query(&format!(
+            deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE tenant_id = ? AND namespace = ?"
-            ))
+            )))
             .bind(scope.tenant)
             .bind(scope.namespace)
             .execute(&mut *tx)
@@ -563,11 +563,11 @@ impl EventStore for SqliteJournalStorage {
         from_sequence: u64,
     ) -> JournalResult<Vec<ActorEvent>> {
         let scope = Scope::of(ctx)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM actor_events \
              WHERE tenant_id = ? AND namespace = ? AND actor_id = ? AND sequence >= ? \
              ORDER BY sequence ASC"
-        ))
+        )))
         .bind(scope.tenant)
         .bind(scope.namespace)
         .bind(actor_id)
@@ -587,11 +587,11 @@ impl EventStore for SqliteJournalStorage {
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)> {
         let scope = Scope::of(ctx)?;
         let window = PageWindow::from_request(page_request)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM actor_events \
              WHERE tenant_id = ? AND namespace = ? AND actor_id = ? AND sequence >= ? \
              ORDER BY sequence ASC LIMIT ? OFFSET ?"
-        ))
+        )))
         .bind(scope.tenant)
         .bind(scope.namespace)
         .bind(actor_id)

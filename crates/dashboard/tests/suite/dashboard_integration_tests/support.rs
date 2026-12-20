@@ -110,9 +110,6 @@ impl Application for MockApplication {
         Ok(())
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// Helper to create a test node

@@ -85,7 +85,7 @@ service-traits (this crate — behavior contracts)
 
 | Trait / Type | File | Purpose |
 |---|---|---|
-| `WasmRuntimeTrait` | `wasm_runtime.rs` | Execute a WASM module inside the actor runtime. |
+| `WasmRuntimeTrait` | `wasm_runtime.rs` | Module management only (load, list, evict, contains); guests are instantiated through the concrete `WasmRuntime::instantiate`. |
 | `SideEffectRecorder` | `side_effect.rs` | Capability behind `ActorContext::run`. Two required steps: `claim(name)` returns the journaled outcome or a live `SideEffectStep` token, `record(step, name, type, outcome)` journals the live outcome (`StaleStep` when the token belongs to another message); the provided `run` is built on both. Two calls and an opaque token, not a closure, because a WASM guest cannot hand the host an operation. |
 
 ## Usage Patterns

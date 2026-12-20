@@ -77,7 +77,7 @@ use futures::{stream, StreamExt, TryStreamExt};
 use object_store::{
     aws::{AmazonS3Builder, S3ConditionalPut}, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder,
     local::LocalFileSystem, path::Path as ObjectPath, Error as StoreError, GetResult,
-    ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion,
+    ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
 };
 use plexspaces_proto::storage::v1::BlobConfig;
 use plexspaces_common::{
@@ -130,6 +130,9 @@ pub fn blob_config_from_env() -> BlobConfig {
         gcp_service_account_json: var("GCP_SERVICE_ACCOUNT_JSON"),
         azure_account_name: var("AZURE_ACCOUNT_NAME"),
         azure_account_key: var("AZURE_ACCOUNT_KEY"),
+        expiry_sweep_interval_seconds: 0,
+        expiry_sweep_batch_size: 0,
+        expiry_sweep_jitter_percent: None,
     }
 }
 
@@ -284,7 +287,7 @@ impl BlobKVStore {
     pub fn with_object_store(prefix: &str, object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
             object_store,
-            root: ObjectPath::from(prefix).child("keyvalue"),
+            root: ObjectPath::from(prefix).join("keyvalue"),
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             ttl_writes: AtomicU64::new(0),
         }
@@ -333,10 +336,14 @@ impl BlobKVStore {
     /// The expiry stored in the header of the object at `path` (`0` = none), or `None` when the
     /// object does not exist. Reads only the header.
     async fn header_expiry(&self, path: &ObjectPath) -> KeyValueStoreResult<Option<u64>> {
-        let header = match self.object_store.get_range(path, 0..HEADER_LEN).await {
+        let header = match self.object_store.get_range(path, 0..HEADER_LEN as u64).await {
             Ok(header) => header,
             Err(StoreError::NotFound { .. }) => return Ok(None),
-            Err(e) => return Err(storage_error("read object header")(e)),
+            // A backend refuses a range that starts past a short object's end with a generic
+            // error that cannot be told from a transient one. Reading the whole object
+            // reports a short object as corrupt and a real failure as itself; this path is
+            // the error path only.
+            Err(_) => return Ok(self.read(path).await?.map(|entry| entry.expires_at)),
         };
         let header: [u8; HEADER_LEN] = header.as_ref().try_into().map_err(|_| {
             KeyValueStoreError::SerializationError("object shorter than its header".into())
@@ -402,7 +409,7 @@ impl BlobKVStore {
             Err(StoreError::AlreadyExists { .. })
             | Err(StoreError::Precondition { .. })
             | Err(StoreError::NotFound { .. }) => Ok(false),
-            Err(StoreError::NotImplemented) if fallback => {
+            Err(StoreError::NotImplemented { .. }) if fallback => {
                 self.write(path, body).await?;
                 Ok(true)
             }
@@ -593,6 +600,30 @@ mod tests {
     async fn s3_conforms() {
         let store = BlobKVStore::new(&blob_config_from_env()).await.unwrap();
         conformance::all(Arc::new(store)).await;
+    }
+
+    #[tokio::test]
+    async fn an_object_shorter_than_its_header_is_corrupt_for_both_readers() {
+        let memory = Arc::new(InMemory::new());
+        let store = BlobKVStore::with_object_store("/kv", memory.clone());
+        let ctx = ctx("acme", "app");
+        let path = store.path(&ctx, "short").unwrap();
+        let empty = store.path(&ctx, "empty").unwrap();
+        memory.put(&path, vec![1u8, 2, 3].into()).await.unwrap();
+        // An empty object makes the store refuse the header range (`StartTooLarge`), which is
+        // the case the fallback to a full read exists for; a 3-byte object only comes back short.
+        memory.put(&empty, Vec::<u8>::new().into()).await.unwrap();
+
+        for object in [&path, &empty] {
+            let header = store.header_expiry(object).await.unwrap_err();
+            let read = store.read(object).await.err().expect("a short object is not readable");
+            for error in [header, read] {
+                assert!(
+                    matches!(error, KeyValueStoreError::SerializationError(ref m) if m.contains("shorter than its header")),
+                    "{object}: {error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

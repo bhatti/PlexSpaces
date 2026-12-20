@@ -760,13 +760,15 @@ key := prefix + "seq:" + strconv.FormatInt(seq, 10)  // not fmt.Sprintf("%sseq:%
 `//go:wasmimport`. The SDK builds the canonical ABI memory layout (array of `(ptr, len)` pairs) automatically
 when you call `host.Outbox().Dispatch()` or `host.Outbox().DispatchWithTargets()` — do NOT pass a JSON string.
 
-**State persistence**: TinyGo WASM actors are re-instantiated after every `handle()` call.
-All mutable fields must be preserved via `WASMStateful`:
+**State persistence**: a TinyGo WASM actor keeps one instance for its life, so its fields live in
+guest memory between messages. `WASMStateful` snapshots them for checkpoints, durable recovery
+and migration (the runtime calls these hooks for those, no longer around every message); an actor
+that traps is restarted from `init` plus its durable journal:
 
 ```go
 type WASMStateful interface {
-    MarshalStateWASM() string           // called after handle() — return JSON
-    UnmarshalStateWASM(string) bool     // called before handle() — restore fields
+    MarshalStateWASM() string           // checkpoint: return the fields as JSON
+    UnmarshalStateWASM(string) bool     // restore fields from a checkpoint
 }
 ```
 

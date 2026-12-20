@@ -268,9 +268,6 @@ impl Application for MockApplication {
         Ok(())
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// A healthy mock application `name` at version 0.1.0.

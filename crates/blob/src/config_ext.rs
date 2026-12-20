@@ -21,6 +21,15 @@
 use crate::BlobError;
 use plexspaces_proto::storage::v1::BlobConfig;
 use std::env;
+use std::time::Duration;
+
+/// Period between expired-blob sweeps when the config leaves it at 0.
+const DEFAULT_EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Spread of each sweep delay, in percent of the interval, when unset.
+const DEFAULT_EXPIRY_SWEEP_JITTER_PERCENT: u32 = 10;
+/// Blobs per sweep batch when the config leaves it at 0.
+const DEFAULT_EXPIRY_SWEEP_BATCH: i64 = 500;
 
 /// Extension trait for BlobConfig to add helper methods
 pub trait BlobConfigExt {
@@ -32,6 +41,25 @@ pub trait BlobConfigExt {
 
     /// Get secret access key (from config or env)
     fn get_secret_access_key(&self) -> Option<String>;
+
+    /// Period between expired-blob sweeps, the default when unset.
+    fn expiry_sweep_interval(&self) -> Duration;
+
+    /// Most blobs one sweep batch reclaims, the default when unset.
+    fn expiry_sweep_batch(&self) -> i64;
+
+    /// Spread of each sweep delay in percent of the interval (unset is 10, 0 is none).
+    fn expiry_sweep_jitter(&self) -> u32;
+
+    /// The delay before the next sweep: the interval moved by up to the jitter either way.
+    /// `unit` is a uniform random number in `[0, 1)`; it is a parameter so the spread is
+    /// testable without a random source.
+    fn expiry_sweep_delay(&self, unit: f64) -> Duration {
+        // Clamped: a spread above 100% would make the factor negative and panic `mul_f64`.
+        let spread = f64::from(self.expiry_sweep_jitter().min(100)) / 100.0;
+        self.expiry_sweep_interval()
+            .mul_f64(1.0 + spread * (2.0 * unit.clamp(0.0, 1.0) - 1.0))
+    }
 }
 
 impl BlobConfigExt for BlobConfig {
@@ -56,7 +84,32 @@ impl BlobConfigExt for BlobConfig {
             ));
         }
 
+        if self.expiry_sweep_jitter() > 100 {
+            return Err(BlobError::ConfigError(format!(
+                "expiry_sweep_jitter_percent must be at most 100, got {}",
+                self.expiry_sweep_jitter()
+            )));
+        }
+
         Ok(())
+    }
+
+    fn expiry_sweep_interval(&self) -> Duration {
+        match self.expiry_sweep_interval_seconds {
+            0 => DEFAULT_EXPIRY_SWEEP_INTERVAL,
+            seconds => Duration::from_secs(u64::from(seconds)),
+        }
+    }
+
+    fn expiry_sweep_jitter(&self) -> u32 {
+        self.expiry_sweep_jitter_percent.unwrap_or(DEFAULT_EXPIRY_SWEEP_JITTER_PERCENT)
+    }
+
+    fn expiry_sweep_batch(&self) -> i64 {
+        match self.expiry_sweep_batch_size {
+            0 => DEFAULT_EXPIRY_SWEEP_BATCH,
+            size => i64::from(size),
+        }
     }
 
     fn get_access_key_id(&self) -> Option<String> {

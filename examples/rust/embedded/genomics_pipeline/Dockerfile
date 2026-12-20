@@ -19,7 +19,7 @@
 # Not exercised in CI: the image build was checked by reading, not run.
 
 # ─── Stage 1: build ──────────────────────────────────────────────────────────
-FROM rust:1.93.0-bookworm AS builder
+FROM rust:1.95.0-bookworm AS builder
 
 # clang/llvm/libclang-dev: wasmtime's cranelift backend; the rest as in the repository Dockerfile.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     build-essential \
     clang \
+    lld \
     llvm \
     libclang-dev \
     && rm -rf /var/lib/apt/lists/*

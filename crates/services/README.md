@@ -150,7 +150,7 @@ impl MyService {
 ### No `Arc<dyn Any>` Types
 
 All services use proper traits instead of `Arc<dyn Any>`:
-- `WasmRuntimeTrait` for WASM runtime
+- `WasmRuntimeTrait` for WASM module management (instantiation goes through the concrete `WasmRuntime`)
 - `KeyValueStore` trait for key-value operations
 - `LockManager` trait for distributed locks
 - `MessageSender` trait for message sending

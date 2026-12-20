@@ -3,8 +3,8 @@
 //
 // plexspaces-statefile writes the WASM state snapshot code of the actors in one package.
 //
-// The runtime replaces a WASM actor's instance after every message and restores it from
-// GetState/SetState. In a WASM build the SDK's BaseActor serializes only what an actor lists in
+// The runtime keeps one instance per actor for its whole life and reads GetState/SetState only
+// for a checkpoint or a restore (durability, migration), not between messages. In a WASM build the SDK's BaseActor serializes only what an actor lists in
 // MarshalStateWASM/UnmarshalStateWASM, because encoding/json cannot be used there. This tool
 // writes that pair from the json-tagged fields of every struct that embeds plexspaces.BaseActor,
 // so the field list lives in one place: the struct.

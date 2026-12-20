@@ -28,7 +28,7 @@ use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::channel::v1::{ChannelConfig, ChannelStats};
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::processgroups::v1::ProcessGroupErrorCode;
-use plexspaces_service_traits::{ProcessGroupError, ProcessGroupService, PublishOutcome};
+use plexspaces_service_traits::{ProcessGroupError, ProcessGroupService};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -279,6 +279,7 @@ mod tests {
     use super::*;
     use crate::conformance::{run_all, Fixture, Options};
     use futures::StreamExt;
+    use plexspaces_service_traits::PublishOutcome;
     use plexspaces_proto::channel::v1::ChannelProvider;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;

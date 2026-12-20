@@ -248,7 +248,7 @@ impl ApplicationServiceImpl {
     /// Evicts the WASM module from the runtime cache to avoid memory leaks.
     async fn evict_wasm_module(&self, application_id: &str, module_hash: Option<&str>) {
         if let Some(hash) = module_hash {
-            if let Ok(wasm_runtime) = self.get_wasm_runtime().await {
+            if let Ok(wasm_runtime) = self.get_wasm_runtime() {
                 if wasm_runtime.evict_module(hash).await {
                     tracing::debug!(
                         application_id = %application_id,
@@ -453,9 +453,6 @@ mod tests {
             self.limits.lock().unwrap().push(limit);
             Ok(())
         }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -519,9 +516,6 @@ mod tests {
                 "actor worker not found".to_string(),
             ))
         }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     async fn service(apps_dir: &Path) -> (ApplicationServiceImpl, Arc<ApplicationManagerImpl>) {
@@ -539,7 +533,7 @@ mod tests {
         let manager = Arc::new(ApplicationManagerImpl::new());
         manager.set_node_context(Arc::new(NoopNode)).await;
         locator.register_application_manager(manager.clone()).await;
-        (ApplicationServiceImpl::new(locator, None, GRACE, std::sync::Arc::new(plexspaces_actor::NoMetricScopes)), manager)
+        (ApplicationServiceImpl::new(locator, None, GRACE, std::sync::Arc::new(plexspaces_actor::NoMetricScopes)).with_application_manager(manager.clone()), manager)
     }
 
     fn undeploy_request(tenant: &str, application_id: &str) -> Request<UndeployApplicationRequest> {
@@ -668,9 +662,6 @@ mod tests {
             _limit: Duration,
         ) -> Result<(), plexspaces_application::ApplicationError> {
             Ok(())
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
         }
     }
 

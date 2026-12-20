@@ -42,7 +42,7 @@ NC='\033[0m'
 # ── JWT auth ──────────────────────────────────────────────────────────────────
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 # shellcheck source=/dev/null
-source "$SCRIPT_DIR/../test-common.sh"
+source "$SCRIPT_DIR/../../../test-common.sh"
 if [ -z "${PLEXSPACES_TEST_TOKEN:-}" ] && [ -f "$REPO_ROOT/scripts/gen-test-jwt.sh" ]; then
   source ~/venv/bin/activate 2>/dev/null || true
   echo "Generating JWT token..."

@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 _RUST_APPS_ROOT="$REPO_ROOT/examples/rust/apps"
 # shellcheck source=/dev/null
-source "${_RUST_APPS_ROOT}/test-common.sh"
+source "${_RUST_APPS_ROOT}/../../test-common.sh"
 
 TARGET_DIR="$REPO_ROOT/target/examples/go/csp_structured"
 WASM_FILE="$TARGET_DIR/csp_structured.wasm"

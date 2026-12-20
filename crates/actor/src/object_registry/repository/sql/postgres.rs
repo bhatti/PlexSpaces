@@ -269,7 +269,7 @@ fn bind_filter<'q>(
     filter: &'q DiscoverFilter,
     sql: &'q str,
 ) -> Query<'q, Postgres, PgArguments> {
-    let mut query = sqlx::query(sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     if !ctx.is_system_admin() {
         query = query.bind(ctx.tenant_id());
     }
@@ -327,7 +327,7 @@ fn bind_tenant_listing<'q>(
     object_type: ObjectType,
     sql: &'q str,
 ) -> Query<'q, Postgres, PgArguments> {
-    let mut query = sqlx::query(sql).bind(object_type as i32);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(object_type as i32);
     if narrows_to_tenant(ctx) {
         query = query.bind(ctx.tenant_id());
     }
@@ -802,7 +802,7 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
             "UPDATE object_registrations SET health_status = 3, updated_at = $1 WHERE {}",
             conditions.join(" AND ")
         );
-        let mut query = sqlx::query(&sql).bind(self.now()).bind(node_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.now()).bind(node_id);
         if !ctx.is_system_admin() {
             query = query.bind(ctx.tenant_id());
         }

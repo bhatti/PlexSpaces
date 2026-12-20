@@ -72,9 +72,6 @@ impl Application for Plain {
     async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         Ok(())
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 struct Fixture {
@@ -120,7 +117,7 @@ async fn fixture() -> Fixture {
         manager.start(&tenant_ctx(name), name).await.unwrap();
         write_app_dir(apps.path(), name);
     }
-    Fixture { service: ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)), manager, apps }
+    Fixture { service: ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)).with_application_manager(manager.clone()), manager, apps }
 }
 
 /// The application ids of the status tests with the shared table case each one stands for. The

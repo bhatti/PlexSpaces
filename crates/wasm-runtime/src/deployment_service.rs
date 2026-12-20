@@ -173,8 +173,7 @@ impl WasmDeploymentService {
         }
 
         // Compile WASM module
-        let module_any = self
-            .runtime
+        self.runtime
             .load_module(name, version, module_bytes)
             .await
             .map_err(|e| {
@@ -182,7 +181,6 @@ impl WasmDeploymentService {
                     "Failed to compile module {name}@{version}: {e}"
                 ))
             })?;
-        let _module = crate::wasm_runtime_helpers::extract_wasm_module(module_any)?;
 
         // Verify hash matches
         let actual_hash = Self::compute_hash(module_bytes);

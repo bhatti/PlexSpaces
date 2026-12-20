@@ -356,6 +356,13 @@ impl BlobRepository for DownRepository {
     ) -> BlobResult<(Vec<BlobMetadata>, i64)> {
         Err(BlobError::RepositoryError("database down".into()))
     }
+    async fn list_expired(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+        _: i64,
+    ) -> BlobResult<Vec<BlobMetadata>> {
+        Err(BlobError::RepositoryError("database down".into()))
+    }
 }
 
 #[tokio::test]

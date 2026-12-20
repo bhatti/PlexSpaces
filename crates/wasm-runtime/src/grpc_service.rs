@@ -108,6 +108,12 @@ impl WasmRuntimeServiceImpl {
                 None,
                 None,
             ),
+            WasmError::GuestTrapped(msg) => (
+                WasmErrorCode::WasmErrorCodeGuestTrapped,
+                msg.clone(),
+                None,
+                None,
+            ),
             WasmError::HostFunctionError(msg) => (
                 WasmErrorCode::WasmErrorCodeHostFunctionError,
                 msg.clone(),

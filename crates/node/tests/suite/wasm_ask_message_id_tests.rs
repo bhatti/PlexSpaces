@@ -134,7 +134,9 @@ async fn test_wasm_ask_single_message_id_flow() {
         node.service_locator().clone(),
         None,
         node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-    );
+    )
+    .with_application_manager(node.application_manager())
+    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
     let deploy_req = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "calc-ask-test".to_string(),

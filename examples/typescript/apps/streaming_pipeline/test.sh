@@ -51,7 +51,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 read -ra NODE_LIST <<< "$NODES"
-source "$SCRIPT_DIR/../test-common.sh"
+source "$SCRIPT_DIR/../../../test-common.sh"
 ENTRY_NODE="${NODE_LIST[0]}"
 ENTRY_HOST="${ENTRY_NODE%%:*}"
 ENTRY_PORT="${ENTRY_NODE##*:}"

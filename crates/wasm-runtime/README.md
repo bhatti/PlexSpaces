@@ -68,7 +68,7 @@ pub struct ResourceLimits {
     pub max_memory_bytes: u64,
     pub max_stack_bytes: u64,
     pub max_fuel: u64,
-    pub max_execution_time: Option<Duration>, // not enforced; fuel bounds guest CPU
+    pub max_execution_time: Option<Duration>, // wall clock per guest call; fuel bounds instructions
     pub max_table_elements: u32,
 }
 ```
@@ -128,7 +128,7 @@ let instance = runtime
     .await?;
 ```
 
-The same `WasmConfig` applies through `WasmRuntimeTrait::instantiate` (the ServiceLocator path).
+`WasmRuntime::instantiate` is the one instantiation path. `WasmRuntimeTrait` (the ServiceLocator seam) is typed module management only: count, load (returns the content hash), contains, list, evict.
 
 ### Polyglot Support
 
@@ -163,10 +163,15 @@ tests use the real tenant-scoped `ChannelServiceImpl` rather than mocks that cou
 scoping) and `futures` (tests consume topic streams).
 
 Channel semantics for guests: `channel-receive` consumes the message (at-most-once) and
-`timeout-ms = 0` is a non-blocking poll. `channel-ack`, `channel-nack`, `channel-subscribe` and
-`channel-unsubscribe` return a `not-supported` error (counted with
-`outcome="unsupported"` in `plexspaces_wasm_channel_operations_total`) instead of pretending to
-succeed. Calls from a `HostFunctions` without a tenant are rejected by the channel service.
+`timeout-ms = 0` is a non-blocking poll. `channel-ack` and `channel-nack` return a
+`not-supported` error (counted with `outcome="unsupported"` in
+`plexspaces_wasm_channel_operations_total`) instead of pretending to succeed.
+`channel-subscribe` delivers topic messages to the actor's own mailbox: the actor's
+`handle-message` receives each one with the publisher's message type (`filter`: empty, an exact
+type, or a prefix ending in `*`). Delivery is at-most-once (a full mailbox drops the message,
+counted in `plexspaces_wasm_channel_subscription_dropped_total`), at most 32 subscriptions per
+actor, and every subscription ends with the instance. It needs the node's message sender
+(`not-supported` without one); `channel-unsubscribe` of an unknown id is `not-found`. Calls from a `HostFunctions` without a tenant are rejected by the channel service.
 The channel `RequestContext` and the metric counter handles are built once per actor.
 
 ## Tenant scope of host calls
@@ -268,7 +273,7 @@ Tests follow the rules in [Testing](../../docs/testing.md#test-rules):
 - A missing precondition is a hard failure, never an early `return;`. The calculator component is
   the checked-in `tests/fixtures/calculator_actor.wasm`
   (`plexspaces_test_utils::fixtures::calculator_wasm_bytes()`), so
-  `tests/suite/{reinstantiation_lock_tests,reinstantiation_tests,wasm_reentrance_safety_tests,
+  `tests/suite/{concurrent_messages_tests,sequential_calls_tests,wasm_reentrance_safety_tests,
   wasm_component_integration}.rs` have no skip path: instantiation and message errors and
   timeouts fail the test. The calculator reports metrics through the host, so those tests
   install a test-local `GuestMessageSender` that accepts `merge_application_metrics`.

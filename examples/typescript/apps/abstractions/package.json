@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@esbuild/darwin-arm64": "^0.24.2",
-    "@plexspaces/sdk": "^0.1"
+    "@plexspaces/sdk": "^0.2"
   },
   "devDependencies": {
     "@bytecodealliance/componentize-js": "^0.25.0",

@@ -11,7 +11,7 @@
     "test": "node --test weather_actor.test.mjs"
   },
   "dependencies": {
-    "@plexspaces/sdk": "^0.1"
+    "@plexspaces/sdk": "^0.2"
   },
   "devDependencies": {
     "@bytecodealliance/componentize-js": "^0.25.0",

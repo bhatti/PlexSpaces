@@ -72,7 +72,8 @@ mod actor_integration_tests {
     ) -> ActorStruct {
         let locator_impl =
             plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
-                .await;
+                .await
+                .expect("default service locator");
         let node_id = id.node_id().to_string();
         let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = locator_impl;
         let self_ref = plexspaces_service_traits::SpawnedActorRef::new(id.clone())

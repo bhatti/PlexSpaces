@@ -269,6 +269,7 @@ impl ApplicationServiceImpl {
     /// Evicts the WASM module from the runtime cache to avoid memory leaks.
     async fn evict_wasm_module(&self, application_id: &str, module_hash: Option<&str>) {
         if let Some(hash) = module_hash {
+            #[cfg(feature = "wasm")]
             if let Ok(wasm_runtime) = self.get_wasm_runtime() {
                 if wasm_runtime.evict_module(hash).await {
                     tracing::debug!(
@@ -278,6 +279,8 @@ impl ApplicationServiceImpl {
                     );
                 }
             }
+            #[cfg(not(feature = "wasm"))]
+            let _ = (application_id, hash);
         }
     }
 

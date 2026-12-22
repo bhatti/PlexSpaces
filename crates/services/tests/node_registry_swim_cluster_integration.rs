@@ -72,7 +72,7 @@ async fn spawn_gossip_node(
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let grpc_mgr = Arc::new(GrpcConnectionManager::new(Some(2)));
     service_locator
         .register_grpc_connection_manager(grpc_mgr)

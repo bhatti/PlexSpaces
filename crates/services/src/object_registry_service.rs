@@ -691,7 +691,7 @@ mod tests {
                 disable_auth: !auth_enabled,
                 ..Default::default()
             })
-            .await;
+            .await.expect("valid security config");
         if with_node_config {
             locator
                 .register_node_config(plexspaces_proto::node::v1::NodeConfig {

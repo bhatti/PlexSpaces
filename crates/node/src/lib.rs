@@ -89,6 +89,9 @@ pub mod external_dependency_checkers;
 pub mod node_builder;
 pub mod service_wrappers;
 pub use node_builder::NodeBuilder;
+pub use plexspaces_db::{
+    connection_string_in_schema, run_migrations, run_migrations_in_schema, MigrationError,
+};
 
 /// Config module - consolidated configuration loading and bootstrapping
 pub mod config;

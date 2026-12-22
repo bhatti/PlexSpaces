@@ -162,7 +162,8 @@ impl plexspaces_actor::ServiceLocator for RegistryLocator {
     async fn initialize_services(
         &self,
         _release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
-    ) {
+    ) -> Result<(), plexspaces_actor::ServiceInitError> {
+        Ok(())
     }
 
     async fn is_auth_disabled(&self) -> bool {

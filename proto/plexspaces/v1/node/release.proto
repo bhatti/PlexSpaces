@@ -892,6 +892,7 @@ message WorkflowRunnerConfig {
 // Defaults keep only p50 and p90; a wider set applies to all histograms.
 //
 // The recorder is process-global and installed once; the first installer's config wins.
+// An application that owns the recorder sets `external_recorder`.
 message MetricsConfig {
   // Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9].
   repeated double quantiles = 1 [
@@ -906,6 +907,12 @@ message MetricsConfig {
       }
     }
   ];
+
+  // The application installed the process-wide `metrics` recorder itself. The node installs
+  // none and runs no upkeep, so its series flow to the application's recorder, and the
+  // built-in Prometheus exposition answers that no recorder is installed. Default false: the
+  // node installs the Prometheus recorder.
+  bool external_recorder = 2 [(google.api.field_behavior) = OPTIONAL];
 }
 
 // A single static file directory mount.

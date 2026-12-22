@@ -16060,9 +16060,13 @@
             "format": "double"
           },
           "description": "Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9]."
+        },
+        "externalRecorder": {
+          "type": "boolean",
+          "description": "The application installed the process-wide `metrics` recorder itself. The node installs\nnone and runs no upkeep, so its series flow to the application's recorder, and the\nbuilt-in Prometheus exposition answers that no recorder is installed. Default false: the\nnode installs the Prometheus recorder."
         }
       },
-      "description": "Prometheus exposition settings for `metrics` histograms.\n\nHistograms render as summaries; every quantile is a separate series per label set.\nDefaults keep only p50 and p90; a wider set applies to all histograms.\n\nThe recorder is process-global and installed once; the first installer's config wins."
+      "description": "Prometheus exposition settings for `metrics` histograms.\n\nHistograms render as summaries; every quantile is a separate series per label set.\nDefaults keep only p50 and p90; a wider set applies to all histograms.\n\nThe recorder is process-global and installed once; the first installer's config wins.\nAn application that owns the recorder sets `external_recorder`."
     },
     "MonitorActorRequest": {
       "type": "object",
@@ -20068,6 +20072,10 @@
             "type": "string"
           },
           "title": "Migration paths (default: auto-discover from crates/*/migrations)\nPaths are relative to workspace root or absolute"
+        },
+        "schema": {
+          "type": "string",
+          "description": "PostgreSQL schema that holds PlexSpaces' tables and its `_sqlx_migrations` record. Set it\nwhen PlexSpaces shares a database with an application, so their migrations stay apart.\nEmpty means the connection's default schema. Ignored for SQLite."
         }
       },
       "description": "Connection settings for components that share one relational database: scheduler,\nworkflow, object registry (via the KeyValueStore SQL backend), journaling, blob, locks,\nchannel, keyvalue and tuplespace. They share one connection by default and each can be\noverridden. `PLEXSPACES_DATABASE_URL` sets the connection string (`${VAR}` is expanded).",
@@ -22540,11 +22548,6 @@
           "type": "string",
           "title": "Max 1 hour timeout"
         },
-        "maxMailboxSize": {
-          "type": "integer",
-          "format": "int64",
-          "title": "1 to 1M messages"
-        },
         "enablePersistence": {
           "type": "boolean"
         },
@@ -22593,7 +22596,7 @@
         },
         "mailbox": {
           "$ref": "#/definitions/MailboxConfig",
-          "description": "Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store\n(the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).\n`max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.\nFields 8-10 are intentionally unused and must not be reused."
+          "description": "Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store\n(the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).\nCapacity, ordering and backpressure are all set here; a zero `capacity` means the default.\nFields 8-10 are intentionally unused and must not be reused."
         },
         "configSchemaVersion": {
           "type": "integer",

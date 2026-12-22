@@ -108,7 +108,7 @@ async fn test_spawn_actor_always_uses_local_node_id() {
     ));
 
     // Create ServiceLocator and register services
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;
@@ -208,7 +208,7 @@ async fn test_spawn_actor_rejects_remote_node_id() {
     ));
 
     // Create ServiceLocator and register services
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;
@@ -261,7 +261,7 @@ async fn test_spawn_actor_design_principle() {
     ));
 
     // Create ServiceLocator and register services
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;
@@ -328,7 +328,7 @@ async fn test_spawn_actor_with_callback() {
     ));
 
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;
@@ -394,7 +394,7 @@ async fn locator_with_factory() -> (
         plexspaces_actor::in_memory_object_registry().await,
         Arc::new(plexspaces_actor::NoMetricScopes),
     ));
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;

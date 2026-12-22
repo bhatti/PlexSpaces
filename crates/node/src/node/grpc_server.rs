@@ -121,6 +121,7 @@ impl Node {
         use plexspaces_proto::pool::v1::pool_service_server::PoolServiceServer;
         use plexspaces_proto::scheduling::v1::scheduling_service_server::SchedulingServiceServer;
         use plexspaces_proto::tasks::v1::task_service_server::TaskServiceServer;
+        #[cfg(feature = "wasm")]
         use plexspaces_proto::wasm::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
         use plexspaces_services::actor_service::ActorServiceWrapper;
         use plexspaces_services::application_service::ApplicationDeployServiceImpl;
@@ -143,6 +144,7 @@ impl Node {
             c,
             SchedulingServiceServer::new(workload.scheduling)
         );
+        #[cfg(feature = "wasm")]
         let builder = add_service!(
             builder,
             c,
@@ -297,7 +299,7 @@ impl Node {
         jwt_key_pair: &Option<Arc<JwtKeyPair>>,
     ) -> Result<(GrpcHttpServerBuilder, UserServiceWiring), NodeError> {
         let auth_enabled = !self.service_locator.is_auth_disabled().await;
-        let shared_db = self.get_shared_database_config().await;
+        let shared_db = self.get_shared_database_config().await?;
         let skipped = UserServiceWiring {
             auth_route_state: None,
             jwt_summary: "none".to_string(),
@@ -571,6 +573,7 @@ mod tests {
     fn only_the_module_services_are_registered_with_a_module_sized_limit() {
         use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployServiceServer;
         use plexspaces_proto::application::v1::application_service_server::ApplicationServiceServer;
+        #[cfg(feature = "wasm")]
         use plexspaces_proto::wasm::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
         use plexspaces_services::application_service::{
             ApplicationDeployServiceImpl, ApplicationServiceImpl,
@@ -581,6 +584,7 @@ mod tests {
             limit_of_type::<ApplicationDeployServiceServer<ApplicationDeployServiceImpl>>(),
             module
         );
+        #[cfg(feature = "wasm")]
         assert_eq!(
             limit_of_type::<
                 WasmRuntimeServiceServer<

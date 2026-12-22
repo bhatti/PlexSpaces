@@ -142,7 +142,7 @@ async fn service_with_auth(enabled: bool) -> (PoolServiceImpl, Arc<FakePools>) {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let pools = Arc::new(FakePools::default());
     locator.register_elastic_pool_service(pools.clone()).await;
     (PoolServiceImpl::new(locator), pools)
@@ -365,7 +365,7 @@ async fn a_node_without_a_pool_service_answers_unavailable() {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let service = PoolServiceImpl::new(locator);
     let err = service
         .checkout(as_tenant(checkout_request("w"), "t", "n"))

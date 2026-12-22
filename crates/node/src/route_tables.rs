@@ -104,6 +104,10 @@ fn every_route_registering_file_belongs_to_a_table_or_the_composition_allowlist(
     let files = route_files();
     assert!(!files.is_empty(), "the scan found no registered route");
     for (krate, relative) in &files {
+        // The dashboard's routes are mounted, and tabled, only when the feature is built.
+        if krate == "dashboard" && !cfg!(feature = "dashboard") {
+            continue;
+        }
         let table = tabled
             .iter()
             .find(|(name, _)| name == krate)

@@ -323,12 +323,14 @@ mod tests {
     async fn the_assembly_refuses_a_request_without_a_token_on_every_kind_of_route() {
         let router = assembled(&test_key()).await;
         let undeploy = policy_gate::UNDEPLOY.path.replace("{application_id}", "x");
-        for (method, uri) in [
+        let mut requests = vec![
             ("DELETE", undeploy.as_str()),
-            ("GET", "/api/v1/dashboard/summary"),
             ("GET", policy_gate::METRICS.path),
             ("GET", PROBE_PATH),
-        ] {
+        ];
+        #[cfg(feature = "dashboard")]
+        requests.push(("GET", "/api/v1/dashboard/summary"));
+        for (method, uri) in requests {
             let (status, _) = answer(&router, request(method, uri, None, None)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
         }

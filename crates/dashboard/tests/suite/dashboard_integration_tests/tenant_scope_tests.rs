@@ -58,7 +58,7 @@ async fn test_get_applications_respects_authenticated_tenant_scope() {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
 
     let service = create_dashboard_service(node).await;
     let list = |grant: &str| {
@@ -295,7 +295,7 @@ async fn test_get_actors_respects_authenticated_tenant_scope() {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
 
     let service = create_dashboard_service(node).await;
     let response = service

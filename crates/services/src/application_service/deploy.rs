@@ -19,13 +19,16 @@
 //! Deploy: WASM-module and native-spec deployment paths, each as named steps.
 
 use super::context::DeployOrigin;
-use super::{create_default_application_spec, ApplicationServiceImpl};
+#[cfg(feature = "wasm")]
+use super::create_default_application_spec;
+use super::ApplicationServiceImpl;
 use plexspaces_actor::grpc_request_context::authorize;
 use plexspaces_actor::RequestContextExt;
 use plexspaces_proto::application::v1::{
     ApplicationSpec, ApplicationStatus, DeployApplicationRequest, DeployApplicationResponse,
 };
 use plexspaces_proto::wasm::v1::WasmModule;
+#[cfg(feature = "wasm")]
 use plexspaces_wasm_runtime::WasmDeploymentService;
 use tonic::{Request, Response, Status};
 
@@ -147,6 +150,23 @@ impl ApplicationServiceImpl {
         Ok((response, ctx))
     }
 
+}
+
+/// Without the `wasm` feature the node has no guest runtime, so a module deploy is refused.
+#[cfg(not(feature = "wasm"))]
+impl ApplicationServiceImpl {
+    async fn deploy_wasm(
+        &self,
+        _origin: &DeployOrigin,
+        _req: &DeployApplicationRequest,
+        _wasm_module: WasmModule,
+    ) -> Result<Response<DeployApplicationResponse>, Status> {
+        Err(Status::failed_precondition(WASM_NOT_COMPILED_IN))
+    }
+}
+
+#[cfg(feature = "wasm")]
+impl ApplicationServiceImpl {
     /// Deploys a WASM module and, unless the start is deferred, starts the application built
     /// around it.
     async fn deploy_wasm(
@@ -430,6 +450,9 @@ impl ApplicationServiceImpl {
         }
     }
 
+}
+
+impl ApplicationServiceImpl {
     /// Deploys an application described only by its `ApplicationSpec` (no WASM module).
     async fn deploy_native(
         &self,
@@ -557,6 +580,7 @@ impl ApplicationServiceImpl {
 }
 
 /// What `WasmApplication::new` is built from once the module is deployed.
+#[cfg(feature = "wasm")]
 struct WasmApplicationParts {
     version: String,
     module_hash: String,
@@ -568,6 +592,7 @@ struct WasmApplicationParts {
 const MAX_LABEL_BYTES: usize = 128;
 
 /// Why a deploy of an already registered application id is refused.
+#[cfg(feature = "wasm")]
 const DUPLICATE_APPLICATION: &str = "an application with this id is already registered";
 
 /// Why an operator-origin deployment without a WASM module is refused: only an API deployment
@@ -577,7 +602,12 @@ const DEFERRED_START_NEEDS_MODULE: &str = "a deferred start needs a WASM module"
 /// The fixed text of an internal registration failure; the cause is logged.
 const REGISTER_FAILED: &str = "Failed to register application";
 
+/// Why a module deploy is refused by a node built without the `wasm` feature.
+#[cfg(not(feature = "wasm"))]
+const WASM_NOT_COMPILED_IN: &str = "WASM support is not compiled into this node";
+
 /// The fixed text of an internal module deployment failure; the cause is logged.
+#[cfg(feature = "wasm")]
 const MODULE_DEPLOY_FAILED: &str = "Failed to deploy WASM module";
 
 /// Checks the request fields that become a namespace, a directory name or persisted text.
@@ -686,6 +716,7 @@ fn validate_dependencies(dependencies: &[String]) -> Result<(), Status> {
 
 /// The spec a WASM deployment runs under: the request's config, or the default
 /// supervisor-tree spec, always with a supervisor and the resolved tenant.
+#[cfg(feature = "wasm")]
 fn wasm_application_spec(req: &DeployApplicationRequest, tenant_id: &str) -> ApplicationSpec {
     // Get or create ApplicationSpec with default supervisor tree
     // This ensures consistent behavior with HTTP deployment path
@@ -774,6 +805,7 @@ pub(super) fn start_error_status(error: &plexspaces_application::ApplicationErro
 
 /// The answer for a deployment that is registered but whose start is deferred to the caller:
 /// `Loading` (loaded, not started), never `Running`.
+#[cfg(feature = "wasm")]
 fn registered_response(req: &DeployApplicationRequest) -> DeployApplicationResponse {
     deployed_response(req, ApplicationStatus::ApplicationStatusLoading)
 }
@@ -859,7 +891,7 @@ mod tests {
                 oidc: None,
                 ..Default::default()
             })
-            .await;
+            .await.expect("valid security config");
         service_locator
             .register_node_config(NodeConfig {
                 id: "node-a".to_string(),
@@ -941,7 +973,7 @@ mod tests {
                 oidc: None,
                 ..Default::default()
             })
-            .await;
+            .await.expect("valid security config");
         service_locator
             .register_node_config(NodeConfig {
                 id: "node-a".to_string(),
@@ -1025,7 +1057,7 @@ mod tests {
                 oidc: None,
                 ..Default::default()
             })
-            .await;
+            .await.expect("valid security config");
         service_locator
             .register_node_config(NodeConfig {
                 id: "node-a".to_string(),
@@ -1166,7 +1198,7 @@ mod tests {
                 oidc: None,
                 ..Default::default()
             })
-            .await;
+            .await.expect("valid security config");
         service_locator
             .register_node_config(NodeConfig {
                 id: "node-a".to_string(),

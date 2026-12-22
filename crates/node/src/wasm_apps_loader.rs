@@ -43,16 +43,20 @@
 //! - Uses `ApplicationManager` to register and start applications
 //! - Errors are logged but don't prevent node startup (best-effort deployment)
 
+#[cfg(feature = "wasm")]
 use plexspaces_actor::ServiceLocator;
 use plexspaces_application::ApplicationSpec;
 use plexspaces_proto::application::v1::{
     ApplicationRestartPolicy, ApplicationServiceLinkRequirement,
 };
 use plexspaces_proto::supervision::v1::SupervisorSpec;
+#[cfg(feature = "wasm")]
 use plexspaces_services::application_service::ApplicationServiceImpl;
 use std::path::Path;
+#[cfg(feature = "wasm")]
 use std::sync::Arc;
 
+#[cfg(feature = "wasm")]
 /// Information about a WASM application found in the apps directory
 #[derive(Debug)]
 pub struct WasmAppInfo {
@@ -85,6 +89,7 @@ pub enum WasmAppsLoaderError {
     InvalidWasm(String),
 }
 
+#[cfg(feature = "wasm")]
 /// Scan the wasm_apps_directory for applications
 ///
 /// Supports `apps/<tenant>/<app-name>/app.wasm` + `apps/<tenant>/<app-name>/app-config.toml`.
@@ -139,6 +144,7 @@ pub fn scan_wasm_apps_directory(
     Ok(apps)
 }
 
+#[cfg(feature = "wasm")]
 /// The application in `path` (`<tenant>/<app>/`), or `None` (logged) when the directory is not
 /// a valid application: a bad id, no `app.wasm`, or an `app.wasm`/spec that does not load.
 fn scan_app_directory(path: &Path, tenant_id: &str, app_name: &str) -> Option<WasmAppInfo> {
@@ -177,6 +183,7 @@ fn scan_app_directory(path: &Path, tenant_id: &str, app_name: &str) -> Option<Wa
     }
 }
 
+#[cfg(feature = "wasm")]
 /// The non-hidden, non-symlink subdirectories of `dir` with their names. A symlinked directory
 /// could place another tenant's files under this one, so it is never followed.
 fn visible_subdirectories(
@@ -199,6 +206,7 @@ fn visible_subdirectories(
     Ok(found)
 }
 
+#[cfg(feature = "wasm")]
 /// Load a WASM application from a directory
 ///
 /// Directory structure:
@@ -999,6 +1007,7 @@ fn parse_facet_from_toml(
     })
 }
 
+#[cfg(feature = "wasm")]
 /// What happened to one application found in the apps directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -1020,6 +1029,7 @@ pub enum LoadOutcome {
     NotAttempted(String),
 }
 
+#[cfg(feature = "wasm")]
 impl LoadOutcome {
     /// The value of the `outcome` metric label: a fixed, closed set.
     pub fn label(&self) -> &'static str {
@@ -1040,6 +1050,7 @@ impl LoadOutcome {
     }
 }
 
+#[cfg(feature = "wasm")]
 /// One application of the apps directory and what happened to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedApp {
@@ -1051,6 +1062,7 @@ pub struct LoadedApp {
     pub outcome: LoadOutcome,
 }
 
+#[cfg(feature = "wasm")]
 /// The result of a run of the apps-directory loader: one entry per application found.
 #[derive(Debug, Default)]
 pub struct LoaderReport {
@@ -1058,6 +1070,7 @@ pub struct LoaderReport {
     pub apps: Vec<LoadedApp>,
 }
 
+#[cfg(feature = "wasm")]
 impl LoaderReport {
     /// Whether every application found is running afterwards.
     pub fn is_success(&self) -> bool {
@@ -1094,6 +1107,7 @@ impl LoaderReport {
     }
 }
 
+#[cfg(feature = "wasm")]
 /// Merges the registration failures and the batch start into one report. A group the manager
 /// found invalid only because a dependency failed to register is explained by that failure.
 fn loader_report(
@@ -1132,6 +1146,7 @@ fn loader_report(
     LoaderReport { apps }
 }
 
+#[cfg(feature = "wasm")]
 /// The loader outcome of one application of a start report. An application of a group the
 /// manager found invalid only because a dependency failed to register is explained by that
 /// registration failure (`failed_to_register`, keyed by tenant and name).
@@ -1173,6 +1188,7 @@ fn load_outcome(
     }
 }
 
+#[cfg(feature = "wasm")]
 /// Adds every target that `apps` does not mention as not attempted, for `message`.
 fn add_unreported_as_not_attempted(
     apps: &mut Vec<LoadedApp>,
@@ -1194,6 +1210,7 @@ fn add_unreported_as_not_attempted(
     }
 }
 
+#[cfg(feature = "wasm")]
 /// Deploy all WASM applications from a directory
 ///
 /// This is the main entry point called from Node::start()
@@ -1287,6 +1304,7 @@ pub async fn deploy_all_from_directory(
     Ok(report)
 }
 
+#[cfg(feature = "wasm")]
 /// Registers a single WASM application without starting it; returns the context and name to
 /// start it under. An application that is already registered (a second run) is returned as it
 /// is: it is a start candidate.
@@ -1349,6 +1367,7 @@ async fn register_wasm_app(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "wasm")]
     const GRACE: std::time::Duration = std::time::Duration::from_secs(25);
     use tempfile::TempDir;
 
@@ -1403,6 +1422,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn test_scan_empty_directory() {
         let temp_dir = TempDir::new().unwrap();
@@ -1410,12 +1430,14 @@ mod tests {
         assert!(apps.is_empty());
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn test_scan_nonexistent_directory() {
         let apps = scan_wasm_apps_directory(Path::new("/nonexistent/path"), true).unwrap();
         assert!(apps.is_empty());
     }
 
+    #[cfg(feature = "wasm")]
     fn write_app(base: &Path, tenant: &str, app: &str, spec: Option<&str>) {
         let dir = base.join(tenant).join(app);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1425,6 +1447,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn scan_tags_each_app_with_its_tenant_directory() {
         let temp_dir = TempDir::new().unwrap();
@@ -1455,6 +1478,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn scan_reads_only_app_config_toml() {
         let temp_dir = TempDir::new().unwrap();
@@ -1474,6 +1498,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn scan_rejects_a_spec_whose_tenant_disagrees_with_its_directory() {
         let temp_dir = TempDir::new().unwrap();
@@ -1491,6 +1516,7 @@ mod tests {
         assert_eq!(apps[0].name, "ok");
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn scan_refuses_a_spec_over_the_cap_and_still_loads_the_other_applications() {
         let temp_dir = TempDir::new().unwrap();
@@ -1513,6 +1539,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn scan_ignores_the_flat_layout_and_invalid_names() {
         let temp_dir = TempDir::new().unwrap();
@@ -1528,6 +1555,7 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn scan_skips_reserved_tenants_ignoring_case_and_default_only_with_auth_on() {
         let temp_dir = TempDir::new().unwrap();
@@ -1842,8 +1870,10 @@ max_restarts = 1
 
     // ---- the loader end to end, over a real directory, a real manager and the real service
 
+    #[cfg(feature = "wasm")]
     struct BootNode(Arc<dyn ServiceLocator>);
 
+    #[cfg(feature = "wasm")]
     #[async_trait::async_trait]
     impl plexspaces_application::ApplicationNode for BootNode {
         fn id(&self) -> &str {
@@ -1859,6 +1889,7 @@ max_restarts = 1
 
     /// An application the manager already knows: `deploy_all_from_directory` treats it as a
     /// start candidate (no WASM runtime is needed to register it).
+    #[cfg(feature = "wasm")]
     async fn pre_register(
         manager: &plexspaces_application::ApplicationManagerImpl,
         name: &str,
@@ -1887,6 +1918,7 @@ max_restarts = 1
     /// `acme/` holds a dependency pair (`db`, `web`), a cycle (`cyc-a`, `cyc-b`), an application
     /// that cannot be registered (`bad`: no WASM runtime on this node) and one that depends on it
     /// (`needs-bad`). Returns the directory, the service locator's manager and the locator.
+    #[cfg(feature = "wasm")]
     async fn boot_fixture() -> (
         TempDir,
         Arc<plexspaces_application::ApplicationManagerImpl>,
@@ -1913,6 +1945,7 @@ max_restarts = 1
         (dir, manager, locator)
     }
 
+    #[cfg(feature = "wasm")]
     fn outcome_of<'a>(report: &'a LoaderReport, name: &str) -> &'a LoadOutcome {
         &report
             .apps
@@ -1922,6 +1955,7 @@ max_restarts = 1
             .outcome
     }
 
+    #[cfg(feature = "wasm")]
     #[tokio::test]
     async fn a_run_starts_the_healthy_group_and_a_second_run_changes_nothing() {
         let (dir, manager, locator) = boot_fixture().await;
@@ -1993,6 +2027,7 @@ max_restarts = 1
     }
 
     /// Run on its own runtime, where the metrics recorder is installed.
+    #[cfg(feature = "wasm")]
     #[test]
     fn each_application_is_counted_once_per_run_under_its_outcome() {
         use plexspaces_actor::test_metrics::{counter_sum, counter_totals_async};
@@ -2038,6 +2073,7 @@ max_restarts = 1
         assert_eq!(count("not_attempted"), 6);
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn a_batch_that_ended_abnormally_leaves_the_unreported_applications_not_attempted() {
         use plexspaces_application::application_manager::{GroupReport, StartOutcome, StartReport};
@@ -2074,6 +2110,7 @@ max_restarts = 1
         assert_eq!(loaded.failures(), ["t/b: panicked"]);
     }
 
+    #[cfg(feature = "wasm")]
     fn started(
         tenant: &str,
         name: &str,
@@ -2086,6 +2123,7 @@ max_restarts = 1
         }
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn a_registration_failure_explains_the_group_that_depended_on_it_and_leaves_the_others() {
         use plexspaces_application::application_manager::{
@@ -2151,6 +2189,7 @@ max_restarts = 1
         );
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn every_start_outcome_maps_to_a_loader_outcome_with_a_closed_label() {
         use plexspaces_application::application_manager::{
@@ -2208,6 +2247,7 @@ max_restarts = 1
         .is_success());
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn load_outcome_explains_each_application_that_was_not_attempted() {
         use plexspaces_application::application_manager::{
@@ -2288,6 +2328,7 @@ max_restarts = 1
         );
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn unreported_targets_are_added_as_not_attempted_and_reported_ones_are_left_alone() {
         let target = |name: &str| ("t".to_string(), name.to_string());

@@ -96,7 +96,7 @@ Build arguments of `Dockerfile`: `FEATURES` (extra `plexspaces-cli` features) an
 
 ## Docker Compose
 
-`docker-compose.yml` starts three services on one network: Postgres 16, an S3-compatible object store (`rustfs`, port 9000) and one PlexSpaces node on port 8000.
+`docker-compose.yml` starts three services on one network: Postgres 16, an S3-compatible object store (`rustfs`, port 9000; a node that starts `rustfs` itself passes it the data directory positionally and a generated key pair, see [detailed design](detailed-design.md#blobs)) and one PlexSpaces node on port 8000.
 
 ```bash
 mkdir -p certs && openssl ecparam -genkey -name prime256v1 -noout -out certs/jwt-es256.pem   # once
@@ -164,6 +164,15 @@ PLEXSPACES_DISABLE_AUTH=1 target/debug/plexspaces start --node-id node1 --listen
 export PLEXSPACES_JWT_PRIVATE_KEY_FILE=./certs/jwt-es256.pem
 target/release/plexspaces start --node-id node1 --listen-addr 0.0.0.0:8000 --release-config my-release.yaml
 ```
+
+**Slim build for embedding.** A node that hosts only native actors can drop the WASM runtime and the dashboard, which removes `wasmtime` from the dependency tree:
+
+```bash
+cargo build --release -p plexspaces-node --no-default-features
+cargo tree -p plexspaces-node --no-default-features -e normal | grep -c wasmtime   # 0
+```
+
+`--features wasm` and `--features dashboard` add either back. See [plexspaces-node features](../crates/node/README.md#features).
 
 `scripts/server.sh [PORT]` starts a local development node on a port (default 8091) with certificates and logs for the repo's example tests; it stops whatever listens on that port first, and `AUTH_ENABLED=false` skips the OIDC settings it otherwise requires. To run under a service manager (systemd, launchd), run the same command in the foreground; SIGTERM triggers a graceful shutdown.
 

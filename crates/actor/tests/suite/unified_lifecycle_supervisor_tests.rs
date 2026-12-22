@@ -95,7 +95,7 @@ impl plexspaces_actor::Actor for InitObservingActor {
 
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
     Supervisor::new(
         test_actor_id("test-supervisor"),
         SupervisionStrategy::OneForOne {

@@ -396,6 +396,13 @@ class SharedDbConfig(betterproto.Message):
      Paths are relative to workspace root or absolute
     """
 
+    schema: str = betterproto.string_field(5)
+    """
+    PostgreSQL schema that holds PlexSpaces' tables and its `_sqlx_migrations` record. Set it
+     when PlexSpaces shares a database with an application, so their migrations stay apart.
+     Empty means the connection's default schema. Ignored for SQLite.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class RedisBackendConfig(betterproto.Message):

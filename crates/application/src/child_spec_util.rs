@@ -405,7 +405,7 @@ mod shape_tests {
     #[tokio::test]
     async fn an_unknown_facet_type_is_found_in_a_nested_supervisor_and_names_the_child() {
         let node =
-            plexspaces_node::create_default_service_locator(Some("n".to_string()), None).await;
+            plexspaces_node::create_default_service_locator(Some("n".to_string()), None).await.expect("default service locator");
         let locator: Arc<dyn plexspaces_actor::ServiceLocator> = node;
         let nested = tree(vec![supervisor(
             "s",

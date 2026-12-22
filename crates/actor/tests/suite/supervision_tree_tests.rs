@@ -65,7 +65,7 @@ async fn create_supervisor_with_locator(
     strategy: SupervisionStrategy,
 ) -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
     Supervisor::new(
         actor_id_from_legacy_test_id(&id),
         strategy,
@@ -147,7 +147,7 @@ fn create_child_spec(id: String, restart: RestartPolicy) -> ChildSpec {
 async fn test_two_level_supervision_tree() {
     use plexspaces_node::create_default_service_locator;
 
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
 
     // Create child supervisor (OneForAll)
     let (child_supervisor, mut child_events) = Supervisor::new(
@@ -462,7 +462,7 @@ async fn test_failure_isolation_across_branches() {
 async fn test_cascading_shutdown() {
     // One ServiceLocator / node init for the whole tree (same pattern as test_dynamic_tree_modification).
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
 
     let (mut root_supervisor, mut root_events) = Supervisor::new(
         test_actor_id("root-supervisor"),
@@ -645,7 +645,7 @@ async fn test_failure_escalation_to_parent() {}
 async fn test_dynamic_tree_modification() {
     // Create root supervisor
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
     let (root_supervisor, mut root_events) = Supervisor::new(
         test_actor_id("root-supervisor"),
         SupervisionStrategy::OneForOne {

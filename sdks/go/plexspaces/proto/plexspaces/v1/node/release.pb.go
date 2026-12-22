@@ -2217,12 +2217,18 @@ func (x *WorkflowRunnerConfig) GetMaxParallelBranches() uint32 {
 // Defaults keep only p50 and p90; a wider set applies to all histograms.
 //
 // The recorder is process-global and installed once; the first installer's config wins.
+// An application that owns the recorder sets `external_recorder`.
 type MetricsConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9].
-	Quantiles     []float64 `protobuf:"fixed64,1,rep,packed,name=quantiles,proto3" json:"quantiles,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Quantiles []float64 `protobuf:"fixed64,1,rep,packed,name=quantiles,proto3" json:"quantiles,omitempty"`
+	// The application installed the process-wide `metrics` recorder itself. The node installs
+	// none and runs no upkeep, so its series flow to the application's recorder, and the
+	// built-in Prometheus exposition answers that no recorder is installed. Default false: the
+	// node installs the Prometheus recorder.
+	ExternalRecorder bool `protobuf:"varint,2,opt,name=external_recorder,json=externalRecorder,proto3" json:"external_recorder,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *MetricsConfig) Reset() {
@@ -2260,6 +2266,13 @@ func (x *MetricsConfig) GetQuantiles() []float64 {
 		return x.Quantiles
 	}
 	return nil
+}
+
+func (x *MetricsConfig) GetExternalRecorder() bool {
+	if x != nil {
+		return x.ExternalRecorder
+	}
+	return false
 }
 
 // A single static file directory mount.
@@ -3148,9 +3161,10 @@ const file_plexspaces_v1_node_release_proto_rawDesc = "" +
 	"\x13max_map_concurrency\x18\n" +
 	" \x01(\rB\v\xe0A\x01\xbaH\x05*\x03\x18\x90NR\x11maxMapConcurrency\x120\n" +
 	"\rmax_map_items\x18\v \x01(\rB\f\xe0A\x01\xbaH\x06*\x04\x18\xc0\x84=R\vmaxMapItems\x12?\n" +
-	"\x15max_parallel_branches\x18\f \x01(\rB\v\xe0A\x01\xbaH\x05*\x03\x18\x90NR\x13maxParallelBranches\"P\n" +
+	"\x15max_parallel_branches\x18\f \x01(\rB\v\xe0A\x01\xbaH\x05*\x03\x18\x90NR\x13maxParallelBranches\"\x82\x01\n" +
 	"\rMetricsConfig\x12?\n" +
-	"\tquantiles\x18\x01 \x03(\x01B!\xe0A\x01\xbaH\x1b\x92\x01\x18\x10\x10\"\x14\x12\x12\x19\x00\x00\x00\x00\x00\x00\xf0?)\x00\x00\x00\x00\x00\x00\x00\x00R\tquantiles\"H\n" +
+	"\tquantiles\x18\x01 \x03(\x01B!\xe0A\x01\xbaH\x1b\x92\x01\x18\x10\x10\"\x14\x12\x12\x19\x00\x00\x00\x00\x00\x00\xf0?)\x00\x00\x00\x00\x00\x00\x00\x00R\tquantiles\x120\n" +
+	"\x11external_recorder\x18\x02 \x01(\bB\x03\xe0A\x01R\x10externalRecorder\"H\n" +
 	"\x0eStaticDirMount\x12\x1d\n" +
 	"\n" +
 	"mount_path\x18\x01 \x01(\tR\tmountPath\x12\x17\n" +

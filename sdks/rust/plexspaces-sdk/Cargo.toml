@@ -16,7 +16,7 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 plexspaces-sdk-macros = { path = "../plexspaces-sdk-macros" }
 plexspaces-actor = { path = "../../../crates/actor", optional = true }
-plexspaces-node = { path = "../../../crates/node", optional = true }
+plexspaces-node = { path = "../../../crates/node", default-features = false, optional = true }
 plexspaces-proto = { path = "../../../crates/proto", default-features = false }
 plexspaces-facet = { path = "../../../crates/facet", optional = true }
 plexspaces-journaling = { path = "../../../crates/journaling", optional = true }
@@ -42,28 +42,39 @@ tonic = { workspace = true, optional = true }
 wit-bindgen = "0.36"
 
 [features]
-default = ["native", "grpc"]
-native = [
+default = ["native", "grpc", "wasm", "dashboard"]
+# Forwarded to the embedded node; leave both off for a node that runs native actors only.
+wasm = ["plexspaces-node?/wasm"]
+dashboard = ["plexspaces-node?/dashboard"]
+# Talks to a running node over gRPC or WebSocket and links no node, services or WASM runtime.
+client = [
     "dep:anyhow",
-    "dep:async-trait",
     "dep:futures",
-    "dep:plexspaces-actor",
     "dep:plexspaces-common",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:tonic",
+    "dep:tracing",
+    "dep:ulid",
+    "plexspaces-proto/grpc",
+]
+# Everything in `client`, plus the embedded node, actors, facets and spawn helpers.
+native = [
+    "client",
+    "dep:async-trait",
+    "dep:plexspaces-actor",
     "dep:plexspaces-service-traits",
     "dep:plexspaces-facet",
     "dep:plexspaces-journaling",
     "dep:plexspaces-node",
     "dep:plexspaces-channel",
-    "plexspaces-proto/grpc",
     "dep:plexspaces-workflow",
     "dep:prost-types",
-    "dep:tokio",
-    "dep:tokio-tungstenite",
-    "dep:tracing",
-    "dep:ulid",
 ]
-grpc = ["native", "dep:tonic"]
+grpc = ["native"]
 
 [dev-dependencies]
 # Tests build actor contexts over TestServiceLocatorStub.
 plexspaces-actor = { path = "../../../crates/actor", features = ["test-support"] }
+# The embedded-recorder test plays the application that owns the process-wide recorder.
+metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }

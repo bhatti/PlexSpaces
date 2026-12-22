@@ -145,7 +145,9 @@ async fn test_node_service_set_release_spec() {
 
 #[tokio::test]
 async fn test_node_service_increment_metrics() {
-    let h = crate::metrics_service::install_metrics_recorder(&Default::default());
+    let h = crate::metrics_service::install_metrics_recorder(&Default::default())
+        .unwrap()
+        .expect("a built-in recorder");
     let service_locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
     let node_id = format!("test-node-inc-metrics-{}", ulid::Ulid::new());
     let metrics = Arc::new(crate::metrics_service::MetricsServiceImpl::new(h));
@@ -233,7 +235,9 @@ async fn test_calculate_capacity_internal() {
 
 #[tokio::test]
 async fn test_get_metrics_internal() {
-    let h = crate::metrics_service::install_metrics_recorder(&Default::default());
+    let h = crate::metrics_service::install_metrics_recorder(&Default::default())
+        .unwrap()
+        .expect("a built-in recorder");
     let service_locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
     let node_id = format!("test-node-get-metrics-{}", ulid::Ulid::new());
     let metrics = Arc::new(crate::metrics_service::MetricsServiceImpl::new(h));
@@ -374,7 +378,7 @@ async fn register_test_security_config_disable_auth(
         oidc: None,
         ..Default::default()
     };
-    service_locator.register_security_config(config).await;
+    service_locator.register_security_config(config).await.expect("valid security config");
 }
 
 /// Helper to create a test NodeRegistry with SQLite backend

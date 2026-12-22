@@ -3801,7 +3801,8 @@ mod tests {
     async fn fixture_locator() -> Arc<plexspaces_services::ServiceLocatorImpl> {
         let locator =
             plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None)
-                .await;
+                .await
+                .expect("default service locator");
         // The node registers this service itself at startup; guest instances need it.
         locator
             .register_channel_service(Arc::new(plexspaces_channel::ChannelServiceImpl::new()))
@@ -4179,7 +4180,8 @@ mod tests {
             Some("test-node".to_string()),
             Some(release),
         )
-        .await;
+        .await
+        .expect("default service locator");
         locator
             .register_channel_service(Arc::new(plexspaces_channel::ChannelServiceImpl::new()))
             .await;

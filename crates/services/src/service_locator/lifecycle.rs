@@ -71,6 +71,22 @@ impl ServiceLocatorImpl {
         }
     }
 
+    /// Registers the task that keeps the metrics recorder's buffers drained, so
+    /// [`shutdown_metrics_upkeep`](Self::shutdown_metrics_upkeep) can end it. A task registered
+    /// earlier is ended first: one upkeep task per node.
+    pub async fn register_metrics_upkeep(&self, task: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.metrics_upkeep.write().await.replace(task) {
+            previous.abort();
+        }
+    }
+
+    /// Ends the metrics upkeep task; a no-op when none is registered.
+    pub async fn shutdown_metrics_upkeep(&self) {
+        if let Some(task) = self.metrics_upkeep.write().await.take() {
+            task.abort();
+        }
+    }
+
     /// Wake handle of the registered reminder service, or `None` before it is registered.
     pub async fn get_reminder_wake_handle(&self) -> Option<Arc<tokio::sync::Notify>> {
         self.reminder_service

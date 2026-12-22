@@ -142,7 +142,7 @@ impl plexspaces_actor::Actor for TestActor {
 
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
     Supervisor::new(
         test_actor_id("test-supervisor"),
         SupervisionStrategy::OneForOne {
@@ -389,7 +389,7 @@ async fn test_startup_rollback_on_failure() {
 async fn test_top_down_shutdown_nested_supervisors() {
     // Create root supervisor
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(None, None).await;
+    let service_locator = create_default_service_locator(None, None).await.expect("default service locator");
     let (root_supervisor, _root_event_rx) = Supervisor::new(
         test_actor_id("root"),
         SupervisionStrategy::OneForOne {

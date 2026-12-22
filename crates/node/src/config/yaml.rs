@@ -329,6 +329,9 @@ pub struct WorkflowRunnerConfigYaml {
 pub struct MetricsConfigYaml {
     #[serde(default)]
     pub quantiles: Vec<f64>,
+    /// The application installs the process-wide metrics recorder; the node installs none.
+    #[serde(default)]
+    pub external_recorder: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -700,6 +703,9 @@ pub struct SharedRelationalDbConfigYaml {
     pub auto_migrate: bool,
     #[serde(default)]
     pub migration_paths: Vec<String>,
+    /// PostgreSQL schema for PlexSpaces' tables; empty uses the connection's default schema.
+    #[serde(default)]
+    pub schema: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

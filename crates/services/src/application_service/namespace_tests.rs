@@ -104,7 +104,7 @@ async fn fixture() -> Fixture {
             disable_auth: false,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     locator
         .register_runtime_config(RuntimeConfig {
             wasm_apps_directory: apps.path().to_string_lossy().into_owned(),

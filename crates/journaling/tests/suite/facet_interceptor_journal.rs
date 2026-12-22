@@ -139,7 +139,8 @@ mod facet_interceptor_journal_tests {
         let id = actor_id();
         let locator =
             plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
-                .await;
+                .await
+                .expect("default service locator");
         let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = locator;
         let self_ref =
             plexspaces_service_traits::SpawnedActorRef::new(id.clone()).expect("self ref");

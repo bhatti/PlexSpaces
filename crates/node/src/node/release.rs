@@ -113,7 +113,9 @@ impl Node {
     }
 
     /// Registers RuntimeConfig and SecurityConfig of the release spec in the ServiceLocator.
-    pub(super) async fn register_runtime_and_security_config(&self) {
+    pub(super) async fn register_runtime_and_security_config(
+        &self,
+    ) -> Result<(), plexspaces_actor::ServiceInitError> {
         let release_spec = self.release_spec.read().await;
         if let Some(ref spec) = *release_spec {
             let locator = self.service_locator.clone();
@@ -121,8 +123,9 @@ impl Node {
                 locator,
                 spec,
             )
-            .await;
+            .await?;
         }
+        Ok(())
     }
 
     /// Get the shared database URL from ReleaseSpec config
@@ -132,14 +135,14 @@ impl Node {
     ///
     /// All env var handling is centralized in config_manager::initialize().
     /// This function only reads from the already-initialized spec.
-    pub(super) async fn get_shared_database_url(&self) -> String {
+    pub(super) async fn get_shared_database_url(&self) -> Result<String, NodeError> {
         // Read from ReleaseSpec config (already initialized by config_manager with env overrides)
         if let Some(spec) = self.release_spec.read().await.as_ref() {
             if let Some(ref runtime) = spec.runtime {
                 if let Some(ref db_config) = runtime.db {
                     if !db_config.connection_string.is_empty() {
-                        tracing::info!(db_url = %db_config.connection_string, "Using shared database from release config");
-                        return db_config.connection_string.clone();
+                        tracing::info!(db_url = %plexspaces_common::config_manager::mask_db_url(&db_config.connection_string), "Using shared database from release config");
+                        return Ok(plexspaces_services::scoped_shared_db(db_config)?.connection_string);
                     }
                 }
             }
@@ -148,8 +151,8 @@ impl Node {
         // Fallback default if spec not initialized (shouldn't happen in normal flow)
         let base_dir = plexspaces_common::config_manager::get_default_base_dir();
         let url = plexspaces_common::config_manager::default_shared_db_url(&base_dir);
-        tracing::warn!(db_url = %url, "Using fallback shared database (release config not available)");
-        url
+        tracing::warn!(db_url = %plexspaces_common::config_manager::mask_db_url(&url), "Using fallback shared database (release config not available)");
+        Ok(url)
     }
 
     /// Get the shared database config from ReleaseSpec config.
@@ -158,20 +161,20 @@ impl Node {
     /// which has applied env overrides and set defaults.
     pub(super) async fn get_shared_database_config(
         &self,
-    ) -> plexspaces_proto::storage::v1::SharedDbConfig {
+    ) -> Result<plexspaces_proto::storage::v1::SharedDbConfig, NodeError> {
         if let Some(spec) = self.release_spec.read().await.as_ref() {
             if let Some(ref runtime) = spec.runtime {
                 if let Some(ref db_config) = runtime.db {
-                    return db_config.clone();
+                    return Ok(plexspaces_services::scoped_shared_db(db_config)?);
                 }
             }
         }
 
-        plexspaces_proto::storage::v1::SharedDbConfig {
+        Ok(plexspaces_proto::storage::v1::SharedDbConfig {
             connection_string: plexspaces_common::config_manager::default_shared_db_url(
                 &plexspaces_common::config_manager::get_default_base_dir(),
             ),
             ..Default::default()
-        }
+        })
     }
 }

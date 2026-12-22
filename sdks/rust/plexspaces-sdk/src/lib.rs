@@ -350,6 +350,128 @@ pub use serde_json::{json, Value};
 // core functionality in the main crates (ActorFactory, ActorBuilder).
 // SDK helpers reduce boilerplate but delegate to core implementations.
 
+/// What `spawn_with_options` adds to the defaults: facets, journal storage and the per-actor
+/// [`ActorConfig`](plexspaces_proto::actor::v1::ActorConfig) (mailbox capacity, ordering,
+/// backpressure). Every other `spawn*` helper is a shorthand for one combination of these.
+///
+/// ## Example
+/// ```ignore
+/// use plexspaces_proto::common::v1::BackpressureStrategy;
+/// use plexspaces_proto::mailbox::v1::{MailboxConfig, OrderingStrategy};
+///
+/// // A log sink that keeps urgent messages when flooded: 64 slots, highest priority first,
+/// // the oldest queued message is dropped to make room.
+/// let options = SpawnOptions::new().with_mailbox(MailboxConfig {
+///     capacity: 64,
+///     ordering_strategy: OrderingStrategy::OrderingPriority as i32,
+///     backpressure_strategy: BackpressureStrategy::BackpressureStrategyDropOldest as i32,
+///     ..Default::default()
+/// });
+/// let actor_ref = spawn_with_options(&ctx, service_locator, "sink", "ns", Sink::new(), options).await?;
+/// ```
+#[cfg(feature = "native")]
+#[derive(Default)]
+pub struct SpawnOptions {
+    facets: Option<Vec<Box<dyn plexspaces_facet::Facet>>>,
+    storage: Option<std::sync::Arc<dyn plexspaces_journaling::JournalStorage>>,
+    config: plexspaces_proto::actor::v1::ActorConfig,
+}
+
+#[cfg(feature = "native")]
+impl SpawnOptions {
+    /// Defaults: the actor's declared facets, no journal storage, the node's default mailbox.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Uses these facets instead of the declared ones. Cannot be combined with
+    /// [`with_storage`](Self::with_storage), which only applies to declared facets.
+    pub fn with_facets(mut self, facets: Vec<Box<dyn plexspaces_facet::Facet>>) -> Self {
+        self.facets = Some(facets);
+        self
+    }
+
+    /// Journal storage for the declared `durability` facet.
+    pub fn with_storage(
+        mut self,
+        storage: std::sync::Arc<dyn plexspaces_journaling::JournalStorage>,
+    ) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// The actor's mailbox: capacity, ordering and backpressure. A zero capacity keeps the
+    /// default.
+    pub fn with_mailbox(mut self, mailbox: plexspaces_proto::mailbox::v1::MailboxConfig) -> Self {
+        self.config.mailbox = Some(mailbox);
+        self
+    }
+
+    /// The whole per-actor config; replaces anything set by [`with_mailbox`](Self::with_mailbox).
+    pub fn with_config(mut self, config: plexspaces_proto::actor::v1::ActorConfig) -> Self {
+        self.config = config;
+        self
+    }
+}
+
+/// Spawns an actor with [`SpawnOptions`]: the declared facets (or your own), optional journal
+/// storage and the per-actor config.
+///
+/// # Errors
+/// Facets and storage were both given, a facet cannot be created, or the node refuses the
+/// spawn.
+#[cfg(feature = "native")]
+pub async fn spawn_with_options<B>(
+    ctx: &RequestContext,
+    service_locator: std::sync::Arc<dyn plexspaces_actor::ServiceLocator>,
+    actor_name: impl Into<String>,
+    namespace: impl AsRef<str>,
+    behavior: B,
+    options: SpawnOptions,
+) -> Result<ActorRef, Box<dyn std::error::Error + Send + Sync>>
+where
+    B: plexspaces_actor::actor_types::Actor + DeclaredFacets + Send + 'static,
+{
+    let SpawnOptions {
+        facets,
+        storage,
+        config,
+    } = options;
+    let facets = match (facets, storage) {
+        (Some(_), Some(_)) => {
+            return Err("SpawnOptions: storage applies to declared facets, not to explicit ones".into())
+        }
+        (Some(facets), None) => facets,
+        (None, Some(storage)) => {
+            create_facets_with_storage(
+                B::declared_facets(),
+                &serde_json::json!({}),
+                Some(storage),
+                service_locator.clone(),
+            )
+            .await?
+        }
+        (None, None) => {
+            create_facets(
+                B::declared_facets(),
+                &serde_json::json!({}),
+                service_locator.clone(),
+            )
+            .await?
+        }
+    };
+    spawn_configured(
+        ctx,
+        service_locator,
+        actor_name,
+        namespace,
+        behavior,
+        facets,
+        Some(config),
+    )
+    .await
+}
+
 /// Spawn an actor using its declared facets from annotations.
 ///
 /// This is the **recommended** way to spawn actors. Facets declared via
@@ -378,15 +500,13 @@ pub async fn spawn<B>(
 where
     B: plexspaces_actor::actor_types::Actor + DeclaredFacets + Send + 'static,
 {
-    let declared = B::declared_facets();
-    let facets = create_facets(declared, &serde_json::json!({}), service_locator.clone()).await?;
-    spawn_with_facets(
+    spawn_with_options(
         ctx,
         service_locator,
         actor_name,
         namespace,
         behavior,
-        facets,
+        SpawnOptions::new(),
     )
     .await
 }
@@ -425,21 +545,13 @@ pub async fn spawn_with_storage<B>(
 where
     B: plexspaces_actor::actor_types::Actor + DeclaredFacets + Send + 'static,
 {
-    let declared = B::declared_facets();
-    let facets = create_facets_with_storage(
-        declared,
-        &serde_json::json!({}),
-        Some(storage),
-        service_locator.clone(),
-    )
-    .await?;
-    spawn_with_facets(
+    spawn_with_options(
         ctx,
         service_locator,
         actor_name,
         namespace,
         behavior,
-        facets,
+        SpawnOptions::new().with_storage(storage),
     )
     .await
 }
@@ -487,6 +599,32 @@ pub async fn spawn_with_facets<B>(
 where
     B: plexspaces_actor::actor_types::Actor + Send + 'static,
 {
+    spawn_configured(
+        ctx,
+        service_locator,
+        actor_name,
+        namespace,
+        behavior,
+        facets,
+        None,
+    )
+    .await
+}
+
+/// The one place an actor is built and spawned; every `spawn*` helper ends here.
+#[cfg(feature = "native")]
+async fn spawn_configured<B>(
+    ctx: &RequestContext,
+    service_locator: std::sync::Arc<dyn plexspaces_actor::ServiceLocator>,
+    actor_name: impl Into<String>,
+    namespace: impl AsRef<str>,
+    behavior: B,
+    facets: Vec<Box<dyn plexspaces_facet::Facet>>,
+    config: Option<plexspaces_proto::actor::v1::ActorConfig>,
+) -> Result<ActorRef, Box<dyn std::error::Error + Send + Sync>>
+where
+    B: plexspaces_actor::actor_types::Actor + Send + 'static,
+{
     let namespace_str = namespace.as_ref().to_string();
 
     // A virtual_actor facet also registers the actor type so the runtime can re-create it after deactivation
@@ -516,7 +654,7 @@ where
                 args: std::collections::HashMap::new(),
                 facets: plexspaces_actor::proto_facets_for_registration(Some(&facets), None),
                 labels: std::collections::HashMap::new(),
-                config: None,
+                config: config.clone(),
                 ..Default::default()
             },
         )
@@ -526,7 +664,8 @@ where
     // Use ActorBuilder from main crate - core functionality stays in crates/actor
     let mut builder = ActorBuilder::new(Box::new(behavior))
         .with_name(actor_name.into())
-        .with_namespace(namespace_str);
+        .with_namespace(namespace_str)
+        .with_config(config);
     for facet in facets {
         builder = builder.with_facet(facet);
     }
@@ -924,17 +1063,17 @@ pub async fn tell_reliable(
 pub mod elastic_pool_client;
 #[cfg(feature = "native")]
 pub mod task_client;
-#[cfg(feature = "native")]
+#[cfg(feature = "client")]
 pub mod ws_thin_client;
-#[cfg(feature = "native")]
+#[cfg(feature = "client")]
 pub use ws_thin_client::{ThinNodePingResult, WsThinClient, WsThinClientOptions};
-#[cfg(feature = "grpc")]
+#[cfg(feature = "client")]
 pub mod grpc_client;
-#[cfg(feature = "grpc")]
+#[cfg(feature = "client")]
 pub use grpc_client::{AuthedChannel, BearerInterceptor, GrpcClientConfig};
 #[cfg(feature = "grpc")]
 pub mod leader_worker;
-#[cfg(feature = "grpc")]
+#[cfg(feature = "client")]
 pub mod node_client;
 #[cfg(feature = "native")]
 pub mod parallel;
@@ -943,7 +1082,7 @@ pub mod shard_group;
 
 #[cfg(feature = "native")]
 pub use elastic_pool_client::ElasticPoolClient;
-#[cfg(feature = "grpc")]
+#[cfg(feature = "client")]
 pub use node_client::{HealthCheckConfig, NodeClient};
 /// Re-export pool service error for elastic pool client callers
 #[cfg(feature = "native")]
@@ -1121,7 +1260,7 @@ mod tests {
     /// Fully initialised in-memory locator: facets that need an ActorService, ActorRegistry
     /// and ActorFactory resolve them from it.
     async fn test_service_locator() -> Arc<dyn ServiceLocator> {
-        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await
+        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await.expect("default service locator")
     }
 
     struct NonActorRefSender;

@@ -149,7 +149,7 @@ pub(super) async fn create_test_node(node_id: &str) -> (TestDb, Arc<Node>) {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     (test_db, node)
 }
 
@@ -182,7 +182,7 @@ pub(super) async fn create_file_backed_test_node(node_id: &str) -> (TestDb, Arc<
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     (test_db, node, connection_string)
 }
 
@@ -303,5 +303,5 @@ pub(super) async fn enable_auth(node: &Node) {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
 }

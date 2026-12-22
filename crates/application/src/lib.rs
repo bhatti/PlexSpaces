@@ -45,11 +45,14 @@ mod test_stop_factory;
 
 pub mod application_impl;
 pub mod application_manager_ext;
+#[cfg(feature = "wasm")]
 pub mod wasm_application;
+#[cfg(feature = "wasm")]
 pub mod wasm_message_sender;
 
 pub use application_impl::SpecApplication;
 pub use application_manager_ext::ApplicationManagerExt;
+#[cfg(feature = "wasm")]
 pub use wasm_application::{GuestDurability, WasmApplication};
 
 pub use plexspaces_proto::application::v1::{

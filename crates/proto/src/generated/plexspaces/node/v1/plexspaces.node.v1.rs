@@ -828,11 +828,18 @@ pub struct WorkflowRunnerConfig {
 /// Defaults keep only p50 and p90; a wider set applies to all histograms.
 ///
 /// The recorder is process-global and installed once; the first installer's config wins.
+/// An application that owns the recorder sets `external_recorder`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MetricsConfig {
     /// Quantiles (0.0-1.0) emitted for all histograms. Empty means \[0.5, 0.9\].
     #[prost(double, repeated, packed="false", tag="1")]
     pub quantiles: ::prost::alloc::vec::Vec<f64>,
+    /// The application installed the process-wide `metrics` recorder itself. The node installs
+    /// none and runs no upkeep, so its series flow to the application's recorder, and the
+    /// built-in Prometheus exposition answers that no recorder is installed. Default false: the
+    /// node installs the Prometheus recorder.
+    #[prost(bool, tag="2")]
+    pub external_recorder: bool,
 }
 /// A single static file directory mount.
 ///
@@ -2313,6 +2320,51 @@ impl TaskRouterErrorCode {
             "TASK_ROUTER_ERROR_NO_ACTORS_IN_GROUP" => Some(Self::TaskRouterErrorNoActorsInGroup),
             "TASK_ROUTER_ERROR_CHANNEL_ERROR" => Some(Self::TaskRouterErrorChannelError),
             "TASK_ROUTER_ERROR_MISSING_TENANT" => Some(Self::TaskRouterErrorMissingTenant),
+            _ => None,
+        }
+    }
+}
+/// Why service initialization of a node failed. The node returns these instead of exiting the
+/// process, so an embedding application decides what to do.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ServiceInitErrorCode {
+    ServiceInitErrorUnspecified = 0,
+    /// The release or runtime configuration is invalid or incomplete
+    ServiceInitErrorConfigInvalid = 1,
+    /// The shared database could not be opened
+    ServiceInitErrorDatabaseUnavailable = 2,
+    /// Applying the database migrations failed
+    ServiceInitErrorMigrationFailed = 3,
+    /// A storage backend (key-value, tuple space, journal, channel, blob) could not be created
+    ServiceInitErrorStoreInitFailed = 4,
+    /// The process-wide metrics recorder could not be installed (another recorder owns the process)
+    ServiceInitErrorMetricsRecorderUnavailable = 5,
+}
+impl ServiceInitErrorCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::ServiceInitErrorUnspecified => "SERVICE_INIT_ERROR_UNSPECIFIED",
+            Self::ServiceInitErrorConfigInvalid => "SERVICE_INIT_ERROR_CONFIG_INVALID",
+            Self::ServiceInitErrorDatabaseUnavailable => "SERVICE_INIT_ERROR_DATABASE_UNAVAILABLE",
+            Self::ServiceInitErrorMigrationFailed => "SERVICE_INIT_ERROR_MIGRATION_FAILED",
+            Self::ServiceInitErrorStoreInitFailed => "SERVICE_INIT_ERROR_STORE_INIT_FAILED",
+            Self::ServiceInitErrorMetricsRecorderUnavailable => "SERVICE_INIT_ERROR_METRICS_RECORDER_UNAVAILABLE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SERVICE_INIT_ERROR_UNSPECIFIED" => Some(Self::ServiceInitErrorUnspecified),
+            "SERVICE_INIT_ERROR_CONFIG_INVALID" => Some(Self::ServiceInitErrorConfigInvalid),
+            "SERVICE_INIT_ERROR_DATABASE_UNAVAILABLE" => Some(Self::ServiceInitErrorDatabaseUnavailable),
+            "SERVICE_INIT_ERROR_MIGRATION_FAILED" => Some(Self::ServiceInitErrorMigrationFailed),
+            "SERVICE_INIT_ERROR_STORE_INIT_FAILED" => Some(Self::ServiceInitErrorStoreInitFailed),
+            "SERVICE_INIT_ERROR_METRICS_RECORDER_UNAVAILABLE" => Some(Self::ServiceInitErrorMetricsRecorderUnavailable),
             _ => None,
         }
     }

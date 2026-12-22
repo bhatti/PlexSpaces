@@ -60,6 +60,11 @@ message SharedDbConfig {
   // Migration paths (default: auto-discover from crates/*/migrations)
   // Paths are relative to workspace root or absolute
   repeated string migration_paths = 4;
+
+  // PostgreSQL schema that holds PlexSpaces' tables and its `_sqlx_migrations` record. Set it
+  // when PlexSpaces shares a database with an application, so their migrations stay apart.
+  // Empty means the connection's default schema. Ignored for SQLite.
+  string schema = 5 [(buf.validate.field).string = {max_len: 63}];
 }
 
 // Redis backend configuration

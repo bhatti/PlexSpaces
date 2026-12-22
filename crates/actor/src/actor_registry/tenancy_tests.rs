@@ -381,7 +381,7 @@ async fn populate(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
     });
     let mut registration = params(&id, sender.clone());
     registration.config = Some(ActorConfig {
-        max_mailbox_size: 7,
+        mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 7, ..Default::default() }),
         ..Default::default()
     });
     f.registry
@@ -450,7 +450,9 @@ async fn stopping_one_tenants_actor_leaves_the_same_id_of_another_tenant_intact(
             .actor_config(&b, &id)
             .await
             .unwrap()
-            .max_mailbox_size,
+            .mailbox
+            .unwrap()
+            .capacity,
         7
     );
     assert_eq!(f.registry.get_children(&b, &parent).await, vec![id.clone()]);

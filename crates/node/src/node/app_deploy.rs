@@ -24,14 +24,17 @@
 //! requests, so compiling large modules cannot delay node readiness.
 
 use super::definition::Node;
+#[cfg(feature = "wasm")]
+use plexspaces_actor::{HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker};
 use plexspaces_actor::{
-    ApplicationManager as ApplicationManagerTrait, HealthCheckContext, HealthCheckError,
-    HealthCheckResult, HealthChecker, RequestContext, RequestContextExt,
+    ApplicationManager as ApplicationManagerTrait, RequestContext, RequestContextExt,
 };
 use plexspaces_application::application_manager::{StartOutcome, StartReport};
 use plexspaces_proto::application::v1::ApplicationSpec;
+#[cfg(feature = "wasm")]
 use std::sync::Arc;
 
+#[cfg(feature = "wasm")]
 /// What the apps-directory loader last found.
 #[derive(Default)]
 enum LoaderState {
@@ -43,6 +46,7 @@ enum LoaderState {
     RunFailed,
 }
 
+#[cfg(feature = "wasm")]
 /// Readiness checker for the apps-directory loader: healthy until a run leaves applications not
 /// running, then unhealthy. Non-critical, so the node stays ready and reports degraded health.
 ///
@@ -57,6 +61,7 @@ struct AppsLoaderHealth {
     state: std::sync::Mutex<LoaderState>,
 }
 
+#[cfg(feature = "wasm")]
 impl AppsLoaderHealth {
     /// Records how many applications a run left not running; zero means healthy.
     fn record(&self, not_running: usize) {
@@ -84,6 +89,7 @@ impl AppsLoaderHealth {
     }
 }
 
+#[cfg(feature = "wasm")]
 /// Registers the loader's health checker with the node's reporter. Done BEFORE the loader task
 /// is spawned, so the checker exists whenever the task finishes. Without a reporter the degraded
 /// state cannot be surfaced, which is logged at error level.
@@ -101,6 +107,7 @@ async fn register_loader_health(
     health
 }
 
+#[cfg(feature = "wasm")]
 /// Records the end of a loader run in `health`: the applications left not running, or that the
 /// run itself failed (an error, or a panic of the loader task).
 fn finish_loader_run(
@@ -142,6 +149,7 @@ fn finish_loader_run(
     }
 }
 
+#[cfg(feature = "wasm")]
 #[async_trait::async_trait]
 impl HealthChecker for AppsLoaderHealth {
     fn name(&self) -> &str {
@@ -161,6 +169,7 @@ impl HealthChecker for AppsLoaderHealth {
     }
 }
 
+#[cfg(feature = "wasm")]
 #[cfg(test)]
 mod loader_health_tests {
     use super::*;
@@ -443,6 +452,7 @@ impl Node {
             .filter(|s| !s.is_empty())
     }
 
+    #[cfg(feature = "wasm")]
     /// Deploys every WASM application of `wasm_apps_dir_str` in a background task.
     ///
     /// Design decision: the node keeps booting whatever the loader finds. Applications that

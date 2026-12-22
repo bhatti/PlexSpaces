@@ -330,6 +330,11 @@ pub struct SharedDbConfig {
     /// Paths are relative to workspace root or absolute
     #[prost(string, repeated, tag="4")]
     pub migration_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// PostgreSQL schema that holds PlexSpaces' tables and its `_sqlx_migrations` record. Set it
+    /// when PlexSpaces shares a database with an application, so their migrations stay apart.
+    /// Empty means the connection's default schema. Ignored for SQLite.
+    #[prost(string, tag="5")]
+    pub schema: ::prost::alloc::string::String,
 }
 /// Redis backend configuration
 ///

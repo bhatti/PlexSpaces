@@ -88,7 +88,7 @@ async fn create_test_registry_with_remote_actors(
     ));
     use plexspaces_node::create_default_service_locator;
     let service_locator =
-        create_default_service_locator(Some(local_node_id.to_string()), None).await;
+        create_default_service_locator(Some(local_node_id.to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;
@@ -124,7 +124,7 @@ async fn create_test_registry_with_remote_actors(
             disable_auth: true,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
 
     // Create ActorFactory and required services
     let virtual_actor_manager = Arc::new(VirtualActorManager::new(

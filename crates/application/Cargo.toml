@@ -13,7 +13,7 @@ description = "Application lifecycle management for PlexSpaces (Erlang/OTP-inspi
 plexspaces-common = { path = "../common" }
 plexspaces-proto = { workspace = true }
 plexspaces-actor = { path = "../actor" }
-plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"] }
+plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"], optional = true }
 plexspaces-channel = { workspace = true, features = ["mailbox", "channel-service"] }
 plexspaces-journaling = { path = "../journaling" }
 plexspaces-facet = { workspace = true }
@@ -40,6 +40,11 @@ plexspaces-test-utils = { workspace = true }
 tokio-test = { version = "0.4" }
 plexspaces-node = { path = "../node" }
 plexspaces-services = { path = "../services" }
+
+[features]
+default = ["wasm"]
+# Guest (WASM) application hosting; off for native-only embedders so wasmtime is not linked.
+wasm = ["dep:plexspaces-wasm-runtime"]
 
 [lib]
 name = "plexspaces_application"

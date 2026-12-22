@@ -39,8 +39,15 @@ export interface ErrorDetail {
   details?: Record<string, unknown>;
 }
 
+/** Per-actor mailbox settings; zero or unset `capacity` means the node default. */
+export interface MailboxConfig {
+  capacity?: number;
+  ordering_strategy?: string;
+  backpressure_strategy?: string;
+}
+
 export interface ActorConfig {
-  max_mailbox_size?: number;
+  mailbox?: MailboxConfig;
   enable_persistence?: boolean;
   actor_groups?: string[];
   properties?: Record<string, unknown>;

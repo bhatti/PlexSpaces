@@ -39,7 +39,7 @@ impl Node {
             let release_spec = self.release_spec.read().await;
             crate::blob_startup::blob_config_from_release_spec(release_spec.as_ref())
         };
-        let db_url = self.get_shared_database_url().await;
+        let db_url = self.get_shared_database_url().await?;
         let locator = self.service_locator.clone();
 
         // The embedded rustfs subprocess serves on blob_http_port (same port as blob REST).

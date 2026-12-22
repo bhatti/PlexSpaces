@@ -42,4 +42,10 @@ pub trait MetricsServiceAccess: MetricScopeAdmission {
     /// Rejected alternative: separate unfiltered sample and definition getters (a reader could
     /// skip the visibility rule).
     async fn export_prometheus_text(&self) -> String;
+
+    /// Whether the node's own Prometheus recorder is installed. False when the application owns
+    /// the process-wide recorder; the built-in exposition then has nothing to show.
+    fn has_builtin_recorder(&self) -> bool {
+        true
+    }
 }

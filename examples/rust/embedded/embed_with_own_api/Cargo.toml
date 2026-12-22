@@ -1,0 +1,27 @@
+[package]
+name = "embed_with_own_api"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "embed_with_own_api"
+path = "src/main.rs"
+
+[dependencies]
+plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
+# The #[plexspaces_handlers] expansion refers to `plexspaces_actor::`, `serde_json::` and `tracing::` by
+# absolute path, so the example crate must link `tracing` as well.
+plexspaces-actor = { path = "../../../../crates/actor" }
+plexspaces-node = { path = "../../../../crates/node" }
+plexspaces-proto = { path = "../../../../crates/proto" }
+
+axum = "0.8"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1.0"
+tracing = "0.1"
+reqwest = { version = "0.12", features = ["json"] }
+tempfile = "3"

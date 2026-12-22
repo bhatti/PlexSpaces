@@ -80,7 +80,7 @@ impl ActorTrait for TestBehavior {
 
 async fn create_test_service_locator() -> Arc<dyn ServiceLocator> {
     use plexspaces_node::create_default_service_locator;
-    let sl = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let sl = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     let registry = sl.get_behavior_registry().await.unwrap();
     // The scope every test below spawns in: the caller's tenant, the namespace of the actor id.
     let scope = plexspaces_actor::RequestContext::new_without_auth(

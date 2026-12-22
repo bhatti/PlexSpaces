@@ -139,11 +139,12 @@ pub trait ServiceLocator: Send + Sync {
         None
     }
 
-    /// Creates the default services, using `release_config` when given.
+    /// Creates the default services, using `release_config` when given. A required service that
+    /// cannot be created is an error, never an exit of the process.
     async fn initialize_services(
         &self,
         release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
-    );
+    ) -> Result<(), crate::ServiceInitError>;
 
     /// This node's configuration.
     async fn get_node_config(&self) -> Option<plexspaces_proto::node::v1::NodeConfig> {

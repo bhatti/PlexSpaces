@@ -49,7 +49,7 @@ async fn auth_fixture() -> AuthFixture {
             disable_auth: false,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let inner = Arc::new(ProcessGroupServiceImpl::new(
         locator.clone(),
         "node-1".to_string(),

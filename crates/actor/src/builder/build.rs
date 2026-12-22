@@ -30,7 +30,7 @@ impl ActorBuilder {
     /// Builds the actor without starting or registering it. Use [`Self::spawn`] to run it.
     ///
     /// Defaults: a ULID name if none was set, namespace `default`, and a mailbox sized from
-    /// `config.max_mailbox_size` when set. Facets are attached after the actor exists.
+    /// `config.mailbox` when set. Facets are attached after the actor exists.
     ///
     /// # Errors
     /// The actor id is invalid, the mailbox cannot be created, or a facet fails to attach.
@@ -102,13 +102,21 @@ impl ActorBuilder {
             })?;
         let tenant_id = spawn_spec.tenant_id.clone();
 
-        let mut mailbox_config = plexspaces_channel::mailbox::mailbox_config_default();
-        if let Some(config) = spawn_spec
-            .config
-            .as_ref()
-            .filter(|c| c.max_mailbox_size > 0)
-        {
-            mailbox_config.capacity = config.max_mailbox_size;
+        let mailbox_config = crate::actor_factory_impl::mailbox_config_for(&spawn_spec);
+        // The builder's mailbox is in-memory with no deduplication store; a setting it cannot
+        // honor is an error, not a silent no-op.
+        let unsupported = if mailbox_config.idempotency.is_some() {
+            Some("mailbox.idempotency")
+        } else if spawn_spec.config.as_ref().is_some_and(|c| c.enable_persistence) {
+            Some("enable_persistence")
+        } else {
+            None
+        };
+        if let Some(setting) = unsupported {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("ActorBuilder does not support `{setting}`; spawn through the node's actor service"),
+            ));
         }
         let mailbox_id = format!("mailbox_{actor_id}");
         let mailbox_pair = Mailbox::new(

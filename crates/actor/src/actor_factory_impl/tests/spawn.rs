@@ -70,7 +70,7 @@ fn mailbox_capacity_follows_the_spec_only_when_set() {
     let default_capacity = mailbox_config_for(&ActorSpawnSpec::default()).capacity;
     let mut sized = ActorSpawnSpec::default();
     sized.config = Some(ActorConfig {
-        max_mailbox_size: 42,
+        mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 42, ..Default::default() }),
         ..Default::default()
     });
     assert_eq!(mailbox_config_for(&sized).capacity, 42);
@@ -218,23 +218,5 @@ mod mailbox_idempotency {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&first, &again), "one store per configuration");
-    }
-
-    #[test]
-    fn mailbox_capacity_prefers_the_mailbox_setting_then_the_shorthand() {
-        let with = |capacity: u32, shorthand: u32| {
-            let mut spec = ActorSpawnSpec::default();
-            spec.config = Some(ActorConfig {
-                max_mailbox_size: shorthand,
-                mailbox: Some(MailboxConfig {
-                    capacity,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-            mailbox_config_for(&spec).capacity
-        };
-        assert_eq!(with(7, 42), 7, "mailbox.capacity wins");
-        assert_eq!(with(0, 42), 42, "shorthand fills in");
     }
 }

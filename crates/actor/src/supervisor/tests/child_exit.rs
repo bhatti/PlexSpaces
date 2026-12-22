@@ -1426,12 +1426,10 @@ async fn a_cancelled_shutdown_still_stops_the_children_behind_the_hung_ones() {
     let _elapsed: tokio::time::error::Elapsed =
         cancelled.expect_err("the caller gave up while the hung children were stopping");
 
-    // The stop goes on without its caller, reaches the oldest child and ends in the force-stop
-    // (the bound is generous: the registry's SQLite wait lets the paused clock jump).
-    let down = tokio::time::timeout(LIMIT * 60, downs.recv())
-        .await
-        .expect("the stop was completed without its caller")
-        .expect("DOWN");
+    // The stop goes on without its caller, reaches the oldest child and ends in the force-stop.
+    // No virtual-time bound: the registry's SQLite wait lets the paused clock jump by any
+    // amount, so a bound fails at random; a stop that never completes hangs here instead.
+    let down = downs.recv().await.expect("DOWN");
     assert_eq!(down.headers["down_from"], healthy.to_string());
     assert!(f.registered(&healthy).await.is_none());
 }

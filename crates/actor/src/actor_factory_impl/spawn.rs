@@ -257,25 +257,18 @@ pub(super) fn resolve_spawn_identity(
     Ok((actor_id, namespace))
 }
 
-/// The mailbox configuration a spec asks for.
-///
-/// Starts from `config.mailbox` when set (otherwise the defaults). The capacity is that of
-/// `mailbox.capacity` if set, else the `max_mailbox_size` shorthand, else the default. Idempotency
-/// stays whatever `mailbox.idempotency` says: unset means no deduplication.
-pub(super) fn mailbox_config_for(spawn_spec: &ActorSpawnSpec) -> MailboxConfig {
-    let actor_config = spawn_spec.config.as_ref();
+/// The mailbox configuration a spec asks for: `config.mailbox` when set, otherwise the
+/// defaults. Idempotency stays whatever `mailbox.idempotency` says: unset means no deduplication.
+/// A zero `capacity` means the default capacity.
+pub(crate) fn mailbox_config_for(spawn_spec: &ActorSpawnSpec) -> MailboxConfig {
     let defaults = mailbox_config_default();
-    let mut config = actor_config
+    let mut config = spawn_spec
+        .config
+        .as_ref()
         .and_then(|c| c.mailbox.clone())
-        .unwrap_or_else(|| MailboxConfig {
-            capacity: 0,
-            ..defaults.clone()
-        });
+        .unwrap_or_else(|| defaults.clone());
     if config.capacity == 0 {
-        config.capacity = actor_config
-            .map(|c| c.max_mailbox_size)
-            .filter(|&size| size > 0)
-            .unwrap_or(defaults.capacity);
+        config.capacity = defaults.capacity;
     }
     config
 }

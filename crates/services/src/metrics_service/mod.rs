@@ -50,8 +50,9 @@ mod tests;
 pub use metrics_exporter_prometheus::PrometheusHandle;
 
 pub use recorder::install_metrics_recorder;
+pub(crate) use recorder::spawn_upkeep;
 pub use red::ACTIVATION_TYPES;
-pub use service::MetricsServiceImpl;
+pub use service::{MetricsServiceImpl, NO_BUILTIN_RECORDER};
 pub use user_series::{MAX_USER_METRIC_SERIES, MAX_USER_METRIC_SERIES_PER_TENANT};
 
 pub(crate) use definitions::unified_metric_definitions;

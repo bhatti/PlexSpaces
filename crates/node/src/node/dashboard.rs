@@ -114,6 +114,7 @@ impl DashboardServices {
         _process_sampler: Arc<std::sync::Mutex<plexspaces_actor::ProcessResourceSampler>>,
         _workflow_storage: Option<Arc<dyn plexspaces_workflow::WorkflowStorage>>,
         _node_started_at: tokio::time::Instant,
+        _metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
     ) -> Self {
         DashboardServices { http: None }
     }

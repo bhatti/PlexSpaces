@@ -268,7 +268,7 @@ async fn test_spawn_actor_with_config() {
 
     let actor_id = test_actor_id("spawned-actor-config");
     let config = Some(plexspaces_proto::v1::actor::ActorConfig {
-        max_mailbox_size: 1000,
+        mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 1000, ..Default::default() }),
         enable_persistence: false,
         ..Default::default()
     });

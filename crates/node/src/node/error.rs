@@ -84,6 +84,10 @@ pub enum NodeError {
     #[error("Config error: {0}")]
     ConfigError(String),
 
+    /// A required service could not be created while the node initialized
+    #[error("Service initialization failed: {0}")]
+    ServiceInit(#[from] plexspaces_actor::ServiceInitError),
+
     /// Invalid argument
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),

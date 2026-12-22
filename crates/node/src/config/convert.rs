@@ -207,8 +207,9 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
         default_outbound_client_policy: None,
         outbound_policy_templates: std::collections::HashMap::new(),
         static_dirs: vec![], // Set by config_manager::initialize from PLEXSPACES_STATIC_DIRS
-        metrics: plexspaces_common::metrics_config::convert_metrics_quantiles(
+        metrics: plexspaces_common::metrics_config::convert_metrics_config(
             yaml.metrics.quantiles,
+            yaml.metrics.external_recorder,
         )?,
     })
 }
@@ -724,6 +725,7 @@ fn convert_shared_db_config(yaml: SharedRelationalDbConfigYaml) -> SharedDbConfi
         pool_size: yaml.pool_size,
         auto_migrate: yaml.auto_migrate,
         migration_paths: yaml.migration_paths,
+        schema: yaml.schema,
     }
 }
 

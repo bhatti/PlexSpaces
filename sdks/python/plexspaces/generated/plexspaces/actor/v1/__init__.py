@@ -515,7 +515,6 @@ class ActorConfig(betterproto.Message):
     """
 
     mailbox_timeout: timedelta = betterproto.message_field(1)
-    max_mailbox_size: int = betterproto.uint32_field(2)
     enable_persistence: bool = betterproto.bool_field(3)
     checkpoint_interval: timedelta = betterproto.message_field(4)
     restart_policy: "__common_v1__.RetryPolicy" = betterproto.message_field(5)
@@ -547,7 +546,7 @@ class ActorConfig(betterproto.Message):
     """
     Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store
      (the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).
-     `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
+     Capacity, ordering and backpressure are all set here; a zero `capacity` means the default.
      Fields 8-10 are intentionally unused and must not be reused.
     """
 

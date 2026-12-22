@@ -143,7 +143,7 @@ mod tests {
                 oidc: None,
                 ..Default::default()
             })
-            .await;
+            .await.expect("valid security config");
         ApplicationServiceImpl::new(
             service_locator,
             None,

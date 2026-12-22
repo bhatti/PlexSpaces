@@ -1601,7 +1601,11 @@ async fn the_peer_metrics_table_shows_a_restricted_caller_its_namespaces_only() 
     };
 
     // The peer: a metrics service holding series of two namespaces of one tenant.
-    let peer = MetricsServiceImpl::new(install_metrics_recorder(&Default::default()));
+    let peer = MetricsServiceImpl::new(
+        install_metrics_recorder(&Default::default())
+            .unwrap()
+            .expect("a built-in recorder"),
+    );
     for namespace in ["ns-a", "ns-b"] {
         metrics::counter!(
             "plexspaces_isolation_peer_total",

@@ -196,6 +196,10 @@ pub struct ServiceLocatorImpl {
 
     /// The node's single reminder dispatcher; stopped by `shutdown_reminder_service`.
     pub(super) reminder_service: Arc<RwLock<Option<Arc<plexspaces_journaling::ReminderService>>>>,
+
+    /// The task that drains the metrics recorder's histogram buffers; ended by
+    /// `shutdown_metrics_upkeep`.
+    pub(super) metrics_upkeep: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl ServiceLocatorImpl {
@@ -259,6 +263,7 @@ impl ServiceLocatorImpl {
             shutdown_flag: Arc::new(RwLock::new(false)),
             tracing_gate: Arc::new(RwLock::new(None)),
             reminder_service: Arc::new(RwLock::new(None)),
+            metrics_upkeep: Arc::new(RwLock::new(None)),
         }
     }
 

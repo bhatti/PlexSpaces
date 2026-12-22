@@ -17,15 +17,15 @@ plexspaces-proto = { workspace = true }
 plexspaces-actor = { workspace = true }
 plexspaces-channel = { workspace = true, features = ["channel-service", "mailbox", "outbox", "sql-backend"] }
 plexspaces-facet = { workspace = true }
-plexspaces-application = { path = "../application" }
-plexspaces-services = { path = "../services" }
+plexspaces-application = { path = "../application", default-features = false }
+plexspaces-services = { path = "../services", default-features = false, features = ["sqlite-backend"] }
 plexspaces-db = { path = "../../db" }
 plexspaces-scheduler = { workspace = true, features = ["sqlite-backend"] }
 plexspaces-common = { path = "../common" }
 plexspaces-service-traits = { path = "../service-traits" }
 # The node holds the one WorkflowRunner of the process (owner decision 2026-11-04)
 plexspaces-workflow = { workspace = true }
-plexspaces-wasm-runtime = { workspace = true, features = ["component-model"] }
+plexspaces-wasm-runtime = { workspace = true, features = ["component-model"], optional = true }
 plexspaces-blob = { path = "../blob", features = ["sql-backend", "server", "s3-backend"] }
 plexspaces-firecracker = { workspace = true, optional = true }
 plexspaces-dashboard = { path = "../dashboard", optional = true }
@@ -82,7 +82,9 @@ jsonwebtoken = { workspace = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
-default = ["dashboard"]
+default = ["dashboard", "wasm"]
+# Guest (WASM) application hosting; off for native-only embedders so wasmtime is not linked.
+wasm = ["dep:plexspaces-wasm-runtime", "plexspaces-services/wasm", "plexspaces-application/wasm"]
 # Opt-in: links the VM crate and builds the Firecracker service for the node's VM tests.
 firecracker = ["plexspaces-firecracker", "plexspaces-services/firecracker"]
 dashboard = ["plexspaces-dashboard"]
@@ -95,7 +97,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Tests build actor contexts over TestServiceLocatorStub.
 plexspaces-actor = { path = "../actor", features = ["test-support"] }
 # The shared test samplers of the node service (`host_metrics::test_samplers`).
-plexspaces-services = { path = "../services", features = ["test-support"] }
+plexspaces-services = { path = "../services", default-features = false, features = ["sqlite-backend", "test-support"] }
 tokio-test = { version = "0.4" }
 pretty_assertions = { version = "1.4" }
 tokio-tungstenite = { workspace = true }
@@ -123,6 +125,8 @@ path = "src/lib.rs"
 [[test]]
 name = "node_integration_tests"
 path = "tests/integration_tests.rs"
+# The suite deploys WASM guests and drives the dashboard, so it needs the default features.
+required-features = ["wasm", "dashboard"]
 
 [[test]]
 name = "performance_tests"

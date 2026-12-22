@@ -62,10 +62,14 @@ Not here: `crates/node/src/wasm_apps_loader.rs` reads `app-config.toml`, the one
 
 Metrics are labelled with the tenant and namespace, so two tenants with the same application name get separate series ([Metrics](../../docs/metrics.md)).
 
+## Features
+
+`wasm` (default) builds `WasmApplication` and `GuestDurability` over `plexspaces-wasm-runtime`. Without it only `SpecApplication` exists and `wasmtime` is not linked.
+
 ## Testing
 
 ```bash
 cargo test -p plexspaces-application
 ```
 
-Depends on `plexspaces-actor`, `-common`, `-proto`, `-wasm-runtime` and others (see `Cargo.toml`). Used by `plexspaces-node`, `-services` and `-dashboard`.
+Depends on `plexspaces-actor`, `-common`, `-proto`, `-wasm-runtime` (optional, feature `wasm`) and others (see `Cargo.toml`). Used by `plexspaces-node`, `-services` and `-dashboard`.

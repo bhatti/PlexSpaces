@@ -648,9 +648,6 @@ pub struct ActorConfig {
     /// Max 1 hour timeout
     #[prost(message, optional, tag="1")]
     pub mailbox_timeout: ::core::option::Option<::prost_types::Duration>,
-    /// 1 to 1M messages
-    #[prost(uint32, tag="2")]
-    pub max_mailbox_size: u32,
     #[prost(bool, tag="3")]
     pub enable_persistence: bool,
     /// 1 second to 24 hours
@@ -682,7 +679,7 @@ pub struct ActorConfig {
     pub actor_groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store
     /// (the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).
-    /// `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
+    /// Capacity, ordering and backpressure are all set here; a zero `capacity` means the default.
     /// Fields 8-10 are intentionally unused and must not be reused.
     #[prost(message, optional, tag="18")]
     pub mailbox: ::core::option::Option<super::super::mailbox::v1::MailboxConfig>,

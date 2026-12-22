@@ -51,6 +51,7 @@ pub(super) struct WorkloadServices {
     pub(super) pools: PoolServiceImpl,
     pub(super) tasks: TaskServiceImpl,
     pub(super) scheduling: plexspaces_scheduler::SchedulingServiceImpl,
+    #[cfg(feature = "wasm")]
     pub(super) wasm_runtime: plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl,
     pub(super) application: Arc<ApplicationServiceImpl>,
 }
@@ -232,19 +233,21 @@ impl Node {
         scheduling: plexspaces_scheduler::SchedulingServiceImpl,
         metrics: Arc<MetricsServiceImpl>,
     ) -> Result<(WorkloadServices, Arc<NodeServiceImpl>), NodeError> {
+        #[cfg(feature = "wasm")]
         let wasm_runtime = self.create_wasm_runtime_service().await?;
         let node = self.create_node_service(metrics.clone()).await?;
-        let application = Arc::new(
-            ApplicationServiceImpl::new(
-                self.service_locator(),
-                Some(node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>),
-                self.configured_shutdown_grace().await,
-                metrics.clone(),
-            )
-            .with_application_manager(self.application_manager())
+        let application = ApplicationServiceImpl::new(
+            self.service_locator(),
+            Some(node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>),
+            self.configured_shutdown_grace().await,
+            metrics.clone(),
+        )
+        .with_application_manager(self.application_manager());
+        #[cfg(feature = "wasm")]
+        let application = application
             .with_durability(self.guest_durability().await)
-            .with_wasm_runtime(self.ensure_wasm_runtime().await?),
-        );
+            .with_wasm_runtime(self.ensure_wasm_runtime().await?);
+        let application = Arc::new(application);
         let workload = WorkloadServices {
             actor,
             tuplespace: TupleSpaceServiceImpl::new(self.service_locator.clone(), metrics),
@@ -258,6 +261,7 @@ impl Node {
                 self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
             ),
             scheduling,
+            #[cfg(feature = "wasm")]
             wasm_runtime,
             application,
         };
@@ -491,6 +495,7 @@ impl Node {
 
     /// WASM runtime service for dynamic actor deployment (the runtime itself is created by
     /// `initialize_services()` unless that was skipped).
+    #[cfg(feature = "wasm")]
     async fn create_wasm_runtime_service(
         &self,
     ) -> Result<plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl, NodeError> {
@@ -527,6 +532,7 @@ impl Node {
 
     /// The journal storage and reminder wake handle the guests of deployed WASM applications
     /// share; read once service initialization has created them.
+    #[cfg(feature = "wasm")]
     pub(super) async fn guest_durability(&self) -> plexspaces_application::GuestDurability {
         plexspaces_application::GuestDurability {
             journal_storage: self.service_locator.get_journal_storage().await,

@@ -202,11 +202,32 @@ All helpers take a `&RequestContext` first, then the node's `service_locator` (f
 | `spawn(&ctx, sl, name, ns, actor)` | Facets come from the annotation (the default choice) | `ActorRef` |
 | `spawn_with_facets(&ctx, sl, name, ns, actor, facets)` | You build the facet list yourself | `ActorRef` |
 | `spawn_with_storage(&ctx, sl, name, ns, actor, storage)` | The actor declares `durability` | `ActorRef` |
+| `spawn_with_options(&ctx, sl, name, ns, actor, SpawnOptions)` | You need facets, storage and a per-actor mailbox together (the others are shorthands for it) | `ActorRef` |
 | `spawn_gen_server(&ctx, sl, name, actor, facets)` | You want a typed `GenServerRef` | `GenServerRef` |
 | `spawn_fsm_actor(...)`, `spawn_event_actor(...)`, `spawn_workflow_actor(...)` | Same, for each behavior | `FsmRef`, `EventRef`, `WorkflowRef` |
 | `create_facets(&["timer"], &config, sl)` | Make facet objects from names (also `create_facets_with_storage`) | `Vec<Box<dyn Facet>>` |
 
 `spawn_gen_server`, `spawn_fsm_actor`, `spawn_event_actor` and `spawn_workflow_actor` use `ctx.namespace()` as the namespace. Do not call `ActorFactory` directly; the helpers are the supported path. For supervised, restartable actors see [actor-system section 6](actor-system.md#6-supervision-crashes-restarts-links-monitors).
+
+### Mailbox capacity, ordering and backpressure
+
+Each actor can have its own mailbox. The default is a FIFO mailbox of the node's default capacity that refuses new messages when full. A log sink that must keep urgent messages when flooded asks for priority order and drop-oldest instead:
+
+```rust
+use plexspaces_proto::common::v1::BackpressureStrategy;
+use plexspaces_proto::mailbox::v1::{MailboxConfig, OrderingStrategy};
+use plexspaces_sdk::{spawn_with_options, SpawnOptions};
+
+let options = SpawnOptions::new().with_mailbox(MailboxConfig {
+    capacity: 64,
+    ordering_strategy: OrderingStrategy::OrderingPriority as i32,
+    backpressure_strategy: BackpressureStrategy::BackpressureStrategyDropOldest as i32,
+    ..Default::default()
+});
+let sink = spawn_with_options(&ctx, sl, "sink", "ns", Sink::new(), options).await?;
+```
+
+Priority is `Message.priority` (0 to 100, higher first). A zero `capacity` keeps the default. The same `MailboxConfig` is `ActorConfig.mailbox` for spawns over gRPC. Test: `crates/actor/src/builder/tests.rs`.
 
 ### Messages, ask and tell
 
@@ -529,7 +550,7 @@ Out-of-process clients use the proto-first HTTP and gRPC APIs (see [services](se
 |---|---|
 | Annotations | `actor`, `gen_server_actor`, `event_actor`, `fsm_actor`, `workflow_actor`, `handler`, `plexspaces_handlers`, `init_handler`, `run_handler`, `signal_handler`, `query_handler` |
 | Core types | `ActorRef`, `ActorContext`, `ActorId`, `Message`, `BehaviorError`, `BehaviorType`, `RequestContext`, `RequestContextExt`, `NodeBuilder`, `json`, `Value` |
-| Spawn | `spawn`, `spawn_with_facets`, `spawn_with_storage`, `spawn_gen_server`, `spawn_fsm_actor`, `spawn_event_actor`, `spawn_workflow_actor`, `create_facets` |
+| Spawn | `spawn`, `spawn_with_facets`, `spawn_with_storage`, `spawn_with_options`, `SpawnOptions`, `spawn_gen_server`, `spawn_fsm_actor`, `spawn_event_actor`, `spawn_workflow_actor`, `create_facets` |
 | Messages | `call_message`, `cast_message`, `new_message`, `tell_reliable` |
 | Typed refs | `GenServerRef`, `FsmRef`, `EventRef`, `WorkflowRef` and their errors |
 | Clients | `NodeClient`, `ShardGroupClientLocal`, `ShardGroupClientGrpc`, `UnifiedShardGroupClient`, `ElasticPoolClient`, `TaskClient`, `WsThinClient`, `ServiceHttpClient` |

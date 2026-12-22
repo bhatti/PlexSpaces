@@ -86,6 +86,9 @@ pub use actor_registry::{
 pub mod service_trait;
 pub use service_trait::{Service, ServiceName};
 
+pub mod service_init_error;
+pub use service_init_error::ServiceInitError;
+
 pub mod service_locator_trait;
 pub use service_locator_trait::{
     list_all_nodes, list_all_nodes_paged, looks_like_node_address, matching_node_registration,

@@ -27,6 +27,7 @@
 
 pub mod release_runtime_registration;
 mod service_initialization;
+pub use service_initialization::scoped_shared_db;
 pub mod service_locator;
 
 // Re-export ServiceLocatorImpl and related types

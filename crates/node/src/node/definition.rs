@@ -61,6 +61,7 @@ pub struct Node {
     /// actors cannot reach these node-internal queues through it.
     pub(super) scheduler_channels: Arc<plexspaces_channel::ChannelServiceImpl>,
     /// Created in `initialize_services`; hosts WASM actors deployed at runtime.
+    #[cfg(feature = "wasm")]
     pub(super) wasm_runtime: Arc<RwLock<Option<Arc<plexspaces_wasm_runtime::WasmRuntime>>>>,
     /// S3-compatible blob storage; created in `start` only when blob config is present.
     pub(super) blob_service: Arc<RwLock<Option<Arc<plexspaces_blob::BlobService>>>>,
@@ -133,6 +134,7 @@ impl Node {
             background_scheduler: Arc::new(RwLock::new(None)), // created in start()
             task_router: Arc::new(RwLock::new(None)), // created in start()
             scheduler_channels: Arc::new(plexspaces_channel::ChannelServiceImpl::new()),
+            #[cfg(feature = "wasm")]
             wasm_runtime: Arc::new(RwLock::new(None)), // WASM runtime (created in initialize_services())
             blob_service: Arc::new(RwLock::new(None)), // Blob service (created in start())
             _embedded_object_store: Arc::new(RwLock::new(None)), // Embedded object store process (if any)

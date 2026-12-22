@@ -199,7 +199,7 @@ impl ActorTrait for CounterWorker {
 #[tokio::test]
 async fn test_one_for_one_restart() {
     // Create supervisor with ONE_FOR_ONE strategy
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("one-for-one-supervisor"),
         SupervisionStrategy::OneForOne {
@@ -349,7 +349,7 @@ async fn test_one_for_one_restart() {
 #[tokio::test]
 async fn test_one_for_all_restart() {
     // Create supervisor with ONE_FOR_ALL strategy
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("one-for-all-supervisor"),
         SupervisionStrategy::OneForAll {
@@ -491,7 +491,7 @@ async fn test_one_for_all_restart() {
 #[tokio::test]
 async fn test_rest_for_one_restart() {
     // Create supervisor with REST_FOR_ONE strategy
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("rest-for-one-supervisor"),
         SupervisionStrategy::RestForOne {
@@ -576,7 +576,7 @@ async fn test_rest_for_one_restart() {
 #[tokio::test]
 async fn test_restart_limits() {
     // Create supervisor with low restart limit
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("limited-supervisor"),
         SupervisionStrategy::OneForOne {
@@ -673,7 +673,7 @@ async fn test_restart_limits() {
 #[tokio::test]
 async fn test_hierarchical_supervision() {
     // Create root supervisor (held for the duration of the test)
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (_root_supervisor, _root_events) = Supervisor::new(
         test_actor_id("root-supervisor"),
         SupervisionStrategy::OneForOne {
@@ -766,7 +766,7 @@ async fn test_hierarchical_supervision() {
 
 #[tokio::test]
 async fn test_permanent_restart_policy() {
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("policy-supervisor"),
         SupervisionStrategy::OneForOne {
@@ -836,7 +836,7 @@ async fn test_permanent_restart_policy() {
 
 #[tokio::test]
 async fn test_temporary_restart_policy() {
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("temp-supervisor"),
         SupervisionStrategy::OneForOne {
@@ -906,7 +906,7 @@ async fn test_temporary_restart_policy() {
 
 #[tokio::test]
 async fn test_transient_restart_policy() {
-    let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
+    let service_locator = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let (supervisor, mut event_rx) = Supervisor::new(
         test_actor_id("transient-supervisor"),
         SupervisionStrategy::OneForOne {

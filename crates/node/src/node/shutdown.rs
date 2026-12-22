@@ -485,6 +485,7 @@ impl Node {
         let teardown = run_stage(Stage::Teardown, budget.deadline(), async {
             self.unregister_local_node().await;
             self.close_channels().await;
+            self.service_locator.shutdown_metrics_upkeep().await;
             self.log_final_state(initial, progress.stopped).await;
         })
         .await;

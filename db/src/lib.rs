@@ -62,6 +62,94 @@ pub async fn run_migrations(connection_string: &str) -> Result<(), MigrationErro
     }
 }
 
+/// Longest PostgreSQL identifier.
+const MAX_SCHEMA_LEN: usize = 63;
+
+/// Checks that `schema` is a plain PostgreSQL identifier. The name goes into a connection
+/// option and a `CREATE SCHEMA` statement, so anything outside `[A-Za-z_][A-Za-z0-9_]*` is
+/// refused rather than quoted.
+fn validate_schema(schema: &str) -> Result<(), MigrationError> {
+    let mut chars = schema.chars();
+    let valid = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && schema.len() <= MAX_SCHEMA_LEN;
+    if valid {
+        Ok(())
+    } else {
+        Err(MigrationError(format!(
+            "invalid PostgreSQL schema name '{schema}': use letters, digits and '_', starting with a \
+             letter or '_', at most {MAX_SCHEMA_LEN} characters"
+        )))
+    }
+}
+
+/// `connection_string` with every connection placed in `schema` (`search_path`), so all tables,
+/// including sqlx's `_sqlx_migrations`, live there and never collide with an application that
+/// shares the database. Every store that opens a pool from the returned string is scoped the
+/// same way.
+///
+/// # Errors
+/// `schema` is not a plain identifier, the string is not a PostgreSQL URL, or it already sets
+/// `options`.
+///
+/// The search path is the schema alone, so types from extensions installed in `public` do not
+/// resolve; install such extensions into the PlexSpaces schema.
+pub fn connection_string_in_schema(
+    connection_string: &str,
+    schema: &str,
+) -> Result<String, MigrationError> {
+    validate_schema(schema)?;
+    if !is_postgres(connection_string) {
+        return Err(MigrationError(
+            "a schema applies to PostgreSQL databases only".to_string(),
+        ));
+    }
+    let sets_options = connection_string
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair.starts_with("options=")));
+    if sets_options {
+        return Err(MigrationError(
+            "the connection string already sets `options`; remove it and use the schema setting"
+                .to_string(),
+        ));
+    }
+    let separator = if connection_string.contains('?') { '&' } else { '?' };
+    Ok(format!(
+        "{connection_string}{separator}options=-c%20search_path%3D{schema}"
+    ))
+}
+
+/// Creates `schema` if needed and applies all pending PostgreSQL migrations inside it. Returns
+/// the connection string scoped to the schema, for the stores that open their own pools.
+///
+/// For applications that migrate in their own deploy step and start the node with
+/// `auto_migrate` off.
+///
+/// # Errors
+/// The schema name or URL is invalid, the database is unreachable, or a migration fails.
+pub async fn run_migrations_in_schema(
+    connection_string: &str,
+    schema: &str,
+) -> Result<String, MigrationError> {
+    let scoped = connection_string_in_schema(connection_string, schema)?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&scoped)
+        .await
+        .map_err(|e| MigrationError(format!("PostgreSQL connection failed: {e}")))?;
+    // `schema` passed `validate_schema`: a plain identifier, so nothing can be injected.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema}"
+    )))
+        .execute(&pool)
+        .await
+        .map_err(|e| MigrationError(format!("creating schema '{schema}' failed: {e}")))?;
+    migrate_postgres(&pool).await?;
+    pool.close().await;
+    tracing::info!(schema, "PostgreSQL migrations completed");
+    Ok(scoped)
+}
+
 /// Applies all pending SQLite migrations on `pool`.
 ///
 /// For stores that open their own pool (embedded and test databases); an in-memory database only
@@ -324,5 +412,66 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(key, ["channel_name", "id", "namespace", "tenant_id"]);
+    }
+
+    #[test]
+    fn a_schema_is_added_as_a_search_path_option() {
+        assert_eq!(
+            connection_string_in_schema("postgres://u:p@h/db", "plexspaces").unwrap(),
+            "postgres://u:p@h/db?options=-c%20search_path%3Dplexspaces"
+        );
+        assert_eq!(
+            connection_string_in_schema("postgres://h/db?sslmode=require", "px_1").unwrap(),
+            "postgres://h/db?sslmode=require&options=-c%20search_path%3Dpx_1"
+        );
+    }
+
+    #[test]
+    fn a_schema_name_that_is_not_a_plain_identifier_is_refused() {
+        for bad in ["", "1abc", "a-b", "a b", "a;drop", "a\"b", &"x".repeat(64)] {
+            assert!(
+                connection_string_in_schema("postgres://h/db", bad).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_schema_needs_postgres_and_no_options_of_its_own() {
+        assert!(connection_string_in_schema("sqlite:///tmp/a.db", "px").is_err());
+        assert!(connection_string_in_schema("postgres://h/db?options=-c%20x%3Dy", "px").is_err());
+    }
+
+    /// Two schemas in one database each get their own migrations table, and the application's
+    /// own tables are not touched. Needs `PLEXSPACES_TEST_POSTGRES_URL`.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set PLEXSPACES_TEST_POSTGRES_URL"]
+    async fn schemas_keep_their_migrations_apart_in_one_postgres_database() {
+        let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
+            .expect("PLEXSPACES_TEST_POSTGRES_URL must be set for this test");
+        let (a, b) = ("px_schema_a", "px_schema_b");
+        for schema in [a, b] {
+            let scoped = run_migrations_in_schema(&url, schema).await.unwrap();
+            // A second run has nothing to apply.
+            run_migrations_in_schema(&url, schema).await.unwrap();
+            let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
+            let recorded: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {schema}._sqlx_migrations"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(recorded.0 > 0);
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_real_options_parameter_counts_as_already_set() {
+        assert!(connection_string_in_schema("postgres://h/db?application_options=1", "px").is_ok());
+        assert!(connection_string_in_schema("postgres://u:options=x@h/db", "px").is_ok());
     }
 }

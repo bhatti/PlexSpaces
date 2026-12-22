@@ -956,7 +956,7 @@ mod tests {
     fn a_shard_config_is_the_requests_tagged_with_the_group_and_its_placement() {
         let mut req = request("g", 2, "worker");
         req.shard_config = Some(ActorConfig {
-            max_mailbox_size: 7,
+            mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 7, ..Default::default() }),
             actor_groups: vec!["existing".to_string()],
             ..Default::default()
         });
@@ -964,7 +964,7 @@ mod tests {
 
         // No placement: the shard keeps its own resource requirements.
         let plain = ActorServiceImpl::shard_actor_config(&req, &config);
-        assert_eq!(plain.max_mailbox_size, 7);
+        assert_eq!(plain.mailbox.as_ref().unwrap().capacity, 7);
         assert_eq!(plain.actor_groups, ["existing", "g"]);
         assert!(plain.resource_requirements.is_none());
 

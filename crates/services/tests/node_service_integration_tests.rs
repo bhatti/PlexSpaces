@@ -92,7 +92,7 @@ async fn start_node_service_server(
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let node_registry = create_test_node_registry(node_id).await;
     service_locator.register_node_registry(node_registry).await;
 
@@ -137,7 +137,7 @@ async fn start_node_service_server_with_registry(
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let node_registry = create_test_node_registry(node_id).await;
     service_locator
         .register_node_registry(node_registry.clone())

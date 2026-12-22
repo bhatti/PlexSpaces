@@ -43,7 +43,7 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
         Arc::new(plexspaces_actor::NoMetricScopes),
     ));
 
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;

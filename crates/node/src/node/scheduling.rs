@@ -87,7 +87,7 @@ impl Node {
     ) -> Result<Arc<dyn SchedulingStateStore>, NodeError> {
         use plexspaces_scheduler::state_store::create_state_store_from_shared_db;
 
-        let shared_db = self.get_shared_database_config().await;
+        let shared_db = self.get_shared_database_config().await?;
         match create_state_store_from_shared_db(&shared_db, self.service_locator.clock()).await {
             Ok(store) => Ok(store),
             Err(e) => {

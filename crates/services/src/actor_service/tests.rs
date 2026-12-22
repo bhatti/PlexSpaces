@@ -221,7 +221,8 @@ async fn create_test_actor_service_with_auth(
             }),
             ..Default::default()
         }))
-        .await;
+        .await
+        .unwrap();
     // Unless the test needs authentication, disable it so tests can call gRPC methods without JWT.
     // Registered after `initialize_services`, whose runtime config would replace it.
     service_locator_impl
@@ -230,7 +231,7 @@ async fn create_test_actor_service_with_auth(
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     // Override actor_registry with the test-specific one (which has test actors).
     // VirtualActorManager must always be present in the actor-registry; set it here.
     {

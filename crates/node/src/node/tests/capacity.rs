@@ -56,7 +56,7 @@ fn create_actor_config_with_resources(
 
     ActorConfig {
         mailbox_timeout: None,
-        max_mailbox_size: 1000,
+        mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 1000, ..Default::default() }),
         enable_persistence: false,
         checkpoint_interval: None,
         restart_policy: None,
@@ -68,7 +68,6 @@ fn create_actor_config_with_resources(
         consistency_level: 0,
         resource_requirements: Some(resource_requirements),
         actor_groups: vec![],
-        mailbox: None,
         config_schema_version: 1,
     }
 }

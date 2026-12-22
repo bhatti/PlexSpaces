@@ -500,7 +500,7 @@ async fn create_configured_test_actor_service(
 
     // create_default_service_locator calls initialize_services which creates a fully-wired
     // ActorRegistry (with ActorFactory, ReplyWaiterRegistry, VirtualActorManager, etc.)
-    let service_locator = create_default_service_locator(Some(node_id.to_string()), release).await;
+    let service_locator = create_default_service_locator(Some(node_id.to_string()), release).await.expect("default service locator");
 
     // Retrieve the ActorRegistry that initialize_services already created and wired
     let actor_registry: Arc<ActorRegistry> = service_locator
@@ -557,7 +557,7 @@ async fn create_configured_test_actor_service(
         oidc: None,
         ..Default::default()
     };
-    service_locator.register_security_config(config).await;
+    service_locator.register_security_config(config).await.expect("valid security config");
 
     // Register gRPC transport clients so remote actor routing works in multi-node tests.
     // GrpcConnectionManager is already registered by initialize_services above.

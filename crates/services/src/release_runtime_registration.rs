@@ -14,10 +14,14 @@ use crate::service_locator::ServiceLocatorImpl;
 ///
 /// Node startup calls this after release spec is available so downstream services read config
 /// only from the locator, not by reaching back into node-owned state.
+///
+/// # Errors
+/// [`ServiceInitError::ConfigInvalid`](plexspaces_actor::ServiceInitError) if the security
+/// section fails validation.
 pub async fn register_runtime_and_security_from_release(
     service_locator: Arc<ServiceLocatorImpl>,
     release_spec: &plexspaces_proto::node::v1::ReleaseSpec,
-) {
+) -> Result<(), plexspaces_actor::ServiceInitError> {
     if let Some(ref runtime) = release_spec.runtime {
         service_locator
             .register_runtime_config(runtime.clone())
@@ -30,6 +34,7 @@ pub async fn register_runtime_and_security_from_release(
     {
         service_locator
             .register_security_config(security.clone())
-            .await;
+            .await?;
     }
+    Ok(())
 }

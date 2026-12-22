@@ -66,7 +66,7 @@ Config comes from `runtime.blob` in the release spec or `BLOB_*` env vars
 (`blob_config_from_env`): `BLOB_BACKEND` (default `embedded`; `s3`, `gcp`, `azure`, `local`),
 `BLOB_BUCKET`, `BLOB_ENDPOINT`, `BLOB_PREFIX`, `BLOB_ACCESS_KEY_ID` / `BLOB_SECRET_ACCESS_KEY`
 (or `AWS_*`). With `embedded` the node starts `rustfs` (override with
-`EMBEDDED_OBJECT_STORE_BIN`). Sweep tuning keys: `expiry_sweep_interval_seconds`,
+`EMBEDDED_OBJECT_STORE_BIN`; it receives the data dir positionally and generated credentials in `RUSTFS_ACCESS_KEY`/`RUSTFS_SECRET_KEY`). Sweep tuning keys: `expiry_sweep_interval_seconds`,
 `expiry_sweep_batch_size`, `expiry_sweep_jitter_percent`.
 
 ## Servers and security

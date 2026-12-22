@@ -73,7 +73,7 @@ pub async fn actor_with_default_service_locator(
     tenant_id: String,
     namespace: String,
 ) -> Actor {
-    let locator_impl = plexspaces_node::create_default_service_locator(None, None).await;
+    let locator_impl = plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let node_id = ServiceLocator::get_node_config(locator_impl.as_ref())
         .await
         .map(|n| n.id)

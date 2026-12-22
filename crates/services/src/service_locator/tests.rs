@@ -650,7 +650,9 @@ async fn test_initialize_services_registers_effective_runtime_config_without_rel
         ..Default::default()
     };
 
-    locator.initialize_services(Some(release)).await;
+    locator.initialize_services(Some(release))
+        .await
+        .unwrap();
 
     let runtime = locator
         .get_runtime_config()
@@ -719,7 +721,9 @@ async fn runtime_pools_register_the_pool_service_over_the_nodes_actor_factory() 
         }),
         ..Default::default()
     };
-    locator.initialize_services(Some(release)).await;
+    locator.initialize_services(Some(release))
+        .await
+        .unwrap();
 
     let pools = locator
         .get_elastic_pool_service()
@@ -777,7 +781,9 @@ async fn test_tuplespace_provider_config_selects_persistent_factory() {
     let any = || Pattern::new(vec![PatternField::Wildcard]);
 
     let first = Arc::new(ServiceLocatorImpl::new());
-    first.initialize_services(Some(release())).await;
+    first.initialize_services(Some(release()))
+        .await
+        .unwrap();
     first
         .get_tuplespace_factory()
         .await
@@ -788,7 +794,9 @@ async fn test_tuplespace_provider_config_selects_persistent_factory() {
         .unwrap();
 
     let second = Arc::new(ServiceLocatorImpl::new());
-    second.initialize_services(Some(release())).await;
+    second.initialize_services(Some(release()))
+        .await
+        .unwrap();
     let factory = second.get_tuplespace_factory().await.unwrap();
     assert_eq!(
         factory.space("tenant-a", "ns").count(any()).await.unwrap(),
@@ -809,7 +817,7 @@ fn security(disable_auth: bool) -> plexspaces_proto::node::v1::SecurityConfig {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn an_invalid_security_config_is_fatal_at_registration() {
+async fn an_invalid_security_config_is_refused_at_registration() {
     let mut env = plexspaces_test_utils::env::EnvGuard::new();
     for name in [
         "PLEXSPACES_JWT_SECRET",
@@ -827,17 +835,19 @@ async fn an_invalid_security_config_is_fatal_at_registration() {
         ..Default::default()
     };
     let locator = ServiceLocatorImpl::new();
-    // A spawned task contains the panic that stands in for the process exit.
-    let joined = tokio::spawn(async move { locator.register_security_config(config).await })
-        .await
-        .unwrap_err();
-    let panic = joined.into_panic();
-    let text = panic
-        .downcast_ref::<String>()
-        .expect("formatted panic message");
+    let err = locator.register_security_config(config).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        plexspaces_proto::node::v1::ServiceInitErrorCode::ServiceInitErrorConfigInvalid
+    );
     assert!(
-        text.contains("Security configuration validation failed"),
-        "{text}"
+        err.to_string()
+            .contains("Security configuration validation failed"),
+        "{err}"
+    );
+    assert!(
+        locator.get_runtime_config().await.is_none(),
+        "a refused config is not stored"
     );
 }
 
@@ -850,7 +860,7 @@ async fn registering_security_keeps_the_other_runtime_settings() {
             ..Default::default()
         })
         .await;
-    locator.register_security_config(security(true)).await;
+    locator.register_security_config(security(true)).await.expect("valid security config");
 
     let runtime = locator.get_runtime_config().await.unwrap();
     assert_eq!(runtime.wasm_apps_directory, "/apps");
@@ -860,7 +870,7 @@ async fn registering_security_keeps_the_other_runtime_settings() {
 #[tokio::test]
 async fn registering_security_on_an_empty_locator_creates_a_runtime_config_holding_it() {
     let locator = ServiceLocatorImpl::new();
-    locator.register_security_config(security(true)).await;
+    locator.register_security_config(security(true)).await.expect("valid security config");
 
     let runtime = locator.get_runtime_config().await.unwrap();
     assert!(runtime.security.unwrap().disable_auth);
@@ -869,7 +879,7 @@ async fn registering_security_on_an_empty_locator_creates_a_runtime_config_holdi
 #[tokio::test]
 async fn a_later_runtime_config_replaces_the_security_registered_before_it() {
     let locator = ServiceLocatorImpl::new();
-    locator.register_security_config(security(true)).await;
+    locator.register_security_config(security(true)).await.expect("valid security config");
     locator
         .register_runtime_config(plexspaces_proto::node::v1::RuntimeConfig::default())
         .await;
@@ -893,14 +903,14 @@ async fn the_frozen_auth_switch_cannot_be_flipped_by_later_security_config_chang
     // is never re-read from the environment).
     let locator = ServiceLocatorImpl::new();
     locator.freeze_auth_disabled(false).unwrap();
-    locator.register_security_config(security(true)).await;
+    locator.register_security_config(security(true)).await.expect("valid security config");
     assert!(!locator.is_auth_disabled().await);
 }
 
 #[tokio::test]
 async fn the_auth_switch_is_read_live_only_until_it_is_frozen() {
     let locator = ServiceLocatorImpl::new();
-    locator.register_security_config(security(true)).await;
+    locator.register_security_config(security(true)).await.expect("valid security config");
     assert!(
         locator.is_auth_disabled().await,
         "unfrozen: follows the config"

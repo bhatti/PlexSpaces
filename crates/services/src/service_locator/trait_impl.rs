@@ -134,11 +134,11 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
     async fn initialize_services(
         &self,
         release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
-    ) {
+    ) -> Result<(), plexspaces_actor::ServiceInitError> {
         // Check if already initialized (idempotent)
         if self.actor_registry().await.is_some() {
             // Services already initialized
-            return;
+            return Ok(());
         }
 
         // We can't get Arc from &self, so we need to work differently
@@ -151,7 +151,7 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
             service_locator_impl,
             release_config,
         )
-        .await;
+        .await
     }
 
     fn request_shutdown(&self) {

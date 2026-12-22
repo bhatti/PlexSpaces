@@ -96,7 +96,7 @@ async fn enable_persistence_with_a_non_durable_channel_fails_with_a_persistence_
     use plexspaces_actor::ServiceLocator;
     use plexspaces_node::create_default_service_locator;
 
-    let locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     register_test_type(locator.get_behavior_registry().await.unwrap()).await;
     let factory = ActorFactoryImpl::new_arc(
         locator as Arc<dyn plexspaces_actor::ServiceLocator>,
@@ -164,7 +164,7 @@ async fn factory_with_repository(
 ) -> Arc<ActorFactoryImpl> {
     use plexspaces_actor::ServiceLocator;
     use plexspaces_node::create_default_service_locator;
-    let locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     register_test_type(locator.get_behavior_registry().await.unwrap()).await;
     ActorFactoryImpl::new_arc(
         locator as Arc<dyn plexspaces_actor::ServiceLocator>,

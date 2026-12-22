@@ -158,10 +158,6 @@ message ActorConfig {
   };
 
   google.protobuf.Duration mailbox_timeout = 1 [(buf.validate.field).duration.lte.seconds = 3600]; // Max 1 hour timeout
-  uint32 max_mailbox_size = 2 [(buf.validate.field).uint32 = {
-    gte: 1
-    lte: 1000000
-  }]; // 1 to 1M messages
   bool enable_persistence = 3;
   google.protobuf.Duration checkpoint_interval = 4 [(buf.validate.field).duration = {
     gte: {seconds: 1}
@@ -194,7 +190,7 @@ message ActorConfig {
 
   // Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store
   // (the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).
-  // `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
+  // Capacity, ordering and backpressure are all set here; a zero `capacity` means the default.
   // Fields 8-10 are intentionally unused and must not be reused.
   plexspaces.mailbox.v1.MailboxConfig mailbox = 18;
 

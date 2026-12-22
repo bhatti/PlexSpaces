@@ -18,7 +18,7 @@
 
 //! Node, security and runtime configuration held by the locator.
 
-use super::{fatal_exit, ServiceLocatorImpl};
+use super::ServiceLocatorImpl;
 
 impl ServiceLocatorImpl {
     /// Register NodeConfig for accessing node_id, cluster_name, auth settings
@@ -108,20 +108,22 @@ impl ServiceLocatorImpl {
     /// security settings live), creating a default runtime config if none is registered.
     ///
     /// # Errors
-    /// Exits the process with code 1 if auth is enabled but required keys/secrets are missing.
+    /// [`ServiceInitError::ConfigInvalid`] if auth is enabled but required keys/secrets are
+    /// missing; the stored config is left untouched.
     pub async fn register_security_config(
         &self,
         config: plexspaces_proto::node::v1::SecurityConfig,
-    ) {
-        // Validate security configuration (fatal if invalid)
+    ) -> Result<(), plexspaces_actor::ServiceInitError> {
         use plexspaces_common::security_validator::validate_security_config;
         if let Err(e) = validate_security_config(&config).await {
-            let error_msg = format!("FATAL: Security configuration validation failed: {}", e);
-            tracing::error!(error = %e, "{}", error_msg);
-            fatal_exit(&error_msg);
+            tracing::error!(error = %e, "Security configuration validation failed");
+            return Err(plexspaces_actor::ServiceInitError::ConfigInvalid(format!(
+                "Security configuration validation failed: {e}"
+            )));
         }
 
         let mut runtime_config = self.runtime_config.lock().await;
         runtime_config.get_or_insert_with(Default::default).security = Some(config);
+        Ok(())
     }
 }

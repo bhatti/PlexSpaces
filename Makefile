@@ -402,8 +402,26 @@ build:
 	export CARGO_INCREMENTAL=1; \
 	if command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER=sccache; fi; \
 	$(CARGO) build $(CARGO_BUILD_FEATURES) --workspace --all-targets --jobs $$ACTUAL_JOBS --message-format=$$MESSAGE_FORMAT
+	@$(MAKE) --no-print-directory check-embed-features
 	@$(MAKE) --no-print-directory build-sdks
 	@echo "Build complete!"
+
+# Embedders build plexspaces-node without default features, and client-only apps build
+# plexspaces-sdk with just `client`; this keeps both configurations compiling and slim.
+.PHONY: check-embed-features
+check-embed-features:
+	@echo "Checking plexspaces-node without default features..."
+	@CARGO_TARGET_DIR="$(WORKSPACE_TARGET_DIR)" $(CARGO) check -p plexspaces-node --no-default-features
+	@if $(CARGO) tree -p plexspaces-node --no-default-features -e normal | grep -qE "wasmtime|cranelift"; then \
+		echo "plexspaces-node --no-default-features links wasmtime"; exit 1; fi
+	@echo "Checking plexspaces-sdk native build without wasm/dashboard..."
+	@CARGO_TARGET_DIR="$(WORKSPACE_TARGET_DIR)" $(CARGO) check -p plexspaces-sdk --no-default-features --features native
+	@if $(CARGO) tree -p plexspaces-sdk --no-default-features --features native -e normal | grep -qE "wasmtime|cranelift"; then \
+		echo "plexspaces-sdk native links wasmtime"; exit 1; fi
+	@echo "Checking plexspaces-sdk client-only build..."
+	@CARGO_TARGET_DIR="$(WORKSPACE_TARGET_DIR)" $(CARGO) check -p plexspaces-sdk --no-default-features --features client
+	@if $(CARGO) tree -p plexspaces-sdk --no-default-features --features client -e normal | grep -qE "wasmtime|plexspaces-(node|services|actor|wasm-runtime)"; then \
+		echo "plexspaces-sdk client feature links the node"; exit 1; fi
 
 # Same Rust/SDK steps as build, but cargo check (typecheck without link). Shares target/ + incremental with build; optional sccache.
 build-fast:

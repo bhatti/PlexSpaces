@@ -123,7 +123,7 @@ impl ActorTrait for InitReadsActorIdBehavior {
 pub(super) async fn create_test_service_locator() -> Arc<dyn plexspaces_actor::ServiceLocator> {
     use plexspaces_actor::{Actor as ActorTrait2, ServiceLocator};
     use plexspaces_node::create_default_service_locator;
-    let sl = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let sl = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     let registry = sl.get_behavior_registry().await.unwrap();
     for scope in fixture_scopes() {
         for class in ["test-type", "test", "gen_server"] {

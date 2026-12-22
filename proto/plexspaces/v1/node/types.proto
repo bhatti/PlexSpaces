@@ -102,3 +102,24 @@ enum TaskRouterErrorCode {
   // The request context carries no tenant id
   TASK_ROUTER_ERROR_MISSING_TENANT = 4;
 }
+
+// Why service initialization of a node failed. The node returns these instead of exiting the
+// process, so an embedding application decides what to do.
+enum ServiceInitErrorCode {
+  SERVICE_INIT_ERROR_UNSPECIFIED = 0;
+
+  // The release or runtime configuration is invalid or incomplete
+  SERVICE_INIT_ERROR_CONFIG_INVALID = 1;
+
+  // The shared database could not be opened
+  SERVICE_INIT_ERROR_DATABASE_UNAVAILABLE = 2;
+
+  // Applying the database migrations failed
+  SERVICE_INIT_ERROR_MIGRATION_FAILED = 3;
+
+  // A storage backend (key-value, tuple space, journal, channel, blob) could not be created
+  SERVICE_INIT_ERROR_STORE_INIT_FAILED = 4;
+
+  // The process-wide metrics recorder could not be installed (another recorder owns the process)
+  SERVICE_INIT_ERROR_METRICS_RECORDER_UNAVAILABLE = 5;
+}

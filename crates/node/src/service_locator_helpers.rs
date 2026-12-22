@@ -30,6 +30,9 @@ use std::sync::Arc;
 /// file-backed default database in `/tmp`, because repeated initialization can
 /// race on migrations and leak state across runs.
 ///
+/// ## Errors
+/// A [`plexspaces_actor::ServiceInitError`] when a required service cannot be created.
+///
 /// ## Design
 /// Returns concrete type instead of trait object because:
 /// - ServiceLocatorImpl is the only production implementation
@@ -38,7 +41,7 @@ use std::sync::Arc;
 pub async fn create_default_service_locator(
     node_id: Option<String>,
     release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
-) -> Arc<plexspaces_services::ServiceLocatorImpl> {
+) -> Result<Arc<plexspaces_services::ServiceLocatorImpl>, plexspaces_actor::ServiceInitError> {
     use plexspaces_proto::storage::v1::SharedDbConfig;
     use plexspaces_services::ServiceLocatorImpl;
 
@@ -85,9 +88,9 @@ pub async fn create_default_service_locator(
     // ServiceLocator now creates all default services including facet factories, ActorFactoryImpl, ActorServiceImpl, and TupleSpaceFactory
     service_locator_impl
         .initialize_services(Some(effective_release))
-        .await;
+        .await?;
 
     // Actor factory, facet factories, ActorServiceImpl and TupleSpaceFactory are created by initialize_services().
 
-    service_locator_impl
+    Ok(service_locator_impl)
 }

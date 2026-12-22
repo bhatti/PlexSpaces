@@ -49,7 +49,7 @@ impl Actor for Idle {
 #[tokio::test]
 async fn a_builder_spawned_actor_that_stops_on_its_own_is_unregistered() {
     let locator: Arc<dyn ServiceLocator> =
-        plexspaces_node::create_default_service_locator(None, None).await;
+        plexspaces_node::create_default_service_locator(None, None).await.expect("default service locator");
     let registry = locator.actor_registry().await.expect("registry");
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
     let mut events = registry.subscribe_lifecycle_events(&ctx).unwrap().events;

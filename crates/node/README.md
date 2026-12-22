@@ -93,6 +93,7 @@ application config types.
 | Feature | Effect |
 |---------|--------|
 | `dashboard` (default) | Mounts the web dashboard |
+| `wasm` (default) | Hosts guest applications: the WASM runtime, its gRPC service, module deploy and the apps-directory auto-deploy. Off, the node links no `wasmtime`; a module deploy answers `failed_precondition` and a configured `wasm_apps_directory` is logged and ignored |
 | `firecracker` | Links the VM crate and builds the Firecracker service (partial, see [crates/firecracker](../firecracker/README.md)) |
 | `ddb-backend` | DynamoDB backends for services (workflow storage today) |
 

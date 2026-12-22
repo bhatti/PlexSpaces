@@ -141,7 +141,7 @@ fn abstractions_channel_declares_expected_facets_and_behavior() {
 #[tokio::test]
 async fn abstractions_facets_include_timer_reminder_durability_and_virtual_actor() {
     let service_locator: Arc<dyn ServiceLocator> =
-        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await;
+        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await.expect("default service locator");
     let storage = Arc::new(
         SqliteJournalStorage::new(":memory:")
             .await
@@ -171,7 +171,7 @@ async fn abstractions_facets_include_timer_reminder_durability_and_virtual_actor
 #[tokio::test]
 async fn abstractions_non_durable_virtual_actor_uses_virtual_actor_facet_only() {
     let service_locator: Arc<dyn ServiceLocator> =
-        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await;
+        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await.expect("default service locator");
     let storage = Arc::new(
         SqliteJournalStorage::new(":memory:")
             .await

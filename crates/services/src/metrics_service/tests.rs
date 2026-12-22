@@ -38,12 +38,14 @@ use super::user_series::{
 };
 
 fn test_service() -> MetricsServiceImpl {
-    let h = install_metrics_recorder(&MetricsConfig::default());
+    let h = install_metrics_recorder(&MetricsConfig::default())
+        .unwrap()
+        .expect("a built-in recorder");
     MetricsServiceImpl::new(h)
 }
 
 fn render_histogram(config: &MetricsConfig) -> String {
-    let recorder = prometheus_builder(config).build_recorder();
+    let recorder = prometheus_builder(config).unwrap().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         metrics::histogram!("plexspaces_quantile_test_seconds", "tenant_id" => "t1").record(0.25);
@@ -65,17 +67,22 @@ fn test_default_config_emits_only_p50_and_p90() {
 }
 
 #[test]
-#[should_panic(expected = "invalid metrics config")]
-fn test_out_of_range_quantile_panics() {
-    let _ = prometheus_builder(&MetricsConfig {
+fn an_out_of_range_quantile_is_a_config_error_not_a_panic() {
+    let refused = match prometheus_builder(&MetricsConfig {
         quantiles: vec![1.5],
-    });
+        ..Default::default()
+    }) {
+        Err(e) => e,
+        Ok(_) => panic!("quantile 1.5 must be refused"),
+    };
+    assert!(matches!(refused, plexspaces_actor::ServiceInitError::ConfigInvalid(_)));
 }
 
 #[test]
 fn test_configured_quantiles_replace_defaults() {
     let body = render_histogram(&MetricsConfig {
         quantiles: vec![0.99],
+        ..Default::default()
     });
     assert!(body.contains(r#"quantile="0.99""#), "body={body}");
     assert!(!body.contains(r#"quantile="0.5""#), "body={body}");
@@ -1422,7 +1429,9 @@ fn test_catalogue_declares_the_labels_the_red_recorders_emit() {
         record_actor_activation_red, record_channel_metrics_red, record_message_routing_red,
     };
 
-    let recorder = prometheus_builder(&MetricsConfig::default()).build_recorder();
+    let recorder = prometheus_builder(&MetricsConfig::default())
+        .unwrap()
+        .build_recorder();
     let handle = recorder.handle();
     let scope = ScopeLabels {
         tenant_id: "t1".into(),

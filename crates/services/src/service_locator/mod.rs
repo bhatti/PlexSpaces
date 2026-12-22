@@ -50,11 +50,9 @@
 //! - `slots`: services stored as trait objects (actor, channel, journal, metrics, ...).
 //!
 //! The read side is the `ServiceLocator` trait in `trait_impl`; the registration side is the
-//! inherent methods in `registration` and the other accessor blocks; `fatal` terminates
-//! the process on a fatal configuration error.
+//! inherent methods in `registration` and the other accessor blocks.
 
 mod config;
-mod fatal;
 mod lifecycle;
 mod locator;
 mod named_services;
@@ -65,6 +63,5 @@ mod trait_impl;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use fatal::fatal_exit;
 pub use locator::ServiceLocatorImpl;
 pub use plexspaces_actor::ServiceName;

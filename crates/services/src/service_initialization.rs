@@ -33,7 +33,8 @@
 //! - Otherwise -> SQLite file-based
 //!
 //! ## Failure model
-//! Failing to create a required backing service is fatal (see `fatal_exit`).
+//! Failing to create a required backing service is a [`ServiceInitError`]; the caller decides
+//! whether that ends the process.
 //!
 //! ## Ordering
 //! Steps run in a fixed order: the facet registry is built after the journal storage,
@@ -79,7 +80,8 @@ use plexspaces_proto::storage::v1::SharedDbConfig;
 use crate::actor_service::ActorServiceImpl;
 use crate::node_registry::NodeRegistry;
 use crate::process_group_service::ProcessGroupServiceImpl;
-use crate::service_locator::{fatal_exit, ServiceLocatorImpl};
+use crate::service_locator::ServiceLocatorImpl;
+use plexspaces_actor::ServiceInitError;
 
 /// Node and runtime configuration resolved from the optional `ReleaseSpec`.
 struct ResolvedConfig {
@@ -104,11 +106,12 @@ struct ActorServices {
     process_groups: Arc<ProcessGroupServiceImpl>,
 }
 
-/// Logs `context: error` and terminates the process.
-fn fatal<E: Display>(context: &str, error: E) -> ! {
-    let msg = format!("FATAL: {context}: {error}");
-    tracing::error!(error = %error, "FATAL: {}", context);
-    fatal_exit(&msg)
+/// The result of one initialization step.
+type InitResult<T> = Result<T, ServiceInitError>;
+
+/// `context: error`, the text of every [`ServiceInitError`] built here.
+fn failure<E: Display>(context: &str, error: E) -> String {
+    format!("{context}: {error}")
 }
 
 fn default_node_config(node_id: String) -> NodeConfig {
@@ -164,19 +167,55 @@ fn resolve_config(release_config: Option<ReleaseSpec>) -> ResolvedConfig {
     ResolvedConfig { node, runtime }
 }
 
-/// Runs database migrations for file-based databases when `auto_migrate` is set.
-async fn run_migrations(shared_db: &SharedDbConfig) {
+/// Runs database migrations for file-based databases when `auto_migrate` is set, inside
+/// `shared_db.schema` when one is configured.
+async fn run_migrations(shared_db: &SharedDbConfig) -> InitResult<()> {
     if shared_db.auto_migrate && !shared_db.connection_string.contains(":memory:") {
-        if let Err(e) = plexspaces_db::run_migrations(&shared_db.connection_string).await {
-            fatal(
+        let migrated = if shared_db.schema.is_empty() {
+            plexspaces_db::run_migrations(&shared_db.connection_string).await
+        } else {
+            plexspaces_db::run_migrations_in_schema(
+                &shared_db.connection_string,
+                &shared_db.schema,
+            )
+            .await
+            .map(|_| ())
+        };
+        migrated.map_err(|e| {
+            ServiceInitError::MigrationFailed(failure(
                 &format!(
-                    "Database migrations failed for '{}'",
+                    "'{}'",
                     plexspaces_common::config_manager::mask_db_url(&shared_db.connection_string)
                 ),
                 e,
-            );
-        }
+            ))
+        })?;
     }
+    Ok(())
+}
+
+/// `db` with its connection string scoped to `db.schema`: the one definition of where stores
+/// open their pools, shared by service initialization and the node's own pools.
+///
+/// # Errors
+/// [`ServiceInitError::ConfigInvalid`] when the schema is invalid or the database is not
+/// PostgreSQL.
+pub fn scoped_shared_db(db: &SharedDbConfig) -> InitResult<SharedDbConfig> {
+    let mut scoped = db.clone();
+    scope_to_schema(&mut scoped)?;
+    Ok(scoped)
+}
+
+/// Points the database connection string at `db.schema` so every store that opens a pool from
+/// it lands in that schema. A no-op without a schema.
+fn scope_to_schema(db: &mut SharedDbConfig) -> InitResult<()> {
+    if db.schema.is_empty() {
+        return Ok(());
+    }
+    db.connection_string =
+        plexspaces_db::connection_string_in_schema(&db.connection_string, &db.schema)
+            .map_err(|e| ServiceInitError::ConfigInvalid(failure("RuntimeConfig.db.schema", e)))?;
+    Ok(())
 }
 
 /// Creates the key-value store, lock manager, object registry, process groups and journal
@@ -186,17 +225,17 @@ async fn init_stores(
     runtime: &RuntimeConfig,
     shared_db: &SharedDbConfig,
     node_id: &str,
-) -> Stores {
+) -> InitResult<Stores> {
     let init = locator.as_ref();
 
     let kv_store = plexspaces_keyvalue::create_keyvalue_store_from_runtime(runtime)
         .await
-        .unwrap_or_else(|e| {
-            fatal(
-                "Failed to initialize KeyValue store from RuntimeConfig.db",
+        .map_err(|e| {
+            ServiceInitError::StoreInitFailed(failure(
+                "KeyValue store from RuntimeConfig.db",
                 e,
-            )
-        });
+            ))
+        })?;
 
     // The repository owns the locator's clock; the registry reads time through it.
     let repo = plexspaces_actor::object_registry::create_repository_from_shared_db(
@@ -204,12 +243,9 @@ async fn init_stores(
         locator.clock(),
     )
     .await
-    .unwrap_or_else(|e| {
-        fatal(
-            "Failed to initialize Object Registry from RuntimeConfig.db",
-            e,
-        )
-    });
+    .map_err(|e| {
+        ServiceInitError::StoreInitFailed(failure("Object Registry from RuntimeConfig.db", e))
+    })?;
     let object_registry = Arc::new(ObjectRegistryImpl::new(repo));
     let object_registry_trait: Arc<dyn ObjectRegistry> = object_registry.clone();
 
@@ -221,7 +257,9 @@ async fn init_stores(
     let lock_manager: Arc<dyn LockManager> =
         plexspaces_keyvalue::locks::create_lock_manager_from_runtime(runtime)
             .await
-            .unwrap_or_else(|e| fatal("Failed to initialize LockManager from RuntimeConfig", e));
+            .map_err(|e| {
+                ServiceInitError::StoreInitFailed(failure("LockManager from RuntimeConfig", e))
+            })?;
     init.register_lock_manager(lock_manager.clone()).await;
     init.register_keyvalue_store(kv_store.clone()).await;
     init.register_process_group_registry(process_group_registry.clone())
@@ -229,26 +267,26 @@ async fn init_stores(
 
     let journal_storage = create_journal_storage_from_shared_db(shared_db)
         .await
-        .unwrap_or_else(|e| {
-            fatal(
+        .map_err(|e| {
+            ServiceInitError::StoreInitFailed(failure(
                 &format!(
-                    "Failed to create journal storage from RuntimeConfig.db '{}' \
+                    "journal storage from RuntimeConfig.db '{}' \
                      (journal storage is required for durability facets)",
                     plexspaces_common::config_manager::mask_db_url(&shared_db.connection_string)
                 ),
                 e,
-            )
-        });
+            ))
+        })?;
     init.register_journal_storage(journal_storage.clone()).await;
     tracing::trace!("JournalStorage registered for durability facets");
 
-    Stores {
+    Ok(Stores {
         kv_store,
         lock_manager,
         object_registry,
         object_registry_trait,
         journal_storage,
-    }
+    })
 }
 
 /// Creates the tenant-isolated durable mailbox channel repository (optional).
@@ -270,13 +308,13 @@ async fn init_channel_repository(
     }
 }
 
-/// The actor caps of the release config. A zero cap is fatal: starting with the protection
+/// The actor caps of the release config. A zero cap is refused: starting with the protection
 /// silently off (or a cap nobody meant) is worse than not starting.
 fn actor_quota_limits(
     actor_quota: Option<&plexspaces_proto::node::v1::ActorQuota>,
-) -> plexspaces_actor::ActorQuotaLimits {
+) -> InitResult<plexspaces_actor::ActorQuotaLimits> {
     plexspaces_actor::ActorQuotaLimits::from_config(actor_quota)
-        .unwrap_or_else(|error| fatal("invalid NodeConfig.actor_quota", error))
+        .map_err(|e| ServiceInitError::ConfigInvalid(failure("NodeConfig.actor_quota", e)))
 }
 
 /// Creates the actor registry and virtual actor manager and registers them, together with
@@ -287,8 +325,8 @@ async fn init_actor_registry(
     node_id: &str,
     metrics_service: Arc<crate::metrics_service::MetricsServiceImpl>,
     actor_quota: Option<&plexspaces_proto::node::v1::ActorQuota>,
-) -> Arc<ActorRegistry> {
-    let limits = actor_quota_limits(actor_quota);
+) -> InitResult<Arc<ActorRegistry>> {
+    let limits = actor_quota_limits(actor_quota)?;
     let actor_registry = Arc::new(
         ActorRegistry::new(
             node_id.to_string(),
@@ -317,7 +355,7 @@ async fn init_actor_registry(
         .register_virtual_actor_manager(virtual_actor_manager)
         .await;
     locator.register_facet_manager(facet_manager_wrapper).await;
-    actor_registry
+    Ok(actor_registry)
 }
 
 /// Creates and registers the node registry (node discovery and SWIM protocol).
@@ -473,7 +511,7 @@ async fn init_reminder_service(
     stores: &Stores,
     actors: &ActorServices,
     wake: Arc<Notify>,
-) {
+) -> InitResult<()> {
     let service = ReminderService::start(
         stores.journal_storage.clone(),
         actors.actor_service.clone(),
@@ -483,9 +521,13 @@ async fn init_reminder_service(
     );
     if let Err(e) = locator.register_reminder_service(service.clone()).await {
         service.shutdown().await;
-        fatal("failed to register the reminder service", e);
+        return Err(ServiceInitError::StoreInitFailed(failure(
+            "registering the reminder service",
+            e,
+        )));
     }
     tracing::trace!("ReminderService started");
+    Ok(())
 }
 
 /// Registers the journaling-related facet factories (kept apart from the core factories to
@@ -548,12 +590,16 @@ async fn init_facet_registry(
     );
 }
 
-async fn init_tuplespace(locator: &Arc<ServiceLocatorImpl>, runtime: &RuntimeConfig) {
+async fn init_tuplespace(
+    locator: &Arc<ServiceLocatorImpl>,
+    runtime: &RuntimeConfig,
+) -> InitResult<()> {
     let factory = plexspaces_tuplespace::create_tuplespace_factory_from_runtime(runtime)
         .await
-        .unwrap_or_else(|e| fatal("failed to create TupleSpace factory", e));
+        .map_err(|e| ServiceInitError::StoreInitFailed(failure("TupleSpace factory", e)))?;
     locator.register_tuplespace_factory(Arc::new(factory)).await;
     tracing::trace!("TupleSpaceFactory registered");
+    Ok(())
 }
 
 /// Registers the elastic pool service: the pool templates of `RuntimeConfig.pools` and the
@@ -563,7 +609,7 @@ async fn init_elastic_pool(
     locator: &Arc<ServiceLocatorImpl>,
     actors: &ActorServices,
     runtime: &RuntimeConfig,
-) {
+) -> InitResult<()> {
     let templates = runtime
         .pools
         .iter()
@@ -572,35 +618,43 @@ async fn init_elastic_pool(
     let quota = plexspaces_elastic_pool::PoolQuota::from_config(runtime.pool_quota.as_ref());
     let registry =
         plexspaces_elastic_pool::PoolRegistry::new(actors.factory.clone(), templates, quota)
-            .unwrap_or_else(|e| fatal("Invalid RuntimeConfig.pools", e));
+            .map_err(|e| ServiceInitError::ConfigInvalid(failure("RuntimeConfig.pools", e)))?;
     locator
         .register_elastic_pool_service(Arc::new(registry))
         .await;
+    Ok(())
 }
 
 /// Registers the secrets provider of `RuntimeConfig.secrets` (behind the allow-list); a node
 /// without the block has none and the SECRETS facet cannot be created.
-async fn init_secrets(locator: &Arc<ServiceLocatorImpl>, runtime: &RuntimeConfig) {
+async fn init_secrets(
+    locator: &Arc<ServiceLocatorImpl>,
+    runtime: &RuntimeConfig,
+) -> InitResult<()> {
     let Some(config) = runtime.secrets.as_ref() else {
-        return;
+        return Ok(());
     };
     let provider = plexspaces_common::secrets::provider_from_config(config)
-        .unwrap_or_else(|e| fatal("Invalid RuntimeConfig.secrets", e));
+        .map_err(|e| ServiceInitError::ConfigInvalid(failure("RuntimeConfig.secrets", e)))?;
     locator.register_secrets_provider(provider).await;
+    Ok(())
 }
 
 /// Registers the outbound HTTP client built from `RuntimeConfig.service_links`.
-async fn init_outbound_http_client(clients: &ClientsManager, runtime: &RuntimeConfig) {
+async fn init_outbound_http_client(
+    clients: &ClientsManager,
+    runtime: &RuntimeConfig,
+) -> InitResult<()> {
     if runtime.service_links.is_empty() {
-        return;
+        return Ok(());
     }
     let client = plexspaces_http_client::ResilientOutboundHttpClient::from_runtime_config(runtime)
-        .unwrap_or_else(|e| {
-            fatal(
-                "Invalid RuntimeConfig.service_links for outbound HTTP client",
+        .map_err(|e| {
+            ServiceInitError::ConfigInvalid(failure(
+                "RuntimeConfig.service_links for the outbound HTTP client",
                 e,
-            )
-        });
+            ))
+        })?;
     if !client.is_empty() {
         clients
             .register_outbound_http_client(Arc::new(client))
@@ -610,6 +664,7 @@ async fn init_outbound_http_client(clients: &ClientsManager, runtime: &RuntimeCo
             "Registered outbound HTTP client from RuntimeConfig.service_links"
         );
     }
+    Ok(())
 }
 
 /// Publishes service links with `publish_to_registry` to the object registry so they can be
@@ -745,25 +800,33 @@ fn build_connection_manager(
 /// resolved (its `metrics` section configures the recorder), so all later `metrics::`
 /// emissions and `MetricsServiceImpl` share one handle.
 ///
-/// # Panics
-/// Terminates the process via `fatal_exit` if a required backing service cannot be created.
+/// The node's histogram upkeep starts with the recorder, unless the application owns the
+/// recorder (`MetricsConfig.external_recorder`).
+///
+/// # Errors
+/// A [`ServiceInitError`] when a required backing service cannot be created; services created
+/// before the failure stay registered, so the locator is not reused after an error.
 pub(crate) async fn initialize_services_impl(
     locator: Arc<ServiceLocatorImpl>,
     release_config: Option<ReleaseSpec>,
-) {
-    let config = resolve_config(release_config);
+) -> InitResult<()> {
+    let mut config = resolve_config(release_config);
     let node_id = config.node.id.clone();
     let prometheus_handle = crate::metrics_service::install_metrics_recorder(
         &config.runtime.metrics.clone().unwrap_or_default(),
-    );
+    )?;
 
-    let shared_db = config.runtime.db.as_ref().unwrap_or_else(|| {
-        fatal_exit("FATAL: RuntimeConfig.db is required for storage-backed service initialization")
-    });
-    run_migrations(shared_db).await;
+    let shared_db = config.runtime.db.as_mut().ok_or_else(|| {
+        ServiceInitError::ConfigInvalid(
+            "RuntimeConfig.db is required for storage-backed service initialization".to_string(),
+        )
+    })?;
+    run_migrations(shared_db).await?;
+    scope_to_schema(shared_db)?;
+    let shared_db = shared_db.clone();
 
-    let stores = init_stores(&locator, &config.runtime, shared_db, &node_id).await;
-    let channel_repository = init_channel_repository(shared_db).await;
+    let stores = init_stores(&locator, &config.runtime, &shared_db, &node_id).await?;
+    let channel_repository = init_channel_repository(&shared_db).await;
     if let Some(repository) = &channel_repository {
         locator
             .register_channel_repository(repository.clone())
@@ -771,9 +834,10 @@ pub(crate) async fn initialize_services_impl(
     }
 
     // Built before the actor registry, which admits the scope of every registering actor.
-    let metrics_service = Arc::new(crate::metrics_service::MetricsServiceImpl::new(
-        prometheus_handle,
-    ));
+    let metrics_service = Arc::new(match &prometheus_handle {
+        Some(handle) => crate::metrics_service::MetricsServiceImpl::new(handle.clone()),
+        None => crate::metrics_service::MetricsServiceImpl::without_recorder(),
+    });
     let actor_registry = init_actor_registry(
         &locator,
         &stores,
@@ -781,7 +845,7 @@ pub(crate) async fn initialize_services_impl(
         metrics_service.clone(),
         config.node.actor_quota.as_ref(),
     )
-    .await;
+    .await?;
     init_node_registry(&locator, &stores, &config.node).await;
     let actors = init_actor_services(
         &locator,
@@ -799,7 +863,7 @@ pub(crate) async fn initialize_services_impl(
     // Registered before the facet registry: the registry facet needs to know whether the node
     // authenticates requests.
     if let Some(security) = config.runtime.security.clone() {
-        init.register_security_config(security).await;
+        init.register_security_config(security).await?;
     }
     let auth_enabled = !locator.is_auth_disabled().await;
     init_facet_registry(
@@ -810,12 +874,12 @@ pub(crate) async fn initialize_services_impl(
         auth_enabled,
     )
     .await;
-    init_tuplespace(&locator, &config.runtime).await;
+    init_tuplespace(&locator, &config.runtime).await?;
 
     init.register_node_config(config.node.clone()).await;
     init.register_runtime_config(config.runtime.clone()).await;
-    init_elastic_pool(&locator, &actors, &config.runtime).await;
-    init_secrets(&locator, &config.runtime).await;
+    init_elastic_pool(&locator, &actors, &config.runtime).await?;
+    init_secrets(&locator, &config.runtime).await?;
     publish_service_links(&stores, &config.runtime, &node_id).await;
     configure_virtual_actor_pool(&locator, &config.runtime).await;
 
@@ -838,15 +902,26 @@ pub(crate) async fn initialize_services_impl(
         locator
             .get_node_registry()
             .await
-            .unwrap_or_else(|| fatal("ClientsManager needs the NodeRegistry", "not registered")),
+            .ok_or_else(|| {
+                ServiceInitError::StoreInitFailed(
+                    "ClientsManager needs the NodeRegistry, which is not registered".to_string(),
+                )
+            })?,
         connection_manager,
     ));
-    init_outbound_http_client(&clients, &config.runtime).await;
+    init_outbound_http_client(&clients, &config.runtime).await?;
     init.register_clients_manager(clients).await;
     // The one metrics service of the node; the gRPC server shares it (and its admitted scopes)
     // instead of building a second one.
     locator.register_metrics_service(metrics_service).await;
-    init_reminder_service(&locator, &stores, &actors, reminder_wake).await;
+    init_reminder_service(&locator, &stores, &actors, reminder_wake).await?;
+    // Started last: a failed step above must not leave a detached task behind.
+    if let Some(handle) = prometheus_handle {
+        locator
+            .register_metrics_upkeep(crate::metrics_service::spawn_upkeep(handle))
+            .await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -926,7 +1001,7 @@ mod tests {
         let locator = Arc::new(ServiceLocatorImpl::new());
 
         let mut runtime = RuntimeConfig::default();
-        init_secrets(&locator, &runtime).await;
+        init_secrets(&locator, &runtime).await.unwrap();
         assert!(locator.get_secrets_provider().await.is_none());
 
         runtime.secrets = Some(SecretsConfig {
@@ -938,7 +1013,7 @@ mod tests {
                 names: vec!["granted".into()],
             }],
         });
-        init_secrets(&locator, &runtime).await;
+        init_secrets(&locator, &runtime).await.unwrap();
         let provider = locator.get_secrets_provider().await.unwrap();
         let ctx = RequestContext::new_without_auth("acme".into(), "ns".into());
         assert_eq!(
@@ -956,21 +1031,66 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "actor_quota.default_max_actors must be positive")]
-    fn a_zero_default_actor_cap_is_fatal_at_startup() {
-        actor_quota_limits(Some(&quota(0, &[])));
+    fn a_zero_default_actor_cap_is_refused_at_startup() {
+        let error = actor_quota_limits(Some(&quota(0, &[]))).unwrap_err();
+        assert!(matches!(error, ServiceInitError::ConfigInvalid(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("actor_quota.default_max_actors must be positive"),
+            "{error}"
+        );
     }
 
     #[test]
-    #[should_panic(expected = "actor_quota.tenant_overrides['t'] must be positive")]
-    fn a_zero_tenant_override_is_fatal_at_startup() {
-        actor_quota_limits(Some(&quota(5, &[("t", 0)])));
+    fn a_zero_tenant_override_is_refused_at_startup() {
+        let error = actor_quota_limits(Some(&quota(5, &[("t", 0)]))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("actor_quota.tenant_overrides['t'] must be positive"),
+            "{error}"
+        );
+    }
+
+    fn db(connection_string: &str, schema: &str) -> SharedDbConfig {
+        SharedDbConfig {
+            connection_string: connection_string.to_string(),
+            schema: schema.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_schema_scopes_the_connection_string_every_store_opens() {
+        let scoped = {
+            let mut config = db("postgres://u:p@h/app", "plexspaces");
+            scope_to_schema(&mut config).unwrap();
+            config.connection_string
+        };
+        assert_eq!(
+            scoped,
+            "postgres://u:p@h/app?options=-c%20search_path%3Dplexspaces"
+        );
+    }
+
+    #[test]
+    fn without_a_schema_the_connection_string_is_untouched() {
+        let mut config = db("sqlite:///tmp/a.db", "");
+        scope_to_schema(&mut config).unwrap();
+        assert_eq!(config.connection_string, "sqlite:///tmp/a.db");
+    }
+
+    #[test]
+    fn a_schema_on_a_sqlite_database_is_refused_at_startup() {
+        let error = scope_to_schema(&mut db("sqlite:///tmp/a.db", "plexspaces")).unwrap_err();
+        assert!(matches!(error, ServiceInitError::ConfigInvalid(_)), "{error}");
     }
 
     #[test]
     fn a_valid_or_absent_actor_quota_does_not_stop_the_node() {
-        actor_quota_limits(Some(&quota(5, &[("t", 9)])));
-        actor_quota_limits(None);
+        actor_quota_limits(Some(&quota(5, &[("t", 9)]))).unwrap();
+        actor_quota_limits(None).unwrap();
     }
 
     #[test]

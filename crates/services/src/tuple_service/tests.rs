@@ -136,7 +136,7 @@ async fn make_test_service() -> TupleSpaceServiceImpl {
         oidc: None,
         ..Default::default()
     })
-    .await;
+    .await.expect("valid security config");
     sl.register_tuplespace_factory(Arc::new(
         plexspaces_tuplespace::TupleSpaceFactory::in_memory(),
     ))
@@ -663,7 +663,7 @@ async fn opening_a_space_for_a_verified_tenant_admits_its_scope_to_the_metrics_s
         disable_auth: true,
         ..Default::default()
     })
-    .await;
+    .await.expect("valid security config");
     sl.register_tuplespace_factory(Arc::new(
         plexspaces_tuplespace::TupleSpaceFactory::in_memory(),
     ))
@@ -711,7 +711,7 @@ mod namespace_auth {
             disable_auth: false,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
         sl.register_tuplespace_factory(Arc::new(
             plexspaces_tuplespace::TupleSpaceFactory::in_memory(),
         ))

@@ -217,6 +217,33 @@ class TaskRouterErrorCode(betterproto.Enum):
     """The request context carries no tenant id"""
 
 
+class ServiceInitErrorCode(betterproto.Enum):
+    """
+    Why service initialization of a node failed. The node returns these instead of exiting the
+     process, so an embedding application decides what to do.
+    """
+
+    SERVICE_INIT_ERROR_UNSPECIFIED = 0
+    SERVICE_INIT_ERROR_CONFIG_INVALID = 1
+    """The release or runtime configuration is invalid or incomplete"""
+
+    SERVICE_INIT_ERROR_DATABASE_UNAVAILABLE = 2
+    """The shared database could not be opened"""
+
+    SERVICE_INIT_ERROR_MIGRATION_FAILED = 3
+    """Applying the database migrations failed"""
+
+    SERVICE_INIT_ERROR_STORE_INIT_FAILED = 4
+    """
+    A storage backend (key-value, tuple space, journal, channel, blob) could not be created
+    """
+
+    SERVICE_INIT_ERROR_METRICS_RECORDER_UNAVAILABLE = 5
+    """
+    The process-wide metrics recorder could not be installed (another recorder owns the process)
+    """
+
+
 @dataclass(eq=False, repr=False)
 class ClientTransportPolicy(betterproto.Message):
     """
@@ -1205,11 +1232,20 @@ class MetricsConfig(betterproto.Message):
      Defaults keep only p50 and p90; a wider set applies to all histograms.
 
      The recorder is process-global and installed once; the first installer's config wins.
+     An application that owns the recorder sets `external_recorder`.
     """
 
     quantiles: List[float] = betterproto.double_field(1)
     """
     Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9].
+    """
+
+    external_recorder: bool = betterproto.bool_field(2)
+    """
+    The application installed the process-wide `metrics` recorder itself. The node installs
+     none and runs no upkeep, so its series flow to the application's recorder, and the
+     built-in Prometheus exposition answers that no recorder is installed. Default false: the
+     node installs the Prometheus recorder.
     """
 
 

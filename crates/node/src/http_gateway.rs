@@ -1496,6 +1496,8 @@ mod tests {
             assert_eq!(get, StatusCode::UNAUTHORIZED);
         }
 
+        // `/dashboard` is a public route only when the dashboard is built.
+        #[cfg(feature = "dashboard")]
         #[tokio::test]
         async fn a_head_request_is_public_where_the_get_is() {
             let router = behind_auth(
@@ -1509,6 +1511,7 @@ mod tests {
             );
         }
 
+        #[cfg(feature = "dashboard")]
         #[tokio::test]
         async fn a_public_route_never_sees_client_supplied_identity_headers() {
             use plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS;

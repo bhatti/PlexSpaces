@@ -58,7 +58,7 @@ flowchart LR
 
 ## Features
 
-`native` (node, tokio, journaling, channel) and `grpc` are on by default. A WASM actor uses `default-features = false` (no node, no tokio); see `examples/rust/apps/calculator/Cargo.toml`.
+`native` (node, tokio, journaling, channel) and `grpc` are on by default. `client` alone (`default-features = false, features = ["client"]`) gives `NodeClient`, `GrpcClientConfig` and `WsThinClient` without linking a node; see [embedding](../../../docs/embedding.md). A WASM actor uses `default-features = false` (no node, no tokio); see `examples/rust/apps/calculator/Cargo.toml`.
 
 ## Rules
 

@@ -41,7 +41,7 @@ pub async fn set_node_security(node: &Node, security: plexspaces_proto::node::v1
     node.set_release_spec(spec).await;
     node.service_locator()
         .register_security_config(security)
-        .await;
+        .await.expect("valid security config");
 }
 
 pub fn grant_all_namespaces<T>(req: &mut Request<T>) {

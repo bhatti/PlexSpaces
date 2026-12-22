@@ -23,7 +23,7 @@
 
 use super::lifecycle::TransitionGuard;
 use super::state::{not_found, AppKey, ApplicationInstance, ApplicationManagerImpl, RestartBudget};
-use crate::{Application, ApplicationError, FailureCause, SpecApplication, WasmApplication};
+use crate::{Application, ApplicationError, FailureCause};
 use plexspaces_actor::object_registrations;
 use plexspaces_common::release_config::positive_duration;
 use plexspaces_common::{advertised_grpc_address, RequestContext, RequestContextExt};

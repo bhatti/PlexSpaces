@@ -271,7 +271,7 @@ async fn the_auth_switch_is_frozen_when_the_node_starts() {
             disable_auth: true,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     assert!(!locator.is_auth_disabled().await);
 }
 

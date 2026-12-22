@@ -25,7 +25,7 @@ fn test_actor_id(name: &str, node_id: &str, namespace: &str) -> ActorId {
 async fn test_actor_ref_remote_uses_service_locator() {
     // Test: Remote ActorRef should use ServiceLocator for gRPC client caching
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     let actor_registry = Arc::new(ActorRegistry::new(
         "test-node".to_string(),
         plexspaces_actor::in_memory_object_registry().await,
@@ -59,7 +59,7 @@ async fn test_actor_ref_remote_uses_service_locator() {
 async fn test_actor_ref_remote_tell_uses_service_locator() {
     // Test: Remote ActorRef.tell() should use ServiceLocator to get gRPC client
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     let object_repo = Arc::new(
         plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
             ":memory:",
@@ -145,7 +145,7 @@ fn unreachable_node_address() -> String {
 async fn test_actor_ref_remote_ask_uses_service_locator() {
     // Test: Remote ActorRef.ask() should use ServiceLocator to get gRPC client
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     let object_repo = Arc::new(
         plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
             ":memory:",
@@ -222,7 +222,7 @@ async fn test_actor_ref_local_unchanged() {
     .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
+    let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await.expect("default service locator");
     let actor_id = test_actor_id("test-actor", "test-node", "test");
     let actor_ref = ActorRef::local(
         actor_id.clone(),

@@ -28,7 +28,7 @@
 //!     .build();
 //! ```
 
-use crate::{Node, NodeId, ReleaseSpec};
+use crate::{Node, NodeError, NodeId, ReleaseSpec};
 use plexspaces_proto::node::v1::NodeConfig;
 
 /// Builder for creating nodes with a fluent API
@@ -45,6 +45,7 @@ pub struct NodeBuilder {
     config: NodeConfig,
     release_spec: Option<ReleaseSpec>,
     disable_auth: bool,
+    skip_migrations: bool,
     clock: std::sync::Arc<dyn plexspaces_common::Clock>,
 }
 
@@ -59,6 +60,7 @@ impl NodeBuilder {
             config,
             release_spec: None,
             disable_auth: false,
+            skip_migrations: false,
             clock: std::sync::Arc::new(plexspaces_common::SystemClock),
         }
     }
@@ -201,6 +203,46 @@ impl NodeBuilder {
         self
     }
 
+    /// Gives the node its own database: a SQLite file path, `sqlite://` URL, or `postgres://`
+    /// URL. Migrations run when the node is built. Keep it apart from the application's own
+    /// database, or on PostgreSQL in its own schema (see
+    /// [`with_embedded_db_schema`](Self::with_embedded_db_schema)).
+    pub fn with_embedded_db(self, connection_string: impl Into<String>) -> Self {
+        self.with_shared_db_connection_string(connection_string)
+    }
+
+    /// The PostgreSQL schema that holds PlexSpaces' tables and migration record, so an
+    /// application can share one database with the node without its own migrations colliding.
+    /// PostgreSQL only: a SQLite database with a schema fails the build.
+    pub fn with_embedded_db_schema(mut self, schema: impl Into<String>) -> Self {
+        let mut release_spec = self.release_spec.take().unwrap_or_default();
+        let runtime = release_spec.runtime.get_or_insert_with(Default::default);
+        runtime.db.get_or_insert_with(Default::default).schema = schema.into();
+        self.release_spec = Some(release_spec);
+        self
+    }
+
+    /// Skips the migrations at build time, for an application that ran them in its own deploy
+    /// step with [`run_migrations`](crate::run_migrations) or
+    /// [`run_migrations_in_schema`](crate::run_migrations_in_schema).
+    pub fn without_auto_migrate(mut self) -> Self {
+        self.skip_migrations = true;
+        self
+    }
+
+    /// The application installs the process-wide `metrics` recorder itself: the node installs
+    /// none and its series flow to the application's recorder.
+    pub fn with_external_metrics_recorder(mut self) -> Self {
+        let mut release_spec = self.release_spec.take().unwrap_or_default();
+        let runtime = release_spec.runtime.get_or_insert_with(Default::default);
+        runtime
+            .metrics
+            .get_or_insert_with(Default::default)
+            .external_recorder = true;
+        self.release_spec = Some(release_spec);
+        self
+    }
+
     /// Configure node to use Redis backends (common production setup)
     ///
     /// Sets metadata indicating that Redis should be used for channel and TupleSpace.
@@ -301,9 +343,55 @@ impl NodeBuilder {
     ///
     /// ## Release Config
     /// If release_spec is provided, it will be set on the node and used during initialization.
-    /// Otherwise, defaults will be used.
+    /// Otherwise a release file is looked up (`PLEXSPACES_RELEASE_CONFIG_PATH`, else
+    /// `release.yaml` in the working directory) and, failing that, defaults are used.
+    ///
+    /// # Panics
+    /// When a required service cannot be created. Applications embedding a node use
+    /// [`try_build`](Self::try_build), which reports that as an error instead.
     pub async fn build(self) -> Node {
+        self.build_node(true)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to build the node: {e}"))
+    }
+
+    /// Builds the node for an application that embeds it: nothing is read from the working
+    /// directory or the environment, and a failure is an error, never an exit of the process.
+    ///
+    /// The release comes only from [`with_release_spec`](Self::with_release_spec) and the
+    /// builder's own options, and it must name a database
+    /// ([`with_embedded_db`](Self::with_embedded_db) or
+    /// [`with_in_memory_backends`](Self::with_in_memory_backends)): a node never picks a
+    /// database file in the home directory on an application's behalf.
+    ///
+    /// # Errors
+    /// [`NodeError::ConfigError`] when no database is configured, or a
+    /// [`NodeError::ServiceInit`] when a required service cannot be created.
+    pub async fn try_build(self) -> Result<Node, NodeError> {
+        let has_db = self
+            .release_spec
+            .as_ref()
+            .and_then(|spec| spec.runtime.as_ref())
+            .is_some_and(|runtime| {
+                runtime
+                    .db
+                    .as_ref()
+                    .is_some_and(|db| !db.connection_string.is_empty())
+            });
+        if !has_db {
+            return Err(NodeError::ConfigError(
+                "an embedded node needs a database: call with_embedded_db or with_in_memory_backends"
+                    .to_string(),
+            ));
+        }
+        self.build_node(false).await
+    }
+
+    /// The one build path. `discover_release` lets a node without an explicit release look one
+    /// up from the environment and the working directory; test builds never do.
+    async fn build_node(self, discover_release: bool) -> Result<Node, NodeError> {
         let disable_auth = self.disable_auth;
+        let skip_migrations = self.skip_migrations;
         let node = Node::new_with_clock(self.node_id, self.config, self.clock);
 
         // Set release_spec if provided explicitly.
@@ -314,21 +402,13 @@ impl NodeBuilder {
         // A builder that turned authentication off puts that into the spec's runtime config:
         // the security settings live there, and `Node::start()` registers the spec's runtime
         // config again, which would otherwise replace them.
-        let with_auth_choice = |mut spec: plexspaces_proto::node::v1::ReleaseSpec| {
-            if disable_auth {
-                let security = spec
-                    .runtime
-                    .get_or_insert_with(Default::default)
-                    .security
-                    .get_or_insert_with(Default::default);
-                security.disable_auth = true;
-                security.oidc = None;
-            }
-            spec
-        };
+        //
+        // `without_auto_migrate` is kept apart from the database setting so it holds whatever
+        // order the builder methods were called in.
+        let with_auth_choice = |spec| apply_builder_choices(spec, disable_auth, skip_migrations);
         if let Some(release_spec) = self.release_spec {
             node.set_release_spec(with_auth_choice(release_spec)).await;
-        } else if !cfg!(test) {
+        } else if discover_release && !cfg!(test) {
             if let Ok(release_spec) = node.load_release_config().await {
                 node.set_release_spec(with_auth_choice(release_spec)).await;
             }
@@ -337,9 +417,7 @@ impl NodeBuilder {
         }
 
         // Initialize all services immediately
-        node.initialize_services()
-            .await
-            .expect("Failed to initialize services in NodeBuilder::build()");
+        node.initialize_services().await?;
 
         // Register security config after services are initialized
         if disable_auth {
@@ -352,7 +430,7 @@ impl NodeBuilder {
                 .unwrap_or_default();
             security.disable_auth = true;
             security.oidc = None;
-            sl.register_security_config(security).await;
+            sl.register_security_config(security).await?;
         }
 
         // Remote monitor/link RPCs need a non-empty dialable base on this node's registry
@@ -374,7 +452,12 @@ impl NodeBuilder {
                 .service_locator()
                 .get_clients_manager()
                 .await
-                .expect("gRPC transport needs the services created by initialize_services");
+                .ok_or_else(|| {
+                    NodeError::ConfigError(
+                        "gRPC transport needs the services created by initialize_services"
+                            .to_string(),
+                    )
+                })?;
             let (grpc_actor, grpc_node) = clients.grpc_transport_clients();
             clients
                 .register_actor_transport_client(
@@ -389,7 +472,7 @@ impl NodeBuilder {
                 .await;
         }
 
-        node
+        Ok(node)
     }
 
     /// Build the node, then start the full runtime in a background task.
@@ -397,8 +480,25 @@ impl NodeBuilder {
     /// Embedded examples often need the same startup path as the server:
     /// release config loading, unified migrations, service initialization,
     /// and the running node runtime. This helper provides that with one call.
+    ///
+    /// # Panics
+    /// As [`build`](Self::build); embedding applications use
+    /// [`try_build_started`](Self::try_build_started).
     pub async fn build_started(self) -> std::sync::Arc<Node> {
-        let node = std::sync::Arc::new(self.build().await);
+        Self::start_in_background(std::sync::Arc::new(self.build().await))
+    }
+
+    /// [`try_build`](Self::try_build), then the full runtime in a background task.
+    ///
+    /// # Errors
+    /// See [`try_build`](Self::try_build).
+    pub async fn try_build_started(self) -> Result<std::sync::Arc<Node>, NodeError> {
+        Ok(Self::start_in_background(std::sync::Arc::new(
+            self.try_build().await?,
+        )))
+    }
+
+    fn start_in_background(node: std::sync::Arc<Node>) -> std::sync::Arc<Node> {
         let node_for_start = node.clone();
         tokio::spawn(async move {
             if let Err(error) = node_for_start.start().await {
@@ -407,6 +507,29 @@ impl NodeBuilder {
         });
         node
     }
+}
+
+/// The choices made on the builder itself, applied to the spec the node starts with.
+fn apply_builder_choices(
+    mut spec: ReleaseSpec,
+    disable_auth: bool,
+    skip_migrations: bool,
+) -> ReleaseSpec {
+    if skip_migrations {
+        if let Some(db) = spec.runtime.as_mut().and_then(|r| r.db.as_mut()) {
+            db.auto_migrate = false;
+        }
+    }
+    if disable_auth {
+        let security = spec
+            .runtime
+            .get_or_insert_with(Default::default)
+            .security
+            .get_or_insert_with(Default::default);
+        security.disable_auth = true;
+        security.oidc = None;
+    }
+    spec
 }
 
 fn normalize_shared_db_connection_string(connection_string: String) -> String {
@@ -675,5 +798,77 @@ mod tests {
             metadata.get("backend.journaling"),
             Some(&"sqlite".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn try_build_without_a_database_is_a_config_error_not_a_panic() {
+        let err = NodeBuilder::new(NodeId::new("no-db"))
+            .try_build()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, NodeError::ConfigError(m) if m.contains("needs a database")));
+    }
+
+    #[tokio::test]
+    async fn try_build_with_an_unreachable_database_returns_the_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory nested under a regular file cannot be created, so the store cannot open.
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let url = format!("sqlite:{}/sub/pxs.db", blocker.display());
+        let err = NodeBuilder::new(NodeId::new("bad-db"))
+            .with_embedded_db(url)
+            .with_external_metrics_recorder()
+            .try_build()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, NodeError::ServiceInit(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn try_build_ignores_a_release_file_in_the_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("release.yaml"), "name: [unterminated").unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let built = NodeBuilder::new(NodeId::new("cwd"))
+            .with_in_memory_backends()
+            .with_external_metrics_recorder()
+            .try_build()
+            .await;
+        std::env::set_current_dir(previous).unwrap();
+        assert!(built.is_ok(), "{:?}", built.err());
+    }
+
+    #[test]
+    fn without_auto_migrate_holds_in_either_call_order() {
+        for skip_first in [true, false] {
+            let builder = NodeBuilder::new(NodeId::new("n"));
+            let builder = if skip_first {
+                builder.without_auto_migrate().with_embedded_db("/tmp/x.db")
+            } else {
+                builder.with_embedded_db("/tmp/x.db").without_auto_migrate()
+            };
+            let spec = apply_builder_choices(
+                builder.release_spec.expect("db set"),
+                builder.disable_auth,
+                builder.skip_migrations,
+            );
+            assert!(!spec.runtime.unwrap().db.unwrap().auto_migrate, "{skip_first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_schema_or_recorder_setting_alone_is_not_a_database() {
+        for builder in [
+            NodeBuilder::new(NodeId::new("s")).with_embedded_db_schema("px"),
+            NodeBuilder::new(NodeId::new("m")).with_external_metrics_recorder(),
+        ] {
+            let err = builder.try_build().await.map(|_| ()).unwrap_err();
+            assert!(matches!(err, NodeError::ConfigError(m) if m.contains("needs a database")));
+        }
     }
 }

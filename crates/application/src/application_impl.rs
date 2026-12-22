@@ -957,7 +957,7 @@ mod tests {
             use plexspaces_node::create_default_service_locator;
             let id_str = id.into();
             let service_locator =
-                create_default_service_locator(Some(id_str.clone()), release).await;
+                create_default_service_locator(Some(id_str.clone()), release).await.expect("default service locator");
 
             // Register ActorFactory for tests (required by
             // SpecApplication::initialize_supervisor_tree)

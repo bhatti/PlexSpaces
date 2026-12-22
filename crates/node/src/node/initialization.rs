@@ -53,7 +53,7 @@ impl Node {
                 release.node = Some(proto_node_config.clone());
                 release
             }))
-            .await;
+            .await?;
 
         // The manager is built before the metrics service exists, so it is handed the service
         // as soon as initialization has created it: every registration after this admits its scope.
@@ -72,6 +72,7 @@ impl Node {
         // The locator already owns the node's ChannelService and the EventBus over it.
         // Registered here so deploy_application works after build() (e.g. in tests); start()
         // finds it already registered.
+        #[cfg(feature = "wasm")]
         self.ensure_wasm_runtime().await?;
 
         // Update metrics with node_id and cluster_name from config
@@ -149,6 +150,7 @@ impl Node {
     /// The node's WASM runtime, created on first use and registered with the locator as its
     /// module-management trait. The node owns the concrete runtime; guests are instantiated
     /// through it, never through the trait.
+    #[cfg(feature = "wasm")]
     pub async fn ensure_wasm_runtime(
         &self,
     ) -> Result<Arc<plexspaces_wasm_runtime::WasmRuntime>, NodeError> {

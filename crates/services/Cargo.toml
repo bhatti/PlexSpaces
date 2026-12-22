@@ -18,8 +18,8 @@ plexspaces-channel = { workspace = true, features = ["sqlite-backend", "mailbox"
 plexspaces-common = { path = "../common" }
 plexspaces-keyvalue = { workspace = true, features = ["sql-backend"] }
 plexspaces-facet = { workspace = true }
-plexspaces-application = { path = "../application" }
-plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"] }
+plexspaces-application = { path = "../application", default-features = false }
+plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"], optional = true }
 plexspaces-actor = { workspace = true }
 plexspaces-blob = { path = "../blob" }
 plexspaces-journaling = { workspace = true, features = ["sqlite-backend"] }
@@ -80,7 +80,6 @@ toml = { workspace = true }  # persisted app-config.toml is serialized, never ha
 rand = "0.8"
 
 # System calls for forceful exit
-libc = "0.2"
 
 # Certificate generation for mTLS (moved to common crate)
 # rcgen is now in common crate
@@ -106,7 +105,9 @@ prost-types = { workspace = true }
 ulid = { workspace = true }
 
 [features]
-default = ["sqlite-backend"]
+default = ["sqlite-backend", "wasm"]
+# Guest (WASM) application hosting; off for native-only embedders so wasmtime is not linked.
+wasm = ["dep:plexspaces-wasm-runtime", "plexspaces-application/wasm"]
 sqlite-backend = []
 firecracker = ["plexspaces-firecracker"]
 postgres-backend = []

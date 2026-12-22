@@ -60,6 +60,7 @@ let kv = locator.get_keyvalue_store().await;
 | Feature | Effect |
 |---|---|
 | `sqlite-backend` (default) | SQLite for services that persist |
+| `wasm` (default) | Deploys WASM modules (`plexspaces-wasm-runtime`); off, `Deploy` with a module answers `failed_precondition` |
 | `postgres-backend`, `redis-backend`, `ddb-backend`, `kafka-backend` | Matching backends, forwarded to the crates that implement them |
 | `firecracker` | Compiles `firecracker_service` and the `plexspaces-firecracker` dependency |
 | `test-support` | In-memory actor registry for the `node_runner` test binary |

@@ -78,9 +78,14 @@ pub async fn start(node_id: &str, listen_addr: &str, release_config: Option<&str
     // the process without a shutdown).
     let mut stop_signals = StopSignals::install().context("Cannot listen for SIGTERM/SIGINT")?;
 
-    // build() returns the Node directly: a fatal configuration error ends the process inside it
-    // (`fatal_exit` writes the reason to stderr and exits 1), so there is nothing to handle here.
-    let node = Arc::new(builder.build().await);
+    // A service that cannot start (an unreachable database, a failed migration) ends the
+    // command with that reason; the release carries the database, so nothing is discovered here.
+    let node = Arc::new(
+        builder
+            .try_build()
+            .await
+            .context("The node could not initialize its services")?,
+    );
     // The bounds come from the node, which normalizes the release config the same way for its
     // shutdown, so the process never gives up on the node earlier than the node does.
     let shutdown_bound = node.configured_shutdown_timeout().await;

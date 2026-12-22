@@ -150,7 +150,7 @@ async fn create_test_registry_with_actors(
         Arc::new(plexspaces_actor::NoMetricScopes),
     ));
     use plexspaces_node::create_default_service_locator;
-    let service_locator = create_default_service_locator(Some(node_id.to_string()), None).await;
+    let service_locator = create_default_service_locator(Some(node_id.to_string()), None).await.expect("default service locator");
     service_locator
         .register_actor_registry(actor_registry.clone())
         .await;

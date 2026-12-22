@@ -133,8 +133,12 @@ type SharedDbConfig struct {
 	// Migration paths (default: auto-discover from crates/*/migrations)
 	// Paths are relative to workspace root or absolute
 	MigrationPaths []string `protobuf:"bytes,4,rep,name=migration_paths,json=migrationPaths,proto3" json:"migration_paths,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// PostgreSQL schema that holds PlexSpaces' tables and its `_sqlx_migrations` record. Set it
+	// when PlexSpaces shares a database with an application, so their migrations stay apart.
+	// Empty means the connection's default schema. Ignored for SQLite.
+	Schema        string `protobuf:"bytes,5,opt,name=schema,proto3" json:"schema,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SharedDbConfig) Reset() {
@@ -193,6 +197,13 @@ func (x *SharedDbConfig) GetMigrationPaths() []string {
 		return x.MigrationPaths
 	}
 	return nil
+}
+
+func (x *SharedDbConfig) GetSchema() string {
+	if x != nil {
+		return x.Schema
+	}
+	return ""
 }
 
 // Redis backend configuration
@@ -661,13 +672,14 @@ var File_plexspaces_v1_storage_storage_config_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_storage_storage_config_proto_rawDesc = "" +
 	"\n" +
-	"*plexspaces/v1/storage/storage_config.proto\x12\x15plexspaces.storage.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\"\xb2\x01\n" +
+	"*plexspaces/v1/storage/storage_config.proto\x12\x15plexspaces.storage.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\"\xd3\x01\n" +
 	"\x0eSharedDbConfig\x127\n" +
 	"\x11connection_string\x18\x01 \x01(\tB\n" +
 	"\xe0A\x02\xbaH\x04r\x02\x10\x01R\x10connectionString\x12\x1b\n" +
 	"\tpool_size\x18\x02 \x01(\rR\bpoolSize\x12!\n" +
 	"\fauto_migrate\x18\x03 \x01(\bR\vautoMigrate\x12'\n" +
-	"\x0fmigration_paths\x18\x04 \x03(\tR\x0emigrationPaths\"\xd5\x01\n" +
+	"\x0fmigration_paths\x18\x04 \x03(\tR\x0emigrationPaths\x12\x1f\n" +
+	"\x06schema\x18\x05 \x01(\tB\a\xbaH\x04r\x02\x18?R\x06schema\"\xd5\x01\n" +
 	"\x12RedisBackendConfig\x12\x1c\n" +
 	"\x03url\x18\x01 \x01(\tB\n" +
 	"\xe0A\x02\xbaH\x04r\x02\x10\x01R\x03url\x12\x1b\n" +

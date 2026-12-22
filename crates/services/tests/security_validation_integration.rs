@@ -115,7 +115,7 @@ async fn test_security_config_validation_mtls_auto_generate() {
     };
 
     let service_locator = ServiceLocatorImpl::new();
-    service_locator.register_security_config(config).await;
+    service_locator.register_security_config(config).await.expect("valid security config");
 
     assert!(std::path::Path::new(&format!("{}/ca.crt", cert_dir)).exists());
     assert!(std::path::Path::new(&format!("{}/server.crt", cert_dir)).exists());
@@ -171,5 +171,5 @@ async fn test_security_config_validation_jwt_key_file_without_secret() {
     // Registration of an invalid config would end the process, so prove it valid first.
     validate_security_config(&config).await.unwrap();
     let service_locator = ServiceLocatorImpl::new();
-    service_locator.register_security_config(config).await;
+    service_locator.register_security_config(config).await.expect("valid security config");
 }

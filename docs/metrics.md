@@ -11,8 +11,9 @@ Code: `crates/services/src/metrics_service` (recorder, exposition, visibility), 
 3. [Who sees which series](#who-sees-which-series)
 4. [Recording your own metrics](#recording-your-own-metrics)
 5. [Dashboard](#dashboard)
-6. [Metric families](#metric-families)
-7. [Conventions](#conventions)
+6. [Embedding: who owns the recorder](#embedding-who-owns-the-recorder)
+7. [Metric families](#metric-families)
+8. [Conventions](#conventions)
 
 Related: [services](services.md), [security](security.md), [actor system](actor-system.md), [message routing](message-routing.md), [websocket](websocket.md).
 
@@ -117,6 +118,20 @@ To read metrics in code, take an `Arc<dyn MetricsServiceAccess>` in your constru
 The dashboard is served by the node itself (feature `dashboard`): pages at `/` and `/dashboard`, `/dashboard/metrics`, `/dashboard/node/{node_id}`, `/dashboard/application/{name}`, plus JSON under `/api/v1/dashboard/*` (`summary`, `nodes`, `actors`, `applications`, `dependencies`, `metrics-table`, `local-recorder-summary`, ...). All dashboard routes need authentication when it is on. Metric views follow the visibility rules above. The full route list is in `crates/dashboard/src/dashboard_handlers.rs`; the gRPC form is `DashboardService` ([services](services.md)).
 
 Host CPU, memory, disk and network figures are described under [Host system metrics](#host-system-metrics).
+
+---
+
+## Embedding: who owns the recorder
+
+The `metrics` facade has one recorder per process. By default the node installs a Prometheus recorder, serves it at `/metrics`, and runs a 1-second upkeep task that drains the recorder's histogram buffers. Without that drain memory grows with traffic until someone scrapes, so the upkeep runs whether or not anything scrapes. It stops when the node shuts down.
+
+An application that installs its own recorder (OpenTelemetry, StatsD, ...) before building the node sets `runtime.metrics.external_recorder: true` or calls `NodeBuilder::with_external_metrics_recorder()`. Then:
+
+- the node installs no recorder and starts no upkeep; every `plexspaces_*` series goes to your recorder;
+- `/metrics` answers 404 and the gRPC `ExportPrometheus` answers `FAILED_PRECONDITION`, because the node has nothing to render;
+- without the flag, a recorder that already exists makes `try_build()` return `ServiceInitError::MetricsRecorderUnavailable` (no panic).
+
+Tests: `crates/services/tests/metrics_recorder_ownership.rs`, `sdks/rust/plexspaces-sdk/tests/embedded_metrics_recorder.rs`.
 
 ---
 

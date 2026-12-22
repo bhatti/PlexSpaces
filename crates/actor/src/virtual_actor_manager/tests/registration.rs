@@ -111,7 +111,7 @@ async fn test_register_virtual_actor_type_with_config() {
     let actor_type = "configured-type".to_string();
     let namespace = "namespace".to_string();
     let config = Some(plexspaces_proto::v1::actor::ActorConfig {
-        max_mailbox_size: 1000,
+        mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 1000, ..Default::default() }),
         ..Default::default()
     });
 
@@ -280,7 +280,7 @@ async fn test_register_virtual_actor_with_config() {
     let actor_id = test_actor_id("configured-actor");
     let facet = create_test_virtual_actor_facet();
     let config = Some(plexspaces_proto::v1::actor::ActorConfig {
-        max_mailbox_size: 500,
+        mailbox: Some(plexspaces_proto::mailbox::v1::MailboxConfig { capacity: 500, ..Default::default() }),
         ..Default::default()
     });
 

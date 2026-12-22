@@ -1331,8 +1331,7 @@ func (x *Actor) GetName() string {
 // StatelessWorkerConfig (worker pools) or DataParallelConfig (CRDT-based sharding).
 type ActorConfig struct {
 	state               protoimpl.MessageState          `protogen:"open.v1"`
-	MailboxTimeout      *durationpb.Duration            `protobuf:"bytes,1,opt,name=mailbox_timeout,json=mailboxTimeout,proto3" json:"mailbox_timeout,omitempty"`    // Max 1 hour timeout
-	MaxMailboxSize      uint32                          `protobuf:"varint,2,opt,name=max_mailbox_size,json=maxMailboxSize,proto3" json:"max_mailbox_size,omitempty"` // 1 to 1M messages
+	MailboxTimeout      *durationpb.Duration            `protobuf:"bytes,1,opt,name=mailbox_timeout,json=mailboxTimeout,proto3" json:"mailbox_timeout,omitempty"` // Max 1 hour timeout
 	EnablePersistence   bool                            `protobuf:"varint,3,opt,name=enable_persistence,json=enablePersistence,proto3" json:"enable_persistence,omitempty"`
 	CheckpointInterval  *durationpb.Duration            `protobuf:"bytes,4,opt,name=checkpoint_interval,json=checkpointInterval,proto3" json:"checkpoint_interval,omitempty"` // 1 second to 24 hours
 	RestartPolicy       *common.RetryPolicy             `protobuf:"bytes,5,opt,name=restart_policy,json=restartPolicy,proto3" json:"restart_policy,omitempty"`
@@ -1352,7 +1351,7 @@ type ActorConfig struct {
 	ActorGroups []string `protobuf:"bytes,17,rep,name=actor_groups,json=actorGroups,proto3" json:"actor_groups,omitempty"`
 	// Per-actor mailbox settings. Unset: an in-memory FIFO mailbox with NO idempotency store
 	// (the default is the cheapest mailbox; dedup is opt-in via `mailbox.idempotency`).
-	// `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
+	// Capacity, ordering and backpressure are all set here; a zero `capacity` means the default.
 	// Fields 8-10 are intentionally unused and must not be reused.
 	Mailbox *mailbox.MailboxConfig `protobuf:"bytes,18,opt,name=mailbox,proto3" json:"mailbox,omitempty"`
 	// Schema version of the `properties` map, with the same rules as `actor_state_schema_version`:
@@ -1397,13 +1396,6 @@ func (x *ActorConfig) GetMailboxTimeout() *durationpb.Duration {
 		return x.MailboxTimeout
 	}
 	return nil
-}
-
-func (x *ActorConfig) GetMaxMailboxSize() uint32 {
-	if x != nil {
-		return x.MaxMailboxSize
-	}
-	return 0
 }
 
 func (x *ActorConfig) GetEnablePersistence() bool {
@@ -7860,11 +7852,9 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\tnamespace\x18\x0e \x01(\tR\tnamespace\x12;\n" +
 	"\x04name\x18\x0f \x01(\tB'\xbaH$r\"\x10\x01\x18\x80\x012\x1b^[a-zA-Z0-9][a-zA-Z0-9_-]*$R\x04name:<\x92A9\n" +
 	"7*\x05Actor2\x16Durable actor instance\xd2\x01\bactor_id\xd2\x01\n" +
-	"actor_type\"\xa5\n" +
-	"\n" +
+	"actor_type\"\xee\t\n" +
 	"\vActorConfig\x12O\n" +
-	"\x0fmailbox_timeout\x18\x01 \x01(\v2\x19.google.protobuf.DurationB\v\xbaH\b\xaa\x01\x05\"\x03\b\x90\x1cR\x0emailboxTimeout\x125\n" +
-	"\x10max_mailbox_size\x18\x02 \x01(\rB\v\xbaH\b*\x06\x18\xc0\x84=(\x01R\x0emaxMailboxSize\x12-\n" +
+	"\x0fmailbox_timeout\x18\x01 \x01(\v2\x19.google.protobuf.DurationB\v\xbaH\b\xaa\x01\x05\"\x03\b\x90\x1cR\x0emailboxTimeout\x12-\n" +
 	"\x12enable_persistence\x18\x03 \x01(\bR\x11enablePersistence\x12\\\n" +
 	"\x13checkpoint_interval\x18\x04 \x01(\v2\x19.google.protobuf.DurationB\x10\xbaH\r\xaa\x01\n" +
 	"\"\x04\b\x80\xa3\x052\x02\b\x01R\x12checkpointInterval\x12H\n" +

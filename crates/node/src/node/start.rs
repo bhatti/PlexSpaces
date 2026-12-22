@@ -206,11 +206,18 @@ impl Node {
         self.log_initialization_complete(&server, startup.addr, &shared, mtls_outbound);
 
         if let Some(wasm_apps_dir_str) = self.wasm_apps_directory().await {
+            #[cfg(feature = "wasm")]
             self.spawn_wasm_apps_auto_deploy(
                 wasm_apps_dir_str,
                 shared.node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>,
             )
             .await?;
+            #[cfg(not(feature = "wasm"))]
+            tracing::warn!(
+                wasm_apps_directory = %wasm_apps_dir_str,
+                "wasm_apps_directory is configured but this node is built without the `wasm` \
+                 feature; no applications are deployed from it"
+            );
         }
 
         // Every request of the single-port server, gRPC and HTTP, is counted for the shutdown
@@ -441,7 +448,7 @@ impl Node {
         self.load_release_config_if_unset().await;
         self.warn_on_risky_shutdown_limits().await;
         // The security config must be final before the authentication snapshot is taken from it.
-        self.register_runtime_and_security_config().await;
+        self.register_runtime_and_security_config().await?;
         self.bootstrap_node_auth().await
     }
 

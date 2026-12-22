@@ -42,7 +42,7 @@ async fn service_with_auth(enabled: bool) -> KeyValueServiceImpl {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let store = SqlKVStore::new_sqlite("sqlite::memory:").await.unwrap();
     locator.register_keyvalue_store(Arc::new(store)).await;
     KeyValueServiceImpl::new(locator)
@@ -362,7 +362,7 @@ async fn missing_store_is_unavailable() {
             oidc: None,
             ..Default::default()
         })
-        .await;
+        .await.expect("valid security config");
     let error = KeyValueServiceImpl::new(locator)
         .get(as_tenant(
             GetRequest {

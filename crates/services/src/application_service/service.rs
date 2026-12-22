@@ -47,11 +47,13 @@ pub struct ApplicationServiceImpl {
     pub(super) metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
     /// The journal and reminder wake handed to the guests of the WASM applications this
     /// service deploys (empty until [`Self::with_durability`]).
+    #[cfg(feature = "wasm")]
     pub(super) durability: plexspaces_application::GuestDurability,
     /// The runtime that compiles and instantiates the guests this service deploys (none until
     /// [`Self::with_wasm_runtime`]; a WASM deploy then fails as not ready). It is the concrete
     /// type, not the locator's module-management trait: instantiation needs the module,
     /// config and instance types.
+    #[cfg(feature = "wasm")]
     pub(super) wasm_runtime: Option<Arc<plexspaces_wasm_runtime::WasmRuntime>>,
     /// The node's concrete application manager. The locator holds only the introspection
     /// trait; deploy, start and stop need `register` and friends, so the node hands the
@@ -75,7 +77,9 @@ impl ApplicationServiceImpl {
             metric_scopes: Arc::new(BoundedScopes::new(ScopeLabels::new)),
             shutdown_grace,
             metric_admission,
+            #[cfg(feature = "wasm")]
             durability: plexspaces_application::GuestDurability::default(),
+            #[cfg(feature = "wasm")]
             wasm_runtime: None,
             application_manager: None,
         }
@@ -83,6 +87,7 @@ impl ApplicationServiceImpl {
 
     /// Hands the node's WASM runtime to the service. The node calls it once; without it a WASM
     /// deploy is refused.
+    #[cfg(feature = "wasm")]
     pub fn with_wasm_runtime(mut self, runtime: Arc<plexspaces_wasm_runtime::WasmRuntime>) -> Self {
         self.wasm_runtime = Some(runtime);
         self
@@ -101,6 +106,7 @@ impl ApplicationServiceImpl {
     /// Hands the node's journal storage and reminder wake handle to the guests of the
     /// applications this service deploys. The node calls it once; a service without it deploys
     /// guests that have no durable journal.
+    #[cfg(feature = "wasm")]
     pub fn with_durability(mut self, durability: plexspaces_application::GuestDurability) -> Self {
         self.durability = durability;
         self
@@ -116,6 +122,7 @@ impl ApplicationServiceImpl {
     }
 
     /// The WASM runtime this service deploys into.
+    #[cfg(feature = "wasm")]
     pub(super) fn get_wasm_runtime(
         &self,
     ) -> Result<Arc<plexspaces_wasm_runtime::WasmRuntime>, Status> {

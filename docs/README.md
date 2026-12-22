@@ -15,6 +15,7 @@ flowchart LR
 | Understand the words (actor, facet, tenant...) | [concepts.md](concepts.md) |
 | Understand how actors work | [actor-system.md](actor-system.md) |
 | Run a node and my first actor | [getting-started.md](getting-started.md), [quick-start-server.md](quick-start-server.md) |
+| Embed a node in my own Rust service, or only talk to one | [embedding.md](embedding.md) |
 | Write an actor in Rust | [sdk.md](sdk.md), [agents/write-a-genserver.md](agents/write-a-genserver.md) |
 | Write an actor in Go, Python or TypeScript | [polyglot.md](polyglot.md), [agents/](agents/README.md) |
 | Deploy an app | [wasm-deployment.md](wasm-deployment.md), [agents/deploy-an-app.md](agents/deploy-an-app.md) |

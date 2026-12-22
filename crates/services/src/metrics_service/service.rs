@@ -42,6 +42,8 @@ use super::user_series::{user_metric, UserSeries};
 #[derive(Clone)]
 pub struct MetricsServiceImpl {
     pub(super) prometheus_handle: PrometheusHandle,
+    /// False when the application owns the recorder; the handle then renders nothing.
+    recorder_installed: bool,
     /// Series created through `RecordMetric`, capped globally and per tenant.
     user_series: Arc<Mutex<UserSeries>>,
     /// `(tenant_id, namespace)` label values of the typed `Record*` RPCs: the namespace is
@@ -54,8 +56,21 @@ impl MetricsServiceImpl {
     pub fn new(prometheus_handle: PrometheusHandle) -> Self {
         Self {
             prometheus_handle,
+            recorder_installed: true,
             user_series: Arc::new(Mutex::new(UserSeries::default())),
             scopes: Arc::new(BoundedScopes::new(ScopeLabels::new)),
+        }
+    }
+
+    /// A service for a node whose application owns the recorder: it renders nothing, and the
+    /// exposition endpoints say that no built-in recorder is installed.
+    pub fn without_recorder() -> Self {
+        let detached = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle();
+        Self {
+            recorder_installed: false,
+            ..Self::new(detached)
         }
     }
 
@@ -173,7 +188,14 @@ impl plexspaces_actor::MetricsServiceAccess for MetricsServiceImpl {
     async fn export_prometheus_text(&self) -> String {
         self.prometheus_handle.render()
     }
+
+    fn has_builtin_recorder(&self) -> bool {
+        self.recorder_installed
+    }
 }
+
+/// What the exposition endpoints answer when the application owns the metrics recorder.
+pub const NO_BUILTIN_RECORDER: &str = "no built-in metrics recorder is installed";
 
 /// Largest counter increment one call may carry: 2^53, the largest integer an `f64` holds
 /// exactly. A larger one (or `u64::MAX` from a saturating cast of `1e300`) would push the
@@ -202,6 +224,9 @@ impl MetricsService for MetricsServiceImpl {
         &self,
         _request: Request<ExportPrometheusRequest>,
     ) -> Result<Response<ExportPrometheusResponse>, Status> {
+        if !self.recorder_installed {
+            return Err(Status::failed_precondition(NO_BUILTIN_RECORDER));
+        }
         let content = self.prometheus_handle.render();
         Ok(Response::new(ExportPrometheusResponse {
             request_id: ulid::Ulid::new().to_string(),

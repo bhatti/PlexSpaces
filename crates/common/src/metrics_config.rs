@@ -43,17 +43,24 @@ pub fn validate_metrics_quantiles(quantiles: &[f64]) -> Result<(), String> {
     Ok(())
 }
 
-/// Converts configured histogram quantiles; empty means "use the recorder defaults".
+/// Converts the configured metrics settings; no quantiles and no external recorder means "use
+/// the defaults".
 ///
 /// # Errors
 ///
 /// See [`validate_metrics_quantiles`].
-pub fn convert_metrics_quantiles(quantiles: Vec<f64>) -> Result<Option<MetricsConfig>, String> {
-    if quantiles.is_empty() {
+pub fn convert_metrics_config(
+    quantiles: Vec<f64>,
+    external_recorder: bool,
+) -> Result<Option<MetricsConfig>, String> {
+    if quantiles.is_empty() && !external_recorder {
         return Ok(None);
     }
     validate_metrics_quantiles(&quantiles)?;
-    Ok(Some(MetricsConfig { quantiles }))
+    Ok(Some(MetricsConfig {
+        quantiles,
+        external_recorder,
+    }))
 }
 
 #[cfg(test)]
@@ -62,28 +69,35 @@ mod tests {
 
     #[test]
     fn empty_quantiles_mean_defaults() {
-        assert_eq!(convert_metrics_quantiles(vec![]).unwrap(), None);
+        assert_eq!(convert_metrics_config(vec![], false).unwrap(), None);
     }
 
     #[test]
     fn valid_quantiles_are_kept_in_order() {
-        let config = convert_metrics_quantiles(vec![0.5, 0.99, 1.0, 0.0])
+        let config = convert_metrics_config(vec![0.5, 0.99, 1.0, 0.0], false)
             .unwrap()
             .unwrap();
         assert_eq!(config.quantiles, vec![0.5, 0.99, 1.0, 0.0]);
     }
 
     #[test]
+    fn an_external_recorder_is_kept_without_quantiles() {
+        let config = convert_metrics_config(vec![], true).unwrap().unwrap();
+        assert!(config.external_recorder);
+        assert!(config.quantiles.is_empty());
+    }
+
+    #[test]
     fn out_of_range_is_rejected() {
         for bad in [1.5, -0.1] {
-            let err = convert_metrics_quantiles(vec![bad]).unwrap_err();
+            let err = convert_metrics_config(vec![bad], false).unwrap_err();
             assert!(err.contains("runtime.metrics.quantiles"), "{err}");
         }
     }
 
     #[test]
     fn duplicates_are_rejected() {
-        let err = convert_metrics_quantiles(vec![0.5, 0.5]).unwrap_err();
+        let err = convert_metrics_config(vec![0.5, 0.5], false).unwrap_err();
         assert!(err.contains("repeated"), "{err}");
     }
 

@@ -139,8 +139,14 @@ pub(crate) const DEFAULT_MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
 
 /// Request size of the methods in [`MODULE_METHODS`]: the runtime's module limit plus 1 MiB for
 /// the rest of the request. Also the decode limit of the [`MODULE_SERVICES`].
+#[cfg(feature = "wasm")]
 pub(crate) const MODULE_MAX_REQUEST_BYTES: usize =
     plexspaces_wasm_runtime::runtime::MAX_MODULE_BYTES + 1024 * 1024;
+
+/// Without the `wasm` feature a module request is refused after decoding, so it gets no larger
+/// limit than any other request.
+#[cfg(not(feature = "wasm"))]
+pub(crate) const MODULE_MAX_REQUEST_BYTES: usize = DEFAULT_MAX_REQUEST_BYTES;
 
 /// The services with a module-sized decode limit. tonic applies that limit to every method of a
 /// service, so each hosts module methods only.
@@ -1188,6 +1194,8 @@ pub(crate) fn rejection_response(status: Status, grpc_web: bool) -> Response {
 mod tests {
     use super::*;
 
+    // Without `wasm` the module limit equals the default, so the two cannot be told apart.
+    #[cfg(feature = "wasm")]
     #[test]
     fn only_the_admin_only_module_methods_take_a_module_sized_request() {
         for path in classified_paths() {

@@ -24,6 +24,7 @@ Start here (in order): concepts, actor system, then the recipe for what you want
 ## Guides
 - [Usage recipes](docs/usage.md): task-oriented "how do I" snippets
 - [Use cases](docs/use-cases.md): what to build, mapped to features and examples (including AI automation)
+- [Embedding as a library](docs/embedding.md): embedded node next to your API and DB, client-only mode, slim builds, typed init errors
 - [Rust SDK](docs/sdk.md): annotations, spawn helpers, message helpers, shard-group client
 - [Polyglot actors](docs/polyglot.md): Go/Python/TypeScript SDKs, WIT worlds, limits
 - [WASM deployment](docs/wasm-deployment.md): build, package, deploy, app-config.toml keys

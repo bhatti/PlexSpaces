@@ -214,7 +214,9 @@ async fn test_metrics_service_export_prometheus() {
     use plexspaces_proto::metrics::v1::metrics_service_server::MetricsService;
     use plexspaces_services::metrics_service::{install_metrics_recorder, MetricsServiceImpl};
 
-    let handle = install_metrics_recorder(&Default::default());
+    let handle = install_metrics_recorder(&Default::default())
+        .unwrap()
+        .expect("a built-in recorder");
     let metrics_service = MetricsServiceImpl::new(handle);
     metrics::counter!("plexspaces_node_health_requests_total").increment(1);
     let request = tonic::Request::new(plexspaces_proto::metrics::v1::ExportPrometheusRequest {
@@ -238,7 +240,11 @@ async fn test_metrics_service_list_definitions() {
     use plexspaces_proto::metrics::v1::metrics_service_server::MetricsService;
     use plexspaces_services::metrics_service::{install_metrics_recorder, MetricsServiceImpl};
 
-    let metrics_service = MetricsServiceImpl::new(install_metrics_recorder(&Default::default()));
+    let metrics_service = MetricsServiceImpl::new(
+        install_metrics_recorder(&Default::default())
+            .unwrap()
+            .expect("a built-in recorder"),
+    );
     let request = tonic::Request::new(
         plexspaces_proto::metrics::v1::ListMetricDefinitionsRequest {
             request_id: ulid::Ulid::new().to_string(),
@@ -268,7 +274,11 @@ async fn test_metrics_service_get_metrics() {
     use plexspaces_proto::metrics::v1::metrics_service_server::MetricsService;
     use plexspaces_services::metrics_service::{install_metrics_recorder, MetricsServiceImpl};
 
-    let metrics_service = MetricsServiceImpl::new(install_metrics_recorder(&Default::default()));
+    let metrics_service = MetricsServiceImpl::new(
+        install_metrics_recorder(&Default::default())
+            .unwrap()
+            .expect("a built-in recorder"),
+    );
     let mut request = tonic::Request::new(plexspaces_proto::metrics::v1::GetMetricsRequest {
         request_id: ulid::Ulid::new().to_string(),
         name_pattern: String::new(),

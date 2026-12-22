@@ -203,6 +203,13 @@ async fn prometheus_metrics(
         // here without claims means it was bypassed, so fail closed.
         (false, None) => return StatusCode::UNAUTHORIZED.into_response(),
     };
+    if !s.metrics.has_builtin_recorder() {
+        return (
+            StatusCode::NOT_FOUND,
+            plexspaces_services::metrics_service::NO_BUILTIN_RECORDER,
+        )
+            .into_response();
+    }
     let rendered = s.metrics.export_prometheus_text().await;
     let text = visibility.filter_text(&rendered).into_owned();
     (

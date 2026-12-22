@@ -188,7 +188,7 @@ async fn node_service_list_connected_nodes_empty(
 }
 
 #[tokio::test]
-async fn node_service_connect_nodes_registers_seed_addresses(
+async fn node_service_connect_nodes_does_not_list_an_unanswered_seed(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = start_node_service_server("node-connect-test", "").await?;
     let endpoint = format!("http://127.0.0.1:{}", addr.port());
@@ -206,7 +206,7 @@ async fn node_service_connect_nodes_registers_seed_addresses(
     let res = client.connect_nodes(req).await?;
     let inner = res.into_inner();
     // This node has no transport to ping the seed with, so the seed cannot be verified and is
-    // reported failed; it stays registered for the periodic SWIM probes.
+    // reported failed. It is only a SWIM probe target: it is not listed as a node until it answers.
     assert!(inner.connected.is_empty(), "{:?}", inner.connected);
     assert!(
         inner.failed["192.0.2.1:7999"].contains("NodeTransportClient not available"),
@@ -224,13 +224,12 @@ async fn node_service_connect_nodes_registers_seed_addresses(
         }))
         .await?
         .into_inner();
-    assert_eq!(list.nodes.len(), 1);
-    assert_eq!(list.nodes[0].node_address, "http://192.0.2.1:7999");
+    assert!(list.nodes.is_empty(), "{:?}", list.nodes);
     Ok(())
 }
 
 #[tokio::test]
-async fn node_service_connect_nodes_registers_seed_addresses_in_cluster_view(
+async fn node_service_connect_nodes_does_not_list_an_unanswered_seed_in_cluster_view(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = start_node_service_server("node-connect-cluster-test", "heat").await?;
     let endpoint = format!("http://127.0.0.1:{}", addr.port());
@@ -258,12 +257,7 @@ async fn node_service_connect_nodes_registers_seed_addresses_in_cluster_view(
         }))
         .await?
         .into_inner();
-    assert_eq!(list.nodes.len(), 1);
-    assert_eq!(list.nodes[0].node_address, "http://192.0.2.2:7999");
-    assert_eq!(
-        list.nodes[0].capabilities.get("cluster"),
-        Some(&"heat".to_string())
-    );
+    assert!(list.nodes.is_empty(), "{:?}", list.nodes);
     Ok(())
 }
 

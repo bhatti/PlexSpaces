@@ -369,7 +369,7 @@ impl NodeServiceImpl {
     /// - Address entries are registered synchronously so placement can see seeded nodes immediately.
     /// - Every registered placeholder is then pinged (all at once) and must answer within
     ///   `timeout_secs`; one that does not is reported in `failed` (timeout or error text) instead
-    ///   of `connected`. It stays registered, so the periodic SWIM probes keep trying it and
+    ///   of `connected`. It stays a SWIM probe target, so the periodic probes keep trying it and
     ///   reconcile its placeholder node ID to the identity the remote reports.
     /// - Entries that look like node_ids (no ':') are resolved via node registry; if found, already connected.
     pub async fn connect_to_nodes_impl(
@@ -555,8 +555,8 @@ impl NodeServiceImpl {
     ///
     /// An answering seed stays in `connected` and gets its SWIM reconcile probe (which learns its
     /// real node id). One that does not answer in time, answers with an error, or cannot be
-    /// pinged at all moves from `connected` to `failed` with the reason; it stays registered, and
-    /// the periodic SWIM probes keep trying it.
+    /// pinged at all moves from `connected` to `failed` with the reason; it stays a SWIM probe target
+    /// (not a listed node) and the periodic probes keep trying it.
     async fn probe_placeholders(
         &self,
         node_registry: &dyn NodeRegistryTrait,

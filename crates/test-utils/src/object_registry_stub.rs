@@ -68,7 +68,11 @@ impl ObjectRegistry for TenantNodeRowRegistry {
         Ok(())
     }
 
-    async fn discover(&self, _: &RequestContext, _: DiscoverOptions) -> Result<Vec<ObjectRegistration>, Failure> {
+    async fn discover(
+        &self,
+        _: &RequestContext,
+        _: DiscoverOptions,
+    ) -> Result<Vec<ObjectRegistration>, Failure> {
         Ok(Vec::new())
     }
 

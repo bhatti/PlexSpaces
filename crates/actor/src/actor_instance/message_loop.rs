@@ -144,7 +144,9 @@ impl MessageLoop {
         // The dispatcher is bound to the future, not installed as a thread-local guard: the
         // loop awaits constantly and may resume on another worker thread.
         let dispatch = self.tracing_dispatch().await;
-        self.drive(active_tx, cancel).with_subscriber(dispatch).await;
+        self.drive(active_tx, cancel)
+            .with_subscriber(dispatch)
+            .await;
     }
 
     /// The loop itself, see [`Self::run`].
@@ -207,7 +209,8 @@ impl MessageLoop {
             if tokio::time::Instant::now() >= signal.drain_deadline {
                 return LoopControl::Exit;
             }
-            let next = tokio::time::timeout_at(signal.drain_deadline, self.receiver.dequeue()).await;
+            let next =
+                tokio::time::timeout_at(signal.drain_deadline, self.receiver.dequeue()).await;
             let message = match next {
                 Ok(Some(message)) => message,
                 // The mailbox closed, or the deadline passed while it was empty.
@@ -237,12 +240,18 @@ impl MessageLoop {
         // A zero wait takes what is already queued; control messages go first and are dropped
         // with the loop anyway.
         while self.mailbox.size() > 0 {
-            let Some(message) =
-                self.receiver.dequeue_with_timeout(Some(std::time::Duration::ZERO)).await
+            let Some(message) = self
+                .receiver
+                .dequeue_with_timeout(Some(std::time::Duration::ZERO))
+                .await
             else {
                 break;
             };
-            if let Some(asks) = self.pending_asks.as_ref().filter(|_| !message.correlation_id.is_empty()) {
+            if let Some(asks) = self
+                .pending_asks
+                .as_ref()
+                .filter(|_| !message.correlation_id.is_empty())
+            {
                 asks.cancel_for_tenant(&message.correlation_id, &self.context.tenant_id);
             }
         }
@@ -330,7 +339,12 @@ impl MessageLoop {
         let pong = crate::create_pong_message(ping);
         let sent = self
             .context
-            .send_ctrl_reply(Some(&ping.correlation_id), &ping.sender_id, ActorId::clone(&self.actor_id), pong)
+            .send_ctrl_reply(
+                Some(&ping.correlation_id),
+                &ping.sender_id,
+                ActorId::clone(&self.actor_id),
+                pong,
+            )
             .await;
         match sent {
             Ok(()) => {
@@ -351,8 +365,12 @@ impl MessageLoop {
     /// Processes a message, settles it with the mailbox, and ends the loop if the failure shows
     /// the instance can no longer run or the stopper cancelled the handler.
     async fn process_and_settle(&mut self, message: &Message, cancel: &Notify) -> LoopControl {
-        let in_flight =
-            InFlight::begin(&self.mailbox, self.pending_asks.as_ref(), &self.context.tenant_id, message);
+        let in_flight = InFlight::begin(
+            &self.mailbox,
+            self.pending_asks.as_ref(),
+            &self.context.tenant_id,
+            message,
+        );
         let processed = tokio::select! {
             biased;
             _ = cancel.notified() => None,
@@ -381,7 +399,8 @@ impl MessageLoop {
                 namespace = %self.context.namespace,
                 "Runtime instance poisoned; terminating actor for restart"
             );
-            self.terminate_self(TerminateReason::PoisonedInstance, ExitReason::Error(text)).await;
+            self.terminate_self(TerminateReason::PoisonedInstance, ExitReason::Error(text))
+                .await;
             return LoopControl::Exit;
         }
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -475,10 +494,19 @@ impl InFlight {
         message: &Message,
     ) -> Self {
         mailbox.begin_processing();
-        let ask = pending_asks.filter(|_| !message.correlation_id.is_empty()).map(|asks| {
-            (Arc::clone(asks), message.correlation_id.clone(), tenant_id.to_string())
-        });
-        Self { mailbox: Some(Arc::clone(mailbox)), ask }
+        let ask = pending_asks
+            .filter(|_| !message.correlation_id.is_empty())
+            .map(|asks| {
+                (
+                    Arc::clone(asks),
+                    message.correlation_id.clone(),
+                    tenant_id.to_string(),
+                )
+            });
+        Self {
+            mailbox: Some(Arc::clone(mailbox)),
+            ask,
+        }
     }
 
     /// The message was processed to the end: its count ends, its ask is the reply's to resolve.
@@ -510,6 +538,7 @@ pub(super) fn safe_error_text(error: &impl std::fmt::Display) -> String {
             "WASM actor error (span cloning issue prevented detailed error extraction)".to_string()
         }
         Ok(text) => text,
-        Err(_) => "WASM actor error (panic during error formatting - likely span cloning issue)".to_string(),
+        Err(_) => "WASM actor error (panic during error formatting - likely span cloning issue)"
+            .to_string(),
     }
 }

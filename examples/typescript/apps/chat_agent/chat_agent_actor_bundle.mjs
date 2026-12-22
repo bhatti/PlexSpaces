@@ -2,7 +2,7 @@
 import { log as hostLog } from "plexspaces:actor/host-logging@0.1.0";
 
 // node_modules/@plexspaces/sdk/dist/decorators.js
-var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
+var ACTOR_METADATA = /* @__PURE__ */ Symbol.for("plexspaces.actor.metadata");
 var explicitBehavior = /* @__PURE__ */ new WeakSet();
 var appliedStatics = /* @__PURE__ */ new WeakSet();
 function cloneMetadata(source) {

@@ -74,7 +74,11 @@ impl ActorInstance {
 
 /// Moves a stopping actor through `Deactivating` to `Terminated` and removes it from the
 /// active-actor gauge. The only place that writes `Terminated`.
-pub(super) async fn on_deactivate(state: &RwLock<ActorState>, actor_id: &ActorId, labels: &ActorLabels) {
+pub(super) async fn on_deactivate(
+    state: &RwLock<ActorState>,
+    actor_id: &ActorId,
+    labels: &ActorLabels,
+) {
     let span = tracing::debug_span!("actor.deactivate", actor_id = %actor_id);
     async {
         transition(state, labels, ActorState::ActorStateDeactivating).await;

@@ -11,8 +11,10 @@ use plexspaces_proto::security::v1::{
 use sqlx::sqlite::SqlitePool;
 use sqlx::Row;
 
+/// Storage of users, keyed by email.
 #[async_trait]
 pub trait UserRepository: Send + Sync + 'static {
+    /// Returns the user with this email, creating it if missing; the flag says whether it was created.
     async fn get_or_create_by_email(
         &self,
         req: &GetOrCreateByEmailRequest,
@@ -26,7 +28,10 @@ pub trait UserRepository: Send + Sync + 'static {
     /// The namespaces are validated (`InvalidNamespaces`) and stored normalized. This is the
     /// only write path of the three lists besides account creation. Authorization is the
     /// caller's job.
-    async fn set_user_grants(&self, req: &SetUserGrantsRequest) -> Result<User, UserRepositoryError>;
+    async fn set_user_grants(
+        &self,
+        req: &SetUserGrantsRequest,
+    ) -> Result<User, UserRepositoryError>;
 
     /// Look up a user by their primary key (user_id).
     async fn find_by_id(&self, user_id: &str) -> Result<Option<User>, UserRepositoryError>;
@@ -50,11 +55,13 @@ pub enum UserRepositoryError {
     InvalidNamespaces(#[from] plexspaces_common::NamespaceListError),
 }
 
+/// SQLite-backed [`UserRepository`].
 pub struct SqlUserRepository {
     pool: SqlitePool,
 }
 
 impl SqlUserRepository {
+    /// A repository over `pool`.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
@@ -104,7 +111,10 @@ impl SqlUserRepository {
     }
 
     /// Stamps the login time and refreshes the profile fields of an existing user.
-    async fn record_login(&self, req: &GetOrCreateByEmailRequest) -> Result<(), UserRepositoryError> {
+    async fn record_login(
+        &self,
+        req: &GetOrCreateByEmailRequest,
+    ) -> Result<(), UserRepositoryError> {
         sqlx::query(
             "UPDATE users SET last_login = strftime('%s', 'now'), display_name = ?, avatar_url = ?, updated_at = strftime('%s', 'now') WHERE tenant_id = ? AND email = ?",
         )
@@ -118,7 +128,10 @@ impl SqlUserRepository {
         Ok(())
     }
 
-    async fn insert_user(&self, req: &GetOrCreateByEmailRequest) -> Result<User, UserRepositoryError> {
+    async fn insert_user(
+        &self,
+        req: &GetOrCreateByEmailRequest,
+    ) -> Result<User, UserRepositoryError> {
         let user_id = ulid::Ulid::new().to_string();
         let roles_json = serde_json::to_string(&req.roles).unwrap_or_else(|_| "[]".into());
         let groups_json = serde_json::to_string(&req.groups).unwrap_or_else(|_| "[]".into());
@@ -246,7 +259,10 @@ impl UserRepository for SqlUserRepository {
         Ok(row.as_ref().map(Self::user_from_row))
     }
 
-    async fn set_user_grants(&self, req: &SetUserGrantsRequest) -> Result<User, UserRepositoryError> {
+    async fn set_user_grants(
+        &self,
+        req: &SetUserGrantsRequest,
+    ) -> Result<User, UserRepositoryError> {
         validate_namespace_entries(&req.allowed_namespaces)?;
         let roles_json = serde_json::to_string(&req.roles).unwrap_or_else(|_| "[]".into());
         let groups_json = serde_json::to_string(&req.groups).unwrap_or_else(|_| "[]".into());
@@ -267,7 +283,10 @@ impl UserRepository for SqlUserRepository {
         .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
 
         if updated.rows_affected() == 0 {
-            return Err(UserRepositoryError::NotFound(format!("User {} not found", req.user_id)));
+            return Err(UserRepositoryError::NotFound(format!(
+                "User {} not found",
+                req.user_id
+            )));
         }
         self.find_by_id(&req.user_id)
             .await?

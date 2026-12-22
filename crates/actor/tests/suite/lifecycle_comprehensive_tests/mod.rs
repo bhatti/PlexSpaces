@@ -30,8 +30,7 @@ use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
 use plexspaces_actor::Actor;
 use plexspaces_actor::{
-    ActorContext, ActorError, ActorId, BehaviorError, ExitAction, ExitReason,
-    Message,
+    ActorContext, ActorError, ActorId, BehaviorError, ExitAction, ExitReason, Message,
 };
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -91,7 +90,6 @@ impl ComprehensiveLifecycleActor {
         *self.handle_exit_action.lock().unwrap() = Some(action);
         self
     }
-
 }
 
 #[async_trait]

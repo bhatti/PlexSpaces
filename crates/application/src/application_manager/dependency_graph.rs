@@ -72,10 +72,16 @@ where
         if done.contains(root) {
             continue;
         }
-        let root_edges = edges(root)
-            .ok_or_else(|| OrderError::Unknown { from: None, target: root.clone() })?;
+        let root_edges = edges(root).ok_or_else(|| OrderError::Unknown {
+            from: None,
+            target: root.clone(),
+        })?;
         expanding.insert(root.clone());
-        stack.push(Frame { item: root.clone(), edges: root_edges, next: 0 });
+        stack.push(Frame {
+            item: root.clone(),
+            edges: root_edges,
+            next: 0,
+        });
 
         while let Some(frame) = stack.last_mut() {
             let Some(target) = frame.edges.get(frame.next).cloned() else {
@@ -94,10 +100,16 @@ where
             if expanding.contains(&target) {
                 return Err(OrderError::Cycle(cycle_path(&stack, target)));
             }
-            let target_edges = edges(&target)
-                .ok_or_else(|| OrderError::Unknown { from: Some(from), target: target.clone() })?;
+            let target_edges = edges(&target).ok_or_else(|| OrderError::Unknown {
+                from: Some(from),
+                target: target.clone(),
+            })?;
             expanding.insert(target.clone());
-            stack.push(Frame { item: target, edges: target_edges, next: 0 });
+            stack.push(Frame {
+                item: target,
+                edges: target_edges,
+                next: 0,
+            });
         }
     }
     Ok(order)
@@ -105,7 +117,10 @@ where
 
 /// The items on the stack from the first occurrence of `repeated` to the top, then `repeated`.
 fn cycle_path<K: Clone + PartialEq>(stack: &[Frame<K>], repeated: K) -> Vec<K> {
-    let start = stack.iter().position(|frame| frame.item == repeated).unwrap_or(0);
+    let start = stack
+        .iter()
+        .position(|frame| frame.item == repeated)
+        .unwrap_or(0);
     stack[start..]
         .iter()
         .map(|frame| frame.item.clone())
@@ -171,7 +186,11 @@ where
     K: Clone + Eq + Hash,
     F: Fn(&K) -> Option<Vec<K>>,
 {
-    let mut parts = Components { index: HashMap::new(), items: Vec::new(), parent: Vec::new() };
+    let mut parts = Components {
+        index: HashMap::new(),
+        items: Vec::new(),
+        parent: Vec::new(),
+    };
     for root in roots {
         let (start, is_new) = parts.intern(root);
         let mut pending = if is_new { vec![start] } else { Vec::new() };
@@ -195,7 +214,10 @@ where
     for root in roots {
         let rep = parts.find(parts.index[root]);
         let slot = *group_of.entry(rep).or_insert_with(|| {
-            groups.push(Group { roots: Vec::new(), members: Vec::new() });
+            groups.push(Group {
+                roots: Vec::new(),
+                members: Vec::new(),
+            });
             groups.len() - 1
         });
         if seen_roots.insert(root) {
@@ -228,7 +250,10 @@ where
     match post_order(roots, edges) {
         Ok(order) => order,
         Err(error) => {
-            tracing::error!(?error, "Dependency cycle among running applications; stopping them in the given order");
+            tracing::error!(
+                ?error,
+                "Dependency cycle among running applications; stopping them in the given order"
+            );
             roots.to_vec()
         }
     }
@@ -242,10 +267,16 @@ mod tests {
     type Graph = HashMap<&'static str, Vec<&'static str>>;
 
     fn graph(edges: &[(&'static str, &[&'static str])]) -> Graph {
-        edges.iter().map(|(item, to)| (*item, to.to_vec())).collect()
+        edges
+            .iter()
+            .map(|(item, to)| (*item, to.to_vec()))
+            .collect()
     }
 
-    fn order(roots: &[&'static str], graph: &Graph) -> Result<Vec<&'static str>, OrderError<&'static str>> {
+    fn order(
+        roots: &[&'static str],
+        graph: &Graph,
+    ) -> Result<Vec<&'static str>, OrderError<&'static str>> {
         post_order(roots, |item| graph.get(item).cloned())
     }
 
@@ -278,7 +309,10 @@ mod tests {
     #[test]
     fn a_cycle_is_reported_with_its_path_from_the_first_repeated_item() {
         let g = graph(&[("a", &["b"]), ("b", &["c"]), ("c", &["b"])]);
-        assert_eq!(order(&["a"], &g), Err(OrderError::Cycle(vec!["b", "c", "b"])));
+        assert_eq!(
+            order(&["a"], &g),
+            Err(OrderError::Cycle(vec!["b", "c", "b"]))
+        );
     }
 
     #[test]
@@ -292,14 +326,23 @@ mod tests {
         let g = graph(&[("a", &["ghost"])]);
         assert_eq!(
             order(&["a"], &g),
-            Err(OrderError::Unknown { from: Some("a"), target: "ghost" })
+            Err(OrderError::Unknown {
+                from: Some("a"),
+                target: "ghost"
+            })
         );
     }
 
     #[test]
     fn an_unknown_root_has_no_origin() {
         let g = graph(&[]);
-        assert_eq!(order(&["ghost"], &g), Err(OrderError::Unknown { from: None, target: "ghost" }));
+        assert_eq!(
+            order(&["ghost"], &g),
+            Err(OrderError::Unknown {
+                from: None,
+                target: "ghost"
+            })
+        );
     }
 
     #[test]
@@ -308,14 +351,25 @@ mod tests {
         let edges: HashMap<&str, Vec<&str>> = names
             .iter()
             .enumerate()
-            .map(|(i, name)| (name.as_str(), names.get(i + 1).map(|n| vec![n.as_str()]).unwrap_or_default()))
+            .map(|(i, name)| {
+                (
+                    name.as_str(),
+                    names
+                        .get(i + 1)
+                        .map(|n| vec![n.as_str()])
+                        .unwrap_or_default(),
+                )
+            })
             .collect();
         let result = post_order(&[names[0].as_str()], |item| edges.get(item).cloned()).unwrap();
         assert_eq!(result.len(), names.len());
         assert_eq!(result[0], names[names.len() - 1]);
     }
 
-    fn groups(roots: &[&'static str], graph: &Graph) -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
+    fn groups(
+        roots: &[&'static str],
+        graph: &Graph,
+    ) -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
         connected_groups(roots, |item| graph.get(item).cloned())
             .into_iter()
             .map(|group| (group.roots, group.members))
@@ -336,7 +390,10 @@ mod tests {
         let g = graph(&[("a", &["d"]), ("b", &["d"]), ("d", &[]), ("other", &[])]);
         assert_eq!(
             groups(&["a", "other", "b"], &g),
-            [(vec!["a", "b"], vec!["a", "d", "b"]), (vec!["other"], vec!["other"])]
+            [
+                (vec!["a", "b"], vec!["a", "d", "b"]),
+                (vec!["other"], vec!["other"])
+            ]
         );
     }
 
@@ -380,7 +437,10 @@ mod tests {
     #[test]
     fn dependents_first_keeps_the_preference_among_independent_roots() {
         let dependents = graph(&[]);
-        assert_eq!(dependents_first(&["new", "old"], &dependents), ["new", "old"]);
+        assert_eq!(
+            dependents_first(&["new", "old"], &dependents),
+            ["new", "old"]
+        );
     }
 
     #[test]

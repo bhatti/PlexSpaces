@@ -38,7 +38,10 @@ mod ddb_tests {
 
     /// The decision of the first takeover of an execution.
     fn first_resume() -> ClaimDecision<'static> {
-        ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 60 }
+        ClaimDecision::Resume {
+            expected_attempts: 0,
+            retry_delay_secs: 60,
+        }
     }
 
     const TABLE_PREFIX: &str = "plexspaces-workflow-test";
@@ -215,7 +218,9 @@ mod ddb_tests {
             .await
             .unwrap();
 
-        let definitions = all_definitions(&storage, &ctx, Some("Credit")).await.unwrap();
+        let definitions = all_definitions(&storage, &ctx, Some("Credit"))
+            .await
+            .unwrap();
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].name, "Credit Workflow");
     }
@@ -236,7 +241,10 @@ mod ddb_tests {
             .unwrap();
 
         let result = storage.get_definition(&ctx, "test-workflow", "1.0").await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     // =========================================================================
@@ -316,9 +324,15 @@ mod ddb_tests {
         let result = storage
             .update_execution_status(&ctx, "missing", ExecutionStatus::ExecutionStatusRunning)
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
         let result = storage.get_execution(&ctx, "missing").await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -377,10 +391,18 @@ mod ddb_tests {
         let execution_id = seed_execution(&storage, &ctx, Some("node-1")).await;
 
         // Same behavior as the SQL backend: reported, and the owner is unchanged
-        let other = storage.update_heartbeat(&ctx, &execution_id, "node-2").await;
-        assert!(matches!(other, Err(WorkflowError::ConcurrentUpdate(_))), "{other:?}");
+        let other = storage
+            .update_heartbeat(&ctx, &execution_id, "node-2")
+            .await;
+        assert!(
+            matches!(other, Err(WorkflowError::ConcurrentUpdate(_))),
+            "{other:?}"
+        );
         let missing = storage.update_heartbeat(&ctx, "missing", "node-1").await;
-        assert!(matches!(missing, Err(WorkflowError::NotFound(_))), "{missing:?}");
+        assert!(
+            matches!(missing, Err(WorkflowError::NotFound(_))),
+            "{missing:?}"
+        );
         let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
         assert_eq!(execution.node_id, "node-1");
     }
@@ -426,7 +448,10 @@ mod ddb_tests {
 
         // The foreign scope addresses a different key, so the step does not exist for it
         let result = storage.get_step_execution(&foreign, &step_exec_id).await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
         // Ids that do not name an execution address no item
         let unknown_ids = [
             "not-a-step-id",
@@ -435,7 +460,10 @@ mod ddb_tests {
         ];
         for unknown in unknown_ids {
             let result = storage.get_step_execution(&owner, unknown).await;
-            assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{unknown}: {result:?}");
+            assert!(
+                matches!(result, Err(WorkflowError::NotFound(_))),
+                "{unknown}: {result:?}"
+            );
         }
     }
 
@@ -482,7 +510,10 @@ mod ddb_tests {
         let result = storage
             .complete_step_execution(&ctx, &missing, StepStatus::StepStatusCompleted, None, None)
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
 
         // update_item without a condition would have created a phantom step row
         let history = full_history(&storage, &ctx, &execution_id).await.unwrap();
@@ -582,11 +613,17 @@ mod ddb_tests {
 
         // The name "a" must not consume the signal named "a#b"
         assert_eq!(
-            storage.check_signal(&ctx, &execution_id, "a").await.unwrap(),
+            storage
+                .check_signal(&ctx, &execution_id, "a")
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
-            storage.check_signal(&ctx, &execution_id, "a#b").await.unwrap(),
+            storage
+                .check_signal(&ctx, &execution_id, "a#b")
+                .await
+                .unwrap(),
             Some(json!({"for": "a#b"}))
         );
     }
@@ -612,17 +649,25 @@ mod ddb_tests {
             .await
             .unwrap();
 
-        let running =
-            all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
-                .await
-                .unwrap();
+        let running = all_executions(
+            &storage,
+            &ctx,
+            vec![ExecutionStatus::ExecutionStatusRunning],
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].execution_id, exec1);
 
-        let completed =
-            all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusCompleted], None)
-                .await
-                .unwrap();
+        let completed = all_executions(
+            &storage,
+            &ctx,
+            vec![ExecutionStatus::ExecutionStatusCompleted],
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].execution_id, exec2);
     }
@@ -648,12 +693,18 @@ mod ddb_tests {
             .item("pk", AttributeValue::S(execution_pk(&ctx, &bad)))
             .item("sk", AttributeValue::S("EXEC".to_string()))
             .item("execution_id", AttributeValue::S(bad.clone()))
-            .item("definition_id", AttributeValue::S("test-workflow".to_string()))
+            .item(
+                "definition_id",
+                AttributeValue::S("test-workflow".to_string()),
+            )
             .item("definition_version", AttributeValue::S("1.0".to_string()))
             .item("status", AttributeValue::S("PENDING".to_string()))
             .item("status_scope", AttributeValue::S(status_scope))
             .item("created_key", AttributeValue::S(created_key))
-            .item("input_json", AttributeValue::S(format!("{{\"n\": {}}}", i64::MAX)))
+            .item(
+                "input_json",
+                AttributeValue::S(format!("{{\"n\": {}}}", i64::MAX)),
+            )
             .item("version", AttributeValue::N("1".to_string()))
             .item("tenant_id", AttributeValue::S(ctx.tenant_id().to_string()))
             .item("namespace", AttributeValue::S(ctx.namespace().to_string()))
@@ -663,10 +714,14 @@ mod ddb_tests {
             .await
             .expect("writing the unreadable execution");
 
-        let pending =
-            all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusPending], None)
-                .await
-                .unwrap();
+        let pending = all_executions(
+            &storage,
+            &ctx,
+            vec![ExecutionStatus::ExecutionStatusPending],
+            None,
+        )
+        .await
+        .unwrap();
         let ids: Vec<_> = pending.iter().map(|e| e.execution_id.as_str()).collect();
         assert_eq!(ids, vec![good.as_str()]);
         assert!(matches!(
@@ -690,17 +745,31 @@ mod ddb_tests {
         let created = storage
             .create_execution(&ctx, "test-workflow", "1.0", bad.clone(), HashMap::new())
             .await;
-        assert!(matches!(created, Err(WorkflowError::Serialization(_))), "{created:?}");
-        let output = storage.update_execution_output(&ctx, &execution_id, bad.clone()).await;
-        assert!(matches!(output, Err(WorkflowError::Serialization(_))), "{output:?}");
+        assert!(
+            matches!(created, Err(WorkflowError::Serialization(_))),
+            "{created:?}"
+        );
+        let output = storage
+            .update_execution_output(&ctx, &execution_id, bad.clone())
+            .await;
+        assert!(
+            matches!(output, Err(WorkflowError::Serialization(_))),
+            "{output:?}"
+        );
         let step = storage
             .create_step_execution(&ctx, &execution_id, "step-2", bad.clone())
             .await;
-        assert!(matches!(step, Err(WorkflowError::Serialization(_))), "{step:?}");
+        assert!(
+            matches!(step, Err(WorkflowError::Serialization(_))),
+            "{step:?}"
+        );
         let signal = storage
             .send_signal(&ctx, &execution_id, "go", bad.clone())
             .await;
-        assert!(matches!(signal, Err(WorkflowError::Serialization(_))), "{signal:?}");
+        assert!(
+            matches!(signal, Err(WorkflowError::Serialization(_))),
+            "{signal:?}"
+        );
         let completed = storage
             .complete_step_execution(
                 &ctx,
@@ -710,12 +779,24 @@ mod ddb_tests {
                 None,
             )
             .await;
-        assert!(matches!(completed, Err(WorkflowError::Serialization(_))), "{completed:?}");
+        assert!(
+            matches!(completed, Err(WorkflowError::Serialization(_))),
+            "{completed:?}"
+        );
 
         // Reads still work: nothing unreadable was stored
         assert!(storage.get_execution(&ctx, &execution_id).await.is_ok());
-        assert!(storage.get_step_execution(&ctx, &step_exec_id).await.is_ok());
-        assert_eq!(storage.check_signal(&ctx, &execution_id, "go").await.unwrap(), None);
+        assert!(storage
+            .get_step_execution(&ctx, &step_exec_id)
+            .await
+            .is_ok());
+        assert_eq!(
+            storage
+                .check_signal(&ctx, &execution_id, "go")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -729,8 +810,7 @@ mod ddb_tests {
             .await
             .unwrap();
         let running = vec![ExecutionStatus::ExecutionStatusRunning];
-        let recovery =
-            RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
+        let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
 
         // Just heartbeated: not stale for a one hour threshold. The scan is cross-tenant,
         // so look only for this test's execution.
@@ -741,7 +821,10 @@ mod ddb_tests {
         let live = storage
             .claim_stale_execution(&ctx, &execution_id, "node-2", 3600, first_resume())
             .await;
-        assert!(matches!(live, Err(WorkflowError::ConcurrentUpdate(_))), "{live:?}");
+        assert!(
+            matches!(live, Err(WorkflowError::ConcurrentUpdate(_))),
+            "{live:?}"
+        );
 
         // Silent for two hours: stale, reported with its own tenant and namespace
         backdate_heartbeat(&ctx, &execution_id, 7200).await;
@@ -760,19 +843,29 @@ mod ddb_tests {
         let denied = storage
             .claim_stale_execution(&foreign, &execution_id, "node-2", 3600, first_resume())
             .await;
-        assert!(matches!(denied, Err(WorkflowError::NotFound(_))), "{denied:?}");
+        assert!(
+            matches!(denied, Err(WorkflowError::NotFound(_))),
+            "{denied:?}"
+        );
         storage
             .claim_stale_execution(scope, &execution_id, "node-2", 3600, first_resume())
             .await
             .unwrap();
         assert_eq!(
-            storage.get_execution(&ctx, &execution_id).await.unwrap().node_id,
+            storage
+                .get_execution(&ctx, &execution_id)
+                .await
+                .unwrap()
+                .node_id,
             "node-2"
         );
         let lost = storage
             .claim_stale_execution(&ctx, &execution_id, "node-3", 3600, first_resume())
             .await;
-        assert!(matches!(lost, Err(WorkflowError::ConcurrentUpdate(_))), "{lost:?}");
+        assert!(
+            matches!(lost, Err(WorkflowError::ConcurrentUpdate(_))),
+            "{lost:?}"
+        );
     }
 
     #[tokio::test]
@@ -788,15 +881,22 @@ mod ddb_tests {
         let pending = seed_execution(&storage, &second, Some("node-1")).await;
         let completed = seed_execution(&storage, &second, Some("node-1")).await;
         storage
-            .update_execution_status(&second, &completed, ExecutionStatus::ExecutionStatusCompleted)
+            .update_execution_status(
+                &second,
+                &completed,
+                ExecutionStatus::ExecutionStatusCompleted,
+            )
             .await
             .unwrap();
-        for (ctx, id) in [(&first, &running), (&second, &pending), (&second, &completed)] {
+        for (ctx, id) in [
+            (&first, &running),
+            (&second, &pending),
+            (&second, &completed),
+        ] {
             backdate_heartbeat(ctx, id, 7200).await;
         }
 
-        let recovery =
-            RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
+        let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
         let in_flight = vec![
             ExecutionStatus::ExecutionStatusRunning,
             ExecutionStatus::ExecutionStatusPending,
@@ -811,7 +911,10 @@ mod ddb_tests {
         assert!(!ids.contains(&completed.as_str()), "{ids:?}");
         // Each hit carries the scope of its own tenant
         let scope_of = |id: &str| {
-            stale.iter().find(|(_, e)| e.execution_id == id).map(|(s, _)| s.tenant_id().to_string())
+            stale
+                .iter()
+                .find(|(_, e)| e.execution_id == id)
+                .map(|(s, _)| s.tenant_id().to_string())
         };
         assert_eq!(scope_of(&running), Some(first.tenant_id().to_string()));
         assert_eq!(scope_of(&pending), Some(second.tenant_id().to_string()));
@@ -870,13 +973,21 @@ mod ddb_tests {
 
         for version in ["1.0", "2.0"] {
             let result = storage.get_definition(&ctx, "wf", version).await;
-            assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(WorkflowError::NotFound(_))),
+                "{result:?}"
+            );
         }
         storage.get_definition(&ctx, "other", "1.0").await.unwrap();
     }
 
     /// Saves definition `id` at each of `versions`.
-    async fn save_versions(storage: &DynamoDBWorkflowStorage, ctx: &RequestContext, id: &str, versions: &[&str]) {
+    async fn save_versions(
+        storage: &DynamoDBWorkflowStorage,
+        ctx: &RequestContext,
+        id: &str,
+        versions: &[&str],
+    ) {
         for version in versions {
             let mut versioned = definition(id, "Flow");
             versioned.version = (*version).to_string();
@@ -950,7 +1061,10 @@ mod ddb_tests {
         storage.delete_definition(&ctx, "wf", "").await.unwrap();
         for version in ["1.0", "2.0"] {
             let result = storage.get_definition(&ctx, "wf", version).await;
-            assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(WorkflowError::NotFound(_))),
+                "{result:?}"
+            );
         }
     }
 
@@ -968,12 +1082,18 @@ mod ddb_tests {
             .await
             .unwrap();
 
-        storage.delete_definition(&owner, "wf", "1.0").await.unwrap();
+        storage
+            .delete_definition(&owner, "wf", "1.0")
+            .await
+            .unwrap();
 
         // The other tenant's definition is untouched and still protected
         storage.get_definition(&other, "wf", "1.0").await.unwrap();
         let refused = storage.delete_definition(&other, "wf", "1.0").await;
-        assert!(matches!(&refused, Err(WorkflowError::InvalidDefinition(_))), "{refused:?}");
+        assert!(
+            matches!(&refused, Err(WorkflowError::InvalidDefinition(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -988,16 +1108,27 @@ mod ddb_tests {
 
         // Same behavior as the SQL backend: a missing or foreign definition is NotFound and
         // no execution is stored
-        for (ctx, id, version) in [(&owner, "missing", "1.0"), (&owner, "wf", "9.9"), (&foreign, "wf", "1.0")] {
+        for (ctx, id, version) in [
+            (&owner, "missing", "1.0"),
+            (&owner, "wf", "9.9"),
+            (&foreign, "wf", "1.0"),
+        ] {
             let result = storage
                 .create_execution(ctx, id, version, json!({}), HashMap::new())
                 .await;
-            assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(WorkflowError::NotFound(_))),
+                "{result:?}"
+            );
         }
-        let pending =
-            all_executions(&storage, &owner, vec![ExecutionStatus::ExecutionStatusPending], None)
-                .await
-                .unwrap();
+        let pending = all_executions(
+            &storage,
+            &owner,
+            vec![ExecutionStatus::ExecutionStatusPending],
+            None,
+        )
+        .await
+        .unwrap();
         assert!(pending.is_empty());
         storage
             .create_execution(&owner, "wf", "1.0", json!({}), HashMap::new())
@@ -1021,7 +1152,10 @@ mod ddb_tests {
         let barrier = tokio::sync::Barrier::new(2);
         let consume = || async {
             barrier.wait().await;
-            storage.check_signal(&ctx, &execution_id, "approval").await.unwrap()
+            storage
+                .check_signal(&ctx, &execution_id, "approval")
+                .await
+                .unwrap()
         };
         let (a, b) = tokio::join!(consume(), consume());
 
@@ -1029,7 +1163,10 @@ mod ddb_tests {
         received.sort_unstable();
         assert_eq!(received, vec![Some(1), Some(2)]);
         assert_eq!(
-            storage.check_signal(&ctx, &execution_id, "approval").await.unwrap(),
+            storage
+                .check_signal(&ctx, &execution_id, "approval")
+                .await
+                .unwrap(),
             None
         );
     }
@@ -1047,7 +1184,10 @@ mod ddb_tests {
             .put_item()
             .table_name(format!("{TABLE_PREFIX}-signals"))
             .item("pk", AttributeValue::S(execution_pk(&ctx, &execution_id)))
-            .item("sk", AttributeValue::S(format!("SIGNAL#approval#{}#bad", now - 10)))
+            .item(
+                "sk",
+                AttributeValue::S(format!("SIGNAL#approval#{}#bad", now - 10)),
+            )
             .item("signal_id", AttributeValue::S("bad".to_string()))
             .item("execution_id", AttributeValue::S(execution_id.clone()))
             .item("signal_name", AttributeValue::S("approval".to_string()))
@@ -1061,11 +1201,17 @@ mod ddb_tests {
             .await
             .unwrap();
 
-        let received = storage.check_signal(&ctx, &execution_id, "approval").await.unwrap();
+        let received = storage
+            .check_signal(&ctx, &execution_id, "approval")
+            .await
+            .unwrap();
         assert_eq!(received, Some(json!({"ok": true})));
         // The unparsable signal was removed with it
         assert_eq!(
-            storage.check_signal(&ctx, &execution_id, "approval").await.unwrap(),
+            storage
+                .check_signal(&ctx, &execution_id, "approval")
+                .await
+                .unwrap(),
             None
         );
     }
@@ -1100,7 +1246,9 @@ mod ddb_tests {
         let execution_id = seed_execution(&storage, &ctx, None).await;
 
         // Created PENDING: indexed in a PENDING shard
-        let pending = recovery_shard_of(&ctx, &execution_id).await.expect("indexed when pending");
+        let pending = recovery_shard_of(&ctx, &execution_id)
+            .await
+            .expect("indexed when pending");
         assert!(pending.starts_with("PENDING#"), "{pending}");
 
         storage
@@ -1108,11 +1256,19 @@ mod ddb_tests {
             .await
             .unwrap();
         let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-        assert_eq!(execution.status, ExecutionStatus::ExecutionStatusRunning as i32);
-        let running = recovery_shard_of(&ctx, &execution_id).await.expect("indexed when running");
+        assert_eq!(
+            execution.status,
+            ExecutionStatus::ExecutionStatusRunning as i32
+        );
+        let running = recovery_shard_of(&ctx, &execution_id)
+            .await
+            .expect("indexed when running");
         assert!(running.starts_with("RUNNING#"), "{running}");
         // The shard number of an execution never changes
-        assert_eq!(pending.split_once('#').unwrap().1, running.split_once('#').unwrap().1);
+        assert_eq!(
+            pending.split_once('#').unwrap().1,
+            running.split_once('#').unwrap().1
+        );
 
         // Every way an execution ends takes it out of the index
         for ending in [
@@ -1122,8 +1278,14 @@ mod ddb_tests {
             ExecutionStatus::ExecutionStatusTimedOut,
         ] {
             let id = seed_execution(&storage, &ctx, None).await;
-            storage.update_execution_status(&ctx, &id, ExecutionStatus::ExecutionStatusRunning).await.unwrap();
-            storage.update_execution_status(&ctx, &id, ending).await.unwrap();
+            storage
+                .update_execution_status(&ctx, &id, ExecutionStatus::ExecutionStatusRunning)
+                .await
+                .unwrap();
+            storage
+                .update_execution_status(&ctx, &id, ending)
+                .await
+                .unwrap();
             assert_eq!(recovery_shard_of(&ctx, &id).await, None);
         }
     }
@@ -1151,10 +1313,16 @@ mod ddb_tests {
         .await
         .unwrap();
 
-        let ids: Vec<_> = only_first.iter().map(|(_, e)| e.execution_id.as_str()).collect();
+        let ids: Vec<_> = only_first
+            .iter()
+            .map(|(_, e)| e.execution_id.as_str())
+            .collect();
         assert_eq!(ids, vec![in_first.as_str()]);
         let refused = all_stale(&storage, &recovery, Some(("", "default")), 3600, pending).await;
-        assert!(matches!(refused, Err(WorkflowError::PermissionDenied)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(WorkflowError::PermissionDenied)),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -1201,7 +1369,10 @@ mod ddb_tests {
         let mut versions = all_versions(&storage, &owner, "wf").await.unwrap();
         versions.sort();
         assert_eq!(versions, vec!["1.0".to_string(), "2.0".to_string()]);
-        assert!(all_versions(&storage, &owner, "missing").await.unwrap().is_empty());
+        assert!(all_versions(&storage, &owner, "missing")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1244,13 +1415,21 @@ mod ddb_tests {
             Some(plexspaces_test_utils::service_guards::get_dynamodb_endpoint()),
         )
         .await;
-        client.delete_table().table_name(&table).send().await.expect("deleting the table");
+        client
+            .delete_table()
+            .table_name(&table)
+            .send()
+            .await
+            .expect("deleting the table");
 
         match result {
             Err(WorkflowError::Storage(message)) => {
                 assert!(message.contains("scope_index"), "{message}")
             }
-            other => panic!("expected a Storage error naming the index, got {:?}", other.map(|_| ())),
+            other => panic!(
+                "expected a Storage error naming the index, got {:?}",
+                other.map(|_| ())
+            ),
         }
     }
 
@@ -1303,17 +1482,25 @@ mod ddb_tests {
         let exec2 = seed_execution(&storage, &ctx2, None).await;
 
         // Each tenant should only see their own executions
-        let running1 =
-            all_executions(&storage, &ctx1, vec![ExecutionStatus::ExecutionStatusPending], None)
-                .await
-                .unwrap();
+        let running1 = all_executions(
+            &storage,
+            &ctx1,
+            vec![ExecutionStatus::ExecutionStatusPending],
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(running1.len(), 1);
         assert_eq!(running1[0].execution_id, exec1);
 
-        let running2 =
-            all_executions(&storage, &ctx2, vec![ExecutionStatus::ExecutionStatusPending], None)
-                .await
-                .unwrap();
+        let running2 = all_executions(
+            &storage,
+            &ctx2,
+            vec![ExecutionStatus::ExecutionStatusPending],
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(running2.len(), 1);
         assert_eq!(running2[0].execution_id, exec2);
 
@@ -1341,9 +1528,15 @@ mod ddb_tests {
         ];
         for scope in ambiguous.iter().chain(incomplete.iter()) {
             let saved = storage.save_definition(scope, &def).await;
-            assert!(matches!(saved, Err(WorkflowError::PermissionDenied)), "{saved:?}");
+            assert!(
+                matches!(saved, Err(WorkflowError::PermissionDenied)),
+                "{saved:?}"
+            );
             let listed = all_definitions(&storage, scope, None).await;
-            assert!(matches!(listed, Err(WorkflowError::PermissionDenied)), "{listed:?}");
+            assert!(
+                matches!(listed, Err(WorkflowError::PermissionDenied)),
+                "{listed:?}"
+            );
             let by_status = all_executions(
                 &storage,
                 scope,
@@ -1351,9 +1544,15 @@ mod ddb_tests {
                 None,
             )
             .await;
-            assert!(matches!(by_status, Err(WorkflowError::PermissionDenied)), "{by_status:?}");
+            assert!(
+                matches!(by_status, Err(WorkflowError::PermissionDenied)),
+                "{by_status:?}"
+            );
             let execution = storage.get_execution(scope, "any").await;
-            assert!(matches!(execution, Err(WorkflowError::PermissionDenied)), "{execution:?}");
+            assert!(
+                matches!(execution, Err(WorkflowError::PermissionDenied)),
+                "{execution:?}"
+            );
         }
     }
 
@@ -1371,7 +1570,11 @@ mod ddb_tests {
             .unwrap();
 
         let result = storage
-            .update_execution_status(&foreign, &exec_id, ExecutionStatus::ExecutionStatusCancelled)
+            .update_execution_status(
+                &foreign,
+                &exec_id,
+                ExecutionStatus::ExecutionStatusCancelled,
+            )
             .await;
         assert!(matches!(result, Err(WorkflowError::NotFound(_))));
         let result = storage
@@ -1430,14 +1633,20 @@ mod ddb_tests {
             Err(WorkflowError::NotFound(m)) if m == format!("Execution {exec_id} not found")
         ));
         let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
-        assert_eq!(execution.status, ExecutionStatus::ExecutionStatusPending as i32);
+        assert_eq!(
+            execution.status,
+            ExecutionStatus::ExecutionStatusPending as i32
+        );
 
         storage
             .send_signal(&owner, &exec_id, "approval", json!({"ok": true}))
             .await
             .unwrap();
         assert_eq!(
-            full_history(&storage, &owner, &exec_id).await.unwrap().len(),
+            full_history(&storage, &owner, &exec_id)
+                .await
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -1454,11 +1663,21 @@ mod ddb_tests {
         let other_node = seed_execution(&storage, &owner, Some("node-2")).await;
         let pending = seed_execution(&storage, &owner, Some("node-1")).await;
         let foreign_scope = seed_execution(&storage, &foreign, Some("node-1")).await;
-        for (scope, id) in [(&owner, &mine), (&owner, &other_node), (&foreign, &foreign_scope)] {
-            storage.update_execution_status(scope, id, running()).await.unwrap();
+        for (scope, id) in [
+            (&owner, &mine),
+            (&owner, &other_node),
+            (&foreign, &foreign_scope),
+        ] {
+            storage
+                .update_execution_status(scope, id, running())
+                .await
+                .unwrap();
         }
 
-        assert_eq!(storage.release_ownership(&owner, "node-1").await.unwrap(), 1);
+        assert_eq!(
+            storage.release_ownership(&owner, "node-1").await.unwrap(),
+            1
+        );
 
         // The released execution has no owner and counts as stale for any threshold
         let released = storage.get_execution(&owner, &mine).await.unwrap();
@@ -1483,14 +1702,29 @@ mod ddb_tests {
             (&owner, &pending, "node-1"),
             (&foreign, &foreign_scope, "node-1"),
         ] {
-            assert_eq!(storage.get_execution(scope, id).await.unwrap().node_id, node);
+            assert_eq!(
+                storage.get_execution(scope, id).await.unwrap().node_id,
+                node
+            );
         }
 
         // The former owner loses it, another node takes it over at once, releasing again is a no-op
         let lost = storage.update_heartbeat(&owner, &mine, "node-1").await;
-        assert!(matches!(lost, Err(WorkflowError::ConcurrentUpdate(_))), "{lost:?}");
-        storage.claim_stale_execution(&owner, &mine, "node-3", 300, first_resume()).await.unwrap();
-        assert_eq!(storage.get_execution(&owner, &mine).await.unwrap().node_id, "node-3");
-        assert_eq!(storage.release_ownership(&owner, "node-1").await.unwrap(), 0);
+        assert!(
+            matches!(lost, Err(WorkflowError::ConcurrentUpdate(_))),
+            "{lost:?}"
+        );
+        storage
+            .claim_stale_execution(&owner, &mine, "node-3", 300, first_resume())
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_execution(&owner, &mine).await.unwrap().node_id,
+            "node-3"
+        );
+        assert_eq!(
+            storage.release_ownership(&owner, "node-1").await.unwrap(),
+            0
+        );
     }
 }

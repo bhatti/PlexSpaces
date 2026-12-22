@@ -32,17 +32,22 @@ use crate::{ActorError, ActorId, ExitAction, ExitReason};
 /// Identity handed to `handle_exit` for an EXIT whose sender id is not in canonical form. Built
 /// once from constants that a test proves valid.
 static FALLBACK_LINKED_ACTOR_ID: LazyLock<ActorId> = LazyLock::new(|| {
-    ActorId::new("unknown", "system", "default", "unknown").expect("constant fallback actor id is valid")
+    ActorId::new("unknown", "system", "default", "unknown")
+        .expect("constant fallback actor id is valid")
 });
 
 /// Metric `action` label and loop control for the outcome of `handle_exit`.
 ///
 /// A behavior error terminates the actor, like `Propagate`, but is counted separately.
-pub(super) fn classify_exit_action(result: &Result<ExitAction, ActorError>) -> (&'static str, LoopControl) {
+pub(super) fn classify_exit_action(
+    result: &Result<ExitAction, ActorError>,
+) -> (&'static str, LoopControl) {
     match result {
         Ok(ExitAction::ExitActionHandle) => ("handle", LoopControl::Continue),
         // Unspecified defaults to propagating, like the proto contract.
-        Ok(ExitAction::ExitActionPropagate | ExitAction::ExitActionUnspecified) => ("propagate", LoopControl::Exit),
+        Ok(ExitAction::ExitActionPropagate | ExitAction::ExitActionUnspecified) => {
+            ("propagate", LoopControl::Exit)
+        }
         Err(_) => ("error", LoopControl::Exit),
     }
 }
@@ -58,7 +63,11 @@ pub(super) fn linked_exit_reason(from: ActorId, reason: ExitReason) -> ExitReaso
 impl MessageLoop {
     /// Handles an EXIT signal from `from`; `reason_wire` is the wire form written by
     /// `exit_reason_to_string`. EXIT messages are never acked: they are control traffic.
-    pub(super) async fn handle_exit_signal(&mut self, from: &str, reason_wire: &str) -> LoopControl {
+    pub(super) async fn handle_exit_signal(
+        &mut self,
+        from: &str,
+        reason_wire: &str,
+    ) -> LoopControl {
         let Ok(reason) = reason_wire.parse::<ExitReason>();
         if self.context.trap_exit {
             self.handle_trapped_exit(from, reason).await
@@ -73,14 +82,20 @@ impl MessageLoop {
         self.notify_facets_of_exit(from, &reason).await;
 
         let from_id = self.resolve_linked_actor(from);
-        let result = self.behavior.write().await.handle_exit(&self.context, &from_id, &reason).await;
+        let result = self
+            .behavior
+            .write()
+            .await
+            .handle_exit(&self.context, &from_id, &reason)
+            .await;
         let (action, control) = classify_exit_action(&result);
         self.record_exit_handled(action);
 
         match result {
             Ok(ExitAction::ExitActionPropagate | ExitAction::ExitActionUnspecified) => {
                 tracing::info!(actor_id = %self.actor_id, from, reason = ?reason, "EXIT from linked actor; propagating");
-                self.terminate_self(TerminateReason::LinkedExit, reason).await;
+                self.terminate_self(TerminateReason::LinkedExit, reason)
+                    .await;
             }
             Ok(ExitAction::ExitActionHandle) => {
                 if tracing::enabled!(tracing::Level::DEBUG) {
@@ -90,11 +105,16 @@ impl MessageLoop {
             Err(error) => {
                 self.metrics
                     .labels()
-                    .counter_with("plexspaces_actor_exit_handle_errors_total", "reason", super::metrics::error_kind(&error))
+                    .counter_with(
+                        "plexspaces_actor_exit_handle_errors_total",
+                        "reason",
+                        super::metrics::error_kind(&error),
+                    )
                     .increment(1);
                 tracing::error!(actor_id = %self.actor_id, from, error = %error, "Error handling EXIT; terminating actor");
                 let failure = ExitReason::Error(format!("handle_exit failed: {error}"));
-                self.terminate_self(TerminateReason::ExitHandlerFailed, failure).await;
+                self.terminate_self(TerminateReason::ExitHandlerFailed, failure)
+                    .await;
             }
         }
         control
@@ -109,14 +129,20 @@ impl MessageLoop {
         tracing::info!(actor_id = %self.actor_id, from, reason = ?reason, "EXIT from linked actor; not trapping, terminating");
 
         let linked = linked_exit_reason(self.resolve_linked_actor(from), reason);
-        self.terminate_self(TerminateReason::LinkedExit, linked).await;
+        self.terminate_self(TerminateReason::LinkedExit, linked)
+            .await;
         LoopControl::Exit
     }
 
     /// Calls `on_exit` on every facet and records how long it took and how many failed.
     async fn notify_facets_of_exit(&self, from: &str, reason: &ExitReason) {
         let started = Instant::now();
-        let errors = self.facets.write().await.call_on_exit(&self.actor_id, from, reason).await;
+        let errors = self
+            .facets
+            .write()
+            .await
+            .call_on_exit(&self.actor_id, from, reason)
+            .await;
         let elapsed = started.elapsed();
 
         let labels = self.metrics.labels();
@@ -125,7 +151,9 @@ impl MessageLoop {
                 tracing::debug!(actor_id = %self.actor_id, from, duration_ms = elapsed.as_millis(), "All facets handled EXIT signal");
             }
         } else {
-            labels.counter("plexspaces_actor_facet_exit_errors_total").increment(errors.len() as u64);
+            labels
+                .counter("plexspaces_actor_facet_exit_errors_total")
+                .increment(errors.len() as u64);
             tracing::warn!(
                 actor_id = %self.actor_id,
                 from,
@@ -133,7 +161,9 @@ impl MessageLoop {
                 "Some facets failed to handle EXIT signal; continuing with handle_exit"
             );
         }
-        labels.counter("plexspaces_actor_facet_exit_total").increment(1);
+        labels
+            .counter("plexspaces_actor_facet_exit_total")
+            .increment(1);
     }
 
     /// Counts one `handle_exit` outcome.

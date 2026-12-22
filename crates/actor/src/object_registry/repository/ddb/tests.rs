@@ -37,11 +37,11 @@ use super::write::{classify_cancellation, PutFailure};
 use crate::object_registry::repository::{DiscoverFilter, HeartbeatFailure, RepositoryError};
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{AttributeValue, CancellationReason, TableStatus};
-use std::time::Duration;
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
 use plexspaces_service_traits::{DiscoverCursor, ObjectKey};
 use prost::Message;
+use std::time::Duration;
 
 const ACTOR: i32 = ObjectType::ObjectTypeActor as i32;
 
@@ -82,7 +82,10 @@ fn only_tenant_and_namespace_scoped_callers_without_heartbeat_ranges_use_the_ind
         last_heartbeat_before: Some(5),
         ..Default::default()
     };
-    assert!(!is_index_query(&scoped_ctx(), &ranged), "heartbeats are not indexed");
+    assert!(
+        !is_index_query(&scoped_ctx(), &ranged),
+        "heartbeats are not indexed"
+    );
 }
 
 #[test]
@@ -99,7 +102,11 @@ fn scan_filter_selects_registrations_in_the_callers_scope_then_applies_filters()
         Some("sk = :sk AND tenant_id = :tenant_id AND #ns = :namespace AND object_type = :object_type AND node_id = :node_id")
     );
     assert_eq!(plan.names["#ns"], "namespace");
-    assert_eq!(plan.values[":sk"], s(SORT_KEY), "alias claim items are never scanned as registrations");
+    assert_eq!(
+        plan.values[":sk"],
+        s(SORT_KEY),
+        "alias claim items are never scanned as registrations"
+    );
     assert_eq!(plan.values.len(), 5);
 }
 
@@ -121,19 +128,31 @@ fn a_namespace_restriction_is_part_of_every_read_that_can_see_other_namespaces()
     assert_eq!(scan.values[":nsf1"], s("ns-c"));
 
     let node = plan_node_discover(&tenant_wide, "n1", &restricted);
-    assert_eq!(node.filter_expression.as_deref(), Some("#ns IN (:nsf0, :nsf1)"));
+    assert_eq!(
+        node.filter_expression.as_deref(),
+        Some("#ns IN (:nsf0, :nsf1)")
+    );
     assert_eq!(node.names["#ns"], "namespace");
 
     // The type index already pins one namespace: it serves a restriction that contains it, and
     // a restriction that excludes it falls back to the scan, which answers empty.
-    assert!(is_index_query(&RequestContext::new_without_auth("t1".to_string(), "ns-a".to_string()), &restricted));
+    assert!(is_index_query(
+        &RequestContext::new_without_auth("t1".to_string(), "ns-a".to_string()),
+        &restricted
+    ));
     assert!(!is_index_query(&scoped_ctx(), &restricted));
-    assert_eq!(discover_route(&scoped_ctx(), &restricted), DiscoverRoute::Table);
+    assert_eq!(
+        discover_route(&scoped_ctx(), &restricted),
+        DiscoverRoute::Table
+    );
 }
 
 #[test]
 fn an_empty_namespace_restriction_plans_a_condition_no_item_satisfies() {
-    let nothing = DiscoverFilter { namespaces: Some(Vec::new()), ..Default::default() };
+    let nothing = DiscoverFilter {
+        namespaces: Some(Vec::new()),
+        ..Default::default()
+    };
     let tenant_wide = RequestContext::new_without_auth("t1".to_string(), String::new());
 
     let scan = plan_scan(&tenant_wide, &nothing);
@@ -141,10 +160,16 @@ fn an_empty_namespace_restriction_plans_a_condition_no_item_satisfies() {
         scan.filter_expression.as_deref(),
         Some("sk = :sk AND attribute_not_exists(pk) AND tenant_id = :tenant_id")
     );
-    assert!(scan.names.is_empty(), "DynamoDB rejects an alias nothing references");
+    assert!(
+        scan.names.is_empty(),
+        "DynamoDB rejects an alias nothing references"
+    );
 
     let node = plan_node_discover(&tenant_wide, "n1", &nothing);
-    assert_eq!(node.filter_expression.as_deref(), Some("attribute_not_exists(pk)"));
+    assert_eq!(
+        node.filter_expression.as_deref(),
+        Some("attribute_not_exists(pk)")
+    );
     assert!(node.names.is_empty());
 
     // No namespace is in the empty set, so the type index is never the route.
@@ -153,10 +178,17 @@ fn an_empty_namespace_restriction_plans_a_condition_no_item_satisfies() {
 
 #[test]
 fn a_tenant_admin_scan_stays_in_its_tenant_while_the_system_scan_is_unscoped() {
-    let tenant_admin = RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
+    let tenant_admin =
+        RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
     let plan = plan_scan(&tenant_admin, &DiscoverFilter::default());
-    assert_eq!(plan.filter_expression.as_deref(), Some("sk = :sk AND tenant_id = :tenant_id"));
-    assert!(plan.names.is_empty(), "no namespace condition when the caller names none");
+    assert_eq!(
+        plan.filter_expression.as_deref(),
+        Some("sk = :sk AND tenant_id = :tenant_id")
+    );
+    assert!(
+        plan.names.is_empty(),
+        "no namespace condition when the caller names none"
+    );
 
     let plan = plan_scan(&RequestContext::system_admin(), &DiscoverFilter::default());
     assert_eq!(plan.filter_expression.as_deref(), Some("sk = :sk"));
@@ -177,7 +209,10 @@ fn query_by_type_uses_the_type_index_with_a_prefix_condition() {
         plan.key_condition,
         "tenant_namespace = :tn AND begins_with(object_type_id, :tp)"
     );
-    assert_eq!(plan.filter_expression.as_deref(), Some("health_status = :hs"));
+    assert_eq!(
+        plan.filter_expression.as_deref(),
+        Some("health_status = :hs")
+    );
     assert_eq!(plan.values[":tp"], s(&format!("{ACTOR}#")));
 }
 
@@ -185,28 +220,43 @@ fn query_by_type_uses_the_type_index_with_a_prefix_condition() {
 fn several_health_statuses_become_one_in_condition_without_duplicates() {
     let filter = DiscoverFilter {
         health_status: Some(HealthStatus::HealthStatusHealthy),
-        health_statuses: vec![HealthStatus::HealthStatusDegraded, HealthStatus::HealthStatusHealthy],
+        health_statuses: vec![
+            HealthStatus::HealthStatusDegraded,
+            HealthStatus::HealthStatusHealthy,
+        ],
         ..Default::default()
     };
     let healthy = HealthStatus::HealthStatusHealthy as i32;
     let degraded = HealthStatus::HealthStatusDegraded as i32;
 
     let query = plan_query(make_tenant_namespace("t1", "ns1"), &filter);
-    assert_eq!(query.filter_expression.as_deref(), Some("health_status IN (:hs0, :hs1)"));
+    assert_eq!(
+        query.filter_expression.as_deref(),
+        Some("health_status IN (:hs0, :hs1)")
+    );
     assert_eq!(query.values[":hs0"], AttributeValue::N(healthy.to_string()));
-    assert_eq!(query.values[":hs1"], AttributeValue::N(degraded.to_string()));
+    assert_eq!(
+        query.values[":hs1"],
+        AttributeValue::N(degraded.to_string())
+    );
 
     let scan = plan_scan(&RequestContext::system_admin(), &filter);
     assert_eq!(
         scan.filter_expression.as_deref(),
         Some("sk = :sk AND health_status IN (:health_status0, :health_status1)")
     );
-    assert_eq!(scan.values[":health_status1"], AttributeValue::N(degraded.to_string()));
+    assert_eq!(
+        scan.values[":health_status1"],
+        AttributeValue::N(degraded.to_string())
+    );
 }
 
 #[test]
 fn unfiltered_query_reads_the_whole_partition() {
-    let plan = plan_query(make_tenant_namespace("t1", "ns1"), &DiscoverFilter::default());
+    let plan = plan_query(
+        make_tenant_namespace("t1", "ns1"),
+        &DiscoverFilter::default(),
+    );
     assert_eq!(plan.index_name, TYPE_INDEX);
     assert_eq!(plan.key_condition, "tenant_namespace = :tn");
 }
@@ -223,18 +273,33 @@ fn every_attribute_a_query_filters_on_is_projected_into_its_index() {
         "heartbeat_failure_count",
         "max_heartbeat_failures",
     ] {
-        assert!(type_index.projected.contains(&attribute), "type_index lacks {attribute}");
+        assert!(
+            type_index.projected.contains(&attribute),
+            "type_index lacks {attribute}"
+        );
     }
     let node_index = INDEXES.iter().find(|i| i.name == NODE_INDEX).unwrap();
     // Cascades filter on health and namespace; a discover by node also on type and category.
-    for attribute in ["health_status", "namespace", "object_type", "object_category"] {
-        assert!(node_index.projected.contains(&attribute), "node_index lacks {attribute}");
+    for attribute in [
+        "health_status",
+        "namespace",
+        "object_type",
+        "object_category",
+    ] {
+        assert!(
+            node_index.projected.contains(&attribute),
+            "node_index lacks {attribute}"
+        );
     }
     // The heartbeat time and `updated_at` change on every heartbeat, so no index projects them
     // and a heartbeat writes the base item only.
     for index in &INDEXES {
         for heartbeat_attribute in ["last_heartbeat", "updated_at"] {
-            assert!(!index.projected.contains(&heartbeat_attribute), "{} projects {heartbeat_attribute}", index.name);
+            assert!(
+                !index.projected.contains(&heartbeat_attribute),
+                "{} projects {heartbeat_attribute}",
+                index.name
+            );
         }
     }
 }
@@ -243,12 +308,19 @@ fn every_attribute_a_query_filters_on_is_projected_into_its_index() {
 fn an_existing_index_that_projects_too_little_is_reported() {
     let complete: Vec<(String, Vec<String>)> = INDEXES
         .iter()
-        .map(|i| (i.name.to_string(), i.projected.iter().map(|a| a.to_string()).collect()))
+        .map(|i| {
+            (
+                i.name.to_string(),
+                i.projected.iter().map(|a| a.to_string()).collect(),
+            )
+        })
         .collect();
     assert!(under_projected_indexes(&complete).is_empty());
 
     let mut old = complete;
-    old[0].1.retain(|attribute| attribute != "heartbeat_failure_count");
+    old[0]
+        .1
+        .retain(|attribute| attribute != "heartbeat_failure_count");
     assert_eq!(under_projected_indexes(&old), [TYPE_INDEX]);
 }
 
@@ -269,7 +341,11 @@ async fn waiting_for_a_table_returns_once_it_is_active() {
     let polls = std::cell::Cell::new(0);
     poll_until_active("t", Duration::from_secs(60), Duration::from_secs(1), || {
         polls.set(polls.get() + 1);
-        let status = if polls.get() < 3 { TableStatus::Creating } else { TableStatus::Active };
+        let status = if polls.get() < 3 {
+            TableStatus::Creating
+        } else {
+            TableStatus::Active
+        };
         async move { Ok(Some(status)) }
     })
     .await
@@ -312,7 +388,10 @@ fn paging_skips_the_offset_then_stops_at_the_limit() {
 #[test]
 fn paging_skips_items_that_are_not_registrations() {
     // A key-only item (a partial write of an older layout) must not fail every listing.
-    let phantom = Item::from([("pk".to_string(), s("2.t1/3.ns1/1/ghost")), ("sk".to_string(), s(SORT_KEY))]);
+    let phantom = Item::from([
+        ("pk".to_string(), s("2.t1/3.ns1/1/ghost")),
+        ("sk".to_string(), s(SORT_KEY)),
+    ]);
     let items = vec![phantom, item_with_blob(&registration("real"))];
 
     let page = page_registrations(&items, &DiscoverFilter::default(), 0, 10).unwrap();
@@ -324,7 +403,10 @@ fn paging_skips_items_that_are_not_registrations() {
 fn paging_applies_the_label_post_filter() {
     let mut labelled = registration("labelled");
     labelled.labels = vec!["gpu".to_string()];
-    let items = vec![item_with_blob(&registration("plain")), item_with_blob(&labelled)];
+    let items = vec![
+        item_with_blob(&registration("plain")),
+        item_with_blob(&labelled),
+    ];
     let filter = DiscoverFilter {
         labels: Some(vec!["gpu".to_string()]),
         ..Default::default()
@@ -354,8 +436,14 @@ fn built_item_carries_keys_and_skips_empty_optionals() {
     assert_eq!(item["tenant_namespace"], s("2.t1/3.ns1"));
     assert_eq!(item["tenant_id"], s("t1"));
     assert_eq!(item["namespace"], s("ns1"));
-    assert_eq!(item["max_heartbeat_failures"], AttributeValue::N("3".to_string()));
-    assert_eq!(item["heartbeat_failure_count"], AttributeValue::N("0".to_string()));
+    assert_eq!(
+        item["max_heartbeat_failures"],
+        AttributeValue::N("3".to_string())
+    );
+    assert_eq!(
+        item["heartbeat_failure_count"],
+        AttributeValue::N("0".to_string())
+    );
     assert!(!item.contains_key("alias"));
     assert_eq!(item["node_id"], s("node-1"));
     assert_eq!(item["last_heartbeat"], AttributeValue::N("42".to_string()));
@@ -377,8 +465,14 @@ fn parsing_without_a_blob_fails_but_merged_parsing_skips() {
 fn merged_parsing_overlays_health_attributes() {
     let mut item = item_with_blob(&registration("actor-1"));
     item.insert("health_status".into(), AttributeValue::N("3".into()));
-    item.insert("heartbeat_failure_count".into(), AttributeValue::N("2".into()));
-    item.insert("max_heartbeat_failures".into(), AttributeValue::N("0".into()));
+    item.insert(
+        "heartbeat_failure_count".into(),
+        AttributeValue::N("2".into()),
+    );
+    item.insert(
+        "max_heartbeat_failures".into(),
+        AttributeValue::N("0".into()),
+    );
 
     let merged = parse_merged_registration(&item).unwrap().unwrap();
     assert_eq!(merged.health_status, 3);
@@ -395,26 +489,56 @@ fn object_types_with_the_same_id_have_different_keys() {
     let mut node = registration("x");
     node.object_type = ObjectType::ObjectTypeNode as i32;
     let actor = registration("x");
-    assert_ne!(build_item(&scoped_ctx(), &node, 1)["pk"], build_item(&scoped_ctx(), &actor, 1)["pk"]);
+    assert_ne!(
+        build_item(&scoped_ctx(), &node, 1)["pk"],
+        build_item(&scoped_ctx(), &actor, 1)["pk"]
+    );
 }
 
 #[test]
 fn scope_keys_are_injective_across_separator_characters() {
     // The same concatenation split differently must not collide.
-    let pairs = [("a", "b/c"), ("a/b", "c"), ("a/1.b", "c"), ("a", "1.b/c"), ("", "abc"), ("abc", "")];
+    let pairs = [
+        ("a", "b/c"),
+        ("a/b", "c"),
+        ("a/1.b", "c"),
+        ("a", "1.b/c"),
+        ("", "abc"),
+        ("abc", ""),
+    ];
     let mut seen = std::collections::HashSet::new();
     for (tenant, namespace) in pairs {
-        assert!(seen.insert(make_tenant_namespace(tenant, namespace)), "{tenant:?} {namespace:?}");
+        assert!(
+            seen.insert(make_tenant_namespace(tenant, namespace)),
+            "{tenant:?} {namespace:?}"
+        );
     }
-    assert_ne!(make_pk("a", "b", ACTOR, "c/d"), make_pk("a", "b", ACTOR, "c"));
-    assert_ne!(make_pk("t", "ns", ACTOR, "x"), make_pk("t", "n", ACTOR, "sx"));
-    assert_ne!(make_alias_pk("t1", "ns", "x"), make_alias_pk("t2", "ns", "x"));
+    assert_ne!(
+        make_pk("a", "b", ACTOR, "c/d"),
+        make_pk("a", "b", ACTOR, "c")
+    );
+    assert_ne!(
+        make_pk("t", "ns", ACTOR, "x"),
+        make_pk("t", "n", ACTOR, "sx")
+    );
+    assert_ne!(
+        make_alias_pk("t1", "ns", "x"),
+        make_alias_pk("t2", "ns", "x")
+    );
 }
 
 #[test]
 fn tenants_never_share_a_partition_key() {
-    let a = build_item(&RequestContext::new_without_auth("a".into(), "ns".into()), &registration("o"), 1);
-    let b = build_item(&RequestContext::new_without_auth("b".into(), "ns".into()), &registration("o"), 1);
+    let a = build_item(
+        &RequestContext::new_without_auth("a".into(), "ns".into()),
+        &registration("o"),
+        1,
+    );
+    let b = build_item(
+        &RequestContext::new_without_auth("b".into(), "ns".into()),
+        &registration("o"),
+        1,
+    );
     assert_ne!(a["pk"], b["pk"]);
     assert_ne!(a["tenant_namespace"], b["tenant_namespace"]);
 }
@@ -438,7 +562,10 @@ fn a_new_aliased_object_claims_its_alias_in_the_same_transaction() {
 
     let claim = plan.claim.expect("claim");
     assert_eq!(claim["pk"], s(&make_alias_pk("t1", "ns1", "worker:a")));
-    assert_eq!(claim["owner_pk"], plan.registration["pk"], "the registration owns its claim");
+    assert_eq!(
+        claim["owner_pk"], plan.registration["pk"],
+        "the registration owns its claim"
+    );
     assert_eq!(plan.registration["alias"], s("worker:a"));
     assert!(plan.release.is_none());
 }
@@ -456,7 +583,10 @@ fn replacing_an_alias_releases_the_old_claim_and_keeping_it_releases_nothing() {
 
     let unchanged = plan_put(&scoped_ctx(), &reg, Some("worker:b"), 1);
     assert!(unchanged.release.is_none());
-    assert!(unchanged.claim.is_some(), "re-claiming our own alias is allowed by the claim condition");
+    assert!(
+        unchanged.claim.is_some(),
+        "re-claiming our own alias is allowed by the claim condition"
+    );
 }
 
 #[test]
@@ -475,24 +605,46 @@ fn dropping_the_alias_releases_the_claim_and_an_unaliased_new_object_writes_the_
 fn node_cascade_of_a_scope_stays_in_its_tenant_and_namespace() {
     let plan = plan_node_cascade(&scoped_ctx(), "node-9");
     assert_eq!(plan.index_name, NODE_INDEX);
-    assert_eq!(plan.key_condition, "node_id = :nid AND tenant_namespace = :tn");
-    assert_eq!(plan.filter_expression.as_deref(), Some("health_status IN (:h1, :h2, :h4)"));
+    assert_eq!(
+        plan.key_condition,
+        "node_id = :nid AND tenant_namespace = :tn"
+    );
+    assert_eq!(
+        plan.filter_expression.as_deref(),
+        Some("health_status IN (:h1, :h2, :h4)")
+    );
     assert_eq!(plan.values[":tn"], s("2.t1/3.ns1"));
-    assert_eq!(plan.values[":h4"], AttributeValue::N((HealthStatus::HealthStatusStarting as i32).to_string()));
-    assert!(!plan.values.values().any(|v| *v == AttributeValue::N((HealthStatus::HealthStatusDead as i32).to_string())));
+    assert_eq!(
+        plan.values[":h4"],
+        AttributeValue::N((HealthStatus::HealthStatusStarting as i32).to_string())
+    );
+    assert!(!plan
+        .values
+        .values()
+        .any(|v| *v == AttributeValue::N((HealthStatus::HealthStatusDead as i32).to_string())));
     assert!(plan.names.is_empty());
 }
 
 #[test]
 fn node_cascade_of_the_system_scope_reaches_every_tenant() {
     let plan = plan_node_cascade(&RequestContext::system_admin(), "node-9");
-    assert_eq!(plan.key_condition, "node_id = :nid", "no tenant in the key: all tenants");
+    assert_eq!(
+        plan.key_condition, "node_id = :nid",
+        "no tenant in the key: all tenants"
+    );
     assert!(!plan.values.contains_key(":tn"));
-    assert_eq!(plan.filter_expression.as_deref(), Some("health_status IN (:h1, :h2, :h4)"));
+    assert_eq!(
+        plan.filter_expression.as_deref(),
+        Some("health_status IN (:h1, :h2, :h4)")
+    );
 
-    let in_namespace = RequestContext::new_without_auth(String::new(), "ns1".to_string()).with_admin(true);
+    let in_namespace =
+        RequestContext::new_without_auth(String::new(), "ns1".to_string()).with_admin(true);
     let plan = plan_node_cascade(&in_namespace, "node-9");
-    assert_eq!(plan.filter_expression.as_deref(), Some("health_status IN (:h1, :h2, :h4) AND #ns = :ns"));
+    assert_eq!(
+        plan.filter_expression.as_deref(),
+        Some("health_status IN (:h1, :h2, :h4) AND #ns = :ns")
+    );
     assert_eq!(plan.names["#ns"], "namespace");
 }
 
@@ -514,7 +666,10 @@ fn stale_scan_is_confined_to_the_scope_unless_it_is_the_system_scope() {
          AND tenant_id = :tid AND #ns = :ns"
     );
     assert_eq!(scoped.names["#ns"], "namespace");
-    assert_eq!(scoped.values[":cutoff"], AttributeValue::N("100".to_string()));
+    assert_eq!(
+        scoped.values[":cutoff"],
+        AttributeValue::N("100".to_string())
+    );
 
     let all = plan_stale(&RequestContext::system_admin(), 100, None);
     assert!(!all.filter_expression.unwrap().contains("tenant_id"));
@@ -524,8 +679,15 @@ fn stale_scan_is_confined_to_the_scope_unless_it_is_the_system_scope() {
 
 #[test]
 fn stale_scan_filters_the_object_type_inside_the_filter_expression() {
-    let typed = plan_stale(&RequestContext::system_admin(), 100, Some(&ObjectType::ObjectTypeNode));
-    assert!(typed.filter_expression.unwrap().contains("object_type = :object_type"));
+    let typed = plan_stale(
+        &RequestContext::system_admin(),
+        100,
+        Some(&ObjectType::ObjectTypeNode),
+    );
+    assert!(typed
+        .filter_expression
+        .unwrap()
+        .contains("object_type = :object_type"));
     assert_eq!(
         typed.values[":object_type"],
         AttributeValue::N((ObjectType::ObjectTypeNode as i32).to_string())
@@ -555,9 +717,17 @@ fn table_declares_every_index_and_its_key_attributes_once() {
     let attributes = attribute_definitions();
     let declared: Vec<_> = attributes.iter().map(|(n, _)| *n).collect();
     let unique: std::collections::HashSet<_> = declared.iter().collect();
-    assert_eq!(declared.len(), unique.len(), "duplicate attribute definition");
+    assert_eq!(
+        declared.len(),
+        unique.len(),
+        "duplicate attribute definition"
+    );
     for index in &INDEXES {
-        assert!(declared.contains(&index.hash.0), "{} hash undeclared", index.name);
+        assert!(
+            declared.contains(&index.hash.0),
+            "{} hash undeclared",
+            index.name
+        );
         if let Some((range, _)) = index.range {
             assert!(declared.contains(&range), "{} range undeclared", index.name);
         }
@@ -574,9 +744,17 @@ fn every_item_key_attribute_matches_a_declared_index_key() {
     reg.object_category = "c".to_string();
     let item = build_item(&scoped_ctx(), &reg, 1);
     for index in &INDEXES {
-        assert!(item.contains_key(index.hash.0), "{} hash missing from item", index.name);
+        assert!(
+            item.contains_key(index.hash.0),
+            "{} hash missing from item",
+            index.name
+        );
         if let Some((range, _)) = index.range {
-            assert!(item.contains_key(range), "{} range missing from item", index.name);
+            assert!(
+                item.contains_key(range),
+                "{} range missing from item",
+                index.name
+            );
         }
         for attribute in index.projected {
             assert!(item.contains_key(*attribute), "{attribute} is not written");
@@ -603,11 +781,18 @@ async fn pages_are_followed_until_enough_items_matched() {
     let items = collect_pages(2, None, |start| {
         let call = calls.get();
         calls.set(call + 1);
-        assert_eq!(start.is_some(), call > 0, "start key only after the first page");
+        assert_eq!(
+            start.is_some(),
+            call > 0,
+            "start key only after the first page"
+        );
         async move {
             Ok(match call {
                 0 | 1 => (vec![], Some(key_item(call))),
-                2 => (vec![key_item(10), key_item(11), key_item(12)], Some(key_item(2))),
+                2 => (
+                    vec![key_item(10), key_item(11), key_item(12)],
+                    Some(key_item(2)),
+                ),
                 _ => panic!("fetched past the requested count"),
             })
         }
@@ -634,7 +819,10 @@ async fn paging_stops_at_the_last_page() {
 
 #[tokio::test]
 async fn paging_propagates_fetch_errors() {
-    let result = collect_pages(5, None, |_| async { Err(RepositoryError::Storage("boom".into())) }).await;
+    let result = collect_pages(5, None, |_| async {
+        Err(RepositoryError::Storage("boom".into()))
+    })
+    .await;
     assert!(matches!(result, Err(RepositoryError::Storage(_))));
 }
 
@@ -677,7 +865,10 @@ fn a_cursor_maps_to_the_exclusive_start_key_of_the_read_path() {
 
     let index = keyset_start_key(&key, PagedSource::TypeIndex);
     assert_eq!(index["pk"], table["pk"]);
-    assert_eq!(index["tenant_namespace"], s(&make_tenant_namespace("t1", "ns1")));
+    assert_eq!(
+        index["tenant_namespace"],
+        s(&make_tenant_namespace("t1", "ns1"))
+    );
     assert_eq!(index["object_type_id"], s(&format!("{ACTOR}#a/b")));
 }
 
@@ -695,27 +886,48 @@ fn a_node_index_cursor_resumes_by_table_key_node_and_scope() {
     assert_eq!(start["pk"], s(&make_pk("t1", "ns1", ACTOR, "a")));
     assert_eq!(start["sk"], s(SORT_KEY));
     assert_eq!(start["node_id"], s("node-9"));
-    assert_eq!(start["tenant_namespace"], s(&make_tenant_namespace("t1", "ns1")));
+    assert_eq!(
+        start["tenant_namespace"],
+        s(&make_tenant_namespace("t1", "ns1"))
+    );
     assert_eq!(start.len(), 4);
 }
 
 #[test]
 fn a_discover_naming_a_node_never_scans_unless_the_type_index_serves_it() {
-    let on_node = DiscoverFilter { node_id: Some("n1".to_string()), ..Default::default() };
+    let on_node = DiscoverFilter {
+        node_id: Some("n1".to_string()),
+        ..Default::default()
+    };
     let system = RequestContext::system_admin();
-    assert_eq!(discover_route(&system, &on_node), DiscoverRoute::NodeIndex("n1"));
+    assert_eq!(
+        discover_route(&system, &on_node),
+        DiscoverRoute::NodeIndex("n1")
+    );
     let no_namespace = RequestContext::new_without_auth("t1".to_string(), String::new());
-    assert_eq!(discover_route(&no_namespace, &on_node), DiscoverRoute::NodeIndex("n1"));
+    assert_eq!(
+        discover_route(&no_namespace, &on_node),
+        DiscoverRoute::NodeIndex("n1")
+    );
     // One tenant and namespace without a heartbeat range: the type index keeps serving it.
-    assert_eq!(discover_route(&scoped_ctx(), &on_node), DiscoverRoute::TypeIndex);
+    assert_eq!(
+        discover_route(&scoped_ctx(), &on_node),
+        DiscoverRoute::TypeIndex
+    );
     let ranged = DiscoverFilter {
         node_id: Some("n1".to_string()),
         last_heartbeat_before: Some(5),
         ..Default::default()
     };
-    assert_eq!(discover_route(&scoped_ctx(), &ranged), DiscoverRoute::NodeIndex("n1"));
+    assert_eq!(
+        discover_route(&scoped_ctx(), &ranged),
+        DiscoverRoute::NodeIndex("n1")
+    );
     // Nothing names a node: the wide scope still scans.
-    assert_eq!(discover_route(&system, &DiscoverFilter::default()), DiscoverRoute::Table);
+    assert_eq!(
+        discover_route(&system, &DiscoverFilter::default()),
+        DiscoverRoute::Table
+    );
 }
 
 #[test]
@@ -737,7 +949,8 @@ fn node_discover_of_the_system_scope_reaches_every_tenant_through_the_node_key()
     assert_eq!(plan.values[":nid"], s("n1"));
     assert!(plan.names.is_empty());
 
-    let in_namespace = RequestContext::new_without_auth(String::new(), "ns1".to_string()).with_admin(true);
+    let in_namespace =
+        RequestContext::new_without_auth(String::new(), "ns1".to_string()).with_admin(true);
     let plan = plan_node_discover(&in_namespace, "n1", &DiscoverFilter::default());
     assert_eq!(plan.filter_expression.as_deref(), Some("#ns = :ns"));
     assert_eq!(plan.names["#ns"], "namespace");
@@ -747,28 +960,41 @@ fn node_discover_of_the_system_scope_reaches_every_tenant_through_the_node_key()
 #[test]
 fn node_discover_of_a_tenant_stays_in_the_tenant_by_range_key() {
     let plan = plan_node_discover(&scoped_ctx(), "n1", &DiscoverFilter::default());
-    assert_eq!(plan.key_condition, "node_id = :nid AND tenant_namespace = :tn");
+    assert_eq!(
+        plan.key_condition,
+        "node_id = :nid AND tenant_namespace = :tn"
+    );
     assert_eq!(plan.values[":tn"], s(&make_tenant_namespace("t1", "ns1")));
     assert!(plan.filter_expression.is_none());
 
     // Without a namespace the tenant's every namespace qualifies, and no other tenant's.
-    let no_namespace = RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
+    let no_namespace =
+        RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
     let plan = plan_node_discover(&no_namespace, "n1", &DiscoverFilter::default());
-    assert_eq!(plan.key_condition, "node_id = :nid AND begins_with(tenant_namespace, :tp)");
+    assert_eq!(
+        plan.key_condition,
+        "node_id = :nid AND begins_with(tenant_namespace, :tp)"
+    );
     let prefix = match &plan.values[":tp"] {
         AttributeValue::S(prefix) => prefix.clone(),
         other => panic!("{other:?}"),
     };
     assert!(make_tenant_namespace("t1", "any").starts_with(&prefix));
     assert!(make_tenant_namespace("t1", "").starts_with(&prefix));
-    assert!(!make_tenant_namespace("t10", "any").starts_with(&prefix), "length prefix keeps t10 out");
+    assert!(
+        !make_tenant_namespace("t10", "any").starts_with(&prefix),
+        "length prefix keeps t10 out"
+    );
     assert!(!make_tenant_namespace("t2", "any").starts_with(&prefix));
 }
 
 #[test]
 fn heartbeat_range_is_checked_on_the_stored_item() {
     let mut item = item_with_blob(&registration("a"));
-    item.insert("last_heartbeat".to_string(), AttributeValue::N("100".to_string()));
+    item.insert(
+        "last_heartbeat".to_string(),
+        AttributeValue::N("100".to_string()),
+    );
     let between = DiscoverFilter {
         last_heartbeat_after: Some(50),
         last_heartbeat_before: Some(150),
@@ -776,9 +1002,18 @@ fn heartbeat_range_is_checked_on_the_stored_item() {
     };
     assert!(heartbeat_in_range(&item, &between));
     assert!(heartbeat_in_range(&item, &DiscoverFilter::default()));
-    let too_late = DiscoverFilter { last_heartbeat_after: Some(100), ..Default::default() };
-    assert!(!heartbeat_in_range(&item, &too_late), "the bounds are exclusive");
-    let too_early = DiscoverFilter { last_heartbeat_before: Some(100), ..Default::default() };
+    let too_late = DiscoverFilter {
+        last_heartbeat_after: Some(100),
+        ..Default::default()
+    };
+    assert!(
+        !heartbeat_in_range(&item, &too_late),
+        "the bounds are exclusive"
+    );
+    let too_early = DiscoverFilter {
+        last_heartbeat_before: Some(100),
+        ..Default::default()
+    };
     assert!(!heartbeat_in_range(&item, &too_early));
 
     // No heartbeat attribute: a range matches nothing, as in a filter expression.
@@ -791,7 +1026,10 @@ fn heartbeat_range_is_checked_on_the_stored_item() {
 fn an_index_entry_without_table_keys_cannot_be_read_back() {
     let entry = Item::from([("pk".to_string(), s("p")), ("sk".to_string(), s(SORT_KEY))]);
     let key = table_key(&entry).unwrap();
-    assert_eq!((key["pk"].clone(), key["sk"].clone()), (s("p"), s(SORT_KEY)));
+    assert_eq!(
+        (key["pk"].clone(), key["sk"].clone()),
+        (s("p"), s(SORT_KEY))
+    );
     assert_eq!(key.len(), 2, "only the table key is requested");
     assert!(table_key(&Item::from([("pk".to_string(), s("p"))])).is_none());
 }
@@ -815,8 +1053,14 @@ async fn unprocessed_keys_are_requested_again_until_all_are_read() {
 
 #[tokio::test(start_paused = true)]
 async fn keys_that_stay_unprocessed_are_an_error_not_missing_items() {
-    let result = get_all(vec![key_item(1)], |keys| async move { Ok((Vec::new(), keys)) }).await;
-    assert!(matches!(result, Err(RepositoryError::Storage(message)) if message.contains("unprocessed")));
+    let result = get_all(
+        vec![key_item(1)],
+        |keys| async move { Ok((Vec::new(), keys)) },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RepositoryError::Storage(message)) if message.contains("unprocessed"))
+    );
 }
 
 #[test]
@@ -827,11 +1071,19 @@ fn the_cursor_of_a_stored_item_round_trips_to_its_key() {
     let key = object_key(&item).expect("a stored registration names its key");
 
     assert_eq!(
-        (key.tenant_id.as_str(), key.namespace.as_str(), key.object_type, key.object_id.as_str()),
+        (
+            key.tenant_id.as_str(),
+            key.namespace.as_str(),
+            key.object_type,
+            key.object_id.as_str()
+        ),
         ("t1", "ns1", ACTOR, "actor-7")
     );
     let token = DiscoverCursor::After(key.clone()).to_token();
-    assert_eq!(DiscoverCursor::from_token(&token).unwrap(), DiscoverCursor::After(key));
+    assert_eq!(
+        DiscoverCursor::from_token(&token).unwrap(),
+        DiscoverCursor::After(key)
+    );
     let mut incomplete = item;
     incomplete.remove("pk");
     assert!(object_key(&incomplete).is_none());
@@ -854,12 +1106,20 @@ fn the_key_of_an_index_entry_is_decoded_from_its_table_key() {
             .chain(["pk", "sk", "tenant_namespace", "object_type_id"].iter())
             .filter_map(|name| stored.get(*name).map(|v| (name.to_string(), v.clone())))
             .collect();
-        assert!(!entry.contains_key("tenant_id"), "the entry has no key attributes");
+        assert!(
+            !entry.contains_key("tenant_id"),
+            "the entry has no key attributes"
+        );
 
         let key = object_key(&entry).expect("decoded from pk");
 
         assert_eq!(
-            (key.tenant_id.as_str(), key.namespace.as_str(), key.object_type, key.object_id.as_str()),
+            (
+                key.tenant_id.as_str(),
+                key.namespace.as_str(),
+                key.object_type,
+                key.object_id.as_str()
+            ),
             (tenant, namespace, ACTOR, object_id)
         );
     }
@@ -867,7 +1127,15 @@ fn the_key_of_an_index_entry_is_decoded_from_its_table_key() {
 
 #[test]
 fn a_malformed_table_key_has_no_registry_key() {
-    for pk in ["", "x", "2.t1/3.ns/1", "2.t1", "9.t1/2.ns/1/id", "2.t1/2.ns/x/id", "2.t1/2.ns1/id"] {
+    for pk in [
+        "",
+        "x",
+        "2.t1/3.ns/1",
+        "2.t1",
+        "9.t1/2.ns/1/id",
+        "2.t1/2.ns/x/id",
+        "2.t1/2.ns1/id",
+    ] {
         let item = Item::from([("pk".to_string(), s(pk))]);
         assert!(object_key(&item).is_none(), "{pk:?}");
     }
@@ -876,9 +1144,18 @@ fn a_malformed_table_key_has_no_registry_key() {
 /// The failure outcome the DynamoDB compare-and-set writes, from a stored item.
 fn failure_after(status: HealthStatus, count: u32, max: u32) -> (u32, HealthStatus) {
     let mut item = item_with_blob(&registration("a"));
-    item.insert("health_status".to_string(), AttributeValue::N((status as i32).to_string()));
-    item.insert("heartbeat_failure_count".to_string(), AttributeValue::N(count.to_string()));
-    item.insert("max_heartbeat_failures".to_string(), AttributeValue::N(max.to_string()));
+    item.insert(
+        "health_status".to_string(),
+        AttributeValue::N((status as i32).to_string()),
+    );
+    item.insert(
+        "heartbeat_failure_count".to_string(),
+        AttributeValue::N(count.to_string()),
+    );
+    item.insert(
+        "max_heartbeat_failures".to_string(),
+        AttributeValue::N(max.to_string()),
+    );
     let current = parse_merged_registration(&item).unwrap().unwrap();
     let outcome = HeartbeatFailure::after(&current);
     (outcome.failures, outcome.status)
@@ -886,9 +1163,18 @@ fn failure_after(status: HealthStatus, count: u32, max: u32) -> (u32, HealthStat
 
 #[test]
 fn live_objects_count_failures_until_the_budget_is_spent() {
-    assert_eq!(failure_after(HealthStatus::HealthStatusHealthy, 0, 3), (1, HealthStatus::HealthStatusDegraded));
-    assert_eq!(failure_after(HealthStatus::HealthStatusDegraded, 1, 3), (2, HealthStatus::HealthStatusDegraded));
-    assert_eq!(failure_after(HealthStatus::HealthStatusDegraded, 2, 3), (3, HealthStatus::HealthStatusDead));
+    assert_eq!(
+        failure_after(HealthStatus::HealthStatusHealthy, 0, 3),
+        (1, HealthStatus::HealthStatusDegraded)
+    );
+    assert_eq!(
+        failure_after(HealthStatus::HealthStatusDegraded, 1, 3),
+        (2, HealthStatus::HealthStatusDegraded)
+    );
+    assert_eq!(
+        failure_after(HealthStatus::HealthStatusDegraded, 2, 3),
+        (3, HealthStatus::HealthStatusDead)
+    );
 }
 
 #[test]
@@ -899,14 +1185,21 @@ fn objects_that_are_not_live_keep_their_status_and_count() {
         HealthStatus::HealthStatusStarting,
         HealthStatus::HealthStatusUnknown,
     ] {
-        assert_eq!(failure_after(status.clone(), 1, 3), (1, status.clone()), "{status:?}");
+        assert_eq!(
+            failure_after(status.clone(), 1, 3),
+            (1, status.clone()),
+            "{status:?}"
+        );
     }
 }
 
 #[test]
 fn merged_parsing_overlays_the_heartbeat_time_too() {
     let mut item = item_with_blob(&registration("a"));
-    item.insert("last_heartbeat".to_string(), AttributeValue::N("1234".to_string()));
+    item.insert(
+        "last_heartbeat".to_string(),
+        AttributeValue::N("1234".to_string()),
+    );
     let merged = parse_merged_registration(&item).unwrap().unwrap();
     assert_eq!(merged.last_heartbeat.unwrap().seconds, 1234);
 }
@@ -914,10 +1207,16 @@ fn merged_parsing_overlays_the_heartbeat_time_too() {
 fn stale_item(heartbeat: Option<i64>, slot: Option<i64>) -> super::item::Item {
     let mut item = item_with_blob(&registration("a"));
     if let Some(heartbeat) = heartbeat {
-        item.insert("last_heartbeat".to_string(), AttributeValue::N(heartbeat.to_string()));
+        item.insert(
+            "last_heartbeat".to_string(),
+            AttributeValue::N(heartbeat.to_string()),
+        );
     }
     if let Some(slot) = slot {
-        item.insert("failure_slot".to_string(), AttributeValue::N(slot.to_string()));
+        item.insert(
+            "failure_slot".to_string(),
+            AttributeValue::N(slot.to_string()),
+        );
     }
     item
 }
@@ -926,18 +1225,48 @@ fn stale_item(heartbeat: Option<i64>, slot: Option<i64>) -> super::item::Item {
 fn a_failure_is_already_recorded_for_the_same_or_a_later_slot_or_a_new_heartbeat() {
     use super::item::failure_already_recorded;
     use plexspaces_service_traits::StaleObservation;
-    let observed = StaleObservation { last_heartbeat_secs: Some(100), slot: 4 };
+    let observed = StaleObservation {
+        last_heartbeat_secs: Some(100),
+        slot: 4,
+    };
 
-    assert!(!failure_already_recorded(&stale_item(Some(100), None), &observed), "no slot yet");
-    assert!(!failure_already_recorded(&stale_item(Some(100), Some(3)), &observed), "earlier slot");
-    assert!(failure_already_recorded(&stale_item(Some(100), Some(4)), &observed), "same slot");
-    assert!(failure_already_recorded(&stale_item(Some(100), Some(5)), &observed), "later slot");
-    assert!(failure_already_recorded(&stale_item(Some(130), None), &observed), "new heartbeat");
-    assert!(failure_already_recorded(&stale_item(None, None), &observed), "heartbeat vanished");
+    assert!(
+        !failure_already_recorded(&stale_item(Some(100), None), &observed),
+        "no slot yet"
+    );
+    assert!(
+        !failure_already_recorded(&stale_item(Some(100), Some(3)), &observed),
+        "earlier slot"
+    );
+    assert!(
+        failure_already_recorded(&stale_item(Some(100), Some(4)), &observed),
+        "same slot"
+    );
+    assert!(
+        failure_already_recorded(&stale_item(Some(100), Some(5)), &observed),
+        "later slot"
+    );
+    assert!(
+        failure_already_recorded(&stale_item(Some(130), None), &observed),
+        "new heartbeat"
+    );
+    assert!(
+        failure_already_recorded(&stale_item(None, None), &observed),
+        "heartbeat vanished"
+    );
 
-    let none_observed = StaleObservation { last_heartbeat_secs: None, slot: 1 };
-    assert!(!failure_already_recorded(&stale_item(None, None), &none_observed));
-    assert!(failure_already_recorded(&stale_item(Some(1), None), &none_observed));
+    let none_observed = StaleObservation {
+        last_heartbeat_secs: None,
+        slot: 1,
+    };
+    assert!(!failure_already_recorded(
+        &stale_item(None, None),
+        &none_observed
+    ));
+    assert!(failure_already_recorded(
+        &stale_item(Some(1), None),
+        &none_observed
+    ));
 }
 
 #[test]
@@ -948,12 +1277,19 @@ fn the_failure_condition_guards_heartbeat_and_slot_only_for_a_stale_observation(
     let (update, condition) = failure_expressions(None);
     assert!(!update.contains("failure_slot") && !condition.contains("failure_slot"));
 
-    let (update, condition) =
-        failure_expressions(Some(&StaleObservation { last_heartbeat_secs: Some(1), slot: 2 }));
+    let (update, condition) = failure_expressions(Some(&StaleObservation {
+        last_heartbeat_secs: Some(1),
+        slot: 2,
+    }));
     assert!(update.ends_with(", failure_slot = :slot"));
-    assert!(condition.contains("failure_slot < :slot") && condition.ends_with("last_heartbeat = :obs_hb"));
+    assert!(
+        condition.contains("failure_slot < :slot")
+            && condition.ends_with("last_heartbeat = :obs_hb")
+    );
 
-    let (_, condition) =
-        failure_expressions(Some(&StaleObservation { last_heartbeat_secs: None, slot: 2 }));
+    let (_, condition) = failure_expressions(Some(&StaleObservation {
+        last_heartbeat_secs: None,
+        slot: 2,
+    }));
     assert!(condition.ends_with("attribute_not_exists(last_heartbeat)"));
 }

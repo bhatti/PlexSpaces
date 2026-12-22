@@ -30,6 +30,15 @@ The compiled WASM is written to `<repo-root>/target/examples/typescript/chat_roo
 
 `app-config.toml` declares all nine actor types under the `ts-chat-room-large-scale` namespace with appropriate facets (virtual_actor, durability, timer, reminder, process_group).
 
+## Test
+
+With a node running (see [Getting started](../../../../docs/getting-started.md)):
+
+```bash
+./build.sh
+HTTP_PORT=8091 ./test.sh   # or ./test.sh 8091
+```
+
 ## References
 
 - [Architecture](../../../../docs/architecture.md)

@@ -22,7 +22,6 @@
 //! `blob_http_router::authenticate` (all `Member` rows), not by this table; the dashboard routes
 //! are covered below.
 //!
-//! ## Purpose
 //! An HTTP route that does what a gRPC method does must admit the same callers as that method's
 //! row in the policy table (`grpc_auth::policy_for`). Each handler of a route with a non-`Member`
 //! row calls [`authorize_caller`] with the gRPC method named by its [`GatedRoute`], so the two
@@ -114,35 +113,59 @@ pub(crate) const GATED_ROUTES: [GatedRoute; 8] = [
 ];
 
 /// `GET`/`POST`/`PUT` ask and tell, `DELETE` stop, of an actor.
-pub(crate) const ACTORS: OpenRoute = OpenRoute { path: "/api/v1/actors/{namespace}/{actor_type}" };
+pub(crate) const ACTORS: OpenRoute = OpenRoute {
+    path: "/api/v1/actors/{namespace}/{actor_type}",
+};
 /// Ask and tell of an actor with the explicit `/ask` suffix.
-pub(crate) const ACTORS_ASK: OpenRoute =
-    OpenRoute { path: "/api/v1/actors/{namespace}/{actor_type}/ask" };
+pub(crate) const ACTORS_ASK: OpenRoute = OpenRoute {
+    path: "/api/v1/actors/{namespace}/{actor_type}/ask",
+};
 /// The Prometheus exposition.
 pub(crate) const METRICS: OpenRoute = OpenRoute { path: "/metrics" };
 /// The WebSocket thin-client transport.
-pub(crate) const WS: OpenRoute =
-    OpenRoute { path: crate::http_routes::ws_routes::WS_UPGRADE_PATH };
+pub(crate) const WS: OpenRoute = OpenRoute {
+    path: crate::http_routes::ws_routes::WS_UPGRADE_PATH,
+};
 /// The caller's own session information.
-pub(crate) const AUTH_ME: OpenRoute = OpenRoute { path: "/api/v1/auth/me" };
+pub(crate) const AUTH_ME: OpenRoute = OpenRoute {
+    path: "/api/v1/auth/me",
+};
 /// Logout (clears the session cookie).
-pub(crate) const AUTH_LOGOUT: OpenRoute = OpenRoute { path: "/api/v1/auth/logout" };
+pub(crate) const AUTH_LOGOUT: OpenRoute = OpenRoute {
+    path: "/api/v1/auth/logout",
+};
 /// The caller's own API tokens: list and create.
-pub(crate) const AUTH_TOKENS: OpenRoute = OpenRoute { path: "/api/v1/auth/tokens" };
+pub(crate) const AUTH_TOKENS: OpenRoute = OpenRoute {
+    path: "/api/v1/auth/tokens",
+};
 /// Revocation of one of the caller's API tokens.
-pub(crate) const AUTH_TOKEN: OpenRoute = OpenRoute { path: "/api/v1/auth/tokens/{token_id}" };
+pub(crate) const AUTH_TOKEN: OpenRoute = OpenRoute {
+    path: "/api/v1/auth/tokens/{token_id}",
+};
 /// The public verification keys.
-pub(crate) const JWKS: OpenRoute = OpenRoute { path: "/.well-known/jwks.json" };
+pub(crate) const JWKS: OpenRoute = OpenRoute {
+    path: "/.well-known/jwks.json",
+};
 /// OIDC login redirect.
-pub(crate) const OIDC_LOGIN: OpenRoute = OpenRoute { path: "/api/v1/auth/oidc/login" };
+pub(crate) const OIDC_LOGIN: OpenRoute = OpenRoute {
+    path: "/api/v1/auth/oidc/login",
+};
 /// OIDC callback.
-pub(crate) const OIDC_CALLBACK: OpenRoute = OpenRoute { path: "/api/v1/auth/oidc/callback" };
+pub(crate) const OIDC_CALLBACK: OpenRoute = OpenRoute {
+    path: "/api/v1/auth/oidc/callback",
+};
 /// Redirect of `/apps/{tenant_id}/{app_id}` to its slash form.
-pub(crate) const APPS_REDIRECT: OpenRoute = OpenRoute { path: "/apps/{tenant_id}/{app_id}" };
+pub(crate) const APPS_REDIRECT: OpenRoute = OpenRoute {
+    path: "/apps/{tenant_id}/{app_id}",
+};
 /// `index.html` of a deployed application.
-pub(crate) const APPS_INDEX: OpenRoute = OpenRoute { path: "/apps/{tenant_id}/{app_id}/" };
+pub(crate) const APPS_INDEX: OpenRoute = OpenRoute {
+    path: "/apps/{tenant_id}/{app_id}/",
+};
 /// A static file of a deployed application.
-pub(crate) const APPS_FILE: OpenRoute = OpenRoute { path: "/apps/{tenant_id}/{app_id}/{*filepath}" };
+pub(crate) const APPS_FILE: OpenRoute = OpenRoute {
+    path: "/apps/{tenant_id}/{app_id}/{*filepath}",
+};
 
 /// Every ungated route of the node crate.
 #[cfg(test)]
@@ -191,7 +214,10 @@ pub(crate) fn authorize_caller(
     let claims =
         claims.ok_or_else(|| (StatusCode::UNAUTHORIZED, "Valid JWT required".to_string()))?;
     let policy = crate::grpc_auth::policy_for(grpc_method).ok_or_else(|| {
-        (StatusCode::FORBIDDEN, "this method is not available to your role".to_string())
+        (
+            StatusCode::FORBIDDEN,
+            "this method is not available to your role".to_string(),
+        )
     })?;
     crate::grpc_auth::check_user_class(policy, claims)
         .map_err(|(_, message)| (StatusCode::FORBIDDEN, message))
@@ -253,11 +279,19 @@ mod tests {
     ];
 
     fn gated(route: &GatedRoute, namespace: HttpNs) -> Row {
-        Row { path: route.path, counterpart: None, namespace }
+        Row {
+            path: route.path,
+            counterpart: None,
+            namespace,
+        }
     }
 
     fn open(route: &OpenRoute, counterpart: Counterpart, namespace: HttpNs) -> Row {
-        Row { path: route.path, counterpart: Some(counterpart), namespace }
+        Row {
+            path: route.path,
+            counterpart: Some(counterpart),
+            namespace,
+        }
     }
 
     /// One row per route of `GATED_ROUTES` and `OPEN_ROUTES`, keyed by path.
@@ -316,7 +350,11 @@ mod tests {
                 Counterpart::Rows(&["/plexspaces.security.v1.UserService/DeleteApiToken"]),
                 TENANT_ACCOUNTS,
             ),
-            open(&JWKS, Counterpart::Exempt("public keys; no gRPC method"), PUBLIC),
+            open(
+                &JWKS,
+                Counterpart::Exempt("public keys; no gRPC method"),
+                PUBLIC,
+            ),
             open(
                 &OIDC_LOGIN,
                 Counterpart::Exempt("login flow, public by nature; no gRPC method"),
@@ -334,7 +372,10 @@ mod tests {
     }
 
     fn row_of<'a>(table: &'a [Row], path: &str) -> &'a Row {
-        table.iter().find(|row| row.path == path).unwrap_or_else(|| panic!("{path} has no row"))
+        table
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap_or_else(|| panic!("{path} has no row"))
     }
 
     #[test]
@@ -345,8 +386,14 @@ mod tests {
         let mut rows: Vec<&str> = table.iter().map(|row| row.path).collect();
         paths.sort_unstable();
         rows.sort_unstable();
-        assert_eq!(rows, paths, "the route table and GATED_ROUTES/OPEN_ROUTES differ");
-        assert!(rows.windows(2).all(|pair| pair[0] != pair[1]), "a route has two rows");
+        assert_eq!(
+            rows, paths,
+            "the route table and GATED_ROUTES/OPEN_ROUTES differ"
+        );
+        assert!(
+            rows.windows(2).all(|pair| pair[0] != pair[1]),
+            "a route has two rows"
+        );
         for row in &table {
             assert_eq!(
                 row.counterpart.is_none(),
@@ -371,7 +418,10 @@ mod tests {
             let method = route.grpc_method;
             let policy = policy_for(method).unwrap_or_else(|| panic!("{method} is not classified"));
             assert!(
-                matches!(policy.user, UserAccess::TenantAdmin | UserAccess::SystemOnly),
+                matches!(
+                    policy.user,
+                    UserAccess::TenantAdmin | UserAccess::SystemOnly
+                ),
                 "{method} has a Member or Public row and needs no gate"
             );
             let admin_passes = policy.user == UserAccess::TenantAdmin;
@@ -396,7 +446,11 @@ mod tests {
                 Some(StatusCode::SERVICE_UNAVAILABLE),
                 "{method}"
             );
-            assert_eq!(status_of(authorize_caller(true, false, None, method)), None, "{method}");
+            assert_eq!(
+                status_of(authorize_caller(true, false, None, method)),
+                None,
+                "{method}"
+            );
         }
     }
 
@@ -431,8 +485,13 @@ mod tests {
     fn a_route_that_reaches_a_service_names_authorized_grpc_rows() {
         use crate::namespace_gate::{namespace_sources, NsSource};
         let rows = namespace_sources();
-        for Row { path, namespace, .. } in route_table() {
-            let HttpNs::Grpc(methods) = namespace else { continue };
+        for Row {
+            path, namespace, ..
+        } in route_table()
+        {
+            let HttpNs::Grpc(methods) = namespace else {
+                continue;
+            };
             assert!(!methods.is_empty(), "{path} names no gRPC row");
             for method in methods {
                 let source = rows.iter().find(|(row, _)| row == method).map(|(_, s)| s);
@@ -455,7 +514,11 @@ mod tests {
                 (&row.counterpart, &row.namespace)
             {
                 let declared = methods.iter().all(|method| rows.contains(method));
-                assert!(declared, "{} reaches rows its counterpart does not list", row.path);
+                assert!(
+                    declared,
+                    "{} reaches rows its counterpart does not list",
+                    row.path
+                );
             }
         }
     }
@@ -479,7 +542,10 @@ mod tests {
             "node/src/node/http_assembly.rs",
             "HTTP: carries the node's instance to the router assembly, calls nothing",
         ),
-        ("node/src/node/grpc_services.rs", "gRPC: tower layer + policy table"),
+        (
+            "node/src/node/grpc_services.rs",
+            "gRPC: tower layer + policy table",
+        ),
         (
             "node/src/node/grpc_server.rs",
             "gRPC: mounts the server behind the tower layer + policy table",
@@ -488,7 +554,10 @@ mod tests {
             "node/src/http_routes/deploy_routes.rs",
             "HTTP: policy_gate (DeployApplication, UndeployApplication)",
         ),
-        ("node/src/wasm_apps_loader.rs", "boot: system loader, no external caller"),
+        (
+            "node/src/wasm_apps_loader.rs",
+            "boot: system loader, no external caller",
+        ),
         (
             "test-utils/src/stub_peers.rs",
             "test stub: serves a fake ApplicationService (not the real impl) for peer tests",
@@ -549,7 +618,10 @@ mod tests {
                     && relative != "node/src/http_routes/policy_gate.rs"
             })
             .filter(|path| {
-                let mut names = NamesIdent { needles: &needles, found: false };
+                let mut names = NamesIdent {
+                    needles: &needles,
+                    found: false,
+                };
                 names.visit_file(&parse_file_at(path));
                 names.found
             })
@@ -560,8 +632,10 @@ mod tests {
             .collect();
         users.sort();
 
-        let mut allowed: Vec<&str> =
-            APPLICATION_SERVICE_USERS.iter().map(|(path, _)| *path).collect();
+        let mut allowed: Vec<&str> = APPLICATION_SERVICE_USERS
+            .iter()
+            .map(|(path, _)| *path)
+            .collect();
         allowed.sort_unstable();
         assert_eq!(
             users, allowed,
@@ -639,12 +713,16 @@ mod tests {
         let mut found = std::collections::BTreeSet::new();
         for file in files {
             for item in parse_file_at(&file).items {
-                let syn::Item::Impl(item) = item else { continue };
+                let syn::Item::Impl(item) = item else {
+                    continue;
+                };
                 if item.trait_.is_some() || is_test_only(&item.attrs) {
                     continue;
                 }
                 for member in item.items {
-                    let syn::ImplItem::Fn(method) = member else { continue };
+                    let syn::ImplItem::Fn(method) = member else {
+                        continue;
+                    };
                     let reachable = match &method.vis {
                         syn::Visibility::Public(_) => true,
                         syn::Visibility::Restricted(r) => r.path.is_ident("crate"),
@@ -656,8 +734,10 @@ mod tests {
                 }
             }
         }
-        let listed: std::collections::BTreeSet<String> =
-            APPLICATION_SERVICE_ENTRY_POINTS.iter().map(|name| name.to_string()).collect();
+        let listed: std::collections::BTreeSet<String> = APPLICATION_SERVICE_ENTRY_POINTS
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         assert_eq!(
             found, listed,
             "a public method was added to or removed from the application service: give it a \
@@ -690,7 +770,9 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{array} is declared"));
-        let syn::Expr::Array(elements) = &*item.expr else { panic!("{array} is an array") };
+        let syn::Expr::Array(elements) = &*item.expr else {
+            panic!("{array} is an array")
+        };
         elements
             .elems
             .iter()
@@ -726,7 +808,10 @@ mod tests {
             "fn f() { mount!(app.route(policy_gate::DEPLOY.path, h), ApplicationServiceImpl::new()); }",
         )
         .unwrap();
-        let mut names = NamesIdent { needles: &["ApplicationServiceImpl"], found: false };
+        let mut names = NamesIdent {
+            needles: &["ApplicationServiceImpl"],
+            found: false,
+        };
         names.visit_file(&file);
         assert!(names.found);
     }
@@ -737,7 +822,10 @@ mod tests {
         let declared = declared_routes(&gate);
         let mut tabled = listed_in(&gate, "GATED_ROUTES");
         tabled.extend(listed_in(&gate, "OPEN_ROUTES"));
-        assert_eq!(declared, tabled, "a route constant is missing from GATED_ROUTES/OPEN_ROUTES");
+        assert_eq!(
+            declared, tabled,
+            "a route constant is missing from GATED_ROUTES/OPEN_ROUTES"
+        );
 
         let mut scan = RouteScan::default();
         for file in rust_files_under(&crates_dir().join("node/src")) {
@@ -753,7 +841,10 @@ mod tests {
             .filter(|route| !matches!(route.path, Some(RoutePath::Const(_))))
             .map(|route| &route.path)
             .collect();
-        assert!(unnamed.is_empty(), "node routes must use a table constant as path: {unnamed:?}");
+        assert!(
+            unnamed.is_empty(),
+            "node routes must use a table constant as path: {unnamed:?}"
+        );
         let used: std::collections::BTreeSet<String> = scan
             .routes()
             .filter_map(|route| match &route.path {
@@ -763,6 +854,9 @@ mod tests {
             .collect();
         assert!(!used.is_empty(), "the scan found no registered route");
         let unknown: Vec<_> = used.difference(&tabled).collect();
-        assert!(unknown.is_empty(), "routes registered without a table row: {unknown:?}");
+        assert!(
+            unknown.is_empty(),
+            "routes registered without a table row: {unknown:?}"
+        );
     }
 }

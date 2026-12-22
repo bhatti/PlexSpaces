@@ -20,7 +20,10 @@ pub(crate) const VIRTUAL_ACTOR_FACET: &str = "virtual_actor";
 pub(crate) fn virtual_actor_facet(
     child: &ChildSpec,
 ) -> Option<&plexspaces_proto::common::v1::Facet> {
-    child.facets.iter().find(|facet| facet.r#type == VIRTUAL_ACTOR_FACET)
+    child
+        .facets
+        .iter()
+        .find(|facet| facet.r#type == VIRTUAL_ACTOR_FACET)
 }
 
 /// Returns `actor_identity` when present and valid (same rules as [`ActorId`] / proto
@@ -57,7 +60,10 @@ pub struct TreeLimits {
 
 impl Default for TreeLimits {
     fn default() -> Self {
-        Self { max_depth: DEFAULT_MAX_TREE_DEPTH, max_children: DEFAULT_MAX_TREE_CHILDREN }
+        Self {
+            max_depth: DEFAULT_MAX_TREE_DEPTH,
+            max_children: DEFAULT_MAX_TREE_CHILDREN,
+        }
     }
 }
 
@@ -155,7 +161,10 @@ pub(crate) async fn validate_declared_facets(
         plexspaces_actor::validate_facet_types(&child.facets, &registry).map_err(|e| {
             ApplicationError::ConfigError(format!(
                 "child '{}' declares facet '{}' which this node does not provide",
-                child.actor_identity.as_ref().map_or("?", |id| id.name.as_str()),
+                child
+                    .actor_identity
+                    .as_ref()
+                    .map_or("?", |id| id.name.as_str()),
                 e.facet_type
             ))
         })?;
@@ -231,7 +240,10 @@ pub(crate) async fn register_virtual_definitions(
             .map_err(|e| {
                 crate::ApplicationError::ConfigError(format!(
                     "registering the definition of child '{}': {e}",
-                    child_spec.actor_identity.as_ref().map_or("", |id| id.name.as_str())
+                    child_spec
+                        .actor_identity
+                        .as_ref()
+                        .map_or("", |id| id.name.as_str())
                 ))
             })?;
     }
@@ -261,7 +273,10 @@ mod shape_tests {
     fn supervisor(name: &str, children: Vec<ChildSpec>) -> ChildSpec {
         ChildSpec {
             role: "supervisor".to_string(),
-            supervisor: Some(SupervisorSpec { children, ..Default::default() }),
+            supervisor: Some(SupervisorSpec {
+                children,
+                ..Default::default()
+            }),
             ..worker(name, "sup")
         }
     }
@@ -275,16 +290,25 @@ mod shape_tests {
     }
 
     fn tree(children: Vec<ChildSpec>) -> SupervisorSpec {
-        SupervisorSpec { children, ..Default::default() }
+        SupervisorSpec {
+            children,
+            ..Default::default()
+        }
     }
 
     fn limits(max_depth: u32, max_children: u32) -> TreeLimits {
-        TreeLimits { max_depth, max_children }
+        TreeLimits {
+            max_depth,
+            max_children,
+        }
     }
 
     #[test]
     fn nesting_up_to_the_depth_limit_is_accepted_and_one_more_is_refused() {
-        let nested = tree(vec![supervisor("a", vec![supervisor("b", vec![worker("w", "w")])])]);
+        let nested = tree(vec![supervisor(
+            "a",
+            vec![supervisor("b", vec![worker("w", "w")])],
+        )]);
 
         assert!(validate_tree_shape("app", &nested, &limits(2, 100)).is_ok());
         let refused = validate_tree_shape("app", &nested, &limits(1, 100)).unwrap_err();
@@ -307,8 +331,14 @@ mod shape_tests {
 
     #[test]
     fn a_repeated_identity_is_refused_even_across_supervisors() {
-        let twice = tree(vec![worker("w", "class"), supervisor("s", vec![worker("w", "class")])]);
-        let distinct = tree(vec![worker("w", "one"), supervisor("s", vec![worker("w", "two")])]);
+        let twice = tree(vec![
+            worker("w", "class"),
+            supervisor("s", vec![worker("w", "class")]),
+        ]);
+        let distinct = tree(vec![
+            worker("w", "one"),
+            supervisor("s", vec![worker("w", "two")]),
+        ]);
 
         let refused = validate_tree_shape("app", &twice, &limits(4, 100)).unwrap_err();
         let text = config_text(refused);
@@ -332,9 +362,15 @@ mod shape_tests {
     fn zero_or_missing_config_keeps_the_defaults() {
         use plexspaces_proto::node::v1::SupervisionLimits;
         assert_eq!(TreeLimits::from_config(None), TreeLimits::default());
-        let zero = SupervisionLimits { max_tree_depth: 0, max_tree_children: 0 };
+        let zero = SupervisionLimits {
+            max_tree_depth: 0,
+            max_tree_children: 0,
+        };
         assert_eq!(TreeLimits::from_config(Some(&zero)), TreeLimits::default());
-        let set = SupervisionLimits { max_tree_depth: 3, max_tree_children: 7 };
+        let set = SupervisionLimits {
+            max_tree_depth: 3,
+            max_tree_children: 7,
+        };
         assert_eq!(TreeLimits::from_config(Some(&set)), limits(3, 7));
     }
 
@@ -359,7 +395,11 @@ mod shape_tests {
         let text = config_text(refused);
         assert!(text.contains("no facet registry"), "{text}");
         // Without a declared facet the registry is never consulted.
-        assert!(validate_declared_facets(&bare, &tree(vec![worker("w", "w")])).await.is_ok());
+        assert!(
+            validate_declared_facets(&bare, &tree(vec![worker("w", "w")]))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -367,11 +407,19 @@ mod shape_tests {
         let node =
             plexspaces_node::create_default_service_locator(Some("n".to_string()), None).await;
         let locator: Arc<dyn plexspaces_actor::ServiceLocator> = node;
-        let nested = tree(vec![supervisor("s", vec![facet_child("deep", "no_such_facet")])]);
+        let nested = tree(vec![supervisor(
+            "s",
+            vec![facet_child("deep", "no_such_facet")],
+        )]);
 
-        let refused = validate_declared_facets(&locator, &nested).await.unwrap_err();
+        let refused = validate_declared_facets(&locator, &nested)
+            .await
+            .unwrap_err();
 
         let text = refused.to_string();
-        assert!(text.contains("child 'deep' declares facet 'no_such_facet'"), "{text}");
+        assert!(
+            text.contains("child 'deep' declares facet 'no_such_facet'"),
+            "{text}"
+        );
     }
 }

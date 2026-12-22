@@ -18,8 +18,6 @@
 
 //! Dashboard HTTP Handlers
 //!
-//! ## Purpose
-//! Serves dashboard HTML pages and handles dashboard API requests.
 //! Routes:
 //! - GET / → Home page
 //! - GET /dashboard/node/{node_id} → Node detail page
@@ -66,8 +64,12 @@ pub type HttpGatewayState = (
     Option<Arc<dyn plexspaces_services::user_service::ApiTokenRepository>>,
 );
 
-const PAGE: RouteAccess = RouteAccess::Public { reason: "static page; its data calls carry the session" };
-const ASSET: RouteAccess = RouteAccess::Public { reason: "dashboard asset" };
+const PAGE: RouteAccess = RouteAccess::Public {
+    reason: "static page; its data calls carry the session",
+};
+const ASSET: RouteAccess = RouteAccess::Public {
+    reason: "dashboard asset",
+};
 
 const fn dashboard_route(
     method: Method,
@@ -75,7 +77,13 @@ const fn dashboard_route(
     access: RouteAccess,
     handler: &'static str,
 ) -> RouteDecl {
-    RouteDecl { method, path, access, handler, source: "dashboard/src/dashboard_handlers.rs" }
+    RouteDecl {
+        method,
+        path,
+        access,
+        handler,
+        source: "dashboard/src/dashboard_handlers.rs",
+    }
 }
 
 /// Every route of [`create_dashboard_router`].
@@ -87,16 +95,51 @@ pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 31] = [
     dashboard_route(Method::GET, "/", PAGE, "home_page"),
     dashboard_route(Method::GET, "/dashboard", PAGE, "home_page"),
     dashboard_route(Method::GET, "/dashboard/node/{node_id}", PAGE, "node_page"),
-    dashboard_route(Method::GET, "/dashboard/metrics", PAGE, "metrics_page_local"),
-    dashboard_route(Method::GET, "/dashboard/metrics/{node_id}", PAGE, "metrics_page"),
-    dashboard_route(Method::GET, "/dashboard/application/{name}", PAGE, "application_page"),
-    dashboard_route(Method::GET, "/dashboard/tenant/{tenant_id}", PAGE, "tenant_page"),
+    dashboard_route(
+        Method::GET,
+        "/dashboard/metrics",
+        PAGE,
+        "metrics_page_local",
+    ),
+    dashboard_route(
+        Method::GET,
+        "/dashboard/metrics/{node_id}",
+        PAGE,
+        "metrics_page",
+    ),
+    dashboard_route(
+        Method::GET,
+        "/dashboard/application/{name}",
+        PAGE,
+        "application_page",
+    ),
+    dashboard_route(
+        Method::GET,
+        "/dashboard/tenant/{tenant_id}",
+        PAGE,
+        "tenant_page",
+    ),
     dashboard_route(Method::GET, "/dashboard/users", PAGE, "users_page"),
     dashboard_route(Method::GET, "/dashboard/tokens", PAGE, "tokens_page"),
     dashboard_route(Method::GET, "/static/dashboard.css", ASSET, "serve_css"),
-    dashboard_route(Method::GET, "/static/dashboard/layout.js", ASSET, "serve_layout_js"),
-    dashboard_route(Method::GET, "/api/v1/dashboard/summary", RouteAccess::Authenticated, "api_summary"),
-    dashboard_route(Method::GET, "/api/v1/dashboard/nodes", RouteAccess::Authenticated, "api_nodes"),
+    dashboard_route(
+        Method::GET,
+        "/static/dashboard/layout.js",
+        ASSET,
+        "serve_layout_js",
+    ),
+    dashboard_route(
+        Method::GET,
+        "/api/v1/dashboard/summary",
+        RouteAccess::Authenticated,
+        "api_summary",
+    ),
+    dashboard_route(
+        Method::GET,
+        "/api/v1/dashboard/nodes",
+        RouteAccess::Authenticated,
+        "api_nodes",
+    ),
     dashboard_route(
         Method::GET,
         "/api/v1/dashboard/node/{node_id}",
@@ -115,14 +158,24 @@ pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 31] = [
         RouteAccess::Authenticated,
         "api_applications",
     ),
-    dashboard_route(Method::GET, "/api/v1/dashboard/tenants", RouteAccess::Authenticated, "api_tenants"),
+    dashboard_route(
+        Method::GET,
+        "/api/v1/dashboard/tenants",
+        RouteAccess::Authenticated,
+        "api_tenants",
+    ),
     dashboard_route(
         Method::GET,
         "/api/v1/dashboard/application/{name}",
         RouteAccess::Authenticated,
         "api_application_detail",
     ),
-    dashboard_route(Method::GET, "/api/v1/dashboard/actors", RouteAccess::Authenticated, "api_actors"),
+    dashboard_route(
+        Method::GET,
+        "/api/v1/dashboard/actors",
+        RouteAccess::Authenticated,
+        "api_actors",
+    ),
     dashboard_route(
         Method::GET,
         "/api/v1/dashboard/actor/{actor_id}",
@@ -147,7 +200,12 @@ pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 31] = [
         RouteAccess::Authenticated,
         "api_system_info",
     ),
-    dashboard_route(Method::GET, "/api/v1/dashboard/objects", RouteAccess::Authenticated, "api_objects"),
+    dashboard_route(
+        Method::GET,
+        "/api/v1/dashboard/objects",
+        RouteAccess::Authenticated,
+        "api_objects",
+    ),
     dashboard_route(
         Method::GET,
         "/api/v1/dashboard/keyvalue",
@@ -160,7 +218,12 @@ pub static DASHBOARD_HTTP_ROUTES: [RouteDecl; 31] = [
         RouteAccess::Authenticated,
         "api_tuplespaces",
     ),
-    dashboard_route(Method::GET, "/api/v1/dashboard/blobs", RouteAccess::Authenticated, "api_blobs"),
+    dashboard_route(
+        Method::GET,
+        "/api/v1/dashboard/blobs",
+        RouteAccess::Authenticated,
+        "api_blobs",
+    ),
     dashboard_route(
         Method::POST,
         "/api/v1/dashboard/blob/{blob_id}/presigned-url",
@@ -196,7 +259,10 @@ pub fn create_dashboard_router() -> Router<HttpGatewayState> {
         .route("/dashboard/node/{node_id}", get(pages::node_page))
         .route("/dashboard/metrics", get(pages::metrics_page_local))
         .route("/dashboard/metrics/{node_id}", get(pages::metrics_page))
-        .route("/dashboard/application/{name}", get(pages::application_page))
+        .route(
+            "/dashboard/application/{name}",
+            get(pages::application_page),
+        )
         .route("/dashboard/tenant/{tenant_id}", get(pages::tenant_page))
         .route("/dashboard/users", get(pages::users_page))
         .route("/dashboard/tokens", get(pages::tokens_page))
@@ -234,7 +300,10 @@ pub fn create_dashboard_router() -> Router<HttpGatewayState> {
             "/api/v1/dashboard/dependencies",
             get(system::api_dependencies),
         )
-        .route("/api/v1/dashboard/system-info", get(system::api_system_info))
+        .route(
+            "/api/v1/dashboard/system-info",
+            get(system::api_system_info),
+        )
         .route("/api/v1/dashboard/objects", get(registry::api_objects))
         .route("/api/v1/dashboard/keyvalue", get(registry::api_keyvalues))
         .route(
@@ -308,13 +377,30 @@ mod tests {
         /// `(method, path, handler)` of every route the source registers.
         fn registered() -> Vec<(String, String, String)> {
             let scan = RouteScan::of_file(&parse_source(SOURCE));
-            assert!(scan.unreadable_macros.is_empty(), "{SOURCE}: unreadable macro registers a route");
-            assert_eq!(scan.dynamic_paths().count(), 0, "{SOURCE}: a route path is not a literal");
-            let other: Vec<_> = scan.outside(&[RegistrationKind::Route]).map(|r| r.kind).collect();
-            assert!(other.is_empty(), "{SOURCE}: registrations the table cannot list: {other:?}");
+            assert!(
+                scan.unreadable_macros.is_empty(),
+                "{SOURCE}: unreadable macro registers a route"
+            );
+            assert_eq!(
+                scan.dynamic_paths().count(),
+                0,
+                "{SOURCE}: a route path is not a literal"
+            );
+            let other: Vec<_> = scan
+                .outside(&[RegistrationKind::Route])
+                .map(|r| r.kind)
+                .collect();
+            assert!(
+                other.is_empty(),
+                "{SOURCE}: registrations the table cannot list: {other:?}"
+            );
             let mut rows = Vec::new();
             for route in scan.routes() {
-                let path = route.path.as_ref().and_then(|p| p.literal()).expect("a literal path");
+                let path = route
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.literal())
+                    .expect("a literal path");
                 for handler in &route.handlers {
                     let method = handler.method.clone().expect("a known method");
                     rows.push((method, path.to_string(), handler.handler.clone()));
@@ -327,7 +413,13 @@ mod tests {
         fn declared() -> Vec<(String, String, String)> {
             let mut rows: Vec<_> = DASHBOARD_HTTP_ROUTES
                 .iter()
-                .map(|r| (r.method.to_string(), r.path.to_string(), r.handler.to_string()))
+                .map(|r| {
+                    (
+                        r.method.to_string(),
+                        r.path.to_string(),
+                        r.handler.to_string(),
+                    )
+                })
                 .collect();
             rows.sort();
             rows
@@ -336,10 +428,22 @@ mod tests {
         #[test]
         fn the_table_lists_exactly_the_registered_routes() {
             let (registered, declared) = (registered(), declared());
-            let missing: Vec<_> = registered.iter().filter(|r| !declared.contains(r)).collect();
-            let stale: Vec<_> = declared.iter().filter(|r| !registered.contains(r)).collect();
-            assert!(missing.is_empty(), "registered but not in the table: {missing:?}");
-            assert!(stale.is_empty(), "in the table but not registered: {stale:?}");
+            let missing: Vec<_> = registered
+                .iter()
+                .filter(|r| !declared.contains(r))
+                .collect();
+            let stale: Vec<_> = declared
+                .iter()
+                .filter(|r| !registered.contains(r))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "registered but not in the table: {missing:?}"
+            );
+            assert!(
+                stale.is_empty(),
+                "in the table but not registered: {stale:?}"
+            );
         }
 
         #[test]
@@ -352,7 +456,11 @@ mod tests {
         fn only_the_pages_and_assets_are_public_and_the_data_routes_need_a_token() {
             for route in &DASHBOARD_HTTP_ROUTES {
                 if route.requires_token() {
-                    assert!(route.path.starts_with("/api/"), "{} needs a token", route.path);
+                    assert!(
+                        route.path.starts_with("/api/"),
+                        "{} needs a token",
+                        route.path
+                    );
                 } else {
                     assert!(!route.path.starts_with("/api/"), "{} is public", route.path);
                 }
@@ -365,7 +473,13 @@ mod tests {
         #[test]
         fn a_public_handler_reads_no_state_headers_or_identity() {
             let pages = parse_source("dashboard/src/dashboard_handlers/pages.rs");
-            let needles = ["State", "HeaderMap", "Extension", "dashboard_request", "caller_of"];
+            let needles = [
+                "State",
+                "HeaderMap",
+                "Extension",
+                "dashboard_request",
+                "caller_of",
+            ];
             for route in DASHBOARD_HTTP_ROUTES.iter().filter(|r| !r.requires_token()) {
                 let used = names_used_by_fn(&pages, route.handler, &needles)
                     .unwrap_or_else(|| panic!("{} is not a function of pages.rs", route.handler));

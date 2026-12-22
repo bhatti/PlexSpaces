@@ -162,7 +162,12 @@ mod tests {
 
     #[test]
     fn a_scheme_outside_the_allowed_set_is_rejected() {
-        for url in ["u:p@h/x", "ftp://h", "file:///etc/passwd", "javascript:alert(1)"] {
+        for url in [
+            "u:p@h/x",
+            "ftp://h",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
             assert_eq!(
                 validate_service_link_base_url(url),
                 Err(ServiceLinkUrlError::UnsupportedScheme),
@@ -191,7 +196,10 @@ mod tests {
     #[test]
     fn stripping_keeps_scheme_host_port_and_path() {
         let cases = [
-            ("https://user:pw@h:8443/v1/x?token=1#f", "https://h:8443/v1/x"),
+            (
+                "https://user:pw@h:8443/v1/x?token=1#f",
+                "https://h:8443/v1/x",
+            ),
             ("https://h/p?k=v", "https://h/p"),
             ("https:/u:p@h/p", "https://h/p"),
             ("https:\\\\u:p@h", "https://h"),
@@ -209,7 +217,10 @@ mod tests {
         let cases = [
             ("  https://API.Example.com  ", "https://api.example.com"),
             ("https://api.example.com/", "https://api.example.com"),
-            ("https://api.example.com:443/v1/", "https://api.example.com/v1/"),
+            (
+                "https://api.example.com:443/v1/",
+                "https://api.example.com/v1/",
+            ),
             ("http://h:8080/v1", "http://h:8080/v1"),
             ("grpc://h:50051", "grpc://h:50051"),
             ("", ""),
@@ -240,7 +251,10 @@ mod tests {
     #[test]
     fn a_canonical_value_is_its_own_canonical_form() {
         let once = canonical_service_link_base_url(" HTTPS://Api.Example.com:443/v1/ ").unwrap();
-        assert_eq!(canonical_service_link_base_url(&once).as_deref(), Ok(once.as_str()));
+        assert_eq!(
+            canonical_service_link_base_url(&once).as_deref(),
+            Ok(once.as_str())
+        );
     }
 
     #[test]

@@ -30,11 +30,6 @@ use rand::Rng;
 ///
 /// This provides better distribution than full jitter while maintaining
 /// the exponential backoff property.
-///
-/// ## Performance
-/// - O(1) time and space per operation
-/// - No allocations
-/// - Thread-safe (can be cloned)
 #[derive(Debug, Clone)]
 pub struct ExponentialBackoff {
     /// Base delay

@@ -2,6 +2,8 @@
 
 Real-time bidding using **TupleSpace** (bids as tuples), **process group** (broadcast to bidders), and **distributed lock** (commit winner). XVSM/Linda-style coordination.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Abstractions
 
 - **TupleSpace** (`host.TS()`): Bids as tuples `("bid", auction_id, bidder_id, amount_ts, amount)`; auctioneer takes bids, writes `("auction", id, "open"|"sold", ...)`.
@@ -57,3 +59,7 @@ See **`native/mozartspaces_ref.md`** for XVSM/Linda coordination concepts and th
 ## References
 
 - [Go SDK – host.TS(), host.PG(), Lock](../../../../sdks/go/README.md)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

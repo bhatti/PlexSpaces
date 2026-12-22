@@ -85,7 +85,11 @@ pub mod error;
 pub mod factory;
 pub mod manager;
 
-#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend"))]
+#[cfg(any(
+    feature = "sql-backend",
+    feature = "redis-backend",
+    feature = "ddb-backend"
+))]
 mod codec;
 
 pub mod memory;

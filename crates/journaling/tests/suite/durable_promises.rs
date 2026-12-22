@@ -5,8 +5,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use std::sync::Arc;

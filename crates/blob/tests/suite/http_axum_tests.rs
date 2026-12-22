@@ -78,7 +78,8 @@ fn download_request(blob_id: &str, headers: &[(&str, &str)]) -> Request<Body> {
 fn behind_layer(router: Router, auth_enabled: bool) -> Router {
     router.layer(axum::middleware::from_fn(
         move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
-            req.extensions_mut().insert(AuthLayerApplied::new(auth_enabled));
+            req.extensions_mut()
+                .insert(AuthLayerApplied::new(auth_enabled));
             next.run(req).await
         },
     ))
@@ -88,7 +89,10 @@ fn behind_layer(router: Router, auth_enabled: bool) -> Router {
 async fn router() -> (Router, Arc<BlobService>, tempfile::TempDir) {
     let (service, dir) = create_test_service().await;
     (
-        behind_layer(create_blob_router(service.clone(), DEFAULT_MAX_UPLOAD_BYTES), false),
+        behind_layer(
+            create_blob_router(service.clone(), DEFAULT_MAX_UPLOAD_BYTES),
+            false,
+        ),
         service,
         dir,
     )
@@ -122,7 +126,10 @@ async fn a_raw_download_is_sandboxed_and_not_sniffed() {
     let blob_id = upload_as_alice(&router, b"<script>alert(1)</script>").await;
     let headers = [("x-tenant-id", "alice"), ("x-namespace", "ns")];
 
-    let response = router.oneshot(download_request(&blob_id, &headers)).await.unwrap();
+    let response = router
+        .oneshot(download_request(&blob_id, &headers))
+        .await
+        .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-security-policy"], "sandbox");
@@ -278,7 +285,10 @@ async fn upload_larger_than_the_configured_limit_is_rejected() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = json(response).await;
     let message = body["error"].as_str().expect("error is a string");
-    assert_eq!(message, "Payload too large: the upload exceeds the size limit");
+    assert_eq!(
+        message,
+        "Payload too large: the upload exceeds the size limit"
+    );
 }
 
 #[tokio::test]
@@ -342,13 +352,22 @@ async fn status_for_grant(grant: &str, namespace: &str, admin: bool) -> StatusCo
 #[tokio::test]
 async fn an_authenticated_caller_reaches_only_the_namespaces_of_its_grant() {
     assert_eq!(status_for_grant("ns", "ns", false).await, StatusCode::OK);
-    assert_eq!(status_for_grant("ns", "other", false).await, StatusCode::FORBIDDEN);
-    assert_eq!(status_for_grant("", "ns", false).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        status_for_grant("ns", "other", false).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_for_grant("", "ns", false).await,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
 async fn the_empty_namespace_needs_a_wildcard_or_an_admin() {
-    assert_eq!(status_for_grant("ns", "", false).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        status_for_grant("ns", "", false).await,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(status_for_grant("*", "", false).await, StatusCode::OK);
     assert_eq!(status_for_grant("*", "any", false).await, StatusCode::OK);
     assert_eq!(status_for_grant("", "", true).await, StatusCode::OK);
@@ -365,7 +384,10 @@ async fn a_request_that_skipped_the_auth_layer_is_unauthenticated_whatever_it_se
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = router.oneshot(download_request("any", &headers)).await.unwrap();
+    let response = router
+        .oneshot(download_request("any", &headers))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -389,15 +411,31 @@ async fn every_error_code_has_its_http_status_and_internal_detail_stays_hidden()
     use axum::response::IntoResponse;
     use plexspaces_blob::BlobError;
     let cases = [
-        (BlobError::NotFound("b".into()), StatusCode::NOT_FOUND, "Blob not found: b"),
-        (BlobError::InvalidInput("b".into()), StatusCode::BAD_REQUEST, "Invalid input: b"),
+        (
+            BlobError::NotFound("b".into()),
+            StatusCode::NOT_FOUND,
+            "Blob not found: b",
+        ),
+        (
+            BlobError::InvalidInput("b".into()),
+            StatusCode::BAD_REQUEST,
+            "Invalid input: b",
+        ),
         (
             BlobError::PayloadTooLarge("b".into()),
             StatusCode::PAYLOAD_TOO_LARGE,
             "Payload too large: b",
         ),
-        (BlobError::Unauthenticated("b".into()), StatusCode::UNAUTHORIZED, "Unauthenticated: b"),
-        (BlobError::PermissionDenied("b".into()), StatusCode::FORBIDDEN, "Permission denied: b"),
+        (
+            BlobError::Unauthenticated("b".into()),
+            StatusCode::UNAUTHORIZED,
+            "Unauthenticated: b",
+        ),
+        (
+            BlobError::PermissionDenied("b".into()),
+            StatusCode::FORBIDDEN,
+            "Permission denied: b",
+        ),
         (
             BlobError::StorageError("secret".into()),
             StatusCode::INTERNAL_SERVER_ERROR,

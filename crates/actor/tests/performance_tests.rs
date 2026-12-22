@@ -512,7 +512,9 @@ async fn bench_bounded_actor_lifecycle_ask_latency() {
     let p99_us = latencies_us[latencies_us.len() * 99 / 100];
     println!(
         "[bench_bounded_actor_lifecycle_ask_latency] {} iterations sequential  p95={}µs p99={}µs",
-        vus * iters, p95_us, p99_us
+        vus * iters,
+        p95_us,
+        p99_us
     );
 
     assert!(

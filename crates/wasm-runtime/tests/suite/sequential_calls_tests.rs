@@ -43,7 +43,13 @@ mod tests {
         assert_sum(&add(&instance, 3, 4).await, 3, 4);
 
         let state = state(&instance).await;
-        assert_eq!(state["calculation_count"], 2, "both calls must be counted: {state}");
-        assert_eq!(state["last_result"], 7.0, "last result must be add(3, 4): {state}");
+        assert_eq!(
+            state["calculation_count"], 2,
+            "both calls must be counted: {state}"
+        );
+        assert_eq!(
+            state["last_result"], 7.0,
+            "last result must be add(3, 4): {state}"
+        );
     }
 }

@@ -88,7 +88,10 @@ async fn test_get_applications_respects_authenticated_tenant_scope() {
     assert_eq!(response.applications.len(), 1);
     assert_eq!(response.applications[0].name, "app-a");
     assert_eq!(response.applications[0].tenant_id, "tenant-a");
-    assert_eq!(response.applications[0].namespace, "ns-a", "the registered namespace");
+    assert_eq!(
+        response.applications[0].namespace, "ns-a",
+        "the registered namespace"
+    );
 
     // A token holding another namespace of the same tenant sees none of its applications.
     let none = service
@@ -131,7 +134,11 @@ async fn test_non_admin_cannot_name_another_tenant() {
 
     // Naming the verified tenant itself is fine.
     let request = verified(applications_request("tenant-a"), "tenant-a", "*");
-    let response = service.get_applications(request).await.unwrap().into_inner();
+    let response = service
+        .get_applications(request)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(response.applications.len(), 1);
     assert_eq!(response.applications[0].tenant_id, "tenant-a");
 
@@ -168,7 +175,11 @@ async fn test_forged_singular_role_header_does_not_grant_admin() {
     request
         .metadata_mut()
         .insert("x-user-role", "admin".parse().unwrap());
-    let response = service.get_applications(request).await.unwrap().into_inner();
+    let response = service
+        .get_applications(request)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(response.applications.len(), 1);
     assert_eq!(response.applications[0].name, "app-a");
 }
@@ -177,10 +188,8 @@ async fn test_forged_singular_role_header_does_not_grant_admin() {
 async fn test_dashboard_blobs_use_the_verified_tenant_and_current_namespace() {
     use plexspaces_proto::dashboard::v1::{GetBlobPresignedUrlRequest, GetBlobsRequest};
 
-
     let (_db, node) = create_test_node("test-node-blob-scope").await;
-    let recorder =
-        Arc::new(plexspaces_test_utils::blob_stub::ScopeRecordingBlobService::default());
+    let recorder = Arc::new(plexspaces_test_utils::blob_stub::ScopeRecordingBlobService::default());
     node.service_locator()
         .register_blob_service(recorder.clone())
         .await;
@@ -234,9 +243,17 @@ async fn test_dashboard_blobs_use_the_verified_tenant_and_current_namespace() {
                 .insert("x-namespace", namespace.parse().unwrap());
         }
         let status = service.get_blobs(request).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{namespace:?}");
+        assert_eq!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "{namespace:?}"
+        );
     }
-    assert_eq!(recorder.scopes.lock().unwrap().len(), 2, "nothing was read for the refused calls");
+    assert_eq!(
+        recorder.scopes.lock().unwrap().len(),
+        2,
+        "nothing was read for the refused calls"
+    );
 }
 
 #[tokio::test]
@@ -340,7 +357,10 @@ async fn dashboard_stop_status(
     use tower::ServiceExt;
 
     let locator = node.service_locator();
-    let actor_service = Arc::new(ActorServiceImpl::new(locator.clone(), "stop-node".to_string()));
+    let actor_service = Arc::new(ActorServiceImpl::new(
+        locator.clone(),
+        "stop-node".to_string(),
+    ));
     let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = locator;
     let dashboard_service = Arc::new(create_dashboard_service(node.clone()).await);
     let router = plexspaces_dashboard::create_dashboard_router().with_state((

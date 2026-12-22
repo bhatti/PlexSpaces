@@ -35,22 +35,40 @@ struct EchoActor;
 
 #[async_trait]
 impl ActorTrait for EchoActor {
-    async fn handle_message(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        ctx: &ActorContext,
+        msg: Message,
+    ) -> Result<(), BehaviorError> {
         self.route_message(ctx, msg).await
     }
-    fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+    fn behavior_type(&self) -> BehaviorType {
+        BehaviorType::GenServer
+    }
 }
 
 #[async_trait]
 impl GenServer for EchoActor {
-    async fn handle_request(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
+    async fn handle_request(
+        &mut self,
+        ctx: &ActorContext,
+        msg: Message,
+    ) -> Result<(), BehaviorError> {
         if !msg.sender_id.is_empty() {
-            let correlation_id = if msg.correlation_id.is_empty() { None } else { Some(msg.correlation_id.as_str()) };
+            let correlation_id = if msg.correlation_id.is_empty() {
+                None
+            } else {
+                Some(msg.correlation_id.as_str())
+            };
             ctx.send_reply(
                 correlation_id,
                 &msg.sender_id,
                 ctx.actor_id().clone(),
-                Message { id: ulid::Ulid::new().to_string(), payload: msg.payload, ..Default::default() },
+                Message {
+                    id: ulid::Ulid::new().to_string(),
+                    payload: msg.payload,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| BehaviorError::ProcessingError(format!("reply: {e}")))?;
@@ -109,19 +127,38 @@ async fn build_test_node(node_id: &str) -> TestNode {
             .unwrap();
     }
 
-    let actor_service = Arc::new(ActorServiceImpl::new(node.service_locator().clone(), node_id.to_string()));
-    TestNode { node, actor_service, _temp_dir: temp_dir }
+    let actor_service = Arc::new(ActorServiceImpl::new(
+        node.service_locator().clone(),
+        node_id.to_string(),
+    ));
+    TestNode {
+        node,
+        actor_service,
+        _temp_dir: temp_dir,
+    }
 }
 
 async fn spawn_echo(node: &TestNode, namespace: &str, name: &str) {
     use plexspaces_sdk::spawn_with_facets;
     let ctx = RequestContext::new_without_auth("test-tenant".to_string(), namespace.to_string());
-    spawn_with_facets(&ctx, node.node.service_locator(), name, namespace, EchoActor, vec![])
-        .await
-        .expect("spawn_with_facets");
+    spawn_with_facets(
+        &ctx,
+        node.node.service_locator(),
+        name,
+        namespace,
+        EchoActor,
+        vec![],
+    )
+    .await
+    .expect("spawn_with_facets");
 }
 
-async fn timed_ask(svc: &ActorServiceImpl, namespace: &str, name: &str, actor_type: &str) -> Duration {
+async fn timed_ask(
+    svc: &ActorServiceImpl,
+    namespace: &str,
+    name: &str,
+    actor_type: &str,
+) -> Duration {
     let mut req = Request::new(AskReplyRequest {
         request_id: ulid::Ulid::new().to_string(),
         namespace: namespace.to_string(),
@@ -130,16 +167,25 @@ async fn timed_ask(svc: &ActorServiceImpl, namespace: &str, name: &str, actor_ty
         http_method: "POST".to_string(),
         payload: serde_json::to_vec(&serde_json::json!({"op":"echo","payload":"x"})).unwrap(),
         message_type: "call".to_string(),
-        timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+        timeout: Some(prost_types::Duration {
+            seconds: 5,
+            nanos: 0,
+        }),
         headers: HashMap::new(),
         ..Default::default()
     });
-    req.metadata_mut().insert("x-tenant-id", "test-tenant".parse().unwrap());
-    req.metadata_mut().insert("x-namespace", namespace.parse().unwrap());
-    req.metadata_mut().insert("x-allowed-namespaces", "*".parse().unwrap());
-    req.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    req.metadata_mut()
+        .insert("x-tenant-id", "test-tenant".parse().unwrap());
+    req.metadata_mut()
+        .insert("x-namespace", namespace.parse().unwrap());
+    req.metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    req.extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
     let t = Instant::now();
-    ActorServiceTrait::ask_reply(svc, req).await.expect("ask_reply");
+    ActorServiceTrait::ask_reply(svc, req)
+        .await
+        .expect("ask_reply");
     t.elapsed()
 }
 

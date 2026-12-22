@@ -16,18 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Circuit Breaker
-//!
-//! ## Purpose
-//! Provides fault tolerance and resilience patterns for microservices through
-//! the circuit breaker pattern, preventing cascading failures in distributed systems.
-//!
-//! ## Architecture Context
-//! CircuitBreaker is essential for resilient microservices in PlexSpaces:
-//! - **Fault Isolation**: Prevent failing services from bringing down the whole system
-//! - **Fast Failure**: Fail fast instead of waiting for timeouts
-//! - **Automatic Recovery**: Self-healing through half-open state testing
-//! - **Resource Protection**: Prevent resource exhaustion from repeated failures
+//! Circuit breaker: after enough failures calls fail fast (open), then a few probes are let
+//! through (half-open) and the breaker closes again if they succeed. Used for calls to remote
+//! peers so one dead node cannot tie up every caller until its timeout.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -351,22 +342,15 @@ impl CircuitBreakerState {
     }
 }
 
-/// Circuit breaker for fault tolerance
+/// Cheap to clone; clones share one state.
 #[derive(Clone)]
 pub struct CircuitBreaker {
     state: Arc<RwLock<CircuitBreakerState>>,
 }
 
 impl CircuitBreaker {
-    /// Create a new circuit breaker with given configuration
+    /// Creates a closed breaker from `config`.
     ///
-    /// ## Arguments
-    /// * `config` - Circuit breaker configuration
-    ///
-    /// ## Returns
-    /// A new `CircuitBreaker` instance
-    ///
-    /// ## Examples
     /// ```rust
     /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
     /// # use plexspaces_proto::circuitbreaker::prv::*;
@@ -384,22 +368,8 @@ impl CircuitBreaker {
         }
     }
 
-    /// Check if request should be allowed
-    ///
-    /// ## Returns
-    /// `true` if request should be allowed, `false` if circuit is open
-    ///
-    /// ## Examples
-    /// ```rust
-    /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
-    /// # async fn example(circuit: &CircuitBreaker) {
-    /// if circuit.is_request_allowed().await {
-    ///     // Execute request
-    /// } else {
-    ///     // Fail fast - circuit open
-    /// }
-    /// # }
-    /// ```
+    /// `false` when the circuit is open (fail fast). In half-open this takes a probe slot that
+    /// must be settled by `record_success`, `record_failure` or `release_probe`.
     pub async fn is_request_allowed(&self) -> bool {
         let mut state = self.state.write().await;
         let allowed = state.is_request_allowed();
@@ -411,28 +381,12 @@ impl CircuitBreaker {
         allowed
     }
 
-    /// Record successful request
-    ///
-    /// ## Examples
-    /// ```rust
-    /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
-    /// # async fn example(circuit: &CircuitBreaker) {
-    /// circuit.record_success().await;
-    /// # }
-    /// ```
+    /// Counts a success; enough half-open successes close the circuit.
     pub async fn record_success(&self) {
         self.state.write().await.record_success();
     }
 
-    /// Record failed request
-    ///
-    /// ## Examples
-    /// ```rust
-    /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
-    /// # async fn example(circuit: &CircuitBreaker) {
-    /// circuit.record_failure().await;
-    /// # }
-    /// ```
+    /// Counts a failure; the configured strategy decides whether it trips the circuit.
     pub async fn record_failure(&self) {
         self.state.write().await.record_failure();
     }
@@ -460,46 +414,17 @@ impl CircuitBreaker {
         self.state.read().await.state.clone()
     }
 
-    /// Get circuit breaker metrics
-    ///
-    /// ## Returns
-    /// Current metrics including state, counters, and error rate
-    ///
-    /// ## Examples
-    /// ```rust
-    /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
-    /// # async fn example(circuit: &CircuitBreaker) {
-    /// let metrics = circuit.get_metrics().await;
-    /// println!("State: {:?}", metrics.state);
-    /// println!("Error rate: {:.2}%", metrics.error_rate * 100.0);
-    /// # }
-    /// ```
+    /// Snapshot of state, counters and sliding-window error rate.
     pub async fn get_metrics(&self) -> CircuitBreakerMetrics {
         self.state.read().await.get_metrics()
     }
 
-    /// Manually trip the circuit (for testing/maintenance)
-    ///
-    /// ## Examples
-    /// ```rust
-    /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
-    /// # async fn example(circuit: &CircuitBreaker) {
-    /// circuit.trip().await;
-    /// # }
-    /// ```
+    /// Forces the circuit open (testing, maintenance).
     pub async fn trip(&self) {
         self.state.write().await.transition_to_open();
     }
 
-    /// Manually reset the circuit
-    ///
-    /// ## Examples
-    /// ```rust
-    /// # use plexspaces_common::circuit_breaker::CircuitBreaker;
-    /// # async fn example(circuit: &CircuitBreaker) {
-    /// circuit.reset().await;
-    /// # }
-    /// ```
+    /// Forces the circuit closed and resets the consecutive counters.
     pub async fn reset(&self) {
         self.state.write().await.transition_to_closed();
     }
@@ -635,7 +560,10 @@ mod tests {
         );
 
         circuit.release_probe();
-        assert!(circuit.is_request_allowed().await, "a released slot is reusable");
+        assert!(
+            circuit.is_request_allowed().await,
+            "a released slot is reusable"
+        );
     }
 
     #[tokio::test]

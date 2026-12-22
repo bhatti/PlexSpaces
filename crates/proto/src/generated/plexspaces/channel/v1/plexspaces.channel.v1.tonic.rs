@@ -10,17 +10,9 @@ pub mod channel_service_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
-    /** ChannelService — public gRPC service for channel operations.
-
- ## Purpose
- Exposes channel operations (queue and pub/sub) over gRPC so external
- clients (and other PlexSpaces nodes) can interact with channels without
- in-process coupling.  In-process Rust actors use the ChannelService Rust
- trait directly; remote callers use this gRPC service.
-
- ## Architecture Context
- - In-process: crates/core/src/actor_context.rs ChannelService trait
- - Remote / public: this gRPC service definition
+    /** ChannelService: public gRPC service for queue and pub/sub operations, so external clients and
+ other nodes can use channels. In-process Rust code uses the `ChannelService` trait
+ (defined in plexspaces-common) directly.
 */
     #[derive(Debug, Clone)]
     pub struct ChannelServiceClient<T> {
@@ -431,17 +423,9 @@ pub mod channel_service_server {
             tonic::Status,
         >;
     }
-    /** ChannelService — public gRPC service for channel operations.
-
- ## Purpose
- Exposes channel operations (queue and pub/sub) over gRPC so external
- clients (and other PlexSpaces nodes) can interact with channels without
- in-process coupling.  In-process Rust actors use the ChannelService Rust
- trait directly; remote callers use this gRPC service.
-
- ## Architecture Context
- - In-process: crates/core/src/actor_context.rs ChannelService trait
- - Remote / public: this gRPC service definition
+    /** ChannelService: public gRPC service for queue and pub/sub operations, so external clients and
+ other nodes can use channels. In-process Rust code uses the `ChannelService` trait
+ (defined in plexspaces-common) directly.
 */
     #[derive(Debug)]
     pub struct ChannelServiceServer<T> {

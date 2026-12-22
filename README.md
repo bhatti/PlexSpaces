@@ -1,499 +1,175 @@
 # PlexSpaces
 
-<div align="center">
+**A distributed actor framework for building fault-tolerant apps and AI automation. Write actors in Rust, Python, TypeScript or Go.**
 
-**A unified distributed actor framework for building scalable, fault-tolerant systems**
+- **What:** an *actor* is a small object with private state that handles one message at a time. PlexSpaces runs many of them across one or more *nodes* (servers) and lets them talk to each other.
+- **Why:** you get supervision, durable state, workflows, coordination and multi-tenant security in one runtime, instead of stitching together a queue, a workflow engine and a cache.
+- **Who:** anyone writing distributed services, durable workflows, or multi-agent systems.
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-[![Rust](https://img.shields.io/badge/rust-1.95-orange.svg)](https://www.rust-lang.org/)
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/bhatti/PlexSpaces)
 [![API Docs](https://img.shields.io/badge/API-Swagger-green.svg)](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/bhatti/PlexSpaces/main/docs/openapi.json)
 
-[Features](#features) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Examples](#examples) • [Comparison](#comparison)
+## How it fits together
 
-</div>
-
----
-
-## Overview
-
-PlexSpaces is a distributed actor framework that unifies the best patterns from Erlang/OTP, Orleans, Temporal, and modern serverless architectures. It provides a single, powerful abstraction for building durable workflows, stateful microservices, distributed ML workloads, and edge computing applications.
-
-### What Makes PlexSpaces Unique
-
-- **Five Foundational Pillars**: TupleSpace coordination, Erlang/OTP supervision, durable execution, WASM runtime, and Firecracker isolation
-- **Composable Abstractions**: One powerful actor model with dynamic facets instead of multiple specialized types
-- **Location Transparency**: Actors work seamlessly across local processes, containers, and cloud regions
-- **Polyglot Support**: Write actors in Rust, Python, TypeScript, Go, or any language that compiles to WebAssembly
-- **Production Ready**: Built-in observability, fault tolerance, and resource-aware scheduling
-
-## Features
-
-### 🎯 Core Capabilities
-
-- **Durable Actors**: Stateful actors with automatic persistence and fault recovery
-- **Virtual Actors**: Orleans-style activation/deactivation with automatic lifecycle management
-- **Workflows**: Temporal-style durable workflows with exactly-once execution
-- **TupleSpace Coordination**: Linda-style associative memory for decoupled communication
-- **Supervision Trees**: Erlang/OTP-inspired fault tolerance with restart strategies
-- **WASM Runtime**: Deploy actors written in any language that compiles to WebAssembly
-- **Firecracker Isolation** (partial): VM lifecycle control and the `plexspaces vm` CLI exist; the target is one lightweight microVM per application, but there is no in-VM runtime yet
-
-### 🧩 Abstractions
-
-**Behaviors** (Compile-time patterns):
-- **GenServer**: Erlang/OTP-style request/reply
-- **GenStateMachineBehavior**: Finite state machine
-- **GenEventBehavior**: Event-driven processing
-- **Workflow**: Durable workflow orchestration
-
-**Facets** (Runtime capabilities):
-- **Infrastructure**: VirtualActorFacet, DurabilityFacet
-- **Python WASM durability**: Use `@actor(facets=["durability"])` and enable via `WasmConfig.durability_enabled` in release/node config — see [Durability](docs/durability.md#durability-facet-parameter-polyglot-sdks) and [Bank Account example](examples/python/apps/bank_account/README.md)
-- **Capabilities**: HttpClientFacet, KeyValueFacet, LockFacet, ProcessGroupFacet, RegistryFacet
-- **Timers/Reminders**: TimerFacet, ReminderFacet
-- **Observability**: MetricsFacet, LoggingFacet, ExecutionTraceFacet
-- **Validation**: SchemaValidationFacet
-- **Events**: EventEmitterFacet
-
-**Primitives**:
-- **ActorRef**: Location-transparent actor references (spawn **visibility** on **`tell` / `ask`**; **link/monitor** validate **local** operands against **`RequestContext`** namespace and tenant scope when auth is on, then **`ActorService`** for remote halves)
-- **ActorContext**: Service access for actors
-- **TupleSpace**: Linda-style coordination
-- **Channels**: Queue and topic patterns (InMemory, Redis, Kafka, SQLite, NATS, UDP)
-- **Process Groups**: Group communication
-- **Journaling**: Event sourcing and replay
-
-### 🚀 Advanced Features
-
-- **Data-Parallel Actors (DPA-inspired)**: ShardGroup for data-parallel sharding with bulk updates, parallel map, and scatter-gather operations
-  - **ShardGroup**: Partition data across multiple shards/actors with hash/consistent-hash/range strategies
-  - **BulkUpdateShardGroup**: Bulk writes with eventual consistency (DPA UpdateFunction)
-  - **MapShardGroup**: Parallel queries across all shards (DPA Map operator)
-  - **ScatterGather**: Aggregation queries with fault tolerance (DPA Scatter-Gather)
-  - **Unified SDK**: `ShardGroupClient` and `UnifiedShardGroupClient` for both WASM/internal and gRPC (optional feature)
-  - **Resource-Based Routing**: Labels flow through to ActorResourceRequirements for intelligent node placement
-- **FaaS-Style Invocation**: HTTP-based actor invocation via `AskReply` and `SendMessage`
-  - **RESTful API**: `GET /api/v1/actors/{namespace}/{actor_type}` and `GET|POST|PUT /api/v1/actors/{namespace}/{actor_type}/ask` for request-reply, `POST`/`PUT /api/v1/actors/{namespace}/{actor_type}` for fire-and-forget
-  - **Namespace Support**: Organize actors by namespace for better isolation (defaults to "default")
-  - **Tenant Identity**: Tenant identity is derived from validated auth context when authentication is enabled
-  - **AWS Lambda URL Support**: Ready for integration with AWS Lambda Function URLs
-  - **Serverless Patterns**: Invoke actors like serverless functions with automatic load balancing
-- **Resource-Aware Scheduling**: Intelligent placement based on CPU, memory, and I/O profiles
-- **Multi-Tenancy**: Two-level isolation (tenant-id from auth + namespace from application/actor) for secure multi-tenant deployments
-- **Event Sourcing**: Complete audit trail with time-travel debugging
-- **Distributed Coordination**: Actor groups, process groups, and distributed locks
-- **Observability**: Built-in metrics (unified Prometheus pipeline; see [Metrics](docs/metrics.md)), tracing, and health checks
-- **gRPC-First**: All APIs defined in Protocol Buffers for type safety and multi-language support
-- **WebSocket Transport**: Thin-client support for browsers and edge devices via `/ws` endpoint with binary Protobuf frames (see [WebSocket Transport](docs/websocket.md))
-- **Capability Providers**: HTTP, KeyValue, Lock, ProcessGroup and Registry facets for I/O operations
-- **Event-Driven**: EventEmitter facet for reactive programming patterns
-- **Graceful Shutdown**: Actors using non-memory channels stop accepting new messages but complete in-progress work
-- **UDP Multicast Channels**: Low-latency pub/sub for cluster-wide messaging
-- **Cluster Configuration**: Node grouping via `cluster_name` for shared channels
-
-### 🔧 Infrastructure Services
-
-- **NodeService**: Comprehensive node management with metrics, health checks, and capacity calculation
-- **NodeRegistry**: TTL-based caching with gossip protocol for efficient node discovery
-- **Channel Factory**: Priority-based backend selection (Kafka → NATS → SQS → ProcessGroup → InMemory)
-- **SecretMasker**: Automatic masking of passwords, API keys, and tokens in API responses
-- **ServiceLocator**: Centralized service discovery with typed accessors for all services
-- **BlobServiceTrait**: Type-safe blob storage access via ServiceLocator
-
-## Design Philosophy
-
-PlexSpaces follows three core principles:
-
-1. **One Powerful Abstraction**: A unified actor model with composable capabilities beats multiple specialized types
-2. **Elevate Research to Production**: Generalize proven research concepts (Linda, OTP, virtual actors) into production abstractions
-3. **Composable Over Specialized**: Dynamic facets enable capabilities without creating new actor types
-
-### Core Tenets
-
-- **Proto-First**: All contracts defined in Protocol Buffers for cross-language compatibility
-- **Location Transparency**: Actors work seamlessly across local processes, containers, and cloud regions
-- **Fault Tolerance**: "Let it crash" philosophy with automatic recovery via supervision trees
-- **Exactly-Once Semantics**: Durable execution with deterministic replay guarantees
-- **Resource Awareness**: Intelligent scheduling based on declared resource profiles
-- **Observability-First**: Built-in metrics, tracing, and health checks for production operations
-
-### Five Foundational Pillars
-
-1. **TupleSpace Coordination** (Linda Model): Decoupled communication via associative memory
-2. **Erlang/OTP Philosophy**: Supervision trees, behaviors, and "let it crash" fault tolerance
-3. **Durable Execution**: Restate-inspired journaling for exactly-once semantics and fault recovery
-4. **WASM Runtime**: Portable, secure actors that run anywhere
-5. **Firecracker Isolation** (partial): MicroVM-level isolation per application for security and resource management; VM lifecycle control exists, the in-VM runtime does not yet
-
-## Quick Start
-
-Get PlexSpaces running in under 5 minutes:
-
-### 1. Install
-
-```bash
-# Using Docker (recommended)
-docker run -p 8000:8000 plexobject/plexspaces:latest
-
-# Or build from source
-git clone https://github.com/bhatti/PlexSpaces.git
-cd plexspaces && make build
+```mermaid
+flowchart TD
+    Client["Client: SDK, curl, browser, CLI"] -->|"gRPC, REST, WebSocket"| Node
+    subgraph Node["PlexSpaces node"]
+        API["API layer: auth, tenant check"] --> Actors["Actor system: actors, supervisors, mailboxes"]
+        Actors --> Facets["Facets: durability, timers, virtual actors"]
+        Actors --> Wasm["WASM runtime: Python, TypeScript, Go, Rust"]
+        Actors --> Services["Services: TupleSpace, channels, key-value, locks, blob, workflows"]
+    end
+    Services --> Storage["Storage: SQLite, PostgreSQL, Redis, DynamoDB, S3-style blobs"]
+    Node <-->|"gRPC, node token"| Peer["Other nodes"]
 ```
 
-### 2. Your First Actor (Rust SDK)
+An actor on one node can message an actor on another node with the same call (location transparency). See [Actor System](docs/actor-system.md) for the details.
+
+## Capabilities
+
+| Area | Capability | What it gives you | Learn more |
+|------|-----------|-------------------|------------|
+| Behaviors | GenServer | Request-reply actor (`ask`) with named handlers. | [Actor System](docs/actor-system.md), [Concepts](docs/concepts.md) |
+| | GenEvent | Fire-and-forget event handling (`tell`). | [Detailed Design](docs/detailed-design.md) |
+| | GenStateMachine | Actor driven by explicit states and transitions. | [Detailed Design](docs/detailed-design.md) |
+| | Workflow | Durable multi-step orchestration as an actor. | [crates/workflow](crates/workflow/README.md) |
+| Fault tolerance | Supervision trees | Parents restart failed children (one-for-one and similar strategies); link and monitor for failure signals. | [Actor System](docs/actor-system.md) |
+| State | Virtual actors | Actors activate on first message and deactivate when idle (Orleans style). | [Detailed Design](docs/detailed-design.md) |
+| | Durability, journal, checkpoints | Operations are journaled and state is rebuilt after a crash. | [Durability](docs/durability.md), [crates/journaling](crates/journaling/README.md) |
+| Coordination | TupleSpace | Linda-style shared space: write, read and take tuples by pattern. | [crates/tuplespace](crates/tuplespace/README.md) |
+| | Channels, mailbox, outbox, event bus | Queues and topics over in-memory, SQLite/PostgreSQL, Redis, Kafka, SQS, NATS or UDP backends. | [crates/channel](crates/channel/README.md), [Message routing](docs/message-routing.md) |
+| | Key-value, blob, locks | Shared storage and distributed locks, also available as facets. | [crates/keyvalue](crates/keyvalue/README.md), [crates/blob](crates/blob/README.md) |
+| | Process groups, shard groups, collectives | Group messaging, data-parallel sharding, broadcast and reduce. | [Actor System](docs/actor-system.md), [crates/actor](crates/actor/README.md) |
+| Compute | Scheduler, elastic pool, background tasks | Resource-aware placement, checkout/checkin worker pools, queued tasks. | [crates/scheduler](crates/scheduler/README.md), [crates/elastic-pool](crates/elastic-pool/README.md) |
+| | AI automation | Agent loops, tool calls through service links and durable agent state, built from the actors above. | [Use cases: AI agents](docs/use-cases.md#2-ai-agents-and-llm-automation), [SDK](docs/sdk.md) |
+| | Facets | Add capabilities to any actor by name: timer, reminder, durability, virtual_actor, keyvalue, locks, http_client, metrics, logging and more. | [Detailed Design: facets](docs/detailed-design.md#facets), [crates/facet](crates/facet/README.md) |
+| Polyglot | WASM actors and WIT | Python, TypeScript, Go and Rust actors compiled to WebAssembly share one interface. | [Polyglot](docs/polyglot.md), [WASM deployment](docs/wasm-deployment.md), [WIT design](docs/wit-design.md) |
+| Access | gRPC, REST, OpenAPI | Proto-defined APIs; REST gateway with a published OpenAPI spec. | [Services](docs/services.md), [openapi.json](docs/openapi.json) |
+| | WebSocket and thin nodes | Browsers and edge devices join over `/ws` with binary Protobuf frames. | [WebSocket](docs/websocket.md) |
+| Security | JWT auth, multi-tenancy | ES256 JWTs (HTTP and gRPC), OIDC login, API tokens, tenant and namespace isolation. | [Security](docs/security.md) |
+| Operations | Dashboard | Built-in web UI at `/dashboard`. | [crates/dashboard](crates/dashboard/README.md) |
+| | CLI | `plexspaces start`, `deploy`, `invoke`, `list`, `undeploy`, `status`, `node`, `jwt-create`, `generate-mtls`, `generate-release-config`, `vm` (partial). | [CLI](docs/cli.md) |
+| | Metrics | One Prometheus pipeline, scraped at `GET /metrics`, plus runtime-switchable OpenTelemetry tracing. | [Metrics](docs/metrics.md), [Architecture](docs/architecture.md) |
+| Isolation | Firecracker (partial) | VM lifecycle control and the `plexspaces vm` commands exist. There is no runtime inside the VM yet. | [CLI](docs/cli.md), [crates/firecracker](crates/firecracker/README.md) |
+
+## 5-minute quickstart
+
+Start a node (auth is off in the image, so use it for local work only):
+
+```bash
+docker run -p 8000:8000 plexobject/plexspaces:latest
+```
+
+(Or build the image yourself with `make docker-build` and run `plexspaces:latest`.)
+
+Or build from source (Rust 1.95 is pinned by `rust-toolchain.toml`):
+
+```bash
+git clone https://github.com/bhatti/PlexSpaces.git && cd PlexSpaces
+make build-cli
+PLEXSPACES_DISABLE_AUTH=1 target/debug/plexspaces start --node-id node1 --listen-addr 127.0.0.1:8000
+```
+
+Deploy the Python calculator example and call it. In a second shell, from the repo root:
+
+```bash
+python3 -m venv ~/venv && source ~/venv/bin/activate   # needed on Pythons that refuse system-wide pip
+pip install -e sdks/python --no-build-isolation && pip install "componentize-py>=0.12"
+cd examples/python/apps/calculator && ./build.sh      # writes calculator_actor.wasm
+zip -j calc.zip calculator_actor.wasm app-config.toml
+curl -X POST http://localhost:8000/api/v1/applications/deploy \
+  -F application_id=calculator-test -F version=1.0.0 -F app_file=@calc.zip
+
+curl -X POST "http://localhost:8000/api/v1/actors/calculator-test/calculator:default/ask" \
+  -H "Content-Type: application/json" -d '{"op":"add","operands":[10,5]}'
+```
+
+The same deploy works from the CLI (after `plexspaces undeploy --app-id calculator-test` if you used curl): `plexspaces deploy --node localhost:8000 --app-id calculator-test --wasm calculator_actor.wasm --config app-config.toml`. With auth on, add a bearer token; see [Security](docs/security.md). The full walkthrough is in [Getting Started](docs/getting-started.md).
+
+## A Rust actor
+
+Condensed from [examples/rust/embedded/bank_account](examples/rust/embedded/bank_account/README.md). The `durability` facet journals every call, so the balance survives a restart.
 
 ```rust
 use plexspaces_sdk::{
-    gen_server_actor, plexspaces_handlers, handler,
-    NodeBuilder, RequestContext, RequestContextExt,
-    spawn_with_facets, call_message, json,
+    NodeBuilder, SqliteJournalStorage, gen_server_actor, json, plexspaces_handlers, spawn_with_storage, ActorContext,
+    BehaviorError, GenServerRef, JournalStorage, Message, RequestContext, RequestContextExt, Value,
 };
-use std::time::Duration;
+use std::sync::Arc;
 
-// Define actor with SDK annotations (like Python decorators)
-#[gen_server_actor]
-struct Counter {
-    count: i32,
-}
+#[gen_server_actor(facets = ["durability"])]
+struct BankAccount { balance: f64 }
 
-impl Counter {
-    fn new() -> Self { Self { count: 0 } }
-}
-
-// Define handlers - GenServer defaults to "call" (request-reply)
-#[plexspaces_handlers]
-impl Counter {
-    #[handler("increment")]
-    async fn increment(
-        &mut self,
-        _ctx: &plexspaces_sdk::ActorContext,
-        msg: &plexspaces_sdk::Message,
-    ) -> Result<serde_json::Value, plexspaces_sdk::BehaviorError> {
-        let payload: serde_json::Value = serde_json::from_slice(&msg.payload)
+#[plexspaces_handlers(gen_server)]
+impl BankAccount {
+    #[handler("deposit")]
+    async fn deposit(&mut self, _ctx: &ActorContext, msg: &Message) -> Result<Value, BehaviorError> {
+        let req: Value = serde_json::from_slice(&msg.payload)
             .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
-        self.count += payload["amount"].as_i64().unwrap_or(1) as i32;
-        Ok(json!({ "count": self.count }))
+        self.balance += req["amount"].as_f64().unwrap_or(0.0);
+        Ok(json!({ "balance": self.balance }))
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create and start node
-    let node = NodeBuilder::new("node1")
-        .with_clustering_enabled(false)
-        .build_started()
-        .await;
-    let service_locator = node.service_locator();
+    let node = NodeBuilder::new("bank-node").with_clustering_enabled(false).build_started().await;
+    // Every call is scoped to a tenant and namespace.
+    let ctx = RequestContext::new_without_auth("banking-tenant".into(), "accounts".into());
+    let storage: Arc<dyn JournalStorage> = Arc::new(SqliteJournalStorage::new(":memory:").await?);
 
-    // Create request context (tenant isolation required)
-    let ctx = RequestContext::new_without_auth("my-tenant".into(), "default".into());
-    
-    // Spawn actor using SDK helper
-    let actor_ref = spawn_with_facets(
-        &ctx, service_locator.clone(),
-        "counter", "default",
-        Counter::new(), vec![],
-    ).await?;
-    
-    // Send request-reply message using SDK helper
-    let request = call_message(json!({ "action": "increment", "amount": 5 }));
-    let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
-    let result: serde_json::Value = serde_json::from_slice(&reply.payload)?;
-    println!("Count: {}", result["count"]);
+    let actor_ref = spawn_with_storage(
+        &ctx, node.service_locator(), "account-123", "accounts",
+        BankAccount { balance: 0.0 }, storage,
+    ).await.map_err(|e| format!("spawn failed: {e}"))?;
 
-    node.shutdown(Duration::from_secs(3)).await?;
+    let account = GenServerRef::new(actor_ref);
+    let reply: Value = account.call(&ctx, "deposit", &json!({ "amount": 100.0 })).await?;
+    println!("balance = {}", reply["balance"]);
     Ok(())
 }
 ```
 
-**That's it!** You've created your first actor. See the [Getting Started Guide](docs/getting-started.md) for more examples.
-
-### 3. Next Steps
-
-- 📖 [Concepts Guide](docs/concepts.md) - Learn Actors, Behaviors, Facets, and more
-- 🚀 [Examples](examples/README.md) - Explore real-world patterns
-- 🏗️ [Architecture](docs/architecture.md) - Understand the system design
-
-### Python Actor Example (SDK)
-
-```python
-# counter_actor.py - Build to WASM with: plexspaces-py build counter_actor.py -o counter.wasm
-from plexspaces import actor, state, handler
-
-@actor
-class CounterActor:
-    count: int = state(default=0)
-    
-    @handler("increment")
-    def increment(self, amount: int = 1) -> dict:
-        self.count += amount
-        return {"count": self.count}
-    
-    @handler("get")
-    def get(self) -> dict:
-        return {"count": self.count}
-```
-
-```bash
-# Build and deploy
-plexspaces-py build counter_actor.py -o counter.wasm
-#   The deploy upload is a zip: the .wasm at the top level plus an optional app-config.toml.
-#   With auth enabled add: -H "Authorization: Bearer $TOKEN"
-zip -j counter-app.zip counter.wasm app-config.toml
-curl -X POST http://localhost:8091/api/v1/applications/deploy \
-  -F "application_id=default" -F "version=1.0.0" \
-  -F "app_file=@counter-app.zip"
-
-# Invoke via HTTP (request-reply; the application_id is the namespace in the URL)
-curl -X POST "http://localhost:8091/api/v1/actors/default/counter/ask" \
-  -H "Content-Type: application/json" \
-  -d '{"msg_type": "increment", "amount": 5}'
-```
-
-See the [Getting Started Guide](docs/getting-started.md) for detailed tutorials and the [Concepts Guide](docs/concepts.md) to understand the fundamentals.
-
-## Use Cases
-
-PlexSpaces excels at:
-
-- **Durable Workflows**: Long-running business processes with automatic recovery
-- **Stateful Microservices**: Services that maintain state across requests
-- **Distributed ML Workloads**: Parameter servers, distributed training, and inference pipelines
-- **Event Processing**: Real-time stream processing with exactly-once semantics
-- **Game Servers**: Stateful game sessions with automatic migration and fault tolerance
-- **Edge Computing**: Deploy actors to edge locations with automatic synchronization
-- **FaaS Platforms**: Build serverless platforms with durable execution
-  - **HTTP-Based Invocation**: Invoke actors via REST API (`GET /api/v1/actors/{namespace}/{actor_type}` for request-reply and `POST`/`PUT /api/v1/actors/{namespace}/{actor_type}` for fire-and-forget)
-  - **Namespace Support**: Organize actors by namespace within tenants for better isolation
-  - **AWS Lambda Integration**: Ready for AWS Lambda Function URLs and API Gateway
-  - **Serverless Functions**: Treat actors as serverless functions with automatic scaling
-
-See [Use Cases](docs/use-cases.md) for detailed examples.
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    PlexSpaces Node                      │
-├─────────────────────────────────────────────────────────┤
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
-│  │   Actors     │  │  Workflows   │  │ TupleSpaces  │ │
-│  │  (GenServer) │  │  (Durable)   │  │  (Linda)     │ │
-│  └──────────────┘  └──────────────┘  └──────────────┘ │
-│         │                  │                  │         │
-│  ┌──────────────────────────────────────────────────┐  │
-│  │         Actor Runtime & Supervision              │  │
-│  └──────────────────────────────────────────────────┘  │
-│         │                  │                  │         │
-│  ┌──────────────────────────────────────────────────┐  │
-│  │  Journaling  │  WASM Runtime  │  Firecracker    │  │
-│  └──────────────────────────────────────────────────┘  │
-│         │                  │                  │         │
-│  ┌──────────────────────────────────────────────────┐  │
-│  │         gRPC Services & Service Mesh             │  │
-│  └──────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────┘
-```
-
-See [Architecture Guide](docs/architecture.md) for detailed design.
-
-## Examples
-
-PlexSpaces includes comprehensive examples organized by complexity:
-
-### Simple Examples
-- **Timers**: Scheduled tasks and periodic operations
-- **Durable Actors**: State persistence and recovery
-- **WASM Calculator**: Polyglot actors in Python/JavaScript
-- **Actor Groups**: Sharding and load distribution
-
-### Intermediate Examples
-- **Matrix Multiply**: Distributed computation
-- **Heat Diffusion**: Multi-actor simulation
-- **MPI Patterns**: Scatter-gather coordination
-
-### Advanced Examples
-- **Byzantine Generals**: Consensus algorithms
-- **N-Body Simulation**: Complex physics simulation
-- **Order Processing**: Real-world workflow orchestration
-
-### WASM Polyglot Apps
-Real-world use cases deployed as WASM actors (Python, TypeScript, Go):
-- **[Ray Parameter Server](examples/python/apps/migrating_ray/)** (Python): Distributed ML training with gradient aggregation
-- **[Erlang/OTP Rate Limiter](examples/go/apps/migrating_erlang_otp/)** (Go): Sliding window rate limiting service
-- **[Bank Account](examples/python/apps/bank_account/)** (Python): Durable actors with checkpointing
-- **[Orleans Batch Predictor](examples/typescript/apps/migrating_orleans/)** (TypeScript): Virtual actor ML inference
-
-### Framework Comparisons
-Side-by-side comparisons with 24+ frameworks:
-- Erlang/OTP, Orleans, Temporal, Restate
-- Ray, Cloudflare Workers, Azure Durable Functions
-- AWS Step Functions, wasmCloud, Dapr
-- And many more...
-
-See [Examples](examples/README.md) for the complete list.
-
-## Documentation
-
-- **[Actor System](docs/actor-system.md)**: Comprehensive guide to the unified actor system - actors, supervisors, applications, facets, behaviors, lifecycle, linking/monitoring, and observability
-- **[Metrics](docs/metrics.md)**: Unified Prometheus pipeline, global recorder crate, and `MetricsService` alignment with the metrics unification plan
-- **[Getting Started](docs/getting-started.md)**: Quick start guide and tutorials
-- **[Concepts](docs/concepts.md)**: Core concepts explained (Actors, Behaviors, Facets, TupleSpace, FaaS-Style Invocation, etc.)
-- **[Architecture](docs/architecture.md)**: System design, abstractions, and primitives (including FaaS Invocation)
-- **[Detailed Design](docs/detailed-design.md)**: Comprehensive component documentation with all facets, behaviors, APIs, and primitives (including AskReply and SendMessage)
-- **[Security](docs/security.md)**: Authentication (ES256 JWT for HTTP and gRPC, node token over TLS between nodes), tenant isolation, JWT claims and CLI token creation, middleware, and local testing (`PLEXSPACES_DISABLE_AUTH`)
-- **[Installation](docs/installation.md)**: Docker, Kubernetes, and manual setup
-- **[Testing](docs/testing.md)**: How to run unit tests, integration tests, and example tests
-- **[WASM Deployment](docs/wasm-deployment.md)**: Deploy polyglot WASM applications (Rust, Python, TypeScript, Go)
-- **[Use Cases](docs/use-cases.md)**: Real-world application patterns and use cases (including FaaS Platforms)
-- **[Examples](examples/README.md)**: Example gallery by language
-- **[CLI Reference](docs/cli.md)**: Command-line tools and operations
-- **[API Reference](https://docs.rs/plexspaces/)**: Full API documentation
-
-**Complete Documentation**: All documentation is in the `docs/` directory. Crate-specific documentation is in `crates/*/README.md` with references to main docs.
-
-## Blog Posts
-
-In-depth articles about PlexSpaces design, patterns, and real-world use cases:
-
-- [Building Production Data Pipelines with SEDA and Actors Model](https://shahbhat.medium.com/building-production-data-pipelines-with-seda-and-actors-model-e2aace62a6a4)
-- [When Hundreds of AI Agents Self-Organized: Coordination Patterns for Multi-Agent Systems](https://shahbhat.medium.com/when-hundreds-of-ai-agents-self-organized-coordination-patterns-for-multi-agent-systems-e1288679b0e7)
-- [Building a Durable Actor Framework for Polyglot Serverless Apps](https://shahbhat.medium.com/building-plexspaces-decades-of-distributed-systems-distilled-into-one-framework-a63132040dd8) — The origin story: how decades of distributed systems research shaped PlexSpaces
-- [20+ Production Patterns for Distributed AI Agents Using Actors and TupleSpaces](https://shahbhat.medium.com/20-production-patterns-for-distributed-ai-agents-using-actors-and-tuplespaces-2fceb8a6a0b1) — Practical patterns for building production-grade distributed AI agent systems
-- [Building Mini OpenClaw: Secure AI Agents with Actors, WASM, and Supervision](https://shahbhat.medium.com/building-mini-openclaw-secure-ai-agents-with-actors-wasm-and-supervision-b8d6ea314628) — Secure, sandboxed AI agents using WASM isolation and supervision trees
-- [Building a Self-Improving AI Agent with Durable Actors: MiniHermes](https://shahbhat.medium.com/building-a-self-improving-ai-agent-with-durable-actors-minihermes-614ee292c7eb) — Durable actors enabling self-improving AI agents with persistent state
-- [Building an Agent Harness and Eval Pipeline with Durable Actors](https://shahbhat.medium.com/building-an-agent-harness-and-eval-pipeline-with-durable-actors-d9cd8264370d) — Reliable AI evaluation pipelines using durable execution and actor workflows
-- [Write a Redis Clone with Virtual Actors](https://shahbhat.medium.com/write-a-redis-clone-with-virtual-actors-f3d72d5875fb)
-- [Migrating Off Cloudflare Durable Objects: Build Your Own Portable FAAS](https://shahbhat.medium.com/migrating-off-cloudflare-durable-objects-build-your-own-portable-faas-df9dfb8fa8f2)
-
-
-## Comparison with Other Frameworks
-
-PlexSpaces unifies patterns from multiple frameworks:
-
-| Framework | Pattern | PlexSpaces Abstraction |
-|-----------|---------|----------------------|
-| Erlang/OTP | GenServer, Supervision | `GenServer`, `Supervisor` |
-| Akka | Actor Model, Message Passing | `Actor`, `ActorRef`, `tell()`/`ask()` |
-| Orleans | Virtual Actors | `VirtualActorFacet` |
-| Temporal | Durable Workflows | `Workflow`, `DurabilityFacet` |
-| Restate | Durable Execution | `DurabilityFacet`, `Journaling` |
-| Ray | Distributed ML | `GenServer`, `TupleSpace` |
-| Cloudflare Workers | Durable Objects | `VirtualActorFacet`, `DurabilityFacet` |
-
-See the `migrating_*` examples in the [Examples Gallery](examples/README.md) for detailed side-by-side comparisons.
-
-## Installation
-
-### Docker (Recommended)
-
-```bash
-docker pull plexobject/plexspaces:latest
-docker run -p 8000:8000 plexobject/plexspaces:latest
-```
-
-### Kubernetes
-
-```bash
-kubectl apply -f k8s/deployment.yaml
-```
-
-### From Source
-
-```bash
-git clone https://github.com/bhatti/PlexSpaces.git
-cd plexspaces
-cargo build --release
-```
-
-See [Installation Guide](docs/installation.md) for detailed instructions.
-
-## Contributing
-
-We welcome contributions! See the development setup below.
-
-### Development Setup
-
-```bash
-# Clone and build
-git clone https://github.com/bhatti/PlexSpaces.git
-cd plexspaces
-# Workspace crates + polyglot SDK builds; excludes embedded comparison crates in examples/ (Makefile: CARGO_EXCLUDE_EXAMPLES)
-make build
-
-# Run tests
-make test  # Same workspace scope as make build + Go / TypeScript / Python SDK tests (see docs/testing.md)
-
-# Run examples
-make test-examples
-
-# Check code coverage
-cargo tarpaulin --lib --fail-under 95
-```
-
-### Repository Scripts (`scripts/`)
-
-Every script starts with a usage header (purpose, usage, example).
-
-| Script | Purpose |
-|--------|---------|
-| `scripts/hygiene-check.sh` | Read-only hygiene gate, never runs cargo. Checks: `new-without-auth` (a context built without the caller's grant in non-test code), `spdx`, `allow-no-reason`, `eprintln` and `doc-links` (relative markdown links to missing files) block; `fn-length` (functions over 60 code lines), `test-time` (sleep / clock reads in tests), `bare-is-err` and `removed-names` only report counts. Options: `--blocking` (the gate: exit 1 only for the blocking checks), `--self-test` (run the checks against fixture sources), `--check <name>` (repeatable), `--summary`, `--clippy`, a path to restrict the Rust checks; without `--blocking` any finding exits 1. `make hygiene` runs `--self-test` then `--blocking`. Example: `scripts/hygiene-check.sh --check doc-links` |
-| `scripts/pre-commit.sh` | `make pre-commit` (format check, clippy, proto lint, tests), audit |
-| `scripts/setup.sh` | one-time setup (`make setup`, then `make test`) |
-| `scripts/coverage-baseline.sh` | per-crate and workspace coverage with `cargo llvm-cov` |
-| `scripts/check-duplicate-deps.sh` | dependencies declared in 3 or more crates |
-| `scripts/extract-todos.sh` | TODO/FIXME/XXX/HACK comments to `PHASE1_TODOS_EXTRACTED.md` |
-
-### Testing Backend Initialization Logging
-
-PlexSpaces logs detailed information when initializing storage backends. To see these logs:
-
-```bash
-# Start a node with INFO logging enabled
-RUST_LOG=info cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8090
-
-# Run an example with logging
-cd examples/rust/embedded/bank_account
-RUST_LOG=info cargo run
-```
-
-Example output showing backend initialization:
-
-```
-INFO plexspaces_keyvalue: KeyValue storage initialized db_path="/tmp/plexspaces-test-node.db" table="kv_store" backend="SQLite"
-INFO plexspaces_keyvalue::locks: Locks storage initialized db_url="sqlite:///tmp/plexspaces.db" table="locks" backend="SQLite"
-INFO plexspaces_journaling: Journal storage initialized backend="InMemory"
-INFO plexspaces_blob: Blob storage initialized backend="embedded" bucket="plexspaces" endpoint="http://localhost:9000"
-```
-
-Supported backends: SQLite, PostgreSQL, Redis, DynamoDB, embedded object store (rustfs)/S3/GCP/Azure (blob), InMemory.
-
-### Local helper scripts
-
-The `*.sh` files in the repository root (`copy.sh`, `copy2.sh`, `diff.sh`, `gadd.sh`, `reset.sh`, `server1.sh`, `server2.sh`, `aws.sh`, `deploy.sh`, `docker.sh`, `loc.sh`, `test_framework.sh`, `test_wasm_deploy.sh`) are maintainer helpers for a local checkout, not part of the framework or its tests; the supported entry points are `make` and `scripts/`. Read a script before running it: `server1.sh` runs `rm -rf ~/plexspaces/* /tmp/*`.
-
-## License
-
-PlexSpaces is licensed under the [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0).
-
-## Acknowledgments
-
-PlexSpaces is the evolution of **JavaNow** (based on Actors/Linda memory model and MPI), a comprehensive parallel computing framework developed for my post-graduate research in the late 1990s. 
-
-PlexSpaces incorporates patterns from:
-
-- **Erlang/OTP**: Supervision trees and fault tolerance
-- **Akka**: Actor model and message passing
-- **Microsoft Orleans**: Virtual actors and activation patterns
-- **Temporal**: Durable workflows and exactly-once execution
-- **Restate**: Durable execution and journaling
-- **Ray**: Distributed ML and resource scheduling
-- **Cloudflare Workers**: Edge computing and Durable Objects
-
-## Community
-
-- **GitHub Issues**: [Report bugs and request features](https://github.com/bhatti/PlexSpaces/issues)
-- **Discussions**: [Ask questions and share ideas](https://github.com/bhatti/PlexSpaces/discussions)
-- **Documentation**: [Full documentation](https://plexspaces.readthedocs.io/)
-
+(Simplified: the real example stores more state; dependencies: `plexspaces-sdk`, `plexspaces-node`, `plexspaces-actor`, `tracing`, `tokio`, `serde_json`, copy [bank_account/Cargo.toml](examples/rust/embedded/bank_account/Cargo.toml); run it with `cd examples/rust/embedded/bank_account && cargo run`.)
+
+**Other languages.** Python, TypeScript and Go actors compile to WASM and deploy to a running node with the steps above. They use the same handler idea (`@handler("op")` in Python) and call the same host services through [WIT](docs/wit-design.md). See [Polyglot](docs/polyglot.md) and the [SDK guide](docs/sdk.md).
+
+## Where to go next
+
+| I want to... | Read |
+|--------------|------|
+| Understand actors, supervisors, facets and the dependency map | [docs/actor-system.md](docs/actor-system.md) |
+| Learn the core ideas in plain language | [docs/concepts.md](docs/concepts.md) |
+| See the whole system design | [docs/architecture.md](docs/architecture.md) |
+| Follow a first tutorial | [docs/getting-started.md](docs/getting-started.md) |
+| Use the Rust, Python, TypeScript or Go SDK | [docs/sdk.md](docs/sdk.md) |
+| Write WASM actors | [docs/polyglot.md](docs/polyglot.md) |
+| Make state survive crashes | [docs/durability.md](docs/durability.md) |
+| Set up auth and tenants | [docs/security.md](docs/security.md) |
+| Run the CLI | [docs/cli.md](docs/cli.md) |
+| See what to build (AI agents, pipelines, apps) | [docs/use-cases.md](docs/use-cases.md) |
+| Copy a working example | [examples/README.md](examples/README.md) |
+| Find a crate | [crates/](crates/) (each has a README) |
+| Read the full project context | [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) |
+
+**For AI agents:** start with [llms.txt](llms.txt) (index of docs and code entry points) and [docs/agents/](docs/agents/) (task recipes). Repository rules for agents are in [CLAUDE.md](CLAUDE.md).
+
+## How it compares
+
+| Framework | Overlap | Main difference |
+|-----------|---------|-----------------|
+| Erlang/OTP | Supervision trees, GenServer, "let it crash" | PlexSpaces adds durable journaling, TupleSpace and WASM actors in several languages. OTP has a far more mature runtime. |
+| Orleans | Virtual actors that activate on demand | PlexSpaces actors are not tied to .NET and can be written in WASM languages. |
+| Temporal / Restate | Durable execution and workflows | Durability here is a facet on ordinary actors, not a separate workflow server. |
+| wasmCloud | WASM components as the unit of deployment | PlexSpaces adds actor supervision, durable state and TupleSpace on top of WASM. |
+
+## License and contributing
+
+PlexSpaces is licensed under [AGPL-3.0-or-later](LICENSE). Contributions are welcome: read [CLAUDE.md](CLAUDE.md) for the project rules (proto first, tests first, tenant isolation, SDK patterns) and check [PROJECT_TRACKER.md](PROJECT_TRACKER.md) for current work. Use `make` targets, not ad-hoc scripts, for build and test (see [Testing](docs/testing.md)).
+
+- Issues: <https://github.com/bhatti/PlexSpaces/issues>
+- Discussions: <https://github.com/bhatti/PlexSpaces/discussions>
+- Articles about the design and patterns are linked from the project author's Medium page.
+
+PlexSpaces evolved from JavaNow, the author's late-1990s research framework built on actors, Linda memory and MPI.

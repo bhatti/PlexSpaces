@@ -61,7 +61,9 @@ impl RootSlot {
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Supervisor>> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -79,7 +81,10 @@ mod tests {
         let id = ActorId::new(name, "supervisor", "ns", "test-node").unwrap();
         Supervisor::new(
             id,
-            SupervisionStrategy::OneForOne { max_restarts: 1, within_seconds: 1 },
+            SupervisionStrategy::OneForOne {
+                max_restarts: 1,
+                within_seconds: 1,
+            },
             registry,
             std::sync::Arc::new(plexspaces_facet::FacetRegistry::new()),
         )
@@ -105,7 +110,10 @@ mod tests {
         let previous = slot.install(second.clone()).expect("the first root");
 
         assert!(previous.failure().same_channel(&first.failure()));
-        assert!(slot.failure().expect("installed").same_channel(&second.failure()));
+        assert!(slot
+            .failure()
+            .expect("installed")
+            .same_channel(&second.failure()));
         slot.clear();
         assert!(slot.get().is_none());
     }

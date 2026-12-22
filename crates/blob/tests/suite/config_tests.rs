@@ -106,12 +106,18 @@ fn test_config_get_access_key_from_config() {
 #[test]
 fn test_expiry_sweep_defaults_apply_when_unset_and_explicit_values_win() {
     let mut config = make_config("embedded", "b", "", "");
-    assert_eq!(config.expiry_sweep_interval(), std::time::Duration::from_secs(3600));
+    assert_eq!(
+        config.expiry_sweep_interval(),
+        std::time::Duration::from_secs(3600)
+    );
     assert_eq!(config.expiry_sweep_batch(), 500);
 
     config.expiry_sweep_interval_seconds = 5;
     config.expiry_sweep_batch_size = 7;
-    assert_eq!(config.expiry_sweep_interval(), std::time::Duration::from_secs(5));
+    assert_eq!(
+        config.expiry_sweep_interval(),
+        std::time::Duration::from_secs(5)
+    );
     assert_eq!(config.expiry_sweep_batch(), 7);
 }
 
@@ -146,7 +152,10 @@ fn test_a_jitter_above_a_hundred_percent_is_rejected_and_never_panics_the_delay(
     config.expiry_sweep_interval_seconds = 1000;
     config.expiry_sweep_jitter_percent = Some(150);
 
-    assert!(config.validate().is_err());
+    assert!(matches!(
+        config.validate(),
+        Err(plexspaces_blob::BlobError::ConfigError(_))
+    ));
     // Unvalidated configs are clamped to 100%: the delay stays non-negative.
     assert_eq!(config.expiry_sweep_delay(0.0).as_secs_f64(), 0.0);
 }

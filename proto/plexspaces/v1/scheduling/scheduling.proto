@@ -18,33 +18,17 @@
 
 // PlexSpaces Resource-Aware Scheduling API
 //
-// ## Purpose
-// Implements two-layer resource-aware scheduling:
-// - **Layer 1 (Actor-Level)**: Place actors on nodes that match resource requirements and labels
-// - **Layer 2 (Task-Level)**: Route tasks to appropriate actors based on groups and load
+// Two layers: actor placement on nodes that match resource requirements and labels
+// (Kubernetes-style label selectors; bin-packing, spread, pack or random strategies), and task
+// routing to actors by group and load. Nodes report capacity through heartbeats; actors declare
+// CPU, memory, disk and GPU needs.
 //
-// ## Architecture Context
-// This proto file supports resource-aware scheduling across all PlexSpaces pillars:
-// - **Node Capacity Tracking**: Nodes report available resources via heartbeat
-// - **Actor Resource Requirements**: Actors declare CPU, memory, disk, GPU needs
-// - **Label-Based Matching**: Kubernetes-inspired label selectors for node filtering
-// - **Placement Strategies**: Bin-packing, spread, pack, random placement algorithms
-//
-// ## Design Decisions
-// - **Synchronous API with Immediate Response**: Returns immediately with request_id and status
-//   - Industry best practice (Kubernetes, Ray, Orleans)
-//   - Least element of surprise for clients
-//   - Background scheduler processes requests asynchronously
-//
-// - **Channel-Based Coordination**: Requests published to channel, background schedulers subscribe
-//   - Simplicity: No leader election needed
-//   - Scalability: Multiple schedulers can process requests
-//   - Reliability: Channel provides at-least-once delivery
-//
-// - **Lease-Based Coordination**: Background scheduler uses distributed locks for coordination
-//   - Only one scheduler processes requests at a time (per lease)
-//   - Fault tolerance: If scheduler dies, lease expires, another takes over
-//   - Version-based optimistic locking for atomic operations
+// - The API answers at once with a request_id and status; background schedulers do the work
+//   (the Kubernetes/Ray/Orleans model).
+// - Requests go through a channel that schedulers subscribe to, so there is no leader election
+//   and several schedulers can share the load with at-least-once delivery.
+// - A scheduler claims a request with a lease, so if it dies the lease expires and another
+//   takes over. Version-based optimistic locking keeps updates atomic.
 
 syntax = "proto3";
 
@@ -195,7 +179,7 @@ message ScheduleActorRequest {
   plexspaces.actor.v1.ActorResourceRequirements requirements = 2 [(google.api.field_behavior) = REQUIRED];
 
   // Optional: Client-provided request ID (for idempotency)
-  // If not provided, server generates one (now unified as request_id = 1)
+  // If not provided, the server generates one.
 }
 
 // Response for schedule actor request

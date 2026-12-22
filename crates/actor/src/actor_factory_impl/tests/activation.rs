@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::common::v1::ActorIdentity;
 
-use crate::actor_factory_impl::activation::{ensure_metadata_tenant, rebuild_actor_type, rebuild_spec};
+use crate::actor_factory_impl::activation::{
+    ensure_metadata_tenant, rebuild_actor_type, rebuild_spec,
+};
 use crate::{ActorId, RequestContext, RequestContextExt, VirtualActorMetadata};
 
 fn metadata() -> VirtualActorMetadata {

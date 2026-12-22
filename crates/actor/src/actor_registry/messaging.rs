@@ -17,6 +17,11 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Public tell/ask entry points with local/remote routing.
+//!
+//! `tell` is fire-and-forget; `ask` waits for a reply. Both check the sender's namespace
+//! grant first, then deliver to the local mailbox or hand off to the `ActorService` (gRPC) for
+//! an actor on another node. Messages whose type starts with `__` are framework control
+//! signals and are refused here for ordinary callers.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,8 +42,13 @@ impl ActorRegistry {
     ///
     /// The caller's own namespace is never a label (it is request input); a target scope that
     /// has no registered actor is counted under the shared `other` scope.
-    pub(crate) fn scope_metrics(&self, ctx: &RequestContext, target: &ActorId) -> Arc<super::ScopeMetrics> {
-        self.scoped_metrics.scope(ctx.tenant_id(), target.namespace())
+    pub(crate) fn scope_metrics(
+        &self,
+        ctx: &RequestContext,
+        target: &ActorId,
+    ) -> Arc<super::ScopeMetrics> {
+        self.scoped_metrics
+            .scope(ctx.tenant_id(), target.namespace())
     }
 
     /// Message types that may be used as labels in the scope of `ctx` and `namespace`.
@@ -47,7 +57,9 @@ impl ActorRegistry {
         tenant_id: &str,
         namespace: &str,
     ) -> Arc<super::metrics::MessageTypeLabels> {
-        self.scoped_metrics.scope(tenant_id, namespace).message_types()
+        self.scoped_metrics
+            .scope(tenant_id, namespace)
+            .message_types()
     }
 
     /// The error of a failed remote hop: one fixed text for every caller, since the transport
@@ -75,22 +87,28 @@ impl ActorRegistry {
         }
     }
 
-    /// Sends a message to an actor, routing locally or remotely as needed.
+    /// Fire-and-forget send. A local actor gets the message in its mailbox; a remote one is
+    /// reached through the [`ActorService`](crate::ActorService) with `ctx` in the gRPC metadata.
+    /// `Ok` means "accepted", not "processed".
     ///
-    /// If the actor's node_id matches the local node, dispatches via the local
-    /// mailbox (fast path). If the actor is on a different node and [`ActorService`](crate::ActorService)
-    /// has been wired up, routes via gRPC with `ctx` attached to outbound metadata
-    /// (same pattern as [`Self::ask`]). Returns an error if the actor is not found
-    /// locally and no [`ActorService`](crate::ActorService) is available.
-    ///
-    /// Callers must pass the same [`RequestContext`] they use for other scoped work
-    /// (JWT-derived tenant when auth is enabled; namespace from the request boundary
-    /// or WASM application scope). For framework-internal fan-out where only the
-    /// target namespace is known, use [`RequestContext::new_without_auth`] with the
-    /// appropriate tenant and [`ActorId::namespace`].
+    /// Pass the same [`RequestContext`] you use for other scoped work (tenant from the JWT,
+    /// namespace from the request). For internal fan-out use
+    /// [`RequestContext::new_without_auth`] with the target's tenant and [`ActorId::namespace`].
     ///
     /// Control messages (`__` prefix: EXIT, DOWN, PING) are reserved for the framework: they
     /// take the unbounded control lane and drive supervision, so a caller cannot send one.
+    ///
+    /// # Examples
+    /// ```rust,no_run
+    /// # use plexspaces_actor::{ActorId, ActorRegistry, RequestContext};
+    /// # use plexspaces_proto::common::v1::Message;
+    /// # async fn demo(
+    /// #     registry: &ActorRegistry, ctx: &RequestContext, target: &ActorId, msg: Message,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// registry.tell(ctx, target, msg).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn tell(
         &self,
         ctx: &RequestContext,
@@ -121,7 +139,6 @@ impl ActorRegistry {
         let is_remote = self.is_remote(ctx, actor_id).await;
 
         let result = if is_remote {
-            // Remote node: route via ActorService (gRPC).
             let svc = self.actor_service.read().await.clone();
             svc.send(ctx, actor_id.as_ref(), message)
                 .await
@@ -131,20 +148,31 @@ impl ActorRegistry {
             self.dispatch_local_message(ctx, actor_id, message).await
         };
 
-        self.scope_metrics(ctx, actor_id).record_tell(result.is_ok());
+        self.scope_metrics(ctx, actor_id)
+            .record_tell(result.is_ok());
         result
     }
 
-    /// Store-and-forward tell: tries direct delivery first, falls back to
-    /// an outbox channel on failure.
+    /// Store-and-forward tell: tries [`Self::tell`], and on any error (mailbox full, actor
+    /// missing, network down) enqueues the message to `outbox_channel` for an `OutboxRelay` to
+    /// retry later.
     ///
-    /// Fast path: `tell()` delivers directly to the actor's mailbox (local or remote).
-    /// Fallback: on any error (mailbox full, actor not found, network failure),
-    /// the message is enqueued to the provided `outbox_channel` for asynchronous
-    /// retry by an `OutboxRelay`.
+    /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in the outbox, and `Err`
+    /// only if both fail.
     ///
-    /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in outbox.
-    /// Returns `Err` only if both paths fail.
+    /// # Examples
+    /// ```rust,no_run
+    /// # use plexspaces_actor::{ActorId, ActorRegistry, RequestContext};
+    /// # use plexspaces_proto::common::v1::Message;
+    /// # async fn demo(
+    /// #     registry: &ActorRegistry, ctx: &RequestContext, target: &ActorId, msg: Message,
+    /// #     outbox: &dyn plexspaces_channel::Channel,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let delivered_now = registry.tell_reliable(ctx, target, msg, outbox).await?;
+    /// # let _ = delivered_now;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn tell_reliable(
         &self,
         ctx: &RequestContext,
@@ -154,7 +182,8 @@ impl ActorRegistry {
     ) -> Result<bool, ActorRegistryError> {
         match self.tell(ctx, actor_id, message.clone()).await {
             Ok(()) => {
-                self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Direct);
+                self.scope_metrics(ctx, actor_id)
+                    .record_tell_reliable(TellReliableOutcome::Direct);
                 Ok(true)
             }
             Err(tell_err) => {
@@ -173,11 +202,13 @@ impl ActorRegistry {
 
                 match outbox_channel.send(outbox_msg).await {
                     Ok(_msg_id) => {
-                        self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Outbox);
+                        self.scope_metrics(ctx, actor_id)
+                            .record_tell_reliable(TellReliableOutcome::Outbox);
                         Ok(false)
                     }
                     Err(channel_err) => {
-                        self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Failed);
+                        self.scope_metrics(ctx, actor_id)
+                            .record_tell_reliable(TellReliableOutcome::Failed);
                         Err(ActorRegistryError::SendFailed(format!(
                             "tell_reliable: direct delivery failed ({}), outbox fallback also failed ({})",
                             tell_err, channel_err
@@ -190,7 +221,7 @@ impl ActorRegistry {
 
     /// Like [`ActorRegistry::tell_reliable`], but the fallback is the node outbox: the message is
     /// stored durably under the actor's node and relayed with backoff, sooner when that node is
-    /// seen reachable again. Delivery is at least once; see [`OutboxService`].
+    /// seen reachable again. Delivery is at least once; see `OutboxService`.
     ///
     /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in the outbox.
     /// Returns `Err` only if both paths fail (including a disabled outbox).
@@ -203,11 +234,13 @@ impl ActorRegistry {
     ) -> Result<bool, ActorRegistryError> {
         match self.tell(ctx, actor_id, message.clone()).await {
             Ok(()) => {
-                self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Direct);
+                self.scope_metrics(ctx, actor_id)
+                    .record_tell_reliable(TellReliableOutcome::Direct);
                 Ok(true)
             }
             Err(tell_err) if !tell_err.is_transient() => {
-                self.scope_metrics(ctx, actor_id).record_tell_reliable(TellReliableOutcome::Failed);
+                self.scope_metrics(ctx, actor_id)
+                    .record_tell_reliable(TellReliableOutcome::Failed);
                 Err(tell_err)
             }
             Err(tell_err) => {
@@ -247,10 +280,30 @@ impl ActorRegistry {
         !actor_id.is_on_node(&self.local_node_id) && !self.is_actor_activated(ctx, actor_id).await
     }
 
-    /// Sends a request and waits for the reply.
+    /// Sends a request and waits up to `timeout` for the reply.
     ///
     /// Local replies travel through a oneshot channel keyed by a fresh correlation id in
     /// `PendingAsks`; no actor object or mailbox is created for the caller.
+    ///
+    /// # Errors
+    /// `Timeout` if no reply arrives in time, `ActorStopped` if the actor dropped the request,
+    /// `TooManyAsksInFlight` when the tenant is at its pending-ask limit, `NamespaceNotAllowed`
+    /// when the context may not reach the target, `InvalidOperation` for control messages or a
+    /// reused correlation id, plus `RemoteNodeUnavailable` / `SendFailed` on delivery failure.
+    ///
+    /// # Examples
+    /// ```rust,no_run
+    /// # use std::time::Duration;
+    /// # use plexspaces_actor::{ActorId, ActorRegistry, RequestContext};
+    /// # use plexspaces_proto::common::v1::Message;
+    /// # async fn demo(
+    /// #     registry: &ActorRegistry, ctx: &RequestContext, target: &ActorId, request: Message,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let reply = registry.ask(ctx, target, request, Duration::from_secs(5)).await?;
+    /// # let _ = reply;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn ask(
         &self,
         ctx: &RequestContext,
@@ -280,7 +333,8 @@ impl ActorRegistry {
                 "control messages are reserved for the framework",
             ));
         }
-        self.ask_framework(ctx, actor_id, message, timeout, correlation_id).await
+        self.ask_framework(ctx, actor_id, message, timeout, correlation_id)
+            .await
     }
 
     /// [`ask_with_sender`](Self::ask_with_sender) without the control-message check: the
@@ -324,7 +378,8 @@ impl ActorRegistry {
             })?;
         if let Err(err) = self.dispatch_local_message(ctx, actor_id, message).await {
             self.pending_asks.cancel(&correlation_id);
-            self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::Dispatch);
+            self.scope_metrics(ctx, actor_id)
+                .record_ask_failure(AskFailure::Dispatch);
             return Err(err);
         }
 
@@ -335,15 +390,18 @@ impl ActorRegistry {
                 // cancelled or aborted its handler) or by the expiry sweep, which can run before
                 // this call's own timer when dispatch was slow: past the deadline it is a timeout.
                 if tokio::time::Instant::now() >= deadline {
-                    self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::Timeout);
+                    self.scope_metrics(ctx, actor_id)
+                        .record_ask_failure(AskFailure::Timeout);
                     return Err(ActorRegistryError::Timeout);
                 }
-                self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::ChannelClosed);
+                self.scope_metrics(ctx, actor_id)
+                    .record_ask_failure(AskFailure::ChannelClosed);
                 Err(ActorRegistryError::ActorStopped)
             }
             Err(_) => {
                 self.pending_asks.cancel(&correlation_id);
-                self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::Timeout);
+                self.scope_metrics(ctx, actor_id)
+                    .record_ask_failure(AskFailure::Timeout);
                 Err(ActorRegistryError::Timeout)
             }
         }
@@ -355,9 +413,7 @@ impl ActorRegistry {
         Arc::clone(&self.pending_asks)
     }
 
-    /// Start the background GC task for `PendingAsks`.
-    ///
-    /// Delegates to `PendingAsks::start_gc()`. Call once at node startup.
+    /// Starts the background sweep that expires stale `PendingAsks`. Call once at node startup.
     pub fn start_pending_asks_gc(registry: Arc<Self>) {
         PendingAsks::start_gc(&registry.pending_asks);
     }

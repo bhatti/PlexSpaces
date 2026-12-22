@@ -76,7 +76,12 @@ impl AdminRouteState {
         route: &policy_gate::GatedRoute,
     ) -> Result<(), (StatusCode, String)> {
         let claims = claims.map(|Extension(claims)| claims);
-        authorize_caller(self.auth_disabled, self.key_configured, claims.as_ref(), route.grpc_method)
+        authorize_caller(
+            self.auth_disabled,
+            self.key_configured,
+            claims.as_ref(),
+            route.grpc_method,
+        )
     }
 }
 
@@ -87,7 +92,11 @@ pub fn admin_router(
     auth_disabled: bool,
     key_configured: bool,
 ) -> Router {
-    let state = AdminRouteState { tracing_service, auth_disabled, key_configured };
+    let state = AdminRouteState {
+        tracing_service,
+        auth_disabled,
+        key_configured,
+    };
     Router::new()
         .route(policy_gate::TRACING_ENABLE.path, post(enable_tracing))
         .route(policy_gate::TRACING_DISABLE.path, post(disable_tracing))
@@ -206,8 +215,12 @@ mod tests {
 
     /// Statuses of the three tracing routes behind the auth middleware (authentication on),
     /// called with the `Authorization` value `token_for(key)` builds.
-    async fn tracing_statuses(token_for: impl Fn(&plexspaces_grpc_middleware::JwtKeyPair) -> Option<String>) -> Vec<StatusCode> {
-        use crate::http_gateway::test_support::{behind_auth, gateway_state, request, status_of, test_key};
+    async fn tracing_statuses(
+        token_for: impl Fn(&plexspaces_grpc_middleware::JwtKeyPair) -> Option<String>,
+    ) -> Vec<StatusCode> {
+        use crate::http_gateway::test_support::{
+            behind_auth, gateway_state, request, status_of, test_key,
+        };
         let key = test_key();
         let router = behind_auth(
             admin_router(Arc::new(TracingControlServiceImpl::new()), false, true),
@@ -220,7 +233,12 @@ mod tests {
             ("POST", policy_gate::TRACING_DISABLE.path),
             ("GET", policy_gate::TRACING_STATUS.path),
         ] {
-            let mut req = request(method, route, authorization.as_deref(), Some("application/json"));
+            let mut req = request(
+                method,
+                route,
+                authorization.as_deref(),
+                Some("application/json"),
+            );
             *req.body_mut() = axum::body::Body::from("{}");
             statuses.push(status_of(router.clone(), req).await);
         }
@@ -229,7 +247,10 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_token_the_tracing_routes_are_unauthorized() {
-        assert_eq!(tracing_statuses(|_| None).await, vec![StatusCode::UNAUTHORIZED; 3]);
+        assert_eq!(
+            tracing_statuses(|_| None).await,
+            vec![StatusCode::UNAUTHORIZED; 3]
+        );
     }
 
     #[tokio::test]
@@ -245,7 +266,11 @@ mod tests {
     async fn without_the_layer_the_gate_still_fails_closed_with_authentication_on() {
         use crate::http_gateway::test_support::{request, status_of};
         let router = admin_router(Arc::new(TracingControlServiceImpl::new()), false, true);
-        let status = status_of(router, request("GET", policy_gate::TRACING_STATUS.path, None, None)).await;
+        let status = status_of(
+            router,
+            request("GET", policy_gate::TRACING_STATUS.path, None, None),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -355,7 +380,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(svc.is_enabled("SensitiveActor", "any-id"), "global on → should be enabled");
+        assert!(
+            svc.is_enabled("SensitiveActor", "any-id"),
+            "global on → should be enabled"
+        );
 
         // Now disable just the SensitiveActor type.
         let disable_payload = serde_json::json!({
@@ -375,9 +403,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         // SensitiveActor must be suppressed even though global is still on.
-        assert!(!svc.is_enabled("SensitiveActor", "any-id"), "per-type disable must override global=true");
+        assert!(
+            !svc.is_enabled("SensitiveActor", "any-id"),
+            "per-type disable must override global=true"
+        );
         // Other actor types must still be enabled.
-        assert!(svc.is_enabled("OtherActor", "other-id"), "other types should remain enabled");
+        assert!(
+            svc.is_enabled("OtherActor", "other-id"),
+            "other types should remain enabled"
+        );
     }
 
     #[tokio::test]
@@ -411,6 +445,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(!svc.is_enabled("AnyActor", "any-id"), "global disable must turn everything off");
+        assert!(
+            !svc.is_enabled("AnyActor", "any-id"),
+            "global disable must turn everything off"
+        );
     }
 }

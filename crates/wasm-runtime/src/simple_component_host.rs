@@ -60,13 +60,20 @@ use std::sync::Arc;
 
 // Generate bindings from the unified `plexspaces:actor` WIT package.
 // The bindgen macro generates types like ActorWorld for the "actor-world" world
+// Why: generated items cannot carry docs, so the macro expands inside a module that opts out of
+// `missing_docs`; the glob re-export keeps `crate::simple_component_host::*` paths unchanged.
 #[cfg(feature = "component-model")]
-wasmtime::component::bindgen!({
-    world: "actor-world",
-    path: "../../wit/plexspaces-actor",
-    imports: { default: async },
-    exports: { default: async },
-});
+#[allow(missing_docs)] // generated bindings cannot carry docs
+mod generated {
+    wasmtime::component::bindgen!({
+        world: "actor-world",
+        path: "../../wit/plexspaces-actor",
+        imports: { default: async },
+        exports: { default: async },
+    });
+}
+#[cfg(feature = "component-model")]
+pub use generated::*;
 
 // Note: The bindgen macro generates types directly in this module:
 // - ActorWorld: Main instantiation type (available as ActorWorld in this module)
@@ -76,7 +83,9 @@ wasmtime::component::bindgen!({
 /// The text a guest sees for a failed process group call: the fixed client message of the
 /// error, the detail only in the log (docs/detailed-design.md, "Error codes").
 #[cfg(feature = "component-model")]
-pub(crate) fn guest_group_error(error: &plexspaces_actor::process_groups::ProcessGroupError) -> String {
+pub(crate) fn guest_group_error(
+    error: &plexspaces_actor::process_groups::ProcessGroupError,
+) -> String {
     tracing::warn!(%error, "process group call from a guest failed");
     error.client_message()
 }
@@ -120,6 +129,7 @@ pub struct SimpleHostImpl {
 
 #[cfg(feature = "component-model")]
 impl SimpleHostImpl {
+    /// Creates the actor-world host, taking the lock manager and blob service from `host_functions`.
     pub fn new(
         actor_id: ActorId,
         host_functions: Arc<HostFunctions>,
@@ -128,7 +138,8 @@ impl SimpleHostImpl {
         let lock_manager = host_functions.lock_manager().cloned();
         let blob_service = host_functions.blob_service().cloned();
         let tenant_id = host_functions.tenant_id.clone();
-        let subscriptions = crate::channel_subscriptions::ChannelSubscriptions::new(actor_id.clone());
+        let subscriptions =
+            crate::channel_subscriptions::ChannelSubscriptions::new(actor_id.clone());
         Self {
             actor_id,
             tenant_id,
@@ -141,6 +152,7 @@ impl SimpleHostImpl {
         }
     }
 
+    /// Creates the actor-world host with explicit lock manager and blob service instead of those on `host_functions`.
     pub fn with_services(
         actor_id: ActorId,
         host_functions: Arc<HostFunctions>,
@@ -149,7 +161,8 @@ impl SimpleHostImpl {
         blob_service: Option<Arc<dyn BlobServiceTrait>>,
     ) -> Self {
         let tenant_id = host_functions.tenant_id.clone();
-        let subscriptions = crate::channel_subscriptions::ChannelSubscriptions::new(actor_id.clone());
+        let subscriptions =
+            crate::channel_subscriptions::ChannelSubscriptions::new(actor_id.clone());
         Self {
             actor_id,
             tenant_id,
@@ -177,7 +190,9 @@ impl SimpleHostImpl {
 
     /// Whether the actor is replaying its journal, so side effects are suppressed.
     fn replaying(&self) -> bool {
-        self.host_functions.is_replaying.load(std::sync::atomic::Ordering::SeqCst)
+        self.host_functions
+            .is_replaying
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Makes a message the guest built the actor's own: the sender is this actor, and the reply
@@ -215,7 +230,9 @@ impl SimpleHostImpl {
         M: prost::Message,
         E: std::fmt::Display,
     {
-        result.map(|response| Self::encode_proto(&response)).map_err(|err| err.to_string())
+        result
+            .map(|response| Self::encode_proto(&response))
+            .map_err(|err| err.to_string())
     }
 
     fn decode_tuple_request(payload: &[u8]) -> Result<ProtoTuple, String> {
@@ -1318,9 +1335,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 }
                 Ok(())
             }
-            Err(e) if e.is_not_found() => {
-                Err(format!("Blob not found: {}", blob_id))
-            }
+            Err(e) if e.is_not_found() => Err(format!("Blob not found: {}", blob_id)),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -1645,7 +1660,13 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
         let replaying = self.replaying();
         self.host_functions
             .guest_journal()
-            .append(&self.make_context(), &self.actor_id.to_string(), replaying, &event_type, data)
+            .append(
+                &self.make_context(),
+                &self.actor_id.to_string(),
+                replaying,
+                &event_type,
+                data,
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -1658,7 +1679,12 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
         let events = events.into_iter().map(|e| (e.event_type, e.data)).collect();
         self.host_functions
             .guest_journal()
-            .append_batch(&self.make_context(), &self.actor_id.to_string(), replaying, events)
+            .append_batch(
+                &self.make_context(),
+                &self.actor_id.to_string(),
+                replaying,
+                events,
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -1666,7 +1692,12 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
     async fn journal_read(&mut self, from_sequence: u64, limit: u32) -> Result<Vec<u8>, String> {
         self.host_functions
             .guest_journal()
-            .read(&self.make_context(), &self.actor_id.to_string(), from_sequence, limit)
+            .read(
+                &self.make_context(),
+                &self.actor_id.to_string(),
+                from_sequence,
+                limit,
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -1682,7 +1713,11 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
     async fn journal_compact(&mut self, through_sequence: u64) -> Result<u64, String> {
         self.host_functions
             .guest_journal()
-            .compact(&self.make_context(), &self.actor_id.to_string(), through_sequence)
+            .compact(
+                &self.make_context(),
+                &self.actor_id.to_string(),
+                through_sequence,
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -1692,7 +1727,11 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
     }
 
     async fn side_effect_lookup(&mut self, name: String) -> Result<Option<Vec<u8>>, String> {
-        self.host_functions.guest_journal().lookup_effect(&name).await.map_err(|e| e.to_string())
+        self.host_functions
+            .guest_journal()
+            .lookup_effect(&name)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn side_effect_record(&mut self, name: String, outcome: Vec<u8>) -> Result<(), String> {
@@ -1774,17 +1813,19 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         };
         channel_metrics::record(&self.host_functions, ChannelOperation::Receive, outcome);
         match result {
-            Ok(Some((msg_type, payload))) => Ok(Some(plexspaces::actor::channels::ChannelMessage {
-                id: ulid::Ulid::new().to_string(),
-                msg_type,
-                payload,
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                delivery_count: 1,
-                headers: vec![],
-            })),
+            Ok(Some((msg_type, payload))) => {
+                Ok(Some(plexspaces::actor::channels::ChannelMessage {
+                    id: ulid::Ulid::new().to_string(),
+                    msg_type,
+                    payload,
+                    timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
+                    delivery_count: 1,
+                    headers: vec![],
+                }))
+            }
             Ok(None) => Ok(None),
             Err(e) => Err(format!("internal: {}", e)),
         }
@@ -1796,7 +1837,11 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         _channel_name: String,
         _message_id: plexspaces::actor::types::MessageId,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        channel_metrics::record(&self.host_functions, ChannelOperation::Ack, ChannelOutcome::Unsupported);
+        channel_metrics::record(
+            &self.host_functions,
+            ChannelOperation::Ack,
+            ChannelOutcome::Unsupported,
+        );
         Err(format!("not-supported: {ACK_UNSUPPORTED}"))
     }
 
@@ -1807,7 +1852,11 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         _message_id: plexspaces::actor::types::MessageId,
         _requeue: bool,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        channel_metrics::record(&self.host_functions, ChannelOperation::Nack, ChannelOutcome::Unsupported);
+        channel_metrics::record(
+            &self.host_functions,
+            ChannelOperation::Nack,
+            ChannelOutcome::Unsupported,
+        );
         Err(format!("not-supported: {ACK_UNSUPPORTED}"))
     }
 
@@ -1837,7 +1886,13 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
             .subscribe(&self.host_functions, &channel_name, &filter)
             .await;
         channel_metrics::record_result(&self.host_functions, ChannelOperation::Subscribe, &result);
-        result.map_err(|e| format!("{}: {}", crate::component_host::channel_error_code(e.code), e.message))
+        result.map_err(|e| {
+            format!(
+                "{}: {}",
+                crate::component_host::channel_error_code(e.code),
+                e.message
+            )
+        })
     }
 
     async fn channel_unsubscribe(
@@ -1845,12 +1900,18 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         subscription_id: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
         let ended = self.subscriptions.unsubscribe(&subscription_id);
-        let outcome = if ended { ChannelOutcome::Success } else { ChannelOutcome::Error };
+        let outcome = if ended {
+            ChannelOutcome::Success
+        } else {
+            ChannelOutcome::Error
+        };
         channel_metrics::record(&self.host_functions, ChannelOperation::Unsubscribe, outcome);
         if ended {
             Ok(())
         } else {
-            Err(format!("not-found: unknown subscription '{subscription_id}'"))
+            Err(format!(
+                "not-found: unknown subscription '{subscription_id}'"
+            ))
         }
     }
 
@@ -1914,7 +1975,10 @@ impl plexspaces::actor::outbox::Host for SimpleHostImpl {
         dispatcher_id: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
         let outbox = self.host_functions.outbox_scope()?;
-        Ok(crate::outbox_host::outbox_status_impl(&dispatcher_id, &outbox))
+        Ok(crate::outbox_host::outbox_status_impl(
+            &dispatcher_id,
+            &outbox,
+        ))
     }
 }
 
@@ -1940,9 +2004,7 @@ impl plexspaces::actor::host_tasks::Host for SimpleHostImpl {
         task_id: String,
     ) -> Result<Vec<u8>, plexspaces::actor::types::ActorError> {
         let from = self.actor_id.to_string();
-        self.host_functions
-            .task_get(&from, &task_id)
-            .await
+        self.host_functions.task_get(&from, &task_id).await
     }
 
     async fn task_cancel(
@@ -1950,9 +2012,7 @@ impl plexspaces::actor::host_tasks::Host for SimpleHostImpl {
         task_id: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
         let from = self.actor_id.to_string();
-        self.host_functions
-            .task_cancel(&from, &task_id)
-            .await
+        self.host_functions.task_cancel(&from, &task_id).await
     }
 }
 
@@ -1986,9 +2046,9 @@ pub fn is_simple_actor_component(component: &wasmtime::component::Component) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GuestSendError;
     use crate::simple_component_host::plexspaces::actor::host_http::Host as HostHttpTrait;
     use crate::simple_component_host::plexspaces::actor::host_shard::Host as HostShardTrait;
+    use crate::GuestSendError;
     use async_trait::async_trait;
     use plexspaces_actor::{OutboundHttpClient, OutboundHttpRequest, OutboundHttpResponse};
     use plexspaces_proto::actor::v1::{
@@ -2780,7 +2840,10 @@ mod tests {
 
         let err = fetch(&mut host, "payments-api").await.unwrap_err();
 
-        assert_eq!(err, "service link 'payments-api' is not declared by this application");
+        assert_eq!(
+            err,
+            "service link 'payments-api' is not declared by this application"
+        );
         // The declared link is still usable.
         assert!(fetch(&mut host, "weather-api").await.is_ok());
     }
@@ -2797,9 +2860,8 @@ mod tests {
     #[tokio::test]
     async fn http_fetch_serializes_response() {
         let mut host = http_host(&["weather-api"]);
-        let response = decode_proto_response::<HttpFetchResponse>(
-            fetch(&mut host, "weather-api").await,
-        );
+        let response =
+            decode_proto_response::<HttpFetchResponse>(fetch(&mut host, "weather-api").await);
         assert_eq!(response.status, 200);
         assert_eq!(
             response.headers.get("x-link"),
@@ -2833,9 +2895,14 @@ mod tests {
             None,
         );
 
-        host.channel_send(String::new(), "jobs".to_string(), "job".to_string(), vec![7])
-            .await
-            .unwrap();
+        host.channel_send(
+            String::new(),
+            "jobs".to_string(),
+            "job".to_string(),
+            vec![7],
+        )
+        .await
+        .unwrap();
         // timeout-ms = 0 polls; the message is consumed by the receive.
         let message = host
             .channel_receive(String::new(), "jobs".to_string(), 0)
@@ -2849,12 +2916,18 @@ mod tests {
             .is_none());
 
         for refused in [
-            host.channel_ack(String::new(), "jobs".to_string(), message.id.clone()).await,
-            host.channel_nack(String::new(), "jobs".to_string(), message.id, true).await,
+            host.channel_ack(String::new(), "jobs".to_string(), message.id.clone())
+                .await,
+            host.channel_nack(String::new(), "jobs".to_string(), message.id, true)
+                .await,
         ] {
             assert!(refused.unwrap_err().starts_with("not-supported"));
         }
-        assert!(host.channel_unsubscribe("any".to_string()).await.unwrap_err().starts_with("not-found"));
+        assert!(host
+            .channel_unsubscribe("any".to_string())
+            .await
+            .unwrap_err()
+            .starts_with("not-found"));
         // Delivery goes through the node's message sender, which this host has none of.
         let subscribe = host
             .channel_subscribe(String::new(), "events".to_string(), String::new())
@@ -2977,7 +3050,10 @@ mod tests {
 
         let mut ids = std::collections::HashSet::new();
         for _ in 0..50 {
-            let id = host.send_after(1_000, "tick".to_string(), vec![]).await.unwrap();
+            let id = host
+                .send_after(1_000, "tick".to_string(), vec![])
+                .await
+                .unwrap();
             assert!(ids.insert(id), "timer ids must not collide");
         }
     }
@@ -2988,15 +3064,27 @@ mod tests {
         let (mut host, hf) = timer_host();
 
         let err = host
-            .send_after(crate::host_functions::MAX_TIMER_DELAY_MS + 1, "tick".to_string(), vec![])
+            .send_after(
+                crate::host_functions::MAX_TIMER_DELAY_MS + 1,
+                "tick".to_string(),
+                vec![],
+            )
             .await
             .unwrap_err();
 
         assert!(err.contains("exceeds the maximum"), "got: {err}");
-        assert_eq!(hf.timer_handles.lock().unwrap().len(), 0, "no task was spawned");
+        assert_eq!(
+            hf.timer_handles.lock().unwrap().len(),
+            0,
+            "no task was spawned"
+        );
         // The maximum itself is accepted.
         assert!(host
-            .send_after(crate::host_functions::MAX_TIMER_DELAY_MS, "tick".to_string(), vec![])
+            .send_after(
+                crate::host_functions::MAX_TIMER_DELAY_MS,
+                "tick".to_string(),
+                vec![]
+            )
             .await
             .is_ok());
     }
@@ -3008,7 +3096,9 @@ mod tests {
         let limit = crate::host_functions::MAX_PENDING_TIMERS_PER_ACTOR;
 
         for _ in 0..limit {
-            host.send_after(60_000, "tick".to_string(), vec![]).await.unwrap();
+            host.send_after(60_000, "tick".to_string(), vec![])
+                .await
+                .unwrap();
         }
         let err = host
             .send_after(60_000, "tick".to_string(), vec![])
@@ -3024,7 +3114,9 @@ mod tests {
         }
 
         assert!(
-            host.send_after(60_000, "tick".to_string(), vec![]).await.is_ok(),
+            host.send_after(60_000, "tick".to_string(), vec![])
+                .await
+                .is_ok(),
             "fired timers release their slots"
         );
     }
@@ -3035,14 +3127,19 @@ mod tests {
         let (mut host, hf) = timer_host();
         let limit = crate::host_functions::MAX_PENDING_TIMERS_PER_ACTOR;
         for _ in 0..limit {
-            host.send_after(60_000, "tick".to_string(), vec![]).await.unwrap();
+            host.send_after(60_000, "tick".to_string(), vec![])
+                .await
+                .unwrap();
         }
 
         hf.cancel_all_timers();
         // An aborted task is dropped when the scheduler next polls it.
         tokio::task::yield_now().await;
 
-        assert!(host.send_after(60_000, "tick".to_string(), vec![]).await.is_ok());
+        assert!(host
+            .send_after(60_000, "tick".to_string(), vec![])
+            .await
+            .is_ok());
     }
 
     /// Records the `sender_id` of the message each shard-group call carries.
@@ -3059,21 +3156,43 @@ mod tests {
         fn record(&self, message: &Option<Message>) {
             let (sender, reply_to, correlation_id) = message
                 .as_ref()
-                .map(|m| (m.sender_id.clone(), m.reply_to.clone(), m.correlation_id.clone()))
+                .map(|m| {
+                    (
+                        m.sender_id.clone(),
+                        m.reply_to.clone(),
+                        m.correlation_id.clone(),
+                    )
+                })
                 .unwrap_or_default();
             assert!(reply_to.is_empty(), "a guest reply_to must be cleared");
-            assert!(correlation_id.is_empty(), "a guest correlation_id must be cleared");
+            assert!(
+                correlation_id.is_empty(),
+                "a guest correlation_id must be cleared"
+            );
             self.seen.lock().unwrap().push(sender);
         }
     }
 
     #[async_trait]
     impl crate::GuestMessageSender for SenderRecorder {
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
+        async fn send_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), GuestSendError> {
             Ok(())
         }
 
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
+        async fn ask(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: u64,
+        ) -> Result<Vec<u8>, GuestSendError> {
             Ok(Vec::new())
         }
 
@@ -3105,7 +3224,10 @@ mod tests {
         }
 
         async fn demonitor_actor(&self, from: &str, monitor_ref: u64) -> Result<(), String> {
-            self.demonitored.lock().unwrap().push((from.to_string(), monitor_ref));
+            self.demonitored
+                .lock()
+                .unwrap()
+                .push((from.to_string(), monitor_ref));
             Ok(())
         }
 
@@ -3173,11 +3295,17 @@ mod tests {
     #[tokio::test]
     async fn host_functions_tell_the_sender_which_actor_stopped() {
         let recorder = Arc::new(SenderRecorder::default());
-        let hf = HostFunctions::with_message_sender(recorder.clone() as Arc<dyn crate::GuestMessageSender>);
+        let hf = HostFunctions::with_message_sender(
+            recorder.clone() as Arc<dyn crate::GuestMessageSender>
+        );
 
-        hf.forget_actor_monitors("watcher//test::default@node-a").await;
+        hf.forget_actor_monitors("watcher//test::default@node-a")
+            .await;
 
-        assert_eq!(*recorder.forgotten.lock().unwrap(), ["watcher//test::default@node-a"]);
+        assert_eq!(
+            *recorder.forgotten.lock().unwrap(),
+            ["watcher//test::default@node-a"]
+        );
     }
 
     #[tokio::test]
@@ -3193,7 +3321,9 @@ mod tests {
         use crate::simple_component_host::plexspaces::actor::host_actor::Host as HostActorTrait;
         let monitor_ref = host.monitor(target).await.unwrap();
         assert_eq!(
-            host.demonitor("not-a-number".to_string()).await.unwrap_err(),
+            host.demonitor("not-a-number".to_string())
+                .await
+                .unwrap_err(),
             "invalid monitor ref: not-a-number"
         );
         host.demonitor(monitor_ref).await.unwrap();
@@ -3204,7 +3334,9 @@ mod tests {
 
     #[tokio::test]
     async fn shard_group_calls_always_carry_the_actors_own_sender_id_and_no_guest_reply_route() {
-        use plexspaces_proto::actor::v1::{AllReduceShardGroupRequest, BulkUpdateShardGroupRequest};
+        use plexspaces_proto::actor::v1::{
+            AllReduceShardGroupRequest, BulkUpdateShardGroupRequest,
+        };
         let recorder = Arc::new(SenderRecorder::default());
         let hf = Arc::new(HostFunctions::with_message_sender(
             recorder.clone() as Arc<dyn crate::GuestMessageSender>
@@ -3221,28 +3353,47 @@ mod tests {
         };
 
         host.map_shard_group(
-            MapShardGroupRequest { map_function: spoofed(), ..Default::default() }.encode_to_vec(),
+            MapShardGroupRequest {
+                map_function: spoofed(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
         )
         .await
         .unwrap();
         host.scatter_gather(
-            ScatterGatherRequest { query: spoofed(), ..Default::default() }.encode_to_vec(),
+            ScatterGatherRequest {
+                query: spoofed(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
         )
         .await
         .unwrap();
         host.broadcast_shard_group(
-            BroadcastShardGroupRequest { message: spoofed(), ..Default::default() }.encode_to_vec(),
+            BroadcastShardGroupRequest {
+                message: spoofed(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
         )
         .await
         .unwrap();
         host.reduce_shard_group(
-            ReduceShardGroupRequest { map_function: spoofed(), ..Default::default() }.encode_to_vec(),
+            ReduceShardGroupRequest {
+                map_function: spoofed(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
         )
         .await
         .unwrap();
         host.all_reduce_shard_group(
-            AllReduceShardGroupRequest { map_function: spoofed(), ..Default::default() }
-                .encode_to_vec(),
+            AllReduceShardGroupRequest {
+                map_function: spoofed(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
         )
         .await
         .unwrap();
@@ -3293,7 +3444,17 @@ mod host_durability_tests {
         durable: bool,
     ) -> SimpleHostImpl {
         let functions = HostFunctions::with_all_services(
-            None, None, None, None, None, None, Some(storage.clone()), None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(storage.clone()),
+            None,
+            None,
+            None,
+            None,
         )
         .with_tenant(tenant.to_string(), actor.namespace().to_string())
         .with_durability(durable);
@@ -3306,7 +3467,11 @@ mod host_durability_tests {
         let mut host = host_in(&storage, "acme", actor(), false);
         let error = host.journal_append("e".into(), vec![1]).await.unwrap_err();
         assert!(error.starts_with("not-configured"), "{error}");
-        assert!(host.journal_last_sequence().await.unwrap_err().starts_with("not-configured"));
+        assert!(host
+            .journal_last_sequence()
+            .await
+            .unwrap_err()
+            .starts_with("not-configured"));
     }
 
     #[tokio::test]
@@ -3314,7 +3479,13 @@ mod host_durability_tests {
         let storage = storage().await;
         let mut first = host_in(&storage, "acme", actor(), true);
         assert_eq!(first.journal_append("e".into(), vec![1]).await, Ok(1));
-        let batch = vec![JournalEvent { event_type: "e".into(), data: vec![2] }; 2];
+        let batch = vec![
+            JournalEvent {
+                event_type: "e".into(),
+                data: vec![2]
+            };
+            2
+        ];
         assert_eq!(first.journal_append_batch(batch).await, Ok(3));
 
         let mut fresh = host_in(&storage, "acme", actor(), true);
@@ -3329,7 +3500,10 @@ mod host_durability_tests {
     #[tokio::test]
     async fn a_guest_never_reads_another_tenant_namespace_or_actor() {
         let storage = storage().await;
-        host_in(&storage, "acme", actor(), true).journal_append("e".into(), vec![1]).await.unwrap();
+        host_in(&storage, "acme", actor(), true)
+            .journal_append("e".into(), vec![1])
+            .await
+            .unwrap();
 
         let other_namespace = ActorId::new("worker", "test", "billing", "node-a").unwrap();
         let other_actor = ActorId::new("other", "test", "orders", "node-a").unwrap();
@@ -3339,8 +3513,9 @@ mod host_durability_tests {
             host_in(&storage, "acme", other_actor, true),
         ] {
             assert_eq!(host.journal_last_sequence().await, Ok(0));
-            let page = JournalReadResponse::decode(host.journal_read(0, 10).await.unwrap().as_slice())
-                .unwrap();
+            let page =
+                JournalReadResponse::decode(host.journal_read(0, 10).await.unwrap().as_slice())
+                    .unwrap();
             assert!(page.events.is_empty());
         }
     }
@@ -3351,10 +3526,14 @@ mod host_durability_tests {
         let mut host = host_in(&storage, "acme", actor(), true);
         assert_eq!(host.journal_append("e".into(), vec![1]).await, Ok(1));
 
-        host.host_functions.is_replaying.store(true, Ordering::SeqCst);
+        host.host_functions
+            .is_replaying
+            .store(true, Ordering::SeqCst);
         assert!(host.is_replaying().await);
         assert_eq!(host.journal_append("e".into(), vec![2]).await, Ok(1));
-        host.host_functions.is_replaying.store(false, Ordering::SeqCst);
+        host.host_functions
+            .is_replaying
+            .store(false, Ordering::SeqCst);
 
         assert!(!host.is_replaying().await);
         assert_eq!(host.journal_last_sequence().await, Ok(1));
@@ -3371,7 +3550,10 @@ mod host_durability_tests {
         let id = actor.to_string();
         assert!(storage.replay_from(&ctx, &id, 0).await.unwrap().is_empty());
         let checkpoint = storage.get_latest_checkpoint(&ctx, &id).await.unwrap_err();
-        assert!(matches!(checkpoint, JournalError::CheckpointNotFound(_)), "{checkpoint}");
+        assert!(
+            matches!(checkpoint, JournalError::CheckpointNotFound(_)),
+            "{checkpoint}"
+        );
     }
 
     #[tokio::test]

@@ -35,12 +35,20 @@ async fn a_served_grpc_call_is_counted_by_service_method_and_code() {
     );
     super::test_helpers::set_node_security(
         &node,
-        SecurityConfig { disable_auth: true, ..Default::default() },
+        SecurityConfig {
+            disable_auth: true,
+            ..Default::default()
+        },
     )
     .await;
-    let _running = start_node_until_listening(node.clone()).await.expect("the node starts");
+    let _running = start_node_until_listening(node.clone())
+        .await
+        .expect("the node starts");
 
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     let response = h2
         .post(format!("http://127.0.0.1:{port}{HEALTH_CHECK}"))
         .header("content-type", "application/grpc")

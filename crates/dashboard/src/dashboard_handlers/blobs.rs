@@ -209,9 +209,7 @@ mod tests {
     use super::{blob_download_response, blob_request_context, blob_to_json};
     use axum::http::{HeaderMap, StatusCode};
     use plexspaces_actor::{RequestContext, RequestContextExt};
-    use plexspaces_common::blob::{
-        BlobServiceError, ListFilters, UploadBlobParams,
-    };
+    use plexspaces_common::blob::{BlobServiceError, ListFilters, UploadBlobParams};
     use plexspaces_proto::storage::v1::{BlobErrorCode, BlobMetadata};
     use serde_json::json;
 
@@ -247,7 +245,10 @@ mod tests {
     }
 
     fn read_only() -> BlobServiceError {
-        BlobServiceError::new(BlobErrorCode::BlobErrorPermissionDenied, "read-only blob store")
+        BlobServiceError::new(
+            BlobErrorCode::BlobErrorPermissionDenied,
+            "read-only blob store",
+        )
     }
 
     #[async_trait::async_trait]
@@ -319,7 +320,11 @@ mod tests {
             let prefix = filters.name_prefix.as_deref().unwrap_or("");
             let listed =
                 self.visible_to(ctx) && self.name.starts_with(prefix) && offset == 0 && limit > 0;
-            let rows = if listed { vec![self.metadata()] } else { Vec::new() };
+            let rows = if listed {
+                vec![self.metadata()]
+            } else {
+                Vec::new()
+            };
             let total = rows.len() as i64;
             Ok((rows, total))
         }
@@ -365,7 +370,9 @@ mod tests {
 
     #[tokio::test]
     async fn blob_context_comes_from_the_verified_headers_and_is_never_admin() {
-        let ctx = authenticated(&headers(Some("alice"), Some("ns"), true)).await.unwrap();
+        let ctx = authenticated(&headers(Some("alice"), Some("ns"), true))
+            .await
+            .unwrap();
         assert_eq!(ctx.tenant_id(), "alice");
         assert_eq!(ctx.namespace(), "ns");
         assert!(!ctx.is_admin());
@@ -373,24 +380,36 @@ mod tests {
 
     #[tokio::test]
     async fn blob_context_requires_a_verified_tenant_when_auth_is_enabled() {
-        for h in [headers(None, Some("ns"), false), headers(Some(""), None, false)] {
-            assert_eq!(authenticated(&h).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        for h in [
+            headers(None, Some("ns"), false),
+            headers(Some(""), None, false),
+        ] {
+            assert_eq!(
+                authenticated(&h).await.unwrap_err(),
+                StatusCode::UNAUTHORIZED
+            );
             assert!(open(&h).await.is_ok());
         }
     }
 
     #[tokio::test]
-    async fn blob_context_refuses_a_namespace_the_token_does_not_hold_or_none_for_a_restricted_token() {
+    async fn blob_context_refuses_a_namespace_the_token_does_not_hold_or_none_for_a_restricted_token(
+    ) {
         // A restricted token that names no namespace is refused (the empty namespace is a scope
         // of its own), whether or not it is an admin flag claimant without a wildcard grant.
         assert_eq!(
-            authenticated(&headers(Some("alice"), None, false)).await.unwrap_err(),
+            authenticated(&headers(Some("alice"), None, false))
+                .await
+                .unwrap_err(),
             StatusCode::FORBIDDEN
         );
         // A named namespace outside the grant.
         let mut other = headers(Some("alice"), Some("ns"), false);
         other.insert("x-namespace", "elsewhere".parse().unwrap());
-        assert_eq!(authenticated(&other).await.unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            authenticated(&other).await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
         // A wildcard grant (or an admin token, which is stamped `*`) reaches the empty namespace.
         let mut wildcard = headers(Some("alice"), None, false);
         wildcard.insert("x-allowed-namespaces", "*".parse().unwrap());
@@ -447,13 +466,25 @@ mod tests {
 
         let response = blob_download_response(&store, &ctx, hostile).await.unwrap();
 
-        let value = response.headers()[axum::http::header::CONTENT_DISPOSITION].to_str().unwrap();
+        let value = response.headers()[axum::http::header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
         assert!(value.is_ascii());
         assert!(!value.contains('\r') && !value.contains('\n'), "{value}");
-        assert_eq!(value.matches('"').count(), 2, "only the delimiting quotes: {value}");
-        assert!(value.starts_with("attachment; filename=\"a_b__Set-Cookie_ x_1_\""), "{value}");
+        assert_eq!(
+            value.matches('"').count(),
+            2,
+            "only the delimiting quotes: {value}"
+        );
+        assert!(
+            value.starts_with("attachment; filename=\"a_b__Set-Cookie_ x_1_\""),
+            "{value}"
+        );
         assert!(value.ends_with("%C3%A9"), "{value}");
-        assert!(value.contains("filename*=UTF-8''a%22b%0D%0ASet-Cookie%3A%20x%3D1"), "{value}");
+        assert!(
+            value.contains("filename*=UTF-8''a%22b%0D%0ASet-Cookie%3A%20x%3D1"),
+            "{value}"
+        );
     }
 
     #[tokio::test]
@@ -466,7 +497,9 @@ mod tests {
             data: b"<script>alert(1)</script>",
         };
         let ctx = RequestContext::new_without_auth("alice".to_string(), "ns".to_string());
-        let response = blob_download_response(&store, &ctx, "blob-1").await.unwrap();
+        let response = blob_download_response(&store, &ctx, "blob-1")
+            .await
+            .unwrap();
         assert_eq!(response.headers()["content-security-policy"], "sandbox");
         assert_eq!(response.headers()["x-content-type-options"], "nosniff");
     }
@@ -479,7 +512,10 @@ mod tests {
         let ctx = open(&headers).await.unwrap();
         assert_eq!(ctx.tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
         assert_eq!(ctx.namespace(), "ns");
-        assert_eq!(authenticated(&headers).await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            authenticated(&headers).await.unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
 
         headers.insert("x-tenant-id", "alice".parse().unwrap());
         headers.insert("x-allowed-namespaces", "ns".parse().unwrap());
@@ -526,6 +562,8 @@ mod tests {
             blob_to_json(&blob)["created_at"],
             super::timestamp_to_json(&created)
         );
-        assert!(blob_to_json(&BlobMetadata::default()).get("created_at").is_none());
+        assert!(blob_to_json(&BlobMetadata::default())
+            .get("created_at")
+            .is_none());
     }
 }

@@ -67,7 +67,10 @@ async fn test_get_workflows_of_a_scope_without_executions_is_empty() {
 
     assert!(response.workflows.is_empty());
     assert_eq!(response.request_id, request_id);
-    assert_eq!(response.next_page_token, "", "an empty list is one page without a next token");
+    assert_eq!(
+        response.next_page_token, "",
+        "an empty list is one page without a next token"
+    );
 }
 
 #[tokio::test]
@@ -208,7 +211,13 @@ async fn seed_running_execution(storage: &dyn WorkflowStorage, ctx: &RequestCont
         .await
         .unwrap();
     let execution_id = storage
-        .create_execution(ctx, "wf", "1.0.0", serde_json::json!({}), std::collections::HashMap::new())
+        .create_execution(
+            ctx,
+            "wf",
+            "1.0.0",
+            serde_json::json!({}),
+            std::collections::HashMap::new(),
+        )
         .await
         .unwrap();
     storage
@@ -236,7 +245,11 @@ async fn test_get_workflows_excludes_other_tenants_and_namespaces() {
     for (caller, expected, definition_name) in [
         (&tenant_a, &execution_a, "Workflow of tenant-a"),
         (&tenant_b, &execution_b, "Workflow of tenant-b"),
-        (&tenant_a_other_ns, &execution_a_other_ns, "Workflow of tenant-a"),
+        (
+            &tenant_a_other_ns,
+            &execution_a_other_ns,
+            "Workflow of tenant-a",
+        ),
     ] {
         let request = scoped(
             GetWorkflowsRequest {

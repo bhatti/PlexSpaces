@@ -5,6 +5,8 @@ shard-group APIs.  A **Leader** actor orchestrates **5 collective phases per
 round** over a dynamically-created shard group of **Worker** actors, closely
 mirroring the canonical MPI collective communication model.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## MPI → PlexSpaces API Mapping
 
 | MPI Operation | PlexSpaces API | Semantics |
@@ -239,3 +241,7 @@ cd examples/go/apps/mpi_collectives
 - `BarrierShardGroup` for end-of-round synchronisation
 - Per-node and per-role metrics via `ApplicationMetricsAdd` / `ApplicationGetStatus`
 - Registry-driven multi-node worker placement with actor-distribution skew tracking
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

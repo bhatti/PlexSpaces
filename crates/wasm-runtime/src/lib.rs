@@ -16,67 +16,35 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces WASM Runtime
+//! WebAssembly Component Model runtime that runs actor business logic (Rust, Go, Python,
+//! TypeScript) inside a wasmtime sandbox. The framework stays Rust; only the actor code is WASM.
+//! See `docs/wasm-deployment.md` and `docs/wit-design.md`.
 //!
-//! ## Purpose
-//! Provides WebAssembly Component Model runtime for **actor implementation** (not framework runtime).
-//! Enables polyglot, sandboxed, and portable actor execution with dynamic deployment.
+//! Design notes:
+//! - Code and state are separate: modules are cached by content hash (see [`ModuleCache`]), so
+//!   moving an actor transfers only its state.
+//! - One wasmtime `Store` per actor for its whole life; limits (memory, fuel, stack) come from
+//!   [`ResourceLimits`].
+//! - Sandboxing: a guest can only call the host interfaces the host links, and
+//!   `host-http.http-fetch` only reaches the service links its application declares.
+//! - Not here: VM management (`crates/firecracker`), application deployment (node/application
+//!   layer).
+//! - Contracts live in `proto/plexspaces/v1/wasm.proto` and `wit/`.
 //!
-//! ## Architecture Context
-//! This crate implements WASM as the **actor implementation layer** (like AWS Lambda function code):
+//! Key types: [`WasmRuntime`] (load and instantiate modules), [`HostFunctions`] (what guests may
+//! call), [`ResourceLimits`], [`ModuleCache`].
 //!
-//! - **Framework = Rust**: Provides services, runtime, infrastructure (journaling, TupleSpace, etc.)
-//! - **Actors = WASM**: Provides business logic, polyglot support (Rust, Go, Python, JavaScript)
-//! - **Separation**: Code (WASM module) and state (actor data) are separate for fast migration
+//! # Examples
 //!
-//! ## Key Design Principles
-//! - **WASM = Actor Implementation**: WASM modules specify actor business logic, not framework
-//! - **Code Caching**: WASM modules cached everywhere, only state migrates (10ms vs 500ms)
-//! - **Polyglot Support**: Rust, JavaScript (Javy), Go (TinyGo), Python (componentize-py)
-//! - **Sandboxing**: a guest can only call the host interfaces the host links, and
-//!   `host-http.http-fetch` only reaches the service links its application declares
-//! - **Resource Limits**: Memory, fuel (gas), CPU time, stack size
-//! - **32x Memory Efficiency**: 2MB per actor vs JavaNow's 64MB
-//!
-//! ## NOT This Crate's Responsibility
-//! - ❌ VM management (belongs in `crates/firecracker/`)
-//! - ❌ Application deployment (belongs in node/application layer)
-//! - ❌ Framework runtime (framework is Rust, not WASM)
-//!
-//! ## Key Components
-//! - [`WasmRuntime`]: Main runtime for loading and executing WASM modules
-//! - [`HostFunctions`]: Host functions provided to WASM actors (send, spawn, tuplespace, log)
-//! - [`ResourceLimits`]: Memory, fuel, CPU time limits for sandboxing
-//! - [`ModuleCache`]: Content-addressed cache for WASM modules
-//!
-//! ## Dependencies
-//! This crate depends on:
-//! - [`plexspaces_actor`]: Common types and errors
-//! - [`plexspaces_actor`]: Actor abstraction and behavior trait
-//! - [`plexspaces_tuplespace`]: TupleSpace for coordination
-//! - [`wasmtime`]: WebAssembly runtime (Component Model support)
-//! - [`wasmtime_wasi`]: WASI preview 2 implementation
-//!
-//! ## Dependents
-//! This crate is used by:
-//! - [`plexspaces_node`]: Node spawns WASM actors
-//! - [`plexspaces`]: Root crate re-exports WASM runtime
-//!
-//! ## Examples
-//!
-//! ### Basic Usage: Load and Execute WASM Module
+//! Load a module, instantiate an actor, send it a message and snapshot its state:
 //! ```rust,no_run
 //! use plexspaces_wasm_runtime::{WasmRuntime, WasmConfig, ResourceLimits};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create runtime with default config
 //! let runtime = WasmRuntime::new().await?;
-//!
-//! // Load WASM module (Component Model format)
 //! let module_bytes = std::fs::read("actor.wasm")?;
 //! let module = runtime.load_module("counter-actor", "1.0.0", &module_bytes).await?;
 //!
-//! // Configure resource limits
 //! let config = WasmConfig {
 //!     limits: ResourceLimits {
 //!         max_memory_bytes: 16 * 1024 * 1024,  // 16MB
@@ -86,7 +54,6 @@
 //!     ..Default::default()
 //! };
 //!
-//! // Instantiate actor
 //! let actor_id = plexspaces_actor::ActorId::new("actor-001", "counter", "default", "node-1")?;
 //! let initial_state = vec![]; // Empty state for new actor
 //! let instance = runtime
@@ -96,20 +63,17 @@
 //!     )
 //!     .await?;
 //!
-//! // Call actor's handle_message function
 //! let from = "caller-actor";
 //! let message_type = "increment";
 //! let payload = vec![];
 //! let response = instance.handle_message(from, message_type, payload).await?;
 //!
-//! // Snapshot actor state
 //! let state = instance.snapshot_state().await?;
 //! # Ok(())
 //! # }
 //! ```
 //!
-//!
-//! ### Declared HTTP links
+//! Declared HTTP links:
 //! ```rust
 //! use plexspaces_common::AppGrant;
 //! use plexspaces_wasm_runtime::WasmConfig;
@@ -125,59 +89,8 @@
 //! };
 //! assert!(config.grant.allowed_service_links.contains("payments-api"));
 //! ```
-//!
-//! ## Design Principles
-//!
-//! ### Proto-First Design
-//! - All WASM definitions in `proto/plexspaces/v1/wasm.proto`
-//! - WIT interface in `wit/plexspaces-actor/actor.wit`
-//! - This crate implements the proto contracts
-//!
-//! ### Static vs Dynamic
-//! - **Static**: wasmtime runtime, Component Model ABI (always present)
-//! - **Dynamic**: resource limits and declared HTTP links (configured per actor)
-//!
-//! ### Test-Driven Development
-//! - Module loading tests: Verify Component Model parsing
-//! - Host function tests: Ensure WASM can call host functions
-//! - Resource limit tests: Verify fuel, memory limits enforced
-//! - Integration tests: End-to-end actor execution
-//! - Target: 90%+ code coverage
-//!
-//! ## Testing
-//! ```bash
-//! # Run tests
-//! cargo test -p plexspaces-wasm-runtime
-//!
-//! # Check coverage
-//! cargo tarpaulin -p plexspaces-wasm-runtime
-//!
-//! # Run examples
-//! cargo run --example hello_world_wasm
-//! cargo run --example counter_wasm
-//! ```
-//!
-//! ## Performance Characteristics
-//! Based on User Decision A10 (balanced performance):
-//! - **Cold Start**: < 100ms (module compilation + instantiation)
-//! - **Warm Start**: < 10ms (instance from pool)
-//! - **Migration**: < 10ms (state-only transfer, code cached)
-//! - **Memory per Actor**: 2MB (32x better than JavaNow)
-//! - **Throughput**: > 10,000 actors per node, > 100,000 messages/sec
-//!
-//! ## Known Limitations
-//! - Component Model is still evolving (WASI preview 2)
-//! - JavaScript support requires Javy (separate toolchain)
-//! - Go support requires TinyGo (not all stdlib supported)
-//!
-//! ## Firecracker Integration
-//! Firecracker is a **separate concern** for application-level isolation:
-//! - Firecracker launches entire applications in VMs (like AWS Lambda)
-//! - WASM actors run inside the framework (which may be in a Firecracker VM)
-//! - See `crates/firecracker/` for VM lifecycle management
 
-// Why: per-item docs are not enforced in this crate (the crate docs above describe the surface).
-#![allow(missing_docs)]
+#![warn(missing_docs)]
 #![warn(clippy::all)]
 
 // Module declarations
@@ -283,7 +196,7 @@ impl Default for WasmConfig {
                 max_table_elements: 10_000,
             },
             profile_name: "default".to_string(),
-            durability_enabled: false,              // Off by default for performance
+            durability_enabled: false, // Off by default for performance
             max_concurrent_instantiations: Some(DEFAULT_MAX_CONCURRENT_INSTANTIATIONS),
             shared_timer_pool: None,
             tenant_id: String::new(),

@@ -18,7 +18,6 @@
 
 //! gRPC `PoolService`: a thin wrapper over the node's [`ElasticPoolService`].
 //!
-//! ## Purpose
 //! Lets remote clients and operators manage and use the same pools guests and actors use.
 //! Each RPC maps to one service call; there is no pool logic here.
 //!
@@ -29,17 +28,17 @@
 //!
 //! ## Error mapping
 //! The five checkout failures a client acts on travel in `CheckoutResponse.error`; every other
-//! failure is a gRPC status (see [`status`]).
+//! failure is a gRPC status (see `status`).
 
 use plexspaces_actor::grpc_request_context::authorized_request_context;
 use plexspaces_actor::{FallbackStatus, RequestContext, RequestContextExt, ServiceLocator};
 use plexspaces_proto::pool::v1::{
     checkout_error::ErrorType, checkout_response, pool_service_server::PoolService,
-    scale_request::ScaleType, CheckinRequest, CheckinResponse, CheckoutError,
-    CheckoutRequest, CheckoutResponse, CreatePoolRequest, CreatePoolResponse, DeletePoolRequest,
-    DeletePoolResponse, DrainRequest, DrainResponse, GetStatsRequest, GetStatsResponse,
-    PauseScalingRequest, PauseScalingResponse, PoolMetrics, ResumeScalingRequest,
-    ResumeScalingResponse, ScaleRequest, ScaleResponse, StreamMetricsRequest,
+    scale_request::ScaleType, CheckinRequest, CheckinResponse, CheckoutError, CheckoutRequest,
+    CheckoutResponse, CreatePoolRequest, CreatePoolResponse, DeletePoolRequest, DeletePoolResponse,
+    DrainRequest, DrainResponse, GetStatsRequest, GetStatsResponse, PauseScalingRequest,
+    PauseScalingResponse, PoolMetrics, ResumeScalingRequest, ResumeScalingResponse, ScaleRequest,
+    ScaleResponse, StreamMetricsRequest,
 };
 use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
 use std::pin::Pin;
@@ -192,7 +191,9 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<CreatePoolRequest>,
     ) -> Result<Response<CreatePoolResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let config = req
@@ -209,7 +210,9 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<CheckoutRequest>,
     ) -> Result<Response<CheckoutResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let timeout = bounded_wait(req.timeout)?;
@@ -230,11 +233,19 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<CheckinRequest>,
     ) -> Result<Response<CheckinResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         pools
-            .checkin(&ctx, &req.pool_name, &req.actor_id, &req.checkout_id, req.healthy)
+            .checkin(
+                &ctx,
+                &req.pool_name,
+                &req.actor_id,
+                &req.checkout_id,
+                req.healthy,
+            )
             .await
             .map_err(status)?;
         Ok(Response::new(CheckinResponse {
@@ -247,10 +258,15 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<GetStatsRequest>,
     ) -> Result<Response<GetStatsResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
-        let metrics = pools.get_metrics(&ctx, &req.pool_name).await.map_err(status)?;
+        let metrics = pools
+            .get_metrics(&ctx, &req.pool_name)
+            .await
+            .map_err(status)?;
         Ok(Response::new(GetStatsResponse {
             request_id: req.request_id,
             metrics: Some(metrics),
@@ -261,21 +277,27 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<ScaleRequest>,
     ) -> Result<Response<ScaleResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
-        let before = pools.get_metrics(&ctx, &req.pool_name).await.map_err(status)?;
+        let before = pools
+            .get_metrics(&ctx, &req.pool_name)
+            .await
+            .map_err(status)?;
         match req.scale_type {
-            Some(ScaleType::AbsoluteSize(size)) => {
-                pools.scale_to(&ctx, &req.pool_name, size).await
-            }
+            Some(ScaleType::AbsoluteSize(size)) => pools.scale_to(&ctx, &req.pool_name, size).await,
             Some(ScaleType::RelativeSize(delta)) => {
                 pools.scale_by(&ctx, &req.pool_name, delta).await
             }
             None => return Err(Status::invalid_argument("scale_type is required")),
         }
         .map_err(status)?;
-        let after = pools.get_metrics(&ctx, &req.pool_name).await.map_err(status)?;
+        let after = pools
+            .get_metrics(&ctx, &req.pool_name)
+            .await
+            .map_err(status)?;
         // The pool clamps the target to its bounds, so the change is what happened, not what
         // was asked.
         Ok(Response::new(ScaleResponse {
@@ -290,10 +312,15 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<PauseScalingRequest>,
     ) -> Result<Response<PauseScalingResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
-        pools.pause_scaling(&ctx, &req.pool_name).await.map_err(status)?;
+        pools
+            .pause_scaling(&ctx, &req.pool_name)
+            .await
+            .map_err(status)?;
         Ok(Response::new(PauseScalingResponse {
             request_id: req.request_id,
             paused: true,
@@ -304,10 +331,15 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<ResumeScalingRequest>,
     ) -> Result<Response<ResumeScalingResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
-        pools.resume_scaling(&ctx, &req.pool_name).await.map_err(status)?;
+        pools
+            .resume_scaling(&ctx, &req.pool_name)
+            .await
+            .map_err(status)?;
         Ok(Response::new(ResumeScalingResponse {
             request_id: req.request_id,
             resumed: true,
@@ -318,7 +350,9 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<DrainRequest>,
     ) -> Result<Response<DrainResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let timeout = bounded_wait(req.timeout)?;
@@ -339,7 +373,9 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<DeletePoolRequest>,
     ) -> Result<Response<DeletePoolResponse>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         pools
@@ -358,13 +394,18 @@ impl PoolService for PoolServiceImpl {
         &self,
         request: Request<StreamMetricsRequest>,
     ) -> Result<Response<Self::StreamMetricsStream>, Status> {
-        let (ctx, pools) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, pools) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let interval = wait(req.interval, DEFAULT_STREAM_INTERVAL)?
             .clamp(MIN_STREAM_INTERVAL, MAX_STREAM_INTERVAL);
         // Fails now, not on the first tick, for a pool that does not exist.
-        let first = pools.get_metrics(&ctx, &req.pool_name).await.map_err(status)?;
+        let first = pools
+            .get_metrics(&ctx, &req.pool_name)
+            .await
+            .map_err(status)?;
         let pool_name = req.pool_name;
         let stream = async_stream::stream! {
             yield Ok(first);

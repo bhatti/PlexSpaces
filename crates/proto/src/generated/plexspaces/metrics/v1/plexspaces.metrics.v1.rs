@@ -91,10 +91,6 @@ pub mod summary_value {
         pub value: f64,
     }
 }
-// ============================================================================
-// REQUEST/RESPONSE MESSAGES
-// ============================================================================
-
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExportPrometheusRequest {
     /// Empty - exports all metrics
@@ -223,14 +219,7 @@ pub struct GetNodeMetricsRequest {
     #[prost(string, tag="2")]
     pub node_id: ::prost::alloc::string::String,
 }
-// ============================================================================
-// STANDARD METRIC DEFINITIONS
-// ============================================================================
-// These are the built-in metrics that all PlexSpaces services emit.
-// Services can register additional custom metrics as needed.
-
 /// Standard actor metrics (high-level, for ActorService)
-/// Note: Detailed actor/message metrics are in the ActorMetrics message below
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ActorServiceMetrics {
     /// Total actors spawned
@@ -286,22 +275,8 @@ pub struct RemotingMetrics {
     #[prost(message, optional, tag="5")]
     pub registry_lookup_duration: ::core::option::Option<HistogramValue>,
 }
-/// Actor and message routing/delivery metrics
-///
-/// ## Purpose
-/// Tracks actor lifecycle and message routing/delivery metrics that can be updated by ActorRegistry
-/// without depending on Node. These metrics are also synced to NodeMetrics via NodeMetricsUpdater.
-///
-/// ## Design
-/// Proto-first design: All actor/message metrics are defined in proto for:
-/// - Wire compatibility (gRPC metrics APIs)
-/// - Language-agnostic observability
-/// - Consistent metrics semantics across implementations
-///
-/// ## Metrics Categories
-/// - Actor lifecycle: Spawned, active, errors
-/// - Message routing: Total messages routed
-/// - Delivery metrics: Local, remote, and failed deliveries
+/// Actor lifecycle and message delivery counters. ActorRegistry updates them without depending on Node;
+/// they are also synced into NodeMetrics by NodeMetricsUpdater.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ActorMetrics {
     /// Total actors spawned
@@ -325,10 +300,6 @@ pub struct ActorMetrics {
     /// Total errors
     #[prost(uint64, tag="7")]
     pub error_total: u64,
-    // ============================================================================
-    // LIFECYCLE METRICS (Phase 1-3)
-    // ============================================================================
-
     /// Total init() calls (success + failure)
     #[prost(uint64, tag="8")]
     pub init_total: u64,
@@ -350,20 +321,12 @@ pub struct ActorMetrics {
     /// Total exit handle errors
     #[prost(uint64, tag="14")]
     pub exit_handle_errors_total: u64,
-    // ============================================================================
-    // PARENT-CHILD METRICS (Phase 3)
-    // ============================================================================
-
     /// Total parent-child relationships registered
     #[prost(uint64, tag="15")]
     pub parent_child_registered_total: u64,
     /// Total parent-child relationships unregistered
     #[prost(uint64, tag="16")]
     pub parent_child_unregistered_total: u64,
-    // ============================================================================
-    // SHARD GROUP METRICS (Data-Parallel Actors)
-    // ============================================================================
-
     /// Total shard groups created
     #[prost(uint64, tag="17")]
     pub shard_groups_created_total: u64,
@@ -380,23 +343,8 @@ pub struct ActorMetrics {
     #[prost(uint64, tag="21")]
     pub shard_operations_failed_total: u64,
 }
-// ============================================================================
-// SYSTEM METRICS (Detailed)
-// ============================================================================
-// Detailed system performance metrics following industry standards
-// (OpenTelemetry/Prometheus-inspired)
-
-/// System metrics snapshot
-///
-/// ## Purpose
-/// Comprehensive system performance metrics for observability.
-/// Follows OpenTelemetry/Prometheus best practices with structured metrics.
-///
-/// ## Design Notes
-/// - Timestamped snapshot of system state
-/// - Nested messages for logical grouping (CPU, memory, disk, network, components)
-/// - Can be converted to Prometheus metrics via labels
-/// - Supports both structured (this message) and flat (Prometheus) formats
+/// Timestamped snapshot of host and component state, grouped into CPU, memory, disk, network and
+/// PlexSpaces components. This is the structured form; Prometheus exposition is flat (see docs/metrics.md).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SystemMetrics {
     /// When this metrics snapshot was taken
@@ -419,13 +367,6 @@ pub struct SystemMetrics {
     pub components: ::core::option::Option<ComponentMetrics>,
 }
 /// CPU performance metrics
-///
-/// ## Prometheus Mapping
-/// - `plexspaces_system_cpu_usage_percent` (gauge)
-/// - `plexspaces_system_cpu_load_average_1m` (gauge)
-/// - `plexspaces_system_cpu_load_average_5m` (gauge)
-/// - `plexspaces_system_cpu_load_average_15m` (gauge)
-/// - `plexspaces_system_cpu_active_processes` (gauge)
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CpuMetrics {
     /// CPU usage percentage (0.0 to 100.0)
@@ -445,13 +386,6 @@ pub struct CpuMetrics {
     pub active_processes: i32,
 }
 /// Memory performance metrics
-///
-/// ## Prometheus Mapping
-/// - `plexspaces_system_memory_total_bytes` (gauge)
-/// - `plexspaces_system_memory_used_bytes` (gauge)
-/// - `plexspaces_system_memory_free_bytes` (gauge)
-/// - `plexspaces_system_memory_cached_bytes` (gauge)
-/// - `plexspaces_system_memory_usage_percent` (gauge)
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryMetrics {
     /// Total memory in megabytes
@@ -471,14 +405,6 @@ pub struct MemoryMetrics {
     pub usage_percent: f64,
 }
 /// Disk performance metrics
-///
-/// ## Prometheus Mapping
-/// - `plexspaces_system_disk_total_bytes` (gauge)
-/// - `plexspaces_system_disk_used_bytes` (gauge)
-/// - `plexspaces_system_disk_free_bytes` (gauge)
-/// - `plexspaces_system_disk_usage_percent` (gauge)
-/// - `plexspaces_system_disk_read_ops_per_sec` (gauge)
-/// - `plexspaces_system_disk_write_ops_per_sec` (gauge)
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DiskMetrics {
     /// Total disk space in gigabytes
@@ -501,13 +427,6 @@ pub struct DiskMetrics {
     pub write_ops_per_sec: u64,
 }
 /// Network performance metrics
-///
-/// ## Prometheus Mapping
-/// - `plexspaces_system_network_bytes_received_per_sec` (gauge)
-/// - `plexspaces_system_network_bytes_sent_per_sec` (gauge)
-/// - `plexspaces_system_network_packets_received_per_sec` (gauge)
-/// - `plexspaces_system_network_packets_sent_per_sec` (gauge)
-/// - `plexspaces_system_network_active_connections` (gauge)
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NetworkMetrics {
     /// Bytes received per second
@@ -526,32 +445,11 @@ pub struct NetworkMetrics {
     #[prost(uint32, tag="5")]
     pub active_connections: u32,
 }
-/// Component metrics (PlexSpaces-specific)
-///
-/// ## Purpose
-/// Tracks PlexSpaces-specific component counts and sizes.
-///
-/// ## Design
-/// Uses maps to support extensible actor types and component types without schema changes.
-/// Actor types are strings (e.g., "counter", "worker", "virtual_actor", "genserver", "workflow").
-///
-/// ## Prometheus Mapping
-/// - `plexspaces_components_active_actors_by_type{actor_type="counter"}` (gauge)
-/// - `plexspaces_components_active_actors_by_type{actor_type="worker"}` (gauge)
-/// - `plexspaces_components_active_vms` (gauge)
-/// - `plexspaces_components_tuplespace_size` (gauge)
-/// - `plexspaces_components_active_subscriptions` (gauge)
-/// - `plexspaces_components_active_transactions` (gauge)
+/// Counts and sizes of PlexSpaces components. Actor types are free-form strings, so new types need no
+/// schema change.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ComponentMetrics {
-    /// Active actors by type (supports all actor types: "counter", "worker", "virtual_actor", "genserver", "workflow", etc.)
-    /// Key: actor type (string), Value: count of active actors of that type
-    /// Examples:
-    ///    - "counter" -> 10
-    ///    - "worker" -> 50
-    ///    - "virtual_actor" -> 100
-    ///    - "genserver" -> 25
-    ///    - "workflow" -> 5
+    /// Active actors per actor type, e.g. {"counter": 10, "worker": 50}.
     #[prost(map="string, uint32", tag="1")]
     pub active_actors_by_type: ::std::collections::HashMap<::prost::alloc::string::String, u32>,
     /// Number of active VMs
@@ -567,21 +465,8 @@ pub struct ComponentMetrics {
     #[prost(uint32, tag="5")]
     pub active_transactions: u32,
 }
-// ============================================================================
-// COORDINATION VS COMPUTE METRICS
-// ============================================================================
-// Tracks coordination overhead vs actual computation time for HPC workloads.
-// Per CLAUDE.md Design Principle #6: Computation Cost >> Communication Cost
-//
-// ## Purpose
-// Measure granularity ratio (compute / coordinate) to ensure efficient parallelism.
-// Golden Rule: compute_time / coordinate_time >= 10x (minimum), ideally >= 100x
-//
-// ## Usage
-// Start tracking with start_compute() / start_coordinate(), then finalize() to get metrics.
-// This helps identify bottlenecks and optimize actor granularity.
-
-/// Coordination vs Compute metrics for workflow/actor execution
+/// Coordination overhead versus useful computation for a workflow or actor run. The granularity ratio
+/// (compute / coordinate) tells you whether work is split too finely: aim for at least 10, ideally 100.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CoordinationComputeMetrics {
     /// Workflow/actor ID being tracked
@@ -630,10 +515,6 @@ pub struct StepMetrics {
     #[prost(uint64, tag="4")]
     pub message_count: u64,
 }
-// ============================================================================
-// METRIC TYPES
-// ============================================================================
-
 /// Metric type enumeration
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

@@ -20,9 +20,7 @@
 
 use async_trait::async_trait;
 use chrono::Duration;
-use plexspaces_common::blob::{
-    BlobServiceError, BlobServiceTrait, ListFilters, UploadBlobParams,
-};
+use plexspaces_common::blob::{BlobServiceError, BlobServiceTrait, ListFilters, UploadBlobParams};
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::{BlobErrorCode, BlobMetadata};
 use std::sync::Mutex;
@@ -40,7 +38,11 @@ pub struct ScopeRecordingBlobService {
 
 impl ScopeRecordingBlobService {
     fn record(&self, ctx: &RequestContext) {
-        let scope = (ctx.tenant_id().to_string(), ctx.namespace().to_string(), ctx.is_admin());
+        let scope = (
+            ctx.tenant_id().to_string(),
+            ctx.namespace().to_string(),
+            ctx.is_admin(),
+        );
         self.scopes.lock().unwrap().push(scope);
     }
 

@@ -769,7 +769,10 @@ mod tests {
             .iter()
             .filter(|r| matches!(r, Err(TransactionError::Conflict(_))))
             .count();
-        assert!(conflicts >= 1, "write skew: both committed ({one:?}, {two:?})");
+        assert!(
+            conflicts >= 1,
+            "write skew: both committed ({one:?}, {two:?})"
+        );
     }
 
     #[tokio::test]

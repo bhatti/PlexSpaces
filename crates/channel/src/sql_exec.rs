@@ -18,7 +18,6 @@
 
 //! Statement execution helpers for the SQL channel.
 //!
-//! ## Purpose
 //! The SQL channel writes each statement once for SQLite and PostgreSQL (see
 //! [`plexspaces_db::SqlPool`]). Statements bind a plain slice of [`Arg`]s, so no call site needs
 //! to know which database it runs on, and the helpers here map `sqlx` errors to
@@ -67,7 +66,12 @@ fn backend_error(what: &str, e: sqlx::Error) -> ChannelError {
 
 /// Executes `sql` and returns the number of affected rows. Every `sql` here is built by this crate
 /// from fixed templates (values travel as binds), which is what `AssertSqlSafe` asserts.
-pub(crate) async fn execute(pool: &SqlPool, what: &str, sql: &str, args: &[Arg<'_>]) -> ChannelResult<u64> {
+pub(crate) async fn execute(
+    pool: &SqlPool,
+    what: &str,
+    sql: &str,
+    args: &[Arg<'_>],
+) -> ChannelResult<u64> {
     on_pool!(pool, p => bind_all!(sqlx::query(sqlx::AssertSqlSafe(sql)), args)
         .execute(p)
         .await

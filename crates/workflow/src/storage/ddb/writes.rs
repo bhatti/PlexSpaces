@@ -48,7 +48,11 @@ impl DynamoDBWorkflowStorage {
         match self
             .client
             .transact_write_items()
-            .transact_items(TransactWriteItem::builder().condition_check(parent_check).build())
+            .transact_items(
+                TransactWriteItem::builder()
+                    .condition_check(parent_check)
+                    .build(),
+            )
             .transact_items(TransactWriteItem::builder().put(put).build())
             .send()
             .await
@@ -74,9 +78,17 @@ impl DynamoDBWorkflowStorage {
         item: Item,
         operation: Operation,
     ) -> Result<(), WorkflowError> {
-        let parent = (Self::composite_key(ctx, execution_id)?, EXECUTION_SORT_KEY.to_string());
+        let parent = (
+            Self::composite_key(ctx, execution_id)?,
+            EXECUTION_SORT_KEY.to_string(),
+        );
         let written = self
-            .put_if_exists(self.executions_table(), parent, &self.step_executions_table(), item)
+            .put_if_exists(
+                self.executions_table(),
+                parent,
+                &self.step_executions_table(),
+                item,
+            )
             .await;
         match written {
             Ok(true) => {
@@ -113,7 +125,8 @@ impl DynamoDBWorkflowStorage {
             expression.push_str(", recovery_shard = :recovery_shard");
         }
         if *status == ExecutionStatus::ExecutionStatusRunning {
-            expression.push_str(", last_heartbeat = :now, started_at = if_not_exists(started_at, :now)");
+            expression
+                .push_str(", last_heartbeat = :now, started_at = if_not_exists(started_at, :now)");
         }
         if matches!(
             status,
@@ -169,7 +182,10 @@ impl DynamoDBWorkflowStorage {
             .client
             .update_item()
             .table_name(self.executions_table())
-            .key("pk", AttributeValue::S(Self::composite_key(ctx, execution_id)?))
+            .key(
+                "pk",
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            )
             .key("sk", AttributeValue::S(EXECUTION_SORT_KEY.to_string()))
             .update_expression(Self::status_update_expression(status, failure.is_some()))
             .expression_attribute_names("#status", "status")
@@ -181,7 +197,8 @@ impl DynamoDBWorkflowStorage {
                 AttributeValue::S(Self::status_scope(ctx, status)?),
             );
         if let Some(shard) = Self::recovery_shard(status, execution_id) {
-            update = update.expression_attribute_values(":recovery_shard", AttributeValue::S(shard));
+            update =
+                update.expression_attribute_values(":recovery_shard", AttributeValue::S(shard));
         }
         if let Some(failure) = failure {
             update = update
@@ -204,7 +221,10 @@ impl DynamoDBWorkflowStorage {
             .client
             .update_item()
             .table_name(self.executions_table())
-            .key("pk", AttributeValue::S(Self::composite_key(ctx, execution_id)?))
+            .key(
+                "pk",
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            )
             .key("sk", AttributeValue::S(EXECUTION_SORT_KEY.to_string()))
             // Only the recovery index key (last_heartbeat) moves; the status and node indexes
             // are keyed by values a heartbeat never writes, so a sweep over them is stable
@@ -229,7 +249,10 @@ impl DynamoDBWorkflowStorage {
             .client
             .update_item()
             .table_name(self.executions_table())
-            .key("pk", AttributeValue::S(Self::composite_key(ctx, execution_id)?))
+            .key(
+                "pk",
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            )
             .key("sk", AttributeValue::S(EXECUTION_SORT_KEY.to_string()))
             .update_expression(CLAIM_UPDATE)
             .expression_attribute_values(":node_id", AttributeValue::S(new_node_id.to_string()))
@@ -255,19 +278,28 @@ impl DynamoDBWorkflowStorage {
             .client
             .update_item()
             .table_name(self.executions_table())
-            .key("pk", AttributeValue::S(Self::composite_key(ctx, execution_id)?))
+            .key(
+                "pk",
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            )
             .key("sk", AttributeValue::S(EXECUTION_SORT_KEY.to_string()))
             .update_expression(BACKOFF_RESET_UPDATE)
             .condition_expression(BACKOFF_RESET_CONDITION)
             .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
-            .expression_attribute_values(":now", AttributeValue::N(Utc::now().timestamp().to_string()))
+            .expression_attribute_values(
+                ":now",
+                AttributeValue::N(Utc::now().timestamp().to_string()),
+            )
             .expression_attribute_values(":node_id", AttributeValue::S(node_id.to_string())))
     }
 
     /// Helper: sends the backoff reset after a successful beat. A failed condition is the normal
     /// case (no backoff, or not passed yet); any other failure is logged and left for the next
     /// beat, which repeats the reset: the beat itself succeeded.
-    pub(super) async fn reset_backoff_after_beat(update: UpdateItemFluentBuilder, execution_id: &str) {
+    pub(super) async fn reset_backoff_after_beat(
+        update: UpdateItemFluentBuilder,
+        execution_id: &str,
+    ) {
         match update.send().await {
             Ok(_) => {}
             Err(e) if Self::condition_failed(&e) => {}
@@ -289,15 +321,17 @@ impl DynamoDBWorkflowStorage {
         update: UpdateItemFluentBuilder,
         expected_version: Option<u64>,
     ) -> UpdateItemFluentBuilder {
-        let placeholders: Vec<String> =
-            (0..FINAL_STATUS_STRINGS.len()).map(|i| format!(":final{i}")).collect();
+        let placeholders: Vec<String> = (0..FINAL_STATUS_STRINGS.len())
+            .map(|i| format!(":final{i}"))
+            .collect();
         let mut condition = format!(
             "attribute_exists(pk) AND NOT (#status IN ({}))",
             placeholders.join(", ")
         );
         let mut update = update.expression_attribute_names("#status", "status");
         for (placeholder, status) in placeholders.into_iter().zip(FINAL_STATUS_STRINGS) {
-            update = update.expression_attribute_values(placeholder, AttributeValue::S(status.to_string()));
+            update = update
+                .expression_attribute_values(placeholder, AttributeValue::S(status.to_string()));
         }
         if let Some(version) = expected_version {
             condition.push_str(" AND version = :expected_version");
@@ -324,5 +358,4 @@ impl DynamoDBWorkflowStorage {
         }
         WorkflowError::ConcurrentUpdate(conflict)
     }
-
 }

@@ -1,0 +1,71 @@
+# PlexSpaces
+
+> A distributed actor framework in Rust. Actors can also be written in Go, Python and TypeScript (compiled to WebAssembly). It provides supervision, virtual actors, durable execution, workflows, TupleSpace coordination, channels, key-value/blob storage, multi-tenancy, gRPC/REST/WebSocket APIs and a dashboard.
+
+Start here (in order): concepts, actor system, then the recipe for what you want to build. Commands and APIs were checked against the code on 2026-12-21; if a page and the code disagree, trust the code and fix the page.
+
+## Start here
+- [Concepts](docs/concepts.md): glossary and mental model (actor, ActorRef, facet, tenant, shard group, application)
+- [Actor system](docs/actor-system.md): how actors, messaging, spawning, supervision, facets and the crate dependency map work
+- [Getting started](docs/getting-started.md): build, run a node, first actor, deploy a polyglot app
+- [Agent guide](docs/agents/README.md): reading order, allowed commands, repo map for AI agents
+- [Agent rules and pitfalls](docs/agents/rules.md): non-negotiable rules (tenant context, SDK-only, proto-first, no sleeps in tests)
+
+## Recipes (copy-paste, each tied to a real example under examples/)
+- [Write a GenServer](docs/agents/write-a-genserver.md)
+- [Spawn and supervise](docs/agents/spawn-and-supervise.md)
+- [Durable actor](docs/agents/durable-actor.md)
+- [WASM actor in Go](docs/agents/wasm-actor-go.md)
+- [WASM actor in Python](docs/agents/wasm-actor-python.md)
+- [WASM actor in TypeScript](docs/agents/wasm-actor-typescript.md)
+- [Deploy an app](docs/agents/deploy-an-app.md)
+- [Test an actor](docs/agents/test-an-actor.md)
+
+## Guides
+- [Usage recipes](docs/usage.md): task-oriented "how do I" snippets
+- [Use cases](docs/use-cases.md): what to build, mapped to features and examples (including AI automation)
+- [Rust SDK](docs/sdk.md): annotations, spawn helpers, message helpers, shard-group client
+- [Polyglot actors](docs/polyglot.md): Go/Python/TypeScript SDKs, WIT worlds, limits
+- [WASM deployment](docs/wasm-deployment.md): build, package, deploy, app-config.toml keys
+- [Durability](docs/durability.md): journal, checkpoints, replay
+- [Message routing](docs/message-routing.md): tell/ask, local vs remote, outbox
+- [Testing](docs/testing.md): unit, doc and example tests
+
+## Reference
+- [Architecture](docs/architecture.md): layers, crate dependencies, request flows, topologies
+- [Detailed design](docs/detailed-design.md): per-component reference (facets, TupleSpace, channels, workflows, scheduler, WASM runtime)
+- [Services](docs/services.md): gRPC services, REST routes, proto-to-crate table
+- [Security](docs/security.md): auth, tenancy, TLS, hardening checklist
+- [Metrics](docs/metrics.md): Prometheus metrics
+- [WebSocket](docs/websocket.md): WebSocket transport and thin nodes
+- [CLI](docs/cli.md): every `plexspaces` command and flag
+- [Installation](docs/installation.md): Docker, Kubernetes, bare metal, release config
+- [Quick start server](docs/quick-start-server.md): run a node fast
+- [WASM performance](docs/wasm-performance.md): measured numbers and caveats
+- [WIT design](docs/wit-design.md): the WIT interface files
+- [OpenAPI spec](docs/openapi.json): generated from the protos (`make proto-openapi`)
+
+## Code map
+- crates/actor: actors, ActorRef, ActorRegistry, supervision, virtual actors, object registry (see crates/actor/README.md)
+- crates/service-traits: the trait seam between actor and services (breaks dependency cycles)
+- crates/services: gRPC service implementations and ServiceLocatorImpl
+- crates/node: the node binary pieces (gRPC/REST/WebSocket server, auth, SWIM, app loader)
+- crates/wasm-runtime: wasmtime component runtime for Go/Python/TypeScript/Rust guests
+- crates/journaling, crates/channel, crates/keyvalue, crates/tuplespace, crates/blob: durability, messaging and storage
+- crates/workflow, crates/scheduler, crates/elastic-pool: workflows, scheduling, worker pools and background tasks
+- crates/facet: cross-cutting capabilities attached to actors
+- crates/application: deploy/start/stop multi-actor applications
+- crates/dashboard: built-in web UI served at /dashboard (see crates/dashboard/README.md)
+- crates/cli: the `plexspaces` command (see crates/cli/README.md)
+- crates/grpc-middleware: JWT and node-token auth layers, HTTP/gRPC server builder
+- crates/http-client: outbound HTTP client with retries and circuit breaker (service links)
+- crates/test-utils: shared test helpers (dev-only)
+- sdks/: Rust, Go, Python, TypeScript SDKs (sdks/README.md, sdks/go/README.md, sdks/python/README.md, sdks/typescript/README.md, sdks/rust/plexspaces-sdk/README.md)
+- proto/plexspaces/v1: public data and service definitions (proto-first: change protos before Rust)
+- wit/plexspaces-actor: WebAssembly interface definitions for guest actors
+- examples/: runnable examples per language, each with a README and test.sh (index: examples/README.md)
+
+## Project rules and status
+- [CLAUDE.md](CLAUDE.md): development rules (also AGENTS.md)
+- [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md): architecture reference
+- [PROJECT_TRACKER.md](PROJECT_TRACKER.md): status and open work

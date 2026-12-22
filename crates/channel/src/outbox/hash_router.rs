@@ -71,7 +71,12 @@ mod tests {
             counts[p as usize] += 1;
         }
         for (i, &c) in counts.iter().enumerate() {
-            assert!(c > 500, "partition {} got only {} — severely unbalanced", i, c);
+            assert!(
+                c > 500,
+                "partition {} got only {} — severely unbalanced",
+                i,
+                c
+            );
         }
     }
 

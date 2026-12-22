@@ -18,8 +18,7 @@
 
 //! MessageSender trait for sending messages to actors.
 //!
-//! # Purpose
-//! Provides a simple trait-based interface for sending messages to actors, inspired by Orleans grains.
+//! Minimal `tell`/`ask` interface so callers need not depend on `plexspaces-actor`.
 
 use crate::ActorStateHandle;
 use async_trait::async_trait;

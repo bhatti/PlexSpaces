@@ -10,19 +10,8 @@ pub mod wasm_runtime_service_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
-    /** WASM Runtime Service
-
- ## Purpose
- gRPC service for WASM module deployment. Actors are created through the
- application deployment path, not through this service.
-
- ## Why This Exists
- - **Module Lifecycle**: Deploy, cache, evict modules
- - **Cluster Coordination**: Distributed module registry
-
- ## Design Notes
- - Service runs on every node (peer-to-peer, no central coordinator)
- - Module registry can be backed by Redis, etcd, S3
+    /** Module deployment only. Actors are created through the application deployment path, not here.
+ Each node serves it independently; there is no central module registry.
 */
     #[derive(Debug, Clone)]
     pub struct WasmRuntimeServiceClient<T> {
@@ -104,7 +93,7 @@ pub mod wasm_runtime_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /** Deploy WASM module to cluster registry
+        /** Compile and cache a module on the receiving node. Re-deploying identical bytes is a no-op.
 */
         pub async fn deploy_module(
             &mut self,
@@ -150,7 +139,7 @@ pub mod wasm_runtime_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with WasmRuntimeServiceServer.
     #[async_trait]
     pub trait WasmRuntimeService: std::marker::Send + std::marker::Sync + 'static {
-        /** Deploy WASM module to cluster registry
+        /** Compile and cache a module on the receiving node. Re-deploying identical bytes is a no-op.
 */
         async fn deploy_module(
             &self,
@@ -160,19 +149,8 @@ pub mod wasm_runtime_service_server {
             tonic::Status,
         >;
     }
-    /** WASM Runtime Service
-
- ## Purpose
- gRPC service for WASM module deployment. Actors are created through the
- application deployment path, not through this service.
-
- ## Why This Exists
- - **Module Lifecycle**: Deploy, cache, evict modules
- - **Cluster Coordination**: Distributed module registry
-
- ## Design Notes
- - Service runs on every node (peer-to-peer, no central coordinator)
- - Module registry can be backed by Redis, etcd, S3
+    /** Module deployment only. Actors are created through the application deployment path, not here.
+ Each node serves it independently; there is no central module registry.
 */
     #[derive(Debug)]
     pub struct WasmRuntimeServiceServer<T> {

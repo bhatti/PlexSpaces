@@ -115,7 +115,11 @@ for e in edges[:5]:
     print(f"    {e.get('from','?')} → {e.get('to','?')}: {e.get('calls',0)} calls, avg={e.get('avg_latency_ms',0)}ms, errs={e.get('error_count',0)}")
 print(f"  Errors: {r.get('error_count',0)}")
 print("═" * 80)
-assert r.get("traces_assembled",0) > 0; assert r.get("error_count",0) == 0
+assert r.get("error_count",0) == 0
+# A trace has at least one span. More traces than spans means shards processed overlapping spans
+# (a broadcast batch) instead of their own share.
+assert 0 < r.get("traces_assembled",0) <= r.get("span_count",0), "spans not partitioned across workers"
+assert r.get("service_edge_count",0) > 0 and all(e.get("from") and e.get("to") and e.get("calls",0) > 0 for e in edges), "malformed service edges"
 print("  ✓ Passed")
 PY
 echo -e "${GREEN}Step 2 passed${NC}"
@@ -161,6 +165,10 @@ for row in r.get("results",[]): assert row.get("error_count",0) == 0
 print("  ✓ Passed")
 PY
 echo -e "${GREEN}Step 4 passed${NC}"
+
+echo -e "\n${BOLD}Step 5: Node metrics${NC}"
+assert_node_metrics "${ENTRY_HOST}" "${ENTRY_PORT}" || exit 1
+echo -e "${GREEN}Step 5 passed${NC}"
 
 echo ""
 echo -e "${GREEN}${BOLD}═══════════════════════════════════════════════════════════════════════${NC}"

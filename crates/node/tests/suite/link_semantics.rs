@@ -4,8 +4,8 @@
 // Integration tests for Link Semantics (Erlang link/1 pattern)
 
 use plexspaces_actor::ExitReason;
-use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_node::Node;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 
 use super::test_helpers::{find_actor_helper, unregister_actor_helper};
@@ -52,7 +52,10 @@ async fn create_test_actor_ref(node: &Node, actor_id: &str) -> plexspaces_actor:
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id)
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -92,7 +95,10 @@ async fn test_link_self_fails() {
     use plexspaces_actor::{RequestContext, RequestContextExt};
     let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
     let result = node.link(&ctx, actor1.id(), actor1.id()).await;
-    assert!(matches!(result, Err(plexspaces_node::NodeError::InvalidArgument(_))));
+    assert!(matches!(
+        result,
+        Err(plexspaces_node::NodeError::InvalidArgument(_))
+    ));
 }
 
 #[tokio::test]
@@ -160,7 +166,11 @@ async fn terminate_actor(node: &Node, actor_id: &str, reason: ExitReason) {
     use plexspaces_actor::ActorRegistry;
     let actor_registry: Arc<ActorRegistry> = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&super::test_helpers::helper_ctx(&actor_id_parsed), &actor_id_parsed, reason)
+        .handle_actor_termination(
+            &super::test_helpers::helper_ctx(&actor_id_parsed),
+            &actor_id_parsed,
+            reason,
+        )
         .await;
 }
 
@@ -176,8 +186,7 @@ async fn test_exit_condition_cascading() {
         let actor2 = create_test_actor_ref(&node, "exit-test-2").await;
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
-        let ctx =
-            RequestContext::new_without_auth("default".to_string(), "default".to_string());
+        let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         tokio::task::yield_now().await; // Give link time to register
 
@@ -211,8 +220,7 @@ async fn test_exit_condition_cascading() {
         let actor2 = create_test_actor_ref(&node, "normal-test-2").await;
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
-        let ctx =
-            RequestContext::new_without_auth("default".to_string(), "default".to_string());
+        let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         tokio::task::yield_now().await; // Give link time to register
 
@@ -247,8 +255,7 @@ async fn test_exit_condition_cascading() {
         let actor3 = create_test_actor_ref(&node, "chain-3").await;
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
-        let ctx =
-            RequestContext::new_without_auth("default".to_string(), "default".to_string());
+        let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         node.link(&ctx, actor2.id(), actor3.id()).await.unwrap();
 
@@ -294,8 +301,7 @@ async fn test_exit_condition_cascading() {
         let actor3 = create_test_actor_ref(&node, "multi-3").await;
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
-        let ctx =
-            RequestContext::new_without_auth("default".to_string(), "default".to_string());
+        let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         node.link(&ctx, actor1.id(), actor3.id()).await.unwrap();
         node.unlink(&ctx, actor1.id(), actor2.id()).await.unwrap(); // Unlink actor2

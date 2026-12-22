@@ -18,7 +18,6 @@
 
 //! Shard-group operation metrics.
 //!
-//! ## Purpose
 //! The shard-group service (`plexspaces-services`) records its per-node operation counters
 //! through these helpers so the series names and labels live in one place next to the
 //! readers in [`crate::prometheus_text`].
@@ -55,7 +54,11 @@ pub fn record_node_shard_messages_sent(ctx: &RequestContext, node_id: &str) {
 /// Message received from shard processing on this node.
 #[inline]
 pub fn record_node_shard_messages_received(ctx: &RequestContext, node_id: &str) {
-    count("plexspaces_actor_shard_messages_received_total", ctx, node_id);
+    count(
+        "plexspaces_actor_shard_messages_received_total",
+        ctx,
+        node_id,
+    );
 }
 
 /// Shard collective operation on this node.
@@ -67,7 +70,11 @@ pub fn record_node_shard_operation(ctx: &RequestContext, node_id: &str) {
 /// Failed shard collective operation on this node.
 #[inline]
 pub fn record_node_shard_operation_failed(ctx: &RequestContext, node_id: &str) {
-    count("plexspaces_actor_shard_operations_failed_total", ctx, node_id);
+    count(
+        "plexspaces_actor_shard_operations_failed_total",
+        ctx,
+        node_id,
+    );
 }
 
 #[cfg(test)]
@@ -88,7 +95,11 @@ mod tests {
 
         assert_eq!(series.len(), 5);
         for (name, label_keys) in series {
-            assert_eq!(label_keys, [keys(&["namespace", "node_id", "tenant_id"])], "{name}");
+            assert_eq!(
+                label_keys,
+                [keys(&["namespace", "node_id", "tenant_id"])],
+                "{name}"
+            );
         }
     }
 }

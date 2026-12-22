@@ -31,11 +31,21 @@ use crate::{
 /// Error type of factory operations.
 pub(super) type FactoryError = plexspaces_service_traits::ActorFactoryError;
 
-/// ActorFactory implementation
+/// The node's [`ActorFactory`]: spawns, activates and stops actors using services from the
+/// `ServiceLocator`.
 ///
-/// ## Design
-/// Uses ServiceLocator to access ActorRegistry, VirtualActorManager, and other services
-/// needed for spawning actors. This decouples ActorFactory from Node directly.
+/// # Examples
+/// ```rust,no_run
+/// # use std::sync::Arc;
+/// # use plexspaces_actor::{ActorFactory, ActorFactoryImpl, RequestContext, ServiceLocator};
+/// # use plexspaces_proto::actor::v1::ActorSpawnSpec;
+/// # async fn demo(locator: Arc<dyn ServiceLocator>, ctx: &RequestContext) -> Result<(), Box<dyn std::error::Error>> {
+/// let factory = ActorFactoryImpl::new(locator, None);
+/// let sender = factory.spawn_actor(ctx, &ActorSpawnSpec::default(), vec![]).await?;
+/// # let _ = sender;
+/// # Ok(())
+/// # }
+/// ```
 pub struct ActorFactoryImpl {
     pub(super) service_locator: Arc<dyn ServiceLocatorTrait>,
     /// Opens the durable channel of an actor that sets `enable_persistence`; `None` when the
@@ -46,16 +56,19 @@ pub struct ActorFactoryImpl {
 }
 
 impl ActorFactoryImpl {
-    /// Create a new `ActorFactoryImpl` backed by the given service locator, with the durable
-    /// mailbox repository its mailboxes use (optional).
+    /// Creates a factory. `channel_repository` is needed only for actors with durable mailboxes.
     pub fn new(
         service_locator: Arc<dyn ServiceLocatorTrait>,
         channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
     ) -> Self {
-        Self { service_locator, channel_repository, idempotency: Default::default() }
+        Self {
+            service_locator,
+            channel_repository,
+            idempotency: Default::default(),
+        }
     }
 
-    /// Create a new `ActorFactoryImpl` wrapped in an `Arc`.
+    /// Like [`Self::new`], wrapped in an `Arc`.
     pub async fn new_arc(
         service_locator: Arc<dyn ServiceLocatorTrait>,
         channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
@@ -127,7 +140,6 @@ impl ActorFactory for ActorFactoryImpl {
     }
 }
 
-// Registered in the ServiceLocator under its own name.
 impl Service for ActorFactoryImpl {
     fn service_name(&self) -> String {
         crate::ServiceName::ServiceNameActorFactoryImpl
@@ -158,7 +170,10 @@ mod tests {
     #[test]
     fn registry_refusals_keep_their_kind() {
         let cap = FactoryError::from(R::LimitReached("the actor limit of the tenant is reached"));
-        assert_eq!(cap, FactoryError::LimitReached("the actor limit of the tenant is reached"));
+        assert_eq!(
+            cap,
+            FactoryError::LimitReached("the actor limit of the tenant is reached")
+        );
         assert_eq!(
             FactoryError::from(R::ActorNotFound("a@n".into())),
             FactoryError::NotFound("a@n".into())
@@ -167,6 +182,9 @@ mod tests {
             FactoryError::from(R::NamespaceNotAllowed),
             FactoryError::ScopeViolation(_)
         ));
-        assert!(matches!(FactoryError::from(R::Timeout), FactoryError::Other(_)));
+        assert!(matches!(
+            FactoryError::from(R::Timeout),
+            FactoryError::Other(_)
+        ));
     }
 }

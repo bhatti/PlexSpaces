@@ -1,323 +1,124 @@
-# Use Cases
+# PlexSpaces Use Cases
+
+Pick the closest use case, see which framework features it uses, then open a working example.
+Every example path below exists in this repo. Terms are in [concepts](concepts.md). Recipes are in [usage](usage.md).
+Language folders: `examples/rust/embedded` (Rust, runs in-process), `examples/rust/apps`, `examples/go/apps`, `examples/python/apps`, `examples/typescript/apps` (WASM, deployed to a node). The index is [examples/README.md](../examples/README.md).
+
+## Contents
+
+1. [How to choose](#1-how-to-choose)
+2. [AI agents and LLM automation](#2-ai-agents-and-llm-automation)
+3. [Distributed applications](#3-distributed-applications)
+4. [Data and compute pipelines](#4-data-and-compute-pipelines)
+5. [Migration guides from other systems](#5-migration-guides-from-other-systems)
+6. [Limits](#6-limits)
+
+---
+
+## 1. How to choose
+
+| Your problem | Start with | Why |
+|---|---|---|
+| One object per user, order, agent or device | Actor, virtual actor | Private state, no locks, idle ones leave memory |
+| Must survive crashes, no repeated work | `durability` facet, workflow | Journal and checkpoints, replay skips finished steps |
+| Many workers share a queue | TupleSpace or channel | Writers and readers need not know each other |
+| Same query on many data slices | Shard group | Scatter-gather, reduce, barrier |
+| Scheduled or delayed work | `timer`, `reminder` facets | Reminders are durable, timers are not |
+| Clients in Go, Python, TypeScript | WASM actors | Same runtime, same facets |
+| HTTP in front of actors | REST route `/api/v1/actors/...` | GET asks, POST tells |
+
+---
+
+## 2. AI agents and LLM automation
+
+An agent is an actor: it keeps its own history in state, receives tasks as messages, and calls an LLM or a tool through outbound HTTP (a named service link). The framework does not call a model for you. It provides everything around the model: the loop, memory, tools, coordination, retries, budgets and crash recovery. LLM calls go through `host.http` / service links (see [services](services.md)), so the node controls which endpoints a guest may reach.
+
+| Need | Feature | Example |
+|---|---|---|
+| One conversational agent with history and a periodic summary | Actor, key-value store for history, durable alarm | [chat_agent (Go)](../examples/go/apps/chat_agent/README.md), [Python](../examples/python/apps/chat_agent/README.md), [TypeScript](../examples/typescript/apps/chat_agent/README.md), [Rust](../examples/rust/apps/chat_agent/README.md) |
+| Prompt chaining, routing, reflection, LLM-as-judge | GenServer actors composed as stages | [llm_workflow_orchestrator (TypeScript)](../examples/typescript/apps/llm_workflow_orchestrator/README.md) |
+| Retrieve, generate, validate, retry with guardrails | Workflow actor, shard groups for indexing | [agentic_rag_pipeline (Go)](../examples/go/apps/agentic_rag_pipeline/README.md), [data_lake_rag (Go)](../examples/go/apps/data_lake_rag/README.md) |
+| Agents that find each other and split a task | Process groups, TupleSpace, message passing | [a2a_multi_agent (Go)](../examples/go/apps/a2a_multi_agent/README.md) |
+| Ten coordination patterns: blackboard, scatter-gather, voting, pipeline, barrier | TupleSpace, process groups, shard groups | [multi_agent_coordination (Python)](../examples/python/apps/multi_agent_coordination/README.md), [TypeScript](../examples/typescript/apps/multi_agent_coordination/README.md) |
+| Tool server for models (MCP style: list tools, call tool) | Actors as tools, tenant isolation, structured errors that don't crash the registry | [mcp_tool_server (Python)](../examples/python/apps/mcp_tool_server/README.md) |
+| Whole agent frameworks built from actors | Actors for routing, tools, memory | [miniclaw (Go)](../examples/go/apps/miniclaw/README.md), [minihermes (Go)](../examples/go/apps/minihermes/README.md) |
+| Agent harness and evals: checkpoint each scored scenario, trace runs, compare scores | Workflow, `execution_trace` and `schema_validation` facets | [minipi (Python)](../examples/python/apps/minipi/README.md), [Go](../examples/go/apps/minipi/README.md), [TypeScript](../examples/typescript/apps/minipi/README.md), [Rust](../examples/rust/embedded/minipi/README.md) |
+| Pick a model tier by cost, GPU label or tenant budget | Labels and placement, FSM for budget state | [resource_aware_inference (Go)](../examples/go/apps/resource_aware_inference/README.md), [llm_serving (Python)](../examples/python/apps/llm_serving/README.md) |
+| Parallel inference with broadcast and reduce | Shard groups with collectives | [parallel_ai_inference (Python)](../examples/python/apps/parallel_ai_inference/README.md), [Rust](../examples/rust/apps/parallel_ai_inference/README.md), [mpi_collectives (Go)](../examples/go/apps/mpi_collectives/README.md) |
+| Federated learning | Aggregator and client actors | [federated_learning (Go)](../examples/go/apps/federated_learning/README.md) |
+| Supervise AI workers that fail | Links, monitors, supervision trees | [ai_monitor_link_supervision (Rust)](../examples/rust/apps/ai_monitor_link_supervision/README.md) |
+
+Why actors suit agents:
+- Each agent has its own state, mailbox and failure boundary. One crash restarts one agent, not the fleet.
+- Idle agents cost nothing (`virtual_actor`).
+- A `durability` facet or a workflow keeps finished LLM steps from running, and being paid for, twice.
+- A bounded mailbox and the outbox give backpressure when a model is slow.
+- The tenant on every call keeps one customer's agents and memory away from another's.
+
+---
+
+## 3. Distributed applications
+
+| Use case | Features | Example |
+|---|---|---|
+| Bank account, wallet, ledger | GenServer, `durability`, virtual actors | [bank_account (Rust)](../examples/rust/embedded/bank_account/README.md), [Python](../examples/python/apps/bank_account/README.md), [TypeScript](../examples/typescript/apps/bank_account/README.md) |
+| Order processing, approvals, sagas | Workflow actor, timers for escalation | [order_processing (Rust)](../examples/rust/embedded/order_processing/README.md), [document_approval (Rust)](../examples/rust/embedded/document_approval/README.md) |
+| Game or user sessions, millions of ids | Virtual actors with idle passivation | [player_session (Rust)](../examples/rust/embedded/player_session/README.md) |
+| Session idle timeouts and heartbeats | Delayed self-messages (`send-after`) | [session_manager (Rust WASM)](../examples/rust/apps/session_manager/README.md) |
+| Chat rooms, presence, fan-out | Process groups, FSM, WebSocket thin clients | [chat_room (Rust)](../examples/rust/embedded/chat_room/README.md), [Go](../examples/go/apps/chat_room/README.md), [ws_chat_room (Go)](../examples/go/apps/ws_chat_room/README.md) |
+| Webhook receiver or HTTP function (FaaS style) | REST route to an actor, tenant header | [webhook_handler (Rust)](../examples/rust/embedded/webhook_handler/README.md), [calculator (Rust WASM)](../examples/rust/apps/calculator/README.md) |
+| Event processing, audit logs | GenEvent actors, supervision | [audit_log (Python)](../examples/python/apps/audit_log/README.md), [realtime_stream_processor (Rust)](../examples/rust/embedded/realtime_stream_processor/README.md), [event_analytics (Rust)](../examples/rust/embedded/event_analytics/README.md) |
+| Reliable job queue with backpressure | Bounded mailbox, outbox relay, AIMD limiter, dead letters | [job_queue (Rust)](../examples/rust/embedded/job_queue/README.md), [job_queue_outbox (Go)](../examples/go/apps/job_queue_outbox/README.md) |
+| Subscriptions, billing, scheduled tasks | `timer` and durable `reminder` facets | [timers (Rust)](../examples/rust/embedded/timers/README.md), [reminders (Rust)](../examples/rust/embedded/reminders/README.md) |
+| Feature flags, config service | Persistent actor state | [feature_flags (Python)](../examples/python/apps/feature_flags/README.md) |
+| Leader election with a distributed lock | Locks (this example is marked incomplete in its README) | [leader_election (Python)](../examples/python/apps/leader_election/README.md) |
+| Rate limiter (one sliding window per client) | GenServer per key | [migrating_erlang_otp (Go)](../examples/go/apps/migrating_erlang_otp/README.md) |
+| Static asset cache | Blob storage | [cdn_cache (Python)](../examples/python/apps/cdn_cache/README.md) |
+| Byzantine fault-tolerant consensus | Application framework, supervised actors | [byzantine (Rust)](../examples/rust/embedded/byzantine/README.md) |
+| Replay-safe side effects and an event log inside a guest | Guest durability API | [durable_journal (Go)](../examples/go/apps/durable_journal/README.md) |
+| Scatter-gather with plain Rust concurrency (CSP ideas) | tokio, no framework features | [csp_channels (Rust)](../examples/rust/embedded/csp_channels/README.md) |
+
+---
+
+## 4. Data and compute pipelines
+
+| Use case | Features | Example |
+|---|---|---|
+| Log, metrics and trace pipelines | Actor per stage, shard groups, windowed aggregation | [log_pipeline (Python)](../examples/python/apps/log_pipeline/README.md), [metrics_aggregation (Go)](../examples/go/apps/metrics_aggregation/README.md), [tracing_pipeline (Go)](../examples/go/apps/tracing_pipeline/README.md) |
+| Change data capture | Event actors, fan-out to sinks | [cdc_pipeline (Go)](../examples/go/apps/cdc_pipeline/README.md) |
+| Feature store | Shard-group key-value serving | [feature_store (Python)](../examples/python/apps/feature_store/README.md) |
+| Web crawl with a shared frontier | TupleSpace work queue | [web_crawl (Go)](../examples/go/apps/web_crawl/README.md), [Rust](../examples/rust/embedded/web_crawl/README.md) |
+| Parameter server, ring all-reduce | Shard groups, collectives | [parameter_server (Python)](../examples/python/apps/parameter_server/README.md), [ring_allreduce (Rust)](../examples/rust/apps/ring_allreduce/README.md) |
+| Simulation: n-body, heat diffusion, matrix math | Shard groups, barrier, reduce | [nbody (Python)](../examples/python/apps/nbody/README.md), [heat_diffusion (Rust)](../examples/rust/embedded/heat_diffusion/README.md), [matrix_vector_mpi (Rust)](../examples/rust/embedded/matrix_vector_mpi/README.md) |
+| Genomics pipelines | Workflow, elastic pools | [genomic_workflow_pipeline (Rust)](../examples/rust/embedded/genomic_workflow_pipeline/README.md) |
+| Batch ML across nodes | Shard-group scatter-gather with node placement | [batch_image_classification (Rust)](../examples/rust/apps/batch_image_classification/README.md) |
+| Parameter sweeps on an elastic pool | Pool checkout and check-in, TupleSpace queue | [migrating_merlin (Python)](../examples/python/apps/migrating_merlin/README.md) |
+
+---
+
+## 5. Migration guides from other systems
+
+Each folder re-implements a sample from another system on PlexSpaces, so you can compare the models.
 
-PlexSpaces excels at building scalable, fault-tolerant distributed systems. This document outlines the primary use cases and application patterns.
+| From | Example |
+|---|---|
+| Temporal | [Go](../examples/go/apps/migrating_temporal/README.md), [Python](../examples/python/apps/migrating_temporal/README.md), [TypeScript](../examples/typescript/apps/migrating_temporal/README.md), [Rust](../examples/rust/embedded/migrating_temporal/README.md) |
+| Erlang/OTP | [Go](../examples/go/apps/migrating_erlang_otp/README.md) |
+| Ray | [Python](../examples/python/apps/migrating_ray/README.md) |
+| Cloudflare Workers and Durable Objects | [Go](../examples/go/apps/migrating_cloudflare_workers/README.md), [Python](../examples/python/apps/migrating_cloudflare_workers/README.md), [TypeScript](../examples/typescript/apps/migrating_cloudflare_workers/README.md) |
+| Dapr | [Go](../examples/go/apps/migrating_dapr/README.md) |
+| Azure Durable Functions, AWS Step Functions | [TypeScript](../examples/typescript/apps/migrating_azure_durable_functions/README.md), [Python](../examples/python/apps/migrating_aws_step_functions/README.md) |
+| Orleans, Restate | [Orleans](../examples/typescript/apps/migrating_orleans/README.md), [Restate](../examples/typescript/apps/migrating_restate/README.md) |
 
+More are in [examples/README.md](../examples/README.md).
 
-## Durable Workflows
+---
 
-Long-running business processes with automatic recovery:
+## 6. Limits
 
-- **Order Processing**: Validate → Payment → Ship → Confirm
-- **Data Pipelines**: Extract → Transform → Load
-- **Approval Workflows**: Multi-step approval processes
-- **Saga Patterns**: Distributed transactions with compensation
-- **Orchestration from actors and WASM guests**: an actor or guest `ask`s the workflow control
-  actor (JSON `call` messages) to start, query, cancel, signal or resume executions in its own
-  tenant, without gRPC; see [Workflow control actor](detailed-design.md#workflow-control-actor)
+- **Firecracker isolation is partial.** VM lifecycle and CLI only. There is no in-VM runtime yet. See [architecture](architecture.md#3-the-five-pillars).
+- **Exactly-once means exactly-once effect on the journal, not on the outside world.** A message in flight at a crash is replayed, so handlers must be safe to repeat. Wrap external calls with the side-effect helper (`ctx.run`). See [durability](durability.md).
+- **Timers are lost on restart. Reminders are durable and fire at least once.**
+- **Examples need their toolchains.** Go examples need TinyGo, Python ones `componentize-py`, TypeScript ones `jco`. Each example README has a `build.sh` and a `test.sh`.
 
-**Key Features**:
-- Exactly-once execution
-- Automatic recovery from failures
-- Time-travel debugging
-- Human-in-the-loop support
-
-**Example**: See [Order Processing](../examples/rust/embedded/order_processing/) example.
-
-## Stateful Microservices
-
-Services that maintain state across requests:
-
-- **Shopping Carts**: Per-user cart state
-- **Game Sessions**: Player state and game logic
-- **User Sessions**: Authentication and authorization state
-- **Real-Time Collaboration**: Shared document state
-
-**Key Features**:
-- Automatic persistence
-- Location transparency
-- Fault tolerance
-- Horizontal scaling
-
-**Example**: See [WASM Calculator](../examples/rust/apps/calculator/) example.
-
-## Distributed ML Workloads
-
-Machine learning training and inference:
-
-- **Parameter Servers**: Distributed model training
-- **Data Parallelism**: Parallel data processing
-- **Model Serving**: Distributed inference
-- **Hyperparameter Tuning**: Parallel experiment execution
-
-**Key Features**:
-- Resource-aware scheduling
-- Elastic worker pools (checkout/checkin via host pool API; see [Parameter sweep (migrating_merlin)](../examples/python/apps/migrating_merlin/README.md))
-- Fault tolerance
-- Checkpointing and recovery
-
-**Examples**: [Parameter sweep (migrating_merlin)](../examples/python/apps/migrating_merlin/README.md) (Python, Go, TypeScript, Rust) — elastic pool + tuple space work queue; [Ray Comparison](../examples/python/apps/migrating_ray/) for Ray-style patterns.
-
-## AI Agents and Workloads
-
-Production AI agent systems with stateful, fault-tolerant, and multi-tenant execution:
-
-- **Agentic RAG Pipelines**: Retrieve → Generate → Validate → Retry loops as durable workflows, with sharded indexing and guardrail validation
-- **MCP Tool Calling**: Actors as Model Context Protocol (MCP) tool servers — tool discovery (`tools/list`), validated execution (`tools/call`), JSON-RPC 2.0 gateway with tenant isolation
-- **Multi-Agent A2A Collaboration**: Orchestrator decomposes tasks, discovers specialist agents by capability, delegates via message passing, coordinates results via TupleSpace
-- **Multi-Agent Coordination Patterns**: Ten coordination primitives — blackboard (TupleSpace Linda in/rd/out), scatter-gather, generator-verifier, pipeline, pub-sub (process groups), consensus/voting, dynamic task delegation, veto protocol, two-phase commit/barrier, capability discovery. Inspired by the METR/HuggingFace incident where ~1,200 agents self-organized via shared state
-- **LLM Orchestration**: Prompt chaining, routing (classify → dispatch), reflection loops (generate → judge → refine), LLM-as-Judge quality gates, and Evol-Instruct prompt mutation
-- **Parallel Inference**: Shard-group scatter-gather, elastic pool checkout/checkin, MPI collectives (broadcast, reduce, allreduce, barrier) for distributed model serving and training. Strong scaling benchmarks find the optimal shard count for a fixed workload; weak scaling benchmarks verify that adding capacity handles proportionally larger problems (ideal `Eff% ≈ 100%` at all shard counts)
-- **Resource-Aware Inference**: Label-based model routing (GPU/memory tier), per-tenant budget enforcement, cost-aware tier selection with GenFSM budget state machine
-- **Circuit Breakers**: GenFSM-based resilience for LLM call failures — closed/open/half-open with automatic recovery via `send_after`
-
-**Key Features**:
-- Actor-per-agent isolation — each agent has dedicated state, mailbox, and failure boundary
-- `virtual_actor` facet — agents activate on demand, deactivate when idle (zero cost at rest)
-- `durability` facet — agents survive node restarts with per-stage checkpointing
-- `timer` facet — scheduled retries, heartbeats, circuit-breaker timeouts
-- `metrics` facet — every agent interaction auto-instrumented in Prometheus
-- All four behavior types: GenServer (stateful tools), GenEvent (fire-and-forget audit), GenFSM (quality/budget gates), WorkflowActor (durable orchestration)
-- Multi-tenant JWT isolation — tenant namespace enforced at every `host.Ask()` boundary
-- Polyglot — Python, Go, TypeScript, Rust agents on the same runtime
-
-**Examples**:
-- [parallel_ai_inference](../examples/python/apps/parallel_ai_inference/README.md) — all 4 parallelization mechanisms + MPI collectives (Python)
-- [mcp_tool_server](../examples/python/apps/mcp_tool_server/README.md) — MCP tool discovery and execution (Python)
-- [agentic_rag_pipeline](../examples/go/apps/agentic_rag_pipeline/README.md) — durable RAG with guardrails (Go)
-- [a2a_multi_agent](../examples/go/apps/a2a_multi_agent/README.md) — multi-agent A2A collaboration (Go)
-- [resource_aware_inference](../examples/go/apps/resource_aware_inference/README.md) — cost-aware model routing (Go)
-- [llm_workflow_orchestrator](../examples/typescript/apps/llm_workflow_orchestrator/README.md) — prompt chaining, routing, reflection, LLM-as-Judge (TypeScript)
-- [multi_agent_coordination](../examples/typescript/apps/multi_agent_coordination/README.md) — ten coordination patterns (blackboard, scatter-gather, generator-verifier, pipeline, pub-sub, voting, task delegation, veto, barrier, capability discovery) inspired by METR/HuggingFace incident (TypeScript + [Python](../examples/python/apps/multi_agent_coordination/README.md))
-
-
-## Agent Harness and Eval Infrastructure
-
-PlexSpaces provides the full infrastructure layer for production agent harness and eval — without touching model code. The key insight: **harness = agent − model** (loop control, tool calling, state, memory, coordination, durability).
-
-- **OODA Loop Agents**: `@workflow_actor` + standalone `AgentLoop` class (observe/orient/decide/act helpers, token budget enforcement, suspend/resume) — structured loop without any model coupling
-- **Durable Eval Pipelines**: `EvalRunnerActor` (Workflow) checkpoints each scored scenario — crash mid-suite, restart, already-scored scenarios skip; no re-burned tokens
-- **Tool-Call Guardrails**: `SchemaValidationFacet` (priority 95) validates handler method input against JSON Schema (full draft-7 via `jsonschema` crate) before the actor sees them — invalid calls are short-circuited before DurabilityFacet journals them
-- **Execution Trace Capture**: `ExecutionTraceFacet` (priority 85) captures ordered method-call steps with real wall-clock duration, exports `ExecutionTrace` to KV (`trace:{id}` + `trace_index:{actor_id}`) on completion — eval runner queries by actor_id
-- **Parallel Eval Fan-out**: Spawn N AgentActors simultaneously, collect trajectories via TupleSpace blackboard, score in parallel
-- **Regression Detection**: Compare trajectory scores across eval runs with configurable thresholds, step-level replay diff for diagnosis
-- **Human-in-the-Loop**: `ApprovalGateActor` (GenFSM) provides durable wait — agent suspends, gate waits for days, resumes on signal
-- **Benchmark Harness Configs**: BenchmarkActor fans out N `EvalRunnerActors` with different harness configs (token budget, max iterations, tool sets), produces comparison table
-
-**Key Features**:
-- `AgentLoop` standalone class — works with `@workflow_actor`, provides OODA step tracking, token budget, suspend/resume (no class injection)
-- `SchemaValidationFacet` — full JSON Schema draft-7 validation at priority 95 (before durability), method-keyed, fails loudly on bad schema at deploy time
-- `ExecutionTraceFacet` — ordered step capture at priority 85, exports to persistent KV (`trace:{id}`), bounded by max_steps/max_retained_traces
-- Three improvement layers: Memory (cheapest) → Harness (most flexible) → Model (most expensive)
-- Supervision trees — agent crashes → restart just that one, orchestrator keeps running
-- Same runtime for production and eval — no separate eval infrastructure to maintain
-
-**Examples**:
-- [minipi](../examples/python/apps/minipi/README.md) — full harness + eval pipeline (Python)
-
-
-## Event Processing
-
-Real-time stream processing with exactly-once semantics:
-
-- **Event Sourcing**: Complete audit trail
-- **CQRS**: Command/Query separation
-- **Stream Processing**: Real-time data transformation
-- **Event-Driven Architecture**: Reactive systems
-
-**Key Features**:
-- Exactly-once processing
-- Event replay
-- Backpressure handling
-- Scalable processing
-
-**Example**: See [GenEvent Behavior](../examples/python/apps/audit_log/) example.
-
-## Game Servers
-
-Stateful game sessions with automatic migration:
-
-- **Multiplayer Games**: Player state synchronization
-- **Game Sessions**: Match state management
-- **Leaderboards**: Real-time ranking updates
-- **Inventory Systems**: Player item management
-
-**Key Features**:
-- Stateful actors per player/session
-- Automatic migration for load balancing
-- Fault tolerance (no lost progress)
-- Low latency messaging
-
-**Example**: See [Cloudflare Workers Comparison](../examples/go/apps/migrating_cloudflare_workers/) example.
-
-## Edge Computing
-
-Deploy actors to edge locations with automatic synchronization:
-
-- **CDN Logic**: Edge-side computation
-- **IoT Coordination**: Device state management
-- **Geographic Distribution**: Low-latency regional processing
-- **Offline-First**: Sync when online
-
-**Key Features**:
-- Edge deployment
-- Automatic synchronization
-- Conflict resolution
-- Low latency
-
-## Flow Control and Backpressure
-
-Production flow control without shared infrastructure (no Kafka, no load balancer):
-
-- **Thundering Herd Protection**: Admission control + AIMD concurrency prevents mass reconnection storms from overwhelming leader actors
-- **Wave-Based Deployment**: Rolling config/firmware updates with per-wave backpressure — config servers reject excess requests, outbox relay backs off and retries
-- **Heartbeat Coalescing**: OVERWRITE conflict resolution with idempotency keys — only the latest heartbeat survives in the queue, eliminating stale data
-- **Telemetry Fast-Path**: Fire-and-forget `tell()` for happy path, automatic outbox fallback when receivers are at capacity
-- **Reliable Offline Delivery**: SQLite-backed outbox channel with `send_at` deferred redelivery, `delivery_count` persistence across restarts, and dead letter queue for poison messages
-
-**Key Features**:
-- **Bounded mailbox** — backpressure at enqueue: `tell()` returns `MailboxFull` when receiver can't keep up → mapped to `DeliveryError::Capacity` → AIMD multiplicative decrease
-- `ConcurrencyLimiter` — standalone AIMD algorithm (TCP-style congestion control); use directly for custom outbound throttling scenarios
-- `OutboxRelay` — DB-backed store-and-forward with real exponential backoff via `send_at` timestamps
-- `PartitionedOutboxRelay` — hash-routed scale-out for million-target scenarios
-- OVERWRITE conflict resolution — last-write-wins for transient data (heartbeats, status updates)
-- Dead letter queue — poison message quarantine after max retry attempts
-- `tell_reliable()` — store-and-forward: tries direct `tell()` first, falls back to outbox channel on failure (SDK: `plexspaces_sdk::tell_reliable()`)
-- `outbox_limiter(&ctx, &config)` / `default_outbox_limiter(&ctx)` — SDK helpers for per-tenant-scope AIMD limiters
-
-**Examples**:
-- [job_queue](../examples/rust/embedded/job_queue/README.md) — all 5 flow control use cases in Rust embedded (UC1-UC5)
-- [job_queue_outbox (Go)](../examples/go/apps/job_queue_outbox/README.md) — AIMD-controlled outbox dispatch with UC1-UC5
-- [job_queue_outbox (Python)](../examples/python/apps/job_queue_outbox/README.md) — same patterns in Python WASM
-- [job_queue_outbox (TypeScript)](../examples/typescript/apps/job_queue_outbox/README.md) — same patterns in TypeScript WASM
-
-**Documentation**:
-- [Architecture: Outbox & Flow Control](architecture.md#outbox--flow-control) — system design
-- [Detailed Design: Flow Control](detailed-design.md#flow-control-tuning-guide) — implementation details
-
-## FaaS Platforms
-
-Build serverless platforms with durable execution:
-
-- **HTTP-Based Invocation**: Invoke actors via `AskReply` and `SendMessage` over REST paths such as `GET /api/v1/actors/{namespace}/{actor_type}` and `POST /api/v1/actors/{namespace}/{actor_type}`
-- **AWS Lambda Integration**: Ready for AWS Lambda Function URLs and API Gateway
-- **Serverless Functions**: Treat actors as serverless functions with automatic scaling
-- **Multi-Tenant Isolation**: Built-in tenant-based access control
-- **Load Balancing**: Automatic load distribution across actor instances
-
-**Key Features**:
-- FaaS-style HTTP invocation with explicit ask and tell endpoints
-- AWS Lambda Function URL support
-- API Gateway integration
-- Automatic actor discovery by type
-- Random load balancing when multiple actors exist
-- Tenant isolation with JWT authentication
-
-**Example**: See [Webhook Handler](../examples/rust/embedded/webhook_handler/) example.
-
-**Documentation**:
-- [Concepts: FaaS-Style Invocation](concepts.md#faas-style-invocation) - Core concepts
-- [Architecture: FaaS Invocation](architecture.md#faas-invocation) - System design
-- [Detailed Design: AskReply and SendMessage Services](detailed-design.md#askreply-and-sendmessage-services) - Implementation details
-
-- **Function Orchestration**: Multi-function workflows
-- **Stateful Functions**: Functions with memory
-- **Long-Running Functions**: Beyond typical timeout limits
-- **Function Composition**: Complex function pipelines
-
-**Key Features**:
-- Durable execution
-- Automatic scaling
-- Pay-per-use
-- Multi-language support
-
-**Example**: See [Azure Durable Functions Comparison](../examples/typescript/apps/migrating_azure_durable_functions/) example.
-
-## Scientific Computing
-
-HPC workflows and simulations:
-
-- **Workflow Orchestration**: Multi-step scientific pipelines
-- **Distributed Simulations**: Parallel physics simulations
-- **Data Processing**: Large-scale data analysis
-- **ML Training**: Distributed model training
-
-**Key Features**:
-- Workflow orchestration
-- Resource scheduling
-- Checkpointing
-- Fault tolerance
-
-**Example**: See [Merlin Comparison](../examples/python/apps/migrating_merlin/) and [eFlows4HPC Comparison](../examples/python/apps/migrating_eflows4hpc/) examples.
-
-## Microservice Orchestration
-
-Coordinate multiple microservices:
-
-- **Service Mesh**: Inter-service communication
-- **Circuit Breakers**: Fault tolerance patterns
-- **Load Balancing**: Request distribution
-- **Service Discovery**: Dynamic service location
-
-**Key Features**:
-- Service coordination
-- Fault tolerance
-- Load balancing
-- Health monitoring
-
-**Example**: See [Dapr Comparison](../examples/go/apps/migrating_dapr/) example.
-
-## Real-Time Systems
-
-Low-latency real-time applications:
-
-- **Chat Systems**: Real-time messaging
-- **Collaboration Tools**: Shared state synchronization
-- **Live Updates**: Real-time data streaming
-- **Gaming**: Low-latency game state
-
-**Key Features**:
-- Low latency messaging
-- Real-time synchronization
-- WebSocket support
-- Pub/sub patterns
-
-**Key Features**:
-- Multiple backends: InMemory, Redis, Kafka, SQLite, NATS, UDP
-- ACK/NACK semantics for reliable processing
-- Dead Letter Queue (DLQ) for poisonous messages
-- Graceful shutdown for non-memory channels
-- Message recovery on restart
-- UDP multicast for low-latency cluster messaging
-
-**Example**: See [Channel Examples](../examples/rust/embedded/csp_channels/) example.
-
-## Comparison with Other Solutions
-
-| Use Case | Traditional Solution | PlexSpaces Advantage |
-|----------|---------------------|---------------------|
-| AI Agents / MCP | LangChain, AutoGen, standalone MCP servers | Stateful agents, durable workflows, multi-tenancy, MPI collectives, polyglot — all in one framework |
-| LLM Orchestration | LangGraph, Temporal | Four behavior types (GenServer/GenEvent/GenFSM/Workflow) composable via config; per-stage checkpointing |
-| Parallel Inference | Ray, Triton | Native MPI collectives, shard-group scatter-gather (strong + weak scaling), elastic pool |
-| Distributed Training | Horovod, PyTorch DDP | Ring AllReduce native, parameter server built-in, no separate training cluster |
-| Workflows | Temporal, AWS Step Functions | Unified with actors, better integration |
-| Stateful Services | Redis, Memcached | Automatic persistence, fault tolerance |
-| ML Workloads | Ray, Spark | Better resource scheduling, fault tolerance |
-| Event Processing | Kafka, Pulsar | Exactly-once built-in, simpler model |
-| Game Servers | Custom solutions | Automatic migration, fault tolerance |
-| Edge Computing | Cloudflare Workers | Better state management, synchronization |
-| FAAS | AWS Lambda, Azure Functions | Durable execution, longer timeouts |
-| Scientific Computing | Slurm, HTCondor | Better workflow orchestration, fault tolerance |
-| Log Pipelines | Vector, Fluentd | Actor-per-stage state, shard groups for parallel pipeline workers, same model as ML/workflow pipelines. See [log_pipeline examples](../examples/README.md). |
-| Metrics Aggregation | Datadog Agent, CloudWatch, Prometheus | Window aggregation + cascading rollup + anomaly detection as actors, hash-partitioned shards for scale. See [metrics_aggregation examples](../examples/README.md). |
-| Distributed Tracing | Jaeger, Zipkin, Datadog APM | Trace assembly with out-of-order spans, tail-based sampling, service graph — all as actors with durable state. See [tracing_pipeline examples](../examples/README.md). |
-| Federated Learning | Flower, PySyft, FATE | Aggregator + client actors, FedAvg with differential privacy, gradient clipping — no external ML framework required. See [federated_learning examples](../examples/README.md). |
-| Feature Stores | Feast, Tecton, SageMaker Feature Store | Versioned KV with consistent-hash routing, LRU cache, low-latency serving — all as shard-group actors. See [feature_store examples](../examples/README.md). |
-| LLM Serving | Ray Serve, vLLM, TGI | Model tier actors, cost-aware routing, dynamic batching, health supervision — actors compose fault tolerance with serving. See [llm_serving examples](../examples/README.md). |
-| CDC Pipelines | Debezium, Maxwell, AWS DMS | WAL event actors with LSN tracking, transformation, fan-out to multiple sinks — integrated with same actor framework as ML and observability. See [cdc_pipeline examples](../examples/README.md). |
-
-## Getting Started
-
-- [Getting Started Guide](getting-started.md): Learn the basics
-- [Concepts Guide](concepts.md): Understand core concepts
-- [Examples](../examples/README.md): Explore example applications
-- [Architecture](architecture.md): Understand the system design
+Next: [usage](usage.md) for recipes, [getting-started](getting-started.md) for a first run.

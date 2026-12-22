@@ -129,7 +129,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<SendMessageResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
 
         let req = request.into_inner();
@@ -260,7 +264,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<AskReplyResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
 
         let req = request.into_inner();

@@ -18,7 +18,6 @@
 
 //! gRPC `KeyValueService`: a thin wrapper over the node's local `KeyValueStore`.
 //!
-//! ## Purpose
 //! Lets remote clients use the same store actors and WASM modules use. Each RPC maps to one
 //! store call; there is no logic here beyond request/response conversion.
 //!
@@ -28,7 +27,7 @@
 //! request without a tenant is rejected with `UNAUTHENTICATED`.
 //!
 //! ## Limits
-//! The `buf.validate` limits in `keyvalue.proto` are enforced here by [`validate`], after
+//! The `buf.validate` limits in `keyvalue.proto` are enforced here by `validate`, after
 //! authentication, before the store is touched; violations are `INVALID_ARGUMENT`.
 //!
 //! ## Error mapping
@@ -47,8 +46,8 @@ use plexspaces_common::{KeyValueStore, KeyValueStoreError};
 use plexspaces_proto::keyvalue::v1::{
     key_value_service_server::KeyValueService, CasRequest, CasResponse, DecrementRequest,
     DecrementResponse, DeleteRequest, DeleteResponse, ExistsRequest, ExistsResponse, GetRequest,
-    GetResponse, GetTtlRequest, GetTtlResponse, IncrementRequest, IncrementResponse,
-    KeyValueEntry, ListRequest, ListResponse, MultiGetRequest, MultiGetResponse, MultiPutRequest,
+    GetResponse, GetTtlRequest, GetTtlResponse, IncrementRequest, IncrementResponse, KeyValueEntry,
+    ListRequest, ListResponse, MultiGetRequest, MultiGetResponse, MultiPutRequest,
     MultiPutResponse, PutRequest, PutResponse, PutWithTtlRequest, PutWithTtlResponse,
 };
 use std::sync::Arc;
@@ -113,7 +112,9 @@ fn status(error: KeyValueStoreError) -> Status {
 #[tonic::async_trait]
 impl KeyValueService for KeyValueServiceImpl {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<GetResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -126,7 +127,9 @@ impl KeyValueService for KeyValueServiceImpl {
     }
 
     async fn put(&self, request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -141,7 +144,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<DeleteRequest>,
     ) -> Result<Response<DeleteResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -155,7 +160,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<ExistsRequest>,
     ) -> Result<Response<ExistsResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -167,7 +174,9 @@ impl KeyValueService for KeyValueServiceImpl {
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::prefix(&req.prefix)?;
@@ -182,7 +191,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<MultiGetRequest>,
     ) -> Result<Response<MultiGetResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::keys(&req.keys)?;
@@ -208,7 +219,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<MultiPutRequest>,
     ) -> Result<Response<MultiPutResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::pairs(&req.pairs)?;
@@ -228,7 +241,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<PutWithTtlRequest>,
     ) -> Result<Response<PutWithTtlResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -247,7 +262,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<GetTtlRequest>,
     ) -> Result<Response<GetTtlResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -262,7 +279,9 @@ impl KeyValueService for KeyValueServiceImpl {
     }
 
     async fn cas(&self, request: Request<CasRequest>) -> Result<Response<CasResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -282,11 +301,16 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<IncrementRequest>,
     ) -> Result<Response<IncrementResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
-        let value = store.increment(&ctx, &req.key, req.delta).await.map_err(status)?;
+        let value = store
+            .increment(&ctx, &req.key, req.delta)
+            .await
+            .map_err(status)?;
         Ok(Response::new(IncrementResponse {
             request_id: req.request_id,
             value,
@@ -297,7 +321,9 @@ impl KeyValueService for KeyValueServiceImpl {
         &self,
         request: Request<DecrementRequest>,
     ) -> Result<Response<DecrementResponse>, Status> {
-        let (ctx, store) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, store) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         validate::request_id(&req.request_id)?;
         validate::key(&req.key)?;
@@ -305,7 +331,10 @@ impl KeyValueService for KeyValueServiceImpl {
             .delta
             .checked_neg()
             .ok_or_else(|| Status::invalid_argument("delta out of range"))?;
-        let value = store.increment(&ctx, &req.key, delta).await.map_err(status)?;
+        let value = store
+            .increment(&ctx, &req.key, delta)
+            .await
+            .map_err(status)?;
         Ok(Response::new(DecrementResponse {
             request_id: req.request_id,
             value,

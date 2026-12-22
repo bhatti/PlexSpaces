@@ -18,7 +18,6 @@
 
 //! Node service tokens: the credential a node presents to its peers.
 //!
-//! ## Purpose
 //! Node-to-node gRPC calls (membership, forwarded actor messages, supervision) are
 //! authenticated with a short-lived JWT signed with the cluster's shared JWT key. The token
 //! proves "this is a cluster node"; the identity a call acts under (system scope or a
@@ -92,10 +91,17 @@ pub fn peek_issuer(token: &str) -> Option<String> {
 /// mismatches the node issuer, audience, `node:` key id or subject prefix.
 pub fn validate_node_token(key_pair: &JwtKeyPair, token: &str) -> Result<JwtClaims, JwtRejection> {
     let bad_token = |detail: &dyn std::fmt::Display| {
-        JwtRejection::new(RejectionKind::BadToken, format_args!("node token: {detail}"))
+        JwtRejection::new(
+            RejectionKind::BadToken,
+            format_args!("node token: {detail}"),
+        )
     };
     let header = jsonwebtoken::decode_header(token).map_err(|e| bad_token(&e))?;
-    if !header.kid.as_deref().is_some_and(|k| k.starts_with(NODE_KID_PREFIX)) {
+    if !header
+        .kid
+        .as_deref()
+        .is_some_and(|k| k.starts_with(NODE_KID_PREFIX))
+    {
         return Err(bad_token(&"key id"));
     }
     let mut validation = Validation::new(key_pair.algorithm());
@@ -109,7 +115,10 @@ pub fn validate_node_token(key_pair: &JwtKeyPair, token: &str) -> Result<JwtClai
         .map_err(|e| JwtRejection::from_decode(&e))?
         .claims;
     if !claims.sub.starts_with(NODE_SUBJECT_PREFIX) {
-        return Err(JwtRejection::new(RejectionKind::Refused, "node token: subject"));
+        return Err(JwtRejection::new(
+            RejectionKind::Refused,
+            "node token: subject",
+        ));
     }
     Ok(claims)
 }
@@ -145,7 +154,12 @@ pub struct NodeTokenMinter {
 impl NodeTokenMinter {
     /// A minter for `node_id` signing with `key_pair`, on the system clock.
     pub fn new(key_pair: Arc<JwtKeyPair>, node_id: impl Into<String>) -> Self {
-        Self::with_clock(key_pair, node_id, NODE_TOKEN_TTL_SECS, Arc::new(SystemClock))
+        Self::with_clock(
+            key_pair,
+            node_id,
+            NODE_TOKEN_TTL_SECS,
+            Arc::new(SystemClock),
+        )
     }
 
     /// A minter with an explicit lifetime and clock, so minting and caching are testable
@@ -174,7 +188,10 @@ impl NodeTokenMinter {
 impl NodeTokenSource for NodeTokenMinter {
     fn bearer_token(&self) -> Result<String, NodeTokenError> {
         let now = self.clock.now_ms().div_euclid(1000);
-        let mut cached = self.cached.lock().map_err(|_| NodeTokenError::CachePoisoned)?;
+        let mut cached = self
+            .cached
+            .lock()
+            .map_err(|_| NodeTokenError::CachePoisoned)?;
         if let Some(c) = cached.as_ref() {
             if now + self.ttl_secs / 2 < c.expires_at {
                 return Ok(c.token.clone());
@@ -313,14 +330,20 @@ mod tests {
         clock.advance(Duration::from_secs((NODE_TOKEN_TTL_SECS / 2 - 10) as u64));
         assert_eq!(minter.bearer_token().unwrap(), first);
         clock.advance(Duration::from_secs(20));
-        assert_ne!(minter.bearer_token().unwrap(), first, "refreshed after half the lifetime");
+        assert_ne!(
+            minter.bearer_token().unwrap(),
+            first,
+            "refreshed after half the lifetime"
+        );
     }
 
     #[test]
     fn an_expired_token_is_rejected_with_no_leeway() {
         let key = key();
         // Expired one second ago: a 60 second user-token leeway would still accept it.
-        let token = minter_at(key.clone(), clock_at(-NODE_TOKEN_TTL_SECS - 1)).bearer_token().unwrap();
+        let token = minter_at(key.clone(), clock_at(-NODE_TOKEN_TTL_SECS - 1))
+            .bearer_token()
+            .unwrap();
         let rejection = validate_node_token(&key, &token).unwrap_err();
         assert_eq!(rejection.kind(), RejectionKind::Expired);
     }
@@ -337,10 +360,14 @@ mod tests {
     fn a_receiver_whose_clock_trails_the_minter_by_less_than_the_skew_accepts_a_fresh_token() {
         let key = key();
         // The minter's clock is 3s ahead of the receiver's (the system clock).
-        let token = minter_at(key.clone(), clock_at(NODE_TOKEN_NBF_SKEW_SECS - 2)).bearer_token().unwrap();
+        let token = minter_at(key.clone(), clock_at(NODE_TOKEN_NBF_SKEW_SECS - 2))
+            .bearer_token()
+            .unwrap();
         assert!(validate_node_token(&key, &token).is_ok());
         // Past the skew the token is still premature.
-        let token = minter_at(key.clone(), clock_at(NODE_TOKEN_NBF_SKEW_SECS + 3)).bearer_token().unwrap();
+        let token = minter_at(key.clone(), clock_at(NODE_TOKEN_NBF_SKEW_SECS + 3))
+            .bearer_token()
+            .unwrap();
         let rejection = validate_node_token(&key, &token).unwrap_err();
         assert_eq!(rejection.kind(), RejectionKind::Expired);
     }
@@ -349,7 +376,9 @@ mod tests {
     fn backdating_nbf_does_not_extend_the_lifetime() {
         let key = key();
         let clock = clock_at(0);
-        let token = minter_at(key.clone(), clock.clone()).bearer_token().unwrap();
+        let token = minter_at(key.clone(), clock.clone())
+            .bearer_token()
+            .unwrap();
         let claims = validate_node_token(&key, &token).unwrap();
         assert_eq!(claims.exp - claims.iat, NODE_TOKEN_TTL_SECS);
     }
@@ -382,7 +411,10 @@ mod tests {
         });
         let panic = poisoner.join().unwrap_err();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"poison the cache lock"));
-        assert!(matches!(minter.bearer_token(), Err(NodeTokenError::CachePoisoned)));
+        assert!(matches!(
+            minter.bearer_token(),
+            Err(NodeTokenError::CachePoisoned)
+        ));
     }
 
     #[test]

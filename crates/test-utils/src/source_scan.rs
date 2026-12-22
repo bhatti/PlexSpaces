@@ -45,16 +45,25 @@ pub fn parse_file_at(path: &Path) -> syn::File {
 /// `all`/`any` forms that name `test` (not `not(test)`).
 pub fn is_test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if attr.path().segments.last().is_some_and(|segment| segment.ident == "test") {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "test")
+        {
             return true;
         }
-        let syn::Meta::List(list) = &attr.meta else { return false };
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
         if !attr.path().is_ident("cfg") {
             return false;
         }
         let tokens = list.tokens.to_string();
         !tokens.contains("not")
-            && tokens.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "test")
+            && tokens
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == "test")
     })
 }
 
@@ -117,7 +126,9 @@ mod tests {
     fn the_helpers_find_this_file_under_the_crates_directory() {
         let files = rust_files_under(&crates_dir().join("test-utils/src"));
         assert!(files.iter().any(|f| f.ends_with("source_scan.rs")));
-        assert!(files.iter().all(|f| f.extension().is_some_and(|e| e == "rs")));
+        assert!(files
+            .iter()
+            .all(|f| f.extension().is_some_and(|e| e == "rs")));
     }
 
     #[test]
@@ -140,6 +151,9 @@ mod tests {
     fn a_source_file_is_read_and_parsed_by_its_path_under_crates() {
         let file = parse_source("test-utils/src/source_scan.rs");
         assert!(read_source("test-utils/src/source_scan.rs").contains("fn crates_dir"));
-        assert!(file.items.iter().any(|item| matches!(item, syn::Item::Fn(_))));
+        assert!(file
+            .items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Fn(_))));
     }
 }

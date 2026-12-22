@@ -16,16 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Journaling
+//! Durable execution and event sourcing for actors: journaled messages and side effects,
+//! deterministic replay and periodic checkpoints (RESTATE-inspired).
 //!
-//! ## Purpose
-//! Provides durable execution and event sourcing for PlexSpaces actors, enabling exactly-once
-//! semantics, deterministic replay, and time-travel debugging through RESTATE-inspired journaling.
-//!
-//! ## Architecture Context
 //! Durability is optional per actor: actors without a `DurabilityFacet` pay no journaling
 //! cost. Facets journal through the [`JournalStorage`] trait (defined in
-//! `plexspaces-service-traits`), implemented by feature-gated backends.
+//! `plexspaces-service-traits`), implemented by feature-gated backends:
 //!
 //! ```text
 //! Actor ── DurabilityFacet / ReminderFacet / TimerFacet ...
@@ -37,22 +33,20 @@
 //!            └─ DynamoDBJournalStorage   (ddb-backend)
 //! ```
 //!
-//! ## Key Components
-//! - [`JournalStorage`]: pluggable backend for entries, checkpoints, events and reminders
-//! - `ctx.run` side effects: journaled per step and served from the journal on replay (see
-//!   [`DurabilityFacet::side_effect_recorder`])
 //! - [`CheckpointManager`]: periodic snapshots for fast recovery
-//! - [`DurabilityFacet`]: actor capability for durable execution
+//! - [`DurabilityFacet`]: durable execution; `ctx.run` side effects are journaled per step and
+//!   served from the journal on replay (see [`DurabilityFacet::side_effect_recorder`])
 //! - [`ReminderFacet`], [`TimerFacet`], [`VirtualActorFacet`], [`SchemaValidationFacet`],
 //!   [`ExecutionTraceFacet`]
 //!
-//! ## Cargo features
-//! `sqlite-backend` (default), `postgres-backend`, `ddb-backend`, `all-backends`,
-//! `compression-zstd`, `compression-snappy`, `all-compression`, `full`.
+//! Cargo features: `sqlite-backend` (default), `postgres-backend`, `ddb-backend`,
+//! `all-backends`, `compression-zstd`, `compression-snappy`, `all-compression`, `full`.
+//! Journal entry, checkpoint and event types are defined in
+//! `proto/plexspaces/v1/journaling/journaling.proto`.
 //!
-//! ## Examples
+//! Limits: DynamoDB keeps one (latest) checkpoint per actor, has no global stats, caps items at
+//! 400 KB and batches at 100 rows. Side effect caching requires deterministic external APIs.
 //!
-//! ### Basic Usage (SQLite :memory: Backend)
 //! ```rust,no_run
 //! use plexspaces_journaling::*;
 //! use plexspaces_journaling::journal_entry;
@@ -60,13 +54,10 @@
 //! use plexspaces_common::{RequestContext, RequestContextExt};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create in-memory SQLite journal (for testing)
 //! let storage = SqliteJournalStorage::new(":memory:").await?;
-//!
-//! // Every journal call is scoped to the tenant and namespace of its request context
+//! // Every journal call is scoped to the tenant and namespace of its request context.
 //! let ctx = RequestContext::new_without_auth("tenant".to_string(), "namespace".to_string());
 //!
-//! // Create journal entry with MessageReceived
 //! let entry = JournalEntry {
 //!     id: ulid::Ulid::new().to_string(),
 //!     actor_id: "actor-123".to_string(),
@@ -82,17 +73,12 @@
 //!     })),
 //! };
 //! storage.append_entry(&ctx, &entry).await?;
-//!
-//! // Replay from sequence
 //! let entries = storage.replay_from(&ctx, "actor-123", 0).await?;
-//! for entry in entries {
-//!     // Process entry for deterministic replay
-//! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! ### Attaching Durability to an Actor
+//! Attaching durability to an actor:
 //! ```rust,no_run
 //! use plexspaces_journaling::*;
 //! use plexspaces_facet::Facet;
@@ -101,7 +87,6 @@
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let storage: Arc<dyn JournalStorage> =
 //!     Arc::new(SqliteJournalStorage::new("/var/lib/plexspaces/journal.db").await?);
-//!
 //! let config = serde_json::json!({
 //!     "checkpoint_interval": 1000,
 //!     "replay_on_activation": true,
@@ -111,29 +96,9 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! ## Design Principles
-//!
-//! ### Proto-First
-//! Journal entry, checkpoint and event types live in
-//! `proto/plexspaces/v1/journaling/journaling.proto`.
-//!
-//! ## Testing
-//! ```bash
-//! cargo test -p plexspaces-journaling --lib
-//! cargo test -p plexspaces-journaling --test integration_tests
-//! # PostgreSQL / DynamoDB tests are #[ignore]d and need a live service; see the README.
-//! ```
-//!
-//! ## Known Limitations
-//! - DynamoDB keeps one (latest) checkpoint per actor, has no global stats, caps items at 400 KB
-//!   and batches at 100 rows (see the README).
-//! - Side effect caching requires deterministic external APIs.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
-
-// Re-export proto types for convenience
 
 pub use plexspaces_proto::journaling::v1::{
     journal_entry,
@@ -249,8 +214,7 @@ pub use schema_validation_facet::{
 mod trace_exporter;
 pub use plexspaces_proto::v1::{ExecutionTrace, TraceStep};
 pub use trace_exporter::{
-    error_count, step_duration_ms, success_count, trace_duration_ms, KvTraceExporter,
-    TraceExporter,
+    error_count, step_duration_ms, success_count, trace_duration_ms, KvTraceExporter, TraceExporter,
 };
 
 // ExecutionTraceFacet — ordered method-call trace capture for any actor lifecycle

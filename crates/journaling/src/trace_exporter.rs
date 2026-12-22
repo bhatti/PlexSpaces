@@ -18,20 +18,15 @@
 
 //! Trace exporter trait and built-in implementations.
 //!
-//! ## Purpose
-//! Provides the `TraceExporter` trait and its key-value implementation:
-//! - `KvTraceExporter` — writes traces to a `KeyValueStore` under `trace:{trace_id}` with a
-//!   TTL, plus a bounded per-actor index at `trace_index:{actor_id}`
+//! `KvTraceExporter` writes traces to a `KeyValueStore` with a TTL, plus a bounded per-actor
+//! index:
 //!
-//! ## Storage layout
 //! ```text
 //! trace:{trace_id}          → JSON-serialised ExecutionTrace (full), expires after the TTL
 //! trace_index:{actor_id}    → JSON array of the newest trace_id strings (oldest first, bounded)
 //! ```
 //!
-//! This layout mirrors how distributed tracing systems (Jaeger, Zipkin) work:
-//! individual spans/traces are stored by ID, and a per-service index enables
-//! "find all traces for actor X" without full-table scan.
+//! Traces are stored by id and indexed per actor so "all traces for actor X" needs no scan.
 
 use async_trait::async_trait;
 use plexspaces_common::{KeyValueStore, KeyValueStoreError, RequestContext};
@@ -88,17 +83,8 @@ const DEFAULT_MAX_INDEXED_TRACES: usize = 1000;
 /// Attempts at the compare-and-swap index update before giving up under contention.
 const INDEX_CAS_ATTEMPTS: usize = 8;
 
-/// Writes traces to a `KeyValueStore`.
-///
-/// ## Storage layout
-/// ```text
-/// trace:{trace_id}        → JSON-serialised ExecutionTrace (full), with a TTL
-/// trace_index:{actor_id}  → JSON-serialised Vec<String> of the newest trace IDs (bounded)
-/// ```
-///
-/// This enables two access patterns:
-/// 1. Retrieve a specific trace: `kv.get("trace:{id}")`
-/// 2. Retrieve the recent traces of an actor: `kv.get("trace_index:{actor_id}")` → list of IDs
+/// Writes traces to a `KeyValueStore` (layout in the module docs): a trace by
+/// `trace:{id}`, an actor's recent traces through `trace_index:{actor_id}`.
 ///
 /// The index is updated with compare-and-swap, so concurrent exporters for the same actor id
 /// (for example after a restart on another node) never lose entries. A trace whose id fell off
@@ -180,7 +166,10 @@ impl KvTraceExporter {
                 Err(e) => return Err(failure("writing index", &e)),
             }
         }
-        Err(failure("updating index (contention)", &"too many conflicting writers"))
+        Err(failure(
+            "updating index (contention)",
+            &"too many conflicting writers",
+        ))
     }
 }
 

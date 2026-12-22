@@ -24,11 +24,11 @@ use plexspaces_common::ActivationStrategy;
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::common::v1::{ActorIdentity, Facet as ProtoFacet};
 
+use super::common::scope;
 use super::common::{
     create_test_manager, create_test_virtual_actor_facet, test_actor_id, test_ctx, test_spec,
     TEST_TENANT,
 };
-use super::common::scope;
 use crate::virtual_actor_manager::registration::merge_spec_with_registered;
 use crate::virtual_actor_manager::VirtualActorError;
 use crate::ActorId;
@@ -57,10 +57,16 @@ async fn test_register_virtual_actor_type() {
     assert!(result.is_ok());
 
     // Verify it's registered
-    assert!(manager.is_virtual_actor_type(&ctx, &namespace, &actor_type).await);
+    assert!(
+        manager
+            .is_virtual_actor_type(&ctx, &namespace, &actor_type)
+            .await
+    );
 
     // Get metadata
-    let metadata = manager.get_virtual_actor_type(&ctx, &namespace, &actor_type).await;
+    let metadata = manager
+        .get_virtual_actor_type(&ctx, &namespace, &actor_type)
+        .await;
     assert!(metadata.is_some());
     let metadata = metadata.unwrap();
     assert_eq!(metadata.actor_type(), actor_type);
@@ -90,7 +96,11 @@ async fn a_virtual_actor_type_cannot_be_registered_without_a_tenant() {
         error.to_string().contains("tenant_id is required"),
         "{error}"
     );
-    assert!(!manager.is_virtual_actor_type(&ctx, "namespace", "tenantless").await);
+    assert!(
+        !manager
+            .is_virtual_actor_type(&ctx, "namespace", "tenantless")
+            .await
+    );
 }
 
 #[tokio::test]
@@ -123,7 +133,9 @@ async fn test_register_virtual_actor_type_with_config() {
 
     assert!(result.is_ok());
 
-    let metadata = manager.get_virtual_actor_type(&ctx, &namespace, &actor_type).await;
+    let metadata = manager
+        .get_virtual_actor_type(&ctx, &namespace, &actor_type)
+        .await;
     assert!(metadata.is_some());
     let metadata = metadata.unwrap();
     assert_eq!(metadata.spec.config, config);
@@ -152,7 +164,9 @@ async fn test_register_virtual_actor_type_with_tenant_id() {
 
     assert!(result.is_ok());
 
-    let metadata = manager.get_virtual_actor_type(&ctx, &namespace, &actor_type).await;
+    let metadata = manager
+        .get_virtual_actor_type(&ctx, &namespace, &actor_type)
+        .await;
     assert!(metadata.is_some());
     let metadata = metadata.unwrap();
     assert_eq!(metadata.spec.tenant_id, tenant_id);
@@ -389,7 +403,10 @@ async fn test_register_virtual_actor_type_preserves_eager_strategy() {
         .await
         .unwrap();
 
-    let metadata = manager.get_virtual_actor_type(&ctx, "namespace", "eager-type").await.unwrap();
+    let metadata = manager
+        .get_virtual_actor_type(&ctx, "namespace", "eager-type")
+        .await
+        .unwrap();
     assert_eq!(
         metadata.activation_strategy(),
         ActivationStrategy::ActivationStrategyEager
@@ -462,7 +479,10 @@ async fn test_instance_registration_inherits_type_level_rebuild_metadata() {
         .unwrap();
 
     let metadata = manager
-        .get_metadata(&ctx, &ActorId::new("cart-1", "durable-counter", "test-ns", "test-node").unwrap())
+        .get_metadata(
+            &ctx,
+            &ActorId::new("cart-1", "durable-counter", "test-ns", "test-node").unwrap(),
+        )
         .await
         .expect("instance metadata should exist");
     assert_eq!(metadata.behavior_kind(), Some("GenServer"));
@@ -506,7 +526,10 @@ async fn test_register_merge_inherits_args_from_named_definition_instance() {
 
     // Verify it went to named_virtual_actor_definitions (not virtual_actor_types)
     assert!(
-        manager.get_virtual_actor_type(&ctx, namespace, actor_type).await.is_none(),
+        manager
+            .get_virtual_actor_type(&ctx, namespace, actor_type)
+            .await
+            .is_none(),
         "should NOT be in virtual_actor_types when name != actor_type"
     );
     let def = manager

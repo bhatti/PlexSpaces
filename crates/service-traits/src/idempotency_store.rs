@@ -18,16 +18,13 @@
 
 //! Idempotency store trait for message deduplication with a claim lifecycle.
 //!
-//! # Purpose
-//! A shared, node-wide store that deduplicates messages by their client-assigned idempotency
-//! key. One atomic [`IdempotencyStore::claim`] decides who owns a key; the owner later
+//! Node-wide store that deduplicates messages by client-assigned idempotency key. One atomic
+//! [`IdempotencyStore::claim`] decides who owns a key; the owner later
 //! [`complete`](IdempotencyStore::complete_record)s it after the work is done, or
 //! [`abort`](IdempotencyStore::abort_record)s it when the work never started.
 //!
-//! # Architecture Context
-//! Lives in `plexspaces-service-traits` so that the mailbox module of `plexspaces-channel` can depend on it without
-//! pulling in heavier crates. The node creates one store at startup and injects it into every
-//! real `Mailbox`. Temporary-sender mailboxes (used for `ask()` internals) receive `None`.
+//! The node creates one store at startup and injects it into every real `Mailbox`. Temporary
+//! `ask()` sender mailboxes get `None`.
 //!
 //! # Key lifecycle
 //! ```text

@@ -16,14 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! gRPC Blob Service Implementation
+//! gRPC `BlobService` for blob storage operations.
 //!
-//! ## Purpose
-//! Implements the BlobService gRPC interface for blob storage operations.
-//!
-//! ## Security
-//! The caller's tenant comes from the `x-tenant-id` metadata, which the node's auth layer (`node::grpc_auth`)
-//! strips from the client request and sets from the verified JWT (see [`super::context`]).
+//! The caller's tenant comes from the `x-tenant-id` metadata, which the node's auth layer
+//! (`node::grpc_auth`) strips from the client request and sets from the verified JWT (see
+//! [`super::context`]).
 //! Every RPC maps [`BlobError`] to a gRPC status through [`BlobError::to_status`]:
 //! `NOT_FOUND`, `INVALID_ARGUMENT` and `UNAUTHENTICATED` for the matching variants, `INTERNAL`
 //! for everything else, so a storage outage never looks like a missing blob.
@@ -108,7 +105,11 @@ mod page_window_tests {
     use plexspaces_proto::common::v1::PageRequest;
 
     fn window(limit: i32, offset: i32) -> Result<(i64, i64), tonic::Code> {
-        let page = PageRequest { limit, offset, ..Default::default() };
+        let page = PageRequest {
+            limit,
+            offset,
+            ..Default::default()
+        };
         page_window(Some(&page)).map_err(|status| status.code())
     }
 
@@ -116,7 +117,10 @@ mod page_window_tests {
     fn the_limit_follows_the_common_rule_and_a_negative_value_is_refused() {
         let default = plexspaces_common::DEFAULT_PAGE_SIZE as i64;
         let max = plexspaces_common::MAX_PAGE_SIZE as i64;
-        assert_eq!(page_window(None).map_err(|status| status.code()), Ok((default, 0)));
+        assert_eq!(
+            page_window(None).map_err(|status| status.code()),
+            Ok((default, 0))
+        );
         assert_eq!(window(0, 3), Ok((default, 3)));
         assert_eq!(window(max as i32 + 1, 0), Ok((max, 0)));
         assert_eq!(window(-1, 0), Err(tonic::Code::InvalidArgument));

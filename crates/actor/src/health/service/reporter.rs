@@ -32,14 +32,12 @@ use super::in_flight::InFlightRequests;
 use crate::health_checker::HealthChecker;
 use crate::health_reporter::HealthReporter;
 
-// Make PlexSpacesHealthReporter implement Service trait for ServiceLocator registration
 impl crate::Service for PlexSpacesHealthReporter {
     fn service_name(&self) -> String {
         "PlexSpacesHealthReporter".to_string()
     }
 }
 
-// Implement HealthReporter trait for PlexSpacesHealthReporter
 #[async_trait::async_trait]
 impl HealthReporter for PlexSpacesHealthReporter {
     async fn is_alive(&self) -> bool {
@@ -134,73 +132,38 @@ impl HealthReporter for PlexSpacesHealthReporter {
 /// Hook run when graceful shutdown starts.
 pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
 
-/// PlexSpaces health reporter with K8s probe support
+/// Health state of one node: probes, per-service status and graceful shutdown.
 ///
-/// ## Purpose
-/// Manages health state for a PlexSpaces node, implementing:
-/// - Standard gRPC Health Checking Protocol (`grpc.health.v1.Health`)
-/// - Kubernetes startup/liveness/readiness probe semantics
-/// - Graceful shutdown with request draining
-///
-/// ## Architecture Context
-/// This is the primary health tracking component for PlexSpaces nodes.
-/// It integrates with:
-/// - `grpc.health.v1.Health` service (via `tonic-health`)
-/// - PlexSpaces Node (monitors actors, queues, connections)
-/// - Kubernetes (health probes for pod lifecycle)
-///
-/// ## Design Notes
-/// - Uses `tonic-health::HealthReporter` for standard gRPC health
-/// - Tracks internal state via proto `NodeHealthState` message
-/// - Probes (`Check`, the probe RPCs) read a shared cache of the readiness checkers' results
-///   and re-run the checkers only when it is older than twice the evaluation interval;
-///   [`Self::run_evaluator`] keeps it fresh in the background and statuses are published to
-///   [`Self::subscribe`]rs on every change
-/// - Graceful shutdown waits for the in-flight requests counted by [`InFlightRequests`], bounded
-///   by the drain timeout the caller passes (30 s when it passes none)
-///
-/// ## Usage
-/// ```rust,ignore
-/// // Create health reporter
-/// let (reporter, service) = PlexSpacesHealthReporter::new();
-///
-/// // Register with gRPC server
-/// Server::builder()
-///     .add_service(service)
-///     .serve(addr).await?;
-///
-/// // Mark startup complete
-/// reporter.mark_startup_complete().await;
-///
-/// // Begin graceful shutdown
-/// reporter.begin_shutdown(None).await;
-/// ```
+/// - Probes (`Check`, the probe RPCs) read a shared cache of the readiness checkers' results and
+///   re-run the checkers only when it is older than twice the evaluation interval.
+///   [`Self::run_evaluator`] refreshes it in the background; every status change is published to
+///   [`Self::subscribe`]rs.
+/// - Graceful shutdown waits for the requests counted by [`InFlightRequests`], bounded by the
+///   drain timeout the caller passes (30 s when it passes none).
+/// - Wraps `tonic-health`'s reporter for the standard `grpc.health.v1` service.
 pub struct PlexSpacesHealthReporter {
-    /// tonic-health reporter for standard gRPC health service
+    /// The standard `grpc.health.v1` reporter; only the core services are mirrored into it.
     pub(super) reporter: tokio::sync::Mutex<TonicHealthReporter>,
 
-    /// Internal health state (proto-defined)
+    /// Overall state, as in the proto `NodeHealthState`.
     pub(super) state: Arc<RwLock<NodeHealthState>>,
 
-    /// Configuration for health probes
+    /// Probe thresholds and timeouts.
     pub(super) config: Arc<HealthProbeConfig>,
 
-    /// Startup timestamp
+    /// When the reporter was created; startup duration is measured from here.
     pub(super) started_at: Instant,
 
-    /// Startup checkers (critical dependencies for startup)
+    /// Checkers that must pass before startup counts as complete.
     pub(super) startup_checkers: Arc<RwLock<Vec<Arc<dyn HealthChecker>>>>,
 
-    /// Service-specific health status tracking
-    /// Key: Service name (e.g., "plexspaces.actor.v1.ActorService")
-    /// Value: ServingStatus
+    /// Serving status by gRPC service name.
     pub(super) service_status: Arc<RwLock<std::collections::HashMap<String, ServingStatus>>>,
 
-    /// Shutdown flag to prevent new requests
+    /// Raised once when shutdown begins; never lowered.
     pub(super) shutdown_flag: Arc<tokio::sync::RwLock<bool>>,
 
-    /// Called once when graceful shutdown starts, so the node's own shutdown flag follows the
-    /// health service (the source of truth for shutdown)
+    /// Runs once when shutdown starts, so the node's flag follows this one (the source of truth).
     pub(super) on_shutdown: Option<ShutdownHook>,
 
     /// Requests being served; the server layer increments it, readiness and the shutdown drain
@@ -212,45 +175,19 @@ pub struct PlexSpacesHealthReporter {
 }
 
 impl PlexSpacesHealthReporter {
-    /// Create new health reporter with default configuration
-    ///
-    /// ## Returns
-    /// Tuple of:
-    /// - `PlexSpacesHealthReporter`: Health state tracker
-    /// - gRPC health service to register with server
-    ///
-    /// ## Examples
-    /// ```rust,ignore
-    /// let (reporter, service) = PlexSpacesHealthReporter::new();
-    ///
-    /// Server::builder()
-    ///     .add_service(service)
-    ///     .serve(addr).await?;
-    /// ```
+    /// Creates a reporter with the default config, and the gRPC health service to register on
+    /// the server. It starts alive but NOT_SERVING until [`Self::mark_startup_complete`].
     pub fn new() -> (Self, impl tonic::server::NamedService) {
         Self::with_config_and_shutdown_hook(Default::default(), None)
     }
 
-    /// Create health reporter with custom configuration
-    ///
-    /// ## Arguments
-    /// * `config` - Health probe configuration (thresholds, timeouts, etc.)
-    ///
-    /// ## Returns
-    /// Tuple of health reporter and gRPC service
+    /// Like [`Self::new`], with `config` for probe thresholds and timeouts.
     pub fn with_config(config: HealthProbeConfig) -> (Self, impl tonic::server::NamedService) {
         Self::with_config_and_shutdown_hook(config, None)
     }
 
-    /// Create health reporter with custom configuration and a shutdown hook
-    ///
-    /// ## Arguments
-    /// * `config` - Health probe configuration (thresholds, timeouts, etc.)
-    /// * `on_shutdown` - Optional hook run when graceful shutdown starts (the node uses it to
-    ///   raise its own shutdown flag)
-    ///
-    /// ## Returns
-    /// Tuple of health reporter and gRPC service
+    /// Like [`Self::with_config`]. `on_shutdown` runs once when graceful shutdown starts; the
+    /// node uses it to raise its own shutdown flag.
     pub fn with_config_and_shutdown_hook(
         config: HealthProbeConfig,
         on_shutdown: Option<ShutdownHook>,
@@ -262,7 +199,7 @@ impl PlexSpacesHealthReporter {
             reason: "Startup in progress".to_string(),
             state_entered_at: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
             startup_complete: false,
-            is_alive: true, // Alive but not ready yet
+            is_alive: true, // alive, not ready yet
             is_ready: false,
             shutdown_in_progress: false,
             in_flight_requests: 0,
@@ -302,7 +239,7 @@ impl PlexSpacesHealthReporter {
         Arc::clone(&self.in_flight)
     }
 
-    /// Get current health state (internal)
+    /// The current state, with the live in-flight request count filled in.
     pub async fn get_state(&self) -> NodeHealthState {
         let mut state = self.state.read().await.clone();
         state.in_flight_requests = self.in_flight.count();

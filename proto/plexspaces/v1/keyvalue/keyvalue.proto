@@ -16,22 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces KeyValue Store API
-//
-// ## Purpose
-// Provides gRPC service for key-value storage operations with multi-tenancy support.
-// This service exposes the KeyValueStore trait functionality via gRPC.
-//
-// ## Architecture Context
-// This proto file provides the gRPC API for the KeyValueStore trait defined in
-// crates/keyvalue/src/lib.rs. All operations support tenant and namespace isolation.
-//
-// ## Design Decisions
-// - **Tenant Isolation**: All operations require tenant_id (from RequestContext)
-// - **Namespace Support**: The namespace comes only from the authenticated context
-//   (`x-namespace`); request bodies cannot select another namespace
-// - **Proto-First**: All operations defined in proto for type safety
-// - **RequestContext**: All operations use RequestContext for tenant/namespace/user_id
+// gRPC/REST API over the `KeyValueStore` trait (crates/keyvalue). Every operation is scoped
+// to the caller's tenant and namespace, both taken from the authenticated request context;
+// request bodies cannot select another namespace.
 
 syntax = "proto3";
 
@@ -211,7 +198,6 @@ message DeleteRequest {
 // present, so success is the only signal.
 message DeleteResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-
 }
 
 // Exists request
@@ -393,7 +379,6 @@ message GetTtlResponse {
 
   // TTL remaining. Unset when the key is missing or has no TTL; use Exists to tell those apart.
   google.protobuf.Duration ttl = 2;
-
 }
 
 // Cas request

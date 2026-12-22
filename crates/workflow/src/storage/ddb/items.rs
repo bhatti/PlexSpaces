@@ -23,7 +23,10 @@ use super::*;
 impl DynamoDBWorkflowStorage {
     /// Helper: Read a stored JSON text attribute as a protobuf `Value`; an absent attribute
     /// is `None`
-    pub(super) fn json_attr_to_value(item: &Item, key: &str) -> Result<Option<prost_types::Value>, WorkflowError> {
+    pub(super) fn json_attr_to_value(
+        item: &Item,
+        key: &str,
+    ) -> Result<Option<prost_types::Value>, WorkflowError> {
         let Some(attribute) = item.get(key) else {
             return Ok(None);
         };
@@ -38,7 +41,9 @@ impl DynamoDBWorkflowStorage {
     /// Helper: the sort-key prefix shared by all signals named `signal_name`. The name is
     /// escaped so that a name containing the key delimiter cannot match another name's prefix.
     pub(super) fn signal_sk_prefix(signal_name: &str) -> String {
-        let escaped = signal_name.replace('%', "%25").replace(KEY_DELIMITER, "%23");
+        let escaped = signal_name
+            .replace('%', "%25")
+            .replace(KEY_DELIMITER, "%23");
         format!("SIGNAL#{escaped}#")
     }
 
@@ -258,11 +263,13 @@ impl DynamoDBWorkflowStorage {
             .value(":pk", AttributeValue::S(pk));
         spec = match after {
             Some(sort_key) => spec.value(":after", AttributeValue::S(sort_key.to_string())),
-            None => spec.value(":prefix", AttributeValue::S(DEFINITION_SORT_PREFIX.to_string())),
+            None => spec.value(
+                ":prefix",
+                AttributeValue::S(DEFINITION_SORT_PREFIX.to_string()),
+            ),
         };
         query_items(self.client.clone(), spec, None, want).await
     }
-
 
     /// Helper: Convert DDB item to WorkflowDefinition
     pub(super) fn item_to_definition(item: &Item) -> Result<WorkflowDefinition, WorkflowError> {
@@ -400,11 +407,23 @@ impl DynamoDBWorkflowStorage {
                 "step_execution_id".to_string(),
                 AttributeValue::S(step_execution_id.to_string()),
             ),
-            ("execution_id".to_string(), AttributeValue::S(execution_id.to_string())),
-            ("step_id".to_string(), AttributeValue::S(step_id.to_string())),
-            ("status".to_string(), AttributeValue::S("RUNNING".to_string())),
+            (
+                "execution_id".to_string(),
+                AttributeValue::S(execution_id.to_string()),
+            ),
+            (
+                "step_id".to_string(),
+                AttributeValue::S(step_id.to_string()),
+            ),
+            (
+                "status".to_string(),
+                AttributeValue::S("RUNNING".to_string()),
+            ),
             ("input_json".to_string(), AttributeValue::S(input_json)),
-            ("attempt".to_string(), AttributeValue::N(attempt.to_string())),
+            (
+                "attempt".to_string(),
+                AttributeValue::N(attempt.to_string()),
+            ),
             (
                 "started_at".to_string(),
                 AttributeValue::N(Utc::now().timestamp().to_string()),
@@ -421,8 +440,14 @@ impl DynamoDBWorkflowStorage {
     ) -> Result<(String, Item), WorkflowError> {
         let mut expression = "SET #status = :status, completed_at = :now".to_string();
         let mut values = HashMap::from([
-            (":status".to_string(), AttributeValue::S(status.as_sql_str().to_string())),
-            (":now".to_string(), AttributeValue::N(Utc::now().timestamp().to_string())),
+            (
+                ":status".to_string(),
+                AttributeValue::S(status.as_sql_str().to_string()),
+            ),
+            (
+                ":now".to_string(),
+                AttributeValue::N(Utc::now().timestamp().to_string()),
+            ),
         ]);
         if let Some(output) = output {
             check_json_value(&output)?;
@@ -464,9 +489,11 @@ impl DynamoDBWorkflowStorage {
                 ":after",
                 AttributeValue::S(format!("{STEP_SORT_PREFIX}{step_execution_id}")),
             ),
-            None => spec.value(":sk_prefix", AttributeValue::S(STEP_SORT_PREFIX.to_string())),
+            None => spec.value(
+                ":sk_prefix",
+                AttributeValue::S(STEP_SORT_PREFIX.to_string()),
+            ),
         };
         query_items(self.client.clone(), spec, None, want).await
     }
-
 }

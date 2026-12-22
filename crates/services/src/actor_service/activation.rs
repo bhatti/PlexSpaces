@@ -30,7 +30,7 @@ use super::{effective_or, ActorServiceImpl};
 impl ActorServiceImpl {
     /// Spawn a new actor locally from an [`plexspaces_actor::ActorSpawnSpec`].
     ///
-    /// Always materializes on this node via [`ActorFactory`]. Callers targeting another node must
+    /// Always materializes on this node via `ActorFactory`. Callers targeting another node must
     /// use that node's service.
     pub async fn spawn_actor_local_from_spec(
         &self,
@@ -48,7 +48,12 @@ impl ActorServiceImpl {
         let effective_namespace = routing_ctx.namespace().to_string();
 
         let (resolved_actor_type, role, init_args) = self
-            .resolve_type_role_and_args(&routing_ctx, input_spec, &identity.actor_type, &effective_namespace)
+            .resolve_type_role_and_args(
+                &routing_ctx,
+                input_spec,
+                &identity.actor_type,
+                &effective_namespace,
+            )
             .await;
 
         let local_actor_id = self.local_actor_id_for_spawn(
@@ -60,7 +65,9 @@ impl ActorServiceImpl {
         let actor_factory = self.local_actor_factory(&local_actor_id).await?;
 
         let facets_proto = input_spec.facets.clone();
-        let facet_boxes = self.facets_from_protos(&facets_proto, &local_actor_id).await;
+        let facet_boxes = self
+            .facets_from_protos(&facets_proto, &local_actor_id)
+            .await;
 
         let spawn_spec = ActorSpawnSpec {
             identity: Some(ActorIdentity {
@@ -94,8 +101,10 @@ impl ActorServiceImpl {
     /// The spec's identity, which must name an actor type.
     fn required_identity(
         input_spec: &plexspaces_actor::ActorSpawnSpec,
-    ) -> Result<&plexspaces_proto::common::v1::ActorIdentity, Box<dyn std::error::Error + Send + Sync>>
-    {
+    ) -> Result<
+        &plexspaces_proto::common::v1::ActorIdentity,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let identity = input_spec.identity.as_ref().ok_or_else(
             || -> Box<dyn std::error::Error + Send + Sync> {
                 "spawn_actor_local_from_spec: spec.identity is required".into()
@@ -173,9 +182,8 @@ impl ActorServiceImpl {
         resolved_actor_type: &str,
         effective_namespace: &str,
     ) -> Result<ActorId, Box<dyn std::error::Error + Send + Sync>> {
-        let to_boxed = |e: Status| -> Box<dyn std::error::Error + Send + Sync> {
-            e.to_string().into()
-        };
+        let to_boxed =
+            |e: Status| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() };
         if name_for_id.is_empty() {
             return self
                 .build_canonical_actor_id(

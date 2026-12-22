@@ -7,24 +7,11 @@ pub struct AdaptiveConfig {
     #[prost(double, tag="1")]
     pub learning_rate: f64,
 }
-/// Child specification
+/// Specification of one supervised child (Erlang child_spec).
 ///
-/// ## Erlang/OTP Equivalent
-/// This maps to Erlang's child_spec:
-/// ```erlang
-/// #{id => ChildId,
-///    start => {Module, Function, Args},
-///    restart => permanent | temporary | transient,
-///    shutdown => brutal_kill | Timeout | infinity,
-///    type => worker | supervisor,
-///    modules => \[Module\]}
-/// ```
-///
-/// Identity uses `ActorIdentity` (name + actor_type). The canonical `ActorId`
-/// string is derived at runtime when namespace and node_id are known.
-///
-/// This is the canonical merged definition covering both supervision (metadata)
-/// and application-level deployment (role, args, behavior_kind, nested supervisor).
+/// Identity is `ActorIdentity` (name + actor_type); the canonical ActorId string is derived at
+/// runtime once namespace and node_id are known. One definition covers supervision (restart
+/// policy, shutdown) and application deployment (role, args, behavior_kind, nested supervisor).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChildSpec {
     /// Instance name + behavior class for this supervised process.
@@ -166,83 +153,15 @@ pub struct RestartEvent {
     #[prost(enumeration="SupervisionStrategy", tag="4")]
     pub strategy: i32,
 }
-/// Supervisor statistics for monitoring and observability
+/// Runtime counters for monitoring and alerting on a supervisor.
 ///
-/// ## Purpose
-/// Provides runtime metrics for supervisor behavior, enabling:
-/// - **Production Monitoring**: Track restart rates, failure patterns
-/// - **Debugging**: Identify problematic actors or recurring failures
-/// - **Capacity Planning**: Understand resource usage and stability
-/// - **Alerting**: Detect when restart rates exceed thresholds
-///
-/// ## Why This Exists
-/// In production distributed systems, supervisors are the fault tolerance backbone.
-/// Without metrics, operators cannot answer critical questions:
-/// - "Is this actor constantly restarting?"
-/// - "What are the most common failure reasons?"
-/// - "Is the system stable or thrashing?"
-/// - "Do we need to adjust max_restarts thresholds?"
-///
-/// ## Metrics Tracked
-///
-/// ### Restart Counts
-/// - **total_restarts**: All restart attempts (successful + failed)
-/// - **successful_restarts**: Restarts that succeeded (actor back online)
-/// - **failed_restarts**: Restarts that failed (couldn't bring actor back)
-///
-/// ### Success Rate Calculation
-/// ```
-/// success_rate = successful_restarts / total_restarts
-/// Example: 95 successful / 100 total = 0.95 (95% success rate)
-/// ```
-///
-/// ### Strategy Adaptations (Adaptive Strategy Only)
-/// - **strategy_adaptations**: How many times adaptive strategy changed
-/// - Tracks learning behavior of Adaptive supervision strategy
-/// - High adaptation count indicates unstable failure patterns
-///
-/// ### Failure Patterns
-/// - **failure_patterns**: Map of exit-reason kind (`ExitReason` enum name, for example
-///    "EXIT_REASON_ERROR") → occurrence count
-/// - The key set is closed, so a crash message cannot grow the map; the full reason text is
-///    carried by the CHILD_FAILED supervisor event and the logs
-/// - Shows whether failures are errors, kills or linked exits
-///
-/// ## Usage Examples
-///
-/// ### Alerting on High Restart Rate
-/// ```rust
-/// let stats = supervisor.stats().await;
-/// if stats.total_restarts > 100 && stats.success_rate() < 0.90 {
-///      alert("High restart rate with low success!");
-/// }
-/// ```
-///
-/// ### Debugging Failure Patterns
-/// ```rust
-/// let stats = supervisor.stats().await;
-/// for (kind, count) in stats.failure_patterns {
-///      if count > 10 {
-///          println!("Common failure kind: {} ({} times)", kind, count);
-///      }
-/// }
-/// ```
-///
-/// ### Capacity Planning
-/// ```rust
-/// let stats = supervisor.stats().await;
-/// let restart_rate = stats.total_restarts as f64 / uptime_seconds;
-/// if restart_rate > 1.0 {  // More than 1 restart/sec
-///      scale_cluster();  // Need more capacity
-/// }
-/// ```
-///
-/// ## Integration with Metrics Systems
-/// These stats can be exported to:
-/// - **Prometheus**: `supervisor_restarts_total{supervisor="foo"}`
-/// - **StatsD**: `supervisor.foo.restarts.total:100|c`
-/// - **CloudWatch**: Custom metrics for AWS deployments
-/// - **DataDog**: APM metrics for distributed tracing
+/// - `total_restarts` = `successful_restarts` + `failed_restarts`; success rate is
+///    successful / total (95 of 100 = 0.95).
+/// - `strategy_adaptations` counts changes made by the Adaptive strategy; a high value means
+///    unstable failure patterns.
+/// - `failure_patterns` maps an exit-reason kind (ExitReason enum name, e.g. "EXIT_REASON_ERROR")
+///    to a count. The key set is closed so a crash message cannot grow the map; the full reason is
+///    in the CHILD_FAILED event and the logs.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SupervisorStats {
     /// Total number of restart attempts (successful + failed)
@@ -459,38 +378,9 @@ impl ChildStatus {
         }
     }
 }
-/// Event propagation policy for hierarchical supervision trees
-///
-/// ## Purpose
-/// Defines how events from child supervisors propagate to parent supervisors
-/// in supervision trees, enabling configurable monitoring and observability.
-///
-/// ## Why This Exists
-/// In hierarchical supervision trees, parent supervisors need to know about
-/// child supervisor events for:
-/// - Monitoring child supervisor health
-/// - Detecting failure patterns across tree levels
-/// - Implementing escalation policies
-/// - Providing unified observability
-///
-/// ## Design Decisions
-/// - **FORWARD_ALL**: Default Erlang/OTP behavior - transparent event flow
-/// - **FILTER_CRITICAL**: Reduce noise for high-level supervisors
-/// - **NO_PROPAGATION**: Isolate branches (child supervisor is autonomous)
-///
-/// ## Usage
-/// ```rust
-/// let child_supervisor = Supervisor::new(
-///      "child",
-///      SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 }
-/// );
-///
-/// // Parent supervisor receives all child events
-/// parent.add_supervisor_child(
-///      child_supervisor,
-///      EventPropagation::FORWARD_ALL
-/// );
-/// ```
+/// How a child supervisor's events reach its parent: FORWARD_ALL (default, Erlang/OTP behavior),
+/// FILTER_CRITICAL (only failures and max-restarts-exceeded, to cut noise), or NONE (the branch is
+/// autonomous; the parent learns only if the child supervisor itself fails).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum EventPropagation {

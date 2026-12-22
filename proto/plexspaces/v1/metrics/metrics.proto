@@ -16,68 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Metrics API (Observability Core)
+// Metrics API: typed metric definitions and queries for node and actor observability.
 //
-// ## Purpose
-// **CORE OBSERVABILITY BUILDING BLOCK**: Defines typed metrics for observability across all PlexSpaces services.
-// **CORE PRINCIPLE**: Every service operation MUST emit metrics.
-//
-// ## Design Principle: Observability-First
-// PlexSpaces is designed to be **production-ready from day one**. This requires:
-// 1. Metrics for EVERY operation (actor spawn, message send, supervision restart, etc.)
-// 2. Multiple backend support (Prometheus, StatsD, OpenTelemetry)
-// 3. Proto-defined metrics (typed, documented, discoverable)
-// 4. Low-overhead collection (async, batched)
-//
-// ## Industry Standards
-// Follows **OpenTelemetry** and **Prometheus** best practices:
-// - **OpenTelemetry**: Standard observability framework (metrics, traces, logs)
-// - **Prometheus**: De facto standard for metrics collection
-// - **Structured Metrics**: Typed, labeled, discoverable
-// - **Multiple Export Formats**: Prometheus text, OTLP, StatsD
-//
-// ## Why Proto-Defined Metrics?
-// - **Documentation**: Metric definitions ARE the specification
-// - **Type Safety**: Metric names, labels, types validated at compile time
-// - **Discoverability**: List all metrics via gRPC reflection
-// - **Consistency**: All services use same metric definitions
-//
-// ## Integration Points
-// - **Prometheus**: `/metrics` HTTP endpoint (Prometheus text format)
-// - **StatsD**: UDP batched metrics (DogStatsD format)
-// - **OpenTelemetry**: OTLP exporter for traces + metrics
-// - **Custom**: Pluggable metric backends via Facets
-//
-// ## System Metrics
-// Detailed system performance metrics (CPU, memory, disk, network, components) are defined
-// in this file as part of the observability core. System management operations (health,
-// config, logs, backups) are in system.proto.
-//
-// ## Standard Metrics (All Services)
-//
-// ### Actor Metrics
-// - `plexspaces_actor_spawn_total` (counter) - Actors created
-// - `plexspaces_actor_active` (gauge) - Currently active actors
-// - `plexspaces_actor_message_received_total` (counter) - Messages received
-// - `plexspaces_actor_message_processed_duration_seconds` (histogram) - Processing latency
-// - `plexspaces_actor_error_total` (counter) - Errors by actor type
-//
-// ### Supervision Metrics
-// - `plexspaces_supervisor_restart_total` (counter) - Restarts by strategy
-// - `plexspaces_supervisor_child_failure_total` (counter) - Child failures
-// - `plexspaces_supervisor_recovery_duration_seconds` (histogram) - Recovery time
-//
-// ### Remoting Metrics
-// - `plexspaces_remote_message_sent_total` (counter) - Remote messages
-// - `plexspaces_remote_message_latency_seconds` (histogram) - Network latency
-// - `plexspaces_registry_lookup_total` (counter) - Registry lookups
-// - `plexspaces_registry_lookup_duration_seconds` (histogram) - Lookup latency
-//
-// ### System Metrics
-// - `plexspaces_node_cpu_usage` (gauge) - CPU utilization
-// - `plexspaces_node_memory_bytes` (gauge) - Memory usage
-// - `plexspaces_node_actors_count` (gauge) - Actors per node
-// - `plexspaces_node_up` (gauge) - Node health (1=up, 0=down)
+// Metric definitions live in proto so names, labels and types are discoverable. Exposition is Prometheus
+// text at GET /metrics; see docs/metrics.md for the metric catalog and visibility rules.
 
 syntax = "proto3";
 
@@ -105,10 +47,6 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   consumes: "application/json"
   produces: "application/json"
 };
-
-// ============================================================================
-// METRICS SERVICE
-// ============================================================================
 
 service MetricsService {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_tag) = {description: "Metrics export and monitoring service"};
@@ -183,10 +121,6 @@ service MetricsService {
     };
   }
 }
-
-// ============================================================================
-// METRIC TYPES
-// ============================================================================
 
 // Metric type enumeration
 enum MetricType {
@@ -270,10 +204,6 @@ message SummaryValue {
     double value = 2;
   }
 }
-
-// ============================================================================
-// REQUEST/RESPONSE MESSAGES
-// ============================================================================
 
 message ExportPrometheusRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -371,14 +301,7 @@ message GetNodeMetricsRequest {
   string node_id = 2 [(buf.validate.field).string.max_len = 255];
 }
 
-// ============================================================================
-// STANDARD METRIC DEFINITIONS
-// ============================================================================
-// These are the built-in metrics that all PlexSpaces services emit.
-// Services can register additional custom metrics as needed.
-
 // Standard actor metrics (high-level, for ActorService)
-// Note: Detailed actor/message metrics are in the ActorMetrics message below
 message ActorServiceMetrics {
   // Total actors spawned
   uint64 spawn_total = 1;
@@ -429,22 +352,8 @@ message RemotingMetrics {
   HistogramValue registry_lookup_duration = 5;
 }
 
-// Actor and message routing/delivery metrics
-//
-// ## Purpose
-// Tracks actor lifecycle and message routing/delivery metrics that can be updated by ActorRegistry
-// without depending on Node. These metrics are also synced to NodeMetrics via NodeMetricsUpdater.
-//
-// ## Design
-// Proto-first design: All actor/message metrics are defined in proto for:
-// - Wire compatibility (gRPC metrics APIs)
-// - Language-agnostic observability
-// - Consistent metrics semantics across implementations
-//
-// ## Metrics Categories
-// - Actor lifecycle: Spawned, active, errors
-// - Message routing: Total messages routed
-// - Delivery metrics: Local, remote, and failed deliveries
+// Actor lifecycle and message delivery counters. ActorRegistry updates them without depending on Node;
+// they are also synced into NodeMetrics by NodeMetricsUpdater.
 message ActorMetrics {
   // Total actors spawned
   uint64 spawn_total = 1;
@@ -467,10 +376,6 @@ message ActorMetrics {
   // Total errors
   uint64 error_total = 7;
 
-  // ============================================================================
-  // LIFECYCLE METRICS (Phase 1-3)
-  // ============================================================================
-
   // Total init() calls (success + failure)
   uint64 init_total = 8;
 
@@ -492,19 +397,11 @@ message ActorMetrics {
   // Total exit handle errors
   uint64 exit_handle_errors_total = 14;
 
-  // ============================================================================
-  // PARENT-CHILD METRICS (Phase 3)
-  // ============================================================================
-
   // Total parent-child relationships registered
   uint64 parent_child_registered_total = 15;
 
   // Total parent-child relationships unregistered
   uint64 parent_child_unregistered_total = 16;
-
-  // ============================================================================
-  // SHARD GROUP METRICS (Data-Parallel Actors)
-  // ============================================================================
 
   // Total shard groups created
   uint64 shard_groups_created_total = 17;
@@ -522,23 +419,8 @@ message ActorMetrics {
   uint64 shard_operations_failed_total = 21;
 }
 
-// ============================================================================
-// SYSTEM METRICS (Detailed)
-// ============================================================================
-// Detailed system performance metrics following industry standards
-// (OpenTelemetry/Prometheus-inspired)
-
-// System metrics snapshot
-//
-// ## Purpose
-// Comprehensive system performance metrics for observability.
-// Follows OpenTelemetry/Prometheus best practices with structured metrics.
-//
-// ## Design Notes
-// - Timestamped snapshot of system state
-// - Nested messages for logical grouping (CPU, memory, disk, network, components)
-// - Can be converted to Prometheus metrics via labels
-// - Supports both structured (this message) and flat (Prometheus) formats
+// Timestamped snapshot of host and component state, grouped into CPU, memory, disk, network and
+// PlexSpaces components. This is the structured form; Prometheus exposition is flat (see docs/metrics.md).
 message SystemMetrics {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -567,13 +449,6 @@ message SystemMetrics {
 }
 
 // CPU performance metrics
-//
-// ## Prometheus Mapping
-// - `plexspaces_system_cpu_usage_percent` (gauge)
-// - `plexspaces_system_cpu_load_average_1m` (gauge)
-// - `plexspaces_system_cpu_load_average_5m` (gauge)
-// - `plexspaces_system_cpu_load_average_15m` (gauge)
-// - `plexspaces_system_cpu_active_processes` (gauge)
 message CpuMetrics {
   // CPU usage percentage (0.0 to 100.0)
   double usage_percent = 1;
@@ -592,13 +467,6 @@ message CpuMetrics {
 }
 
 // Memory performance metrics
-//
-// ## Prometheus Mapping
-// - `plexspaces_system_memory_total_bytes` (gauge)
-// - `plexspaces_system_memory_used_bytes` (gauge)
-// - `plexspaces_system_memory_free_bytes` (gauge)
-// - `plexspaces_system_memory_cached_bytes` (gauge)
-// - `plexspaces_system_memory_usage_percent` (gauge)
 message MemoryMetrics {
   // Total memory in megabytes
   uint64 total_mb = 1;
@@ -617,14 +485,6 @@ message MemoryMetrics {
 }
 
 // Disk performance metrics
-//
-// ## Prometheus Mapping
-// - `plexspaces_system_disk_total_bytes` (gauge)
-// - `plexspaces_system_disk_used_bytes` (gauge)
-// - `plexspaces_system_disk_free_bytes` (gauge)
-// - `plexspaces_system_disk_usage_percent` (gauge)
-// - `plexspaces_system_disk_read_ops_per_sec` (gauge)
-// - `plexspaces_system_disk_write_ops_per_sec` (gauge)
 message DiskMetrics {
   // Total disk space in gigabytes
   uint64 total_gb = 1;
@@ -646,13 +506,6 @@ message DiskMetrics {
 }
 
 // Network performance metrics
-//
-// ## Prometheus Mapping
-// - `plexspaces_system_network_bytes_received_per_sec` (gauge)
-// - `plexspaces_system_network_bytes_sent_per_sec` (gauge)
-// - `plexspaces_system_network_packets_received_per_sec` (gauge)
-// - `plexspaces_system_network_packets_sent_per_sec` (gauge)
-// - `plexspaces_system_network_active_connections` (gauge)
 message NetworkMetrics {
   // Bytes received per second
   uint64 bytes_received_per_sec = 1;
@@ -670,31 +523,10 @@ message NetworkMetrics {
   uint32 active_connections = 5;
 }
 
-// Component metrics (PlexSpaces-specific)
-//
-// ## Purpose
-// Tracks PlexSpaces-specific component counts and sizes.
-//
-// ## Design
-// Uses maps to support extensible actor types and component types without schema changes.
-// Actor types are strings (e.g., "counter", "worker", "virtual_actor", "genserver", "workflow").
-//
-// ## Prometheus Mapping
-// - `plexspaces_components_active_actors_by_type{actor_type="counter"}` (gauge)
-// - `plexspaces_components_active_actors_by_type{actor_type="worker"}` (gauge)
-// - `plexspaces_components_active_vms` (gauge)
-// - `plexspaces_components_tuplespace_size` (gauge)
-// - `plexspaces_components_active_subscriptions` (gauge)
-// - `plexspaces_components_active_transactions` (gauge)
+// Counts and sizes of PlexSpaces components. Actor types are free-form strings, so new types need no
+// schema change.
 message ComponentMetrics {
-  // Active actors by type (supports all actor types: "counter", "worker", "virtual_actor", "genserver", "workflow", etc.)
-  // Key: actor type (string), Value: count of active actors of that type
-  // Examples:
-  //   - "counter" -> 10
-  //   - "worker" -> 50
-  //   - "virtual_actor" -> 100
-  //   - "genserver" -> 25
-  //   - "workflow" -> 5
+  // Active actors per actor type, e.g. {"counter": 10, "worker": 50}.
   map<string, uint32> active_actors_by_type = 1;
 
   // Number of active VMs
@@ -710,21 +542,8 @@ message ComponentMetrics {
   uint32 active_transactions = 5;
 }
 
-// ============================================================================
-// COORDINATION VS COMPUTE METRICS
-// ============================================================================
-// Tracks coordination overhead vs actual computation time for HPC workloads.
-// Per CLAUDE.md Design Principle #6: Computation Cost >> Communication Cost
-//
-// ## Purpose
-// Measure granularity ratio (compute / coordinate) to ensure efficient parallelism.
-// Golden Rule: compute_time / coordinate_time >= 10x (minimum), ideally >= 100x
-//
-// ## Usage
-// Start tracking with start_compute() / start_coordinate(), then finalize() to get metrics.
-// This helps identify bottlenecks and optimize actor granularity.
-
-// Coordination vs Compute metrics for workflow/actor execution
+// Coordination overhead versus useful computation for a workflow or actor run. The granularity ratio
+// (compute / coordinate) tells you whether work is split too finely: aim for at least 10, ideally 100.
 message CoordinationComputeMetrics {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {

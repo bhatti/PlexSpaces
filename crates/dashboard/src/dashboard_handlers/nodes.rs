@@ -77,7 +77,10 @@ fn node_to_json(node: &plexspaces_proto::node::v1::Node) -> serde_json::Value {
         serde_json::Value::Number(node.status.into()),
     );
     if let Some(last_heartbeat) = &node.last_heartbeat {
-        node_json.insert("last_heartbeat".to_string(), timestamp_to_json(last_heartbeat));
+        node_json.insert(
+            "last_heartbeat".to_string(),
+            timestamp_to_json(last_heartbeat),
+        );
     }
     if let Some(created_at) = &node.created_at {
         node_json.insert("created_at".to_string(), timestamp_to_json(created_at));
@@ -185,11 +188,7 @@ pub(super) async fn api_nodes(
         .map_err(|status| http_status_of(&status))?
         .into_inner();
 
-    let nodes: Vec<serde_json::Value> = nodes_response
-        .nodes
-        .iter()
-        .map(node_to_json)
-        .collect();
+    let nodes: Vec<serde_json::Value> = nodes_response.nodes.iter().map(node_to_json).collect();
 
     let mut json = serde_json::Map::new();
     json.insert("nodes".to_string(), serde_json::Value::Array(nodes));

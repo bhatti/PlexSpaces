@@ -16,51 +16,43 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Child specification - proto-first runtime binding.
+//! `ChildSpec`: what a supervisor needs to start, restart and stop one child.
 //!
-//! ## Design
-//! `ChildSpec` wraps `plexspaces_proto::supervision::v1::ChildSpec` (the canonical
-//! wire-format data contract) and adds two Rust-only runtime fields:
-//! - `actor_id`: resolved `ActorId` (derived from `actor_identity` + namespace + node)
-//! - `start_fn`: async factory closure (not serializable)
-//!
-//! All data fields (role, restart_policy, metadata, facets, shutdown_timeout) are
-//! accessed directly on the embedded proto message.
+//! It wraps the proto `ChildSpec` (the serializable data: role, restart policy, shutdown
+//! timeout, facets) and adds two Rust-only fields: the resolved `actor_id` and the `start_fn`
+//! closure the supervisor calls on every (re)start. Supervisors in `supervisor` consume it.
 
-use crate::{ActorError, ActorId, ActorIdError, SupervisorError};
 use crate::ActorInstance;
+use crate::{ActorError, ActorId, ActorIdError, SupervisorError};
 use plexspaces_proto::supervision::v1::ChildSpec as ProtoChildSpec;
 pub use plexspaces_proto::supervision::v1::RestartPolicy as ProtoRestartPolicy;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Boxed future type for async start functions
+/// A boxed, sendable future (what `StartFn` returns).
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// Child specification — runtime supervision binding.
-///
-/// Wraps the proto `ChildSpec` data contract and adds Rust-only runtime fields.
-/// Use `spec.proto.role`, `spec.proto.restart`, etc. to access data fields directly.
+/// One supervised child: proto data plus the code that starts it. Read data fields through
+/// `spec.proto` (for example `spec.proto.restart`).
 #[derive(Clone)]
 pub struct ChildSpec {
-    /// Resolved canonical actor identity (derived from proto `actor_identity` + namespace + node).
+    /// Canonical id of the child, built from `proto.actor_identity` + namespace + node.
     pub actor_id: ActorId,
 
-    /// Proto data contract — all data fields live here.
+    /// The serializable part of the spec.
     pub proto: ProtoChildSpec,
 
-    /// Factory function to create/start the child (not serializable, Rust-only).
+    /// Starts the child; called again on every restart.
     pub start_fn: StartFn,
 }
 
-/// Convenience accessors that delegate to the embedded proto.
 impl ChildSpec {
     /// Role of this child: "worker" for leaf actors, "supervisor" for nested supervisors.
     pub fn role(&self) -> &str {
         &self.proto.role
     }
 
-    /// Restart policy from the proto spec.
+    /// Restart policy; an unknown value reads as `Permanent`.
     pub fn restart_policy(&self) -> ProtoRestartPolicy {
         ProtoRestartPolicy::try_from(self.proto.restart)
             .unwrap_or(ProtoRestartPolicy::RestartPolicyPermanent)
@@ -77,8 +69,9 @@ impl ChildSpec {
             .shutdown_timeout
             .as_ref()
             .map(|d| {
-                plexspaces_common::release_config::shutdown_limit(d)
-                    .map_err(|e| SupervisorError::ConfigError(format!("child {}: {e}", self.actor_id)))
+                plexspaces_common::release_config::shutdown_limit(d).map_err(|e| {
+                    SupervisorError::ConfigError(format!("child {}: {e}", self.actor_id))
+                })
             })
             .transpose()
     }
@@ -93,25 +86,25 @@ impl ChildSpec {
     }
 }
 
-/// How to start a child - async factory function
+/// Async function that starts a child; the supervisor calls it on the first start and each restart.
 pub type StartFn =
     Arc<dyn Fn() -> BoxFuture<'static, Result<StartedChild, ActorError>> + Send + Sync>;
 
-/// Result of starting a child
+/// What a `StartFn` produced.
 pub enum StartedChild {
-    /// Worker child (actor)
+    /// A plain actor.
     Worker {
         /// The actor instance that was started (boxed: far larger than the supervisor variant).
         actor: Box<ActorInstance>,
     },
-    /// Supervisor child (nested supervisor)
+    /// A nested supervisor.
     Supervisor {
         /// The supervisor that was started.
         supervisor: crate::Supervisor,
     },
 }
 
-/// Shutdown specification — Erlang semantics.
+/// How long a supervisor waits for a child to stop gracefully (Erlang `shutdown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownSpec {
     /// Abort the child immediately without waiting for graceful shutdown.
@@ -123,7 +116,7 @@ pub enum ShutdownSpec {
 }
 
 impl ChildSpec {
-    /// Create a worker `ChildSpec`.
+    /// A worker child with the `Permanent` restart policy.
     pub fn worker(child_actor_id: ActorId, start_fn: StartFn) -> Self {
         Self {
             actor_id: child_actor_id.clone(),
@@ -149,13 +142,15 @@ impl ChildSpec {
             let factory = sync_factory.clone();
             Box::pin(async move {
                 let actor = factory()?;
-                Ok(StartedChild::Worker { actor: Box::new(actor) })
+                Ok(StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         });
         Self::worker(child_actor_id, start_fn)
     }
 
-    /// Create a supervisor `ChildSpec` (nested supervisor).
+    /// A nested-supervisor child.
     pub fn supervisor(supervisor_actor_id: ActorId, start_fn: StartFn) -> Self {
         Self {
             actor_id: supervisor_actor_id.clone(),
@@ -173,13 +168,13 @@ impl ChildSpec {
         }
     }
 
-    /// Set restart policy.
+    /// Sets the restart policy.
     pub fn with_restart(mut self, policy: ProtoRestartPolicy) -> Self {
         self.proto.restart = policy as i32;
         self
     }
 
-    /// Set shutdown timeout.
+    /// Sets the shutdown timeout.
     pub fn with_shutdown(mut self, shutdown: ShutdownSpec) -> Self {
         self.proto.shutdown_timeout = match shutdown {
             ShutdownSpec::BrutalKill => Some(prost_types::Duration {
@@ -195,30 +190,33 @@ impl ChildSpec {
         self
     }
 
-    /// Add metadata entry.
+    /// Adds one metadata entry.
     pub fn with_metadata(mut self, key: String, value: String) -> Self {
         self.proto.metadata.insert(key, value);
         self
     }
 
-    /// Add a facet.
+    /// Adds a facet.
     pub fn with_facet(mut self, facet: plexspaces_proto::common::v1::Facet) -> Self {
         self.proto.facets.push(facet);
         self
     }
 
-    /// Add multiple facets.
+    /// Adds several facets.
     pub fn with_facets(mut self, facets: Vec<plexspaces_proto::common::v1::Facet>) -> Self {
         self.proto.facets.extend(facets);
         self
     }
 
-    /// Return the embedded proto (wire representation — no `start_fn`).
+    /// The serializable part (no `start_fn`).
     pub fn to_proto(&self) -> &ProtoChildSpec {
         &self.proto
     }
 
-    /// Construct from proto plus deployment context. Caller supplies `start_fn`.
+    /// Builds a spec from proto data; `namespace` and `node_id` complete the actor id.
+    ///
+    /// # Errors
+    /// `actor_identity` is missing or does not form a valid id.
     pub fn from_proto(
         proto: ProtoChildSpec,
         start_fn: StartFn,
@@ -239,7 +237,7 @@ impl ChildSpec {
 }
 
 impl ShutdownSpec {
-    /// Convert an `Option<Duration>` to a `ShutdownSpec`.
+    /// Converts an `Option<Duration>` to a `ShutdownSpec`.
     ///
     /// - `None` → `Infinity`
     /// - `Some(Duration::ZERO)` → `BrutalKill`
@@ -252,7 +250,7 @@ impl ShutdownSpec {
         }
     }
 
-    /// Convert back to `Option<Duration>` for use in timeout APIs.
+    /// Converts back to an `Option<Duration>`.
     pub fn to_duration(&self) -> Option<Duration> {
         match self {
             ShutdownSpec::BrutalKill => Some(Duration::ZERO),
@@ -284,7 +282,11 @@ mod tests {
             ProtoRestartPolicy::RestartPolicyPermanent
         );
         assert_eq!(spec.role(), "worker");
-        assert_eq!(spec.shutdown_timeout().unwrap(), None, "unset: the supervisor applies its maximum");
+        assert_eq!(
+            spec.shutdown_timeout().unwrap(),
+            None,
+            "unset: the supervisor applies its maximum"
+        );
     }
 
     #[tokio::test]
@@ -328,7 +330,10 @@ mod tests {
         assert_eq!(spec2.shutdown_timeout().unwrap(), None);
 
         let spec3 = spec2.with_shutdown(ShutdownSpec::Timeout(Duration::from_secs(10)));
-        assert_eq!(spec3.shutdown_timeout().unwrap(), Some(Duration::from_secs(10)));
+        assert_eq!(
+            spec3.shutdown_timeout().unwrap(),
+            Some(Duration::from_secs(10))
+        );
     }
 
     fn worker_declaring(timeout: prost_types::Duration) -> ChildSpec {
@@ -353,15 +358,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_huge_declared_timeout_is_clamped_and_zero_stays_a_brutal_kill() {
-        let max = Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
+        let max =
+            Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
         for seconds in [1 << 61, i64::MAX] {
-            let spec = worker_declaring(prost_types::Duration { seconds, nanos: 999_999_999 });
+            let spec = worker_declaring(prost_types::Duration {
+                seconds,
+                nanos: 999_999_999,
+            });
             assert_eq!(spec.shutdown_timeout().unwrap(), Some(max));
         }
-        let zero = worker_declaring(prost_types::Duration { seconds: 0, nanos: 0 });
+        let zero = worker_declaring(prost_types::Duration {
+            seconds: 0,
+            nanos: 0,
+        });
         assert_eq!(zero.shutdown_timeout().unwrap(), Some(Duration::ZERO));
-        let huge = ChildSpec::worker_sync(test_worker_actor_id(), Arc::new(|| Err(ActorError::InvalidState("t".into()))))
-            .with_shutdown(ShutdownSpec::Timeout(Duration::MAX));
+        let huge = ChildSpec::worker_sync(
+            test_worker_actor_id(),
+            Arc::new(|| Err(ActorError::InvalidState("t".into()))),
+        )
+        .with_shutdown(ShutdownSpec::Timeout(Duration::MAX));
         assert_eq!(huge.shutdown_timeout().unwrap(), Some(max));
     }
 
@@ -483,7 +498,10 @@ mod tests {
             ProtoRestartPolicy::RestartPolicyTransient
         );
         assert_eq!(spec.role(), "worker");
-        assert_eq!(spec.shutdown_timeout().unwrap(), Some(Duration::from_secs(10)));
+        assert_eq!(
+            spec.shutdown_timeout().unwrap(),
+            Some(Duration::from_secs(10))
+        );
         assert_eq!(
             spec.proto.metadata.get("start_module"),
             Some(&"my_module".to_string())

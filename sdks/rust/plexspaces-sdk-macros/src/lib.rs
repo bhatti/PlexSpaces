@@ -3,7 +3,7 @@
 //
 // Procedural macros for PlexSpaces Rust SDK – reduce boilerplate like Python's @actor / @handler.
 //
-// ## Annotations (mirroring Python SDK)
+// ## Annotations (same names as the Python and TypeScript decorators)
 //
 // | Rust                                  | Python                          | Generated                           |
 // |---------------------------------------|--------------------------------|-------------------------------------|
@@ -28,19 +28,12 @@
 // - Workflow: Durable workflow orchestration (run/signal/query)
 // - Custom: User-defined behavior type
 //
-// ## Facet Types (can be attached to any actor)
-// - timer: In-memory timers (lost on deactivation)
-// - reminder: Durable reminders (persisted, survives restarts)
-// - durability: Restate-inspired durable execution with journaling
-// - virtual_actor: Automatic activation/deactivation
-// - key_value: Key-value storage capability
-// - http_client: HTTP client capability
-// - lock: Distributed locking
-// - registry: Actor registry/discovery
-// - process_group: Process group coordination
-// - logging: Structured logging
-// - metrics: Metrics collection
-// - event_emitter: Pub/sub event emission
+// ## Facet names
+// `facets = [...]` only records names in `FACETS`; the spawn helpers decide what is attached:
+// `spawn` attaches `timer` and `virtual_actor`, `spawn_with_storage` also `durability` and
+// `reminder`. Any other name is ignored there. Build other facets yourself and use
+// `spawn_with_facets`. Names the node registry knows (for app-config.toml) include `keyvalue`,
+// `locks`, `registry`, `process_group`, `http_client`, `logging`, `metrics`, `event_emitter`.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -193,16 +186,8 @@ fn gen_facets_const(name: &syn::Ident, facets: &[String]) -> TokenStream2 {
 /// - Note: Use `#[plexspaces_handlers(custom)]` on impl block to generate `impl Actor`
 ///
 /// ## Facets
-/// Facets extend actor capabilities without changing behavior type:
-/// - `timer`: In-memory timers (lost on deactivation)
-/// - `reminder`: Durable reminders (persisted, survives restarts)
-/// - `durability`: Restate-inspired durable execution
-/// - `virtual_actor`: Automatic activation/deactivation
-/// - `key_value`: Key-value storage capability
-/// - `http_client`: HTTP client capability
-/// - `lock`: Distributed locking
-/// - `registry`: Actor registry/discovery
-/// - `process_group`: Process group coordination
+/// `facets` only declares names. `spawn` attaches `timer` and `virtual_actor`;
+/// `spawn_with_storage` also attaches `durability` and `reminder`; other names are ignored.
 #[proc_macro_attribute]
 pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);

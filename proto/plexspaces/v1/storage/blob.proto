@@ -16,27 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Blob Storage Service API
+// S3-compatible blob storage API: binary data lives in an object store (S3, embedded store,
+// GCP or Azure) and `BlobMetadata` lives in SQL so it can be queried. Blob paths follow
+// `/plexspaces/{tenant_id}/{namespace}/{blob_id}`.
 //
-// ## Purpose
-// Provides S3-compatible object storage for blobs (files, artifacts, etc.) with metadata
-// management. Supports multiple backends: S3, embedded object store, GCP Cloud Storage, Azure Blob Storage.
-//
-// ## Architecture Context
-// This service provides the infrastructure layer for storing large binary objects:
-// - **Blob Storage**: Actual binary data stored in S3-compatible backend
-// - **Metadata Storage**: BlobMetadata stored in SQL (SQLite/PostgreSQL) for querying
-// - **Multi-tenancy**: Isolation via the verified caller's tenant and namespace
-// - **Path Structure**: /plexspaces/{tenant_id}/{namespace}/{blob_id}
-//
-// ## Design Decisions
-// - **Separate metadata from blob**: Metadata in SQL for querying, blob in object store
-// - **Name-addressed replacement**: Uploading an existing name replaces that blob; identical
-//   bytes under the same name only refresh the metadata
-// - **Tenant/Namespace isolation**: Every operation is scoped to the exact tenant and namespace
-//   of the verified caller identity (an empty namespace is a valid scope); requests never carry
-//   a tenant or namespace
-// - **Presigned URLs**: For direct client-to-storage uploads/downloads
+// Design notes:
+// - Every operation is scoped to the exact tenant and namespace of the verified caller (an
+//   empty namespace is a valid scope); requests never carry a tenant or namespace.
+// - Uploading an existing name replaces that blob; identical bytes under the same name only
+//   refresh the metadata.
+// - Presigned URLs let clients upload and download directly against the object store.
 
 syntax = "proto3";
 
@@ -154,15 +143,8 @@ message BlobMetadata {
   google.protobuf.Timestamp updated_at = 15 [(google.api.field_behavior) = OUTPUT_ONLY];
 }
 
-// Blob storage configuration
-//
-// ## Purpose
-// Configuration for S3-compatible blob storage backend (S3, embedded, GCP, Azure).
-// Used for storing large binary objects with metadata management.
-//
-// ## Usage
-// This config is typically included in RuntimeConfig for node-level configuration,
-// but can also be used standalone for service-specific configuration.
+// Blob backend configuration (S3, embedded, GCP, Azure). Normally part of RuntimeConfig;
+// can also be used standalone.
 message BlobConfig {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {

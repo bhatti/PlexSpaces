@@ -65,15 +65,27 @@ mod tests {
                 Verdict::Reject
             );
             assert_eq!(
-                verdict(&BackpressureStrategy::BackpressureStrategyUnspecified, depth, 2),
+                verdict(
+                    &BackpressureStrategy::BackpressureStrategyUnspecified,
+                    depth,
+                    2
+                ),
                 Verdict::Reject
             );
             assert_eq!(
-                verdict(&BackpressureStrategy::BackpressureStrategyDropOldest, depth, 2),
+                verdict(
+                    &BackpressureStrategy::BackpressureStrategyDropOldest,
+                    depth,
+                    2
+                ),
                 Verdict::EvictOldest
             );
             assert_eq!(
-                verdict(&BackpressureStrategy::BackpressureStrategyDropNewest, depth, 2),
+                verdict(
+                    &BackpressureStrategy::BackpressureStrategyDropNewest,
+                    depth,
+                    2
+                ),
                 Verdict::DropIncoming
             );
         }

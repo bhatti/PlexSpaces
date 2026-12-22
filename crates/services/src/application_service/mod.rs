@@ -16,23 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Application Service gRPC implementation
+//! Deploy, undeploy and inspect applications on this node. An application (supervisors, actors
+//! and config, or a WASM module) is the unit of deployment, not a single actor.
 //!
-//! ## Purpose
-//! gRPC service for deploying, undeploying, and managing applications on a node.
-//! Enables AWS Lambda-like deployment model where applications (not individual actors)
-//! are the unit of deployment.
-//!
-//! ## Design Philosophy
-//! - Application as unit: Deploy entire applications (supervisors + actors + config)
-//! - Multi-tenant: Multiple applications per node
-//! - Graceful shutdown: Undeploy performs graceful shutdown
-//! - WASM support: Applications can be deployed as WASM modules
-//! - Release config support: Can pass release-level configuration
-//!
-//! ## Architecture
-//! Uses ServiceLocator for dependency injection instead of direct Node references.
-//! This enables clean separation and avoids circular dependencies.
+//! Reaches the node only through the `ServiceLocator`, never a `Node` reference, to avoid a
+//! crate cycle. Tenant resolution and the seed-node allowlist live in `context` and `deploy`.
 //!
 //! ## Layout
 //! `service` holds the [`ApplicationServiceImpl`] state, the gRPC trait routing and the thin

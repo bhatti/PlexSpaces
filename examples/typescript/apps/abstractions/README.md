@@ -29,3 +29,7 @@ cd <repo>/examples/typescript/apps/abstractions
 `test.sh` refuses to run against a node that was not started by the current repo's
 `./scripts/server.sh` flow. That prevents stale-node failures where the TypeScript guest was
 rebuilt but the Rust backend reactivation logic was still coming from an older process.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md) · [Durability](../../../../docs/durability.md)

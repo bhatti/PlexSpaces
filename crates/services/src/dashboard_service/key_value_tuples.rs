@@ -116,20 +116,23 @@ impl DashboardServiceImpl {
                 plexspaces_actor::grpc_connection_manager::ServiceType::ServiceNameKeyValueService,
             )
             .await?;
-        let mut client =
-            plexspaces_actor::grpc_client!(plexspaces_proto::keyvalue::v1::key_value_service_client::KeyValueServiceClient, channel);
+        let mut client = plexspaces_actor::grpc_client!(
+            plexspaces_proto::keyvalue::v1::key_value_service_client::KeyValueServiceClient,
+            channel
+        );
         let list_req = plexspaces_proto::keyvalue::v1::ListRequest {
             request_id: ulid::Ulid::new().to_string(),
             prefix: req.prefix,
         };
         let mut remote_req = tonic::Request::new(list_req);
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
-        let resp = self.peer_call(
-            "Remote key/value list",
-            &req.node_id,
-            client.list(remote_req),
-        )
-        .await?;
+        let resp = self
+            .peer_call(
+                "Remote key/value list",
+                &req.node_id,
+                client.list(remote_req),
+            )
+            .await?;
         let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let keys = resp.into_inner().keys;
         let total_size = keys.len();
@@ -239,8 +242,10 @@ impl DashboardServiceImpl {
                 plexspaces_actor::grpc_connection_manager::ServiceType::ServiceNameTuplespaceService,
             )
             .await?;
-        let mut client =
-            plexspaces_actor::grpc_client!(plexspaces_proto::tuplespace::v1::tuple_space_service_client::TupleSpaceServiceClient, channel);
+        let mut client = plexspaces_actor::grpc_client!(
+            plexspaces_proto::tuplespace::v1::tuple_space_service_client::TupleSpaceServiceClient,
+            channel
+        );
         let count_req = plexspaces_proto::tuplespace::v1::CountRequest {
             template: None,
             ..Default::default()
@@ -249,13 +254,10 @@ impl DashboardServiceImpl {
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
         // A failed count is an error, not a space with no tuples: a count of 0 would read as
         // "empty" on the page.
-        let count = self.peer_call(
-            "Remote tuple count",
-            &req.node_id,
-            client.count(remote_req),
-        )
-        .await
-        .map(|r| r.into_inner().count)?;
+        let count = self
+            .peer_call("Remote tuple count", &req.node_id, client.count(remote_req))
+            .await
+            .map(|r| r.into_inner().count)?;
         Ok(Response::new(GetTupleSpacesResponse {
             request_id: req.request_id.clone(),
             spaces: vec![TupleSpaceSummary {

@@ -18,7 +18,6 @@
 
 //! Application implementation from proto ApplicationSpec
 //!
-//! ## Purpose
 //! Production-quality Application implementation that wraps ApplicationSpec proto.
 //! Supports both native Rust applications and provides foundation for WASM applications.
 //!
@@ -29,10 +28,10 @@
 //! - Tracks spawned actors for graceful shutdown
 //! - Provides health checks and metrics
 
+use crate::lifecycle_report::{LifecycleReport, PhaseOutcome};
 use crate::tree_assembly::{TreeAssembly, WorkerSpecs};
 use crate::{Application, ApplicationError, ApplicationNode, ApplicationState};
 use async_trait::async_trait;
-use crate::lifecycle_report::{LifecycleReport, PhaseOutcome};
 use plexspaces_actor::{ActorId, Supervisor};
 use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::supervision::v1::{ChildSpec, SupervisorSpec};
@@ -43,7 +42,6 @@ use tracing::{debug, error, info, warn};
 
 /// Production-quality application implementation from ApplicationSpec
 ///
-/// ## Purpose
 /// Wraps ApplicationSpec proto to provide a complete Application trait implementation.
 /// Supports spawning supervisor trees and actors, graceful shutdown, and health checks.
 ///
@@ -122,21 +120,33 @@ impl SpecApplication {
     /// The tenant the application's actors belong to: the registering tenant once bound, else
     /// the one the spec names (empty for an unregistered application with no tenant in its spec).
     pub fn tenant_id(&self) -> &str {
-        self.tenant.get().map_or(self.spec.tenant_id.as_str(), String::as_str)
+        self.tenant
+            .get()
+            .map_or(self.spec.tenant_id.as_str(), String::as_str)
     }
 
     /// Takes the supervisor-tree outcomes recorded since the last call.
     pub fn take_lifecycle_report(&self) -> LifecycleReport {
-        std::mem::take(&mut *self.lifecycle_report.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .lifecycle_report
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     fn record_tree_shutdown(&self, outcome: PhaseOutcome) {
-        self.lifecycle_report.lock().unwrap_or_else(|e| e.into_inner()).tree_shutdown =
-            Some(outcome);
+        self.lifecycle_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tree_shutdown = Some(outcome);
     }
 
     fn record_tree_init(&self, outcome: PhaseOutcome) {
-        self.lifecycle_report.lock().unwrap_or_else(|e| e.into_inner()).tree_init = Some(outcome);
+        self.lifecycle_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tree_init = Some(outcome);
     }
 
     /// Get application specification
@@ -146,12 +156,8 @@ impl SpecApplication {
 
     /// Get environment variables from application spec
     ///
-    /// ## Purpose
     /// Returns the environment variables defined in the ApplicationSpec.
     /// Applications can use these during start() to configure themselves.
-    ///
-    /// ## Returns
-    /// Reference to the environment variables map
     pub fn env(&self) -> &std::collections::HashMap<String, String> {
         &self.spec.env
     }
@@ -224,8 +230,13 @@ impl SpecApplication {
         .await?;
 
         let mut actor_ids = Vec::new();
-        let outcome = assembly.add_children(&root, supervisor_spec, &mut actor_ids).await;
-        self.spawned_actor_ids.write().await.extend(actor_ids.iter().cloned());
+        let outcome = assembly
+            .add_children(&root, supervisor_spec, &mut actor_ids)
+            .await;
+        self.spawned_actor_ids
+            .write()
+            .await
+            .extend(actor_ids.iter().cloned());
         outcome?;
 
         info!(
@@ -297,12 +308,12 @@ impl TreeBuild {
             namespace: app.spec.name.clone(),
             node_id: node_id.to_string(),
             factory: Arc::new(plexspaces_actor::actor_factory_impl::ActorFactoryImpl::new(
-                service_locator, None,
+                service_locator,
+                None,
             )),
             scope,
         }
     }
-
 }
 
 impl WorkerSpecs for TreeBuild {
@@ -321,22 +332,27 @@ impl WorkerSpecs for TreeBuild {
             self.scope.tenant_id(),
         );
         let (namespace, node_id) = (&self.namespace, &self.node_id);
-        let expected_id = ActorId::from_actor_identity(identity, namespace, node_id)
-            .map_err(|e| ApplicationError::ConfigError(format!("child '{}': {e}", identity.name)))?;
+        let expected_id =
+            ActorId::from_actor_identity(identity, namespace, node_id).map_err(|e| {
+                ApplicationError::ConfigError(format!("child '{}': {e}", identity.name))
+            })?;
         // Shared, not copied, on every (re)start: the spec carries the child's args bytes.
         let (build, spawn_spec) = (Arc::new(self.clone()), Arc::new(spawn_spec));
         let start_fn: plexspaces_actor::StartFn = Arc::new(move || {
-            let (build, spawn_spec, expected_id) =
-                (Arc::clone(&build), Arc::clone(&spawn_spec), expected_id.clone());
+            let (build, spawn_spec, expected_id) = (
+                Arc::clone(&build),
+                Arc::clone(&spawn_spec),
+                expected_id.clone(),
+            );
             Box::pin(async move {
                 let actor = build.build_worker(&spawn_spec, &expected_id).await?;
-                Ok(plexspaces_actor::StartedChild::Worker { actor: Box::new(actor) })
+                Ok(plexspaces_actor::StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         });
         plexspaces_actor::ChildSpec::from_proto(child.clone(), start_fn, namespace, node_id)
-            .map_err(|e| {
-                ApplicationError::ConfigError(format!("child '{}': {e}", identity.name))
-            })
+            .map_err(|e| ApplicationError::ConfigError(format!("child '{}': {e}", identity.name)))
     }
 }
 
@@ -422,13 +438,9 @@ impl SpecApplication {
         stopped
     }
 
-
     /// Stops every spawned actor, newest first, each bounded by `deadline`. Returns the failures
     /// (one text per actor that errored or was not stopped in time).
-    async fn stop_spawned_actors(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Vec<String> {
+    async fn stop_spawned_actors(&self, deadline: tokio::time::Instant) -> Vec<String> {
         // Get node reference
         let node = {
             let node_ref = self.node.read().await;
@@ -452,7 +464,9 @@ impl SpecApplication {
             return vec!["ServiceLocator not available from node".to_string()];
         };
 
-        let errors = self.stop_actors_newest_first(&service_locator, &actor_ids, deadline).await;
+        let errors = self
+            .stop_actors_newest_first(&service_locator, &actor_ids, deadline)
+            .await;
 
         if !errors.is_empty() {
             warn!(
@@ -481,10 +495,8 @@ impl SpecApplication {
 
         // tenant-source: the application's own tenant and name (an application id is a
         // namespace); the application stops its own actors, no caller is involved.
-        let ctx = RequestContext::new_without_auth(
-            self.tenant_id().to_string(),
-            self.spec.name.clone(),
-        );
+        let ctx =
+            RequestContext::new_without_auth(self.tenant_id().to_string(), self.spec.name.clone());
 
         let mut errors = Vec::new();
         let mut late = Vec::new();
@@ -496,7 +508,10 @@ impl SpecApplication {
                     continue;
                 }
             };
-            match self.stop_one_actor(actor_factory.as_ref(), &ctx, &actor_id, deadline).await {
+            match self
+                .stop_one_actor(actor_factory.as_ref(), &ctx, &actor_id, deadline)
+                .await
+            {
                 ActorStop::Stopped => {}
                 ActorStop::Failed(text) => errors.push(text),
                 ActorStop::Late => late.push(actor_id),
@@ -512,7 +527,9 @@ impl SpecApplication {
                 "Actors were not stopped by the deadline"
             );
             let count = late.len();
-            errors.push(format!("{count} actors not stopped by the deadline, first {first}"));
+            errors.push(format!(
+                "{count} actors not stopped by the deadline, first {first}"
+            ));
         }
         errors
     }
@@ -531,9 +548,7 @@ impl SpecApplication {
             Ok(Ok(())) => ActorStop::Stopped,
             // The supervision tree stops its children first; this loop is the backstop for the
             // ones it left, so an actor that is already gone is a success.
-            Ok(Err(e)) if crate::child_spec_util::is_actor_not_found(&e) => {
-                ActorStop::Stopped
-            }
+            Ok(Err(e)) if crate::child_spec_util::is_actor_not_found(&e) => ActorStop::Stopped,
             Ok(Err(e)) => {
                 error!(
                     application = %self.spec.name,
@@ -565,7 +580,11 @@ impl SpecApplication {
 
         // Shape first and without recursion: the per-child validation below recurses.
         let limits = crate::child_spec_util::TreeLimits::from_config(
-            service_locator.get_node_config().await.and_then(|c| c.supervision_limits).as_ref(),
+            service_locator
+                .get_node_config()
+                .await
+                .and_then(|c| c.supervision_limits)
+                .as_ref(),
         );
         crate::child_spec_util::validate_tree_shape(&self.spec.name, supervisor_spec, &limits)?;
         Self::validate_supervisor_spec_static(&self.spec.name, supervisor_spec)?;
@@ -693,7 +712,9 @@ impl Application for SpecApplication {
         })?;
 
         // Initialize supervisor tree if specified — validates spec then spawns actors
-        let actor_count = self.validate_and_start_supervisor_tree(&node, &service_locator).await?;
+        let actor_count = self
+            .validate_and_start_supervisor_tree(&node, &service_locator)
+            .await?;
 
         // Actor counts are automatically tracked by ActorRegistry when actors are spawned
 
@@ -773,7 +794,11 @@ impl Application for SpecApplication {
         }
     }
 
-    async fn bind_registration(&self, tenant_id: &str, _name: &str) -> Result<(), ApplicationError> {
+    async fn bind_registration(
+        &self,
+        tenant_id: &str,
+        _name: &str,
+    ) -> Result<(), ApplicationError> {
         // Stamps the verified tenant into a spec that names none and refuses a spec that names
         // another tenant (see `SpecApplication::bind_tenant`).
         self.bind_tenant(tenant_id)
@@ -787,12 +812,8 @@ impl Application for SpecApplication {
 impl SpecApplication {
     /// Validate SupervisorSpec and ChildSpecs (Production-grade validation)
     ///
-    /// ## Purpose
     /// Validates ApplicationSpec/ChildSpec before creating supervisor hierarchy.
     /// Ensures all required fields are present and valid.
-    ///
-    /// ## Returns
-    /// `Ok(())` if valid, `Err(ApplicationError)` if invalid
     fn validate_supervisor_spec_static(
         app_name: &str,
         supervisor_spec: &SupervisorSpec,
@@ -1077,7 +1098,10 @@ mod tests {
             ..create_test_spec_no_supervisor()
         };
 
-        assert_eq!(SpecApplication::new(spec).settings().dependencies, ["db", "cache"]);
+        assert_eq!(
+            SpecApplication::new(spec).settings().dependencies,
+            ["db", "cache"]
+        );
         let no_supervisor = SpecApplication::new(create_test_spec_no_supervisor());
         assert!(no_supervisor.settings().dependencies.is_empty());
     }
@@ -1085,12 +1109,18 @@ mod tests {
     #[test]
     fn the_start_timeout_of_the_spec_is_the_start_timeout_of_the_application() {
         let spec = ApplicationSpec {
-            start_timeout: Some(ProtoDuration { seconds: 90, nanos: 0 }),
+            start_timeout: Some(ProtoDuration {
+                seconds: 90,
+                nanos: 0,
+            }),
             ..create_test_spec_no_supervisor()
         };
 
         assert_eq!(
-            SpecApplication::new(spec).settings().start_timeout.map(|d| d.seconds),
+            SpecApplication::new(spec)
+                .settings()
+                .start_timeout
+                .map(|d| d.seconds),
             Some(90)
         );
         let no_supervisor = SpecApplication::new(create_test_spec_no_supervisor());
@@ -1164,7 +1194,10 @@ mod tests {
         inner.supervisor = Some(SupervisorSpec {
             strategy: SupervisionStrategy::SupervisionStrategyOneForOne as i32,
             max_restarts: 3,
-            max_restart_window: Some(ProtoDuration { seconds: 5, nanos: 0 }),
+            max_restart_window: Some(ProtoDuration {
+                seconds: 5,
+                nanos: 0,
+            }),
             children: vec![child("fast", "worker"), child("stuck", "worker")],
             ..Default::default()
         });
@@ -1240,8 +1273,14 @@ mod tests {
         app.stop(std::time::Duration::from_secs(5)).await.unwrap();
 
         assert!(app.spawned_actor_ids.read().await.is_empty());
-        let again = app.stop(std::time::Duration::from_secs(5)).await.unwrap_err();
-        assert!(matches!(again, ApplicationError::InvalidState { .. }), "{again}");
+        let again = app
+            .stop(std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(again, ApplicationError::InvalidState { .. }),
+            "{again}"
+        );
     }
 
     /// A child refused by the tenant's actor cap fails the start with the typed refusal, so a
@@ -1257,12 +1296,13 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(ApplicationError::ActorLimitReached("the actor limit of the tenant is reached"))
+                Err(ApplicationError::ActorLimitReached(
+                    "the actor limit of the tenant is reached"
+                ))
             ),
             "{result:?}"
         );
     }
-
 
     /// Test: Start already running application fails
     #[tokio::test]
@@ -1304,7 +1344,10 @@ mod tests {
         use plexspaces_actor::RequestContextExt;
         let mut spec = create_test_spec_with_supervisor();
         for child in &mut spec.supervisor.as_mut().unwrap().children {
-            child.shutdown_timeout = Some(ProtoDuration { seconds: 600, nanos: 0 });
+            child.shutdown_timeout = Some(ProtoDuration {
+                seconds: 600,
+                nanos: 0,
+            });
         }
         let mut app = SpecApplication::new(spec);
         let node = Arc::new(MockNode::new("test-node").await);
@@ -1320,8 +1363,10 @@ mod tests {
                 .register_simple(&scope, "test-app", class.to_string(), move || {
                     let entered = entered.clone();
                     async move {
-                        Ok(Box::new(plexspaces_actor::HangsOnTerminate::reporting(entered))
-                            as Box<dyn plexspaces_actor::Actor>)
+                        Ok(
+                            Box::new(plexspaces_actor::HangsOnTerminate::reporting(entered))
+                                as Box<dyn plexspaces_actor::Actor>,
+                        )
                     }
                 })
                 .await
@@ -1341,14 +1386,20 @@ mod tests {
         // The tree force-stops what outlives the limit, so the stop ends at it with nothing left.
         assert!(matches!(&stopped, Ok(Ok(()))), "{stopped:?}");
         let registry = node_registry.actor_registry().await.unwrap();
-        assert!(registry.live_actor_entries().await.is_empty(), "a hung child was left running");
+        assert!(
+            registry.live_actor_entries().await.is_empty(),
+            "a hung child was left running"
+        );
         // Both children really hung in their cleanup, so the limit is what ended the stop.
         for _ in 0..2 {
             let entered =
                 tokio::time::timeout(std::time::Duration::from_secs(30), entered_rx.recv()).await;
             assert!(matches!(entered, Ok(Some(()))), "{entered:?}");
         }
-        assert_eq!(app.health_check().await, HealthStatus::HealthStatusUnhealthy);
+        assert_eq!(
+            app.health_check().await,
+            HealthStatus::HealthStatusUnhealthy
+        );
     }
 
     /// Test: Stop non-running application fails
@@ -1426,7 +1477,10 @@ mod tests {
             panic!("expected ConfigError, got {result:?}");
         };
         assert!(msg.contains("more than 1 children"), "{msg}");
-        assert!(app.spawned_actor_ids.read().await.is_empty(), "nothing started");
+        assert!(
+            app.spawned_actor_ids.read().await.is_empty(),
+            "nothing started"
+        );
     }
 
     #[tokio::test]
@@ -1445,7 +1499,10 @@ mod tests {
                 supervisor: Some(SupervisorSpec {
                     strategy: SupervisionStrategy::SupervisionStrategyOneForOne as i32,
                     max_restarts: 3,
-                    max_restart_window: Some(ProtoDuration { seconds: 5, nanos: 0 }),
+                    max_restart_window: Some(ProtoDuration {
+                        seconds: 5,
+                        nanos: 0,
+                    }),
                     children,
                     ..Default::default()
                 }),
@@ -1463,18 +1520,20 @@ mod tests {
             panic!("expected ConfigError, got {result:?}");
         };
         assert!(msg.contains("nests supervisors deeper than 1"), "{msg}");
-        assert!(app.spawned_actor_ids.read().await.is_empty(), "nothing started");
+        assert!(
+            app.spawned_actor_ids.read().await.is_empty(),
+            "nothing started"
+        );
     }
 
     #[tokio::test]
     async fn a_facet_type_the_node_does_not_provide_fails_the_deploy_before_any_child_starts() {
         let mut spec = create_test_spec_with_supervisor();
-        spec.supervisor.as_mut().unwrap().children[1].facets = vec![
-            plexspaces_proto::common::v1::Facet {
+        spec.supervisor.as_mut().unwrap().children[1].facets =
+            vec![plexspaces_proto::common::v1::Facet {
                 r#type: "no_such_facet".to_string(),
                 ..Default::default()
-            },
-        ];
+            }];
         let mut app = SpecApplication::new(spec);
         let node = Arc::new(MockNode::new("test-node").await);
         register_mock_classes(&node, "test-app", &["worker1", "worker2"]).await;
@@ -1484,8 +1543,14 @@ mod tests {
         let Err(ApplicationError::ConfigError(msg)) = result else {
             panic!("expected ConfigError, got {result:?}");
         };
-        assert!(msg.contains("'worker2' declares facet 'no_such_facet'"), "{msg}");
-        assert!(app.spawned_actor_ids.read().await.is_empty(), "worker1 was never started");
+        assert!(
+            msg.contains("'worker2' declares facet 'no_such_facet'"),
+            "{msg}"
+        );
+        assert!(
+            app.spawned_actor_ids.read().await.is_empty(),
+            "worker1 was never started"
+        );
     }
 
     /// A started two-worker application whose node now stops actors through `factory`.
@@ -1516,17 +1581,25 @@ mod tests {
 
     #[tokio::test]
     async fn stop_names_every_child_that_refused_and_still_ends_the_application() {
-        let factory = Arc::new(crate::test_stop_factory::RecordingStopFactory::refusing("boom"));
+        let factory = Arc::new(crate::test_stop_factory::RecordingStopFactory::refusing(
+            "boom",
+        ));
         let mut app = started_with_factory(factory.clone()).await;
 
-        let failed = app.stop(std::time::Duration::from_secs(5)).await.unwrap_err();
+        let failed = app
+            .stop(std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
 
         let ApplicationError::ShutdownFailed(text) = failed else {
             panic!("expected ShutdownFailed, got {failed:?}");
         };
         assert!(text.contains("left actors running"), "{text}");
         assert_eq!(text.matches(": boom").count(), 2, "{text}");
-        assert_eq!(app.health_check().await, HealthStatus::HealthStatusUnhealthy);
+        assert_eq!(
+            app.health_check().await,
+            HealthStatus::HealthStatusUnhealthy
+        );
         assert!(app.spawned_actor_ids.read().await.is_empty());
     }
 
@@ -1537,13 +1610,23 @@ mod tests {
         // Paused only after setup: the node's SQLite registry needs real time to start.
         tokio::time::pause();
 
-        let failed = app.stop(std::time::Duration::from_secs(5)).await.unwrap_err();
+        let failed = app
+            .stop(std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
 
         let ApplicationError::ShutdownFailed(text) = failed else {
             panic!("expected ShutdownFailed, got {failed:?}");
         };
-        assert_eq!(text.matches("not stopped by the deadline").count(), 1, "{text}");
-        assert!(text.contains("2 actors not stopped by the deadline"), "{text}");
+        assert_eq!(
+            text.matches("not stopped by the deadline").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("2 actors not stopped by the deadline"),
+            "{text}"
+        );
         assert_eq!(factory.stopped().len(), 2);
     }
 
@@ -1556,7 +1639,10 @@ mod tests {
         let make = |name: &str| {
             Supervisor::new(
                 ActorId::new(name, "supervisor", "test-app", "test-node").unwrap(),
-                SupervisionStrategy::OneForOne { max_restarts: 1, within_seconds: 60 },
+                SupervisionStrategy::OneForOne {
+                    max_restarts: 1,
+                    within_seconds: 60,
+                },
                 registry.clone(),
                 Arc::new(plexspaces_facet::FacetRegistry::new()),
             )
@@ -1584,14 +1670,23 @@ mod tests {
         let good = app.spawned_actor_ids.read().await[0].clone();
         *app.spawned_actor_ids.write().await = vec![good.clone(), "not-canonical".to_string()];
 
-        let failed = app.stop(std::time::Duration::from_secs(5)).await.unwrap_err();
+        let failed = app
+            .stop(std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
 
         let ApplicationError::ShutdownFailed(text) = failed else {
             panic!("expected ShutdownFailed, got {failed:?}");
         };
-        assert!(text.contains("not-canonical: invalid canonical actor ID"), "{text}");
+        assert!(
+            text.contains("not-canonical: invalid canonical actor ID"),
+            "{text}"
+        );
         assert_eq!(factory.stopped(), [good]);
-        assert_eq!(app.health_check().await, HealthStatus::HealthStatusUnhealthy);
+        assert_eq!(
+            app.health_check().await,
+            HealthStatus::HealthStatusUnhealthy
+        );
         assert!(app.spawned_actor_ids.read().await.is_empty());
     }
 
@@ -1600,7 +1695,10 @@ mod tests {
         let mut app = SpecApplication::new(create_test_spec_with_supervisor());
         *app.spawned_actor_ids.write().await = vec!["left-behind".to_string()];
 
-        let failed = app.stop(std::time::Duration::from_secs(5)).await.unwrap_err();
+        let failed = app
+            .stop(std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&failed, ApplicationError::ShutdownFailed(text)
@@ -1643,12 +1741,24 @@ mod tests {
             .read()
             .await
             .iter()
-            .map(|id| plexspaces_actor::ActorId::from_canonical(id).unwrap().name().to_string())
+            .map(|id| {
+                plexspaces_actor::ActorId::from_canonical(id)
+                    .unwrap()
+                    .name()
+                    .to_string()
+            })
             .collect();
         assert_eq!(names, ["worker1", "worker2"]);
-        let root = app.root_supervisor.get().expect("a started tree has a root");
+        let root = app
+            .root_supervisor
+            .get()
+            .expect("a started tree has a root");
         let count = root.count_children().await;
-        assert_eq!((count.actors, count.supervisors), (0, 1), "the workers hang under \"sub\"");
+        assert_eq!(
+            (count.actors, count.supervisors),
+            (0, 1),
+            "the workers hang under \"sub\""
+        );
     }
 
     #[tokio::test]
@@ -1659,15 +1769,21 @@ mod tests {
 
         app.start(node).await.unwrap();
 
-        let root = app.root_supervisor.get().expect("a started tree has a root");
+        let root = app
+            .root_supervisor
+            .get()
+            .expect("a started tree has a root");
         assert_eq!(root.count_children().await.actors, 2);
-        assert!(app.take_lifecycle_report().tree_init.is_some_and(|o| o.error_type.is_none()));
+        assert!(app
+            .take_lifecycle_report()
+            .tree_init
+            .is_some_and(|o| o.error_type.is_none()));
     }
 
     #[tokio::test]
     async fn a_failed_child_is_restarted_from_the_class_by_the_root_supervisor() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use plexspaces_actor::RequestContextExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let mut app = SpecApplication::new(create_test_spec_with_supervisor());
         let node = Arc::new(MockNode::new("test-node").await);
         let built = Arc::new(AtomicUsize::new(0));
@@ -1691,15 +1807,20 @@ mod tests {
         }
         app.start(node).await.unwrap();
         assert_eq!(built.load(Ordering::SeqCst), 2);
-        let failing = plexspaces_actor::ActorId::from_canonical(
-            &app.spawned_actor_ids.read().await[0],
-        )
-        .unwrap();
+        let failing =
+            plexspaces_actor::ActorId::from_canonical(&app.spawned_actor_ids.read().await[0])
+                .unwrap();
         let root = app.root_supervisor.get().unwrap();
 
-        root.handle_failure(&failing, "boom".to_string(), None).await.unwrap();
+        root.handle_failure(&failing, "boom".to_string(), None)
+            .await
+            .unwrap();
 
-        assert_eq!(built.load(Ordering::SeqCst), 3, "only the failed child is rebuilt");
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            3,
+            "only the failed child is rebuilt"
+        );
         assert_eq!(root.stats().await.successful_restarts, 1);
     }
 
@@ -1710,7 +1831,10 @@ mod tests {
         register_mock_classes(&node, "test-app", &["worker1", "worker2"]).await;
         app.start(node.clone()).await.unwrap();
         app.stop(std::time::Duration::from_secs(5)).await.unwrap();
-        assert!(app.root_supervisor.get().is_none(), "a stopped tree is dropped");
+        assert!(
+            app.root_supervisor.get().is_none(),
+            "a stopped tree is dropped"
+        );
 
         app.start(node).await.unwrap();
 
@@ -1730,7 +1854,10 @@ mod tests {
 
         let report = app.take_lifecycle_report();
         let shutdown = report.tree_shutdown.as_ref();
-        assert!(shutdown.is_some_and(|o| o.error_type.is_none()), "{report:?}");
+        assert!(
+            shutdown.is_some_and(|o| o.error_type.is_none()),
+            "{report:?}"
+        );
     }
 
     /// The test spec whose first child declares an eager virtual-actor facet.
@@ -1774,7 +1901,9 @@ mod tests {
         };
 
         assert_eq!(facets_of(root.clone(), id.clone()).await, ["virtual_actor"]);
-        root.handle_failure(&id, "boom".to_string(), None).await.unwrap();
+        root.handle_failure(&id, "boom".to_string(), None)
+            .await
+            .unwrap();
 
         assert_eq!(facets_of(root, id).await, ["virtual_actor"]);
     }
@@ -1812,8 +1941,16 @@ mod tests {
             "test-tenant".to_string(),
             "test-app".to_string(),
         );
-        assert!(manager.is_virtual_actor_type(&scope, "test-app", "worker1").await);
-        assert!(!manager.is_virtual_actor_type(&scope, "test-app", "worker2").await);
+        assert!(
+            manager
+                .is_virtual_actor_type(&scope, "test-app", "worker1")
+                .await
+        );
+        assert!(
+            !manager
+                .is_virtual_actor_type(&scope, "test-app", "worker2")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1853,13 +1990,21 @@ mod tests {
             .unwrap();
         let root = app.root_supervisor.get().unwrap();
 
-        root.handle_failure(&id, "first".to_string(), None).await.unwrap();
+        root.handle_failure(&id, "first".to_string(), None)
+            .await
+            .unwrap();
         let spent = root.handle_failure(&id, "second".to_string(), None).await;
         assert!(
-            matches!(spent, Err(plexspaces_actor::SupervisorError::MaxRestartsExceeded)),
+            matches!(
+                spent,
+                Err(plexspaces_actor::SupervisorError::MaxRestartsExceeded)
+            ),
             "the budget of one restart is spent: {spent:?}"
         );
-        assert_eq!(app.health_check().await, HealthStatus::HealthStatusUnhealthy);
+        assert_eq!(
+            app.health_check().await,
+            HealthStatus::HealthStatusUnhealthy
+        );
     }
 
     #[tokio::test]
@@ -1876,7 +2021,10 @@ mod tests {
 
         let refused = build.build_worker(&spawn_spec, &other).await;
 
-        assert!(matches!(refused, Err(plexspaces_actor::ActorError::InvalidState(_))));
+        assert!(matches!(
+            refused,
+            Err(plexspaces_actor::ActorError::InvalidState(_))
+        ));
     }
 
     #[tokio::test]
@@ -1922,7 +2070,10 @@ mod tests {
         app.stop(std::time::Duration::from_secs(5)).await.unwrap();
 
         let registry = locator.actor_registry().await.unwrap();
-        assert!(registry.live_actor_entries().await.is_empty(), "worker1 was left running");
+        assert!(
+            registry.live_actor_entries().await.is_empty(),
+            "worker1 was left running"
+        );
     }
 
     #[tokio::test]
@@ -1934,13 +2085,14 @@ mod tests {
         let node = Arc::new(MockNode::new("test-node").await);
         register_mock_classes(&node, "test-app", &["worker1", "worker2"]).await;
         app.start(node).await.unwrap();
-        let failing = plexspaces_actor::ActorId::from_canonical(
-            &app.spawned_actor_ids.read().await[0],
-        )
-        .unwrap();
+        let failing =
+            plexspaces_actor::ActorId::from_canonical(&app.spawned_actor_ids.read().await[0])
+                .unwrap();
         let root = app.root_supervisor.get().unwrap();
 
-        root.handle_failure(&failing, "boom".to_string(), None).await.unwrap();
+        root.handle_failure(&failing, "boom".to_string(), None)
+            .await
+            .unwrap();
 
         // One-for-all restarts the sibling too (one-for-one restarts only the failed child).
         let children = root.which_children().await;

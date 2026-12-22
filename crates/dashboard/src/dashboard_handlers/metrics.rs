@@ -30,8 +30,7 @@ use std::collections::HashMap;
 
 use plexspaces_actor::local_prometheus_recorder_chart_summary;
 use plexspaces_proto::dashboard::v1::{
-    dashboard_service_server::DashboardService, GetDashboardMetricsRequest,
-    GetMetricsTableRequest,
+    dashboard_service_server::DashboardService, GetDashboardMetricsRequest, GetMetricsTableRequest,
 };
 
 use super::request::{dashboard_request, http_status_of, param, timestamp_to_json};
@@ -176,7 +175,9 @@ pub(super) async fn api_metrics_table(
 #[cfg(test)]
 mod tests {
     use super::{label_filter, metric_to_json};
-    use plexspaces_proto::metrics::v1::{metric::Value as MV, HistogramValue, Metric, SummaryValue};
+    use plexspaces_proto::metrics::v1::{
+        metric::Value as MV, HistogramValue, Metric, SummaryValue,
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -191,7 +192,10 @@ mod tests {
     #[test]
     fn scalar_metrics_carry_their_type_tag_and_value() {
         assert_eq!(
-            metric_to_json(&metric("actor_messages_total", Some(MV::CounterValue(42.0)))),
+            metric_to_json(&metric(
+                "actor_messages_total",
+                Some(MV::CounterValue(42.0))
+            )),
             json!({"name": "actor_messages_total", "metric_type": "counter", "value": 42.0, "labels": {}})
         );
         assert_eq!(

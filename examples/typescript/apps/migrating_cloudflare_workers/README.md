@@ -164,3 +164,7 @@ Higher granularity = more compute per coordination overhead = better efficiency.
 | `test.sh` | Deploy + test chat + rate limiting + alarm + benchmarks |
 | `verify.mjs` | In-process Node.js verification (no server) |
 | `native/guild_chat.js` | Native Cloudflare Worker/DO reference |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md)

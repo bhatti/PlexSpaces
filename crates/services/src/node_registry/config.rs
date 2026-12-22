@@ -147,7 +147,9 @@ impl NodeRegistry {
     }
 
     /// Create SwimRuntimeConfig from proto config
-    pub(super) fn swim_config_from_proto(proto: &plexspaces_proto::node::v1::SwimConfig) -> SwimRuntimeConfig {
+    pub(super) fn swim_config_from_proto(
+        proto: &plexspaces_proto::node::v1::SwimConfig,
+    ) -> SwimRuntimeConfig {
         let mut config = SwimRuntimeConfig::default();
 
         if proto.protocol_period_ms > 0 {

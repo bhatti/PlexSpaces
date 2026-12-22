@@ -2,6 +2,8 @@
 
 Demonstrates **Cloudflare Workers Durable Objects** pattern for real-time chat.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 **Real-world use case**: Chat platforms (Discord, Slack), collaborative editors,
 multiplayer game lobbies — anywhere you need per-entity stateful coordination
 at the edge. Inspired by [Discord's guild process architecture](https://discord.com/blog/how-discord-scaled-elixir-to-5-000-000-concurrent-users)
@@ -155,3 +157,7 @@ Higher granularity = more compute per coordination overhead = better efficiency.
 | `build.sh` | Build WASM module via TinyGo |
 | `test.sh` | Deploy + test chat + rate limiting + benchmarks |
 | `native/guild_chat.js` | Native Cloudflare Worker/DO reference |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

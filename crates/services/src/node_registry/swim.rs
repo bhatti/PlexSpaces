@@ -18,27 +18,12 @@
 
 //! SWIM Protocol Implementation
 //!
-//! ## Overview
-//! Implementation of the SWIM (Scalable Weakly-consistent
-//! Infection-style Process Group Membership) protocol for robust node discovery.
-//!
-//! ## Key Features
-//! - **Direct Ping**: Primary failure detection via direct probing
-//! - **Indirect Ping (Ping-Req)**: Fallback probing through intermediary nodes
-//! - **Suspicion Mechanism**: Reduces false positives with suspicion timeout
-//! - **Incarnation Numbers**: Handles network partitions and rejoins correctly
-//! - **Piggybacking**: Efficient membership update dissemination
-//!
-//! ## Performance Characteristics
-//! - O(1) membership lookups via HashMap
-//! - O(log n) failure detection convergence
-//! - Bounded memory usage with configurable limits
-//! - Lock-free metrics using atomics
-//!
-//! ## Observability
-//! - Prometheus-compatible metrics via `metrics` crate
-//! - Structured logging via `tracing`
-//! - Health status reporting
+//! SWIM (Scalable Weakly-consistent Infection-style Process Group Membership) for node
+//! discovery:
+//! - Direct ping first, then indirect ping through other members (ping-req).
+//! - A suspicion timeout before a node is declared dead, to cut false positives.
+//! - Incarnation numbers, so a node can refute a stale suspicion after a partition or rejoin.
+//! - Membership updates piggyback on probes.
 //!
 //! ## References
 //! - SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol

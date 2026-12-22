@@ -91,12 +91,20 @@ pub async fn scopes_are_isolated(store: Store) {
     let tenant = unique("t");
     let (one, two) = (ctx(&tenant, "one"), ctx(&tenant, "two"));
     store.put(&one, &key, b"1".to_vec()).await.unwrap();
-    assert_eq!(store.get(&two, &key).await.unwrap(), None, "namespace boundary");
+    assert_eq!(
+        store.get(&two, &key).await.unwrap(),
+        None,
+        "namespace boundary"
+    );
     store.delete(&two, &key).await.unwrap();
     assert_eq!(store.get(&one, &key).await.unwrap(), Some(b"1".to_vec()));
 
     let other_tenant = ctx(&unique("t"), "one");
-    assert_eq!(store.get(&other_tenant, &key).await.unwrap(), None, "tenant boundary");
+    assert_eq!(
+        store.get(&other_tenant, &key).await.unwrap(),
+        None,
+        "tenant boundary"
+    );
     assert!(store.list_keys(&other_tenant, "").await.unwrap().is_empty());
     assert!(!store.exists(&other_tenant, &key).await.unwrap());
 }
@@ -139,7 +147,11 @@ pub async fn ttl_rules(store: Store) {
     assert_eq!(store.get(&ctx, &kept).await.unwrap(), Some(b"v".to_vec()));
 
     store.put(&ctx, &kept, b"w".to_vec()).await.unwrap();
-    assert_eq!(store.get_ttl(&ctx, &kept).await.unwrap(), None, "put clears the ttl");
+    assert_eq!(
+        store.get_ttl(&ctx, &kept).await.unwrap(),
+        None,
+        "put clears the ttl"
+    );
 
     store
         .put_with_ttl(&ctx, &lapsed, b"v".to_vec(), Duration::ZERO)
@@ -156,21 +168,51 @@ pub async fn ttl_rules(store: Store) {
 pub async fn cas_rules(store: Store) {
     let (ctx, key) = (ctx(&unique("t"), "ns"), unique("k"));
 
-    assert!(!store.cas(&ctx, &key, Some(b"x".to_vec()), b"new".to_vec()).await.unwrap());
+    assert!(!store
+        .cas(&ctx, &key, Some(b"x".to_vec()), b"new".to_vec())
+        .await
+        .unwrap());
     assert_eq!(store.get(&ctx, &key).await.unwrap(), None);
 
-    assert!(store.cas(&ctx, &key, None, b"first".to_vec()).await.unwrap());
-    assert!(!store.cas(&ctx, &key, None, b"again".to_vec()).await.unwrap());
-    assert!(!store.cas(&ctx, &key, Some(b"wrong".to_vec()), b"no".to_vec()).await.unwrap());
-    assert_eq!(store.get(&ctx, &key).await.unwrap(), Some(b"first".to_vec()));
+    assert!(store
+        .cas(&ctx, &key, None, b"first".to_vec())
+        .await
+        .unwrap());
+    assert!(!store
+        .cas(&ctx, &key, None, b"again".to_vec())
+        .await
+        .unwrap());
+    assert!(!store
+        .cas(&ctx, &key, Some(b"wrong".to_vec()), b"no".to_vec())
+        .await
+        .unwrap());
+    assert_eq!(
+        store.get(&ctx, &key).await.unwrap(),
+        Some(b"first".to_vec())
+    );
 
-    assert!(store.cas(&ctx, &key, Some(b"first".to_vec()), b"second".to_vec()).await.unwrap());
-    assert_eq!(store.get(&ctx, &key).await.unwrap(), Some(b"second".to_vec()));
+    assert!(store
+        .cas(&ctx, &key, Some(b"first".to_vec()), b"second".to_vec())
+        .await
+        .unwrap());
+    assert_eq!(
+        store.get(&ctx, &key).await.unwrap(),
+        Some(b"second".to_vec())
+    );
 
     let leased = unique("leased");
-    store.put_with_ttl(&ctx, &leased, b"a".to_vec(), Duration::from_secs(60)).await.unwrap();
-    assert!(store.cas(&ctx, &leased, Some(b"a".to_vec()), b"b".to_vec()).await.unwrap());
-    assert!(store.get_ttl(&ctx, &leased).await.unwrap().is_some(), "cas keeps the ttl");
+    store
+        .put_with_ttl(&ctx, &leased, b"a".to_vec(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(store
+        .cas(&ctx, &leased, Some(b"a".to_vec()), b"b".to_vec())
+        .await
+        .unwrap());
+    assert!(
+        store.get_ttl(&ctx, &leased).await.unwrap().is_some(),
+        "cas keeps the ttl"
+    );
 }
 
 /// Increment creates, accumulates, goes negative, and rejects non-counter values.
@@ -187,23 +229,38 @@ pub async fn increment_rules(store: Store) {
     );
 
     let text = unique("text");
-    store.put(&ctx, &text, b"not a counter".to_vec()).await.unwrap();
+    store
+        .put(&ctx, &text, b"not a counter".to_vec())
+        .await
+        .unwrap();
     assert!(matches!(
         store.increment(&ctx, &text, 1).await,
         Err(KeyValueStoreError::SerializationError(_))
     ));
-    assert_eq!(store.get(&ctx, &text).await.unwrap(), Some(b"not a counter".to_vec()));
+    assert_eq!(
+        store.get(&ctx, &text).await.unwrap(),
+        Some(b"not a counter".to_vec())
+    );
 
     // Leaving the i64 range is a precondition failure (not a storage fault) and changes nothing.
     let (high, low) = (unique("high"), unique("low"));
-    assert_eq!(store.increment(&ctx, &high, i64::MAX).await.unwrap(), i64::MAX);
-    assert_eq!(store.increment(&ctx, &low, i64::MIN).await.unwrap(), i64::MIN);
+    assert_eq!(
+        store.increment(&ctx, &high, i64::MAX).await.unwrap(),
+        i64::MAX
+    );
+    assert_eq!(
+        store.increment(&ctx, &low, i64::MIN).await.unwrap(),
+        i64::MIN
+    );
     for (key, delta, bound) in [(&high, 1, i64::MAX), (&low, -1, i64::MIN)] {
         assert!(matches!(
             store.increment(&ctx, key, delta).await,
             Err(KeyValueStoreError::SerializationError(_))
         ));
-        assert_eq!(store.get(&ctx, key).await.unwrap(), Some(bound.to_be_bytes().to_vec()));
+        assert_eq!(
+            store.get(&ctx, key).await.unwrap(),
+            Some(bound.to_be_bytes().to_vec())
+        );
     }
 }
 
@@ -218,7 +275,10 @@ pub async fn batch_operations(store: Store) {
         store.multi_get(&ctx, &["b", "missing", "a"]).await.unwrap(),
         vec![Some(b"2".to_vec()), None, Some(b"1".to_vec())]
     );
-    assert_eq!(store.multi_get(&ctx, &[]).await.unwrap(), Vec::<Option<Vec<u8>>>::new());
+    assert_eq!(
+        store.multi_get(&ctx, &[]).await.unwrap(),
+        Vec::<Option<Vec<u8>>>::new()
+    );
 }
 
 /// Concurrent increments add up and exactly one concurrent `cas(None, …)` wins.
@@ -264,16 +324,34 @@ pub async fn operations_respect_scope(store: Store) {
     let (a, b) = (ctx(&unique("a"), "ns"), ctx(&unique("b"), "ns"));
 
     store.put(&a, &key, b"a-value".to_vec()).await.unwrap();
-    assert!(store.cas(&b, &key, None, b"b-value".to_vec()).await.unwrap(), "b's key is absent");
-    assert!(!store.cas(&b, &key, Some(b"a-value".to_vec()), b"x".to_vec()).await.unwrap());
-    assert_eq!(store.get(&a, &key).await.unwrap(), Some(b"a-value".to_vec()));
-    assert_eq!(store.get(&b, &key).await.unwrap(), Some(b"b-value".to_vec()));
+    assert!(
+        store
+            .cas(&b, &key, None, b"b-value".to_vec())
+            .await
+            .unwrap(),
+        "b's key is absent"
+    );
+    assert!(!store
+        .cas(&b, &key, Some(b"a-value".to_vec()), b"x".to_vec())
+        .await
+        .unwrap());
+    assert_eq!(
+        store.get(&a, &key).await.unwrap(),
+        Some(b"a-value".to_vec())
+    );
+    assert_eq!(
+        store.get(&b, &key).await.unwrap(),
+        Some(b"b-value".to_vec())
+    );
 
     let counter = unique("counter");
     store.increment(&a, &counter, 5).await.unwrap();
     assert_eq!(store.increment(&b, &counter, 1).await.unwrap(), 1);
 
-    store.put_with_ttl(&a, "ttl", b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
+    store
+        .put_with_ttl(&a, "ttl", b"v".to_vec(), Duration::from_secs(60))
+        .await
+        .unwrap();
     assert_eq!(store.get_ttl(&b, "ttl").await.unwrap(), None);
     assert_eq!(
         store.multi_get(&b, &["ttl", &counter]).await.unwrap(),
@@ -281,7 +359,10 @@ pub async fn operations_respect_scope(store: Store) {
     );
 
     store.delete(&b, &key).await.unwrap();
-    assert_eq!(store.get(&a, &key).await.unwrap(), Some(b"a-value".to_vec()));
+    assert_eq!(
+        store.get(&a, &key).await.unwrap(),
+        Some(b"a-value".to_vec())
+    );
 
     let injection = ctx("x' OR '1'='1", "ns' OR '1'='1");
     assert!(store.list_keys(&injection, "").await.unwrap().is_empty());
@@ -289,7 +370,10 @@ pub async fn operations_respect_scope(store: Store) {
 
     let tenant = unique("t");
     let admin = ctx(&tenant, "").with_admin(true);
-    store.put(&ctx(&tenant, "ns"), &key, b"in-ns".to_vec()).await.unwrap();
+    store
+        .put(&ctx(&tenant, "ns"), &key, b"in-ns".to_vec())
+        .await
+        .unwrap();
     assert_eq!(store.get(&admin, &key).await.unwrap(), None);
     assert!(store.list_keys(&admin, "").await.unwrap().is_empty());
 }
@@ -299,10 +383,20 @@ pub async fn operations_respect_scope(store: Store) {
 pub async fn key_shapes_and_expired_keys(store: Store) {
     let ctx = ctx(&unique("t"), "ns");
     let long = "x".repeat(100);
-    let keys = ["", "ключ-ключ", "a b/c\\..\\d", "tab\tnew\nline", long.as_str()];
+    let keys = [
+        "",
+        "ключ-ключ",
+        "a b/c\\..\\d",
+        "tab\tnew\nline",
+        long.as_str(),
+    ];
     for (i, key) in keys.iter().enumerate() {
         store.put(&ctx, key, vec![i as u8]).await.unwrap();
-        assert_eq!(store.get(&ctx, key).await.unwrap(), Some(vec![i as u8]), "{key:?}");
+        assert_eq!(
+            store.get(&ctx, key).await.unwrap(),
+            Some(vec![i as u8]),
+            "{key:?}"
+        );
     }
     let mut listed = store.list_keys(&ctx, "").await.unwrap();
     listed.sort();
@@ -313,10 +407,19 @@ pub async fn key_shapes_and_expired_keys(store: Store) {
 
     let (claimed, counter) = (unique("claimed"), unique("counter"));
     for key in [&claimed, &counter] {
-        store.put_with_ttl(&ctx, key, b"old".to_vec(), Duration::ZERO).await.unwrap();
+        store
+            .put_with_ttl(&ctx, key, b"old".to_vec(), Duration::ZERO)
+            .await
+            .unwrap();
     }
-    assert!(store.cas(&ctx, &claimed, None, b"new".to_vec()).await.unwrap());
-    assert_eq!(store.get(&ctx, &claimed).await.unwrap(), Some(b"new".to_vec()));
+    assert!(store
+        .cas(&ctx, &claimed, None, b"new".to_vec())
+        .await
+        .unwrap());
+    assert_eq!(
+        store.get(&ctx, &claimed).await.unwrap(),
+        Some(b"new".to_vec())
+    );
     assert_eq!(store.increment(&ctx, &counter, 4).await.unwrap(), 4);
 }
 
@@ -325,23 +428,39 @@ pub async fn key_shapes_and_expired_keys(store: Store) {
 pub async fn empty_tenant_is_refused(store: Store) {
     let (none, key) = (ctx("", "ns"), unique("k"));
     let refused = |what: &str, result: Result<(), KeyValueStoreError>| {
-        assert!(matches!(result, Err(KeyValueStoreError::TenantRequired)), "{what}: {result:?}");
+        assert!(
+            matches!(result, Err(KeyValueStoreError::TenantRequired)),
+            "{what}: {result:?}"
+        );
     };
 
     refused("get", store.get(&none, &key).await.map(drop));
     refused("put", store.put(&none, &key, b"v".to_vec()).await);
     refused(
         "put_with_ttl",
-        store.put_with_ttl(&none, &key, b"v".to_vec(), Duration::from_secs(60)).await,
+        store
+            .put_with_ttl(&none, &key, b"v".to_vec(), Duration::from_secs(60))
+            .await,
     );
     refused("delete", store.delete(&none, &key).await);
     refused("exists", store.exists(&none, &key).await.map(drop));
     refused("list_keys", store.list_keys(&none, "").await.map(drop));
-    refused("cas", store.cas(&none, &key, None, b"v".to_vec()).await.map(drop));
+    refused(
+        "cas",
+        store.cas(&none, &key, None, b"v".to_vec()).await.map(drop),
+    );
     refused("increment", store.increment(&none, &key, 1).await.map(drop));
     refused("get_ttl", store.get_ttl(&none, &key).await.map(drop));
-    refused("multi_get", store.multi_get(&none, &[key.as_str()]).await.map(drop));
-    refused("multi_put", store.multi_put(&none, &[(key.as_str(), b"v".to_vec())]).await);
+    refused(
+        "multi_get",
+        store.multi_get(&none, &[key.as_str()]).await.map(drop),
+    );
+    refused(
+        "multi_put",
+        store
+            .multi_put(&none, &[(key.as_str(), b"v".to_vec())])
+            .await,
+    );
 }
 
 /// Runs every scenario.

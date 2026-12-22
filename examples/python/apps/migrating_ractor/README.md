@@ -63,3 +63,7 @@ cd examples/python/apps/migrating_ractor
 | `build.sh` | Build WASM module |
 | `test.sh` | Deploy + test operations + batch benchmark |
 | `native/calculator.rs` | Native Ractor reference implementation |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

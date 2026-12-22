@@ -2,6 +2,8 @@
 
 Production-grade distributed tracing pipeline — Go WASM implementation.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 OTLP-style span ingestion, out-of-order trace assembly, tail-based sampling (error-biased, latency-biased, random), service graph construction.
 
 ## Architecture

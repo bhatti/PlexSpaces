@@ -16,47 +16,38 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! gRPC Connection Manager with Connection Pooling
+//! Pooled gRPC client channels to other nodes, with node-token authentication and optional TLS.
 //!
-//! ## Purpose
-//! Manages gRPC client connections to remote nodes with connection pooling.
-//! Each service type has its own pool per node, bounded by `pool_size`.
-//!
-//! ## Design
-//! - Channels are lazy-connected (no TCP until first RPC call).
-//! - Tonic `Channel` is cheaply cloneable; all clones share the same HTTP/2 connection,
-//!   so concurrent scatter-gather bursts never open extra file descriptors.
-//! - The pool grows up to `pool_size` distinct channels per (ServiceType, node_id).
-//!   Round-robin checkout spreads HTTP/2 stream load across the pool.
-//! - File-descriptor usage is strictly bounded: at most
-//!   `pool_size × num_service_types × num_nodes` TCP connections system-wide.
+//! - One pool per (service type, node), at most `pool_size` channels each, handed out round-robin.
+//!   So open connections are bounded by `pool_size × service types × nodes`.
+//! - Channels connect lazily (no TCP until the first RPC). A tonic `Channel` clone shares the
+//!   same HTTP/2 connection, so bursts of concurrent calls open no extra sockets.
+//! - Every call carries the node token unless the destination is unsafe; see
+//!   [`NodeTokenInterceptor`].
 
+use crate::grpc_compression::GrpcCompression;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use std::sync::OnceLock;
-use crate::grpc_compression::GrpcCompression;
 use tonic::codegen::Service;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-/// Service type identifier for gRPC connection pooling.
-/// Re-exported from proto so the canonical definition lives in one place.
+/// Which gRPC service a pooled channel is for (re-exported from proto).
 pub use plexspaces_proto::services::prv::ServiceName as ServiceType;
 
 /// Supplies the bearer token a node presents to its peers.
 ///
-/// # Purpose
-/// Node-to-node calls authenticate with a short-lived token minted from the cluster's JWT key,
-/// not with a forwarded end-user token (which may be expired, or absent for background work).
-/// The trait lives here because the crates that hold the key depend on this one.
+/// Node-to-node calls use a short-lived token minted from the cluster's JWT key, not a forwarded
+/// end-user token (which may have expired, or not exist for background work). The trait lives
+/// here because the crates that hold the key depend on this one.
 ///
-/// # Contract
-/// `bearer_token` returns the bare token (no `Bearer ` prefix) and is called once per RPC, so
-/// implementations must cache. An error makes the RPC fail: a node never falls back to
-/// sending the call unauthenticated.
+/// `bearer_token` returns the bare token (no `Bearer ` prefix) and runs once per RPC, so
+/// implementations must cache. An error fails the RPC: a node never falls back to sending the
+/// call unauthenticated.
 pub trait NodeTokenSource: Send + Sync {
     /// The current token, minting a fresh one when the cached one is about to expire.
     fn bearer_token(&self) -> Result<String, NodeTokenError>;
@@ -80,7 +71,12 @@ struct NodeAuth {
     allow_insecure_transport: bool,
     /// The `authorization` value built for the token last seen: the token changes about every
     /// minute, calls happen constantly, so the header is built once per token.
-    header: std::sync::Mutex<Option<(String, tonic::metadata::MetadataValue<tonic::metadata::Ascii>)>>,
+    header: std::sync::Mutex<
+        Option<(
+            String,
+            tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+        )>,
+    >,
 }
 
 impl NodeAuth {
@@ -96,9 +92,10 @@ impl NodeAuth {
     fn authorization(
         &self,
     ) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, tonic::Status> {
-        let token = self.source.bearer_token().map_err(|e| {
-            tonic::Status::unauthenticated(format!("node token unavailable: {e}"))
-        })?;
+        let token = self
+            .source
+            .bearer_token()
+            .map_err(|e| tonic::Status::unauthenticated(format!("node token unavailable: {e}")))?;
         let mut cached = self
             .header
             .lock()
@@ -320,7 +317,7 @@ impl ServiceConnectionPool {
     }
 }
 
-/// gRPC Connection Manager with bounded lazy connection pooling.
+/// Pool of lazily-connected, node-authenticated channels to peer nodes.
 pub struct GrpcConnectionManager {
     /// Pools by service type, then node id (so a lookup needs no allocated key).
     pools: Arc<RwLock<HashMap<ServiceType, HashMap<String, ServiceConnectionPool>>>>,
@@ -334,7 +331,7 @@ pub struct GrpcConnectionManager {
 }
 
 impl GrpcConnectionManager {
-    /// Create a new connection manager without mTLS.
+    /// Creates a connection manager without mTLS.
     pub fn new(pool_size: Option<u32>) -> Self {
         Self {
             pools: Arc::new(RwLock::new(HashMap::new())),
@@ -375,8 +372,8 @@ impl GrpcConnectionManager {
         }
     }
 
-    /// Configure mTLS for node-to-node connections using cert/key/CA files.
-    /// Returns error if any file cannot be read.
+    /// Configures mTLS for node-to-node connections from cert, key and CA files. Fails if a
+    /// file cannot be read.
     pub fn with_mtls(
         mut self,
         ca_cert_path: &str,
@@ -405,7 +402,7 @@ impl GrpcConnectionManager {
         Ok(self)
     }
 
-    /// Check whether mTLS is configured.
+    /// True if mTLS is configured.
     pub fn has_mtls(&self) -> bool {
         self.tls_config.is_some()
     }
@@ -648,7 +645,9 @@ mod tests {
             true,
             Default::default(),
         );
-        let _attached = opentelemetry::Context::new().with_remote_span_context(remote).attach();
+        let _attached = opentelemetry::Context::new()
+            .with_remote_span_context(remote)
+            .attach();
         let traced = i.call(tonic::Request::new(())).unwrap();
         assert_eq!(
             traced.metadata().get("traceparent").unwrap(),
@@ -658,7 +657,11 @@ mod tests {
 
     #[test]
     fn a_token_that_cannot_be_a_header_value_fails_the_call_instead_of_being_sent() {
-        let mut i = interceptor(Some((FixedToken(Ok("a\r\nx-admin: true")), false)), true, &[]);
+        let mut i = interceptor(
+            Some((FixedToken(Ok("a\r\nx-admin: true")), false)),
+            true,
+            &[],
+        );
         let status = i.call(tonic::Request::new(())).unwrap_err();
         assert_eq!(status.code(), tonic::Code::Internal);
     }
@@ -687,7 +690,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(withheld, vec![2], "only the two plaintext calls were withheld");
+        assert_eq!(
+            withheld,
+            vec![2],
+            "only the two plaintext calls were withheld"
+        );
     }
 
     #[test]
@@ -715,16 +722,24 @@ mod tests {
     fn the_interceptor_adds_the_node_token_over_tls() {
         let mut i = interceptor(Some((FixedToken(Ok("abc")), false)), true, &[]);
         let request = i.call(tonic::Request::new(())).unwrap();
-        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer abc");
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer abc"
+        );
     }
 
     #[test]
     fn the_interceptor_keeps_an_authorization_the_call_already_carries() {
         let mut i = interceptor(Some((FixedToken(Ok("abc")), false)), false, &[]);
         let mut request = tonic::Request::new(());
-        request.metadata_mut().insert("authorization", "Bearer user".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer user".parse().unwrap());
         let request = i.call(request).unwrap();
-        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer user");
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer user"
+        );
     }
 
     #[test]
@@ -743,16 +758,28 @@ mod tests {
 
     #[test]
     fn plaintext_peers_never_get_the_token_without_the_explicit_opt_in() {
-        let mut i = interceptor(Some((FixedToken(Ok("abc")), false)), false, &["http://10.0.0.1:8000"]);
+        let mut i = interceptor(
+            Some((FixedToken(Ok("abc")), false)),
+            false,
+            &["http://10.0.0.1:8000"],
+        );
         let status = i.call(tonic::Request::new(())).unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
 
     #[test]
     fn with_the_opt_in_only_trusted_plaintext_peers_get_the_token() {
-        let mut trusted = interceptor(Some((FixedToken(Ok("abc")), true)), false, &["http://10.0.0.1:8000"]);
+        let mut trusted = interceptor(
+            Some((FixedToken(Ok("abc")), true)),
+            false,
+            &["http://10.0.0.1:8000"],
+        );
         assert!(trusted.call(tonic::Request::new(())).is_ok());
-        let mut untrusted = interceptor(Some((FixedToken(Ok("abc")), true)), false, &["http://10.0.0.9:8000"]);
+        let mut untrusted = interceptor(
+            Some((FixedToken(Ok("abc")), true)),
+            false,
+            &["http://10.0.0.9:8000"],
+        );
         assert_eq!(
             untrusted.call(tonic::Request::new(())).unwrap_err().code(),
             tonic::Code::Unauthenticated
@@ -828,7 +855,11 @@ mod tests {
         let manager = GrpcConnectionManager::new(Some(2));
         for _ in 0..2 {
             manager
-                .get_connection(ServiceType::ServiceNameActorService, "node-d", "http://localhost:8093")
+                .get_connection(
+                    ServiceType::ServiceNameActorService,
+                    "node-d",
+                    "http://localhost:8093",
+                )
                 .await
                 .unwrap();
         }
@@ -838,7 +869,11 @@ mod tests {
         let held = manager.pools.read().await;
         let served = tokio::time::timeout(
             Duration::from_secs(30),
-            manager.get_connection(ServiceType::ServiceNameActorService, "node-d", "http://localhost:8093"),
+            manager.get_connection(
+                ServiceType::ServiceNameActorService,
+                "node-d",
+                "http://localhost:8093",
+            ),
         )
         .await
         .expect("a full pool must not wait for the write lock")
@@ -849,7 +884,11 @@ mod tests {
         let before = pool.next.load(Ordering::Relaxed);
         drop(held);
         manager
-            .get_connection(ServiceType::ServiceNameActorService, "node-d", "http://localhost:8093")
+            .get_connection(
+                ServiceType::ServiceNameActorService,
+                "node-d",
+                "http://localhost:8093",
+            )
             .await
             .unwrap();
         let pools = manager.pools.read().await;
@@ -907,7 +946,9 @@ mod tests {
             (ServiceType::ServiceNameObjectRegistry, "ObjectRegistry"),
         ] {
             assert!(
-                pools.get(&service).is_some_and(|nodes| nodes.contains_key(node)),
+                pools
+                    .get(&service)
+                    .is_some_and(|nodes| nodes.contains_key(node)),
                 "{label} pool missing"
             );
         }

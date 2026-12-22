@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots WebhookProcessor after each message.
+// MarshalStateWASM snapshots WebhookProcessor for a checkpoint.
 func (a *WebhookProcessor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"processed":        stateEnc_map_string_string(a.Processed),

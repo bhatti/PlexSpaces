@@ -16,115 +16,29 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Supervision API
+// Supervision: Erlang/OTP-style supervisors that restart failed child actors.
 //
-// ## Purpose
-// Implements Erlang/OTP-style supervision trees for fault-tolerant actor systems.
-// Supervisors monitor child actors and automatically restart them on failure,
-// implementing the "let it crash" philosophy where failures are expected and handled
-// systematically rather than prevented defensively.
+// Failures are expected and handled by restarting, not prevented defensively ("let it crash").
+// Supervisors form trees: a supervisor can supervise other supervisors, and escalates to its
+// parent when a child exceeds the restart limit.
 //
-// ## Architecture Context
-// This proto file implements **Pillar 2 (Erlang/OTP Philosophy)** of PlexSpaces.
-// It provides the fault tolerance foundation that enables:
-// - Hierarchical supervision trees (supervisors can supervise other supervisors)
-// - Configurable restart strategies (one-for-one, one-for-all, rest-for-one)
-// - Restart intensity limits to prevent restart loops
-// - Graceful shutdown with configurable timeouts
-// - Child lifecycle management (start, stop, restart)
+// Strategies (SupervisionStrategy):
+// - ONE_FOR_ONE: restart only the failed child. Default, for independent children.
+// - ONE_FOR_ALL: restart every child when one fails. For children that must stay consistent.
+// - REST_FOR_ONE: restart the failed child and every child started after it.
+// - SIMPLE_ONE_FOR_ONE: many identical workers from one ChildSpec template. Restarts like
+//   ONE_FOR_ONE; there is no separate dynamic-start behavior at runtime.
 //
-// ### Integration with Other Pillars
-// - **Pillar 1 (TupleSpace)**: Supervisors can coordinate recovery across distributed nodes
-// - **Pillar 3 (Durability)**: Restarted actors replay journal to restore state
-// - **Pillar 4 (WASM)**: WASM actors can be supervised just like native actors
-// - **Pillar 5 (Firecracker)**: Supervisors can manage actors across VMs
+// Restart policy per child: PERMANENT always restarts, TRANSIENT restarts only on abnormal
+// exit, TEMPORARY never restarts.
 //
-// ## Component Interactions
-// - **Used by**: Node managers to ensure actor availability, applications for fault tolerance
-// - **Depends on**: common.proto (actor IDs, metadata), actor_runtime.proto (actor lifecycle)
-// - **Provides**: Fault tolerance and automatic recovery for all PlexSpaces actors
+// Restart intensity: more than `max_restarts` within the window stops the loop and escalates
+// to the parent. Example: 3 restarts in 5 s, so a 4th crash at t=6 s escalates.
 //
-// ## Design Decisions
-// - **Why four supervision strategies**:
-//   - ONE_FOR_ONE: Isolated failures (most common, restart only failed child)
-//   - ONE_FOR_ALL: Dependent children (restart all when one fails, ensure consistency)
-//   - REST_FOR_ONE: Ordered dependencies (restart failed + all started after it)
-//   - SIMPLE_ONE_FOR_ONE: Dynamic worker pools (all children identical, efficient)
+// `shutdown_timeout` per child bounds graceful stop; after it the child is killed. Too short
+// loses buffered data, too long slows shutdown.
 //
-// - **Why restart intensity limits (max_restarts/within_period)**:
-//   - Prevents infinite restart loops (bad code, missing resource)
-//   - Escalates to parent supervisor when limit exceeded
-//   - Typical: 3 restarts in 5 seconds, then give up
-//
-// - **Why three restart strategies per child**:
-//   - PERMANENT: Always restart (critical services like databases)
-//   - TRANSIENT: Restart only on abnormal exit (workers that might complete)
-//   - TEMPORARY: Never restart (one-off tasks, cleanup jobs)
-//
-// - **Why shutdown_timeout per child**:
-//   - Some actors need time to flush buffers, close connections
-//   - Prevents hanging shutdowns (timeout = kill forcefully)
-//   - Balance: too short = data loss, too long = slow shutdown
-//
-// ## Supervision Strategies Explained
-//
-// ### ONE_FOR_ONE (Default, Most Common)
-// ```
-// Supervisor
-//  ├─ Child A (running)
-//  ├─ Child B (CRASHED) → Restart only B
-//  └─ Child C (running)
-//
-// Use when: Children are independent (e.g., separate user sessions)
-// ```
-//
-// ### ONE_FOR_ALL (Consistency Critical)
-// ```
-// Supervisor
-//  ├─ Child A (running) → Restart
-//  ├─ Child B (CRASHED) → Restart
-//  └─ Child C (running) → Restart
-//
-// Use when: Children must stay consistent (e.g., cache + database connection)
-// ```
-//
-// ### REST_FOR_ONE (Ordered Dependencies)
-// ```
-// Supervisor
-//  ├─ Child A (running)     → Keep running
-//  ├─ Child B (CRASHED)     → Restart
-//  └─ Child C (depends on B) → Restart (started after B)
-//
-// Use when: Children have start-order dependencies
-// ```
-//
-// ### SIMPLE_ONE_FOR_ONE (Worker Pools)
-// ```
-// Supervisor (template: WorkerSpec)
-//  ├─ Worker-1 (running)
-//  ├─ Worker-2 (CRASHED) → Restart from template
-//  ├─ Worker-3 (running)
-//  └─ ... (can have thousands of identical workers)
-//
-// Use when: Many identical workers (e.g., connection pool, request handlers)
-// Runtime: restarts like ONE_FOR_ONE; the identical-worker template lives in the ChildSpec,
-// there is no separate dynamic-start behavior.
-// ```
-//
-// ## Restart Intensity Example
-// ```protobuf
-// SupervisorSpec {
-//   strategy: SUPERVISION_STRATEGY_ONE_FOR_ONE
-//   max_restarts: 3
-//   max_restart_window: "5s"
-// }
-//
-// Timeline:
-// t=0s:  Child crashes, restart #1 ✓
-// t=2s:  Child crashes, restart #2 ✓
-// t=4s:  Child crashes, restart #3 ✓
-// t=6s:  Child crashes, restart #4 ✗ (too many, escalate to parent)
-// ```
+// See docs/actor-system.md for how supervisors run inside a node.
 
 syntax = "proto3";
 
@@ -228,24 +142,11 @@ enum RestartPolicy {
   RESTART_POLICY_EXPONENTIAL_BACKOFF = 4;
 }
 
-// Child specification
+// Specification of one supervised child (Erlang child_spec).
 //
-// ## Erlang/OTP Equivalent
-// This maps to Erlang's child_spec:
-// ```erlang
-// #{id => ChildId,
-//   start => {Module, Function, Args},
-//   restart => permanent | temporary | transient,
-//   shutdown => brutal_kill | Timeout | infinity,
-//   type => worker | supervisor,
-//   modules => [Module]}
-// ```
-//
-// Identity uses `ActorIdentity` (name + actor_type). The canonical `ActorId`
-// string is derived at runtime when namespace and node_id are known.
-//
-// This is the canonical merged definition covering both supervision (metadata)
-// and application-level deployment (role, args, behavior_kind, nested supervisor).
+// Identity is `ActorIdentity` (name + actor_type); the canonical ActorId string is derived at
+// runtime once namespace and node_id are known. One definition covers supervision (restart
+// policy, shutdown) and application deployment (role, args, behavior_kind, nested supervisor).
 message ChildSpec {
   // Instance name + behavior class for this supervised process.
   plexspaces.common.v1.ActorIdentity actor_identity = 1;
@@ -367,38 +268,9 @@ enum ChildStatus {
   CHILD_STATUS_RESTARTING = 6;
 }
 
-// Event propagation policy for hierarchical supervision trees
-//
-// ## Purpose
-// Defines how events from child supervisors propagate to parent supervisors
-// in supervision trees, enabling configurable monitoring and observability.
-//
-// ## Why This Exists
-// In hierarchical supervision trees, parent supervisors need to know about
-// child supervisor events for:
-// - Monitoring child supervisor health
-// - Detecting failure patterns across tree levels
-// - Implementing escalation policies
-// - Providing unified observability
-//
-// ## Design Decisions
-// - **FORWARD_ALL**: Default Erlang/OTP behavior - transparent event flow
-// - **FILTER_CRITICAL**: Reduce noise for high-level supervisors
-// - **NO_PROPAGATION**: Isolate branches (child supervisor is autonomous)
-//
-// ## Usage
-// ```rust
-// let child_supervisor = Supervisor::new(
-//     "child",
-//     SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 }
-// );
-//
-// // Parent supervisor receives all child events
-// parent.add_supervisor_child(
-//     child_supervisor,
-//     EventPropagation::FORWARD_ALL
-// );
-// ```
+// How a child supervisor's events reach its parent: FORWARD_ALL (default, Erlang/OTP behavior),
+// FILTER_CRITICAL (only failures and max-restarts-exceeded, to cut noise), or NONE (the branch is
+// autonomous; the parent learns only if the child supervisor itself fails).
 enum EventPropagation {
   // Forward all events from child supervisor to parent
   // (ChildStarted, ChildStopped, ChildFailed, ChildRestarted, etc.)
@@ -428,83 +300,15 @@ message RestartEvent {
   SupervisionStrategy strategy = 4;
 }
 
-// Supervisor statistics for monitoring and observability
+// Runtime counters for monitoring and alerting on a supervisor.
 //
-// ## Purpose
-// Provides runtime metrics for supervisor behavior, enabling:
-// - **Production Monitoring**: Track restart rates, failure patterns
-// - **Debugging**: Identify problematic actors or recurring failures
-// - **Capacity Planning**: Understand resource usage and stability
-// - **Alerting**: Detect when restart rates exceed thresholds
-//
-// ## Why This Exists
-// In production distributed systems, supervisors are the fault tolerance backbone.
-// Without metrics, operators cannot answer critical questions:
-// - "Is this actor constantly restarting?"
-// - "What are the most common failure reasons?"
-// - "Is the system stable or thrashing?"
-// - "Do we need to adjust max_restarts thresholds?"
-//
-// ## Metrics Tracked
-//
-// ### Restart Counts
-// - **total_restarts**: All restart attempts (successful + failed)
-// - **successful_restarts**: Restarts that succeeded (actor back online)
-// - **failed_restarts**: Restarts that failed (couldn't bring actor back)
-//
-// ### Success Rate Calculation
-// ```
-// success_rate = successful_restarts / total_restarts
-// Example: 95 successful / 100 total = 0.95 (95% success rate)
-// ```
-//
-// ### Strategy Adaptations (Adaptive Strategy Only)
-// - **strategy_adaptations**: How many times adaptive strategy changed
-// - Tracks learning behavior of Adaptive supervision strategy
-// - High adaptation count indicates unstable failure patterns
-//
-// ### Failure Patterns
-// - **failure_patterns**: Map of exit-reason kind (`ExitReason` enum name, for example
-//   "EXIT_REASON_ERROR") → occurrence count
-// - The key set is closed, so a crash message cannot grow the map; the full reason text is
-//   carried by the CHILD_FAILED supervisor event and the logs
-// - Shows whether failures are errors, kills or linked exits
-//
-// ## Usage Examples
-//
-// ### Alerting on High Restart Rate
-// ```rust
-// let stats = supervisor.stats().await;
-// if stats.total_restarts > 100 && stats.success_rate() < 0.90 {
-//     alert("High restart rate with low success!");
-// }
-// ```
-//
-// ### Debugging Failure Patterns
-// ```rust
-// let stats = supervisor.stats().await;
-// for (kind, count) in stats.failure_patterns {
-//     if count > 10 {
-//         println!("Common failure kind: {} ({} times)", kind, count);
-//     }
-// }
-// ```
-//
-// ### Capacity Planning
-// ```rust
-// let stats = supervisor.stats().await;
-// let restart_rate = stats.total_restarts as f64 / uptime_seconds;
-// if restart_rate > 1.0 {  // More than 1 restart/sec
-//     scale_cluster();  // Need more capacity
-// }
-// ```
-//
-// ## Integration with Metrics Systems
-// These stats can be exported to:
-// - **Prometheus**: `supervisor_restarts_total{supervisor="foo"}`
-// - **StatsD**: `supervisor.foo.restarts.total:100|c`
-// - **CloudWatch**: Custom metrics for AWS deployments
-// - **DataDog**: APM metrics for distributed tracing
+// - `total_restarts` = `successful_restarts` + `failed_restarts`; success rate is
+//   successful / total (95 of 100 = 0.95).
+// - `strategy_adaptations` counts changes made by the Adaptive strategy; a high value means
+//   unstable failure patterns.
+// - `failure_patterns` maps an exit-reason kind (ExitReason enum name, e.g. "EXIT_REASON_ERROR")
+//   to a count. The key set is closed so a crash message cannot grow the map; the full reason is
+//   in the CHILD_FAILED event and the logs.
 message SupervisorStats {
   // Total number of restart attempts (successful + failed)
   //

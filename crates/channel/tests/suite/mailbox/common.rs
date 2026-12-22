@@ -39,7 +39,8 @@ pub fn overwrite(payload: &str, key: &str, sequence: Option<i64>) -> Message {
     let mut m = keyed(payload, key);
     m.conflict_resolution = 1;
     if let Some(sequence) = sequence {
-        m.headers.insert("sequence_number".to_string(), sequence.to_string());
+        m.headers
+            .insert("sequence_number".to_string(), sequence.to_string());
     }
     m
 }
@@ -60,9 +61,16 @@ pub fn config(
 
 /// Create an in-memory mailbox from `config`.
 pub async fn open(config: MailboxConfig) -> (Mailbox, MailboxReceiver) {
-    Mailbox::new(config, format!("test-{}", ulid::Ulid::new()), "tenant".into(), "ns".into(), None, None)
-        .await
-        .unwrap()
+    Mailbox::new(
+        config,
+        format!("test-{}", ulid::Ulid::new()),
+        "tenant".into(),
+        "ns".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 /// In-memory mailbox with default config.
@@ -74,7 +82,10 @@ pub async fn open_default() -> (Mailbox, MailboxReceiver) {
 pub async fn take(receiver: &mut MailboxReceiver, n: usize) -> Vec<String> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let m = receiver.dequeue().await.expect("mailbox closed before all messages arrived");
+        let m = receiver
+            .dequeue()
+            .await
+            .expect("mailbox closed before all messages arrived");
         out.push(String::from_utf8(m.payload).unwrap());
     }
     out

@@ -35,39 +35,14 @@ use super::super::{
 use crate::child_spec::BoxFuture;
 use crate::{ActorId, ActorInstance, ExitReason, RequestContext, RequestContextExt};
 
-
 impl Supervisor {
-    /// Shutdown all children gracefully (cascading shutdown for supervision trees)
+    /// Stops the whole tree within the supervisor's default shutdown timeout; see
+    /// [`Self::shutdown_by`].
     ///
-    /// ## Erlang/OTP Shutdown Order
-    /// Follows Erlang/OTP convention for graceful shutdown:
-    /// Children stop newest first across both kinds (the reverse of their start order):
-    /// - A child supervisor shuts down its own children recursively and is waited for
-    /// - Workers stop one at a time, so a child outlives the ones started after it
-    /// - Shutdown timeouts are enforced per child
-    ///
-    /// ## Cascading Behavior
-    /// When a parent supervisor shuts down, the shutdown cascades down the entire
-    /// supervision tree:
-    /// ```text
-    /// RootSupervisor.shutdown()
-    ///   - MidSupervisor1.shutdown()
-    ///     - Actor1.stop()
-    ///     - Actor2.stop()
-    ///   - MidSupervisor2.shutdown()
-    ///     - Actor3.stop()
-    ///     - Actor4.stop()
-    /// ```
-    ///
-    /// ## Error Handling
-    /// Shutdown continues even if some children fail to stop gracefully.
-    /// All errors are logged but don't prevent other children from stopping.
-    ///
-    /// ## Deadlock Prevention
-    /// A child's info is taken out of the maps before any await point and no lock is held
-    /// across the recursive `shutdown_by()` calls, so children can take their own locks.
-    ///
-    /// Stops within the supervisor's default shutdown timeout; see [`Self::shutdown_by`].
+    /// Children stop newest first across workers and child supervisors (the reverse of start
+    /// order), so a child outlives the ones started after it. A child supervisor stops its own
+    /// children first, recursively. A child that fails to stop does not keep the others running.
+    /// No lock is held across the recursive calls, so children can take their own locks.
     pub async fn shutdown(&self) -> Result<(), SupervisorError> {
         self.shutdown_by(self.default_deadline()).await
     }
@@ -88,8 +63,11 @@ impl Supervisor {
     #[instrument(skip(self), fields(supervisor_id = %self.id))]
     pub async fn shutdown_by(&self, deadline: Instant) -> Result<(), SupervisorError> {
         let supervisor = self.clone();
-        let stopping = tokio::spawn(async move { supervisor.stop_tree(deadline).await }.in_current_span());
-        stopping.await.unwrap_or_else(|e| Err(self.stop_task_failed(&e)))
+        let stopping =
+            tokio::spawn(async move { supervisor.stop_tree(deadline).await }.in_current_span());
+        stopping
+            .await
+            .unwrap_or_else(|e| Err(self.stop_task_failed(&e)))
     }
 
     /// The error for a stop task that did not finish. It names the failure, not the panic payload,
@@ -108,12 +86,15 @@ impl Supervisor {
         Instant::now() + self.default_shutdown_timeout()
     }
 
-    /// Stops the child supervisors, then the actor children, by `deadline`. Boxed because the
-    /// tree is walked recursively.
+    /// Stops every child of this supervisor by `deadline`, newest first (see
+    /// `stop_in_reverse_start_order`). Boxed because the tree is walked recursively.
     ///
-    /// Both stages always run; a failure in the first does not leave the actor children running,
-    /// and the first failure is the result.
-    pub(super) fn stop_tree(&self, deadline: Instant) -> BoxFuture<'_, Result<(), SupervisorError>> {
+    /// A failure to stop one child does not leave the others running; the first failure is the
+    /// result.
+    pub(super) fn stop_tree(
+        &self,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<(), SupervisorError>> {
         Box::pin(async move {
             if tracing::enabled!(tracing::Level::TRACE) {
                 let child_count = self.children.read().await.len();
@@ -124,7 +105,9 @@ impl Supervisor {
             self.unregister_actor_children().await;
             let supervisors = self.take_child_supervisors().await;
             let actors = self.take_child_actors().await;
-            let outcome = self.stop_in_reverse_start_order(supervisors, actors, deadline).await;
+            let outcome = self
+                .stop_in_reverse_start_order(supervisors, actors, deadline)
+                .await;
 
             self.children.write().await.clear();
             if tracing::enabled!(tracing::Level::TRACE) {
@@ -150,14 +133,20 @@ impl Supervisor {
         let mut stages: Vec<(u64, Stage)> = supervisors
             .into_iter()
             .map(|entry| (entry.0, Stage::Supervisor(entry)))
-            .chain(actors.into_iter().map(|entry| (entry.0, Stage::Worker(entry))))
+            .chain(
+                actors
+                    .into_iter()
+                    .map(|entry| (entry.0, Stage::Worker(entry))),
+            )
             .collect();
         stages.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
 
         let mut outcome = Ok(());
         for (_, stage) in stages {
             let stopped = match stage {
-                Stage::Supervisor(entry) => self.shutdown_child_supervisors(vec![entry], deadline).await,
+                Stage::Supervisor(entry) => {
+                    self.shutdown_child_supervisors(vec![entry], deadline).await
+                }
                 Stage::Worker(entry) => self.shutdown_child_actor(entry, deadline).await,
             };
             outcome = outcome.and(stopped);
@@ -167,9 +156,15 @@ impl Supervisor {
 
     /// The instant a child with the shutdown timeout `own` (or the default) must be stopped by:
     /// its own budget from now, never later than the shared `deadline`.
-    pub(in crate::supervisor) fn child_deadline(&self, deadline: Instant, own: Option<Duration>) -> Instant {
+    pub(in crate::supervisor) fn child_deadline(
+        &self,
+        deadline: Instant,
+        own: Option<Duration>,
+    ) -> Instant {
         let budget = own.unwrap_or_else(|| self.default_shutdown_timeout());
-        Instant::now().checked_add(budget).map_or(deadline, |own| own.min(deadline))
+        Instant::now()
+            .checked_add(budget)
+            .map_or(deadline, |own| own.min(deadline))
     }
 
     /// Removes the child supervisors from the map, newest first (reverse start order).
@@ -202,8 +197,7 @@ impl Supervisor {
     ) -> Result<(), SupervisorError> {
         let mut outcome = Ok(());
         for (_, id, supervisor_arc, handle, shutdown_timeout) in supervisors {
-            self.unregister_child_relationship(&self.scope(), &id)
-                .await;
+            self.unregister_child_relationship(&self.scope(), &id).await;
             if let Some(handle) = handle {
                 handle.abort();
             }
@@ -221,12 +215,16 @@ impl Supervisor {
                         child_id = %id,
                         "Child supervisor busy at its shutdown deadline, not stopped"
                     );
-                    outcome = outcome
-                        .and(Err(SupervisorError::ShutdownTaskFailed(StopTaskFailure::SupervisorBusy)));
+                    outcome = outcome.and(Err(SupervisorError::ShutdownTaskFailed(
+                        StopTaskFailure::SupervisorBusy,
+                    )));
                 }
             }
 
-            self.emit(SupervisorEventType::SupervisorEventChildStopped, id.to_string());
+            self.emit(
+                SupervisorEventType::SupervisorEventChildStopped,
+                id.to_string(),
+            );
         }
         outcome
     }
@@ -282,7 +280,10 @@ impl Supervisor {
             supervisor
                 .stop_child(&id, &scope, &actor_arc, handle, shutdown_timeout, deadline)
                 .await;
-            supervisor.emit(SupervisorEventType::SupervisorEventChildStopped, id.to_string());
+            supervisor.emit(
+                SupervisorEventType::SupervisorEventChildStopped,
+                id.to_string(),
+            );
         });
         stopping.await.map_err(|e| self.stop_task_failed(&e))
     }

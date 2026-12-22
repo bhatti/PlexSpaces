@@ -24,12 +24,9 @@ use super::*;
 async fn test_heartbeat() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
-    let registration =
-        create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
+    let registration = create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, registration).await.unwrap();
 
     // Update heartbeat
@@ -51,16 +48,19 @@ async fn test_heartbeat() {
 async fn test_update_health_status() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let reg = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, reg).await.unwrap();
 
     registry
-        .update_health_status(&ctx, ObjectType::ObjectTypeActor, "actor-1", HealthStatus::HealthStatusDead)
+        .update_health_status(
+            &ctx,
+            ObjectType::ObjectTypeActor,
+            "actor-1",
+            HealthStatus::HealthStatusDead,
+        )
         .await
         .unwrap();
 
@@ -123,7 +123,8 @@ async fn test_record_heartbeat_failure_degraded_then_dead() {
 #[tokio::test]
 async fn a_failure_after_a_heartbeat_counts_from_zero_again() {
     let registry = new_registry().await;
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
     let mut reg = create_test_registration("actor-reset", ObjectType::ObjectTypeActor);
     reg.max_heartbeat_failures = 2;
     registry.register(&ctx, reg).await.unwrap();
@@ -132,7 +133,10 @@ async fn a_failure_after_a_heartbeat_counts_from_zero_again() {
         .record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-reset")
         .await
         .unwrap();
-    registry.heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-reset").await.unwrap();
+    registry
+        .heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-reset")
+        .await
+        .unwrap();
     let after_heartbeat = registry
         .record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-reset")
         .await
@@ -276,8 +280,7 @@ fn healthy_actor_reg(id: &str) -> ObjectRegistration {
 async fn test_stale_scan_transitions_to_degraded() {
     let registry = make_registry_for_stale_tests().await;
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-    let admin_ctx =
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    let admin_ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
 
     registry
         .register(&ctx, healthy_actor_reg("actor-stale-1"))
@@ -313,8 +316,7 @@ async fn test_stale_scan_transitions_to_degraded() {
 async fn test_stale_scan_max_failures_transitions_to_dead() {
     let registry = make_registry_for_stale_tests().await;
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-    let admin_ctx =
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    let admin_ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
 
     let mut reg = healthy_actor_reg("actor-stale-2");
     reg.max_heartbeat_failures = 2;
@@ -349,8 +351,7 @@ async fn test_stale_scan_max_failures_transitions_to_dead() {
 async fn test_fresh_heartbeat_not_returned_by_stale_scan() {
     let registry = make_registry_for_stale_tests().await;
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-    let admin_ctx =
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    let admin_ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
 
     registry
         .register(&ctx, healthy_actor_reg("actor-stale-3"))
@@ -393,25 +394,52 @@ async fn staleness_follows_the_injected_clock() {
 
     let clock = Arc::new(ManualClock::new());
     let repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:", clock.clone()).await.unwrap(),
+        SqliteObjectRegistryRepository::new(":memory:", clock.clone())
+            .await
+            .unwrap(),
     );
     let registry = ObjectRegistryImpl::new(repo);
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-    registry.register(&ctx, healthy_actor_reg("a")).await.unwrap();
-    registry.heartbeat(&ctx, ObjectType::ObjectTypeActor, "a").await.unwrap();
+    registry
+        .register(&ctx, healthy_actor_reg("a"))
+        .await
+        .unwrap();
+    registry
+        .heartbeat(&ctx, ObjectType::ObjectTypeActor, "a")
+        .await
+        .unwrap();
 
     async fn stale_count(registry: &ObjectRegistryImpl, ctx: &RequestContext) -> usize {
-        registry.find_stale_heartbeats(ctx, THRESHOLD_SECS, None, 10).await.unwrap().len()
+        registry
+            .find_stale_heartbeats(ctx, THRESHOLD_SECS, None, 10)
+            .await
+            .unwrap()
+            .len()
     }
 
     assert_eq!(stale_count(&registry, &ctx).await, 0, "just heartbeated");
     clock.advance(std::time::Duration::from_secs(THRESHOLD_SECS as u64));
-    assert_eq!(stale_count(&registry, &ctx).await, 0, "exactly the threshold old is not stale");
+    assert_eq!(
+        stale_count(&registry, &ctx).await,
+        0,
+        "exactly the threshold old is not stale"
+    );
     clock.advance(std::time::Duration::from_secs(1));
-    assert_eq!(stale_count(&registry, &ctx).await, 1, "older than the threshold");
+    assert_eq!(
+        stale_count(&registry, &ctx).await,
+        1,
+        "older than the threshold"
+    );
 
-    registry.heartbeat(&ctx, ObjectType::ObjectTypeActor, "a").await.unwrap();
-    assert_eq!(stale_count(&registry, &ctx).await, 0, "a new heartbeat is stamped from the clock");
+    registry
+        .heartbeat(&ctx, ObjectType::ObjectTypeActor, "a")
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_count(&registry, &ctx).await,
+        0,
+        "a new heartbeat is stamped from the clock"
+    );
 }
 
 // ── Alias LRU cache tests ─────────────────────────────────────

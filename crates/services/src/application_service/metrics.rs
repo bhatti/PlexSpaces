@@ -95,15 +95,32 @@ mod tests {
     #[test]
     fn application_event_series_carry_exactly_tenant_id_and_namespace() {
         use plexspaces_actor::test_metrics::{keys, series_label_keys};
-        let service = ApplicationServiceImpl::new(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
+        let service = ApplicationServiceImpl::new(
+            Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        );
 
         service.metric_scopes.admit("t1", "app-a");
         service.metric_scopes.admit("t1", "app-b");
         let series = series_label_keys(|| {
             // Application names and ids are caller-chosen: they must not reach the labels.
-            service.count_application_event("plexspaces_node_application_deploy_attempts_total", "t1", "app-a");
-            service.count_application_event("plexspaces_node_application_deploy_success_total", "t1", "app-a");
-            service.count_application_event("plexspaces_node_application_undeploy_success_total", "t1", "app-b");
+            service.count_application_event(
+                "plexspaces_node_application_deploy_attempts_total",
+                "t1",
+                "app-a",
+            );
+            service.count_application_event(
+                "plexspaces_node_application_deploy_success_total",
+                "t1",
+                "app-a",
+            );
+            service.count_application_event(
+                "plexspaces_node_application_undeploy_success_total",
+                "t1",
+                "app-b",
+            );
         });
 
         assert_eq!(series.len(), 3, "{:?}", series.keys());
@@ -111,15 +128,28 @@ mod tests {
             assert_eq!(label_sets, &[keys(&["tenant_id", "namespace"])], "{name}");
         }
         // The attempt of a scope nobody established yet was counted under `other`.
-        let attempt_scope = ApplicationServiceImpl::new(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
-        assert_eq!(attempt_scope.metric_scopes.get("t1", "app-x").namespace, plexspaces_actor::OTHER_SCOPE_LABEL);
+        let attempt_scope = ApplicationServiceImpl::new(
+            Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        );
+        assert_eq!(
+            attempt_scope.metric_scopes.get("t1", "app-x").namespace,
+            plexspaces_actor::OTHER_SCOPE_LABEL
+        );
     }
 
     #[tokio::test]
     async fn only_a_succeeded_operation_admits_its_scope_and_a_flood_of_attempts_takes_no_slot() {
         let metrics = Arc::new(crate::metrics_service::RecordingMetricsAccess::default());
         let locator = Arc::new(ServiceLocatorImpl::new());
-        let service = ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), metrics.clone());
+        let service = ApplicationServiceImpl::new(
+            locator,
+            None,
+            std::time::Duration::from_secs(25),
+            metrics.clone(),
+        );
 
         for n in 0..500 {
             service.count_application_event(
@@ -132,7 +162,11 @@ mod tests {
         assert!(metrics.admitted().is_empty());
 
         service
-            .count_established_event("plexspaces_node_application_deploy_success_total", "t1", "prod")
+            .count_established_event(
+                "plexspaces_node_application_deploy_success_total",
+                "t1",
+                "prod",
+            )
             .await;
         assert_eq!(service.metric_scopes.get("t1", "prod").namespace, "prod");
         assert_eq!(metrics.admitted(), [("t1".to_string(), "prod".to_string())]);
@@ -140,9 +174,16 @@ mod tests {
         // Even succeeded operations of one tenant stay within its per-tenant cap.
         for n in 0..plexspaces_actor::MAX_SCOPES_PER_TENANT + 10 {
             service
-                .count_established_event("plexspaces_node_application_deploy_success_total", "t2", &format!("ns-{n}"))
+                .count_established_event(
+                    "plexspaces_node_application_deploy_success_total",
+                    "t2",
+                    &format!("ns-{n}"),
+                )
                 .await;
         }
-        assert_eq!(service.metric_scopes.admitted(), 1 + plexspaces_actor::MAX_SCOPES_PER_TENANT);
+        assert_eq!(
+            service.metric_scopes.admitted(),
+            1 + plexspaces_actor::MAX_SCOPES_PER_TENANT
+        );
     }
 }

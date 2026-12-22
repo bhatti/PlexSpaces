@@ -362,11 +362,8 @@ type Node struct {
 	//
 	// Security: Only for local development. Production should use proper cert management.
 	AutoGenerateCerts bool `protobuf:"varint,13,opt,name=auto_generate_certs,json=autoGenerateCerts,proto3" json:"auto_generate_certs,omitempty"`
-	// Cluster name for grouping nodes that share UDP/ZeroMQ channels
-	//
-	// Nodes with the same cluster_name can communicate via UDP multicast
-	// or ZeroMQ channels. Used for service discovery and channel configuration.
-	// If empty, node is not part of any cluster.
+	// Nodes sharing a cluster_name can reach each other over UDP multicast or ZeroMQ channels.
+	// Empty means the node is in no cluster.
 	ClusterName   string `protobuf:"bytes,14,opt,name=cluster_name,json=clusterName,proto3" json:"cluster_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -653,22 +650,8 @@ func (x *NodeResourceHints) GetAvailableCores() uint32 {
 	return 0
 }
 
-// Node metrics (combined resource usage and operational metrics)
-//
-// ## Purpose
-// Comprehensive metrics for a PlexSpaces node, including both resource usage
-// (CPU, memory) and operational metrics (messages, actors, connections).
-//
-// ## Design
-// Proto-first design: All node metrics are defined in proto for:
-// - Wire compatibility (gRPC metrics APIs)
-// - Language-agnostic observability
-// - Consistent metrics semantics across implementations
-//
-// ## Metrics Categories
-// - Resource metrics: CPU, memory, uptime
-// - Operational metrics: Messages routed, actors, connections
-// - All combined in one message for efficient querying
+// Resource usage (CPU, memory, uptime) and operational counters (messages routed, actors,
+// connections) for one node, returned together so a single query is enough.
 type NodeMetrics struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Resource usage metrics
@@ -3994,26 +3977,8 @@ func (x *MembershipUpdate) GetMetadata() map[string]string {
 	return nil
 }
 
-// ConnectNodes request - Erlang-style net_adm:ping
-//
-// ## Purpose
-// Connects to remote nodes by address. Each address is pinged to verify
-// connectivity and retrieve the node's ID before adding to membership.
-//
-// ## Address Format
-// Addresses should be in the format "host:port" (e.g., "node2:8000", "192.168.1.10:8000").
-// The protocol (http/https) is determined by node configuration.
-//
-// ## Example
-// ```json
-//
-//	{
-//	  "node_addresses": ["node2:8000", "192.168.1.10:8000"],
-//	  "cluster": "production",
-//	  "timeout": "5s"
-//	}
-//
-// ```
+// ConnectNodes request. Each address is "host:port" (for example "node2:8000"); the scheme
+// comes from node configuration.
 type ConnectNodesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Node addresses to connect to (e.g., "node2:8000", "192.168.1.10:8000")
@@ -4090,11 +4055,8 @@ func (x *ConnectNodesRequest) GetTimeout() *durationpb.Duration {
 	return nil
 }
 
-// ConnectNodes response
-//
-// ## Partial Success
-// Some connections may succeed while others fail. Check both maps.
-// A request is considered successful if at least one node connected.
+// ConnectNodes response. Some addresses may connect while others fail, so check both maps.
+// The call counts as successful if at least one node connected.
 type ConnectNodesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Successfully connected nodes: node_id -> address.
@@ -4168,21 +4130,7 @@ func (x *ConnectNodesResponse) GetTotalTime() *durationpb.Duration {
 	return nil
 }
 
-// DisconnectNodes request - Erlang-style erlang:disconnect_node
-//
-// ## Purpose
-// Disconnects from nodes by their node_id. The nodes are removed from
-// SWIM membership and will no longer be probed or receive gossip.
-//
-// ## Example
-// ```json
-//
-//	{
-//	  "node_ids": ["node2", "node3"],
-//	  "notify_remote": false
-//	}
-//
-// ```
+// DisconnectNodes request: node ids to drop from SWIM membership.
 type DisconnectNodesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Node IDs to disconnect from.

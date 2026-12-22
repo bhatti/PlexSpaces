@@ -27,21 +27,33 @@ use tokio::sync::RwLock;
 use super::activation_guard::{ActivationAttempt, ActivationGuard, ActivationSignal};
 use super::registry::VirtualActorRegistry;
 use super::types::{InstanceKey, VirtualActorDefinitionKey};
-use crate::{ActorRegistry, RequestContext};
 use crate::ActorId;
+use crate::{ActorRegistry, RequestContext};
 
-/// Virtual Actor Manager - manages virtual actor lifecycle.
+/// Metadata owner for virtual actors: registrations, queued messages, activation guard and LRU
+/// state.
 ///
-/// All state is scoped by tenant: every operation takes the caller's `RequestContext` and
-/// only ever sees that tenant's registrations.
+/// Every operation takes the caller's `RequestContext` and only sees that tenant's
+/// registrations. Spawning and stopping actors is done by the actor factory, which the manager
+/// calls (eviction, passivation) or which calls the manager (activation).
+///
+/// # Examples
+/// ```no_run
+/// use std::sync::Arc;
+/// use plexspaces_actor::{ActorRegistry, VirtualActorManager};
+/// use plexspaces_common::SystemClock;
+///
+/// # fn demo(actor_registry: Arc<ActorRegistry>) {
+/// let manager = VirtualActorManager::new(actor_registry, Arc::new(SystemClock));
+/// # }
+/// ```
 pub struct VirtualActorManager {
     pub(super) registry: VirtualActorRegistry,
     pub(super) actor_registry: Arc<ActorRegistry>,
     /// Time source of access stamps and of the idle check; injected so tests move it instead
     /// of waiting.
     pub(super) clock: Arc<dyn Clock>,
-    /// Max pool size per actor type (for LRU eviction); defaults to
-    /// `DEFAULT_MAX_POOL_PER_ACTOR_TYPE`.
+    /// Most active instances per actor type before LRU eviction starts.
     pub(super) max_pool_per_actor_type: Arc<RwLock<u32>>,
     /// Single-flight activation: the first caller for an instance holds the guard, later
     /// callers wait on its signal instead of activating again (thundering herd).

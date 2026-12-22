@@ -76,10 +76,7 @@ pub fn remove_app_storage_dir(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let expected = base
-        .canonicalize()?
-        .join(tenant_id)
-        .join(application_id);
+    let expected = base.canonicalize()?.join(tenant_id).join(application_id);
     if canonical_dir != expected {
         return Err(AppStorageError::OutsideBase(dir));
     }
@@ -144,7 +141,9 @@ mod tests {
         std::fs::create_dir_all(&victim).unwrap();
         assert!(matches!(
             remove_app_storage_dir(base.path(), "acme", "../../victim"),
-            Err(AppStorageError::InvalidName(ScopeNameError::InvalidCharacters))
+            Err(AppStorageError::InvalidName(
+                ScopeNameError::InvalidCharacters
+            ))
         ));
         assert!(victim.exists());
     }

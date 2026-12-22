@@ -37,12 +37,11 @@ fn node_application_info(
     info: plexspaces_proto::application::v1::ApplicationInfo,
 ) -> NodeApplicationInfo {
     // Convert status enum value to string
-    let status_str = match plexspaces_proto::application::v1::ApplicationStatus::try_from(
-        info.status,
-    ) {
-        Ok(s) => format!("{:?}", s),
-        Err(_) => "Unknown".to_string(),
-    };
+    let status_str =
+        match plexspaces_proto::application::v1::ApplicationStatus::try_from(info.status) {
+            Ok(s) => format!("{:?}", s),
+            Err(_) => "Unknown".to_string(),
+        };
     NodeApplicationInfo {
         name: info.name,
         version: info.version,

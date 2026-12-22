@@ -200,7 +200,9 @@ impl DynamoDBKVStore {
         delta: i64,
     ) -> KeyValueStoreResult<Option<i64>> {
         let Some(existing) = self.fetch(ctx, key).await? else {
-            let created = self.put_if_absent(ctx, key, delta.to_be_bytes().to_vec()).await?;
+            let created = self
+                .put_if_absent(ctx, key, delta.to_be_bytes().to_vec())
+                .await?;
             return Ok(created.then_some(delta));
         };
         let current = decode_counter(&value_of(&existing)?)?;
@@ -225,7 +227,12 @@ impl DynamoDBKVStore {
         let wanted = KeysAndAttributes::builder()
             .set_keys(Some(
                 keys.iter()
-                    .map(|key| Item::from([("pk".to_string(), text(pk)), ("sk".to_string(), text(sort_key(key)))]))
+                    .map(|key| {
+                        Item::from([
+                            ("pk".to_string(), text(pk)),
+                            ("sk".to_string(), text(sort_key(key))),
+                        ])
+                    })
                     .collect(),
             ))
             .consistent_read(true)
@@ -242,12 +249,20 @@ impl DynamoDBKVStore {
                 .send()
                 .await
                 .map_err(sdk_error("dynamodb batch_get_item"))?;
-            for item in output.responses().and_then(|r| r.get(&self.table_name)).into_iter().flatten() {
+            for item in output
+                .responses()
+                .and_then(|r| r.get(&self.table_name))
+                .into_iter()
+                .flatten()
+            {
                 if is_live(item, now) {
                     found.insert(key_of(item)?, value_of(item)?);
                 }
             }
-            match output.unprocessed_keys().and_then(|u| u.get(&self.table_name)) {
+            match output
+                .unprocessed_keys()
+                .and_then(|u| u.get(&self.table_name))
+            {
                 Some(rest) if !rest.keys().is_empty() => pending = rest.clone(),
                 _ => return Ok(found),
             }
@@ -273,7 +288,10 @@ impl DynamoDBKVStore {
                 .send()
                 .await
                 .map_err(sdk_error("dynamodb batch_write_item"))?;
-            match output.unprocessed_items().and_then(|u| u.get(&self.table_name)) {
+            match output
+                .unprocessed_items()
+                .and_then(|u| u.get(&self.table_name))
+            {
                 Some(rest) if !rest.is_empty() => pending = rest.clone(),
                 _ => return Ok(()),
             }
@@ -286,7 +304,11 @@ impl DynamoDBKVStore {
 impl KeyValueStore for DynamoDBKVStore {
     async fn get(&self, ctx: &RequestContext, key: &str) -> KeyValueStoreResult<Option<Vec<u8>>> {
         require_tenant(ctx)?;
-        self.fetch(ctx, key).await?.as_ref().map(value_of).transpose()
+        self.fetch(ctx, key)
+            .await?
+            .as_ref()
+            .map(value_of)
+            .transpose()
     }
 
     async fn put(
@@ -308,7 +330,8 @@ impl KeyValueStore for DynamoDBKVStore {
     ) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
         let expires_at = expiry_epoch_secs(ttl);
-        self.write(item(partition(ctx), key, value, Some(expires_at))).await
+        self.write(item(partition(ctx), key, value, Some(expires_at)))
+            .await
     }
 
     async fn delete(&self, ctx: &RequestContext, key: &str) -> KeyValueStoreResult<()> {
@@ -368,7 +391,10 @@ impl KeyValueStore for DynamoDBKVStore {
         require_tenant(ctx)?;
         match expected {
             None => self.put_if_absent(ctx, key, new_value).await,
-            Some(expected) => self.replace_if_unchanged(ctx, key, expected, new_value).await,
+            Some(expected) => {
+                self.replace_if_unchanged(ctx, key, expected, new_value)
+                    .await
+            }
         }
     }
 
@@ -457,7 +483,11 @@ impl DynamoDBKVStore {
 /// Partition key for the context's scope: `{tenant}#{namespace}`, each segment percent-encoded
 /// so a name containing `#` cannot produce another scope's partition.
 fn partition(ctx: &RequestContext) -> String {
-    format!("{}#{}", key_segment(ctx.tenant_id()), key_segment(ctx.namespace()))
+    format!(
+        "{}#{}",
+        key_segment(ctx.tenant_id()),
+        key_segment(ctx.namespace())
+    )
 }
 
 fn now_secs() -> i64 {
@@ -486,7 +516,9 @@ fn key_of(item: &Item) -> KeyValueStoreResult<String> {
     string_attribute(item, "sk")?
         .strip_prefix('k')
         .map(str::to_string)
-        .ok_or_else(|| KeyValueStoreError::StorageError("dynamodb item has a malformed sort key".into()))
+        .ok_or_else(|| {
+            KeyValueStoreError::StorageError("dynamodb item has a malformed sort key".into())
+        })
 }
 
 /// Builds a stored item; without `expires_at` the item never expires.

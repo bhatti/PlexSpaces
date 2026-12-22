@@ -18,7 +18,6 @@
 
 //! The node-level workflow runner
 //!
-//! ## Purpose
 //! A [`WorkflowRunner`] owns the workflow executions ONE NODE runs: it creates them owned by
 //! the node and runs them detached, keeps their heartbeat fresh (the executor does the beating,
 //! the runner never beats separately), takes over the executions of nodes that stopped
@@ -26,7 +25,6 @@
 //! them, waits for every task and releases the node's ownership so that peers take the
 //! executions over at once instead of after the stale threshold.
 //!
-//! ## Architecture Context
 //! The runner is node-agnostic logic: it takes the storage (`Arc<dyn WorkflowStorage>`), the step
 //! dispatcher, the node id, a [`Clock`] and a [`RunnerConfig`], and knows nothing about `Node`.
 //! The node holds one
@@ -41,7 +39,7 @@
 //!   `release_ownership` once per distinct `(tenant, namespace)` scope of the runs that were live
 //!   at stop time. Releasing before every task has ended would let a still-running task write
 //!   one more step after a peer took the execution over (the zombie window of
-//!   [`ExecutionHeartbeat`](crate::ExecutionHeartbeat)). `RunnerConfig::drain` > 0 lets the runs
+//!   [`ExecutionHeartbeat`]). `RunnerConfig::drain` > 0 lets the runs
 //!   finish first, bounded. If the deadline passes mid-release the remaining scopes stay owned
 //!   and peers take them after the stale threshold, exactly like after a crash: they are logged
 //!   and reported in [`RunnerStopReport`] and the node counts a stage timeout.
@@ -92,7 +90,7 @@
 //! - **`resume` goes through the runner too** (`WorkflowControlActor`'s `resume`): it claims the
 //!   execution if another owner's heartbeat is stale, then runs it under the same heartbeat,
 //!   capacity and join rules as a takeover by the supervisor, detached.
-//! - **`scan_once` is public but needs the [`RecoveryScope`] proof** (call-site proof like the
+//! - **`scan_once` is public but needs the `RecoveryScope` proof** (call-site proof like the
 //!   storage API, so no request path can reach the cross-tenant scan by accident); the
 //!   supervisor builds its own. It returns at once, claiming nothing, once the runner is closed.
 //! - **Metrics are reported through [`RunnerMetrics`]** with bounded tenant/namespace labels.
@@ -150,8 +148,8 @@ mod tests;
 
 pub use config::RunnerConfig;
 pub use metrics::{ClaimResult, RunOutcome, RunnerMetrics, ScanResult};
-pub use supervisor::ScanSummary;
 use supervisor::Claimed;
+pub use supervisor::ScanSummary;
 
 /// Why the runner did not do what it was asked.
 #[derive(Debug, thiserror::Error)]
@@ -393,8 +391,8 @@ impl WorkflowRunner {
     ) -> Result<Self, WorkflowError> {
         config.validate()?;
         let node_id = node_id.into();
-        let heartbeat =
-            ExecutionHeartbeat::new(node_id.clone(), clock).with_interval(config.heartbeat_interval);
+        let heartbeat = ExecutionHeartbeat::new(node_id.clone(), clock)
+            .with_interval(config.heartbeat_interval);
         let inner = Inner {
             executor: WorkflowExecutor::new(storage.clone(), dispatcher).with_fan_out_limits(
                 FanOutLimits {
@@ -447,11 +445,14 @@ impl WorkflowRunner {
         labels: HashMap<String, String>,
     ) -> Result<String, RunnerError> {
         self.inner.refuse_when_closed()?;
-        let permit = self.inner.runs.clone().try_acquire_owned().map_err(|_| {
-            RunnerError::AtCapacity {
-                limit: self.inner.config.max_concurrent_runs,
-            }
-        })?;
+        let permit =
+            self.inner
+                .runs
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| RunnerError::AtCapacity {
+                    limit: self.inner.config.max_concurrent_runs,
+                })?;
         let created = self
             .inner
             .executor
@@ -492,13 +493,20 @@ impl WorkflowRunner {
     /// backed off); `Workflow(Execution)` if the execution had been taken over
     /// `max_resume_attempts` times: it is failed instead of resumed; `NotFound`,
     /// `PermissionDenied`, `Storage`.
-    pub async fn resume(&self, ctx: &RequestContext, execution_id: &str) -> Result<(), RunnerError> {
+    pub async fn resume(
+        &self,
+        ctx: &RequestContext,
+        execution_id: &str,
+    ) -> Result<(), RunnerError> {
         self.inner.refuse_when_closed()?;
-        let permit = self.inner.resumes.clone().try_acquire_owned().map_err(|_| {
-            RunnerError::AtCapacity {
+        let permit = self
+            .inner
+            .resumes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RunnerError::AtCapacity {
                 limit: self.inner.config.max_concurrent_resumes,
-            }
-        })?;
+            })?;
         if self.inner.is_live(&RunKey::of(ctx, execution_id)) {
             return Err(already_running(execution_id).into());
         }
@@ -657,7 +665,10 @@ impl WorkflowRunner {
     ) {
         let mut remaining = scopes.into_iter();
         while let Some((scope, ctx)) = remaining.next() {
-            let release = self.inner.storage.release_ownership(&ctx, &self.inner.node_id);
+            let release = self
+                .inner
+                .storage
+                .release_ownership(&ctx, &self.inner.node_id);
             match timeout_at(deadline, release).await {
                 Ok(Ok(count)) => {
                     report.released += count;
@@ -693,7 +704,9 @@ struct Stopping {
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(crate) fn is_live(&self, key: &RunKey) -> bool {
@@ -734,7 +747,10 @@ impl Inner {
                 handle.abort();
             }
             stopping.handles.extend(run.handle.take());
-            stopping.scopes.entry(key.scope()).or_insert_with(|| run.ctx.clone());
+            stopping
+                .scopes
+                .entry(key.scope())
+                .or_insert_with(|| run.ctx.clone());
         }
         stopping
     }
@@ -770,7 +786,12 @@ impl Inner {
             let notified = self.run_ended.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.lock().live.get(key).is_some_and(|run| run.serial == serial) {
+            if !self
+                .lock()
+                .live
+                .get(key)
+                .is_some_and(|run| run.serial == serial)
+            {
                 return;
             }
             notified.await;
@@ -922,5 +943,7 @@ impl Inner {
 
 /// The error for a second run of an execution this node already runs.
 fn already_running(execution_id: &str) -> WorkflowError {
-    WorkflowError::ConcurrentUpdate(format!("Execution {execution_id} already runs on this node"))
+    WorkflowError::ConcurrentUpdate(format!(
+        "Execution {execution_id} already runs on this node"
+    ))
 }

@@ -88,8 +88,16 @@ impl TryFrom<WorkflowExecutionRow> for WorkflowExecution {
             definition_version: row.definition_version,
             status: row.status as i32,
             current_step_id: row.current_step_id.unwrap_or_default(),
-            input: row.input.as_ref().map(json_value_to_prost_value).transpose()?,
-            output: row.output.as_ref().map(json_value_to_prost_value).transpose()?,
+            input: row
+                .input
+                .as_ref()
+                .map(json_value_to_prost_value)
+                .transpose()?,
+            output: row
+                .output
+                .as_ref()
+                .map(json_value_to_prost_value)
+                .transpose()?,
             error: row.error.unwrap_or_default(),
             node_id: row.node_id.unwrap_or_default(),
             created_at: None,
@@ -113,8 +121,16 @@ impl TryFrom<StepExecutionRow> for StepExecution {
             execution_id: row.execution_id,
             step_id: row.step_id,
             status: row.status as i32,
-            input: row.input.as_ref().map(json_value_to_prost_value).transpose()?,
-            output: row.output.as_ref().map(json_value_to_prost_value).transpose()?,
+            input: row
+                .input
+                .as_ref()
+                .map(json_value_to_prost_value)
+                .transpose()?,
+            output: row
+                .output
+                .as_ref()
+                .map(json_value_to_prost_value)
+                .transpose()?,
             error: row.error.unwrap_or_default(),
             attempt: row.attempt,
             started_at: None,
@@ -360,9 +376,10 @@ where
 /// its side effects. Rejected: skipping with a warning, as the other lists do (those lists
 /// show data to a person; this one drives a decision). With paging, the page that holds the row
 /// fails.
-pub(super) fn strict_step(keyed: Keyed<StepExecutionRow>) -> Result<StepExecutionRow, WorkflowError> {
+pub(super) fn strict_step(
+    keyed: Keyed<StepExecutionRow>,
+) -> Result<StepExecutionRow, WorkflowError> {
     keyed
         .row
         .map_err(|error| unreadable_row("step_execution", &keyed.id, &error))
 }
-

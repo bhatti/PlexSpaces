@@ -36,7 +36,6 @@ mod tests {
         // Not recovery-related, so memory is appropriate
         // For in-memory SQLite, use max_connections=1 to ensure all operations share the same database
         use sqlx::any::AnyPoolOptions;
-        
 
         let db_url = "sqlite::memory:";
 
@@ -119,9 +118,17 @@ mod tests {
         let host_a = create_test_host_functions_with_blob(service.clone());
         let host_b = Arc::new(
             HostFunctions::with_all_services(
-                None, None, None, None, None, None, None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 Some(service.clone()),
-                None, None, None,
+                None,
+                None,
+                None,
             )
             .with_tenant("tenant-b".to_string(), "test-ns".to_string()),
         );
@@ -149,7 +156,10 @@ mod tests {
             .await;
         // Another tenant's blob looks like a missing one: the refusal does not reveal it exists.
         let refusal = stolen.expect_err("tenant-b read tenant-a's blob by claiming tenant-a");
-        assert!(refusal.starts_with(r#"{"code":"actor-not-found""#), "{refusal}");
+        assert!(
+            refusal.starts_with(r#"{"code":"actor-not-found""#),
+            "{refusal}"
+        );
         let own = a
             .download(
                 test_context("tenant-b", "test-ns"),
@@ -172,9 +182,17 @@ mod tests {
         let (service, _temp_dir) = create_test_blob_service().await;
         let host_in = |tenant: &str| {
             let functions = HostFunctions::with_all_services(
-                None, None, None, None, None, None, None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 Some(service.clone()),
-                None, None, None,
+                None,
+                None,
+                None,
             )
             .with_tenant(tenant.to_string(), "test-ns".to_string());
             SimpleHostImpl::new(
@@ -187,15 +205,25 @@ mod tests {
         let mut other = host_in("tenant-b");
 
         let blob_id = owner
-            .blob_upload("secret.txt".to_string(), b"a-secret".to_vec(), "text/plain".to_string())
+            .blob_upload(
+                "secret.txt".to_string(),
+                b"a-secret".to_vec(),
+                "text/plain".to_string(),
+            )
             .await
             .unwrap();
 
         for key in [blob_id.clone(), "secret.txt".to_string()] {
-            let refusal = other.blob_download(key).await.expect_err("tenant-b read tenant-a's blob");
+            let refusal = other
+                .blob_download(key)
+                .await
+                .expect_err("tenant-b read tenant-a's blob");
             assert!(refusal.starts_with("Blob not found"), "{refusal}");
         }
-        assert_eq!(owner.blob_download(blob_id).await.unwrap(), b"a-secret".to_vec());
+        assert_eq!(
+            owner.blob_download(blob_id).await.unwrap(),
+            b"a-secret".to_vec()
+        );
     }
 
     #[tokio::test]

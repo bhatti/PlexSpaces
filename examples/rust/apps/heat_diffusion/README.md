@@ -104,3 +104,7 @@ That means the final benchmark output reflects:
 - one `worker` child type with explicit `args.role = "worker"` used for shard-group worker spawning
 
 Role is required during WASM actor initialization. Missing or invalid role configuration fails actor startup instead of defaulting to a fallback role.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

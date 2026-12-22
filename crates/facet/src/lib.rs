@@ -44,11 +44,11 @@ pub use facet::{
     BeforeInterceptOutcome, ErrorHandling, Facet, FacetError, FacetMetadata, FacetRejection,
     InterceptResult,
 };
-pub use plexspaces_proto::facets::v1::FacetRejectionCode;
 pub use facet_container::FacetContainer;
 pub use facet_registry::{FacetFactory, FacetRegistry};
 pub use logging_facet::{LoggingFacet, LOGGING_FACET_DEFAULT_PRIORITY};
 pub use metrics_facet::{MetricsFacet, METRICS_FACET_DEFAULT_PRIORITY};
+pub use plexspaces_proto::facets::v1::FacetRejectionCode;
 
 // Facet Manager - centralized facet management (keys actors by string ID)
 pub mod facet_manager;

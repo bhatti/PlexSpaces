@@ -227,7 +227,10 @@ async fn start_vm(
     vm.start_firecracker()
         .await
         .context("Failed to start Firecracker")?;
-    println!("   ✓ Firecracker started (pid {})", vm.pid().unwrap_or_default());
+    println!(
+        "   ✓ Firecracker started (pid {})",
+        vm.pid().unwrap_or_default()
+    );
     if let Err(e) = vm.boot().await {
         // A VM that failed to boot still owns a process and files.
         let _ = vm.stop().await;
@@ -325,8 +328,7 @@ async fn deploy_app_to_node(node_addr: &str, vm_id: &str, wasm_path: &Path) -> R
         .unwrap_or("app");
     let request = app_deploy_request(vm_id, app_name, wasm_bytes);
 
-    // Same client as `plexspaces deploy`: 5 MiB message limits (this call used tonic's 4 MiB
-    // default before; a module between 4 and 5 MiB now deploys).
+    // Same client as `plexspaces deploy`, with the 5 MiB message limits.
     let mut client = crate::application::connect_deploy_client(node_addr).await?;
     let response = client
         .deploy_application(tonic::Request::new(request))
@@ -357,10 +359,8 @@ fn app_deploy_request(
     app_name: &str,
     wasm_bytes: Vec<u8>,
 ) -> plexspaces_proto::application::v1::DeployApplicationRequest {
-    let mut spec = crate::application::default_app_spec(
-        app_name,
-        crate::application::DEFAULT_APP_VERSION,
-    );
+    let mut spec =
+        crate::application::default_app_spec(app_name, crate::application::DEFAULT_APP_VERSION);
     spec.description = format!("Application deployed with VM {}", vm_id);
     let app_id = format!("{}-{}", vm_id, app_name);
     crate::application::build_deploy_request(&app_id, spec, Some(wasm_bytes))
@@ -459,7 +459,8 @@ mod tests {
         let request = app_deploy_request("vm-1", "calc", vec![9]);
 
         assert_eq!(request.application_id, "vm-1-calc");
-        let mut expected = plexspaces_services::create_default_application_spec("calc", "1.0.0", None);
+        let mut expected =
+            plexspaces_services::create_default_application_spec("calc", "1.0.0", None);
         expected.description = "Application deployed with VM vm-1".to_string();
         assert_eq!(request.config, Some(expected));
         assert_eq!(request.wasm_module.unwrap().module_bytes, [9]);
@@ -502,7 +503,10 @@ mod tests {
         .unwrap();
         assert_eq!(overridden.kernel_image_path, "/k2");
         assert_eq!(overridden.rootfs.path_on_host, "/r2");
-        assert!(overridden.rootfs.is_read_only, "the rest of the drive keeps the file's settings");
+        assert!(
+            overridden.rootfs.is_read_only,
+            "the rest of the drive keeps the file's settings"
+        );
     }
 
     #[test]
@@ -536,6 +540,8 @@ mod tests {
         assert!(build_vm_config("vm-5", Some(&too_big), None, None).is_err());
 
         assert!(build_vm_config("../x", None, None, None).is_err());
-        assert!(build_vm_config("vm-5", Some(&dir.path().join("missing.json")), None, None).is_err());
+        assert!(
+            build_vm_config("vm-5", Some(&dir.path().join("missing.json")), None, None).is_err()
+        );
     }
 }

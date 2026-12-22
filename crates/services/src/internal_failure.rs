@@ -48,11 +48,23 @@ mod tests {
     fn a_factory_refusal_keeps_its_code_and_other_failures_hide_their_text() {
         use plexspaces_actor::ActorFactoryError as E;
         let code = |e: E| factory_status("spawn actor", &e).code();
-        assert_eq!(code(E::LimitReached("actor limit")), tonic::Code::ResourceExhausted);
-        assert_eq!(code(E::ClassNotRegistered("c".into())), tonic::Code::FailedPrecondition);
-        assert_eq!(code(E::ScopeViolation("x".into())), tonic::Code::PermissionDenied);
+        assert_eq!(
+            code(E::LimitReached("actor limit")),
+            tonic::Code::ResourceExhausted
+        );
+        assert_eq!(
+            code(E::ClassNotRegistered("c".into())),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            code(E::ScopeViolation("x".into())),
+            tonic::Code::PermissionDenied
+        );
         assert_eq!(code(E::NotFound("a".into())), tonic::Code::NotFound);
-        let refused = factory_status("spawn actor", &E::ScopeViolation("ns 'other' of actor x".into()));
+        let refused = factory_status(
+            "spawn actor",
+            &E::ScopeViolation("ns 'other' of actor x".into()),
+        );
         assert_eq!(refused.message(), SCOPE_VIOLATION_MESSAGE);
         assert!(!refused.message().contains("other"));
         let hidden = factory_status("spawn actor", &E::Other("disk path /x".into()));

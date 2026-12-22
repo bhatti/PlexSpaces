@@ -92,7 +92,9 @@ impl Supervisor {
             }
             let held = tokio::time::Instant::now();
             let text = exit_reason_to_string(&reason);
-            let outcome = self.apply_failure(id, Some(instance), text, Some(reason), true).await;
+            let outcome = self
+                .apply_failure(id, Some(instance), text, Some(reason), true)
+                .await;
             self.record_turn_hold(held.elapsed());
             outcome
         };
@@ -100,7 +102,9 @@ impl Supervisor {
         // is retried after a delay, outside the turn, until it starts or the budget is spent.
         // The tenant cap is as transient as a failed start: another actor may stop meanwhile.
         let retryable = |outcome: &Result<(), SupervisorError>| {
-            outcome.as_ref().is_err_and(SupervisorError::is_retryable_start)
+            outcome
+                .as_ref()
+                .is_err_and(SupervisorError::is_retryable_start)
         };
         let retried = retryable(&outcome);
         // At most the budget of retries per failure, whatever the window: a backoff longer than
@@ -114,7 +118,10 @@ impl Supervisor {
                 break;
             }
             retries += 1;
-            if !self.sleep_unless_shut_down(self.retry_delay(id).await).await {
+            if !self
+                .sleep_unless_shut_down(self.retry_delay(id).await)
+                .await
+            {
                 return;
             }
             let _turn = self.restart_turn.lock().await;
@@ -175,19 +182,25 @@ impl Supervisor {
             .filter(|&&restarted| now.duration_since(restarted) < window)
             .count();
         let policy_delay = match RestartPolicy::try_from(&child.spec.proto) {
-            Ok(RestartPolicy::ExponentialBackoff { initial_delay_ms, max_delay_ms, factor }) => {
-                Duration::from_millis(calculate_backoff_delay(
-                    recent_restarts as u32,
-                    initial_delay_ms,
-                    max_delay_ms,
-                    factor,
-                ))
-            }
+            Ok(RestartPolicy::ExponentialBackoff {
+                initial_delay_ms,
+                max_delay_ms,
+                factor,
+            }) => Duration::from_millis(calculate_backoff_delay(
+                recent_restarts as u32,
+                initial_delay_ms,
+                max_delay_ms,
+                factor,
+            )),
             _ => Duration::ZERO,
         };
         // The floor applies to every policy once a restart is in the window: a child that
         // crashes right after start must not spin the supervisor at full speed.
-        if recent_restarts == 0 { policy_delay } else { policy_delay.max(MIN_RESTART_SPACING) }
+        if recent_restarts == 0 {
+            policy_delay
+        } else {
+            policy_delay.max(MIN_RESTART_SPACING)
+        }
     }
 
     /// Whether `instance` is still the child's running instance (the child exists and was not
@@ -232,7 +245,10 @@ impl Supervisor {
                 self.mark_failed();
             }
             self.unregister_child_relationship(&child.scope, &id).await;
-            self.emit(SupervisorEventType::SupervisorEventChildStopped, id.to_string());
+            self.emit(
+                SupervisorEventType::SupervisorEventChildStopped,
+                id.to_string(),
+            );
         }
     }
 }

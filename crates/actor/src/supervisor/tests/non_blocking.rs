@@ -30,10 +30,15 @@ use super::common::{create_child_spec_sync, create_test_supervisor, test_actor_i
 use crate::actor_registry::ActorRegistrationParams;
 use crate::supervisor::restart::RETIRE_PHASE_TIMEOUT;
 use crate::supervisor::{RestartPolicy, SupervisionStrategy, Supervisor};
-use crate::{ActorId, ActorRegistry, ActorStateHandle, MessageSender, RequestContext, RequestContextExt};
+use crate::{
+    ActorId, ActorRegistry, ActorStateHandle, MessageSender, RequestContext, RequestContextExt,
+};
 
 fn one_for_one(max_restarts: u32) -> SupervisionStrategy {
-    SupervisionStrategy::OneForOne { max_restarts, within_seconds: 60 }
+    SupervisionStrategy::OneForOne {
+        max_restarts,
+        within_seconds: 60,
+    }
 }
 
 #[tokio::test]
@@ -106,7 +111,10 @@ async fn a_child_supervisor_in_backoff_does_not_hold_the_restart_turn() {
     while let Ok(event) = parent_events.try_recv() {
         restarted |= event.event_type == SupervisorEventType::SupervisorEventChildRestarted as i32;
     }
-    assert!(restarted, "the child supervisor was restarted after its backoff");
+    assert!(
+        restarted,
+        "the child supervisor was restarted after its backoff"
+    );
 }
 
 #[tokio::test]
@@ -115,7 +123,10 @@ async fn failure_handling_does_not_wait_for_room_in_a_full_event_channel() {
     let (supervisor, mut events) =
         create_test_supervisor("sup".to_string(), one_for_one(1000)).await;
     supervisor
-        .add_child(create_child_spec_sync("worker".to_string(), RestartPolicy::Permanent))
+        .add_child(create_child_spec_sync(
+            "worker".to_string(),
+            RestartPolicy::Permanent,
+        ))
         .await
         .unwrap();
 
@@ -131,27 +142,47 @@ async fn failure_handling_does_not_wait_for_room_in_a_full_event_channel() {
     while events.try_recv().is_ok() {
         queued += 1;
     }
-    assert_eq!(queued, 100, "the channel holds its capacity; the rest was dropped");
+    assert_eq!(
+        queued, 100,
+        "the channel holds its capacity; the rest was dropped"
+    );
 }
 
 #[tokio::test]
 async fn the_failure_latch_is_set_although_the_event_channel_is_full() {
     let (supervisor, _events) = create_test_supervisor("sup".to_string(), one_for_one(1)).await;
     supervisor
-        .add_child(create_child_spec_sync("worker".to_string(), RestartPolicy::Permanent))
+        .add_child(create_child_spec_sync(
+            "worker".to_string(),
+            RestartPolicy::Permanent,
+        ))
         .await
         .unwrap();
     // The exhaustion event cannot be queued: the latch must not depend on it.
     for _ in 0..101 {
-        supervisor.emit(SupervisorEventType::SupervisorEventChildStarted, "x".to_string());
+        supervisor.emit(
+            SupervisorEventType::SupervisorEventChildStarted,
+            "x".to_string(),
+        );
     }
 
     let id = test_actor_id("worker");
-    supervisor.handle_failure(&id, "boom".to_string(), None).await.unwrap();
-    let spent = supervisor.handle_failure(&id, "boom".to_string(), None).await;
+    supervisor
+        .handle_failure(&id, "boom".to_string(), None)
+        .await
+        .unwrap();
+    let spent = supervisor
+        .handle_failure(&id, "boom".to_string(), None)
+        .await;
 
-    assert!(matches!(spent, Err(crate::SupervisorError::MaxRestartsExceeded)));
-    assert!(*supervisor.failure().borrow(), "a spent budget latches without an event");
+    assert!(matches!(
+        spent,
+        Err(crate::SupervisorError::MaxRestartsExceeded)
+    ));
+    assert!(
+        *supervisor.failure().borrow(),
+        "a spent budget latches without an event"
+    );
 }
 
 #[test]
@@ -162,7 +193,10 @@ fn dropped_supervisor_events_are_counted_per_scope() {
         let (supervisor, _events) =
             create_test_supervisor("sup".to_string(), one_for_one(1000)).await;
         for _ in 0..101 {
-            supervisor.emit(SupervisorEventType::SupervisorEventChildStarted, "x".to_string());
+            supervisor.emit(
+                SupervisorEventType::SupervisorEventChildStarted,
+                "x".to_string(),
+            );
         }
     });
 
@@ -204,7 +238,10 @@ impl MessageSender for UnresponsiveSender {
 /// One-for-all over `names`, each child watched by a monitor that never answers, so every
 /// teardown runs into its timeout.
 async fn group_with_stuck_teardowns(names: &[&str]) -> Supervisor {
-    let strategy = SupervisionStrategy::OneForAll { max_restarts: 5, within_seconds: 60 };
+    let strategy = SupervisionStrategy::OneForAll {
+        max_restarts: 5,
+        within_seconds: 60,
+    };
     let (supervisor, _events) = create_test_supervisor("sup".to_string(), strategy).await;
     let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
     let observer = ActorId::new("observer", "worker", "default", "test-node").unwrap();
@@ -225,12 +262,20 @@ async fn group_with_stuck_teardowns(names: &[&str]) -> Supervisor {
         .unwrap();
     for name in names {
         supervisor
-            .add_child(create_child_spec_sync((*name).to_string(), RestartPolicy::Permanent))
+            .add_child(create_child_spec_sync(
+                (*name).to_string(),
+                RestartPolicy::Permanent,
+            ))
             .await
             .unwrap();
         supervisor
             .actor_registry
-            .local_monitor(&scope, &test_actor_id(name), &observer, format!("monitor-{name}"))
+            .local_monitor(
+                &scope,
+                &test_actor_id(name),
+                &observer,
+                format!("monitor-{name}"),
+            )
             .await
             .unwrap();
     }
@@ -244,7 +289,10 @@ async fn a_group_restart_waits_for_stuck_teardowns_within_one_shared_deadline() 
     tokio::time::pause();
     let started = tokio::time::Instant::now();
 
-    supervisor.handle_failure(&test_actor_id("a"), "boom".to_string(), None).await.unwrap();
+    supervisor
+        .handle_failure(&test_actor_id("a"), "boom".to_string(), None)
+        .await
+        .unwrap();
 
     // Four stuck teardowns of 10 s each would hold the restart turn for 40 s; the shared
     // deadline holds it for exactly one phase timeout (the lower bound shows they were awaited).
@@ -260,10 +308,12 @@ fn a_teardown_that_never_finishes_does_not_block_the_restart() {
     use crate::test_metrics::{keys, series_label_keys_async};
 
     let series = series_label_keys_async(async {
-        let (supervisor, _events) =
-            create_test_supervisor("sup".to_string(), one_for_one(5)).await;
+        let (supervisor, _events) = create_test_supervisor("sup".to_string(), one_for_one(5)).await;
         supervisor
-            .add_child(create_child_spec_sync("watched".to_string(), RestartPolicy::Permanent))
+            .add_child(create_child_spec_sync(
+                "watched".to_string(),
+                RestartPolicy::Permanent,
+            ))
             .await
             .unwrap();
         let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
@@ -281,10 +331,16 @@ fn a_teardown_that_never_finishes_does_not_block_the_restart() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         supervisor
             .actor_registry
-            .local_monitor(&scope, &test_actor_id("watched"), &observer, "monitor-1".to_string())
+            .local_monitor(
+                &scope,
+                &test_actor_id("watched"),
+                &observer,
+                "monitor-1".to_string(),
+            )
             .await
             .unwrap();
         // Paused only after setup: the SQLite connect of the object registry needs real time.
@@ -295,7 +351,10 @@ fn a_teardown_that_never_finishes_does_not_block_the_restart() {
             .await
             .unwrap();
 
-        assert_eq!(supervisor.children.read().await[&test_actor_id("watched")].restart_count, 1);
+        assert_eq!(
+            supervisor.children.read().await[&test_actor_id("watched")].restart_count,
+            1
+        );
     });
 
     assert_eq!(

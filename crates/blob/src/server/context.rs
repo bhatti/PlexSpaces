@@ -66,7 +66,10 @@ fn allowed_namespaces(headers: &HeaderMap) -> BlobResult<Vec<String>> {
     if values.next().is_some() {
         return Err(denied());
     }
-    Ok(first.to_str().map(parse_allowed_namespaces_header).unwrap_or_default())
+    Ok(first
+        .to_str()
+        .map(parse_allowed_namespaces_header)
+        .unwrap_or_default())
 }
 
 /// Build the [`RequestContext`] of a request from its (already authenticated) headers and the
@@ -84,7 +87,10 @@ pub fn authorized_blob_context(
         .ok_or_else(|| BlobError::Unauthenticated("request was not authenticated".to_string()))?
         .auth_enabled();
     let text = |name: &str| {
-        headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty())
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
     };
     let tenant = text(TENANT_HEADER).ok_or_else(|| {
         BlobError::Unauthenticated(format!(
@@ -98,7 +104,11 @@ pub fn authorized_blob_context(
     // Without authentication nothing vouches for the admin flag or the grant, so neither is read
     // (and the context is unrestricted anyway).
     let admin = auth_enabled && matches!(text(ADMIN_HEADER), Some("true" | "1"));
-    let allowed_namespaces = if auth_enabled { allowed_namespaces(headers)? } else { Vec::new() };
+    let allowed_namespaces = if auth_enabled {
+        allowed_namespaces(headers)?
+    } else {
+        Vec::new()
+    };
     let skeleton = RequestContext {
         tenant_id: tenant.to_string(),
         namespace: namespace.to_string(),
@@ -112,7 +122,8 @@ pub fn authorized_blob_context(
         other => BlobError::Unauthenticated(other.to_string()),
     })?;
     // `from_auth` checks a named namespace; the empty one is a scope of its own for blobs.
-    ctx.authorize_namespace(ctx.namespace()).map_err(|_| denied())?;
+    ctx.authorize_namespace(ctx.namespace())
+        .map_err(|_| denied())?;
     Ok(ctx)
 }
 
@@ -135,10 +146,7 @@ mod tests {
         extensions
     }
 
-    fn build(
-        pairs: &[(&'static str, &str)],
-        auth_enabled: bool,
-    ) -> BlobResult<RequestContext> {
+    fn build(pairs: &[(&'static str, &str)], auth_enabled: bool) -> BlobResult<RequestContext> {
         authorized_blob_context(&headers(pairs), &marked(auth_enabled))
     }
 
@@ -175,7 +183,10 @@ mod tests {
     #[test]
     fn authentication_off_is_unrestricted_and_the_empty_namespace_is_its_own_scope() {
         let ctx = build(&[("x-tenant-id", "t"), ("x-user-id", "u")], false).unwrap();
-        assert_eq!((ctx.tenant_id(), ctx.namespace(), ctx.user_id()), ("t", "", Some("u")));
+        assert_eq!(
+            (ctx.tenant_id(), ctx.namespace(), ctx.user_id()),
+            ("t", "", Some("u"))
+        );
         let named = build(&[("x-tenant-id", "t"), ("x-namespace", "any")], false).unwrap();
         assert_eq!(named.namespace(), "any");
     }
@@ -185,7 +196,10 @@ mod tests {
         let grant = ("x-allowed-namespaces", "a,b");
         let own = build(&[("x-tenant-id", "t"), ("x-namespace", "a"), grant], true).unwrap();
         assert_eq!(own.namespace(), "a");
-        assert!(is_denied(build(&[("x-tenant-id", "t"), ("x-namespace", "c"), grant], true)));
+        assert!(is_denied(build(
+            &[("x-tenant-id", "t"), ("x-namespace", "c"), grant],
+            true
+        )));
         // No namespace named is the empty namespace, which a restricted grant does not cover.
         assert!(is_denied(build(&[("x-tenant-id", "t"), grant], true)));
     }
@@ -197,7 +211,11 @@ mod tests {
             let ctx = build(&[("x-tenant-id", "t"), ("x-namespace", ns), wildcard], true).unwrap();
             assert_eq!(ctx.namespace(), ns);
         }
-        let admin = [("x-tenant-id", "t"), ("x-admin", "true"), ("x-namespace", "x")];
+        let admin = [
+            ("x-tenant-id", "t"),
+            ("x-admin", "true"),
+            ("x-namespace", "x"),
+        ];
         assert!(build(&admin, true).is_ok());
         // With authentication off the context is unrestricted anyway.
         assert!(build(&admin, false).is_ok());
@@ -205,7 +223,10 @@ mod tests {
 
     #[test]
     fn no_grant_a_forged_second_grant_and_a_non_text_namespace_are_refused() {
-        assert!(is_denied(build(&[("x-tenant-id", "t"), ("x-namespace", "a")], true)));
+        assert!(is_denied(build(
+            &[("x-tenant-id", "t"), ("x-namespace", "a")],
+            true
+        )));
         let twice = [
             ("x-tenant-id", "t"),
             ("x-namespace", "a"),
@@ -214,7 +235,10 @@ mod tests {
         ];
         assert!(is_denied(build(&twice, true)));
         let mut sent = headers(&[("x-tenant-id", "t"), ("x-allowed-namespaces", "*")]);
-        sent.insert(NAMESPACE_HEADER, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        sent.insert(
+            NAMESPACE_HEADER,
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
         assert!(is_denied(authorized_blob_context(&sent, &marked(true))));
     }
 }

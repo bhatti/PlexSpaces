@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Unit tests for `TimerFacet` and `TimerFacetFactory`; delivery tests run on paused tokio
 //! time and wait on a channel, so nothing sleeps for real.
 
@@ -50,7 +49,10 @@ fn registration(
 async fn attached_facet() -> TimerFacet {
     let mut facet = TimerFacet::new(serde_json::json!({}), 75, Arc::new(MockActorService));
     facet
-        .on_attach("actor-1", serde_json::json!({"_tenant_id": "t1", "_namespace": "ns1"}))
+        .on_attach(
+            "actor-1",
+            serde_json::json!({"_tenant_id": "t1", "_namespace": "ns1"}),
+        )
         .await
         .unwrap();
     facet
@@ -84,7 +86,10 @@ async fn attach_records_actor_id_and_detach_clears_it() {
     let mut facet = attached_facet().await;
     assert_eq!(facet.actor_id.as_deref(), Some("actor-1"));
 
-    facet.register_timer(registration("t", 1, 0, false)).await.unwrap();
+    facet
+        .register_timer(registration("t", 1, 0, false))
+        .await
+        .unwrap();
     facet.on_detach("actor-1").await.unwrap();
 
     assert!(facet.actor_id.is_none());
@@ -106,7 +111,10 @@ async fn register_before_attach_fails() {
 async fn register_lists_and_unregisters() {
     let facet = attached_facet().await;
     assert_eq!(
-        facet.register_timer(registration("t1", 1, 0, false)).await.unwrap(),
+        facet
+            .register_timer(registration("t1", 1, 0, false))
+            .await
+            .unwrap(),
         "t1"
     );
     let timers = facet.list_timers().await;
@@ -120,7 +128,10 @@ async fn register_lists_and_unregisters() {
 #[tokio::test]
 async fn duplicate_and_unknown_names_are_rejected() {
     let facet = attached_facet().await;
-    facet.register_timer(registration("t", 1, 0, false)).await.unwrap();
+    facet
+        .register_timer(registration("t", 1, 0, false))
+        .await
+        .unwrap();
 
     let duplicate = facet.register_timer(registration("t", 2, 0, false)).await;
     assert!(matches!(duplicate, Err(TimerError::TimerExists(name)) if name == "t"));
@@ -134,13 +145,22 @@ async fn invalid_registrations_are_rejected() {
     let facet = attached_facet().await;
 
     let periodic_zero = facet.register_timer(registration("t", 0, 0, true)).await;
-    assert!(matches!(periodic_zero, Err(TimerError::InvalidRegistration(_))));
+    assert!(matches!(
+        periodic_zero,
+        Err(TimerError::InvalidRegistration(_))
+    ));
 
     let empty_name = facet.register_timer(registration("", 1, 0, false)).await;
-    assert!(matches!(empty_name, Err(TimerError::InvalidRegistration(_))));
+    assert!(matches!(
+        empty_name,
+        Err(TimerError::InvalidRegistration(_))
+    ));
 
     let negative_due = facet.register_timer(registration("t", 1, -1, false)).await;
-    assert!(matches!(negative_due, Err(TimerError::InvalidRegistration(_))));
+    assert!(matches!(
+        negative_due,
+        Err(TimerError::InvalidRegistration(_))
+    ));
 
     let mut missing_interval = registration("t", 1, 0, false);
     missing_interval.interval = None;
@@ -186,7 +206,10 @@ async fn one_shot_timer_delivers_timer_fired_in_attached_tenant() {
 #[tokio::test(start_paused = true)]
 async fn periodic_timer_fires_repeatedly_until_unregistered() {
     let (facet, mut received) = attached_facet_with_channel().await;
-    facet.register_periodic("tick", Duration::from_secs(2)).await.unwrap();
+    facet
+        .register_periodic("tick", Duration::from_secs(2))
+        .await
+        .unwrap();
 
     for _ in 0..3 {
         let (_, _, message) = received.recv().await.unwrap();
@@ -205,7 +228,10 @@ async fn periodic_timer_fires_repeatedly_until_unregistered() {
 #[tokio::test(start_paused = true)]
 async fn register_once_waits_for_the_delay_then_fires_exactly_once() {
     let (facet, mut received) = attached_facet_with_channel().await;
-    facet.register_once("once", Duration::from_secs(10)).await.unwrap();
+    facet
+        .register_once("once", Duration::from_secs(10))
+        .await
+        .unwrap();
     // Let the task start its sleep before the clock moves.
     tokio::task::yield_now().await;
 
@@ -230,7 +256,10 @@ async fn register_once_waits_for_the_delay_then_fires_exactly_once() {
 #[tokio::test(start_paused = true)]
 async fn register_periodic_first_fires_after_one_interval() {
     let (facet, mut received) = attached_facet_with_channel().await;
-    facet.register_periodic("tick", Duration::from_secs(5)).await.unwrap();
+    facet
+        .register_periodic("tick", Duration::from_secs(5))
+        .await
+        .unwrap();
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_secs(4)).await;
@@ -247,19 +276,28 @@ async fn register_periodic_first_fires_after_one_interval() {
 #[tokio::test(start_paused = true)]
 async fn fired_one_shot_is_removed_and_name_can_be_registered_again() {
     let (facet, mut received) = attached_facet_with_channel().await;
-    facet.register_once("retry", Duration::from_secs(1)).await.unwrap();
+    facet
+        .register_once("retry", Duration::from_secs(1))
+        .await
+        .unwrap();
 
     received.recv().await.unwrap();
     assert!(facet.list_timers().await.is_empty());
 
-    facet.register_once("retry", Duration::from_secs(1)).await.unwrap();
+    facet
+        .register_once("retry", Duration::from_secs(1))
+        .await
+        .unwrap();
     received.recv().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn periodic_timer_stays_registered_while_firing() {
     let (facet, mut received) = attached_facet_with_channel().await;
-    facet.register_periodic("tick", Duration::from_secs(1)).await.unwrap();
+    facet
+        .register_periodic("tick", Duration::from_secs(1))
+        .await
+        .unwrap();
 
     received.recv().await.unwrap();
     assert_eq!(facet.list_timers().await.len(), 1);
@@ -268,8 +306,14 @@ async fn periodic_timer_stays_registered_while_firing() {
 #[tokio::test(start_paused = true)]
 async fn detach_and_exit_cancel_pending_timers() {
     let (mut facet, mut received) = attached_facet_with_channel().await;
-    facet.register_once("a", Duration::from_secs(30)).await.unwrap();
-    facet.register_once("b", Duration::from_secs(30)).await.unwrap();
+    facet
+        .register_once("a", Duration::from_secs(30))
+        .await
+        .unwrap();
+    facet
+        .register_once("b", Duration::from_secs(30))
+        .await
+        .unwrap();
 
     facet
         .on_exit("actor-1", "peer", &ExitReason::Normal)
@@ -277,7 +321,10 @@ async fn detach_and_exit_cancel_pending_timers() {
         .unwrap();
     assert!(facet.list_timers().await.is_empty());
 
-    facet.register_once("c", Duration::from_secs(30)).await.unwrap();
+    facet
+        .register_once("c", Duration::from_secs(30))
+        .await
+        .unwrap();
     facet.on_detach("actor-1").await.unwrap();
 
     tokio::time::advance(Duration::from_secs(120)).await;
@@ -291,7 +338,10 @@ async fn detach_and_exit_cancel_pending_timers() {
 #[tokio::test]
 async fn down_notification_leaves_timers_running() {
     let mut facet = attached_facet().await;
-    facet.register_once("t", Duration::from_secs(30)).await.unwrap();
+    facet
+        .register_once("t", Duration::from_secs(30))
+        .await
+        .unwrap();
 
     facet
         .on_down("actor-1", "peer", &ExitReason::Normal)
@@ -305,7 +355,10 @@ async fn down_notification_leaves_timers_running() {
 async fn factory_applies_config_priority_and_default() {
     let factory = TimerFacetFactory::new(Arc::new(MockActorService));
 
-    let facet = factory.create(serde_json::json!({"priority": 75})).await.unwrap();
+    let facet = factory
+        .create(serde_json::json!({"priority": 75}))
+        .await
+        .unwrap();
     assert_eq!(facet.facet_type(), "timer");
     assert_eq!(facet.get_priority(), 75);
 

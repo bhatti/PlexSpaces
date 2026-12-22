@@ -294,13 +294,18 @@ async fn test_dashboard_metrics_not_zero() {
         .unwrap()
         .into_inner();
 
-    let metrics = node_dashboard.node_metrics.expect("Node metrics should be present");
+    let metrics = node_dashboard
+        .node_metrics
+        .expect("Node metrics should be present");
     assert!(
         metrics.uptime_seconds >= DASHBOARD_NODE_UPTIME.as_secs(),
         "uptime {}",
         metrics.uptime_seconds
     );
-    assert!(metrics.memory_available_bytes > 0, "the host has memory that is not in use");
+    assert!(
+        metrics.memory_available_bytes > 0,
+        "the host has memory that is not in use"
+    );
 }
 
 #[tokio::test]

@@ -2,6 +2,8 @@
 
 Same behavior as the [Python example](../../../python/apps/migrating_eflows4hpc/README.md): **single actor type** with coordinator (`Run`) and workers (`Handle` with msgType `tasks_ready`). Uses **host.TS()** (tuple space) and **host.PG()** (process group join/broadcast).
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Abstractions
 
 - **Tuple space**: `host.TS().Write(tuple)`, `host.TS().Take(pattern)`, `host.TS().ReadAll(pattern)` — list-in/list-out; use `nil` for wildcards.

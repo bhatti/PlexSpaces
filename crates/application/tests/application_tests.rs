@@ -60,7 +60,6 @@ impl Application for TestApplication {
     async fn health_check(&self) -> HealthStatus {
         HealthStatus::HealthStatusHealthy
     }
-
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots webCrawlActor after each message.
+// MarshalStateWASM snapshots webCrawlActor for a checkpoint.
 func (a *webCrawlActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"role":          a.Role,

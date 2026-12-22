@@ -103,16 +103,21 @@ pub fn compute_backoff(policy: &RetryPolicy, attempt: u32, rng: &mut impl Rng) -
 /// - `attempt` is less than `policy.max_attempts` (0/1 = no retry)
 /// - `error` matches `retryable_errors` (empty list = retry all)
 pub fn should_retry(policy: &RetryPolicy, attempt: u32, error: &str) -> bool {
-    let max = if policy.max_attempts == 0 { 1 } else { policy.max_attempts };
+    let max = if policy.max_attempts == 0 {
+        1
+    } else {
+        policy.max_attempts
+    };
     if attempt >= max {
         return false;
     }
     if policy.retryable_errors.is_empty() {
         return true;
     }
-    policy.retryable_errors.iter().any(|e| {
-        e.eq_ignore_ascii_case(error)
-    })
+    policy
+        .retryable_errors
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(error))
 }
 
 /// Build a default RetryPolicy with sensible production defaults.
@@ -154,8 +159,14 @@ mod tests {
         RetryPolicy {
             max_attempts: 5,
             backoff_multiplier: 2.0,
-            initial_delay: Some(ProtoDuration { seconds: 0, nanos: 100_000_000 }),
-            max_delay: Some(ProtoDuration { seconds: 30, nanos: 0 }),
+            initial_delay: Some(ProtoDuration {
+                seconds: 0,
+                nanos: 100_000_000,
+            }),
+            max_delay: Some(ProtoDuration {
+                seconds: 30,
+                nanos: 0,
+            }),
             jitter_ratio: 0.0,
             retryable_errors: vec![],
             allow_non_idempotent: false,
@@ -177,8 +188,14 @@ mod tests {
         let policy = RetryPolicy {
             max_attempts: 10,
             backoff_multiplier: 2.0,
-            initial_delay: Some(ProtoDuration { seconds: 1, nanos: 0 }),
-            max_delay: Some(ProtoDuration { seconds: 5, nanos: 0 }),
+            initial_delay: Some(ProtoDuration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            max_delay: Some(ProtoDuration {
+                seconds: 5,
+                nanos: 0,
+            }),
             jitter_ratio: 0.0,
             ..Default::default()
         };
@@ -326,8 +343,14 @@ mod tests {
         let policy = RetryPolicy {
             max_attempts: 20,
             backoff_multiplier: 2.0,
-            initial_delay: Some(ProtoDuration { seconds: 1, nanos: 0 }),
-            max_delay: Some(ProtoDuration { seconds: 5, nanos: 0 }),
+            initial_delay: Some(ProtoDuration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            max_delay: Some(ProtoDuration {
+                seconds: 5,
+                nanos: 0,
+            }),
             ..Default::default()
         };
         assert_eq!(compute_backoff(&policy, 15, &mut rng).as_millis(), 5000);

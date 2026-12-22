@@ -24,15 +24,13 @@
 //! - Facet lifecycle hooks during supervisor operations
 //! - Multiple facets per actor in supervisor context
 
-use plexspaces_actor::ServiceLocator as _;
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
 use plexspaces_actor::child_spec::StartedChild;
 use plexspaces_actor::supervisor::{SupervisionStrategy, Supervisor, SupervisorEvent};
-use plexspaces_actor::{
-    ActorContext, ActorError, BehaviorError, Message,
-};
 use plexspaces_actor::ChildSpec;
+use plexspaces_actor::ServiceLocator as _;
+use plexspaces_actor::{ActorContext, ActorError, BehaviorError, Message};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 
@@ -98,10 +96,22 @@ impl plexspaces_actor::Actor for InitObservingActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(test_actor_id("test-supervisor"), SupervisionStrategy::OneForOne {
+    Supervisor::new(
+        test_actor_id("test-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    )
 }
 
 /// Test S-I-1: Supervisor start_child with facets from ChildSpec
@@ -119,7 +129,12 @@ async fn test_supervisor_start_child_with_facets() {
             let actor_id = actor_id_for_closure.clone();
             Box::pin(async move {
                 let mailbox_pair = Mailbox::new(
-                    MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                    MailboxConfig::default(),
+                    format!("mailbox-{}", actor_id.clone()),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -128,9 +143,12 @@ async fn test_supervisor_start_child_with_facets() {
                     Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string())
+                    "namespace".to_string(),
+                )
                 .await;
-                Ok(StartedChild::Worker { actor: Box::new(actor) })
+                Ok(StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         }),
     );
@@ -184,7 +202,12 @@ async fn test_supervisor_restart_preserves_facets() {
                 let actor_id = actor_id.clone();
                 Box::pin(async move {
                     let mailbox_pair = Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -193,9 +216,12 @@ async fn test_supervisor_restart_preserves_facets() {
                         Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string())
+                        "namespace".to_string(),
+                    )
                     .await;
-                    Ok(StartedChild::Worker { actor: Box::new(actor) })
+                    Ok(StartedChild::Worker {
+                        actor: Box::new(actor),
+                    })
                 })
             }
         }),
@@ -310,9 +336,12 @@ async fn test_supervisor_restart_sets_self_ref_before_init() {
                         }),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string())
+                        "namespace".to_string(),
+                    )
                     .await;
-                    Ok(StartedChild::Worker { actor: Box::new(actor) })
+                    Ok(StartedChild::Worker {
+                        actor: Box::new(actor),
+                    })
                 })
             }
         }),

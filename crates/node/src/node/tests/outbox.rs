@@ -28,9 +28,15 @@ async fn node_with_outbox(outbox: Option<OutboxRuntimeConfig>) -> (TestDb, Arc<N
         .with_listen_addr("127.0.0.1:8000")
         .build()
         .await;
-    let mut runtime = node.service_locator().get_runtime_config().await.unwrap_or_default();
+    let mut runtime = node
+        .service_locator()
+        .get_runtime_config()
+        .await
+        .unwrap_or_default();
     runtime.outbox = outbox;
-    node.service_locator().register_runtime_config(RuntimeConfig { ..runtime }).await;
+    node.service_locator()
+        .register_runtime_config(RuntimeConfig { ..runtime })
+        .await;
     (test_db, Arc::new(node))
 }
 
@@ -43,13 +49,23 @@ async fn a_disabled_outbox_registers_no_service() {
 
 #[tokio::test]
 async fn an_enabled_outbox_registers_a_service_that_shutdown_stops() {
-    let config = OutboxRuntimeConfig { enabled: true, ..Default::default() };
+    let config = OutboxRuntimeConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let (_db, node) = node_with_outbox(Some(config)).await;
     node.start_outbox().await.unwrap();
 
-    let outbox = node.service_locator().get_outbox_service().await.expect("registered");
+    let outbox = node
+        .service_locator()
+        .get_outbox_service()
+        .await
+        .expect("registered");
     let ctx = RequestContext::new_without_auth("tenant".to_string(), "ns".to_string());
-    outbox.enqueue(&ctx, "other-node", Message::default()).await.unwrap();
+    outbox
+        .enqueue(&ctx, "other-node", Message::default())
+        .await
+        .unwrap();
     assert_eq!(outbox.status(&ctx).await.unwrap().active_destinations, 1);
 
     node.stop_outbox(std::time::Duration::from_secs(30)).await;
@@ -75,7 +91,10 @@ async fn an_outbox_with_a_foreign_channel_provider_is_refused() {
 /// field it was sent with: the relay needs `receiver_id` to deliver, and the actor sees the rest.
 #[tokio::test]
 async fn a_queued_message_reaches_its_actor_with_every_field_intact() {
-    let config = OutboxRuntimeConfig { enabled: true, ..Default::default() };
+    let config = OutboxRuntimeConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let (_db, node) = node_with_outbox(Some(config)).await;
     node.start_outbox().await.unwrap();
 
@@ -96,7 +115,10 @@ async fn a_queued_message_reaches_its_actor_with_every_field_intact() {
         String::new(),
         String::new(),
         Arc::new(mailbox),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     node.service_locator()
@@ -127,10 +149,20 @@ async fn a_queued_message_reaches_its_actor_with_every_field_intact() {
         headers: [("k".to_string(), "v".to_string())].into(),
         ..Default::default()
     };
-    let outbox = node.service_locator().get_outbox_service().await.expect("registered");
-    outbox.enqueue(&ctx, node.id().as_str(), sent.clone()).await.unwrap();
+    let outbox = node
+        .service_locator()
+        .get_outbox_service()
+        .await
+        .expect("registered");
+    outbox
+        .enqueue(&ctx, node.id().as_str(), sent.clone())
+        .await
+        .unwrap();
 
-    let got = receiver.dequeue_with_timeout(Some(MAILBOX_WAIT)).await.expect("delivered");
+    let got = receiver
+        .dequeue_with_timeout(Some(MAILBOX_WAIT))
+        .await
+        .expect("delivered");
     assert_eq!(got.receiver_id, sent.receiver_id);
     assert_eq!(got.sender_id, sent.sender_id);
     assert_eq!(got.message_type, sent.message_type);

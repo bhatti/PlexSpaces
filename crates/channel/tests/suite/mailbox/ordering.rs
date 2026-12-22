@@ -4,7 +4,9 @@
 //! Dequeue order for each `OrderingStrategy`, observed through the public mailbox API.
 
 use super::common::*;
-use plexspaces_channel::mailbox::{priority_to_int, BackpressureStrategy, MessagePriority, OrderingStrategy};
+use plexspaces_channel::mailbox::{
+    priority_to_int, BackpressureStrategy, MessagePriority, OrderingStrategy,
+};
 
 const ERROR: BackpressureStrategy = BackpressureStrategy::BackpressureStrategyError;
 
@@ -29,14 +31,29 @@ async fn lifo_delivers_newest_first() {
 #[tokio::test]
 async fn priority_delivers_highest_first_regardless_of_arrival_order() {
     let (mailbox, mut rx) = open(config(OrderingStrategy::OrderingPriority, ERROR, 100)).await;
-    mailbox.enqueue(with_priority("low", priority_to_int(MessagePriority::Low))).await.unwrap();
-    mailbox.enqueue(with_priority("high", priority_to_int(MessagePriority::High))).await.unwrap();
     mailbox
-        .enqueue(with_priority("normal", priority_to_int(MessagePriority::Normal)))
+        .enqueue(with_priority("low", priority_to_int(MessagePriority::Low)))
         .await
         .unwrap();
     mailbox
-        .enqueue(with_priority("signal", priority_to_int(MessagePriority::Highest)))
+        .enqueue(with_priority(
+            "high",
+            priority_to_int(MessagePriority::High),
+        ))
+        .await
+        .unwrap();
+    mailbox
+        .enqueue(with_priority(
+            "normal",
+            priority_to_int(MessagePriority::Normal),
+        ))
+        .await
+        .unwrap();
+    mailbox
+        .enqueue(with_priority(
+            "signal",
+            priority_to_int(MessagePriority::Highest),
+        ))
         .await
         .unwrap();
     assert_eq!(take(&mut rx, 4).await, ["signal", "high", "normal", "low"]);
@@ -46,7 +63,10 @@ async fn priority_delivers_highest_first_regardless_of_arrival_order() {
 async fn priority_keeps_arrival_order_among_equal_priorities() {
     let (mailbox, mut rx) = open(config(OrderingStrategy::OrderingPriority, ERROR, 100)).await;
     for i in 0..20 {
-        mailbox.enqueue(with_priority(&format!("m{i:02}"), 25)).await.unwrap();
+        mailbox
+            .enqueue(with_priority(&format!("m{i:02}"), 25))
+            .await
+            .unwrap();
     }
     let expected: Vec<String> = (0..20).map(|i| format!("m{i:02}")).collect();
     assert_eq!(take(&mut rx, 20).await, expected);
@@ -79,8 +99,12 @@ async fn random_ordering_delivers_every_message_exactly_once() {
 
 #[tokio::test]
 async fn unspecified_ordering_behaves_as_fifo() {
-    let (mailbox, mut rx) =
-        open(config(OrderingStrategy::OrderingStrategyUnspecified, ERROR, 100)).await;
+    let (mailbox, mut rx) = open(config(
+        OrderingStrategy::OrderingStrategyUnspecified,
+        ERROR,
+        100,
+    ))
+    .await;
     mailbox.enqueue(msg("a")).await.unwrap();
     mailbox.enqueue(msg("b")).await.unwrap();
     assert_eq!(take(&mut rx, 2).await, ["a", "b"]);

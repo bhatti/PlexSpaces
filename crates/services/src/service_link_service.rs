@@ -18,17 +18,15 @@
 
 //! `ServiceLinkService`: gRPC service for runtime management of outbound service links.
 //!
-//! # Purpose
 //! Adds, removes and reads service links at runtime without restarting the node. When a link is
 //! added or removed, the `OutboundHttpClient` registered in the service locator is rebuilt and
 //! re-registered.
 //!
-//! # Architecture Context
 //! - Holds the service locator to register the rebuilt client.
 //! - Keeps the live link catalog (`RwLock<HashMap<String, ServiceLinkConfig>>`), seeded from
 //!   `RuntimeConfig.service_links` at construction; the catalog is the only source every reader
 //!   (this gRPC service and, through `ServiceLinkAccess`, the dashboard) sees.
-//! - Every reader but the system scope gets a [`ServiceLinkView`], never the stored link.
+//! - Every reader but the system scope gets a `ServiceLinkView`, never the stored link.
 
 use crate::service_locator::ServiceLocatorImpl;
 use plexspaces_actor::ServiceLocator as _;
@@ -106,10 +104,14 @@ impl ServiceLinkServiceImpl {
             Ok(client) if !client.is_empty() => {
                 match self.service_locator.get_clients_manager().await {
                     Some(clients) => {
-                        clients.register_outbound_http_client(Arc::new(client)).await;
+                        clients
+                            .register_outbound_http_client(Arc::new(client))
+                            .await;
                         tracing::info!("ServiceLinkService: rebuilt OutboundHttpClient");
                     }
-                    None => tracing::warn!("ServiceLinkService: no ClientsManager to hold the rebuilt client"),
+                    None => tracing::warn!(
+                        "ServiceLinkService: no ClientsManager to hold the rebuilt client"
+                    ),
                 }
             }
             Ok(_) => {
@@ -283,7 +285,8 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         &self,
         request: Request<AddServiceLinkRequest>,
     ) -> Result<Response<AddServiceLinkResponse>, Status> {
-        self.caller_context(request.metadata(), request.extensions()).await?;
+        self.caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let mut link = request
             .into_inner()
@@ -327,7 +330,8 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         &self,
         request: Request<RemoveServiceLinkRequest>,
     ) -> Result<Response<()>, Status> {
-        self.caller_context(request.metadata(), request.extensions()).await?;
+        self.caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let name = request.into_inner().name;
         if name.is_empty() {
@@ -353,7 +357,9 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         &self,
         request: Request<GetServiceLinkRequest>,
     ) -> Result<Response<GetServiceLinkResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let name = request.into_inner().name;
         let unredacted = self.reads_stored_links(&ctx).await;
@@ -378,7 +384,9 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         &self,
         request: Request<ListServiceLinksRequest>,
     ) -> Result<Response<ListServiceLinksResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let req = request.into_inner();
         let all = self.visible_links(&ctx).await;
@@ -507,7 +515,11 @@ mod tests {
             .link
             .unwrap();
         let listed = svc
-            .list_service_links(request(admin, Case::Empty, ListServiceLinksRequest::default()))
+            .list_service_links(request(
+                admin,
+                Case::Empty,
+                ListServiceLinksRequest::default(),
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -540,7 +552,10 @@ mod tests {
             })
             .collect();
         locator
-            .register_runtime_config(RuntimeConfig { service_links, ..Default::default() })
+            .register_runtime_config(RuntimeConfig {
+                service_links,
+                ..Default::default()
+            })
             .await;
         ServiceLinkServiceImpl::new(locator).await
     }
@@ -556,20 +571,43 @@ mod tests {
             let svc = svc.clone();
             async move {
                 let name = format!("link-{index}");
-                let get_link = GetServiceLinkRequest { name, ..Default::default() };
-                svc.get_service_link(request(admin, Case::Empty, get_link)).await
+                let get_link = GetServiceLinkRequest {
+                    name,
+                    ..Default::default()
+                };
+                svc.get_service_link(request(admin, Case::Empty, get_link))
+                    .await
             }
         };
 
-        let tenants_of_0 = get(0).await.unwrap().into_inner().link.unwrap().allowed_tenants;
+        let tenants_of_0 = get(0)
+            .await
+            .unwrap()
+            .into_inner()
+            .link
+            .unwrap()
+            .allowed_tenants;
         assert_eq!(tenants_of_0, Vec::<String>::new());
-        assert_eq!(get(1).await.unwrap().into_inner().link.unwrap().allowed_tenants, [TENANT]);
+        assert_eq!(
+            get(1)
+                .await
+                .unwrap()
+                .into_inner()
+                .link
+                .unwrap()
+                .allowed_tenants,
+            [TENANT]
+        );
         // A link the tenant may not use reads as absent: nothing true can be said about it
         // without naming other tenants.
         assert_eq!(get(2).await.unwrap_err().code(), tonic::Code::NotFound);
 
         let listed = svc
-            .list_service_links(request(admin, Case::Empty, ListServiceLinksRequest::default()))
+            .list_service_links(request(
+                admin,
+                Case::Empty,
+                ListServiceLinksRequest::default(),
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -578,7 +616,10 @@ mod tests {
             .iter()
             .map(|l| (l.name.as_str(), l.allowed_tenants.clone()))
             .collect();
-        assert_eq!(shown, [("link-0", vec![]), ("link-1", vec![TENANT.to_string()])]);
+        assert_eq!(
+            shown,
+            [("link-0", vec![]), ("link-1", vec![TENANT.to_string()])]
+        );
     }
 
     #[tokio::test]
@@ -620,7 +661,10 @@ mod tests {
         let locator = crate::service_locator::ServiceLocatorImpl::new();
         locator.freeze_auth_disabled(false).unwrap();
         locator
-            .register_runtime_config(RuntimeConfig { service_links: links, ..Default::default() })
+            .register_runtime_config(RuntimeConfig {
+                service_links: links,
+                ..Default::default()
+            })
             .await;
         ServiceLinkServiceImpl::new(Arc::new(locator)).await
     }
@@ -642,7 +686,10 @@ mod tests {
             .unwrap()
             .into_inner()
             .links;
-        assert_eq!(dashboard, rpc, "the dashboard and the RPC show the same links");
+        assert_eq!(
+            dashboard, rpc,
+            "the dashboard and the RPC show the same links"
+        );
         dashboard
     }
 
@@ -660,7 +707,10 @@ mod tests {
         let member = RequestContext::new_without_auth(TENANT.to_string(), "ns-a".to_string());
         let admin = member.clone().with_admin(true);
 
-        let readers = [("member", &member, &CALLERS[0]), ("admin", &admin, &CALLERS[2])];
+        let readers = [
+            ("member", &member, &CALLERS[0]),
+            ("admin", &admin, &CALLERS[2]),
+        ];
         for (label, reader, rpc_caller) in readers {
             let shown = shown_to(&svc, reader, rpc_caller).await;
             let names: Vec<_> = shown.iter().map(|link| link.name.as_str()).collect();
@@ -671,11 +721,17 @@ mod tests {
                 let request = plexspaces_actor::namespace_test_callers::request(
                     caller,
                     plexspaces_actor::namespace_test_callers::Case::Empty,
-                    GetServiceLinkRequest { name: name.to_string(), ..Default::default() },
+                    GetServiceLinkRequest {
+                        name: name.to_string(),
+                        ..Default::default()
+                    },
                 );
                 svc.get_service_link(request)
             };
-            assert_eq!(get("secret-link").await.unwrap_err().code(), tonic::Code::NotFound);
+            assert_eq!(
+                get("secret-link").await.unwrap_err().code(),
+                tonic::Code::NotFound
+            );
             assert!(get("open-link").await.is_ok());
         }
     }
@@ -714,7 +770,10 @@ mod tests {
         use plexspaces_service_traits::ServiceLinkAccess;
         let svc = authenticating_service_with(vec![credentialed_link("payments")]).await;
 
-        let shown = svc.list_links(&RequestContext::system_admin()).await.unwrap();
+        let shown = svc
+            .list_links(&RequestContext::system_admin())
+            .await
+            .unwrap();
 
         assert_eq!(shown, [credentialed_link("payments")]);
     }
@@ -808,7 +867,10 @@ mod tests {
 
         let blank = svc
             .add_service_link(authed_request(AddServiceLinkRequest {
-                link: Some(ServiceLinkConfig { base_url: "   ".to_string(), ..weather_link("b") }),
+                link: Some(ServiceLinkConfig {
+                    base_url: "   ".to_string(),
+                    ..weather_link("b")
+                }),
                 request_id: String::new(),
             }))
             .await
@@ -825,7 +887,10 @@ mod tests {
             .map(|index| weather_link(&format!("link-{index:05}")))
             .collect();
         locator
-            .register_runtime_config(RuntimeConfig { service_links: links, ..Default::default() })
+            .register_runtime_config(RuntimeConfig {
+                service_links: links,
+                ..Default::default()
+            })
             .await;
         let svc = ServiceLinkServiceImpl::new(Arc::new(locator)).await;
         let list = |asked| {
@@ -835,12 +900,17 @@ mod tests {
             }))
         };
 
-        for (asked, expected) in
-            [(0, plexspaces_common::DEFAULT_PAGE_SIZE), (5000, MAX_PAGE_SIZE), (i32::MAX, MAX_PAGE_SIZE)]
-        {
+        for (asked, expected) in [
+            (0, plexspaces_common::DEFAULT_PAGE_SIZE),
+            (5000, MAX_PAGE_SIZE),
+            (i32::MAX, MAX_PAGE_SIZE),
+        ] {
             let page = list(asked).await.unwrap().into_inner();
             assert_eq!(page.links.len(), expected, "page_size {asked}");
-            assert!(!page.next_page_token.is_empty(), "page_size {asked}: more pages follow");
+            assert!(
+                !page.next_page_token.is_empty(),
+                "page_size {asked}: more pages follow"
+            );
         }
         let refused = list(-5).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
@@ -886,7 +956,13 @@ mod tests {
         }))
         .await
         .unwrap();
-        assert!(sl.get_clients_manager().await.unwrap().outbound_http_client().await.is_some());
+        assert!(sl
+            .get_clients_manager()
+            .await
+            .unwrap()
+            .outbound_http_client()
+            .await
+            .is_some());
 
         // Remove it — client must be unregistered
         svc.remove_service_link(authed_request(RemoveServiceLinkRequest {
@@ -895,7 +971,13 @@ mod tests {
         }))
         .await
         .unwrap();
-        assert!(sl.get_clients_manager().await.unwrap().outbound_http_client().await.is_none());
+        assert!(sl
+            .get_clients_manager()
+            .await
+            .unwrap()
+            .outbound_http_client()
+            .await
+            .is_none());
     }
 
     #[tokio::test]
@@ -1006,12 +1088,22 @@ mod tests {
     async fn a_link_name_or_url_over_the_bound_is_refused() {
         let svc = ServiceLinkServiceImpl::new(make_service_locator().await).await;
         for (name, base_url) in [
-            ("n".repeat(MAX_LINK_NAME_BYTES + 1), "http://example.com".to_string()),
-            ("ok".to_string(), format!("http://example.com/{}", "p".repeat(MAX_LINK_URL_BYTES))),
+            (
+                "n".repeat(MAX_LINK_NAME_BYTES + 1),
+                "http://example.com".to_string(),
+            ),
+            (
+                "ok".to_string(),
+                format!("http://example.com/{}", "p".repeat(MAX_LINK_URL_BYTES)),
+            ),
         ] {
             let err = svc
                 .add_service_link(authed_request(AddServiceLinkRequest {
-                    link: Some(ServiceLinkConfig { name, base_url, ..Default::default() }),
+                    link: Some(ServiceLinkConfig {
+                        name,
+                        base_url,
+                        ..Default::default()
+                    }),
                     request_id: ulid::Ulid::new().to_string(),
                 }))
                 .await
@@ -1026,7 +1118,13 @@ mod tests {
         {
             let mut links = svc.links.write().await;
             for i in 0..MAX_LINKS {
-                links.insert(format!("l{i}"), ServiceLinkConfig { name: format!("l{i}"), ..Default::default() });
+                links.insert(
+                    format!("l{i}"),
+                    ServiceLinkConfig {
+                        name: format!("l{i}"),
+                        ..Default::default()
+                    },
+                );
             }
         }
         let add = |name: &str| {
@@ -1071,7 +1169,10 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!add.is_finished(), "the add must wait for the change lock");
-        assert!(svc.links.read().await.is_empty(), "and must not touch the catalog before it");
+        assert!(
+            svc.links.read().await.is_empty(),
+            "and must not touch the catalog before it"
+        );
 
         drop(held);
         add.await.unwrap().unwrap();

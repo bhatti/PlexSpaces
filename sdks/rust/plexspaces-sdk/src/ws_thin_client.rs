@@ -3,7 +3,6 @@
 //
 // WsThinClient — Rust thin-node WebSocket client.
 
-//! # Purpose
 //! A thin node reaches the cluster over one WebSocket: it cannot accept inbound connections
 //! (a browser tab, a device behind NAT), so the node routes tells and asks to it through the
 //! session it opened. [`NodeClient`](crate::node_client::NodeClient) is the gRPC counterpart.
@@ -111,7 +110,6 @@ struct Shared {
 
 /// WebSocket thin-node client.
 ///
-/// # Examples
 /// ```no_run
 /// # async fn run() -> anyhow::Result<()> {
 /// use plexspaces_sdk::{WsThinClient, WsThinClientOptions};
@@ -146,10 +144,15 @@ impl WsThinClient {
             .context("WebSocket connect failed")?;
         let (mut sink, mut stream) = socket.split();
 
-        let requested_id = opts.node_id.clone().unwrap_or_else(|| ulid::Ulid::new().to_string());
-        sink.send(Message::Binary(registration_frame(&requested_id, &opts).encode_to_vec()))
-            .await
-            .context("sending the registration failed")?;
+        let requested_id = opts
+            .node_id
+            .clone()
+            .unwrap_or_else(|| ulid::Ulid::new().to_string());
+        sink.send(Message::Binary(
+            registration_frame(&requested_id, &opts).encode_to_vec(),
+        ))
+        .await
+        .context("sending the registration failed")?;
         let node_id = tokio::time::timeout(REGISTRATION_TIMEOUT, registration_ack(&mut stream))
             .await
             .map_err(|_| anyhow!("registration timed out"))??;
@@ -176,7 +179,11 @@ impl WsThinClient {
                         dispatch(&shared, &bytes);
                     }
                 }
-                shared.pending.lock().expect("pending map").fail_all("WebSocket closed");
+                shared
+                    .pending
+                    .lock()
+                    .expect("pending map")
+                    .fail_all("WebSocket closed");
             })
         };
         let heartbeat = {
@@ -250,16 +257,31 @@ impl WsThinClient {
             })),
         };
         let (answer, answered) = oneshot::channel();
-        self.shared.pending.lock().expect("pending map").asks.insert(request_id.clone(), answer);
+        self.shared
+            .pending
+            .lock()
+            .expect("pending map")
+            .asks
+            .insert(request_id.clone(), answer);
         if let Err(error) = self.send(frame) {
-            self.shared.pending.lock().expect("pending map").asks.remove(&request_id);
+            self.shared
+                .pending
+                .lock()
+                .expect("pending map")
+                .asks
+                .remove(&request_id);
             return Err(error);
         }
         match tokio::time::timeout(timeout, answered).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => bail!("WebSocket closed"),
             Err(_) => {
-                self.shared.pending.lock().expect("pending map").asks.remove(&request_id);
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("pending map")
+                    .asks
+                    .remove(&request_id);
                 bail!("ask timeout after {timeout:?} for {actor_id}")
             }
         }
@@ -283,7 +305,11 @@ impl WsThinClient {
     /// Build a canonical actor ID on this thin node.
     /// Format: {name}//{type}::{namespace}@{node_id}
     pub fn local_actor_id(&self, name: &str, actor_type: &str, namespace: &str) -> String {
-        let namespace = if namespace.is_empty() { &self.namespace } else { namespace };
+        let namespace = if namespace.is_empty() {
+            &self.namespace
+        } else {
+            namespace
+        };
         format!("{}//{actor_type}::{namespace}@{}", name, self.node_id())
     }
 
@@ -300,16 +326,31 @@ impl WsThinClient {
             })),
         };
         let (answer, answered) = oneshot::channel();
-        self.shared.pending.lock().expect("pending map").pings.insert(request_id.clone(), answer);
+        self.shared
+            .pending
+            .lock()
+            .expect("pending map")
+            .pings
+            .insert(request_id.clone(), answer);
         if let Err(error) = self.send(frame) {
-            self.shared.pending.lock().expect("pending map").pings.remove(&request_id);
+            self.shared
+                .pending
+                .lock()
+                .expect("pending map")
+                .pings
+                .remove(&request_id);
             return Err(error);
         }
         match tokio::time::timeout(PING_TIMEOUT, answered).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => bail!("WebSocket closed"),
             Err(_) => {
-                self.shared.pending.lock().expect("pending map").pings.remove(&request_id);
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("pending map")
+                    .pings
+                    .remove(&request_id);
                 bail!("ping timeout")
             }
         }
@@ -331,7 +372,11 @@ impl WsThinClient {
         for task in tasks {
             task.abort();
         }
-        self.shared.pending.lock().expect("pending map").fail_all("disconnected");
+        self.shared
+            .pending
+            .lock()
+            .expect("pending map")
+            .fail_all("disconnected");
         Ok(())
     }
 
@@ -352,7 +397,9 @@ impl Drop for WsThinClient {
 
 /// The URL with the token as a query parameter, percent-encoded.
 fn url_with_token(url: &str, token: Option<&str>) -> String {
-    let Some(token) = token else { return url.to_string() };
+    let Some(token) = token else {
+        return url.to_string();
+    };
     let mut encoded = String::with_capacity(token.len());
     for byte in token.bytes() {
         match byte {
@@ -373,7 +420,9 @@ fn namespace_of(actor_id: &str) -> Result<&str> {
         .and_then(|(_, rest)| rest.rsplit_once('@'))
         .map(|(namespace, _)| namespace)
         .filter(|namespace| !namespace.is_empty())
-        .ok_or_else(|| anyhow!("'{actor_id}' is not a canonical actor id (name//type::namespace@node)"))
+        .ok_or_else(|| {
+            anyhow!("'{actor_id}' is not a canonical actor id (name//type::namespace@node)")
+        })
 }
 
 fn registration_frame(node_id: &str, opts: &WsThinClientOptions) -> WsFrame {
@@ -423,10 +472,14 @@ where
         + Unpin,
 {
     while let Some(message) = stream.next().await {
-        let Message::Binary(bytes) = message.context("WebSocket failed during registration")? else {
+        let Message::Binary(bytes) = message.context("WebSocket failed during registration")?
+        else {
             continue;
         };
-        match WsFrame::decode(bytes.as_slice()).context("undecodable frame")?.payload {
+        match WsFrame::decode(bytes.as_slice())
+            .context("undecodable frame")?
+            .payload
+        {
             Some(ws_frame::Payload::NodeRegisterAck(ack)) if ack.success => {
                 return Ok(ack.assigned_node_id)
             }
@@ -445,10 +498,16 @@ where
 /// Routes one received frame to its waiter or to the message handler; an undecodable or
 /// unknown frame is skipped (forward compatible).
 fn dispatch(shared: &Shared, bytes: &[u8]) {
-    let Ok(frame) = WsFrame::decode(bytes) else { return };
+    let Ok(frame) = WsFrame::decode(bytes) else {
+        return;
+    };
     match frame.payload {
         Some(ws_frame::Payload::AskResponse(response)) => {
-            let id = if response.request_id.is_empty() { &frame.request_id } else { &response.request_id };
+            let id = if response.request_id.is_empty() {
+                &frame.request_id
+            } else {
+                &response.request_id
+            };
             let waiter = shared.pending.lock().expect("pending map").asks.remove(id);
             if let Some(waiter) = waiter {
                 let _ = waiter.send(if response.success {
@@ -461,7 +520,11 @@ fn dispatch(shared: &Shared, bytes: &[u8]) {
             }
         }
         Some(ws_frame::Payload::NodePingResponse(response)) => {
-            let id = if response.request_id.is_empty() { &frame.request_id } else { &response.request_id };
+            let id = if response.request_id.is_empty() {
+                &frame.request_id
+            } else {
+                &response.request_id
+            };
             let waiter = shared.pending.lock().expect("pending map").pings.remove(id);
             if let Some(waiter) = waiter {
                 let hints = response.resources.unwrap_or_default();
@@ -475,7 +538,11 @@ fn dispatch(shared: &Shared, bytes: &[u8]) {
         }
         Some(ws_frame::Payload::Tell(incoming)) => {
             if let Some(handler) = shared.handler.lock().expect("handler").as_ref() {
-                handler(&incoming.actor_type, &incoming.message_type, json_of(&incoming.payload));
+                handler(
+                    &incoming.actor_type,
+                    &incoming.message_type,
+                    json_of(&incoming.payload),
+                );
             }
         }
         Some(ws_frame::Payload::Error(error)) => {
@@ -497,8 +564,9 @@ fn json_of(payload: &[u8]) -> serde_json::Value {
     if payload.is_empty() {
         return serde_json::Value::Null;
     }
-    serde_json::from_slice(payload)
-        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(payload).into_owned()))
+    serde_json::from_slice(payload).unwrap_or_else(|_| {
+        serde_json::Value::String(String::from_utf8_lossy(payload).into_owned())
+    })
 }
 
 #[cfg(test)]
@@ -523,10 +591,7 @@ mod tests {
 
     /// A one-session server speaking the thin-node protocol. Frames it receives come back on
     /// the returned channel; it pushes one incoming tell for every heartbeat it receives.
-    async fn server(
-        on_ask: OnAsk,
-        accept: bool,
-    ) -> (String, mpsc::UnboundedReceiver<WsFrame>) {
+    async fn server(on_ask: OnAsk, accept: bool) -> (String, mpsc::UnboundedReceiver<WsFrame>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
         let (seen, seen_rx) = mpsc::unbounded_channel();
@@ -535,7 +600,10 @@ mod tests {
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
             while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
                 let frame = WsFrame::decode(bytes.as_slice()).unwrap();
-                let reply = |payload| WsFrame { request_id: frame.request_id.clone(), payload: Some(payload) };
+                let reply = |payload| WsFrame {
+                    request_id: frame.request_id.clone(),
+                    payload: Some(payload),
+                };
                 let answer = match frame.payload.clone() {
                     Some(ws_frame::Payload::NodeRegister(_)) => Some(reply(
                         ws_frame::Payload::NodeRegisterAck(WsNodeRegisterAck {
@@ -545,12 +613,14 @@ mod tests {
                         }),
                     )),
                     Some(ws_frame::Payload::Ask(ask)) => match on_ask {
-                        OnAsk::Answer => Some(reply(ws_frame::Payload::AskResponse(AskReplyResponse {
-                            request_id: ask.request_id,
-                            success: true,
-                            payload: br#"{"echo":"pong"}"#.to_vec(),
-                            ..Default::default()
-                        }))),
+                        OnAsk::Answer => {
+                            Some(reply(ws_frame::Payload::AskResponse(AskReplyResponse {
+                                request_id: ask.request_id,
+                                success: true,
+                                payload: br#"{"echo":"pong"}"#.to_vec(),
+                                ..Default::default()
+                            })))
+                        }
                         OnAsk::Fail => Some(reply(ws_frame::Payload::Error(WsError {
                             request_id: ask.request_id,
                             code: 5,
@@ -559,16 +629,16 @@ mod tests {
                         OnAsk::Ignore => None,
                         OnAsk::Close => return,
                     },
-                    Some(ws_frame::Payload::Heartbeat(_)) => Some(reply(
-                        ws_frame::Payload::Tell(SendMessageRequest {
+                    Some(ws_frame::Payload::Heartbeat(_)) => {
+                        Some(reply(ws_frame::Payload::Tell(SendMessageRequest {
                             actor_type: "me//Client::chat@assigned-1".into(),
                             message_type: "notice".into(),
                             payload: br#"{"n":1}"#.to_vec(),
                             ..Default::default()
-                        }),
-                    )),
-                    Some(ws_frame::Payload::NodePing(ping)) => Some(reply(
-                        ws_frame::Payload::NodePingResponse(PingResponse {
+                        })))
+                    }
+                    Some(ws_frame::Payload::NodePing(ping)) => {
+                        Some(reply(ws_frame::Payload::NodePingResponse(PingResponse {
                             request_id: ping.request_id,
                             node_id: "server-node".into(),
                             resources: Some(NodeResourceHints {
@@ -577,13 +647,16 @@ mod tests {
                                 available_cores: 8,
                             }),
                             ..Default::default()
-                        }),
-                    )),
+                        })))
+                    }
                     _ => None,
                 };
                 seen.send(frame).ok();
                 if let Some(answer) = answer {
-                    socket.send(Message::Binary(answer.encode_to_vec())).await.unwrap();
+                    socket
+                        .send(Message::Binary(answer.encode_to_vec()))
+                        .await
+                        .unwrap();
                 }
             }
         });
@@ -607,21 +680,29 @@ mod tests {
         let client = WsThinClient::connect(options(url)).await.unwrap();
 
         assert_eq!(client.node_id(), "assigned-1");
-        let Some(ws_frame::Payload::NodeRegister(registration)) = seen.recv().await.unwrap().payload
+        let Some(ws_frame::Payload::NodeRegister(registration)) =
+            seen.recv().await.unwrap().payload
         else {
             panic!("the first frame must be the registration");
         };
         assert_eq!(registration.node_role, NodeRole::NodeRoleThin as i32);
         assert_eq!(registration.capabilities["tenant"], "acme");
         assert_eq!(registration.capabilities["namespace"], "chat");
-        assert_eq!(client.local_actor_id("me", "Client", ""), "me//Client::chat@assigned-1");
+        assert_eq!(
+            client.local_actor_id("me", "Client", ""),
+            "me//Client::chat@assigned-1"
+        );
     }
 
     #[tokio::test]
     async fn a_refused_registration_fails_the_connect_with_the_reason() {
         let (url, _seen) = server(OnAsk::Answer, false).await;
 
-        let error = WsThinClient::connect(options(url)).await.err().unwrap().to_string();
+        let error = WsThinClient::connect(options(url))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
 
         assert!(error.contains("registration failed: full"), "{error}");
     }
@@ -632,7 +713,12 @@ mod tests {
         let client = WsThinClient::connect(options(url)).await.unwrap();
 
         let reply = client
-            .ask(ROOM, "ping", serde_json::json!({ "n": 1 }), Duration::from_secs(5))
+            .ask(
+                ROOM,
+                "ping",
+                serde_json::json!({ "n": 1 }),
+                Duration::from_secs(5),
+            )
             .await
             .unwrap();
 
@@ -642,7 +728,11 @@ mod tests {
             panic!("an ask frame");
         };
         assert_eq!(
-            (ask.namespace.as_str(), ask.actor_type.as_str(), ask.message_type.as_str()),
+            (
+                ask.namespace.as_str(),
+                ask.actor_type.as_str(),
+                ask.message_type.as_str()
+            ),
             ("chat", ROOM, "ping")
         );
         assert_eq!(ask.http_method, "POST");
@@ -688,7 +778,12 @@ mod tests {
         let client = WsThinClient::connect(options(url)).await.unwrap();
 
         let error = client
-            .ask("room", "ping", serde_json::json!({}), Duration::from_secs(1))
+            .ask(
+                "room",
+                "ping",
+                serde_json::json!({}),
+                Duration::from_secs(1),
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -702,7 +797,9 @@ mod tests {
         let (delivered, mut received) = mpsc::unbounded_channel();
         let client = WsThinClient::connect(options(url)).await.unwrap();
         client.on_message(move |actor, kind, payload| {
-            delivered.send((actor.to_string(), kind.to_string(), payload)).ok();
+            delivered
+                .send((actor.to_string(), kind.to_string(), payload))
+                .ok();
         });
 
         // The server pushes a tell for each heartbeat, so the handler is set before it.
@@ -712,7 +809,10 @@ mod tests {
             .await
             .expect("the pushed tell must arrive")
             .unwrap();
-        assert_eq!((actor.as_str(), kind.as_str()), ("me//Client::chat@assigned-1", "notice"));
+        assert_eq!(
+            (actor.as_str(), kind.as_str()),
+            ("me//Client::chat@assigned-1", "notice")
+        );
         assert_eq!(payload, serde_json::json!({ "n": 1 }));
     }
 
@@ -751,8 +851,14 @@ mod tests {
     #[test]
     fn the_token_is_percent_encoded_into_the_query() {
         assert_eq!(url_with_token("ws://h/ws", None), "ws://h/ws");
-        assert_eq!(url_with_token("ws://h/ws", Some("a.b-c_d")), "ws://h/ws?token=a.b-c_d");
-        assert_eq!(url_with_token("ws://h/ws?x=1", Some("a b+")), "ws://h/ws?x=1&token=a%20b%2B");
+        assert_eq!(
+            url_with_token("ws://h/ws", Some("a.b-c_d")),
+            "ws://h/ws?token=a.b-c_d"
+        );
+        assert_eq!(
+            url_with_token("ws://h/ws?x=1", Some("a b+")),
+            "ws://h/ws?x=1&token=a%20b%2B"
+        );
     }
 
     #[test]

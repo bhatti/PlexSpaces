@@ -48,9 +48,14 @@ impl BearerToken {
 }
 
 impl tonic::service::Interceptor for BearerToken {
-    fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
         if let Some(value) = &self.0 {
-            request.metadata_mut().insert("authorization", value.clone());
+            request
+                .metadata_mut()
+                .insert("authorization", value.clone());
         }
         Ok(request)
     }
@@ -121,7 +126,9 @@ struct NodeAddr {
 enum Transport {
     Plaintext,
     /// TLS, trusting only this CA (PEM).
-    Tls { ca_pem: Vec<u8> },
+    Tls {
+        ca_pem: Vec<u8>,
+    },
 }
 
 impl NodeAddr {
@@ -149,8 +156,9 @@ impl NodeAddr {
                 let ca_path = settings.tls_ca_path.as_ref().with_context(|| {
                     format!("{node_addr} uses TLS; set {TLS_CA_ENV} to the PEM file of the CA that signed the node certificate")
                 })?;
-                let ca_pem = std::fs::read(ca_path)
-                    .with_context(|| format!("Cannot read {TLS_CA_ENV} file {}", ca_path.display()))?;
+                let ca_pem = std::fs::read(ca_path).with_context(|| {
+                    format!("Cannot read {TLS_CA_ENV} file {}", ca_path.display())
+                })?;
                 Ok(Transport::Tls { ca_pem })
             }
             Some("http") => {
@@ -166,7 +174,9 @@ impl NodeAddr {
                 }
                 Ok(Transport::Plaintext)
             }
-            other => anyhow::bail!("unsupported node address scheme {other:?}; use http:// or https://"),
+            other => {
+                anyhow::bail!("unsupported node address scheme {other:?}; use http:// or https://")
+            }
         }
     }
 }
@@ -186,7 +196,9 @@ fn build_endpoint(node_addr: &str, settings: &ConnectSettings) -> Result<Endpoin
             let tls = ClientTlsConfig::new()
                 .ca_certificate(Certificate::from_pem(ca_pem))
                 .domain_name(addr.host);
-            endpoint.tls_config(tls).context("Invalid TLS configuration")
+            endpoint
+                .tls_config(tls)
+                .context("Invalid TLS configuration")
         }
     }
 }
@@ -260,7 +272,10 @@ mod tests {
     fn the_token_is_sent_as_a_bearer_authorization() {
         let mut interceptor = BearerToken::from_token(Some("abc")).unwrap();
         let request = interceptor.call(tonic::Request::new(())).unwrap();
-        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer abc");
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer abc"
+        );
     }
 
     #[test]
@@ -275,7 +290,10 @@ mod tests {
     #[test]
     fn an_unprintable_token_is_an_error() {
         let err = BearerToken::from_token(Some("a\nb")).err().unwrap();
-        assert_eq!(err.to_string(), format!("{TOKEN_ENV} is not a valid header value"));
+        assert_eq!(
+            err.to_string(),
+            format!("{TOKEN_ENV} is not a valid header value")
+        );
     }
 
     fn with_token() -> ConnectSettings {
@@ -287,14 +305,23 @@ mod tests {
 
     #[test]
     fn loopback_nodes_get_the_token_in_plaintext() {
-        for addr in ["localhost:8000", "127.0.0.1:8000", "[::1]:8000", "http://localhost:8000"] {
+        for addr in [
+            "localhost:8000",
+            "127.0.0.1:8000",
+            "[::1]:8000",
+            "http://localhost:8000",
+        ] {
             assert!(build_endpoint(addr, &with_token()).is_ok(), "{addr}");
         }
     }
 
     #[test]
     fn a_token_is_not_sent_in_plaintext_to_a_remote_node() {
-        for addr in ["node1.example.com:8000", "10.1.2.3:8000", "http://node1.example.com:8000"] {
+        for addr in [
+            "node1.example.com:8000",
+            "10.1.2.3:8000",
+            "http://node1.example.com:8000",
+        ] {
             let error = build_endpoint(addr, &with_token()).unwrap_err().to_string();
             assert!(error.contains("refusing"), "{addr}: {error}");
         }
@@ -332,7 +359,8 @@ mod tests {
     fn https_with_a_ca_is_accepted_for_a_remote_node() {
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");
-        let generated = rcgen::generate_simple_self_signed(vec!["node1.example.com".into()]).unwrap();
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["node1.example.com".into()]).unwrap();
         std::fs::write(&ca, generated.cert.pem()).unwrap();
         let settings = ConnectSettings {
             tls_ca_path: Some(ca),
@@ -358,7 +386,10 @@ mod tests {
             assert!(http_client_with(addr, &with_token()).is_ok(), "{addr}");
         }
         for addr in ["node1.example.com:8000", "http://10.1.2.3:8000"] {
-            let error = http_client_with(addr, &with_token()).err().unwrap().to_string();
+            let error = http_client_with(addr, &with_token())
+                .err()
+                .unwrap()
+                .to_string();
             assert!(error.contains("refusing"), "{addr}: {error}");
         }
         let allowed = ConnectSettings {
@@ -402,9 +433,13 @@ mod tests {
         let error = http_client_with("https://node1.example.com:8000", &garbage)
             .err()
             .unwrap();
-        assert_eq!(error.to_string(), format!("{TLS_CA_ENV} does not hold a PEM certificate"));
+        assert_eq!(
+            error.to_string(),
+            format!("{TLS_CA_ENV} does not hold a PEM certificate")
+        );
 
-        let generated = rcgen::generate_simple_self_signed(vec!["node1.example.com".into()]).unwrap();
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["node1.example.com".into()]).unwrap();
         std::fs::write(&ca, generated.cert.pem()).unwrap();
         let settings = ConnectSettings {
             tls_ca_path: Some(ca),
@@ -432,6 +467,9 @@ mod tests {
             ..Default::default()
         };
         let error = http_client_with("localhost:8000", &settings).err().unwrap();
-        assert_eq!(error.to_string(), format!("{TOKEN_ENV} is not a valid header value"));
+        assert_eq!(
+            error.to_string(),
+            format!("{TOKEN_ENV} is not a valid header value")
+        );
     }
 }

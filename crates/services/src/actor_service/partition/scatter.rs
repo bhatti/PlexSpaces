@@ -21,7 +21,9 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use plexspaces_actor::monitoring::{record_node_shard_operation, record_node_shard_operation_failed};
+use plexspaces_actor::monitoring::{
+    record_node_shard_operation, record_node_shard_operation_failed,
+};
 use plexspaces_actor::parallel::shard_group_config;
 use plexspaces_actor::RequestContext;
 use plexspaces_proto::actor::v1::{
@@ -159,7 +161,10 @@ fn aggregated_message(payload: Vec<u8>) -> Message {
 
 /// Combines the successful replies by the requested strategy: CONCAT joins the payloads, MERGE
 /// sums the numeric ones, anything else yields the first reply.
-fn aggregate_responses(aggregation: i32, successful_responses: Vec<(u32, Message)>) -> Option<Message> {
+fn aggregate_responses(
+    aggregation: i32,
+    successful_responses: Vec<(u32, Message)>,
+) -> Option<Message> {
     match aggregation {
         x if x == ShardGroupAggregationStrategy::ShardGroupAggregationConcat as i32 => {
             let mut aggregated_payloads = Vec::new();
@@ -411,12 +416,24 @@ mod tests {
         let max = Duration::from_secs(plexspaces_actor::parallel::MAX_SHARD_TIMEOUT_SECS);
 
         assert_eq!(timeout_or(None, default), default);
-        assert_eq!(timeout_or(proto(2, 500_000_000), default), Duration::from_millis(2_500));
+        assert_eq!(
+            timeout_or(proto(2, 500_000_000), default),
+            Duration::from_millis(2_500)
+        );
         assert_eq!(timeout_or(proto(-5, 0), default), Duration::ZERO);
-        assert_eq!(timeout_or(proto(1, -2_000_000_000), default), Duration::ZERO);
-        assert_eq!(timeout_or(proto(0, i32::MAX), default), Duration::from_nanos(i32::MAX as u64));
+        assert_eq!(
+            timeout_or(proto(1, -2_000_000_000), default),
+            Duration::ZERO
+        );
+        assert_eq!(
+            timeout_or(proto(0, i32::MAX), default),
+            Duration::from_nanos(i32::MAX as u64)
+        );
         assert_eq!(timeout_or(proto(i64::MAX, 0), default), max);
-        assert_eq!(timeout_or(proto(i64::MIN, i32::MIN), default), Duration::ZERO);
+        assert_eq!(
+            timeout_or(proto(i64::MIN, i32::MIN), default),
+            Duration::ZERO
+        );
     }
 
     fn shard(shard_id: u32, millis: u64, success: bool) -> ShardResult {
@@ -425,7 +442,11 @@ mod tests {
             format!("actor-{shard_id}"),
             Duration::from_millis(millis),
             success,
-            if success { String::new() } else { "boom".to_string() },
+            if success {
+                String::new()
+            } else {
+                "boom".to_string()
+            },
             None,
         )
     }
@@ -438,7 +459,10 @@ mod tests {
             shard(2, 90, false),
         ]);
 
-        assert_eq!((collected.shards_responded, collected.shards_failed), (2, 1));
+        assert_eq!(
+            (collected.shards_responded, collected.shards_failed),
+            (2, 1)
+        );
         assert_eq!(collected.shard_responses.len(), 3);
         // A failed shard's latency counts toward the maximum but not the minimum.
         assert_eq!(collected.max_latency, Duration::from_millis(90));
@@ -458,8 +482,7 @@ mod tests {
 
     #[test]
     fn the_minimum_response_count_is_enforced_with_the_failures_in_the_message() {
-        let collected =
-            CollectedShards::from_results(vec![shard(0, 1, true), shard(1, 2, false)]);
+        let collected = CollectedShards::from_results(vec![shard(0, 1, true), shard(1, 2, false)]);
 
         assert!(enforce_min_responses("g", &collected, 0).is_ok());
         assert!(enforce_min_responses("g", &collected, 1).is_ok());

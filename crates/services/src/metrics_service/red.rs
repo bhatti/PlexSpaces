@@ -134,8 +134,10 @@ pub(super) fn record_channel_metrics_red(
     success: bool,
     duration_secs: f64,
 ) {
-    let op = plexspaces_channel::ChannelOperation::from_label(operation)
-        .map_or(UNKNOWN_CHANNEL_LABEL, plexspaces_channel::ChannelOperation::as_str);
+    let op = plexspaces_channel::ChannelOperation::from_label(operation).map_or(
+        UNKNOWN_CHANNEL_LABEL,
+        plexspaces_channel::ChannelOperation::as_str,
+    );
     let be = plexspaces_channel::known_backend_label(backend).unwrap_or(UNKNOWN_CHANNEL_LABEL);
     metrics::counter!(
         "plexspaces_channel_operations_total",

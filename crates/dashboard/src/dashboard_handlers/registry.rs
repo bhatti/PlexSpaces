@@ -29,7 +29,8 @@ use axum::{
 use std::collections::HashMap;
 
 use plexspaces_proto::dashboard::v1::{
-    dashboard_service_server::DashboardService, GetKeyValuesRequest, GetObjectsRequest, GetTupleSpacesRequest,
+    dashboard_service_server::DashboardService, GetKeyValuesRequest, GetObjectsRequest,
+    GetTupleSpacesRequest,
 };
 
 use super::request::{
@@ -169,7 +170,9 @@ fn tuple_field_to_json(f: &plexspaces_proto::tuplespace::v1::TupleField) -> serd
     }
 }
 
-fn tuple_space_to_json(s: &plexspaces_proto::dashboard::v1::TupleSpaceSummary) -> serde_json::Value {
+fn tuple_space_to_json(
+    s: &plexspaces_proto::dashboard::v1::TupleSpaceSummary,
+) -> serde_json::Value {
     let samples: Vec<serde_json::Value> = s
         .sample_tuples
         .iter()

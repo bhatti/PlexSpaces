@@ -35,7 +35,9 @@ use super::cache::CachedNodeRegistration;
 use super::registry::NodeRegistry;
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use super::swim::{NodeState, SwimRuntimeConfig, SwimMember, SwimProtocol, METRIC_PEER_IDENTITY_REJECTED};
+use super::swim::{
+    NodeState, SwimMember, SwimProtocol, SwimRuntimeConfig, METRIC_PEER_IDENTITY_REJECTED,
+};
 
 /// Most probes of one protocol period that run at the same time: the due members are probed
 /// through a sliding window of this size, so one slow peer holds back one slot, not a batch.
@@ -64,7 +66,10 @@ fn classify_indirect_probes(results: &[Result<(), IndirectProbeError>]) -> Indir
             .downcast_ref::<tonic::Status>()
             .is_some_and(|status| status.code() == tonic::Code::Unimplemented)
     };
-    if results.iter().all(|result| result.as_ref().is_err_and(cannot_probe)) {
+    if results
+        .iter()
+        .all(|result| result.as_ref().is_err_and(cannot_probe))
+    {
         IndirectProbeOutcome::Unavailable
     } else {
         IndirectProbeOutcome::Failed
@@ -109,8 +114,12 @@ impl NodeRegistry {
         } else {
             swim.get_member(&response.node_id).await
         };
-        let (resolved_node_id, resolved_address) =
-            Self::resolved_identity(target, response, swim.local_node_id(), known_claimed.as_ref());
+        let (resolved_node_id, resolved_address) = Self::resolved_identity(
+            target,
+            response,
+            swim.local_node_id(),
+            known_claimed.as_ref(),
+        );
         if !response.node_id.is_empty()
             && resolved_node_id == target.node_id
             && response.node_id != target.node_id
@@ -236,11 +245,18 @@ impl NodeRegistry {
                 }
                 None => registration.clone(),
             };
-            cache.insert(node_id.clone(), CachedNodeRegistration::new(refreshed, cache_ttl));
+            cache.insert(
+                node_id.clone(),
+                CachedNodeRegistration::new(refreshed, cache_ttl),
+            );
         }
         // Unregistration marks the member `Left` before it clears the cache: a peer that left
         // since the answer was confirmed must not stay cached.
-        if swim.get_member(&node_id).await.is_some_and(|known| known.state == NodeState::Left) {
+        if swim
+            .get_member(&node_id)
+            .await
+            .is_some_and(|known| known.state == NodeState::Left)
+        {
             cache.write().await.remove(&node_id);
             return false;
         }
@@ -289,7 +305,11 @@ impl NodeRegistry {
         )
         .await;
         match object_registry
-            .heartbeat(&system_ctx, ObjectType::ObjectTypeNode, &registration.node_id)
+            .heartbeat(
+                &system_ctx,
+                ObjectType::ObjectTypeNode,
+                &registration.node_id,
+            )
             .await
         {
             Ok(()) => return Ok(()),
@@ -310,7 +330,11 @@ impl NodeRegistry {
             .is_some_and(|member| member.state == NodeState::Left);
         if left {
             if let Err(error) = object_registry
-                .unregister(&system_ctx, ObjectType::ObjectTypeNode, &registration.node_id)
+                .unregister(
+                    &system_ctx,
+                    ObjectType::ObjectTypeNode,
+                    &registration.node_id,
+                )
                 .await
             {
                 if !Self::is_registry_not_found(error.as_ref()) {
@@ -381,7 +405,8 @@ impl NodeRegistry {
             || (Self::is_unknown_node_id(&target.node_id)
                 && !is_thin_node_id(reported)
                 && reported != local_node_id
-                && known_claimed.is_none_or(|known| Self::addresses_match(&known.address, &target.address)));
+                && known_claimed
+                    .is_none_or(|known| Self::addresses_match(&known.address, &target.address)));
         if !acceptable {
             warn!(
                 probed = %target.node_id,
@@ -391,7 +416,11 @@ impl NodeRegistry {
             metrics::counter!(METRIC_PEER_IDENTITY_REJECTED).increment(1);
             return (target.node_id.clone(), target.address.clone());
         }
-        let resolved_node_id = if reported.is_empty() { &target.node_id } else { reported };
+        let resolved_node_id = if reported.is_empty() {
+            &target.node_id
+        } else {
+            reported
+        };
         (resolved_node_id.to_string(), target.address.clone())
     }
 
@@ -626,7 +655,10 @@ impl NodeRegistry {
                     .get_member(&target.node_id)
                     .await
                     .is_some_and(|known| known.state == NodeState::Alive);
-                if swim.confirm_probe_success(target.clone(), target.state_changed_at).await {
+                if swim
+                    .confirm_probe_success(target.clone(), target.state_changed_at)
+                    .await
+                {
                     metrics::counter!("plexspaces_swim_indirect_ping_success").increment(1);
                     swim.notify_changed();
                     if !was_alive {
@@ -657,7 +689,10 @@ impl NodeRegistry {
     async fn probe_transport(
         service_locator: &SharedServiceLocator,
     ) -> Result<
-        (Arc<dyn plexspaces_service_traits::NodeTransportClient>, String),
+        (
+            Arc<dyn plexspaces_service_traits::NodeTransportClient>,
+            String,
+        ),
         Box<dyn std::error::Error + Send + Sync>,
     > {
         let sl_guard = service_locator.read().await;
@@ -738,7 +773,10 @@ impl NodeRegistry {
     /// target per canonical address, however often the seed is connected.
     pub(super) async fn track_seed_target(&self, node_id: &str, node_address: &str) {
         self.swim
-            .add_probe_target(SwimMember::new(node_id.to_string(), node_address.to_string()))
+            .add_probe_target(SwimMember::new(
+                node_id.to_string(),
+                node_address.to_string(),
+            ))
             .await;
     }
 
@@ -800,21 +838,36 @@ mod tests {
     #[test]
     fn one_intermediary_reaching_the_target_makes_it_alive() {
         let results = [status(tonic::Code::Unimplemented), Ok(())];
-        assert_eq!(classify_indirect_probes(&results), IndirectProbeOutcome::Alive);
+        assert_eq!(
+            classify_indirect_probes(&results),
+            IndirectProbeOutcome::Alive
+        );
     }
 
     #[test]
     fn intermediaries_that_cannot_probe_say_nothing_about_the_target() {
-        let results = [status(tonic::Code::Unimplemented), status(tonic::Code::Unimplemented)];
-        assert_eq!(classify_indirect_probes(&results), IndirectProbeOutcome::Unavailable);
+        let results = [
+            status(tonic::Code::Unimplemented),
+            status(tonic::Code::Unimplemented),
+        ];
+        assert_eq!(
+            classify_indirect_probes(&results),
+            IndirectProbeOutcome::Unavailable
+        );
     }
 
     #[test]
     fn any_other_failure_is_a_failed_probe_even_next_to_unimplemented() {
         let unreachable: Result<(), IndirectProbeError> = Err("timeout".into());
         let results = [status(tonic::Code::Unimplemented), unreachable];
-        assert_eq!(classify_indirect_probes(&results), IndirectProbeOutcome::Failed);
+        assert_eq!(
+            classify_indirect_probes(&results),
+            IndirectProbeOutcome::Failed
+        );
         let results = [status(tonic::Code::Unavailable)];
-        assert_eq!(classify_indirect_probes(&results), IndirectProbeOutcome::Failed);
+        assert_eq!(
+            classify_indirect_probes(&results),
+            IndirectProbeOutcome::Failed
+        );
     }
 }

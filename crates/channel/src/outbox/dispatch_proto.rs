@@ -18,7 +18,6 @@
 
 //! Outbox dispatch proto helpers: parsing, building, and validating outbox messages.
 //!
-//! ## Purpose
 //! Pure functions for working with outbox proto types (`DispatchRequest`,
 //! `DispatchResponse`, `DispatcherStatus`, `OutboxConfig`). Used by the
 //! WASM host bridge and `OutboxRelay` infrastructure.
@@ -93,8 +92,8 @@ pub fn validate_config(config: &OutboxConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_proto::outbox::v1::ConcurrencyConfig;
     use plexspaces_common::{RequestContext, RequestContextExt};
+    use plexspaces_proto::outbox::v1::ConcurrencyConfig;
     use std::sync::atomic::AtomicU64;
 
     fn ctx() -> RequestContext {
@@ -119,7 +118,12 @@ mod tests {
         };
         let limiter = ConcurrencyLimiter::new(
             &ctx(),
-            &ConcurrencyConfig { initial_limit: 50, min_limit: 1, max_limit: 100, strategy: 0 },
+            &ConcurrencyConfig {
+                initial_limit: 50,
+                min_limit: 1,
+                max_limit: 100,
+                strategy: 0,
+            },
         )
         .unwrap();
 

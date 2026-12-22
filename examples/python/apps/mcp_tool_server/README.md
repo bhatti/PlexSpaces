@@ -111,7 +111,7 @@ The `MCPGatewayWorkflow` accepts JSON-RPC 2.0 style requests:
 - `@handler("name")` for regular message handlers
 - `@run_handler` / `@signal_handler` / `@query_handler` for workflow lifecycle
 - `host.ask()` for request-reply between actors
-- `host.kv_put()` / `host.kv_get()` / `host.kv_list()` for KV store access
+- `host.kv.put()` / `host.kv.get()` / `host.kv.list()` for KV store access
 - `host.application_metrics_add()` for structured metrics emission
 - `host.info()` / `host.warn()` / `host.error()` for structured logging
 

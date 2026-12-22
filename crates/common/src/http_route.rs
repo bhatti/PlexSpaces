@@ -19,7 +19,6 @@
 //! Declaration of an HTTP route: the one definition every crate that registers routes lists its
 //! routes with, so the node's gateway and the guard tests read the same facts.
 //!
-//! ## Purpose
 //! A crate that registers HTTP routes declares them as a table of [`RouteDecl`]. The gateway
 //! (`plexspaces-node`) reads the `Public` rows to decide which routes skip authentication, and
 //! the guard tests compare each table with the router that is really registered.
@@ -30,8 +29,7 @@
 //!   into and which cannot see a route a crate registers later.
 //! - A route that is not `Public` requires a token, so a new route is protected until it is
 //!   declared public with a reason.
-//! - No route scope field and no admin access level yet: nothing would check their meaning.
-//!   They come with the node-table migration and the enforcement.
+//! - No route scope field or admin access level: nothing would check their meaning.
 
 use http::Method;
 
@@ -93,7 +91,11 @@ pub fn assert_unique(routes: &[RouteDecl]) {
         let repeated = routes[index + 1..]
             .iter()
             .any(|other| other.method == route.method && other.path == route.path);
-        assert!(!repeated, "route {} {} is declared twice", route.method, route.path);
+        assert!(
+            !repeated,
+            "route {} {} is declared twice",
+            route.method, route.path
+        );
     }
 }
 
@@ -102,12 +104,20 @@ mod tests {
     use super::*;
 
     const fn row(method: Method, path: &'static str, access: RouteAccess) -> RouteDecl {
-        RouteDecl { method, path, access, handler: "h", source: "common/src/http_route.rs" }
+        RouteDecl {
+            method,
+            path,
+            access,
+            handler: "h",
+            source: "common/src/http_route.rs",
+        }
     }
 
     #[test]
     fn only_a_public_route_skips_the_token() {
-        let public = RouteAccess::Public { reason: "static page" };
+        let public = RouteAccess::Public {
+            reason: "static page",
+        };
         assert!(!public.requires_token());
         assert!(RouteAccess::Authenticated.requires_token());
     }
@@ -119,7 +129,11 @@ mod tests {
         assert!(page.is_public_for(&Method::HEAD, "/page"));
         assert!(!page.is_public_for(&Method::POST, "/page"));
         assert!(!page.is_public_for(&Method::GET, "/other"));
-        let logout = row(Method::POST, "/out", RouteAccess::Public { reason: "logout" });
+        let logout = row(
+            Method::POST,
+            "/out",
+            RouteAccess::Public { reason: "logout" },
+        );
         assert!(logout.is_public_for(&Method::POST, "/out"));
         assert!(!logout.is_public_for(&Method::HEAD, "/out"));
     }

@@ -91,7 +91,9 @@ async fn test_get_virtual_actor_type_not_found() {
     let manager = create_test_manager().await;
     let ctx = test_ctx();
 
-    let metadata = manager.get_virtual_actor_type(&ctx, "namespace", "nonexistent").await;
+    let metadata = manager
+        .get_virtual_actor_type(&ctx, "namespace", "nonexistent")
+        .await;
     assert!(metadata.is_none());
 }
 
@@ -100,7 +102,11 @@ async fn test_is_virtual_actor_type() {
     let manager = create_test_manager().await;
     let ctx = test_ctx();
 
-    assert!(!manager.is_virtual_actor_type(&ctx, "namespace", "nonexistent").await);
+    assert!(
+        !manager
+            .is_virtual_actor_type(&ctx, "namespace", "nonexistent")
+            .await
+    );
 
     manager
         .register_virtual_actor_definition(plexspaces_test_utils::actors::virtual_actor_type_spec(
@@ -115,8 +121,16 @@ async fn test_is_virtual_actor_type() {
         .await
         .unwrap();
 
-    assert!(manager.is_virtual_actor_type(&ctx, "namespace", "test-type").await);
-    assert!(!manager.is_virtual_actor_type(&ctx, "namespace", "other-type").await);
+    assert!(
+        manager
+            .is_virtual_actor_type(&ctx, "namespace", "test-type")
+            .await
+    );
+    assert!(
+        !manager
+            .is_virtual_actor_type(&ctx, "namespace", "other-type")
+            .await
+    );
 }
 
 /// After purging a non-durable instance, is_virtual must still return true when the

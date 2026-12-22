@@ -29,8 +29,7 @@ use axum::{
 use std::collections::HashMap;
 
 use plexspaces_proto::dashboard::v1::{
-    dashboard_service_server::DashboardService, GetDependencyHealthRequest,
-    GetServiceLinksRequest,
+    dashboard_service_server::DashboardService, GetDependencyHealthRequest, GetServiceLinksRequest,
 };
 
 use super::request::{dashboard_request, http_status_of, param};
@@ -61,10 +60,11 @@ pub(super) async fn api_dependencies(
         !auth_disabled,
     );
 
-    let deps_response = DashboardService::get_dependency_health(dashboard_service.as_ref(), request)
-        .await
-        .map_err(|status| http_status_of(&status))?
-        .into_inner();
+    let deps_response =
+        DashboardService::get_dependency_health(dashboard_service.as_ref(), request)
+            .await
+            .map_err(|status| http_status_of(&status))?
+            .into_inner();
 
     let mut json = serde_json::Map::new();
     if let Some(health_check) = deps_response.health_check {
@@ -111,7 +111,11 @@ pub(super) async fn api_service_links(
         .map_err(|status| http_status_of(&status))?
         .into_inner();
 
-    let links: Vec<serde_json::Value> = inner.service_links.iter().map(service_link_to_json).collect();
+    let links: Vec<serde_json::Value> = inner
+        .service_links
+        .iter()
+        .map(service_link_to_json)
+        .collect();
 
     Ok(Json(serde_json::json!({ "service_links": links })))
 }

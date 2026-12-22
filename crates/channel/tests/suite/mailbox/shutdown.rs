@@ -12,13 +12,17 @@ use tokio_test::{assert_pending, assert_ready, task};
 async fn in_memory_mailboxes_keep_accepting_messages_after_shutdown() {
     let (mailbox, mut rx) = open_default().await;
     assert!(mailbox.is_in_memory() && !mailbox.is_durable());
-    mailbox.graceful_shutdown(Some(Duration::from_secs(1))).await.unwrap();
+    mailbox
+        .graceful_shutdown(Some(Duration::from_secs(1)))
+        .await
+        .unwrap();
     mailbox.enqueue(msg("still-open")).await.unwrap();
     assert_eq!(rx.dequeue().await.unwrap().payload, b"still-open");
 }
 
 #[tokio::test]
-async fn a_closed_intake_hands_new_messages_back_but_still_delivers_the_backlog_and_control_traffic() {
+async fn a_closed_intake_hands_new_messages_back_but_still_delivers_the_backlog_and_control_traffic(
+) {
     let (mailbox, mut rx) = open_default().await;
     mailbox.enqueue(msg("backlog")).await.unwrap();
     mailbox.close_intake();
@@ -59,7 +63,10 @@ async fn shutdown_gives_up_after_its_timeout_when_work_never_finishes() {
     let (mailbox, _rx) = open_default().await;
     mailbox.begin_processing();
     let started = Instant::now();
-    mailbox.graceful_shutdown(Some(Duration::from_millis(100))).await.unwrap();
+    mailbox
+        .graceful_shutdown(Some(Duration::from_millis(100)))
+        .await
+        .unwrap();
     assert_eq!(started.elapsed(), Duration::from_millis(100));
 }
 

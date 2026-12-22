@@ -8,7 +8,9 @@
 // from the node's ServiceLocator.
 
 use super::test_helpers::{build_facet_test_node, json_message, spawn_facet_actor};
-use plexspaces_actor::{create_facet_from_proto, ActorRef, RequestContext, RequestContextExt, ServiceLocator};
+use plexspaces_actor::{
+    create_facet_from_proto, ActorRef, RequestContext, RequestContextExt, ServiceLocator,
+};
 use plexspaces_facet::capabilities::locks::LockFacet;
 use plexspaces_node::Node;
 use serde_json::json;
@@ -39,7 +41,11 @@ async fn spawn_lock_actor(node: &Node, ctx: &RequestContext, prefix: &str) -> (A
     (actor_ref, actor_id.to_string())
 }
 
-fn acquire_msg(lock_key: &str, holder_id: &str, message_type: &str) -> plexspaces_channel::mailbox::Message {
+fn acquire_msg(
+    lock_key: &str,
+    holder_id: &str,
+    message_type: &str,
+) -> plexspaces_channel::mailbox::Message {
     json_message(
         &json!({
             "lock_key": lock_key,
@@ -78,12 +84,22 @@ async fn run_lock_facet_case(node: &Arc<Node>, case: LockFacetCase, run_id: &str
             let lock_key = format!("tbl-{run_id}-ar");
             let (actor_ref, holder) = spawn_lock_actor(node, &ctx, "lock-tbl-ar").await;
 
-            let lock_json = ask_json(&actor_ref, &ctx, acquire_msg(&lock_key, &holder, "acquire_lock")).await;
+            let lock_json = ask_json(
+                &actor_ref,
+                &ctx,
+                acquire_msg(&lock_key, &holder, "acquire_lock"),
+            )
+            .await;
             assert_eq!(lock_json["lock_key"], lock_key);
             assert_eq!(lock_json["holder_id"], holder);
             assert!(!lock_json["version"].as_str().unwrap().is_empty());
 
-            let lock_json2 = ask_json(&actor_ref, &ctx, acquire_msg(&lock_key, &holder, "acquire_lock")).await;
+            let lock_json2 = ask_json(
+                &actor_ref,
+                &ctx,
+                acquire_msg(&lock_key, &holder, "acquire_lock"),
+            )
+            .await;
             let version = lock_json2["version"].as_str().unwrap();
 
             let response = ask_json(
@@ -105,22 +121,39 @@ async fn run_lock_facet_case(node: &Arc<Node>, case: LockFacetCase, run_id: &str
         LockFacetCase::TryAcquire => {
             let lock_key = format!("tbl-{run_id}-try");
             let (actor_ref1, holder1) = spawn_lock_actor(node, &ctx, "lock-tbl-1").await;
-            ask_json(&actor_ref1, &ctx, acquire_msg(&lock_key, &holder1, "acquire_lock")).await;
+            ask_json(
+                &actor_ref1,
+                &ctx,
+                acquire_msg(&lock_key, &holder1, "acquire_lock"),
+            )
+            .await;
 
             let (actor_ref2, holder2) = spawn_lock_actor(node, &ctx, "lock-tbl-2").await;
-            let response = ask_json(&actor_ref2, &ctx, acquire_msg(&lock_key, &holder2, "try_acquire_lock")).await;
+            let response = ask_json(
+                &actor_ref2,
+                &ctx,
+                acquire_msg(&lock_key, &holder2, "try_acquire_lock"),
+            )
+            .await;
             assert_eq!(response["acquired"], false);
         }
         LockFacetCase::GetLock => {
             let lock_key = format!("tbl-{run_id}-get");
             let (actor_ref, holder) = spawn_lock_actor(node, &ctx, "lock-tbl-get").await;
 
-            let response = ask_json(&actor_ref, &ctx, json_message(&json!(lock_key), "get_lock")).await;
+            let response =
+                ask_json(&actor_ref, &ctx, json_message(&json!(lock_key), "get_lock")).await;
             assert_eq!(response["found"], false);
 
-            ask_json(&actor_ref, &ctx, acquire_msg(&lock_key, &holder, "acquire_lock")).await;
+            ask_json(
+                &actor_ref,
+                &ctx,
+                acquire_msg(&lock_key, &holder, "acquire_lock"),
+            )
+            .await;
 
-            let lock_json = ask_json(&actor_ref, &ctx, json_message(&json!(lock_key), "get_lock")).await;
+            let lock_json =
+                ask_json(&actor_ref, &ctx, json_message(&json!(lock_key), "get_lock")).await;
             assert_eq!(lock_json["lock_key"], lock_key);
             assert_eq!(lock_json["holder_id"], holder);
         }
@@ -157,10 +190,16 @@ async fn run_lock_facet_case(node: &Arc<Node>, case: LockFacetCase, run_id: &str
 
             let lock_key = format!("tbl-{run_id}-proto");
             let name = format!("lock-tbl-proto-{}", ulid::Ulid::new());
-            let (actor_ref, actor_id) = spawn_facet_actor(node, &ctx, &name, vec![lock_facet]).await;
+            let (actor_ref, actor_id) =
+                spawn_facet_actor(node, &ctx, &name, vec![lock_facet]).await;
             let holder = actor_id.to_string();
 
-            let lock_json = ask_json(&actor_ref, &ctx, acquire_msg(&lock_key, &holder, "acquire_lock")).await;
+            let lock_json = ask_json(
+                &actor_ref,
+                &ctx,
+                acquire_msg(&lock_key, &holder, "acquire_lock"),
+            )
+            .await;
             assert_eq!(lock_json["lock_key"], lock_key);
             assert_eq!(lock_json["holder_id"], holder);
             assert!(!lock_json["version"].as_str().unwrap().is_empty());

@@ -23,18 +23,36 @@ use plexspaces_proto::common::v1::Message;
 
 use crate::{Actor, BehaviorError, BehaviorType};
 
-/// GenEvent-like behavior for event handling
+/// Event behavior (Erlang `gen_event`): every incoming message is passed to every handler, in
+/// the order added. If one handler fails, the rest do not run for that message.
+///
+/// # Examples
+/// ```rust,no_run
+/// use async_trait::async_trait;
+/// use plexspaces_actor::{ActorContext, BehaviorError, EventHandler, GenEventBehavior};
+/// use plexspaces_proto::common::v1::Message;
+///
+/// struct Logger;
+///
+/// #[async_trait]
+/// impl EventHandler for Logger {
+///     async fn handle_event(&mut self, _ctx: &ActorContext, event: Message) -> Result<(), BehaviorError> {
+///         tracing::info!(message_id = %event.id, "event received");
+///         Ok(())
+///     }
+/// }
+///
+/// let mut events = GenEventBehavior::new();
+/// events.add_handler(Box::new(Logger));
+/// ```
 pub struct GenEventBehavior {
     handlers: Vec<Box<dyn EventHandler>>,
 }
 
-/// Event handler trait
+/// One subscriber of a [`GenEventBehavior`].
 #[async_trait]
 pub trait EventHandler: Send + Sync {
-    /// Handle an event
-    ///
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by the message.
+    /// Handles one event. An error stops the remaining handlers for this message.
     async fn handle_event(
         &mut self,
         ctx: &crate::ActorContext,
@@ -49,19 +67,19 @@ impl Default for GenEventBehavior {
 }
 
 impl GenEventBehavior {
-    /// Create a new GenEvent behavior
+    /// Creates a behavior with no handlers.
     pub fn new() -> Self {
         GenEventBehavior {
             handlers: Vec::new(),
         }
     }
 
-    /// Add an event handler
+    /// Adds a handler after the existing ones.
     pub fn add_handler(&mut self, handler: Box<dyn EventHandler>) {
         self.handlers.push(handler);
     }
 
-    /// Remove all handlers
+    /// Removes all handlers.
     pub fn clear_handlers(&mut self) {
         self.handlers.clear();
     }
@@ -74,7 +92,6 @@ impl Actor for GenEventBehavior {
         ctx: &crate::ActorContext,
         msg: Message,
     ) -> Result<(), BehaviorError> {
-        // Notify all handlers
         for handler in &mut self.handlers {
             handler.handle_event(ctx, msg.clone()).await?;
         }

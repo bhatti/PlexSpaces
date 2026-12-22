@@ -161,13 +161,15 @@ impl TreeAssembly<'_> {
             .as_ref()
             .map(plexspaces_common::release_config::shutdown_limit)
             .transpose()
-            .map_err(|e| {
-                ApplicationError::ConfigError(format!("child '{}': {e}", identity.name))
-            })?
+            .map_err(|e| ApplicationError::ConfigError(format!("child '{}': {e}", identity.name)))?
             .map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
-        let label =
-            ActorId::new(&identity.name, &identity.actor_type, self.namespace, self.node_id)
-                .map_err(|e| ApplicationError::ConfigError(format!("supervisor id: {e}")))?;
+        let label = ActorId::new(
+            &identity.name,
+            &identity.actor_type,
+            self.namespace,
+            self.node_id,
+        )
+        .map_err(|e| ApplicationError::ConfigError(format!("supervisor id: {e}")))?;
 
         let (nested, events) = self.new_supervisor(label, spec).await?;
         // Attached while still empty and filled afterwards: whatever starts below it is owned by
@@ -183,7 +185,9 @@ impl TreeAssembly<'_> {
                 shutdown_ms,
             )
             .await
-            .map_err(|e| ApplicationError::ActorSpawnFailed(identity.name.clone(), e.to_string()))?;
+            .map_err(|e| {
+                ApplicationError::ActorSpawnFailed(identity.name.clone(), e.to_string())
+            })?;
         self.add_children(&attached, spec, actor_ids).await
     }
 }

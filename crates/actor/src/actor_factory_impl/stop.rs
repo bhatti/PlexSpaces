@@ -37,14 +37,12 @@ const MAX_GUARD_ROUNDS: usize = 8;
 impl ActorFactoryImpl {
     /// Stops `actor_id` after checking that the caller may access it.
     ///
-    /// ## Tenant Isolation
     /// The caller's tenant and namespace must match the actor's stored ones (see
     /// [`Self::validate_actor_scope`]), which prevents cross-tenant access. The system scope
     /// (admin, no tenant) stops the actor in the one tenant that has it; an id that exists in
     /// several tenants is refused rather than guessed, and an id that no tenant has is already
     /// stopped.
     ///
-    /// ## Order
     /// The actor's loop is stopped before it is unregistered, so the instance never disappears
     /// from the registry while its message loop still runs. While the explicit stop runs, the
     /// termination watcher is told to stay out (the stop does the cleanup itself).
@@ -84,8 +82,9 @@ impl ActorFactoryImpl {
     ) -> Result<(), FactoryError> {
         let local_node_id = registry.local_node_id();
 
-        let StopTarget { namespace, running } =
-            self.resolve_actor_stop_scope(registry, actor_id, ctx).await?;
+        let StopTarget { namespace, running } = self
+            .resolve_actor_stop_scope(registry, actor_id, ctx)
+            .await?;
         if actor_id.node_id() != local_node_id {
             return Err(format!("Actor not found or not local: {}", actor_id).into());
         }
@@ -151,7 +150,10 @@ impl ActorFactoryImpl {
                     .map_err(|e| FactoryError::Other(e.to_string()))?,
             }
         }
-        Err(format!("Actor '{actor_id}' keeps being activated or stopped by others; stop not done").into())
+        Err(
+            format!("Actor '{actor_id}' keeps being activated or stopped by others; stop not done")
+                .into(),
+        )
     }
 
     /// Stops the running instance, if any, and completes the teardown.

@@ -25,7 +25,9 @@ mod recovery;
 mod side_effects;
 
 use super::*;
-use crate::{CompressionType, Entry, JournalEntry, ProcessingResult, SideEffectType, SqliteJournalStorage};
+use crate::{
+    CompressionType, Entry, JournalEntry, ProcessingResult, SideEffectType, SqliteJournalStorage,
+};
 use faulty::FaultyStorage;
 use plexspaces_common::RequestContextExt;
 use plexspaces_facet::{ErrorHandling, ExitReason, Facet};
@@ -62,7 +64,10 @@ pub(super) async fn attached(storage: &Arc<dyn JournalStorage>, config: Value) -
 pub(super) async fn process(facet: &DurabilityFacet, method: &str) {
     let headers = HashMap::new();
     facet.before_method(method, &[], &headers).await.unwrap();
-    facet.after_method(method, &[], &[], &headers).await.unwrap();
+    facet
+        .after_method(method, &[], &[], &headers)
+        .await
+        .unwrap();
 }
 
 /// Runs one message whose handler fails.
@@ -146,7 +151,10 @@ async fn attach_rejects_invalid_config_and_stays_detached() {
     ] {
         let mut facet = new_facet(&storage, config.clone());
         let err = facet.on_attach("actor-1", scope()).await.unwrap_err();
-        assert!(matches!(err, plexspaces_facet::FacetError::InvalidConfig(_)), "{config}: {err}");
+        assert!(
+            matches!(err, plexspaces_facet::FacetError::InvalidConfig(_)),
+            "{config}: {err}"
+        );
         assert!(facet.attached.is_none());
     }
 }
@@ -187,11 +195,16 @@ async fn detach_releases_state_even_when_flush_fails() {
     facet
         .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
         .await;
-    storage.fail_flush.store(true, std::sync::atomic::Ordering::SeqCst);
+    storage
+        .fail_flush
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     let err = facet.on_detach("actor-1").await.unwrap_err();
 
-    assert!(matches!(err, plexspaces_facet::FacetError::DetachmentFailed(_)), "{err}");
+    assert!(
+        matches!(err, plexspaces_facet::FacetError::DetachmentFailed(_)),
+        "{err}"
+    );
     assert!(facet.attached.is_none());
     assert!(facet.checkpoint_state_adapter.get().is_none());
 }
@@ -200,23 +213,32 @@ async fn detach_releases_state_even_when_flush_fails() {
 async fn failed_recovery_leaves_the_facet_detached_and_reattachable() {
     let storage = sqlite().await;
     storage
-        .save_checkpoint(&ctx(), &Checkpoint {
-            actor_id: "actor-1".to_string(),
-            sequence: 1,
-            timestamp: None,
-            state_data: vec![],
-            compression: CompressionType::CompressionTypeNone as i32,
-            metadata: HashMap::new(),
-            state_schema_version: 9,
-        })
+        .save_checkpoint(
+            &ctx(),
+            &Checkpoint {
+                actor_id: "actor-1".to_string(),
+                sequence: 1,
+                timestamp: None,
+                state_data: vec![],
+                compression: CompressionType::CompressionTypeNone as i32,
+                metadata: HashMap::new(),
+                state_schema_version: 9,
+            },
+        )
         .await
         .unwrap();
     let mut facet = new_facet(&storage, json!({}));
 
     let err = facet.on_attach("actor-1", scope()).await.unwrap_err();
 
-    assert!(matches!(err, plexspaces_facet::FacetError::AttachmentFailed(_)), "{err}");
-    assert!(facet.attached.is_none(), "a failed recovery must not leave the facet attached");
+    assert!(
+        matches!(err, plexspaces_facet::FacetError::AttachmentFailed(_)),
+        "{err}"
+    );
+    assert!(
+        facet.attached.is_none(),
+        "a failed recovery must not leave the facet attached"
+    );
 
     // A facet that understands the schema attaches fine afterwards.
     let mut newer = new_facet(&storage, json!({"state_schema_version": 9}));
@@ -229,35 +251,68 @@ async fn before_and_after_journal_a_message_in_order() {
     let facet = attached(&storage, json!({"replay_on_activation": false})).await;
     let headers = HashMap::from([("k".to_string(), "v".to_string())]);
 
-    facet.before_method("deposit", &[1, 2, 3, 4], &headers).await.unwrap();
-    facet.after_method("deposit", &[1, 2, 3, 4], &[9], &headers).await.unwrap();
+    facet
+        .before_method("deposit", &[1, 2, 3, 4], &headers)
+        .await
+        .unwrap();
+    facet
+        .after_method("deposit", &[1, 2, 3, 4], &[9], &headers)
+        .await
+        .unwrap();
 
     let entries = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
     assert_eq!(kinds(&entries), ["received", "processed"]);
-    assert_eq!(entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), [1, 2]);
-    let Some(Entry::MessageReceived(received)) = &entries[0].entry else { panic!() };
+    assert_eq!(
+        entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let Some(Entry::MessageReceived(received)) = &entries[0].entry else {
+        panic!()
+    };
     assert_eq!(received.message_type, "deposit");
     assert_eq!(received.payload, vec![1, 2, 3, 4]);
-    assert_eq!(received.metadata, headers, "headers are journaled so replay can rebuild them");
-    let Some(Entry::MessageProcessed(processed)) = &entries[1].entry else { panic!() };
-    assert_eq!(processed.result, ProcessingResult::ProcessingResultSuccess as i32);
+    assert_eq!(
+        received.metadata, headers,
+        "headers are journaled so replay can rebuild them"
+    );
+    let Some(Entry::MessageProcessed(processed)) = &entries[1].entry else {
+        panic!()
+    };
+    assert_eq!(
+        processed.result,
+        ProcessingResult::ProcessingResultSuccess as i32
+    );
     assert!(processed.error_message.is_empty());
-    assert!(processed.response_payload.is_empty(), "facets never see a reply payload");
+    assert!(
+        processed.response_payload.is_empty(),
+        "facets never see a reply payload"
+    );
 }
 
 #[tokio::test]
 async fn on_error_journals_the_failure_and_propagates() {
     let storage = sqlite().await;
     let facet = attached(&storage, json!({"replay_on_activation": false})).await;
-    facet.before_method("withdraw", &[], &HashMap::new()).await.unwrap();
+    facet
+        .before_method("withdraw", &[], &HashMap::new())
+        .await
+        .unwrap();
 
-    let handling = facet.on_error("withdraw", "insufficient funds").await.unwrap();
+    let handling = facet
+        .on_error("withdraw", "insufficient funds")
+        .await
+        .unwrap();
 
     assert!(matches!(handling, ErrorHandling::Propagate));
     let entries = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
     assert_eq!(kinds(&entries), ["received", "processed"]);
-    let Some(Entry::MessageProcessed(processed)) = &entries[1].entry else { panic!() };
-    assert_eq!(processed.result, ProcessingResult::ProcessingResultError as i32);
+    let Some(Entry::MessageProcessed(processed)) = &entries[1].entry else {
+        panic!()
+    };
+    assert_eq!(
+        processed.result,
+        ProcessingResult::ProcessingResultError as i32
+    );
     assert_eq!(processed.error_message, "insufficient funds");
 }
 
@@ -266,8 +321,14 @@ async fn interception_without_attach_fails() {
     let storage = sqlite().await;
     let facet = new_facet(&storage, json!({}));
 
-    let err = facet.before_method("m", &[], &HashMap::new()).await.unwrap_err();
-    assert!(matches!(err, plexspaces_facet::FacetError::InterceptionFailed(_)));
+    let err = facet
+        .before_method("m", &[], &HashMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        plexspaces_facet::FacetError::InterceptionFailed(_)
+    ));
     let err = facet.on_error("m", "e").await.unwrap_err();
     assert!(
         matches!(
@@ -284,17 +345,28 @@ async fn journal_failures_surface_as_interception_errors() {
     let storage = FaultyStorage::new(sqlite().await);
     let shared: Arc<dyn JournalStorage> = storage.clone();
     let facet = attached(&shared, json!({"replay_on_activation": false})).await;
-    storage.fail_append.store(true, std::sync::atomic::Ordering::SeqCst);
+    storage
+        .fail_append
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let err = facet.before_method("m", &[], &HashMap::new()).await.unwrap_err();
+    let err = facet
+        .before_method("m", &[], &HashMap::new())
+        .await
+        .unwrap_err();
 
-    assert!(matches!(err, plexspaces_facet::FacetError::InterceptionFailed(_)), "{err}");
+    assert!(
+        matches!(err, plexspaces_facet::FacetError::InterceptionFailed(_)),
+        "{err}"
+    );
 }
 
 #[tokio::test]
 async fn checkpoints_follow_entries_since_the_last_checkpoint_not_multiples_of_the_interval() {
     let storage = sqlite().await;
-    let mut facet = new_facet(&storage, json!({"replay_on_activation": false, "checkpoint_interval": 5}));
+    let mut facet = new_facet(
+        &storage,
+        json!({"replay_on_activation": false, "checkpoint_interval": 5}),
+    );
     facet
         .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
         .await;
@@ -308,7 +380,11 @@ async fn checkpoints_follow_entries_since_the_last_checkpoint_not_multiples_of_t
         async move {
             for _ in 0..count {
                 recorder
-                    .run("s", SideEffectType::SideEffectTypeExternalCall, Box::pin(async { Ok(vec![]) }))
+                    .run(
+                        "s",
+                        SideEffectType::SideEffectTypeExternalCall,
+                        Box::pin(async { Ok(vec![]) }),
+                    )
                     .await
                     .unwrap();
             }
@@ -322,9 +398,16 @@ async fn checkpoints_follow_entries_since_the_last_checkpoint_not_multiples_of_t
     ] {
         facet.before_method(method, &[], &headers).await.unwrap();
         steps(step_count).await;
-        facet.after_method(method, &[], &[], &headers).await.unwrap();
+        facet
+            .after_method(method, &[], &[], &headers)
+            .await
+            .unwrap();
 
-        let latest = storage.get_latest_checkpoint(&ctx(), "actor-1").await.ok().map(|c| c.sequence);
+        let latest = storage
+            .get_latest_checkpoint(&ctx(), "actor-1")
+            .await
+            .ok()
+            .map(|c| c.sequence);
         assert_eq!(latest, expected_checkpoint, "after {method}");
     }
     let stats = facet.attached.as_ref().unwrap().checkpoints.stats();
@@ -377,7 +460,11 @@ async fn metrics_series_carry_only_bounded_labels() {
                 .labels()
                 .map(|l| (l.key().to_string(), l.value().to_string()))
                 .collect();
-            self.0 .0.lock().unwrap().push((key.name().to_string(), labels));
+            self.0
+                 .0
+                .lock()
+                .unwrap()
+                .push((key.name().to_string(), labels));
         }
     }
 
@@ -397,12 +484,19 @@ async fn metrics_series_carry_only_bounded_labels() {
     assert!(!journaling.is_empty());
     for (name, labels) in journaling {
         let keys: Vec<&str> = labels.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(keys.contains(&"tenant_id") && keys.contains(&"namespace"), "{name}: {keys:?}");
         assert!(
-            keys.iter().all(|k| ["tenant_id", "namespace", "phase", "outcome", "trigger"].contains(k)),
+            keys.contains(&"tenant_id") && keys.contains(&"namespace"),
+            "{name}: {keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .all(|k| ["tenant_id", "namespace", "phase", "outcome", "trigger"].contains(k)),
             "{name} has an unbounded label: {keys:?}"
         );
-        assert!(!labels.iter().any(|(_, v)| v == "actor-1"), "{name} must not label by actor id");
+        assert!(
+            !labels.iter().any(|(_, v)| v == "actor-1"),
+            "{name} must not label by actor id"
+        );
     }
 }
 
@@ -412,7 +506,10 @@ async fn exit_without_adapter_state_writes_no_checkpoint() {
     let mut facet = attached(&storage, json!({"replay_on_activation": false})).await;
     process(&facet, "m").await;
 
-    facet.on_exit("actor-1", "peer", &ExitReason::Normal).await.unwrap();
+    facet
+        .on_exit("actor-1", "peer", &ExitReason::Normal)
+        .await
+        .unwrap();
 
     assert!(matches!(
         storage.get_latest_checkpoint(&ctx(), "actor-1").await,

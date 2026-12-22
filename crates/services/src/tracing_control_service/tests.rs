@@ -106,8 +106,14 @@ async fn test_disable_actor_type_suppresses_when_global_on() {
     }))
     .await
     .unwrap();
-    assert!(!svc.is_enabled("Sensitive", "ns/Sensitive/x"), "per-type suppress must override global=true");
-    assert!(svc.is_enabled("Other", "ns/Other/y"), "unaffected types must remain enabled");
+    assert!(
+        !svc.is_enabled("Sensitive", "ns/Sensitive/x"),
+        "per-type suppress must override global=true"
+    );
+    assert!(
+        svc.is_enabled("Other", "ns/Other/y"),
+        "unaffected types must remain enabled"
+    );
 }
 
 /// Same as above but for actor-id granularity.
@@ -130,8 +136,14 @@ async fn test_disable_actor_id_suppresses_when_global_on() {
     }))
     .await
     .unwrap();
-    assert!(!svc.is_enabled("Actor", "ns/Actor/quiet-one"), "per-id suppress must override global=true");
-    assert!(svc.is_enabled("Actor", "ns/Actor/loud-one"), "other ids must remain enabled");
+    assert!(
+        !svc.is_enabled("Actor", "ns/Actor/quiet-one"),
+        "per-id suppress must override global=true"
+    );
+    assert!(
+        svc.is_enabled("Actor", "ns/Actor/loud-one"),
+        "other ids must remain enabled"
+    );
 }
 
 #[tokio::test]

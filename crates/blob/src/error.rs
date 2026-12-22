@@ -27,43 +27,56 @@ pub type BlobResult<T> = Result<T, BlobError>;
 /// Error types for blob storage operations
 #[derive(Error, Debug)]
 pub enum BlobError {
+    /// Invalid or missing blob configuration; reported to callers as internal.
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
+    /// The bucket or object does not exist in the caller's scope.
     #[error("Blob not found: {0}")]
     NotFound(String),
 
+    /// The request is malformed (bad name, range, or argument); the caller can fix it.
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
+    /// The upload exceeds the configured size limit.
     #[error("Payload too large: {0}")]
     PayloadTooLarge(String),
 
+    /// The request carries no valid credentials.
     #[error("Unauthenticated: {0}")]
     Unauthenticated(String),
 
+    /// The caller is authenticated but not allowed in this tenant or namespace.
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    /// The byte store (object store or file system) failed; details stay in the log.
     #[error("Storage error: {0}")]
     StorageError(String),
 
+    /// The metadata repository failed; details stay in the log.
     #[error("Repository error: {0}")]
     RepositoryError(String),
 
+    /// A local I/O failure (for example while spooling an upload).
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 
+    /// The `object_store` backend returned an error.
     #[error("Object store error: {0}")]
     ObjectStoreError(#[from] object_store::Error),
 
+    /// The SQL metadata backend failed.
     #[cfg(feature = "sql-backend")]
     #[error("SQL error: {0}")]
     SqlError(#[from] sqlx::Error),
 
+    /// Encoding or decoding stored metadata as JSON failed.
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
 
+    /// An invariant broke inside the blob service; a bug, not a caller error.
     #[error("Internal error: {0}")]
     InternalError(String),
 }
@@ -130,9 +143,10 @@ impl BlobError {
             BlobErrorCode::BlobErrorInvalidInput => {
                 (tonic::Code::InvalidArgument, StatusCode::BAD_REQUEST)
             }
-            BlobErrorCode::BlobErrorPayloadTooLarge => {
-                (tonic::Code::ResourceExhausted, StatusCode::PAYLOAD_TOO_LARGE)
-            }
+            BlobErrorCode::BlobErrorPayloadTooLarge => (
+                tonic::Code::ResourceExhausted,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
             BlobErrorCode::BlobErrorUnauthenticated => {
                 (tonic::Code::Unauthenticated, StatusCode::UNAUTHORIZED)
             }
@@ -140,7 +154,11 @@ impl BlobError {
                 (tonic::Code::PermissionDenied, StatusCode::FORBIDDEN)
             }
             BlobErrorCode::BlobErrorInternal | BlobErrorCode::BlobErrorUnspecified => {
-                return (tonic::Code::Internal, StatusCode::INTERNAL_SERVER_ERROR, message);
+                return (
+                    tonic::Code::Internal,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    message,
+                );
             }
         };
         (grpc, http, message)
@@ -177,7 +195,8 @@ mod tests {
         assert_eq!(client.message, "Blob not found: a.txt");
         assert!(client.is_not_found());
 
-        let backend: BlobServiceError = BlobError::StorageError("bucket b at 10.0.0.1".into()).into();
+        let backend: BlobServiceError =
+            BlobError::StorageError("bucket b at 10.0.0.1".into()).into();
         assert_eq!(backend.code, BlobErrorCode::BlobErrorInternal);
         assert_eq!(backend.message, "Internal error");
     }
@@ -188,13 +207,31 @@ mod tests {
             (BlobError::ConfigError("x".into()), BlobErrorInternal),
             (BlobError::NotFound("x".into()), BlobErrorNotFound),
             (BlobError::InvalidInput("x".into()), BlobErrorInvalidInput),
-            (BlobError::PayloadTooLarge("x".into()), BlobErrorPayloadTooLarge),
-            (BlobError::Unauthenticated("x".into()), BlobErrorUnauthenticated),
-            (BlobError::PermissionDenied("x".into()), BlobErrorPermissionDenied),
+            (
+                BlobError::PayloadTooLarge("x".into()),
+                BlobErrorPayloadTooLarge,
+            ),
+            (
+                BlobError::Unauthenticated("x".into()),
+                BlobErrorUnauthenticated,
+            ),
+            (
+                BlobError::PermissionDenied("x".into()),
+                BlobErrorPermissionDenied,
+            ),
             (BlobError::StorageError("x".into()), BlobErrorInternal),
             (BlobError::RepositoryError("x".into()), BlobErrorInternal),
-            (BlobError::IoError(std::io::Error::other("x")), BlobErrorInternal),
-            (BlobError::ObjectStoreError(object_store::Error::NotImplemented { operation: "x".into(), implementer: "x".into() }), BlobErrorInternal),
+            (
+                BlobError::IoError(std::io::Error::other("x")),
+                BlobErrorInternal,
+            ),
+            (
+                BlobError::ObjectStoreError(object_store::Error::NotImplemented {
+                    operation: "x".into(),
+                    implementer: "x".into(),
+                }),
+                BlobErrorInternal,
+            ),
             (
                 BlobError::SerializationError(serde_json::from_str::<u8>("x").unwrap_err()),
                 BlobErrorInternal,
@@ -202,7 +239,10 @@ mod tests {
             (BlobError::InternalError("x".into()), BlobErrorInternal),
         ];
         #[cfg(feature = "sql-backend")]
-        all.push((BlobError::SqlError(sqlx::Error::RowNotFound), BlobErrorInternal));
+        all.push((
+            BlobError::SqlError(sqlx::Error::RowNotFound),
+            BlobErrorInternal,
+        ));
         all
     }
 
@@ -218,7 +258,11 @@ mod tests {
     fn every_code_has_one_grpc_and_one_http_status() {
         use axum::http::StatusCode;
         let table = [
-            (BlobError::NotFound("x".into()), tonic::Code::NotFound, StatusCode::NOT_FOUND),
+            (
+                BlobError::NotFound("x".into()),
+                tonic::Code::NotFound,
+                StatusCode::NOT_FOUND,
+            ),
             (
                 BlobError::InvalidInput("x".into()),
                 tonic::Code::InvalidArgument,

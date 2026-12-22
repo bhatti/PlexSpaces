@@ -25,11 +25,11 @@
 
 #[cfg(feature = "component-model")]
 mod tests {
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_actor::process_groups::ProcessGroupRegistry;
     use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
-    use plexspaces_keyvalue::sql::SqlKVStore;
     use plexspaces_keyvalue::locks::sql::SqlLockManager;
-    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+    use plexspaces_keyvalue::sql::SqlKVStore;
     use plexspaces_wasm_runtime::component_host::plexspaces::actor::{
         keyvalue::Host as KeyValueHost, locks::Host as LocksHost,
         process_groups::Host as ProcessGroupsHost, registry::Host as RegistryHost, types::Context,
@@ -208,9 +208,12 @@ mod tests {
         ));
         let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
         let object_repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
 
@@ -253,9 +256,12 @@ mod tests {
         ));
         let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
         let object_repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
 
@@ -514,7 +520,10 @@ mod tests {
             .await
             .expect_err("a missing group is an error");
 
-        assert_eq!(error, r#"{"code":"actor-not-found","message":"group not found"}"#);
+        assert_eq!(
+            error,
+            r#"{"code":"actor-not-found","message":"group not found"}"#
+        );
     }
 
     #[tokio::test]
@@ -731,24 +740,41 @@ mod tests {
     #[tokio::test]
     async fn keyvalue_ignores_the_tenant_a_guest_claims() {
         let t = two_tenants().await;
-        let mut a = KeyValueImpl { actor_id: actor_id(), host_functions: t.host_a.clone() };
-        let mut b = KeyValueImpl { actor_id: actor_id(), host_functions: t.host_b.clone() };
+        let mut a = KeyValueImpl {
+            actor_id: actor_id(),
+            host_functions: t.host_a.clone(),
+        };
+        let mut b = KeyValueImpl {
+            actor_id: actor_id(),
+            host_functions: t.host_b.clone(),
+        };
 
-        a.put(test_context("tenant-b", "ns"), "k".to_string(), b"a-secret".to_vec())
-            .await
-            .unwrap();
+        a.put(
+            test_context("tenant-b", "ns"),
+            "k".to_string(),
+            b"a-secret".to_vec(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
-            b.get(test_context("tenant-a", "ns"), "k".to_string()).await.unwrap(),
+            b.get(test_context("tenant-a", "ns"), "k".to_string())
+                .await
+                .unwrap(),
             None,
             "tenant-b must not read tenant-a's key by claiming tenant-a"
         );
         assert_eq!(
-            a.get(test_context("tenant-b", "ns"), "k".to_string()).await.unwrap(),
+            a.get(test_context("tenant-b", "ns"), "k".to_string())
+                .await
+                .unwrap(),
             Some(b"a-secret".to_vec())
         );
         let owner = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
-        assert_eq!(t.kv.get(&owner, "k").await.unwrap(), Some(b"a-secret".to_vec()));
+        assert_eq!(
+            t.kv.get(&owner, "k").await.unwrap(),
+            Some(b"a-secret".to_vec())
+        );
         let other = RequestContext::new_without_auth("tenant-b".to_string(), "ns".to_string());
         assert_eq!(t.kv.get(&other, "k").await.unwrap(), None);
     }
@@ -757,22 +783,46 @@ mod tests {
     #[tokio::test]
     async fn locks_ignore_the_tenant_a_guest_claims() {
         let t = two_tenants().await;
-        let mut a = LocksImpl { actor_id: actor_id(), host_functions: t.host_a.clone() };
-        let mut b = LocksImpl { actor_id: actor_id(), host_functions: t.host_b.clone() };
+        let mut a = LocksImpl {
+            actor_id: actor_id(),
+            host_functions: t.host_a.clone(),
+        };
+        let mut b = LocksImpl {
+            actor_id: actor_id(),
+            host_functions: t.host_b.clone(),
+        };
 
         let held = a
-            .try_acquire(test_context("tenant-b", "ns"), "L".to_string(), "a".to_string(), 30_000)
+            .try_acquire(
+                test_context("tenant-b", "ns"),
+                "L".to_string(),
+                "a".to_string(),
+                30_000,
+            )
             .await
             .unwrap();
         assert!(held.is_some());
 
         let other = b
-            .try_acquire(test_context("tenant-a", "ns"), "L".to_string(), "b".to_string(), 30_000)
+            .try_acquire(
+                test_context("tenant-a", "ns"),
+                "L".to_string(),
+                "b".to_string(),
+                30_000,
+            )
             .await
             .unwrap();
-        assert!(other.is_some(), "tenant-b's lock is independent of tenant-a's");
+        assert!(
+            other.is_some(),
+            "tenant-b's lock is independent of tenant-a's"
+        );
         let again = a
-            .try_acquire(test_context("tenant-a", "ns"), "L".to_string(), "a2".to_string(), 30_000)
+            .try_acquire(
+                test_context("tenant-a", "ns"),
+                "L".to_string(),
+                "a2".to_string(),
+                30_000,
+            )
             .await
             .unwrap();
         assert!(again.is_none(), "tenant-a's own lock is still held");
@@ -782,15 +832,28 @@ mod tests {
     #[tokio::test]
     async fn process_groups_ignore_the_tenant_a_guest_claims() {
         let t = two_tenants().await;
-        let mut a = ProcessGroupsImpl { actor_id: actor_id(), host_functions: t.host_a.clone() };
-        let mut b = ProcessGroupsImpl { actor_id: actor_id(), host_functions: t.host_b.clone() };
+        let mut a = ProcessGroupsImpl {
+            actor_id: actor_id(),
+            host_functions: t.host_a.clone(),
+        };
+        let mut b = ProcessGroupsImpl {
+            actor_id: actor_id(),
+            host_functions: t.host_b.clone(),
+        };
 
-        a.create_group(test_context("tenant-b", "ns"), "g".to_string(), "ns".to_string())
-            .await
-            .unwrap();
+        a.create_group(
+            test_context("tenant-b", "ns"),
+            "g".to_string(),
+            "ns".to_string(),
+        )
+        .await
+        .unwrap();
 
         let seen_by_b = b.list_groups(test_context("tenant-a", "ns")).await.unwrap();
-        assert!(seen_by_b.is_empty(), "tenant-b listed tenant-a's groups: {seen_by_b:?}");
+        assert!(
+            seen_by_b.is_empty(),
+            "tenant-b listed tenant-a's groups: {seen_by_b:?}"
+        );
         let seen_by_a = a.list_groups(test_context("tenant-b", "ns")).await.unwrap();
         assert_eq!(seen_by_a, vec!["g".to_string()]);
     }
@@ -801,35 +864,39 @@ mod tests {
     #[tokio::test]
     async fn test_leader_election_two_actors_same_lock() {
         let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
-        let host_functions = Arc::new(HostFunctions::with_all_services(
-            None,
-            None,
-            Some(Arc::new(TestMemoryKVStore::new())),
-            Some(Arc::new(ProcessGroupRegistry::new(
-                "test-node".to_string(),
-                {
-                    let kv: Arc<dyn plexspaces_common::KeyValueStore> =
-                        Arc::new(SqlKVStore::new_sqlite("sqlite::memory:").await.unwrap());
-                    kv
-                },
-            ))),
-            Some(lock_manager),
-            Some(Arc::new(ObjectRegistryImpl::new(Arc::new(
-                SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
+        let host_functions = Arc::new(
+            HostFunctions::with_all_services(
+                None,
+                None,
+                Some(Arc::new(TestMemoryKVStore::new())),
+                Some(Arc::new(ProcessGroupRegistry::new(
+                    "test-node".to_string(),
+                    {
+                        let kv: Arc<dyn plexspaces_common::KeyValueStore> =
+                            Arc::new(SqlKVStore::new_sqlite("sqlite::memory:").await.unwrap());
+                        kv
+                    },
+                ))),
+                Some(lock_manager),
+                Some(Arc::new(ObjectRegistryImpl::new(Arc::new(
+                    SqliteObjectRegistryRepository::new(
+                        ":memory:",
+                        Arc::new(plexspaces_common::SystemClock),
+                    )
                     .await
                     .unwrap(),
-            )))),
-            Some(Arc::new(
-                plexspaces_journaling::SqliteJournalStorage::new(":memory:")
-                    .await
-                    .unwrap(),
-            )),
-            None, // blob_service
-            None, // elastic_pool_service
-            None, // outbound_http_client
-            None, // shared_timer_pool
-        )
-        .with_tenant("test-tenant".to_string(), "leader-election".to_string())
+                )))),
+                Some(Arc::new(
+                    plexspaces_journaling::SqliteJournalStorage::new(":memory:")
+                        .await
+                        .unwrap(),
+                )),
+                None, // blob_service
+                None, // elastic_pool_service
+                None, // outbound_http_client
+                None, // shared_timer_pool
+            )
+            .with_tenant("test-tenant".to_string(), "leader-election".to_string()),
         );
         let ctx_leader = test_context("test-tenant", "leader-election");
         let lock_key = "leader".to_string();
@@ -1116,32 +1183,57 @@ mod tests {
     async fn a_guest_registration_cannot_carry_the_canonical_id_of_a_foreign_namespace() {
         let actor_id = ActorId::new("test-actor", "wasm", "default", "test-node").unwrap();
         let host_functions = create_test_host_functions_with_services().await;
-        let mut registry = RegistryImpl { actor_id, host_functions };
+        let mut registry = RegistryImpl {
+            actor_id,
+            host_functions,
+        };
         let actor_type = plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeActor as i32;
         let register = |object_id: &str| {
-            encode_register_request(object_id, actor_type, "http://test:8000", "", vec![], vec![])
+            encode_register_request(
+                object_id,
+                actor_type,
+                "http://test:8000",
+                "",
+                vec![],
+                vec![],
+            )
         };
 
         // A canonical id names its namespace; a plain id names none.
-        let own = ActorId::new("worker", "wasm", "test", "test-node").unwrap().to_string();
-        let foreign = ActorId::new("worker", "wasm", "other", "test-node").unwrap().to_string();
+        let own = ActorId::new("worker", "wasm", "test", "test-node")
+            .unwrap()
+            .to_string();
+        let foreign = ActorId::new("worker", "wasm", "other", "test-node")
+            .unwrap()
+            .to_string();
         registry.register(register(&own)).await.unwrap();
         registry.register(register("plain-id")).await.unwrap();
         let denied = registry.register(register(&foreign)).await.unwrap_err();
-        assert!(denied.contains(plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE), "{denied:?}");
+        assert!(
+            denied.contains(plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE),
+            "{denied:?}"
+        );
     }
 
     #[tokio::test]
     async fn a_guest_application_row_must_name_this_node() {
-        use prost::Message;
         use plexspaces_proto::object_registry::v1::{
             ObjectRegistration, ObjectType, RegisterRequest,
         };
+        use prost::Message;
         let store = new_store().await;
         let host_functions = HostFunctions::with_all_services(
-            None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
             Some(store.clone()),
-            None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .with_tenant("t1".to_string(), "ns".to_string())
         .with_node_id("test-node".to_string())
@@ -1166,15 +1258,27 @@ mod tests {
             .encode_to_vec()
         };
 
-        registry.register(application("test-node", "http://test-node:8000")).await.unwrap();
-        registry.register(application("test-node", "")).await.unwrap();
+        registry
+            .register(application("test-node", "http://test-node:8000"))
+            .await
+            .unwrap();
+        registry
+            .register(application("test-node", ""))
+            .await
+            .unwrap();
         registry.register(application("", "")).await.unwrap();
         for (node_id, address) in [
             ("other-node", "http://test-node:8000"),
             ("test-node", "http://evil:9"),
         ] {
-            let refused = registry.register(application(node_id, address)).await.unwrap_err();
-            assert!(refused.contains("name this node"), "{node_id} {address}: {refused}");
+            let refused = registry
+                .register(application(node_id, address))
+                .await
+                .unwrap_err();
+            assert!(
+                refused.contains("name this node"),
+                "{node_id} {address}: {refused}"
+            );
         }
     }
 
@@ -1252,9 +1356,17 @@ mod tests {
         namespace: &str,
     ) -> RegistryImpl {
         let host_functions = HostFunctions::with_all_services(
-            None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
             Some(store.clone()),
-            None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .with_tenant(tenant.to_string(), namespace.to_string())
         .with_node_id("test-node".to_string())
@@ -1265,7 +1377,13 @@ mod tests {
         }
     }
 
-    async fn seed(registry: &mut RegistryImpl, tenant: &str, namespace: &str, id: &str, health: i32) {
+    async fn seed(
+        registry: &mut RegistryImpl,
+        tenant: &str,
+        namespace: &str,
+        id: &str,
+        health: i32,
+    ) {
         use prost::Message;
         let reg = plexspaces_proto::object_registry::v1::ObjectRegistration {
             object_id: id.to_string(),
@@ -1294,12 +1412,20 @@ mod tests {
     ) -> Result<plexspaces_proto::object_registry::v1::DiscoverResponse, String> {
         use prost::Message;
         let bytes = registry.discover(request.encode_to_vec()).await?;
-        Ok(plexspaces_proto::object_registry::v1::DiscoverResponse::decode(bytes.as_slice()).unwrap())
+        Ok(
+            plexspaces_proto::object_registry::v1::DiscoverResponse::decode(bytes.as_slice())
+                .unwrap(),
+        )
     }
 
     async fn new_store() -> Arc<ObjectRegistryImpl> {
         Arc::new(ObjectRegistryImpl::new(Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock)).await.unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         )))
     }
 
@@ -1352,7 +1478,11 @@ mod tests {
         }
         let page = discover_page(
             &mut registry,
-            DiscoverRequest { namespace: "ns".into(), page_size: 2, ..Default::default() },
+            DiscoverRequest {
+                namespace: "ns".into(),
+                page_size: 2,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1374,13 +1504,21 @@ mod tests {
         seed(&mut registry, "t1", "ns", "u", dead).await;
 
         let ids = |page: plexspaces_proto::object_registry::v1::DiscoverResponse| {
-            let mut ids: Vec<_> = page.registrations.into_iter().map(|r| r.object_id).collect();
+            let mut ids: Vec<_> = page
+                .registrations
+                .into_iter()
+                .map(|r| r.object_id)
+                .collect();
             ids.sort();
             ids
         };
         let single = discover_page(
             &mut registry,
-            DiscoverRequest { namespace: "ns".into(), health_status: healthy, ..Default::default() },
+            DiscoverRequest {
+                namespace: "ns".into(),
+                health_status: healthy,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1402,8 +1540,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_impl_discover_rejects_foreign_and_malformed_tokens() {
-        use plexspaces_proto::object_registry::v1::DiscoverRequest;
         use plexspaces_actor::DiscoverCursor;
+        use plexspaces_proto::object_registry::v1::DiscoverRequest;
         let store = new_store().await;
         let mut t1 = guest_registry(&store, "t1", "ns").await;
         let mut t2 = guest_registry(&store, "t2", "ns").await;
@@ -1413,7 +1551,11 @@ mod tests {
         }
         let first = discover_page(
             &mut t1,
-            DiscoverRequest { namespace: "ns".into(), page_size: 1, ..Default::default() },
+            DiscoverRequest {
+                namespace: "ns".into(),
+                page_size: 1,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1433,17 +1575,22 @@ mod tests {
         assert!(foreign.contains("invalid-input"), "{foreign}");
 
         // So is a token for another namespace of the same tenant.
-        let other_ns = DiscoverCursor::after(&plexspaces_proto::object_registry::v1::ObjectRegistration {
-            tenant_id: "t1".into(),
-            namespace: "other".into(),
-            object_type: 1,
-            object_id: "a".into(),
-            ..Default::default()
-        })
-        .to_token();
+        let other_ns =
+            DiscoverCursor::after(&plexspaces_proto::object_registry::v1::ObjectRegistration {
+                tenant_id: "t1".into(),
+                namespace: "other".into(),
+                object_type: 1,
+                object_id: "a".into(),
+                ..Default::default()
+            })
+            .to_token();
         let wrong_ns = discover_page(
             &mut t1,
-            DiscoverRequest { namespace: "ns".into(), page_token: other_ns, ..Default::default() },
+            DiscoverRequest {
+                namespace: "ns".into(),
+                page_token: other_ns,
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
@@ -1452,7 +1599,11 @@ mod tests {
         for token in ["garbage", "v1.zz"] {
             let err = discover_page(
                 &mut t1,
-                DiscoverRequest { namespace: "ns".into(), page_token: token.into(), ..Default::default() },
+                DiscoverRequest {
+                    namespace: "ns".into(),
+                    page_token: token.into(),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap_err();
@@ -1460,7 +1611,11 @@ mod tests {
         }
         let sorted = discover_page(
             &mut t1,
-            DiscoverRequest { namespace: "ns".into(), sort_by: "name".into(), ..Default::default() },
+            DiscoverRequest {
+                namespace: "ns".into(),
+                sort_by: "name".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
@@ -1479,7 +1634,11 @@ mod tests {
         seed(&mut t2, "t2", "ns", "only", 0).await;
         let page = discover_page(
             &mut t2,
-            DiscoverRequest { namespace: "ns".into(), page_size: 1, ..Default::default() },
+            DiscoverRequest {
+                namespace: "ns".into(),
+                page_size: 1,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1681,12 +1840,18 @@ mod tests {
             .lookup(lookup_naming("secret", "tenant-a", "shared-ns"))
             .await
             .unwrap();
-        assert!(decode_lookup_response(found).is_none(), "lookup must not cross tenants");
+        assert!(
+            decode_lookup_response(found).is_none(),
+            "lookup must not cross tenants"
+        );
         let discovered = tenant_b
             .discover(encode_discover_request(actor_type, "tenant-a", "shared-ns"))
             .await
             .unwrap();
-        assert!(decode_discover_response(discovered).is_empty(), "discover must not cross tenants");
+        assert!(
+            decode_discover_response(discovered).is_empty(),
+            "discover must not cross tenants"
+        );
         let unregistered = tenant_b
             .unregister({
                 use prost::Message;
@@ -1707,7 +1872,10 @@ mod tests {
             .lookup(lookup_naming("secret", "", ""))
             .await
             .unwrap();
-        assert!(decode_lookup_response(still_there).is_some(), "tenant A's entry is untouched");
+        assert!(
+            decode_lookup_response(still_there).is_some(),
+            "tenant A's entry is untouched"
+        );
     }
 
     #[tokio::test]
@@ -1721,8 +1889,14 @@ mod tests {
         seed(&mut ns_a, "tenant", "ns-a", "svc-a", healthy).await;
 
         // The ns-b guest names ns-a: lookup, discover, heartbeat and unregister all run in ns-b.
-        let found = ns_b.lookup(lookup_naming("svc-a", "", "ns-a")).await.unwrap();
-        assert!(decode_lookup_response(found).is_none(), "lookup must stay in the deployed namespace");
+        let found = ns_b
+            .lookup(lookup_naming("svc-a", "", "ns-a"))
+            .await
+            .unwrap();
+        assert!(
+            decode_lookup_response(found).is_none(),
+            "lookup must stay in the deployed namespace"
+        );
         let discovered = ns_b
             .discover(encode_discover_request(actor_type, "", "ns-a"))
             .await
@@ -1757,7 +1931,10 @@ mod tests {
         let error = write.expect_err("a registration naming ns-a from ns-b must be refused");
         assert!(error.contains("Registry register failed"), "{error}");
         let planted = ns_a.lookup(lookup_naming("planted", "", "")).await.unwrap();
-        assert!(decode_lookup_response(planted).is_none(), "nothing was written into ns-a");
+        assert!(
+            decode_lookup_response(planted).is_none(),
+            "nothing was written into ns-a"
+        );
 
         // An entry registered without a namespace lands in the deployed one.
         seed(&mut ns_b, "tenant", "", "svc-b", healthy).await;

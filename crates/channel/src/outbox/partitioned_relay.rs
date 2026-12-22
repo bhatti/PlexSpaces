@@ -58,7 +58,10 @@ impl PartitionedOutboxRelay {
         config: &PartitionedOutboxConfig,
         delivery: Arc<dyn MessageDelivery>,
     ) -> ChannelResult<Self> {
-        assert!(config.num_partitions > 0, "num_partitions must be >= 1 (proto contract)");
+        assert!(
+            config.num_partitions > 0,
+            "num_partitions must be >= 1 (proto contract)"
+        );
         let n = config.num_partitions;
         let per_partition = config.per_partition.clone().unwrap_or_default();
 
@@ -79,7 +82,10 @@ impl PartitionedOutboxRelay {
                 Arc::new(InMemoryChannel::new(&scope, channel_config).await?);
             let limiter = Arc::new(ConcurrencyLimiter::new(
                 ctx,
-                per_partition.concurrency.as_ref().unwrap_or(&Default::default()),
+                per_partition
+                    .concurrency
+                    .as_ref()
+                    .unwrap_or(&Default::default()),
             )?);
             let relay = Arc::new(OutboxRelay::new(
                 ctx,
@@ -88,7 +94,11 @@ impl PartitionedOutboxRelay {
                 limiter.clone(),
                 delivery.clone(),
             )?);
-            partitions.push(Partition { channel, limiter, relay });
+            partitions.push(Partition {
+                channel,
+                limiter,
+                relay,
+            });
         }
 
         Ok(Self {
@@ -147,7 +157,11 @@ impl PartitionedOutboxRelay {
             total_pending += pending;
 
             let total = delivered + failed;
-            let success_rate = if total > 0 { delivered as f64 / total as f64 } else { 1.0 };
+            let success_rate = if total > 0 {
+                delivered as f64 / total as f64
+            } else {
+                1.0
+            };
 
             partition_statuses.push(DispatcherStatus {
                 dispatcher_id: format!("{}-partition-{}", self.dispatcher_id, i),
@@ -201,7 +215,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MessageDelivery for TestDelivery {
-        async fn deliver(&self, _msg: &Message) -> Result<(), crate::outbox::outbox_relay::DeliveryError> {
+        async fn deliver(
+            &self,
+            _msg: &Message,
+        ) -> Result<(), crate::outbox::outbox_relay::DeliveryError> {
             let n = self.delivered.fetch_add(1, Ordering::SeqCst) + 1;
             if n >= self.target {
                 self.notify.notify_one();
@@ -241,7 +258,9 @@ mod tests {
             .await
             .err()
             .expect("empty tenant must be rejected");
-        assert!(matches!(err, crate::ChannelError::InvalidConfiguration(m) if m.contains("tenant_id")));
+        assert!(
+            matches!(err, crate::ChannelError::InvalidConfiguration(m) if m.contains("tenant_id"))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -283,13 +302,17 @@ mod tests {
             target: 50,
         });
 
-        let relay = PartitionedOutboxRelay::new(&ctx(), "status-test", &test_config(4), delivery.clone())
-            .await
-            .unwrap();
+        let relay =
+            PartitionedOutboxRelay::new(&ctx(), "status-test", &test_config(4), delivery.clone())
+                .await
+                .unwrap();
 
         for i in 0..50u64 {
             let target = format!("actor-{}", i);
-            relay.send(&target, plexspaces_sdk_test_msg(i)).await.unwrap();
+            relay
+                .send(&target, plexspaces_sdk_test_msg(i))
+                .await
+                .unwrap();
         }
 
         let handles = relay.run();
@@ -317,13 +340,17 @@ mod tests {
             target: 10,
         });
 
-        let relay = PartitionedOutboxRelay::new(&ctx(), "order-test", &test_config(8), delivery.clone())
-            .await
-            .unwrap();
+        let relay =
+            PartitionedOutboxRelay::new(&ctx(), "order-test", &test_config(8), delivery.clone())
+                .await
+                .unwrap();
 
         let target = "actor-fixed-target";
         for i in 0..10u64 {
-            relay.send(target, plexspaces_sdk_test_msg(i)).await.unwrap();
+            relay
+                .send(target, plexspaces_sdk_test_msg(i))
+                .await
+                .unwrap();
         }
 
         let handles = relay.run();
@@ -338,10 +365,16 @@ mod tests {
         assert_eq!(delivery.delivered.load(Ordering::SeqCst), 10);
 
         let status = relay.status();
-        let active: Vec<_> = status.partition_statuses.iter()
+        let active: Vec<_> = status
+            .partition_statuses
+            .iter()
             .filter(|s| s.delivered_count > 0)
             .collect();
-        assert_eq!(active.len(), 1, "all messages for same target should go to exactly one partition");
+        assert_eq!(
+            active.len(),
+            1,
+            "all messages for same target should go to exactly one partition"
+        );
         assert_eq!(active[0].delivered_count, 10);
     }
 
@@ -377,7 +410,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl MessageDelivery for PartialFailDelivery {
-            async fn deliver(&self, msg: &Message) -> Result<(), crate::outbox::outbox_relay::DeliveryError> {
+            async fn deliver(
+                &self,
+                msg: &Message,
+            ) -> Result<(), crate::outbox::outbox_relay::DeliveryError> {
                 if self.fail_flag.load(Ordering::SeqCst) && msg.id.contains("fail") {
                     self.failed.fetch_add(1, Ordering::SeqCst);
                     return Err(crate::outbox::outbox_relay::DeliveryError::Capacity {
@@ -402,9 +438,10 @@ mod tests {
         });
 
         let config = test_config(4);
-        let relay = PartitionedOutboxRelay::new(&ctx(), "isolation-test", &config, delivery.clone())
-            .await
-            .unwrap();
+        let relay =
+            PartitionedOutboxRelay::new(&ctx(), "isolation-test", &config, delivery.clone())
+                .await
+                .unwrap();
 
         let good_target = "actor-good";
         for i in 0..10u64 {
@@ -437,15 +474,22 @@ mod tests {
         }
 
         assert_eq!(delivery.delivered.load(Ordering::SeqCst), 10);
-        assert!(delivery.failed.load(Ordering::SeqCst) > 0, "bad partition must have seen failures");
+        assert!(
+            delivery.failed.load(Ordering::SeqCst) > 0,
+            "bad partition must have seen failures"
+        );
 
         let status = relay.status();
-        let good_partition = crate::outbox::hash_router::HashRouter::new(4).route(good_target) as usize;
-        let bad_partition = crate::outbox::hash_router::HashRouter::new(4).route(bad_target) as usize;
+        let good_partition =
+            crate::outbox::hash_router::HashRouter::new(4).route(good_target) as usize;
+        let bad_partition =
+            crate::outbox::hash_router::HashRouter::new(4).route(bad_target) as usize;
 
         if good_partition != bad_partition {
-            assert_eq!(status.partition_statuses[good_partition].failed_count, 0,
-                "good partition must have zero failures");
+            assert_eq!(
+                status.partition_statuses[good_partition].failed_count, 0,
+                "good partition must have zero failures"
+            );
         }
     }
 

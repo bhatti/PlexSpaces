@@ -76,7 +76,11 @@ impl VirtualActorManager {
         let type_spec = {
             let types = self.registry.types.read().await;
             types
-                .get(&TypeKey::new(ctx.tenant_id(), actor_id.namespace(), &actor_type))
+                .get(&TypeKey::new(
+                    ctx.tenant_id(),
+                    actor_id.namespace(),
+                    &actor_type,
+                ))
                 .map(|m| m.spec.clone())
         };
         let merged_spec =
@@ -188,14 +192,17 @@ impl VirtualActorManager {
             .unwrap_or_default();
         let tenant_id = spec.tenant_id.clone();
         let namespace = spec.namespace.clone();
-        let metadata = VirtualActorMetadata {
-            spec,
-            facet: None,
-        };
+        let metadata = VirtualActorMetadata { spec, facet: None };
 
         if !instance_name.is_empty() && instance_name != actor_type {
-            self.store_named_definition(&tenant_id, &namespace, &instance_name, &actor_type, metadata)
-                .await;
+            self.store_named_definition(
+                &tenant_id,
+                &namespace,
+                &instance_name,
+                &actor_type,
+                metadata,
+            )
+            .await;
         } else {
             self.registry
                 .types

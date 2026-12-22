@@ -18,7 +18,6 @@
 
 //! AWS SQS backend for distributed channels.
 //!
-//! ## Purpose
 //! A durable queue on AWS SQS with explicit acknowledgement, delayed redelivery and
 //! dead-lettering.
 //!
@@ -54,7 +53,9 @@
 
 use crate::observability::{ChannelOperation, ChannelOutcome, ChannelTelemetry};
 use crate::scope::ChannelScope;
-use crate::{max_retries_from_config, visibility_timeout_from_config, Channel, ChannelError, ChannelResult};
+use crate::{
+    max_retries_from_config, visibility_timeout_from_config, Channel, ChannelError, ChannelResult,
+};
 use async_trait::async_trait;
 use aws_sdk_sqs::{
     error::ProvideErrorMetadata,
@@ -70,8 +71,8 @@ use prost::Message as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tokio::sync::Notify;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{debug, warn};
 
 /// SQS limit on queue name length.
@@ -85,12 +86,14 @@ const DEFAULT_PREFIX: &str = "plexspaces-";
 /// Load SQS config from environment variables with defaults.
 fn sqs_config_from_env() -> SqsConfig {
     let var = |name: &str| std::env::var(name).ok();
-    let number = |name: &str, default: u32| var(name).and_then(|s| s.parse().ok()).unwrap_or(default);
+    let number =
+        |name: &str, default: u32| var(name).and_then(|s| s.parse().ok()).unwrap_or(default);
     SqsConfig {
         region: var("AWS_REGION")
             .or_else(|| var("PLEXSPACES_AWS_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string()),
-        queue_prefix: var("PLEXSPACES_SQS_QUEUE_PREFIX").unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
+        queue_prefix: var("PLEXSPACES_SQS_QUEUE_PREFIX")
+            .unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
         endpoint_url: var("SQS_ENDPOINT_URL")
             .or_else(|| var("PLEXSPACES_SQS_ENDPOINT_URL"))
             .unwrap_or_default(),
@@ -161,41 +164,6 @@ impl InFlightTable {
 }
 
 /// SQS channel implementation with DLQ support.
-///
-/// ## Example
-/// ```rust,no_run
-/// use plexspaces_channel::{Channel, ChannelScope, SQSChannel};
-/// use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelProvider};
-/// use plexspaces_proto::config::v1::{DlqConfig, SqsConfig};
-/// use plexspaces_proto::common::v1::Message;
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let config = ChannelConfig {
-///     name: "my-channel".to_string(),
-///     provider: ChannelProvider::ChannelProviderSqs as i32,
-///     backend_config: Some(channel_config::BackendConfig::Sqs(
-///         SqsConfig {
-///             region: "us-east-1".to_string(),
-///             queue_prefix: "plexspaces-".to_string(),
-///             endpoint_url: "".to_string(),
-///             visibility_timeout_seconds: 30,
-///             message_retention_seconds: 345600,
-///             dlq: Some(DlqConfig { enabled: true, max_receive_count: 3 }),
-///             receive_message_wait_time_seconds: 20,
-///         },
-///     )),
-///     ..Default::default()
-/// };
-/// let channel = SQSChannel::new(&ChannelScope::new("tenant", "ns"), config).await?;
-/// let msg = Message {
-///     id: ulid::Ulid::new().to_string(),
-///     payload: b"test".to_vec(),
-///     ..Default::default()
-/// };
-/// channel.send(msg).await?;
-/// # Ok(())
-/// # }
-/// ```
 pub struct SQSChannel {
     config: ChannelConfig,
     sqs_config: SqsConfig,
@@ -224,7 +192,9 @@ fn queue_names(
     };
     let name = |channel: &str| -> ChannelResult<String> {
         let full = format!("{prefix}{}", scope.queue_name(channel));
-        let legal = full.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let legal = full
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         if !legal {
             return Err(ChannelError::InvalidConfiguration(format!(
                 "SQS queue name `{full}` has illegal characters (queue_prefix must use [A-Za-z0-9_-])"
@@ -287,11 +257,6 @@ fn backend_error(what: &str, e: impl std::fmt::Display) -> ChannelError {
 impl SQSChannel {
     /// Create a new SQS channel.
     ///
-    /// ## Arguments
-    /// * `scope` - Tenant and namespace the channel belongs to
-    /// * `config` - Channel configuration with SQS backend config (environment variables are
-    ///   used when it has none)
-    ///
     /// ## Behavior
     /// - Creates the main queue if it doesn't exist (idempotent)
     /// - Creates the DLQ when `dlq_enabled` and points the main queue's redrive policy at it
@@ -313,7 +278,10 @@ impl SQSChannel {
         };
         let (queue_name, dlq_name) = queue_names(scope, &config, &sqs_config)?;
         let visibility_seconds = visibility_seconds(&config, &sqs_config)?;
-        let sqs_config = SqsConfig { visibility_timeout_seconds: visibility_seconds as u32, ..sqs_config };
+        let sqs_config = SqsConfig {
+            visibility_timeout_seconds: visibility_seconds as u32,
+            ..sqs_config
+        };
         let client = build_client(&sqs_config).await;
         let dlq_url = match &dlq_name {
             Some(name) => Some(ensure_queue(&client, name, &sqs_config, None).await?),
@@ -377,7 +345,9 @@ impl SQSChannel {
             match self.track(raw).await {
                 Ok(Some(message)) => messages.push(message),
                 Ok(None) => {}
-                Err(e) => warn!(channel = %self.config.name, error = %e, "dropping undecodable SQS message"),
+                Err(e) => {
+                    warn!(channel = %self.config.name, error = %e, "dropping undecodable SQS message")
+                }
             }
         }
         self.telemetry.received(messages.len());
@@ -386,7 +356,10 @@ impl SQSChannel {
 
     /// Decodes a received SQS message and remembers how to ack it. Undecodable messages are
     /// deleted so they cannot block the queue.
-    async fn track(&self, raw: &aws_sdk_sqs::types::Message) -> ChannelResult<Option<ChannelMessage>> {
+    async fn track(
+        &self,
+        raw: &aws_sdk_sqs::types::Message,
+    ) -> ChannelResult<Option<ChannelMessage>> {
         let (Some(handle), Some(body)) = (raw.receipt_handle(), raw.body()) else {
             return Ok(None);
         };
@@ -411,7 +384,10 @@ impl SQSChannel {
             delivered,
             expires: now + Duration::from_secs(self.visibility_seconds as u64),
         };
-        self.in_flight.lock().expect("in_flight lock").insert(message.id.clone(), flight, now);
+        self.in_flight
+            .lock()
+            .expect("in_flight lock")
+            .insert(message.id.clone(), flight, now);
         Ok(Some(message))
     }
 
@@ -435,10 +411,17 @@ impl SQSChannel {
     }
 
     fn forget(&self, message_id: &str) {
-        self.in_flight.lock().expect("in_flight lock").remove(message_id);
+        self.in_flight
+            .lock()
+            .expect("in_flight lock")
+            .remove(message_id);
     }
 
-    async fn change_visibility(&self, flight: &InFlight, delay: Option<Duration>) -> ChannelResult<()> {
+    async fn change_visibility(
+        &self,
+        flight: &InFlight,
+        delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         let seconds = delay.map_or(0, |d| d.as_secs().min(MAX_VISIBILITY_SECONDS)) as i32;
         self.client
             .change_message_visibility()
@@ -546,9 +529,18 @@ async fn ensure_queue(
     let mut create = client
         .create_queue()
         .queue_name(queue_name)
-        .attributes(QueueAttributeName::VisibilityTimeout, sqs.visibility_timeout_seconds.to_string())
-        .attributes(QueueAttributeName::MessageRetentionPeriod, sqs.message_retention_seconds.to_string())
-        .attributes(QueueAttributeName::ReceiveMessageWaitTimeSeconds, sqs.receive_message_wait_time_seconds.to_string());
+        .attributes(
+            QueueAttributeName::VisibilityTimeout,
+            sqs.visibility_timeout_seconds.to_string(),
+        )
+        .attributes(
+            QueueAttributeName::MessageRetentionPeriod,
+            sqs.message_retention_seconds.to_string(),
+        )
+        .attributes(
+            QueueAttributeName::ReceiveMessageWaitTimeSeconds,
+            sqs.receive_message_wait_time_seconds.to_string(),
+        );
     if let Some(policy) = redrive {
         create = create.attributes(QueueAttributeName::RedrivePolicy, policy);
     }
@@ -640,19 +632,30 @@ impl Channel for SQSChannel {
         Ok(())
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        message_id: &str,
+        requeue: bool,
+        delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         let flight = self.in_flight(message_id)?;
         let attempt = flight.delivered + 1;
         if requeue && flight.delivered < max_retries_from_config(&self.config) {
             self.change_visibility(&flight, delay).await?;
-            self.telemetry.nacked(message_id, ChannelOutcome::Requeued, attempt);
+            self.telemetry
+                .nacked(message_id, ChannelOutcome::Requeued, attempt);
         } else if let Some(dlq_url) = &self.dlq_url {
             self.move_to_dlq(dlq_url, &flight).await?;
-            let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
+            let reason = if requeue {
+                "max_retries_exceeded"
+            } else {
+                "rejected"
+            };
             self.telemetry.dead_lettered(message_id, attempt, reason);
         } else {
             self.delete(&flight.receipt_handle).await?;
-            self.telemetry.nacked(message_id, ChannelOutcome::Dropped, attempt);
+            self.telemetry
+                .nacked(message_id, ChannelOutcome::Dropped, attempt);
         }
         self.forget(message_id);
         Ok(())
@@ -667,9 +670,10 @@ impl Channel for SQSChannel {
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         let mut stats = self.telemetry.snapshot(self.depth(&self.queue_url).await?);
         if let Some(dlq_url) = &self.dlq_url {
-            stats
-                .backend_stats
-                .insert("dead_lettered".to_string(), self.depth(dlq_url).await?.to_string());
+            stats.backend_stats.insert(
+                "dead_lettered".to_string(),
+                self.depth(dlq_url).await?.to_string(),
+            );
         }
         Ok(stats)
     }
@@ -718,9 +722,12 @@ mod tests {
         let (b, _) = queue_names(&ChannelScope::new("t2", "ns"), &config("q"), &sqs("p-")).unwrap();
         assert_ne!(a, b);
         assert!(a.starts_with("p-"));
-        let (tricky, _) = queue_names(&ChannelScope::new("a.b", "c:d"), &config("e f"), &sqs("")).unwrap();
+        let (tricky, _) =
+            queue_names(&ChannelScope::new("a.b", "c:d"), &config("e f"), &sqs("")).unwrap();
         assert!(tricky.starts_with(DEFAULT_PREFIX));
-        assert!(tricky.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert!(tricky
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     }
 
     #[test]
@@ -734,19 +741,31 @@ mod tests {
         let (_, derived) = queue_names(&scope, &dlq(""), &sqs("p-")).unwrap();
         let (_, named) = queue_names(&scope, &dlq("failed"), &sqs("p-")).unwrap();
         assert_ne!(derived, named);
-        assert!(queue_names(&scope, &config("q"), &sqs("p-")).unwrap().1.is_none());
+        assert!(queue_names(&scope, &config("q"), &sqs("p-"))
+            .unwrap()
+            .1
+            .is_none());
     }
 
     #[test]
     fn visibility_comes_from_the_channel_config_before_the_sqs_config() {
-        let sqs = SqsConfig { visibility_timeout_seconds: 45, ..sqs("p-") };
+        let sqs = SqsConfig {
+            visibility_timeout_seconds: 45,
+            ..sqs("p-")
+        };
         assert_eq!(visibility_seconds(&config("q"), &sqs).unwrap(), 45);
         let channel = ChannelConfig {
-            visibility_timeout: Some(prost_types::Duration { seconds: 7, nanos: 0 }),
+            visibility_timeout: Some(prost_types::Duration {
+                seconds: 7,
+                nanos: 0,
+            }),
             ..config("q")
         };
         assert_eq!(visibility_seconds(&channel, &sqs).unwrap(), 7);
-        let too_long = SqsConfig { visibility_timeout_seconds: 50_000, ..sqs };
+        let too_long = SqsConfig {
+            visibility_timeout_seconds: 50_000,
+            ..sqs
+        };
         assert!(matches!(
             visibility_seconds(&config("q"), &too_long),
             Err(ChannelError::InvalidConfiguration(m))
@@ -756,7 +775,12 @@ mod tests {
 
     #[test]
     fn overlong_names_are_rejected() {
-        let err = queue_names(&ChannelScope::new("t", "n"), &config(&"x".repeat(80)), &sqs("p-")).unwrap_err();
+        let err = queue_names(
+            &ChannelScope::new("t", "n"),
+            &config(&"x".repeat(80)),
+            &sqs("p-"),
+        )
+        .unwrap_err();
         assert!(matches!(err, ChannelError::InvalidConfiguration(_)));
     }
 
@@ -765,15 +789,32 @@ mod tests {
         // 30 special bytes expand to 90 characters.
         let scope = ChannelScope::new("t", "n");
         let long = queue_names(&scope, &config(&".".repeat(30)), &sqs("p-")).unwrap_err();
-        assert!(matches!(&long, ChannelError::InvalidConfiguration(m) if m.contains("limit is 80")), "{long:?}");
+        assert!(
+            matches!(&long, ChannelError::InvalidConfiguration(m) if m.contains("limit is 80")),
+            "{long:?}"
+        );
         let illegal = queue_names(&scope, &config("q"), &sqs("bad prefix ")).unwrap_err();
-        assert!(matches!(&illegal, ChannelError::InvalidConfiguration(m) if m.contains("illegal")), "{illegal:?}");
+        assert!(
+            matches!(&illegal, ChannelError::InvalidConfiguration(m) if m.contains("illegal")),
+            "{illegal:?}"
+        );
         let exactly_80 = "x".repeat(80 - "p-t-n-".len());
-        assert_eq!(queue_names(&scope, &config(&exactly_80), &sqs("p-")).unwrap().0.len(), 80);
+        assert_eq!(
+            queue_names(&scope, &config(&exactly_80), &sqs("p-"))
+                .unwrap()
+                .0
+                .len(),
+            80
+        );
     }
 
     fn flight(expires: Instant) -> InFlight {
-        InFlight { receipt_handle: "h".into(), body: "b".into(), delivered: 0, expires }
+        InFlight {
+            receipt_handle: "h".into(),
+            body: "b".into(),
+            delivered: 0,
+            expires,
+        }
     }
 
     #[test]
@@ -782,8 +823,13 @@ mod tests {
         let window = Duration::from_secs(30);
         let mut table = InFlightTable::default();
         table.insert("a".into(), flight(t0 + window), t0);
-        assert!(table.get("a", t0 + window - Duration::from_millis(1)).is_some());
-        assert!(table.get("a", t0 + window).is_none(), "an expired claim cannot be settled");
+        assert!(table
+            .get("a", t0 + window - Duration::from_millis(1))
+            .is_some());
+        assert!(
+            table.get("a", t0 + window).is_none(),
+            "an expired claim cannot be settled"
+        );
         assert_eq!(table.len(), 0, "and the lookup dropped it");
     }
 
@@ -792,10 +838,18 @@ mod tests {
         let t0 = Instant::now();
         let mut table = InFlightTable::default();
         for i in 0..100 {
-            table.insert(format!("crashed-{i}"), flight(t0 + Duration::from_secs(30)), t0);
+            table.insert(
+                format!("crashed-{i}"),
+                flight(t0 + Duration::from_secs(30)),
+                t0,
+            );
         }
         assert_eq!(table.len(), 100);
-        table.insert("fresh".into(), flight(t0 + Duration::from_secs(90)), t0 + Duration::from_secs(60));
+        table.insert(
+            "fresh".into(),
+            flight(t0 + Duration::from_secs(90)),
+            t0 + Duration::from_secs(60),
+        );
         assert_eq!(table.len(), 1, "the leaked entries are gone");
         table.remove("fresh");
         assert_eq!(table.len(), 0);
@@ -811,7 +865,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(decode_body(&encode_body(&message)).unwrap(), message);
-        assert!(matches!(decode_body("not base64 !"), Err(ChannelError::SerializationError(_))));
+        assert!(matches!(
+            decode_body("not base64 !"),
+            Err(ChannelError::SerializationError(_))
+        ));
     }
 
     struct SqsFixture;
@@ -822,7 +879,12 @@ mod tests {
             ChannelProvider::ChannelProviderSqs
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            options: &Options,
+        ) -> Arc<dyn Channel> {
             let mut cfg = config(name);
             cfg.backend_config = Some(channel_config::BackendConfig::Sqs(SqsConfig {
                 endpoint_url: get_sqs_endpoint(),
@@ -833,13 +895,17 @@ mod tests {
                 cfg.dlq_enabled = true;
                 cfg.dead_letter_queue = dlq.clone();
             }
-            cfg.visibility_timeout = options
-                .visibility_timeout
-                .map(|t| prost_types::Duration { seconds: t.as_secs() as i64, nanos: 0 });
-            cfg.retry_policy = options.max_retries.map(|max_attempts| plexspaces_proto::common::v1::RetryPolicy {
-                max_attempts,
-                ..Default::default()
+            cfg.visibility_timeout = options.visibility_timeout.map(|t| prost_types::Duration {
+                seconds: t.as_secs() as i64,
+                nanos: 0,
             });
+            cfg.retry_policy =
+                options
+                    .max_retries
+                    .map(|max_attempts| plexspaces_proto::common::v1::RetryPolicy {
+                        max_attempts,
+                        ..Default::default()
+                    });
             Arc::new(SQSChannel::new(scope, cfg).await.expect("sqs channel"))
         }
 
@@ -854,7 +920,10 @@ mod tests {
     #[ignore = "requires LocalStack SQS"]
     async fn conformance() {
         setup_aws_local_env();
-        assert!(sqs_simulator_available().await, "LocalStack is not reachable");
+        assert!(
+            sqs_simulator_available().await,
+            "LocalStack is not reachable"
+        );
         run_all(&SqsFixture).await;
     }
 }

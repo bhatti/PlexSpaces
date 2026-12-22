@@ -18,17 +18,11 @@
 
 //! The error of a process group operation, with its proto error code and client text.
 //!
-//! ## Purpose
-//! The registry (actor crate), the gRPC service, the WASM hosts and the channel backend all
-//! speak about the same failures. The type lives here, the lowest crate they all reach, so a
-//! caller that holds only a [`ProcessGroupService`](crate::ProcessGroupService) can read the
-//! code of an error by downcasting instead of matching message text.
-//!
-//! ## Architecture Context
-//! Decision: the error type lives in the lowest crate all callers reach while the trait keeps its boxed error
-//! (`Box<dyn Error + Send + Sync>`); a caller downcasts to [`ProcessGroupError`]. Rejected
-//! alternative: a typed trait error, tracked as a follow-up because it touches about 15 files
-//! (docs/detailed-design.md, "Error codes").
+//! The registry, gRPC service, WASM hosts and channel backend share these failures, so the type
+//! sits in the lowest crate they all reach. The trait keeps its boxed error
+//! (`Box<dyn Error + Send + Sync>`); callers downcast to [`ProcessGroupError`] to read the code
+//! instead of matching message text. A typed trait error was rejected for now: it touches ~15
+//! files (see docs/detailed-design.md, "Error codes").
 
 use crate::ActorId;
 use plexspaces_common::KeyValueStoreError;
@@ -91,9 +85,7 @@ impl ProcessGroupError {
             ProcessGroupError::ActorNotInGroup { .. } => {
                 ProcessGroupErrorCode::ProcessGroupErrorActorNotInGroup
             }
-            ProcessGroupError::StorageError(_) => {
-                ProcessGroupErrorCode::ProcessGroupErrorStorage
-            }
+            ProcessGroupError::StorageError(_) => ProcessGroupErrorCode::ProcessGroupErrorStorage,
             ProcessGroupError::SerializationError(_) => {
                 ProcessGroupErrorCode::ProcessGroupErrorSerialization
             }
@@ -103,9 +95,7 @@ impl ProcessGroupError {
             ProcessGroupError::InvalidGroupName(_) => {
                 ProcessGroupErrorCode::ProcessGroupErrorInvalidGroupName
             }
-            ProcessGroupError::ShuttingDown => {
-                ProcessGroupErrorCode::ProcessGroupErrorShuttingDown
-            }
+            ProcessGroupError::ShuttingDown => ProcessGroupErrorCode::ProcessGroupErrorShuttingDown,
         }
     }
 
@@ -153,7 +143,10 @@ mod tests {
     fn every_variant_has_its_code() {
         use ProcessGroupErrorCode::*;
         let cases = [
-            (ProcessGroupError::GroupNotFound("g".into()), ProcessGroupErrorGroupNotFound),
+            (
+                ProcessGroupError::GroupNotFound("g".into()),
+                ProcessGroupErrorGroupNotFound,
+            ),
             (
                 ProcessGroupError::GroupAlreadyExists("g".into()),
                 ProcessGroupErrorGroupAlreadyExists,
@@ -165,11 +158,26 @@ mod tests {
                 },
                 ProcessGroupErrorActorNotInGroup,
             ),
-            (ProcessGroupError::StorageError("x".into()), ProcessGroupErrorStorage),
-            (ProcessGroupError::SerializationError("x".into()), ProcessGroupErrorSerialization),
-            (ProcessGroupError::PermissionDenied("x".into()), ProcessGroupErrorPermissionDenied),
-            (ProcessGroupError::InvalidGroupName("x".into()), ProcessGroupErrorInvalidGroupName),
-            (ProcessGroupError::ShuttingDown, ProcessGroupErrorShuttingDown),
+            (
+                ProcessGroupError::StorageError("x".into()),
+                ProcessGroupErrorStorage,
+            ),
+            (
+                ProcessGroupError::SerializationError("x".into()),
+                ProcessGroupErrorSerialization,
+            ),
+            (
+                ProcessGroupError::PermissionDenied("x".into()),
+                ProcessGroupErrorPermissionDenied,
+            ),
+            (
+                ProcessGroupError::InvalidGroupName("x".into()),
+                ProcessGroupErrorInvalidGroupName,
+            ),
+            (
+                ProcessGroupError::ShuttingDown,
+                ProcessGroupErrorShuttingDown,
+            ),
         ];
         for (error, code) in cases {
             assert_eq!(error.code(), code, "{error:?}");
@@ -180,8 +188,14 @@ mod tests {
     fn the_client_message_is_fixed_text_that_echoes_no_detail() {
         let secret = "tenant-secret-group /var/db/pg.sqlite";
         let fixed = [
-            (ProcessGroupError::GroupNotFound(secret.into()), "group not found"),
-            (ProcessGroupError::GroupAlreadyExists(secret.into()), "group already exists"),
+            (
+                ProcessGroupError::GroupNotFound(secret.into()),
+                "group not found",
+            ),
+            (
+                ProcessGroupError::GroupAlreadyExists(secret.into()),
+                "group already exists",
+            ),
             (
                 ProcessGroupError::ActorNotInGroup {
                     group_name: secret.into(),
@@ -189,12 +203,18 @@ mod tests {
                 },
                 "actor is not a member of the group",
             ),
-            (ProcessGroupError::StorageError(secret.into()), "process group storage failed"),
+            (
+                ProcessGroupError::StorageError(secret.into()),
+                "process group storage failed",
+            ),
             (
                 ProcessGroupError::SerializationError(secret.into()),
                 "process group serialization failed",
             ),
-            (ProcessGroupError::PermissionDenied(secret.into()), "permission denied"),
+            (
+                ProcessGroupError::PermissionDenied(secret.into()),
+                "permission denied",
+            ),
             (ProcessGroupError::ShuttingDown, "service is shutting down"),
         ];
         for (error, message) in fixed {
@@ -211,7 +231,13 @@ mod tests {
     fn a_store_error_is_a_storage_error() {
         let error = ProcessGroupError::from(KeyValueStoreError::StorageError("disk gone".into()));
 
-        assert_eq!(error.code(), ProcessGroupErrorCode::ProcessGroupErrorStorage);
-        assert!(matches!(error, ProcessGroupError::StorageError(_)), "{error:?}");
+        assert_eq!(
+            error.code(),
+            ProcessGroupErrorCode::ProcessGroupErrorStorage
+        );
+        assert!(
+            matches!(error, ProcessGroupError::StorageError(_)),
+            "{error:?}"
+        );
     }
 }

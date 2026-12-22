@@ -24,16 +24,8 @@ use std::hash::{Hash, Hasher};
 
 use plexspaces_proto::actor::v1::PartitionStrategy;
 
-/// Calculate shard ID from partition key using specified strategy
-///
-/// ## Arguments
-/// * `partition_key` - Key to partition on (bytes)
-/// * `strategy` - Partition strategy enum value
-/// * `shard_count` - Total number of shards
-/// * `range_ranges` - Optional range boundaries for Range partitioning (sorted ascending)
-///
-/// ## Returns
-/// Shard ID (0 to shard_count-1)
+/// Shard id (0..`shard_count`) for `partition_key` under `strategy`. `range_ranges` are the
+/// ascending boundaries that Range partitioning needs.
 pub fn calculate_shard_id(
     partition_key: &[u8],
     strategy: i32,
@@ -58,23 +50,7 @@ pub fn calculate_shard_id(
     }
 }
 
-/// Hash-based partitioning (uniform distribution)
-///
-/// ## Algorithm
-/// ```text
-/// hash(key) % shard_count
-/// ```
-///
-/// ## Pros
-/// - Uniform distribution
-/// - Simple implementation
-///
-/// ## Cons
-/// - Full reshuffle on scale (4→8 shards = ~50% keys move)
-///
-/// ## Use Cases
-/// - Uniform access patterns
-/// - Infrequent scaling
+/// `hash(key) % shard_count`: uniform and simple, but scaling reshuffles most keys (4 to 8 shards moves ~50%).
 fn hash_partition(partition_key: &[u8], shard_count: u32) -> Result<u32, String> {
     let mut hasher = DefaultHasher::new();
     partition_key.hash(&mut hasher);
@@ -82,28 +58,8 @@ fn hash_partition(partition_key: &[u8], shard_count: u32) -> Result<u32, String>
     Ok((hash % shard_count as u64) as u32)
 }
 
-/// Consistent hashing with virtual nodes (minimal rebalancing)
-///
-/// ## Algorithm
-/// ```text
-/// 1. Create virtual nodes: Each shard has V virtual nodes (default V=100)
-/// 2. Hash each virtual node: hash("shard-{i}-vn-{j}") → position on ring
-/// 3. Hash partition key: hash(key) → position on ring
-/// 4. Find closest virtual node clockwise → shard
-/// ```
-///
-/// ## Pros
-/// - Minimal key movement on scale (1/N keys move)
-/// - Better load distribution with virtual nodes
-///
-/// ## Cons
-/// - More complex than hash
-/// - Requires virtual node management
-///
-/// ## Use Cases
-/// - Frequent scaling
-/// - Large datasets
-/// - Need minimal rebalancing
+/// Consistent hashing: each shard owns V virtual nodes (default 100) at `hash("shard-{i}-vn-{j}")` on a
+/// ring, and a key goes to the next virtual node clockwise. Scaling moves only ~1/N of the keys.
 fn consistent_hash_partition(partition_key: &[u8], shard_count: u32) -> Result<u32, String> {
     const VIRTUAL_NODES_PER_SHARD: u32 = 100; // Default virtual nodes per shard
 
@@ -143,27 +99,8 @@ fn consistent_hash_partition(partition_key: &[u8], shard_count: u32) -> Result<u
     Ok(best_shard)
 }
 
-/// Range-based partitioning (ordered keys)
-///
-/// ## Algorithm
-/// ```text
-/// 1. Define ranges: [range_0, range_1, ..., range_N-1]
-/// 2. Compare key with ranges (binary search)
-/// 3. Return shard for matching range
-/// ```
-///
-/// ## Pros
-/// - Efficient range queries (query single shard)
-/// - Preserves key ordering
-///
-/// ## Cons
-/// - Requires range boundaries
-/// - Potential hotspots if ranges uneven
-///
-/// ## Use Cases
-/// - Time-series data (timestamp ranges)
-/// - Ordered keys (e.g., user IDs in ranges)
-/// - Range queries common
+/// Range partitioning: binary-search the key in the ascending boundaries. Keeps key order and makes
+/// range queries single-shard, but uneven ranges create hotspots.
 fn range_partition(
     partition_key: &[u8],
     shard_count: u32,

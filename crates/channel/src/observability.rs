@@ -18,7 +18,6 @@
 
 //! Per-channel telemetry: bounded-label metrics plus the counters behind [`ChannelStats`].
 //!
-//! ## Purpose
 //! Every backend reports through one [`ChannelTelemetry`], so metrics, structured logs and
 //! `get_stats()` can never drift apart between backends.
 //!
@@ -39,8 +38,8 @@
 //! | `nack` | `requeued` / `dead_lettered` / `dropped` | explicit nack outcomes (calls) |
 
 use crate::scope::ChannelScope;
-use plexspaces_proto::channel::v1::{ChannelProvider, ChannelStats};
 use metrics::Counter;
+use plexspaces_proto::channel::v1::{ChannelProvider, ChannelStats};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -171,7 +170,6 @@ pub fn backend_label(provider: &ChannelProvider) -> &'static str {
 
 /// Telemetry of one channel instance.
 ///
-/// ## Purpose
 /// Records the bounded-label operation counter and keeps the counters that
 /// [`ChannelTelemetry::snapshot`] turns into [`ChannelStats`].
 pub struct ChannelTelemetry {
@@ -251,7 +249,11 @@ impl ChannelTelemetry {
     /// Records `count` claimed messages that had been delivered before. Records nothing for 0.
     pub fn redelivered(&self, count: usize) {
         if count > 0 {
-            self.record_n(ChannelOperation::Receive, ChannelOutcome::Redelivered, count as u64);
+            self.record_n(
+                ChannelOperation::Receive,
+                ChannelOutcome::Redelivered,
+                count as u64,
+            );
         }
     }
 
@@ -273,7 +275,10 @@ impl ChannelTelemetry {
 
     /// Records a failed operation. Failed sends also count towards `messages_failed`.
     pub fn failed(&self, operation: ChannelOperation) {
-        if matches!(operation, ChannelOperation::Send | ChannelOperation::Publish) {
+        if matches!(
+            operation,
+            ChannelOperation::Send | ChannelOperation::Publish
+        ) {
             self.failed.fetch_add(1, Ordering::Relaxed);
         }
         self.record(operation, ChannelOutcome::Error);
@@ -364,7 +369,11 @@ mod tests {
         assert_eq!(stats.name, "q");
         assert_eq!(stats.provider, ChannelProvider::ChannelProviderRedis as i32);
         assert_eq!(
-            (stats.messages_sent, stats.messages_received, stats.messages_pending),
+            (
+                stats.messages_sent,
+                stats.messages_received,
+                stats.messages_pending
+            ),
             (2, 1, 5)
         );
         assert_eq!(stats.messages_failed, 3);
@@ -389,7 +398,10 @@ mod tests {
         assert_eq!(ChannelOutcome::Redelivered as usize + 1, OUTCOME_COUNT);
         for (index, operation) in ChannelOperation::ALL.into_iter().enumerate() {
             assert_eq!(operation as usize, index);
-            assert_eq!(ChannelOperation::from_label(operation.as_str()), Some(operation));
+            assert_eq!(
+                ChannelOperation::from_label(operation.as_str()),
+                Some(operation)
+            );
         }
         assert_eq!(ChannelOperation::from_label("dlq"), None);
     }
@@ -418,8 +430,11 @@ mod tests {
         });
         let mut seen = std::collections::HashMap::new();
         for (key, _, _, value) in snapshotter.snapshot().into_vec() {
-            let labels: std::collections::HashMap<_, _> =
-                key.key().labels().map(|l| (l.key().to_string(), l.value().to_string())).collect();
+            let labels: std::collections::HashMap<_, _> = key
+                .key()
+                .labels()
+                .map(|l| (l.key().to_string(), l.value().to_string()))
+                .collect();
             if let DebugValue::Counter(n) = value {
                 seen.insert((labels["operation"].clone(), labels["outcome"].clone()), n);
             }

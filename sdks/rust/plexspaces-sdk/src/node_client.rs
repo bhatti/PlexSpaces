@@ -304,7 +304,12 @@ impl NodeClient {
             // Get or create SystemService client (core API from proto crate)
             if self.system_client.is_none() {
                 let system_addr = self.node_addr.clone();
-                match self.grpc.connect(&system_addr).await.map(SystemServiceClient::new) {
+                match self
+                    .grpc
+                    .connect(&system_addr)
+                    .await
+                    .map(SystemServiceClient::new)
+                {
                     Ok(client) => {
                         self.system_client = Some(client);
                     }
@@ -597,7 +602,10 @@ mod tests {
             initial_delay: StdDuration::ZERO,
             ..HealthCheckConfig::default()
         };
-        assert_eq!(NodeClient::exponential_backoff_internal(3, &config), StdDuration::ZERO);
+        assert_eq!(
+            NodeClient::exponential_backoff_internal(3, &config),
+            StdDuration::ZERO
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -608,7 +616,13 @@ mod tests {
         let outcome = NodeClient::await_liveness("node:1", &config, |_| {
             probes.set(probes.get() + 1);
             let alive = probes.get() >= 3;
-            async move { if alive { Ok(true) } else { Ok(false) } }
+            async move {
+                if alive {
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
         })
         .await;
 

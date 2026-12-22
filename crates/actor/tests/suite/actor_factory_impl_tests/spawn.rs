@@ -45,7 +45,10 @@ async fn spawned_actor_is_registered_in_the_resolved_scope() {
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "caller-ns".to_string());
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     spec.tenant_id = "tenant-a".to_string();
-    factory.spawn_actor(&ctx, &spec, vec![]).await.expect("spawn succeeds");
+    factory
+        .spawn_actor(&ctx, &spec, vec![])
+        .await
+        .expect("spawn succeeds");
 
     let registry = service_locator.actor_registry().await.expect("registry");
     let spawned = ActorId::new("scoped-actor", "test-type", "default", "test-node").unwrap();
@@ -58,7 +61,10 @@ async fn spawned_actor_is_registered_in_the_resolved_scope() {
     assert_eq!(sender.namespace(), Some("default"));
     let other_tenant =
         RequestContext::new_without_auth("tenant-b".to_string(), "default".to_string());
-    assert!(registry.lookup_actor(&other_tenant, &spawned).await.is_none());
+    assert!(registry
+        .lookup_actor(&other_tenant, &spawned)
+        .await
+        .is_none());
 }
 
 /// The system scope stops an actor without naming its tenant when exactly one tenant has it,
@@ -74,20 +80,41 @@ async fn the_system_scope_stops_an_actor_only_when_one_tenant_has_it() {
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
 
     spec.tenant_id = "tenant-a".to_string();
-    factory.spawn_actor(&tenant_a, &spec, vec![]).await.expect("spawn in tenant a");
+    factory
+        .spawn_actor(&tenant_a, &spec, vec![])
+        .await
+        .expect("spawn in tenant a");
     spec.tenant_id = "tenant-b".to_string();
-    factory.spawn_actor(&tenant_b, &spec, vec![]).await.expect("spawn in tenant b");
+    factory
+        .spawn_actor(&tenant_b, &spec, vec![])
+        .await
+        .expect("spawn in tenant b");
     let stopped_id = ActorId::new("shared-name", "test-type", "default", "test-node").unwrap();
     let system = RequestContext::system_admin();
 
     let ambiguous = factory.stop_actor(&system, &stopped_id).await.unwrap_err();
     assert!(ambiguous.to_string().contains("2 tenants"), "{ambiguous}");
-    assert!(registry.lookup_actor(&tenant_a, &stopped_id).await.is_some());
-    assert!(registry.lookup_actor(&tenant_b, &stopped_id).await.is_some());
+    assert!(registry
+        .lookup_actor(&tenant_a, &stopped_id)
+        .await
+        .is_some());
+    assert!(registry
+        .lookup_actor(&tenant_b, &stopped_id)
+        .await
+        .is_some());
 
-    factory.stop_actor(&tenant_a, &stopped_id).await.expect("tenant a stops its own actor");
-    factory.stop_actor(&system, &stopped_id).await.expect("one tenant left");
-    assert!(registry.lookup_actor(&tenant_b, &stopped_id).await.is_none());
+    factory
+        .stop_actor(&tenant_a, &stopped_id)
+        .await
+        .expect("tenant a stops its own actor");
+    factory
+        .stop_actor(&system, &stopped_id)
+        .await
+        .expect("one tenant left");
+    assert!(registry
+        .lookup_actor(&tenant_b, &stopped_id)
+        .await
+        .is_none());
 
     factory
         .stop_actor(&system, &stopped_id)
@@ -105,7 +132,10 @@ async fn a_tenant_cannot_stop_the_actor_of_another_tenant() {
     let intruder = RequestContext::new_without_auth("tenant-b".to_string(), "default".to_string());
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     spec.tenant_id = "tenant-a".to_string();
-    factory.spawn_actor(&owner, &spec, vec![]).await.expect("spawn");
+    factory
+        .spawn_actor(&owner, &spec, vec![])
+        .await
+        .expect("spawn");
     let id = ActorId::new("owned", "test-type", "default", "test-node").unwrap();
 
     let error = factory.stop_actor(&intruder, &id).await.unwrap_err();
@@ -128,15 +158,29 @@ async fn spawn_for_another_tenant_or_without_a_tenant_is_refused() {
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     spec.tenant_id = "tenant-b".to_string();
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
-    let error = factory.spawn_actor(&ctx, &spec, vec![]).await.err().expect("refused");
-    assert!(matches!(&error, plexspaces_actor::ActorFactoryError::ScopeViolation(text)
-        if text.contains("Tenant isolation violation")), "{error}");
+    let error = factory
+        .spawn_actor(&ctx, &spec, vec![])
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(&error, plexspaces_actor::ActorFactoryError::ScopeViolation(text)
+        if text.contains("Tenant isolation violation")),
+        "{error}"
+    );
 
     let spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     let no_tenant = RequestContext::new_without_auth(String::new(), "ns".to_string());
-    let error = factory.spawn_actor(&no_tenant, &spec, vec![]).await.err().expect("refused");
-    assert!(matches!(&error, plexspaces_actor::ActorFactoryError::ScopeViolation(text)
-        if text.contains("requires a caller tenant")), "{error}");
+    let error = factory
+        .spawn_actor(&no_tenant, &spec, vec![])
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(&error, plexspaces_actor::ActorFactoryError::ScopeViolation(text)
+        if text.contains("requires a caller tenant")),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -145,7 +189,11 @@ async fn a_spawn_of_an_unregistered_class_names_the_class() {
     let actor_id = test_actor_id("no-class");
     let spec = make_spawn_spec(&actor_id, "never-registered", None, HashMap::new());
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
-    let error = factory.spawn_actor(&ctx, &spec, vec![]).await.err().expect("refused");
+    let error = factory
+        .spawn_actor(&ctx, &spec, vec![])
+        .await
+        .err()
+        .expect("refused");
     assert!(
         matches!(&error, plexspaces_actor::ActorFactoryError::ClassNotRegistered(c)
             if c == "never-registered"),
@@ -296,16 +344,25 @@ async fn a_class_is_spawnable_only_in_the_scope_it_was_registered_in() {
 
     for (tenant, namespace) in [("tenant-a", "ns-b"), ("tenant-b", "ns-a")] {
         let ctx = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
-        let error = spawn_in(ctx, "intruder").await.err().expect("must be refused");
+        let error = spawn_in(ctx, "intruder")
+            .await
+            .err()
+            .expect("must be refused");
         assert!(
             matches!(&error, plexspaces_actor::ActorFactoryError::ClassNotRegistered(c)
                 if c == "private-class"),
             "{error}"
         );
     }
-    assert_eq!(created.load(Ordering::SeqCst), 0, "a refused spawn created a behavior");
+    assert_eq!(
+        created.load(Ordering::SeqCst),
+        0,
+        "a refused spawn created a behavior"
+    );
 
-    spawn_in(owner.clone(), "own").await.expect("the owner spawns its own class");
+    spawn_in(owner.clone(), "own")
+        .await
+        .expect("the owner spawns its own class");
     assert_eq!(created.load(Ordering::SeqCst), 1);
 }
 
@@ -321,7 +378,10 @@ async fn building_from_a_spec_creates_an_unregistered_actor_and_refuses_a_foreig
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     spec.tenant_id = "tenant-a".to_string();
 
-    let actor = factory.build_actor_from_spec(&ctx, &spec).await.expect("build");
+    let actor = factory
+        .build_actor_from_spec(&ctx, &spec)
+        .await
+        .expect("build");
 
     assert_eq!(actor.context().tenant_id, "tenant-a");
     assert_eq!(actor.context().namespace, "default");
@@ -329,6 +389,13 @@ async fn building_from_a_spec_creates_an_unregistered_actor_and_refuses_a_foreig
     assert!(registry.lookup_actor(&scope, actor.id()).await.is_none());
 
     spec.tenant_id = "tenant-b".to_string();
-    let error = factory.build_actor_from_spec(&ctx, &spec).await.err().expect("refused");
-    assert!(error.to_string().contains("Tenant isolation violation"), "{error}");
+    let error = factory
+        .build_actor_from_spec(&ctx, &spec)
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        error.to_string().contains("Tenant isolation violation"),
+        "{error}"
+    );
 }

@@ -18,19 +18,11 @@
 
 // PlexSpaces Node & Scheduler Error Types
 //
-// ## Purpose
-// Proto-first error code enums for node lifecycle, health, scheduling, and release
-// management. Rust error types in the corresponding crates map to these codes via
-// a `code() -> XyzErrorCode` method, enabling consistent wire representation across
-// languages.
-//
-// ## Integration
-// - `crates/service-traits/src/health.rs` → `HealthCheckErrorCode` (re-exported by the actor
-//   crate as `plexspaces_actor::health_checker`)
-// - `crates/scheduler/src/background.rs` → `BackgroundSchedulerErrorCode`
-// - `crates/scheduler/src/capacity_tracker.rs` → `CapacityTrackerErrorCode`
-// - `crates/scheduler/src/node_selector.rs` → `NodeSelectionErrorCode`
-// - `crates/scheduler/src/task_router.rs` → `TaskRouterErrorCode`
+// Error code enums for node lifecycle, health, scheduling and release management. Rust error
+// types map to them with `code() -> XyzErrorCode`, so every language sees the same wire codes.
+// Users: `HealthCheckErrorCode` (service-traits `health.rs`), and in `crates/scheduler`
+// `BackgroundSchedulerErrorCode`, `CapacityTrackerErrorCode`, `NodeSelectionErrorCode` and
+// `TaskRouterErrorCode`.
 
 syntax = "proto3";
 

@@ -158,7 +158,8 @@ impl NodeRegistry {
             return Ok(());
         }
 
-        let obj_reg = Self::to_object_registration(clock, registration, registry_ctx, owner_node_id);
+        let obj_reg =
+            Self::to_object_registration(clock, registration, registry_ctx, owner_node_id);
         object_registry.register(registry_ctx, obj_reg).await?;
         Ok(())
     }

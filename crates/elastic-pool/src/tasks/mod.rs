@@ -61,17 +61,15 @@ use plexspaces_channel::wake::{wait_for_wake, AdaptiveIdle};
 use plexspaces_channel::{
     Channel, ChannelError, ChannelRepository, ChannelScope, ClaimOptions, InMemoryChannel,
 };
+use plexspaces_common::elastic_pool::ElasticPoolService;
 use plexspaces_common::event_bus::EventBus;
 use plexspaces_common::keyvalue_store::KeyValueStore;
 use plexspaces_common::retry::{compute_backoff, should_retry};
-use plexspaces_common::task_service::{
-    BackgroundTaskService, TaskServiceError, TaskWorkerClient,
-};
-use plexspaces_common::elastic_pool::ElasticPoolService;
+use plexspaces_common::task_service::{BackgroundTaskService, TaskServiceError, TaskWorkerClient};
 use plexspaces_common::{Clock, RequestContext, RequestContextExt};
 use plexspaces_proto::channel::v1::{ChannelConfig, DeliveryGuarantee, OrderingGuarantee};
 use plexspaces_proto::common::v1::{Message, RetryPolicy};
-use plexspaces_proto::node::v1::{TaskQuotaConfig, TaskQueueConfig};
+use plexspaces_proto::node::v1::{TaskQueueConfig, TaskQuotaConfig};
 use plexspaces_proto::tasks::v1::{
     TaskCompletedEvent, TaskRecord, TaskResult, TaskSpec, TaskStatus,
 };
@@ -199,7 +197,9 @@ fn valid_queue_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_QUEUE_NAME_LEN
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 impl TaskService {
@@ -242,7 +242,10 @@ impl TaskService {
                 })),
             };
             check_attempts(&queue.retry_policy)?;
-            if queues.insert(config.name.clone(), Arc::new(queue)).is_some() {
+            if queues
+                .insert(config.name.clone(), Arc::new(queue))
+                .is_some()
+            {
                 return Err(TaskServiceError::InvalidSpec(format!(
                     "duplicate queue name '{}'",
                     config.name
@@ -377,13 +380,18 @@ impl Inner {
         }
         let channel = self.open_channel(ctx, queue).await?;
         // A durable queue may already hold rows from an earlier run.
-        let queued = channel.get_stats().await.map_or(0, |stats| stats.messages_pending);
+        let queued = channel
+            .get_stats()
+            .await
+            .map_or(0, |stats| stats.messages_pending);
         let mut lanes = self.lanes.lock().expect("lanes poisoned");
         if let Some(lane) = lanes.get(&key) {
             return Ok((lane.channel.clone(), lane.wake.clone()));
         }
         if self.stopped.load(Ordering::Acquire) {
-            return Err(TaskServiceError::Backend("the task service is shut down".to_string()));
+            return Err(TaskServiceError::Backend(
+                "the task service is shut down".to_string(),
+            ));
         }
         let wake = Arc::new(Notify::new());
         let (stop, stop_rx) = watch::channel(false);
@@ -400,7 +408,14 @@ impl Inner {
         let last_used_ms = self.clock.now_ms();
         lanes.insert(
             key,
-            Lane { channel: channel.clone(), wake: wake.clone(), task, stop, last_used_ms, pending },
+            Lane {
+                channel: channel.clone(),
+                wake: wake.clone(),
+                task,
+                stop,
+                last_used_ms,
+                pending,
+            },
         );
         Ok((channel, wake))
     }
@@ -409,7 +424,10 @@ impl Inner {
     /// retired with work still deferred), then retire lanes that stayed idle.
     async fn sweep(self: &Arc<Self>) {
         if let Some(repository) = self.repository.as_ref() {
-            match repository.pending_channels(TASK_CHANNEL_PREFIX, SWEEP_LIMIT).await {
+            match repository
+                .pending_channels(TASK_CHANNEL_PREFIX, SWEEP_LIMIT)
+                .await
+            {
                 Ok(due) => {
                     for found in due {
                         let queue = found
@@ -419,10 +437,13 @@ impl Inner {
                             .filter(|q| q.durable);
                         let Some(queue) = queue else { continue };
                         // tenant-source: the scope stored on the pending channel row.
-                        let ctx = RequestContext::new_without_auth(found.tenant_id, found.namespace);
+                        let ctx =
+                            RequestContext::new_without_auth(found.tenant_id, found.namespace);
                         match self.ensure_lane(&ctx, queue).await {
                             Ok((_, wake)) => wake.notify_one(),
-                            Err(e) => tracing::warn!(error = %e, queue = %queue.name, "tasks: sweep could not start a lane"),
+                            Err(e) => {
+                                tracing::warn!(error = %e, queue = %queue.name, "tasks: sweep could not start a lane")
+                            }
                         }
                     }
                 }
@@ -447,14 +468,19 @@ impl Inner {
             .collect();
         for (key, channel, pending) in candidates {
             // The channel's own count is the truth; it also corrects the lane's counter.
-            let Ok(stats) = channel.get_stats().await else { continue };
+            let Ok(stats) = channel.get_stats().await else {
+                continue;
+            };
             pending.store(stats.messages_pending, Ordering::Relaxed);
             if stats.messages_pending != 0 {
                 continue;
             }
             let mut lanes = self.lanes.lock().expect("lanes poisoned");
             // A submit since the check keeps the lane.
-            if lanes.get(&key).is_some_and(|lane| now.saturating_sub(lane.last_used_ms) >= idle_ms) {
+            if lanes
+                .get(&key)
+                .is_some_and(|lane| now.saturating_sub(lane.last_used_ms) >= idle_ms)
+            {
                 if let Some(lane) = lanes.remove(&key) {
                     lane.stop.send_replace(true);
                 }
@@ -470,9 +496,11 @@ impl Inner {
             queue: queue_name.to_string(),
         };
         if let Some(lane) = self.lanes.lock().expect("lanes poisoned").get(&key) {
-            let _ = lane.pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_add_signed(delta))
-            });
+            let _ = lane
+                .pending
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_add_signed(delta))
+                });
         }
     }
 
@@ -490,10 +518,16 @@ impl Inner {
 
 #[async_trait]
 impl BackgroundTaskService for TaskService {
-    async fn submit(&self, ctx: &RequestContext, spec: TaskSpec) -> Result<String, TaskServiceError> {
+    async fn submit(
+        &self,
+        ctx: &RequestContext,
+        spec: TaskSpec,
+    ) -> Result<String, TaskServiceError> {
         let inner = &self.inner;
         if inner.stopped.load(Ordering::Acquire) {
-            return Err(TaskServiceError::Backend("the task service is shut down".to_string()));
+            return Err(TaskServiceError::Backend(
+                "the task service is shut down".to_string(),
+            ));
         }
         if ctx.tenant_id().is_empty() {
             return Err(TaskServiceError::InvalidSpec("empty tenant".to_string()));
@@ -504,27 +538,43 @@ impl BackgroundTaskService for TaskService {
             .ok_or_else(|| TaskServiceError::QueueNotFound(spec.queue_name.clone()))?
             .clone();
         if spec.method.is_empty() || spec.method.len() > 64 {
-            return Err(TaskServiceError::InvalidSpec("method must be 1..64 characters".to_string()));
+            return Err(TaskServiceError::InvalidSpec(
+                "method must be 1..64 characters".to_string(),
+            ));
         }
         if spec.payload.len() > 1_048_576 {
-            return Err(TaskServiceError::InvalidSpec("payload above 1 MiB".to_string()));
+            return Err(TaskServiceError::InvalidSpec(
+                "payload above 1 MiB".to_string(),
+            ));
         }
         if let Some(policy) = spec.retry_policy.as_ref() {
             check_attempts(policy)?;
         }
         let now_ms = inner.clock.now_ms();
-        if spec.deadline.as_ref().is_some_and(|d| timestamp_ms(d) <= now_ms) {
-            return Err(TaskServiceError::InvalidSpec("deadline already passed".to_string()));
+        if spec
+            .deadline
+            .as_ref()
+            .is_some_and(|d| timestamp_ms(d) <= now_ms)
+        {
+            return Err(TaskServiceError::InvalidSpec(
+                "deadline already passed".to_string(),
+            ));
         }
         if let Some(delay) = spec.initial_delay.as_ref() {
-            if !(0..=MAX_INITIAL_DELAY_SECS).contains(&delay.seconds) || !(0..1_000_000_000).contains(&delay.nanos) {
+            if !(0..=MAX_INITIAL_DELAY_SECS).contains(&delay.seconds)
+                || !(0..1_000_000_000).contains(&delay.nanos)
+            {
                 return Err(TaskServiceError::InvalidSpec(format!(
                     "initial_delay must be within 0..={MAX_INITIAL_DELAY_SECS} seconds"
                 )));
             }
         }
         if !spec.idempotency_key.is_empty() {
-            if let Some(existing) = inner.store.task_for_key(ctx, &queue.name, &spec.idempotency_key).await? {
+            if let Some(existing) = inner
+                .store
+                .task_for_key(ctx, &queue.name, &spec.idempotency_key)
+                .await?
+            {
                 return Ok(existing);
             }
         }
@@ -575,7 +625,13 @@ impl BackgroundTaskService for TaskService {
         if !spec.idempotency_key.is_empty() {
             if let Err(e) = inner
                 .store
-                .remember_key(ctx, &queue.name, &spec.idempotency_key, &task_id, queue.result_ttl)
+                .remember_key(
+                    ctx,
+                    &queue.name,
+                    &spec.idempotency_key,
+                    &task_id,
+                    queue.result_ttl,
+                )
                 .await
             {
                 tracing::warn!(task_id = %task_id, error = %e, "tasks: idempotency key not recorded");
@@ -589,11 +645,19 @@ impl BackgroundTaskService for TaskService {
         Ok(task_id)
     }
 
-    async fn get(&self, ctx: &RequestContext, task_id: &str) -> Result<TaskRecord, TaskServiceError> {
+    async fn get(
+        &self,
+        ctx: &RequestContext,
+        task_id: &str,
+    ) -> Result<TaskRecord, TaskServiceError> {
         self.inner.store.get(ctx, task_id).await
     }
 
-    async fn cancel(&self, ctx: &RequestContext, task_id: &str) -> Result<TaskStatus, TaskServiceError> {
+    async fn cancel(
+        &self,
+        ctx: &RequestContext,
+        task_id: &str,
+    ) -> Result<TaskStatus, TaskServiceError> {
         let record = self.inner.store.get(ctx, task_id).await?;
         match TaskStatus::try_from(record.status).unwrap_or(TaskStatus::TaskStatusUnspecified) {
             TaskStatus::TaskStatusCancelled => Ok(TaskStatus::TaskStatusCancelled),
@@ -647,11 +711,16 @@ impl BackgroundTaskService for TaskService {
 }
 
 fn timestamp_ms(t: &prost_types::Timestamp) -> i64 {
-    t.seconds.saturating_mul(1000).saturating_add(i64::from(t.nanos) / 1_000_000)
+    t.seconds
+        .saturating_mul(1000)
+        .saturating_add(i64::from(t.nanos) / 1_000_000)
 }
 
 fn timestamp_of(ms: i64) -> prost_types::Timestamp {
-    prost_types::Timestamp { seconds: ms.div_euclid(1000), nanos: (ms.rem_euclid(1000) * 1_000_000) as i32 }
+    prost_types::Timestamp {
+        seconds: ms.div_euclid(1000),
+        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
+    }
 }
 
 /// Claim tasks one at a time (a permit per task, so a lane never runs more than its
@@ -680,8 +749,13 @@ async fn run_lane(
             Ok(mut claimed) if !claimed.is_empty() => {
                 idle.reset();
                 let message = claimed.remove(0);
-                let (inner, queue, channel, ctx, pending) =
-                    (inner.clone(), queue.clone(), channel.clone(), ctx.clone(), pending.clone());
+                let (inner, queue, channel, ctx, pending) = (
+                    inner.clone(),
+                    queue.clone(),
+                    channel.clone(),
+                    ctx.clone(),
+                    pending.clone(),
+                );
                 tokio::spawn(async move {
                     run_claimed(&inner, &queue, &channel, &ctx, &pending, message).await;
                     drop(permit);
@@ -740,8 +814,14 @@ async fn run_claimed(
     let spec = record.spec.clone().unwrap_or_default();
     // Attempts live in the record: a deferral or store retry also redelivers the row, so the
     // delivery count would overstate them. A rebuilt record falls back to the delivery count.
-    let attempt = if rebuilt { message.delivery_count + 1 } else { record.attempts + 1 };
-    let status = |r: &TaskRecord| TaskStatus::try_from(r.status).unwrap_or(TaskStatus::TaskStatusUnspecified);
+    let attempt = if rebuilt {
+        message.delivery_count + 1
+    } else {
+        record.attempts + 1
+    };
+    let status = |r: &TaskRecord| {
+        TaskStatus::try_from(r.status).unwrap_or(TaskStatus::TaskStatusUnspecified)
+    };
 
     // Cancelled before it started, or already finished by an earlier delivery.
     let tombstone = match inner.store.is_cancelled(ctx, &task_id).await {
@@ -753,29 +833,58 @@ async fn run_claimed(
         }
     };
     if status(&record) == TaskStatus::TaskStatusCancelled || tombstone {
-        let stored =
-            finish(inner, queue, ctx, &mut record, TaskStatus::TaskStatusCancelled, None, attempt).await;
+        let stored = finish(
+            inner,
+            queue,
+            ctx,
+            &mut record,
+            TaskStatus::TaskStatusCancelled,
+            None,
+            attempt,
+        )
+        .await;
         settle(channel, pending, &task_id, stored, true).await;
         return;
     }
-    if matches!(status(&record), TaskStatus::TaskStatusSucceeded | TaskStatus::TaskStatusFailed) {
+    if matches!(
+        status(&record),
+        TaskStatus::TaskStatusSucceeded | TaskStatus::TaskStatusFailed
+    ) {
         settle(channel, pending, &task_id, true, true).await;
         return;
     }
-    if spec.deadline.as_ref().is_some_and(|d| timestamp_ms(d) <= now_ms) {
-        let stored =
-            finish(inner, queue, ctx, &mut record, TaskStatus::TaskStatusCancelled, None, attempt).await;
+    if spec
+        .deadline
+        .as_ref()
+        .is_some_and(|d| timestamp_ms(d) <= now_ms)
+    {
+        let stored = finish(
+            inner,
+            queue,
+            ctx,
+            &mut record,
+            TaskStatus::TaskStatusCancelled,
+            None,
+            attempt,
+        )
+        .await;
         settle(channel, pending, &task_id, stored, true).await;
         return;
     }
     // `initial_delay`: defer the row until the delay has passed.
-    if let (Some(delay), Some(submitted)) = (spec.initial_delay.as_ref(), record.submitted_at.as_ref()) {
+    if let (Some(delay), Some(submitted)) =
+        (spec.initial_delay.as_ref(), record.submitted_at.as_ref())
+    {
         let due_ms = timestamp_ms(submitted)
             .saturating_add(delay.seconds.saturating_mul(1000))
             .saturating_add(i64::from(delay.nanos) / 1_000_000);
         if due_ms > now_ms {
             let _ = channel
-                .nack(&task_id, true, Some(Duration::from_millis((due_ms - now_ms) as u64)))
+                .nack(
+                    &task_id,
+                    true,
+                    Some(Duration::from_millis((due_ms - now_ms) as u64)),
+                )
                 .await;
             return;
         }
@@ -789,8 +898,16 @@ async fn run_claimed(
     }
     // A cancel that landed between the first check and RUNNING still wins.
     if matches!(inner.store.is_cancelled(ctx, &task_id).await, Ok(true)) {
-        let stored =
-            finish(inner, queue, ctx, &mut record, TaskStatus::TaskStatusCancelled, None, attempt).await;
+        let stored = finish(
+            inner,
+            queue,
+            ctx,
+            &mut record,
+            TaskStatus::TaskStatusCancelled,
+            None,
+            attempt,
+        )
+        .await;
         settle(channel, pending, &task_id, stored, true).await;
         return;
     }
@@ -798,9 +915,19 @@ async fn run_claimed(
     let outcome = execute(inner, queue, ctx, &spec, claimed_at).await;
     match outcome {
         Ok(payload) => {
-            let result = TaskResult { success: true, payload, error_message: String::new() };
+            let result = TaskResult {
+                success: true,
+                payload,
+                error_message: String::new(),
+            };
             let stored = finish(
-                inner, queue, ctx, &mut record, TaskStatus::TaskStatusSucceeded, Some(result), attempt,
+                inner,
+                queue,
+                ctx,
+                &mut record,
+                TaskStatus::TaskStatusSucceeded,
+                Some(result),
+                attempt,
             )
             .await;
             settle(channel, pending, &task_id, stored, true).await;
@@ -825,7 +952,13 @@ async fn run_claimed(
                     error_message: error.chars().take(1024).collect(),
                 };
                 let stored = finish(
-                    inner, queue, ctx, &mut record, TaskStatus::TaskStatusFailed, Some(result), attempt,
+                    inner,
+                    queue,
+                    ctx,
+                    &mut record,
+                    TaskStatus::TaskStatusFailed,
+                    Some(result),
+                    attempt,
                 )
                 .await;
                 settle(channel, pending, &task_id, stored, false).await;
@@ -835,10 +968,18 @@ async fn run_claimed(
 }
 
 /// Ack a settled claim, or requeue it shortly when the terminal record was not stored.
-async fn settle(channel: &Arc<dyn Channel>, pending: &AtomicU64, task_id: &str, stored: bool, ack: bool) {
+async fn settle(
+    channel: &Arc<dyn Channel>,
+    pending: &AtomicU64,
+    task_id: &str,
+    stored: bool,
+    ack: bool,
+) {
     if stored {
         // The row leaves the queue; a requeue (not stored) keeps it counted.
-        let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        });
     }
     let _ = if !stored {
         channel.nack(task_id, true, Some(STORE_RETRY_DELAY)).await
@@ -859,7 +1000,11 @@ async fn execute(
 ) -> Result<Vec<u8>, String> {
     // One deadline from the claim covers the wait for a worker and the run, so the claim is
     // still ours when the outcome is settled.
-    let deadline = claimed_at + queue.lease.saturating_sub(LEASE_MARGIN).max(Duration::from_secs(1));
+    let deadline = claimed_at
+        + queue
+            .lease
+            .saturating_sub(LEASE_MARGIN)
+            .max(Duration::from_secs(1));
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let handle = inner
         .pools
@@ -867,13 +1012,24 @@ async fn execute(
         .await
         .map_err(|e| format!("no worker available: {e}"))?;
     let run_for = left();
-    let outcome = match tokio::time::timeout(run_for, inner.worker.run(ctx, &handle.actor_id, spec, run_for)).await {
+    let outcome = match tokio::time::timeout(
+        run_for,
+        inner.worker.run(ctx, &handle.actor_id, spec, run_for),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(format!("task exceeded its {run_for:?} lease")),
     };
     if let Err(e) = inner
         .pools
-        .checkin(ctx, &queue.pool_name, &handle.actor_id, &handle.checkout_id, outcome.is_ok())
+        .checkin(
+            ctx,
+            &queue.pool_name,
+            &handle.actor_id,
+            &handle.checkout_id,
+            outcome.is_ok(),
+        )
         .await
     {
         tracing::warn!(error = %e, pool = %queue.pool_name, "tasks: worker check-in failed");
@@ -893,7 +1049,10 @@ async fn finish(
     result: Option<TaskResult>,
     attempts: u32,
 ) -> bool {
-    let label = status.as_str_name().trim_start_matches("TASK_STATUS_").to_ascii_lowercase();
+    let label = status
+        .as_str_name()
+        .trim_start_matches("TASK_STATUS_")
+        .to_ascii_lowercase();
     let code = status as i32;
     record.status = code;
     record.attempts = attempts;
@@ -910,7 +1069,11 @@ async fn finish(
         "outcome" => label
     )
     .increment(1);
-    let event = TaskCompletedEvent { task_id: record.task_id.clone(), status: code, attempts };
+    let event = TaskCompletedEvent {
+        task_id: record.task_id.clone(),
+        status: code,
+        attempts,
+    };
     if let Err(e) = inner.bus.publish_system(&event).await {
         tracing::debug!(error = %e, "tasks: completion event not published");
     }

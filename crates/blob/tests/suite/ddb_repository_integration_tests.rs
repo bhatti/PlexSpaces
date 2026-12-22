@@ -24,9 +24,9 @@
 #[cfg(feature = "ddb-backend")]
 mod ddb_tests {
     use plexspaces_blob::{BlobError, BlobRepository, DynamoDBBlobRepository, ListFilters};
-    use plexspaces_test_utils::service_guards::dynamodb_local_available;
     use plexspaces_common::{RequestContext, RequestContextExt};
     use plexspaces_proto::storage::v1::BlobMetadata;
+    use plexspaces_test_utils::service_guards::dynamodb_local_available;
     use prost_types::Timestamp;
 
     /// Helper to check if DynamoDB simulator is available and skip test with warning if not
@@ -393,7 +393,10 @@ mod ddb_tests {
         let repo = create_ddb_repository().await;
         let ctx = tenant1_ctx();
         let now = chrono::Utc::now();
-        let at = |secs: i64| Timestamp { seconds: now.timestamp() + secs, nanos: 0 };
+        let at = |secs: i64| Timestamp {
+            seconds: now.timestamp() + secs,
+            nanos: 0,
+        };
         let suffix = ulid::Ulid::new().to_string();
         let (gone, later) = (format!("gone-{suffix}"), format!("later-{suffix}"));
 
@@ -406,13 +409,18 @@ mod ddb_tests {
 
         assert!(repo.get(&ctx, &gone).await.unwrap().is_none());
         assert!(repo.get(&ctx, &later).await.unwrap().is_some());
-        let (listed, total) = repo.list(&ctx, &ListFilters::default(), 10, 0).await.unwrap();
+        let (listed, total) = repo
+            .list(&ctx, &ListFilters::default(), 10, 0)
+            .await
+            .unwrap();
         assert_eq!((listed.len(), total), (1, 1));
 
         // The table is shared with other runs, so ask for plenty and look for ours.
         // The global secondary index is eventually consistent, hence no assertion on absence.
         let due = repo.list_expired(now, 1000).await.unwrap();
-        assert!(due.iter().all(|m| m.expires_at.as_ref().unwrap().seconds <= now.timestamp()));
+        assert!(due
+            .iter()
+            .all(|m| m.expires_at.as_ref().unwrap().seconds <= now.timestamp()));
         assert!(due.iter().all(|m| m.blob_id != later));
     }
 }

@@ -5,7 +5,6 @@
 
 //! Metrics of the `channels` WASM host interface.
 //!
-//! ## Purpose
 //! One place that records every channel host call, shared by the native-actor and
 //! `actor-world` host implementations, so both emit identical series.
 //!
@@ -116,7 +115,12 @@ impl Default for ChannelMetricHandles {
 }
 
 impl ChannelMetricHandles {
-    fn counter(&self, host: &HostFunctions, operation: ChannelOperation, outcome: ChannelOutcome) -> &Counter {
+    fn counter(
+        &self,
+        host: &HostFunctions,
+        operation: ChannelOperation,
+        outcome: ChannelOutcome,
+    ) -> &Counter {
         let index = operation as usize * ChannelOutcome::ALL.len() + outcome as usize;
         self.counters[index].get_or_init(|| {
             metrics::counter!(
@@ -138,7 +142,11 @@ pub(crate) fn record(host: &HostFunctions, operation: ChannelOperation, outcome:
 }
 
 /// Records a finished channel-service call (`Ok` is success, `Err` is an error).
-pub(crate) fn record_result<T, E>(host: &HostFunctions, operation: ChannelOperation, result: &Result<T, E>) {
+pub(crate) fn record_result<T, E>(
+    host: &HostFunctions,
+    operation: ChannelOperation,
+    result: &Result<T, E>,
+) {
     let outcome = if result.is_ok() {
         ChannelOutcome::Success
     } else {
@@ -177,7 +185,10 @@ mod tests {
                 .labels()
                 .map(|l| (l.key().to_string(), l.value().to_string()))
                 .collect();
-            self.keys.lock().unwrap().push((key.name().to_string(), labels));
+            self.keys
+                .lock()
+                .unwrap()
+                .push((key.name().to_string(), labels));
         }
     }
 
@@ -206,11 +217,18 @@ mod tests {
             record(&host, ChannelOperation::Receive, ChannelOutcome::Empty);
         });
         let keys = recorder.keys.lock().unwrap();
-        assert_eq!(keys.len(), 1, "only the recorded series is registered: {keys:?}");
+        assert_eq!(
+            keys.len(),
+            1,
+            "only the recorded series is registered: {keys:?}"
+        );
         let (name, labels) = &keys[0];
         assert_eq!(name, "plexspaces_wasm_channel_operations_total");
         let label_names: Vec<_> = labels.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(label_names, ["tenant_id", "namespace", "operation", "outcome"]);
+        assert_eq!(
+            label_names,
+            ["tenant_id", "namespace", "operation", "outcome"]
+        );
         assert!(labels.contains(&("tenant_id".to_string(), "tenant-1".to_string())));
         assert!(labels.contains(&("outcome".to_string(), "empty".to_string())));
     }
@@ -235,7 +253,9 @@ mod tests {
         let mut slots = std::collections::HashSet::new();
         for operation in ChannelOperation::ALL {
             for outcome in ChannelOutcome::ALL {
-                assert!(slots.insert(operation as usize * ChannelOutcome::ALL.len() + outcome as usize));
+                assert!(
+                    slots.insert(operation as usize * ChannelOutcome::ALL.len() + outcome as usize)
+                );
             }
         }
         assert_eq!(slots.len(), SERIES);

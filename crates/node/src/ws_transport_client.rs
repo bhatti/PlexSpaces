@@ -43,13 +43,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use prost::Message as ProstMessage;
 use plexspaces_proto::actor::v1::{
     AskReplyRequest, AskReplyResponse, SendMessageRequest, SendMessageResponse,
 };
 use plexspaces_proto::node::v1::{PingReqRequest, PingReqResponse, PingRequest, PingResponse};
 use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
 use plexspaces_service_traits::{ActorTransportClient, NodeTransportClient};
+use prost::Message as ProstMessage;
 use tokio::sync::{oneshot, RwLock};
 use ulid::Ulid;
 
@@ -105,7 +105,9 @@ impl WsPendingAsks {
     /// registered or belongs to another node.
     pub async fn resolve(&self, node_id: &str, request_id: &str, response: AskReplyResponse) {
         let mut by_request = self.by_request.write().await;
-        let owned = by_request.get(request_id).is_some_and(|(owner, _)| owner == node_id);
+        let owned = by_request
+            .get(request_id)
+            .is_some_and(|(owner, _)| owner == node_id);
         if !owned {
             return;
         }
@@ -289,9 +291,7 @@ impl ActorTransportClient for WsActorTransportClient {
             // gRPC fallback — reconstruct request preserving original metadata
             let mut fallback_req = tonic::Request::new(inner);
             *fallback_req.metadata_mut() = metadata;
-            self.grpc_fallback
-                .send_message(node_id, fallback_req)
-                .await
+            self.grpc_fallback.send_message(node_id, fallback_req).await
         }
     }
 
@@ -356,9 +356,7 @@ impl ActorTransportClient for WsActorTransportClient {
             // gRPC fallback — reconstruct request preserving original metadata
             let mut fallback_req = tonic::Request::new(inner);
             *fallback_req.metadata_mut() = metadata;
-            self.grpc_fallback
-                .ask_reply(node_id, fallback_req)
-                .await
+            self.grpc_fallback.ask_reply(node_id, fallback_req).await
         }
     }
 }
@@ -370,8 +368,8 @@ impl ActorTransportClient for WsActorTransportClient {
 /// WebSocket-first implementation of `NodeTransportClient`.
 ///
 /// All three trait methods delegate to the gRPC fallback: thin nodes are excluded
-/// from SWIM indirect ping selection (Phase 7), so the WS path for node pings is
-/// never exercised. The `ws_registry` field is retained for future WS-native pings.
+/// from SWIM indirect ping selection, so the WS path for node pings is never
+/// exercised. The `ws_registry` field is kept for WS-native pings, which need a pending-ping table.
 pub struct WsNodeTransportClient {
     // Why: node pings never take the WS path today (see the type docs); the registry is held for WS-native pings.
     #[allow(dead_code)]
@@ -404,8 +402,7 @@ impl NodeTransportClient for WsNodeTransportClient {
     ) -> Result<PingResponse, Box<dyn std::error::Error + Send + Sync>> {
         // Thin nodes (WS-only) don't serve the NodeService gRPC interface, so pings
         // from SWIM to a WS-connected node go through gRPC if available, or are skipped
-        // by the SWIM exclusion logic in Phase 7. Full round-trip WS pings will be added
-        // when PendingPings infrastructure is in place.
+        // by the SWIM exclusion logic.
         self.grpc_fallback
             .ping(node_id, address, request, timeout)
             .await
@@ -432,8 +429,8 @@ impl NodeTransportClient for WsNodeTransportClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
     use plexspaces_actor::RequestContextExt;
+    use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
     use plexspaces_proto::node::v1::NodeRole;
     use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
     use plexspaces_service_traits::ActorTransportClient;
@@ -502,7 +499,9 @@ mod tests {
             last_heartbeat: std::time::Instant::now(),
         };
         assert_eq!(
-            registry.register_or_replace(session, std::time::Duration::ZERO).await,
+            registry
+                .register_or_replace(session, std::time::Duration::ZERO)
+                .await,
             crate::ws_registry::Registration::Registered
         );
 
@@ -563,7 +562,9 @@ mod tests {
             last_heartbeat: std::time::Instant::now(),
         };
         assert_eq!(
-            registry.register_or_replace(session, std::time::Duration::ZERO).await,
+            registry
+                .register_or_replace(session, std::time::Duration::ZERO)
+                .await,
             crate::ws_registry::Registration::Registered
         );
 
@@ -630,7 +631,9 @@ mod tests {
             last_heartbeat: std::time::Instant::now(),
         };
         assert_eq!(
-            registry.register_or_replace(session, std::time::Duration::ZERO).await,
+            registry
+                .register_or_replace(session, std::time::Duration::ZERO)
+                .await,
             crate::ws_registry::Registration::Registered
         );
         rx
@@ -643,18 +646,27 @@ mod tests {
         let mut rx = register_thin_session(&registry, "thin:a:c1", "a").await;
 
         let tell = transport
-            .send_message("thin:a:c1", delegated_request("b", SendMessageRequest::default()))
+            .send_message(
+                "thin:a:c1",
+                delegated_request("b", SendMessageRequest::default()),
+            )
             .await
             .unwrap_err();
         assert_eq!(tell.code(), tonic::Code::PermissionDenied);
         let ask = transport
-            .ask_reply("thin:a:c1", delegated_request("b", AskReplyRequest::default()))
+            .ask_reply(
+                "thin:a:c1",
+                delegated_request("b", AskReplyRequest::default()),
+            )
             .await
             .unwrap_err();
         assert_eq!(ask.code(), tonic::Code::PermissionDenied);
         // A request that names no caller is refused too, never treated as the session's tenant.
         let anonymous = transport
-            .send_message("thin:a:c1", tonic::Request::new(SendMessageRequest::default()))
+            .send_message(
+                "thin:a:c1",
+                tonic::Request::new(SendMessageRequest::default()),
+            )
             .await
             .unwrap_err();
         assert_eq!(anonymous.code(), tonic::Code::PermissionDenied);
@@ -672,7 +684,10 @@ mod tests {
         let mut rx = register_thin_session(&registry, "thin:a:c1", "a").await;
 
         transport
-            .send_message("thin:a:c1", delegated_request("a", SendMessageRequest::default()))
+            .send_message(
+                "thin:a:c1",
+                delegated_request("a", SendMessageRequest::default()),
+            )
             .await
             .unwrap();
         let system = plexspaces_actor::RequestContext::system_admin();
@@ -697,10 +712,16 @@ mod tests {
         let mut rx = register_thin_session(&registry, "thin::c1", "").await;
 
         transport
-            .send_message("thin::c1", delegated_request("default", SendMessageRequest::default()))
+            .send_message(
+                "thin::c1",
+                delegated_request("default", SendMessageRequest::default()),
+            )
             .await
             .expect("auth off is one trust domain");
-        assert!(rx.recv().await.is_some(), "the message was delivered to the session");
+        assert!(
+            rx.recv().await.is_some(),
+            "the message was delivered to the session"
+        );
     }
 
     #[tokio::test]
@@ -781,15 +802,15 @@ mod tests {
             tonic::metadata::MetadataValue::from_static("test-ns"),
         );
 
-        let resp = transport
-            .ask_reply("no-ws-node", grpc_req)
-            .await
-            .unwrap();
+        let resp = transport.ask_reply("no-ws-node", grpc_req).await.unwrap();
         assert!(resp.into_inner().success);
 
         let md = captured.lock().await;
         let md = md.as_ref().expect("metadata should be captured");
-        assert_eq!(md.get("x-tenant-id").unwrap().to_str().unwrap(), "test-tenant");
+        assert_eq!(
+            md.get("x-tenant-id").unwrap().to_str().unwrap(),
+            "test-tenant"
+        );
         assert_eq!(md.get("x-namespace").unwrap().to_str().unwrap(), "test-ns");
     }
 
@@ -822,7 +843,10 @@ mod tests {
 
         let md = captured.lock().await;
         let md = md.as_ref().expect("metadata should be captured");
-        assert_eq!(md.get("x-tenant-id").unwrap().to_str().unwrap(), "my-tenant");
+        assert_eq!(
+            md.get("x-tenant-id").unwrap().to_str().unwrap(),
+            "my-tenant"
+        );
     }
 
     #[tokio::test]
@@ -846,7 +870,10 @@ mod tests {
             .resolve(
                 "node-b",
                 "id-a1",
-                AskReplyResponse { request_id: "id-a1".to_string(), ..Default::default() },
+                AskReplyResponse {
+                    request_id: "id-a1".to_string(),
+                    ..Default::default()
+                },
             )
             .await;
         assert_eq!(pending.len().await, 3);

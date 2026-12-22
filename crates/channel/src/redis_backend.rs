@@ -18,7 +18,6 @@
 
 //! Redis backend: a competing-consumer queue with leases on sorted sets and Lua scripts
 //!
-//! ## Purpose
 //! A distributed, durable queue implementing the claim/ack/nack/visibility-timeout contract of
 //! [`Channel`] on Redis, plus real pub/sub (`publish` / `subscribe`) on a separate Redis
 //! channel.
@@ -225,7 +224,11 @@ impl<C> BlockingPool<C> {
             .ok()?
             .ok()?;
         let conn = self.idle.lock().expect("blocking pool lock").pop();
-        Some(Lease { pool: self, conn, _permit: permit })
+        Some(Lease {
+            pool: self,
+            conn,
+            _permit: permit,
+        })
     }
 }
 
@@ -239,7 +242,11 @@ impl<C> Lease<'_, C> {
     /// command failed or was cancelled mid-flight may still have a reply in flight, so callers
     /// drop it instead.
     fn release(self, conn: C) {
-        self.pool.idle.lock().expect("blocking pool lock").push(conn);
+        self.pool
+            .idle
+            .lock()
+            .expect("blocking pool lock")
+            .push(conn);
     }
 }
 
@@ -281,7 +288,6 @@ impl Keys {
 
 /// Redis channel implementation: leases on sorted sets
 ///
-/// ## Purpose
 /// Distributed channel backend for competing consumers across nodes with at-least-once
 /// delivery (see the module docs for the data model and scripts).
 ///
@@ -337,14 +343,18 @@ fn decode(id: &str, delivery_count: u32, bytes: &[u8]) -> ChannelResult<Message>
 fn int(value: &Value) -> ChannelResult<i64> {
     match value {
         Value::Int(n) => Ok(*n),
-        other => Err(ChannelError::BackendError(format!("unexpected Redis reply {other:?}"))),
+        other => Err(ChannelError::BackendError(format!(
+            "unexpected Redis reply {other:?}"
+        ))),
     }
 }
 
 fn text(value: &Value) -> ChannelResult<&[u8]> {
     match value {
         Value::Data(bytes) => Ok(bytes),
-        other => Err(ChannelError::BackendError(format!("unexpected Redis reply {other:?}"))),
+        other => Err(ChannelError::BackendError(format!(
+            "unexpected Redis reply {other:?}"
+        ))),
     }
 }
 
@@ -360,7 +370,9 @@ struct Claimed {
 
 fn parse_claimed(reply: &Value) -> ChannelResult<Claimed> {
     let Value::Bulk(items) = reply else {
-        return Err(ChannelError::BackendError(format!("unexpected Redis reply {reply:?}")));
+        return Err(ChannelError::BackendError(format!(
+            "unexpected Redis reply {reply:?}"
+        )));
     };
     let [released, dead_lettered, dropped, next_expiry, rest @ ..] = items.as_slice() else {
         return Err(ChannelError::BackendError("short claim reply".to_string()));
@@ -368,7 +380,11 @@ fn parse_claimed(reply: &Value) -> ChannelResult<Claimed> {
     let mut messages = Vec::with_capacity(rest.len() / 3);
     for triple in rest.chunks_exact(3) {
         let id = String::from_utf8_lossy(text(&triple[0])?).into_owned();
-        messages.push(decode(&id, int(&triple[2])?.max(0) as u32, text(&triple[1])?)?);
+        messages.push(decode(
+            &id,
+            int(&triple[2])?.max(0) as u32,
+            text(&triple[1])?,
+        )?);
     }
     Ok(Claimed {
         messages,
@@ -382,34 +398,10 @@ fn parse_claimed(reply: &Value) -> ChannelResult<Claimed> {
 impl RedisChannel {
     /// Create a new Redis channel on the system clock
     ///
-    /// ## Arguments
-    /// * `scope` - Tenant and namespace the channel belongs to
-    /// * `config` - Channel configuration with Redis backend config
-    ///
     /// ## Errors
     /// - [`ChannelError::InvalidConfiguration`]: Missing Redis config or bad
     ///   `visibility_timeout`
     /// - [`ChannelError::BackendError`]: Failed to connect to Redis
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_channel::*;
-    /// # use plexspaces_proto::channel::v1::*;
-    /// # async fn example() -> ChannelResult<()> {
-    /// let config = ChannelConfig {
-    ///     name: "my-queue".to_string(),
-    ///     provider: ChannelProvider::ChannelProviderRedis as i32,
-    ///     backend_config: Some(channel_config::BackendConfig::Redis(RedisConfig {
-    ///         url: "redis://localhost:6379".to_string(),
-    ///         max_length: 1000,
-    ///         ..Default::default()
-    ///     })),
-    ///     ..Default::default()
-    /// };
-    /// let channel = RedisChannel::new(&ChannelScope::new("tenant", "ns"), config).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn new(scope: &ChannelScope, config: ChannelConfig) -> ChannelResult<Self> {
         Self::with_clock(scope, config, Arc::new(SystemClock)).await
     }
@@ -421,7 +413,8 @@ impl RedisChannel {
         config: ChannelConfig,
         clock: Arc<dyn Clock>,
     ) -> ChannelResult<Self> {
-        let Some(channel_config::BackendConfig::Redis(redis_config)) = config.backend_config.clone()
+        let Some(channel_config::BackendConfig::Redis(redis_config)) =
+            config.backend_config.clone()
         else {
             return Err(ChannelError::InvalidConfiguration(
                 "Missing Redis configuration".to_string(),
@@ -509,8 +502,13 @@ impl RedisChannel {
         self.telemetry
             .expired(claimed.released, claimed.dead_lettered, claimed.dropped);
         self.telemetry.received(claimed.messages.len());
-        self.telemetry
-            .redelivered(claimed.messages.iter().filter(|m| m.delivery_count > 0).count());
+        self.telemetry.redelivered(
+            claimed
+                .messages
+                .iter()
+                .filter(|m| m.delivery_count > 0)
+                .count(),
+        );
         Ok(claimed)
     }
 
@@ -682,7 +680,12 @@ impl Channel for RedisChannel {
         Ok(())
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        message_id: &str,
+        requeue: bool,
+        _delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         let mut conn = self.connection.clone();
         let (outcome, delivered): (i64, u32) = self
             .scripts
@@ -704,12 +707,20 @@ impl Channel for RedisChannel {
                 redis_error("Failed to nack message", e)
             })?;
         match outcome {
-            1 => self.telemetry.nacked(message_id, ChannelOutcome::Requeued, delivered),
+            1 => self
+                .telemetry
+                .nacked(message_id, ChannelOutcome::Requeued, delivered),
             2 => {
-                let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
+                let reason = if requeue {
+                    "max_retries_exceeded"
+                } else {
+                    "rejected"
+                };
                 self.telemetry.dead_lettered(message_id, delivered, reason);
             }
-            3 => self.telemetry.nacked(message_id, ChannelOutcome::Dropped, delivered),
+            3 => self
+                .telemetry
+                .nacked(message_id, ChannelOutcome::Dropped, delivered),
             _ => {
                 self.telemetry.failed(ChannelOperation::Nack);
                 return Err(ChannelError::MessageNotFound(message_id.to_string()));
@@ -726,9 +737,12 @@ impl Channel for RedisChannel {
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
         let mut conn = self.connection.clone();
         let (ready, claimed, dead): (u64, u64, u64) = redis::pipe()
-            .cmd("ZCARD").arg(&self.keys.ready)
-            .cmd("ZCARD").arg(&self.keys.claims)
-            .cmd("LLEN").arg(&self.keys.dead)
+            .cmd("ZCARD")
+            .arg(&self.keys.ready)
+            .cmd("ZCARD")
+            .arg(&self.keys.claims)
+            .cmd("LLEN")
+            .arg(&self.keys.dead)
             .query_async(&mut conn)
             .await
             .map_err(|e| redis_error("Failed to read queue depth", e))?;
@@ -776,7 +790,15 @@ mod tests {
         // next `}` is what Redis Cluster hashes, so all keys must carry the same tag.
         let keys = Keys::new(&ChannelScope::new("t", "n"), "q");
         let tag = |key: &str| key[key.find('{').unwrap()..=key.find('}').unwrap()].to_string();
-        for key in [&keys.claims, &keys.data, &keys.dc, &keys.seq, &keys.wake, &keys.dead, &keys.events] {
+        for key in [
+            &keys.claims,
+            &keys.data,
+            &keys.dc,
+            &keys.seq,
+            &keys.wake,
+            &keys.dead,
+            &keys.events,
+        ] {
             assert_eq!(tag(key), tag(&keys.ready), "{key}");
         }
     }
@@ -785,7 +807,10 @@ mod tests {
     async fn the_blocking_pool_reuses_connections_and_never_exceeds_its_capacity() {
         let pool = BlockingPool::<u32>::new(2);
         let mut first = pool.checkout(Duration::from_millis(1)).await.unwrap();
-        assert!(first.take().is_none(), "nothing idle yet: the caller connects");
+        assert!(
+            first.take().is_none(),
+            "nothing idle yet: the caller connects"
+        );
         first.release(7);
         let mut again = pool.checkout(Duration::from_millis(1)).await.unwrap();
         assert_eq!(again.take(), Some(7), "the finished connection is reused");
@@ -795,7 +820,10 @@ mod tests {
             "a third waiter does not get a connection of its own"
         );
         drop(again);
-        assert!(pool.checkout(Duration::from_millis(1)).await.is_some(), "a dropped lease frees its slot");
+        assert!(
+            pool.checkout(Duration::from_millis(1)).await.is_some(),
+            "a dropped lease frees its slot"
+        );
     }
 
     #[tokio::test]
@@ -829,28 +857,61 @@ mod tests {
         assert_eq!(decoded.id, "17");
         assert_eq!(decoded.headers["original_id"], "orig");
         assert_eq!(decoded.headers["h"], "v");
-        assert_eq!((decoded.idempotency_key.as_str(), decoded.conflict_resolution), ("k", 1));
+        assert_eq!(
+            (
+                decoded.idempotency_key.as_str(),
+                decoded.conflict_resolution
+            ),
+            ("k", 1)
+        );
         assert_eq!((decoded.priority, decoded.delivery_count), (3, 2));
         assert_eq!(decoded.payload, b"Hello Redis");
     }
 
     #[test]
     fn undecodable_entries_are_serialization_errors() {
-        assert!(matches!(decode("1", 0, &[0xff, 0xff]), Err(ChannelError::SerializationError(_))));
+        assert!(matches!(
+            decode("1", 0, &[0xff, 0xff]),
+            Err(ChannelError::SerializationError(_))
+        ));
     }
 
     #[test]
     fn claim_replies_are_parsed_and_malformed_ones_rejected() {
-        let body = Value::Data(encode(&Message { id: "m".into(), payload: b"p".to_vec(), ..Default::default() }));
+        let body = Value::Data(encode(&Message {
+            id: "m".into(),
+            payload: b"p".to_vec(),
+            ..Default::default()
+        }));
         let reply = Value::Bulk(vec![
-            Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(1_700_000_010_000),
-            Value::Data(b"5".to_vec()), body, Value::Int(4),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3),
+            Value::Int(1_700_000_010_000),
+            Value::Data(b"5".to_vec()),
+            body,
+            Value::Int(4),
         ]);
         let claimed = parse_claimed(&reply).unwrap();
-        assert_eq!((claimed.released, claimed.dead_lettered, claimed.dropped), (1, 2, 3));
+        assert_eq!(
+            (claimed.released, claimed.dead_lettered, claimed.dropped),
+            (1, 2, 3)
+        );
         assert_eq!(claimed.next_expiry, Some(1_700_000_010_000));
-        assert_eq!((claimed.messages[0].id.as_str(), claimed.messages[0].delivery_count), ("5", 4));
-        let idle = parse_claimed(&Value::Bulk(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(-1)])).unwrap();
+        assert_eq!(
+            (
+                claimed.messages[0].id.as_str(),
+                claimed.messages[0].delivery_count
+            ),
+            ("5", 4)
+        );
+        let idle = parse_claimed(&Value::Bulk(vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(-1),
+        ]))
+        .unwrap();
         assert!(idle.messages.is_empty() && idle.next_expiry.is_none());
         assert!(matches!(
             parse_claimed(&Value::Nil),
@@ -874,10 +935,14 @@ mod tests {
                 provider: ChannelProvider::ChannelProviderRedis as i32,
                 dlq_enabled: options.dead_letter_queue.is_some(),
                 dead_letter_queue: options.dead_letter_queue.clone().unwrap_or_default(),
-                retry_policy: options.max_retries.map(|n| RetryPolicy { max_attempts: n, ..Default::default() }),
-                visibility_timeout: options
-                    .visibility_timeout
-                    .map(|t| ProtoDuration { seconds: t.as_secs() as i64, nanos: 0 }),
+                retry_policy: options.max_retries.map(|n| RetryPolicy {
+                    max_attempts: n,
+                    ..Default::default()
+                }),
+                visibility_timeout: options.visibility_timeout.map(|t| ProtoDuration {
+                    seconds: t.as_secs() as i64,
+                    nanos: 0,
+                }),
                 backend_config: Some(channel_config::BackendConfig::Redis(RedisConfig {
                     url: self.url.clone(),
                     ..Default::default()
@@ -893,15 +958,28 @@ mod tests {
             ChannelProvider::ChannelProviderRedis
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
-            let channel = RedisChannel::with_clock(scope, self.config(name, options), self.clock.clone())
-                .await
-                .expect("connect to Redis");
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            options: &Options,
+        ) -> Arc<dyn Channel> {
+            let channel =
+                RedisChannel::with_clock(scope, self.config(name, options), self.clock.clone())
+                    .await
+                    .expect("connect to Redis");
             Arc::new(channel)
         }
 
-        async fn dead_lettered(&self, _scope: &ChannelScope, _name: &str, channel: &dyn Channel) -> usize {
-            channel.get_stats().await.unwrap().backend_stats["dead_lettered"].parse().unwrap()
+        async fn dead_lettered(
+            &self,
+            _scope: &ChannelScope,
+            _name: &str,
+            channel: &dyn Channel,
+        ) -> usize {
+            channel.get_stats().await.unwrap().backend_stats["dead_lettered"]
+                .parse()
+                .unwrap()
         }
 
         async fn advance(&self, by: Duration) -> bool {
@@ -911,54 +989,112 @@ mod tests {
     }
 
     fn redis_url() -> String {
-        std::env::var("PLEXSPACES_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:56381".to_string())
+        std::env::var("PLEXSPACES_TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:56381".to_string())
     }
 
     #[tokio::test]
     #[ignore = "needs Redis: PLEXSPACES_TEST_REDIS_URL (default redis://127.0.0.1:56381)"]
     async fn redis_conforms_to_the_channel_contract() {
-        let fixture = RedisFixture { url: redis_url(), clock: Arc::new(ManualClock::new()) };
+        let fixture = RedisFixture {
+            url: redis_url(),
+            clock: Arc::new(ManualClock::new()),
+        };
         conformance::run_all(&fixture).await;
     }
 
     #[tokio::test]
     #[ignore = "needs Redis: PLEXSPACES_TEST_REDIS_URL (default redis://127.0.0.1:56381)"]
     async fn full_queue_rejects_sends_until_a_message_is_acked() {
-        let fixture = RedisFixture { url: redis_url(), clock: Arc::new(ManualClock::new()) };
-        let mut config = fixture.config(&format!("bounded-{}", ulid::Ulid::new()), &Options::default());
+        let fixture = RedisFixture {
+            url: redis_url(),
+            clock: Arc::new(ManualClock::new()),
+        };
+        let mut config = fixture.config(
+            &format!("bounded-{}", ulid::Ulid::new()),
+            &Options::default(),
+        );
         if let Some(channel_config::BackendConfig::Redis(redis)) = config.backend_config.as_mut() {
             redis.max_length = 1;
         }
-        let channel = RedisChannel::with_clock(&ChannelScope::new("t", "n"), config, fixture.clock.clone())
+        let channel =
+            RedisChannel::with_clock(&ChannelScope::new("t", "n"), config, fixture.clock.clone())
+                .await
+                .unwrap();
+        channel
+            .send(Message {
+                id: "a".into(),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        channel.send(Message { id: "a".into(), ..Default::default() }).await.unwrap();
-        let full = channel.send(Message { id: "b".into(), ..Default::default() }).await;
-        assert!(matches!(full, Err(ChannelError::ChannelFull(_))), "{full:?}");
+        let full = channel
+            .send(Message {
+                id: "b".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(full, Err(ChannelError::ChannelFull(_))),
+            "{full:?}"
+        );
         let claimed = channel.try_receive(1).await.unwrap();
-        let still_full = channel.send(Message { id: "b".into(), ..Default::default() }).await;
-        assert!(matches!(still_full, Err(ChannelError::ChannelFull(_))), "claimed still counts: {still_full:?}");
+        let still_full = channel
+            .send(Message {
+                id: "b".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(still_full, Err(ChannelError::ChannelFull(_))),
+            "claimed still counts: {still_full:?}"
+        );
         channel.ack(&claimed[0].id).await.unwrap();
-        channel.send(Message { id: "b".into(), ..Default::default() }).await.unwrap();
+        channel
+            .send(Message {
+                id: "b".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     #[ignore = "needs Redis: PLEXSPACES_TEST_REDIS_URL (default redis://127.0.0.1:56381)"]
     async fn a_blocked_receive_wakes_on_a_send_from_another_handle() {
-        let fixture = RedisFixture { url: redis_url(), clock: Arc::new(ManualClock::new()) };
-        let (scope, name) = (ChannelScope::new("t", "n"), format!("wake-{}", ulid::Ulid::new()));
+        let fixture = RedisFixture {
+            url: redis_url(),
+            clock: Arc::new(ManualClock::new()),
+        };
+        let (scope, name) = (
+            ChannelScope::new("t", "n"),
+            format!("wake-{}", ulid::Ulid::new()),
+        );
         let consumer = fixture.open(&scope, &name, &Options::default()).await;
         let producer = fixture.open(&scope, &name, &Options::default()).await;
         let waiting = tokio::spawn(async move { consumer.receive(1).await });
-        producer.send(Message { id: "m".into(), payload: b"late".to_vec(), ..Default::default() }).await.unwrap();
+        producer
+            .send(Message {
+                id: "m".into(),
+                payload: b"late".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         assert_eq!(waiting.await.unwrap().unwrap()[0].payload, b"late");
     }
 
     #[tokio::test]
     #[ignore = "needs Redis: PLEXSPACES_TEST_REDIS_URL (default redis://127.0.0.1:56381)"]
     async fn close_wakes_a_blocked_receive_with_channel_closed() {
-        let fixture = RedisFixture { url: redis_url(), clock: Arc::new(ManualClock::new()) };
-        let (scope, name) = (ChannelScope::new("t", "n"), format!("close-{}", ulid::Ulid::new()));
+        let fixture = RedisFixture {
+            url: redis_url(),
+            clock: Arc::new(ManualClock::new()),
+        };
+        let (scope, name) = (
+            ChannelScope::new("t", "n"),
+            format!("close-{}", ulid::Ulid::new()),
+        );
         let channel = fixture.open(&scope, &name, &Options::default()).await;
         let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
         let waiting = {
@@ -970,18 +1106,31 @@ mod tests {
         };
         blocked_rx.await.unwrap();
         channel.close().await.unwrap();
-        assert!(matches!(waiting.await.unwrap(), Err(ChannelError::ChannelClosed(_))));
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Err(ChannelError::ChannelClosed(_))
+        ));
     }
 
     #[tokio::test]
     #[ignore = "needs Redis: PLEXSPACES_TEST_REDIS_URL (default redis://127.0.0.1:56381)"]
     async fn many_idle_receivers_share_a_bounded_set_of_wait_connections() {
-        let fixture = RedisFixture { url: redis_url(), clock: Arc::new(ManualClock::new()) };
-        let (scope, name) = (ChannelScope::new("t", "n"), format!("pool-{}", ulid::Ulid::new()));
+        let fixture = RedisFixture {
+            url: redis_url(),
+            clock: Arc::new(ManualClock::new()),
+        };
+        let (scope, name) = (
+            ChannelScope::new("t", "n"),
+            format!("pool-{}", ulid::Ulid::new()),
+        );
         let channel = Arc::new(
-            RedisChannel::with_clock(&scope, fixture.config(&name, &Options::default()), fixture.clock.clone())
-                .await
-                .unwrap(),
+            RedisChannel::with_clock(
+                &scope,
+                fixture.config(&name, &Options::default()),
+                fixture.clock.clone(),
+            )
+            .await
+            .unwrap(),
         );
         let receivers: Vec<_> = (0..MAX_WAIT_CONNECTIONS * 2)
             .map(|_| {
@@ -990,7 +1139,13 @@ mod tests {
             })
             .collect();
         for i in 0..receivers.len() {
-            channel.send(Message { id: format!("m{i}"), ..Default::default() }).await.unwrap();
+            channel
+                .send(Message {
+                    id: format!("m{i}"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
         }
         for receiver in receivers {
             assert_eq!(receiver.await.unwrap().unwrap().len(), 1);
@@ -1001,11 +1156,25 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs Redis: PLEXSPACES_TEST_REDIS_URL (default redis://127.0.0.1:56381)"]
     async fn a_blocked_receive_wakes_when_a_lease_expires_on_the_system_clock() {
-        let fixture = RedisFixture { url: redis_url(), clock: Arc::new(ManualClock::new()) };
-        let options = Options { visibility_timeout: Some(Duration::from_secs(1)), ..Options::default() };
+        let fixture = RedisFixture {
+            url: redis_url(),
+            clock: Arc::new(ManualClock::new()),
+        };
+        let options = Options {
+            visibility_timeout: Some(Duration::from_secs(1)),
+            ..Options::default()
+        };
         let config = fixture.config(&format!("lease-{}", ulid::Ulid::new()), &options);
-        let channel = RedisChannel::new(&ChannelScope::new("t", "n"), config).await.unwrap();
-        channel.send(Message { id: "m".into(), ..Default::default() }).await.unwrap();
+        let channel = RedisChannel::new(&ChannelScope::new("t", "n"), config)
+            .await
+            .unwrap();
+        channel
+            .send(Message {
+                id: "m".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         assert_eq!(channel.receive(1).await.unwrap().len(), 1);
         // Nothing is ready: the receive blocks on the wake list until the 1s lease expires.
         let again = channel.receive(1).await.unwrap();

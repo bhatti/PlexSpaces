@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots cspActor after each message.
+// MarshalStateWASM snapshots cspActor for a checkpoint.
 func (a *cspActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":          a.ActorID,

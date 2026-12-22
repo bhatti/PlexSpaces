@@ -16,18 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Core facet abstractions
+//! The [`Facet`] trait and the value types facets exchange with [`crate::FacetContainer`].
 //!
-//! ## Purpose
-//! Defines the [`Facet`] trait that every dynamically attachable capability implements,
-//! together with the value types exchanged between facets and the [`crate::FacetContainer`]:
-//! [`InterceptResult`], [`BeforeInterceptOutcome`], [`ErrorHandling`], [`FacetError`] and
-//! [`FacetMetadata`].
-//!
-//! ## Architecture Context
-//! Facets let actors gain cross-cutting behavior (durability, timers, key-value access, ...)
-//! at runtime without inheritance. The container in `facet_container.rs` orders facets by
-//! priority and drives their lifecycle hooks and message interception.
+//! A facet adds a cross-cutting capability (durability, timers, key-value access) to an actor
+//! at runtime. The container orders facets by priority (higher runs first on the way in) and
+//! drives their lifecycle hooks and message interception. See `docs/actor-system.md`.
 
 use async_trait::async_trait;
 use plexspaces_proto::facets::v1::FacetRejectionCode;
@@ -39,19 +32,19 @@ use crate::exit_reason::ExitReason;
 /// A facet that can be dynamically attached to actors
 #[async_trait]
 pub trait Facet: Send + Sync + Any {
-    /// Unique identifier for this facet type
+    /// Registry name of this facet type (for example `"timer"`); one per actor.
     fn facet_type(&self) -> &str;
 
-    /// Get reference to self as Any (for downcasting)
+    /// For downcasting to the concrete facet.
     fn as_any(&self) -> &dyn Any;
 
-    /// Get mutable reference to self as Any (for downcasting)
+    /// Mutable form of `as_any`.
     fn as_any_mut(&mut self) -> &mut dyn Any;
 
-    /// Called when facet is attached to an actor
+    /// Called on attach; `config` includes the injected `_tenant_id` and `_namespace`.
     async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError>;
 
-    /// Called when facet is detached from an actor
+    /// Called on detach.
     async fn on_detach(&mut self, actor_id: &str) -> Result<(), FacetError>;
 
     /// Intercept a method call before it reaches the actor.
@@ -84,41 +77,30 @@ pub trait Facet: Send + Sync + Any {
         Ok(InterceptResult::Continue)
     }
 
-    /// Handle errors from the actor
+    /// Decide what to do with an actor error; default propagates it.
     async fn on_error(&self, _method: &str, _error: &str) -> Result<ErrorHandling, FacetError> {
         Ok(ErrorHandling::Propagate)
     }
 
-    /// Get current facet state (for persistence/migration)
+    /// Facet state for persistence or migration; `Null` means stateless.
     fn get_state(&self) -> Result<Value, FacetError> {
         Ok(Value::Null)
     }
 
-    /// Restore facet state
+    /// Restore state saved by `get_state`.
     fn set_state(&mut self, _state: Value) -> Result<(), FacetError> {
         Ok(())
     }
 
-    /// Get facet configuration (immutable)
+    /// Configuration given at construction.
     fn get_config(&self) -> Value;
 
-    /// Get facet priority
+    /// Execution order: higher runs first before the actor and last after it.
     fn get_priority(&self) -> i32;
 
-    /// Called when actor receives EXIT signal from linked actor
-    /// Only called if actor has trap_exit=true
-    ///
-    /// ## Purpose
-    /// Allows facets to handle EXIT signals from linked actors.
-    /// For example, TimerFacet may cancel its timers. Reminders are durable and outlive the actor, so ReminderFacet ignores EXIT.
-    ///
-    /// ## When Called
-    /// - Only if `ActorContext.trap_exit = true`
-    /// - After `Actor::handle_exit()` is called
-    /// - Before actor terminates (if ExitAction::Propagate)
-    ///
-    /// ## Default
-    /// Does nothing - most facets don't need to handle EXIT signals
+    /// Called when a linked actor's EXIT signal reaches this actor. Only runs when the actor has
+    /// `trap_exit`, after `Actor::handle_exit` and before termination if the action is `Propagate`.
+    /// `TimerFacet` cancels timers here; `ReminderFacet` ignores it because reminders outlive the actor.
     async fn on_exit(
         &mut self,
         _actor_id: &str,
@@ -128,18 +110,7 @@ pub trait Facet: Send + Sync + Any {
         Ok(())
     }
 
-    /// Called when actor receives DOWN notification from monitored actor
-    ///
-    /// ## Purpose
-    /// Allows facets to handle DOWN notifications from monitored actors.
-    /// For example, facets may update state or trigger cleanup.
-    ///
-    /// ## When Called
-    /// - After actor receives DOWN notification
-    /// - Actor continues running (DOWN is informational, not fatal)
-    ///
-    /// ## Default
-    /// Does nothing - most facets don't need to handle DOWN notifications
+    /// Called when a monitored actor goes down. Informational: the actor keeps running.
     async fn on_down(
         &mut self,
         _actor_id: &str,
@@ -149,34 +120,14 @@ pub trait Facet: Send + Sync + Any {
         Ok(())
     }
 
-    /// Called after actor.init() completes (for post-init setup)
-    ///
-    /// ## Purpose
-    /// Allows facets to perform setup that requires actor to be initialized.
-    /// For example, facets may need to access actor state after init().
-    ///
-    /// ## When Called
-    /// - After `Actor::init()` completes successfully
-    /// - Before actor enters message loop
-    ///
-    /// ## Default
-    /// Does nothing - most facets don't need post-init setup
+    /// Called once `Actor::init` succeeded, before the message loop starts. Use it for setup
+    /// that needs initialized actor state.
     async fn on_init_complete(&mut self, _actor_id: &str) -> Result<(), FacetError> {
         Ok(())
     }
 
-    /// Called before actor.terminate() (for pre-terminate cleanup)
-    ///
-    /// ## Purpose
-    /// Allows facets to perform cleanup before actor terminates.
-    /// For example, TimerFacet may cancel timers, DurabilityFacet may flush journal.
-    ///
-    /// ## When Called
-    /// - Before `Actor::terminate()` is called
-    /// - Actor is still active (can access state)
-    ///
-    /// ## Default
-    /// Does nothing - most facets clean up in on_detach()
+    /// Called before `Actor::terminate`, while actor state is still readable. Use it for flushes
+    /// (for example the durability journal); plain cleanup belongs in `on_detach`.
     async fn on_terminate_start(
         &mut self,
         _actor_id: &str,
@@ -186,11 +137,8 @@ pub trait Facet: Send + Sync + Any {
     }
 }
 
-/// Why a facet refused to let a message reach the actor's handler.
-///
-/// ## Purpose
-/// Carries a closed [`FacetRejectionCode`] and a human-readable message, so the sender of an
-/// ask can tell a refusal from a normal answer and branch on the code.
+/// Why a facet refused a message: a closed code plus text, so an asker can tell a refusal from
+/// an answer and branch on the code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FacetRejection {
     /// Machine-readable reason class.
@@ -202,7 +150,10 @@ pub struct FacetRejection {
 impl FacetRejection {
     /// A rejection with `code` and `message`.
     pub fn new(code: FacetRejectionCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
     /// The proto code of the rejection.
@@ -229,10 +180,10 @@ impl std::fmt::Display for FacetRejection {
     }
 }
 
-/// Result of intercepting a method
+/// A facet's verdict on one interception step.
 #[derive(Debug)]
 pub enum InterceptResult {
-    /// Continue to next facet or actor
+    /// Pass to the next facet, then the actor.
     Continue,
     /// Replace the arguments
     ReplaceArgs(Vec<u8>),
@@ -249,18 +200,8 @@ pub enum InterceptResult {
     Reject(FacetRejection),
 }
 
-/// Outcome of before-method interception
-///
-/// ## Purpose
-/// Clearly indicates what the caller should do after interception. The common case
-/// (`CallActor`) carries no data, so interception allocates nothing unless a facet replaced
-/// the arguments or short-circuited.
-///
-/// ## Design
-/// - `CallActor`: call the actor's handle_message with the original arguments
-/// - `CallActorWithArgs(args)`: call it with these replacement arguments (a facet returned `ReplaceArgs`)
-/// - `ShortCircuit(result)`: Don't call the actor, return this result directly
-/// - `Reject`: Don't call the actor, the facet refused the message
+/// What the caller does after `before_method` interception. `CallActor` carries no data, so the
+/// common path allocates nothing.
 #[derive(Debug, Clone)]
 pub enum BeforeInterceptOutcome {
     /// Call the actor with the unmodified arguments
@@ -278,7 +219,7 @@ pub enum BeforeInterceptOutcome {
     },
 }
 
-/// How to handle errors
+/// What to do with an actor error (`Facet::on_error`).
 #[derive(Debug)]
 pub enum ErrorHandling {
     /// Propagate the error

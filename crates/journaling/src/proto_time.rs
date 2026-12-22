@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Conversions from protobuf time types used by the timer and reminder facets.
 //!
 //! Both facets accept `google.protobuf.Duration` and `Timestamp` registrations; keeping the
@@ -65,7 +64,10 @@ mod tests {
     #[test]
     fn duration_round_trips_through_proto() {
         let original = Duration::new(7, 123);
-        assert_eq!(duration_from_proto(&Some(duration_to_proto(original))), Some(original));
+        assert_eq!(
+            duration_from_proto(&Some(duration_to_proto(original))),
+            Some(original)
+        );
         assert_eq!(duration_to_proto(Duration::MAX).seconds, i64::MAX);
     }
 
@@ -98,6 +100,9 @@ mod tests {
             seconds: -3,
             nanos: 0,
         };
-        assert_eq!(system_time_from_proto(&before_epoch), SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            system_time_from_proto(&before_epoch),
+            SystemTime::UNIX_EPOCH
+        );
     }
 }

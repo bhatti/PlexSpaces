@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 /// Two nodes (connections) sharing `prefix`, each viewing the same tenant and namespace.
 async fn two_nodes(prefix: &str) -> (Arc<dyn TupleSpaceStorage>, Arc<dyn TupleSpaceStorage>) {
-    let url = std::env::var("PLEXSPACES_TEST_REDIS_URL")
-        .expect("PLEXSPACES_TEST_REDIS_URL must be set");
+    let url =
+        std::env::var("PLEXSPACES_TEST_REDIS_URL").expect("PLEXSPACES_TEST_REDIS_URL must be set");
     let node = || async {
         RedisStorage::new(RedisConfig {
             connection_string: url.clone(),
@@ -97,9 +97,6 @@ async fn nodes_never_take_the_same_tuple() {
     all.extend(b.await.unwrap());
 
     assert_eq!(all.len(), 40);
-    let distinct: BTreeSet<_> = all
-        .iter()
-        .map(|t| format!("{:?}", t.fields()))
-        .collect();
+    let distinct: BTreeSet<_> = all.iter().map(|t| format!("{:?}", t.fields())).collect();
     assert_eq!(distinct.len(), 40, "no tuple taken twice");
 }

@@ -3,12 +3,10 @@
 
 //! The one mapping from a gRPC status code to an HTTP status.
 //!
-//! ## Purpose
 //! The node's HTTP surfaces (the actor gateway, the dashboard API, gRPC-Web rejections) all
 //! turn a failed gRPC call into an HTTP response. They share this function, so the same failure
 //! has the same HTTP status on every surface and a new surface cannot invent its own table.
 //!
-//! ## Architecture Context
 //! Lives next to the authentication middleware because an authentication or authorization
 //! refusal (`Unauthenticated`, `PermissionDenied`) is the failure every HTTP surface has to
 //! report first and consistently.

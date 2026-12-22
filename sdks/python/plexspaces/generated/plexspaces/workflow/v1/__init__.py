@@ -89,11 +89,7 @@ class StepStatus(betterproto.Enum):
 
 class WorkflowError(betterproto.Enum):
     """
-    Workflow error types
-
-     ## Purpose
-     Defines error types for workflow operations (storage, serialization, execution).
-     Used in error responses and for error handling in workflow service.
+    Error types for workflow operations (storage, serialization, execution).
     """
 
     UNSPECIFIED = 0
@@ -138,11 +134,7 @@ class WorkflowError(betterproto.Enum):
 
 @dataclass(eq=False, repr=False)
 class WorkflowDefinition(betterproto.Message):
-    """
-    Workflow definition (versioned template)
-
-     Stored in database for querying, defines workflow structure as DAG of steps.
-    """
+    """Versioned workflow template: a DAG of steps, stored for querying."""
 
     id: str = betterproto.string_field(1)
     """Unique definition ID (e.g., "credit-approval")"""
@@ -177,9 +169,7 @@ class WorkflowDefinition(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class Step(betterproto.Message):
     """
-    Workflow step definition
-
-     Defines a single step in workflow DAG with dependencies, retry, and error handling.
+    One step of the DAG, with its dependencies, retry policy and type-specific config.
     """
 
     id: str = betterproto.string_field(1)
@@ -201,7 +191,9 @@ class Step(betterproto.Message):
     """Retry configuration"""
 
     on_error: str = betterproto.string_field(7)
-    """Step ID to run on error (compensation/saga)"""
+    """
+    Step ID to run on error. Stored but not acted on: no compensation runs and a failed step fails the execution.
+    """
 
     config: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(8)
     """Type-specific configuration (any JSON value)"""
@@ -213,7 +205,6 @@ class TaskStepConfig(betterproto.Message):
     `config` of a TASK step that the actor dispatcher runs: send `method` to `actor` and use the
      reply as the step output.
 
-     ## Design
      - The message is a call (request-reply) whose payload is
        `{"action": method, "input": <step input>, "idempotency_key": "<execution>:<step>"}`, so a
        handler can drop a redelivery of the same step; the key is the same for every attempt.
@@ -234,9 +225,7 @@ class TaskStepConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class WorkflowExecution(betterproto.Message):
     """
-    Workflow execution (metadata)
-
-     Stored in database for querying. Full state is in journal.
+    One run of a workflow definition. The queryable record lives in storage (SQL or DynamoDB).
     """
 
     execution_id: str = betterproto.string_field(1)
@@ -306,9 +295,7 @@ class WorkflowExecution(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class StepExecution(betterproto.Message):
     """
-    Step execution (metadata)
-
-     Stored in database for history/monitoring. Full state in journal.
+    One attempt record of a step within an execution, kept for history and monitoring.
     """
 
     step_execution_id: str = betterproto.string_field(1)
@@ -370,7 +357,7 @@ class GetDefinitionResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ListDefinitionsRequest(betterproto.Message):
     """
-    Keyset paging (owner decision 2026-11-04, same convention as object_registry.proto):
+    Keyset paging (same convention as object_registry.proto):
      `page_size` 0 = server default, values above the server maximum are clamped, a negative
      value is rejected; `page_token` is empty for the first page and otherwise the
      `next_page_token` of the previous response. A response with an empty `next_page_token` is the

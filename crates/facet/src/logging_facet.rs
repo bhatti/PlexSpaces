@@ -16,11 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Logging facet
-//!
-//! ## Purpose
-//! Emits a debug log line before and after each intercepted method call. Logging is gated on
-//! `tracing::enabled!` so the disabled path costs nothing.
+//! Logging facet: a debug line before and after each intercepted call, gated on
+//! `tracing::enabled!` so the disabled path is free.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -118,7 +115,10 @@ mod tests {
         let mut facet = LoggingFacet::new(serde_json::json!({"level": "DEBUG"}), 10);
         facet.on_attach("a", Value::Null).await.unwrap();
 
-        let before = facet.before_method("m", b"x", &HashMap::new()).await.unwrap();
+        let before = facet
+            .before_method("m", b"x", &HashMap::new())
+            .await
+            .unwrap();
         let after = facet
             .after_method("m", b"x", b"y", &HashMap::new())
             .await

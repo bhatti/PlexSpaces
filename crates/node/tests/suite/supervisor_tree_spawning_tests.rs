@@ -26,9 +26,7 @@
 //! 5. Actor types match `ChildSpec.actor_identity.actor_type` (behavior class) in canonical `ActorId`s
 //! 6. The entire tree is spawned when an application is deployed
 
-use plexspaces_actor::{
-    ActorId, ApplicationManager, RequestContext, RequestContextExt,
-};
+use plexspaces_actor::{ActorId, ApplicationManager, RequestContext, RequestContextExt};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::application::v1::{ApplicationSpec, ApplicationType};
 use plexspaces_proto::supervision::v1::{
@@ -80,7 +78,9 @@ async fn create_test_node() -> Arc<Node> {
 /// events (see [`wait_until_registered`] for the hang guard).
 async fn wait_for_actors_activated(node: &Node, expected_actor_ids: &[ActorId]) -> bool {
     wait_until_registered(node, |registered| {
-        expected_actor_ids.iter().all(|expected| registered.contains(expected))
+        expected_actor_ids
+            .iter()
+            .all(|expected| registered.contains(expected))
     })
     .await
 }
@@ -265,10 +265,7 @@ async fn get_actor_type(node: &Node, actor_id: &plexspaces_actor::ActorId) -> Op
 /// - ActorFactory will use it to create behaviors for spawned actors
 /// - If BehaviorRegistry is not found or actor_type is unknown, spawn_actor returns an error
 /// - Tests must register behaviors before spawning actors with actor_type strings
-async fn register_mock_behavior_factory(
-    node: &Node,
-    scope: &RequestContext,
-) -> Result<(), String> {
+async fn register_mock_behavior_factory(node: &Node, scope: &RequestContext) -> Result<(), String> {
     use plexspaces_actor::ServiceLocator;
 
     let registry = node
@@ -424,8 +421,7 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
             expected_actor_id("worker-2", "test-app", node_id),
             expected_actor_id("worker-3", "test-app", node_id),
         ];
-        let actors_activated =
-            wait_for_actors_activated(&node, &expected_actors).await;
+        let actors_activated = wait_for_actors_activated(&node, &expected_actors).await;
         assert!(
             actors_activated,
             "Actors should be activated before the hang guard expires"
@@ -522,8 +518,7 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
         );
 
         // Wait for actors to be activated using lifecycle events
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 3).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
             "At least 3 actors should be activated before the hang guard expires"
@@ -804,8 +799,7 @@ async fn test_deeply_nested_supervisor_tree() {
         deploy_application_mock(&node, "test-app", app_spec)
             .await
             .expect("Deployment should succeed");
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 3).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
             "At least 3 actors should be activated before the hang guard expires"
@@ -893,8 +887,7 @@ async fn test_actors_tracked_in_application() {
         );
 
         // Wait for actors to be activated using lifecycle events
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 1).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 1).await;
         assert!(
             actors_activated,
             "At least 1 actor should be activated before the hang guard expires"
@@ -1105,8 +1098,7 @@ async fn test_multiple_sibling_supervisors() {
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
             .await
             .expect("Deployment should succeed");
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 3).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
             "At least 3 actors should be activated before the hang guard expires"
@@ -1138,8 +1130,11 @@ async fn test_multiple_sibling_supervisors() {
         // A sibling supervisor owns its children and is not itself an actor.
         for supervisor in ["supervisor-a", "supervisor-b"] {
             assert!(
-                !actor_ids
-                    .contains(&expected_actor_id(supervisor, "actors_tracked_in_-app", node_id)),
+                !actor_ids.contains(&expected_actor_id(
+                    supervisor,
+                    "actors_tracked_in_-app",
+                    node_id
+                )),
                 "Supervisor {supervisor} must not be registered as an actor"
             );
         }
@@ -1209,8 +1204,7 @@ async fn test_auto_generated_supervisor_tree() {
         );
 
         // Wait for actors to be activated using lifecycle events
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 3).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
             "At least 3 actors should be activated before the hang guard expires"
@@ -1289,8 +1283,7 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
         deploy_application_mock(&node, "shutdown-app", app_spec)
             .await
             .expect("Deployment should succeed");
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 3).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
             "At least 3 actors should be activated before the hang guard expires"
@@ -1319,7 +1312,10 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
             HANG_GUARD,
         )
         .await;
-        assert!(app_stopped, "Application should stop before the hang guard expires");
+        assert!(
+            app_stopped,
+            "Application should stop before the hang guard expires"
+        );
 
         // Verify application is stopped
         let app_manager = node.application_manager();
@@ -1542,8 +1538,7 @@ async fn test_erlang_style_supervision_structure() {
         );
 
         // Wait for actors to be activated using lifecycle events (bottom-up: workers first, then supervisors)
-        let actors_activated =
-            wait_for_min_actors_activated(&node, 3).await;
+        let actors_activated = wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
             "At least 3 actors should be activated before the hang guard expires"

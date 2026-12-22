@@ -4,7 +4,11 @@
 use super::*;
 
 fn msg(payload: &str, priority: i32) -> ProtoMessage {
-    ProtoMessage { payload: payload.as_bytes().to_vec(), priority, ..Default::default() }
+    ProtoMessage {
+        payload: payload.as_bytes().to_vec(),
+        priority,
+        ..Default::default()
+    }
 }
 
 /// A last-write-wins message for `key`.
@@ -19,7 +23,9 @@ fn keyed(payload: &str, key: &str, seq: Option<i64>) -> ProtoMessage {
 }
 
 fn drain(q: &mut OrderedQueue) -> Vec<String> {
-    std::iter::from_fn(|| q.pop()).map(|m| String::from_utf8(m.payload).unwrap()).collect()
+    std::iter::from_fn(|| q.pop())
+        .map(|m| String::from_utf8(m.payload).unwrap())
+        .collect()
 }
 
 fn filled(strategy: OrderingStrategy, payloads: &[&str]) -> OrderedQueue {
@@ -102,19 +108,31 @@ fn priority_evicts_oldest_of_the_lowest_class() {
 
 #[test]
 fn evict_on_empty_queue_is_none() {
-    for strategy in [OrderingStrategy::OrderingFifo, OrderingStrategy::OrderingPriority] {
+    for strategy in [
+        OrderingStrategy::OrderingFifo,
+        OrderingStrategy::OrderingPriority,
+    ] {
         assert!(OrderedQueue::new(strategy).evict_oldest().is_none());
     }
 }
 
 #[test]
 fn supersede_without_sequence_replaces_unconditionally() {
-    for strategy in [OrderingStrategy::OrderingFifo, OrderingStrategy::OrderingPriority] {
+    for strategy in [
+        OrderingStrategy::OrderingFifo,
+        OrderingStrategy::OrderingPriority,
+    ] {
         let mut q = OrderedQueue::new(strategy);
         q.push(keyed("old", "k", None));
         q.push(keyed("other", "other-key", None));
         let result = q.supersede("k", None);
-        assert_eq!(result, Superseded { removed: 1, incoming_is_stale: false });
+        assert_eq!(
+            result,
+            Superseded {
+                removed: 1,
+                incoming_is_stale: false
+            }
+        );
         assert_eq!(q.len(), 1);
     }
 }
@@ -124,7 +142,13 @@ fn supersede_keeps_newer_queued_message_and_flags_incoming_stale() {
     let mut q = OrderedQueue::new(OrderingStrategy::OrderingFifo);
     q.push(keyed("v10", "k", Some(10)));
     let result = q.supersede("k", Some(3));
-    assert_eq!(result, Superseded { removed: 0, incoming_is_stale: true });
+    assert_eq!(
+        result,
+        Superseded {
+            removed: 0,
+            incoming_is_stale: true
+        }
+    );
     assert_eq!(q.len(), 1);
 }
 
@@ -133,7 +157,13 @@ fn supersede_replaces_older_queued_message_when_incoming_is_newer() {
     let mut q = OrderedQueue::new(OrderingStrategy::OrderingPriority);
     q.push(keyed("v1", "k", Some(1)));
     let result = q.supersede("k", Some(5));
-    assert_eq!(result, Superseded { removed: 1, incoming_is_stale: false });
+    assert_eq!(
+        result,
+        Superseded {
+            removed: 1,
+            incoming_is_stale: false
+        }
+    );
     assert_eq!(q.len(), 0);
 }
 
@@ -142,7 +172,13 @@ fn queued_message_without_sequence_loses_to_any_sequenced_incoming() {
     let mut q = OrderedQueue::new(OrderingStrategy::OrderingFifo);
     q.push(keyed("unversioned", "k", None));
     let result = q.supersede("k", Some(0));
-    assert_eq!(result, Superseded { removed: 1, incoming_is_stale: false });
+    assert_eq!(
+        result,
+        Superseded {
+            removed: 1,
+            incoming_is_stale: false
+        }
+    );
 }
 
 const ALL_STRATEGIES: [OrderingStrategy; 4] = [
@@ -168,7 +204,11 @@ fn only_overwrite_messages_replace_each_other() {
         let mut plain = msg("plain", 25);
         plain.idempotency_key = "k".into();
         q.push(plain);
-        assert_eq!(q.supersede("k", None).removed, 0, "{strategy:?}: a keyed non-overwrite message stays");
+        assert_eq!(
+            q.supersede("k", None).removed,
+            0,
+            "{strategy:?}: a keyed non-overwrite message stays"
+        );
         assert_eq!(q.indexed_keys(), 0);
     }
 }
@@ -180,8 +220,15 @@ fn twenty_thousand_overwrites_keep_one_message_per_key_and_a_consistent_index() 
     for strategy in ALL_STRATEGIES {
         let mut q = OrderedQueue::new(strategy.clone());
         for i in 0..WRITES {
-            let result = offer_overwrite(&mut q, keyed(&format!("v{i}"), &format!("k{}", i % KEYS), None));
-            assert_eq!(result.removed, usize::from(i >= KEYS), "{strategy:?} write {i}");
+            let result = offer_overwrite(
+                &mut q,
+                keyed(&format!("v{i}"), &format!("k{}", i % KEYS), None),
+            );
+            assert_eq!(
+                result.removed,
+                usize::from(i >= KEYS),
+                "{strategy:?} write {i}"
+            );
         }
         assert_eq!((q.len(), q.indexed_keys()), (KEYS, KEYS), "{strategy:?}");
         q.assert_index_consistent();
@@ -189,7 +236,10 @@ fn twenty_thousand_overwrites_keep_one_message_per_key_and_a_consistent_index() 
         payloads.sort();
         let mut newest: Vec<String> = (WRITES - KEYS..WRITES).map(|i| format!("v{i}")).collect();
         newest.sort();
-        assert_eq!(payloads, newest, "{strategy:?}: only the latest write of each key survives");
+        assert_eq!(
+            payloads, newest,
+            "{strategy:?}: only the latest write of each key survives"
+        );
         assert_eq!(q.indexed_keys(), 0);
     }
 }
@@ -199,7 +249,10 @@ fn the_index_stays_consistent_through_mixed_pops_evictions_and_replacements() {
     for strategy in ALL_STRATEGIES {
         let mut q = OrderedQueue::new(strategy.clone());
         for round in 0..200usize {
-            offer_overwrite(&mut q, keyed(&format!("a{round}"), &format!("k{}", round % 7), None));
+            offer_overwrite(
+                &mut q,
+                keyed(&format!("a{round}"), &format!("k{}", round % 7), None),
+            );
             q.push(msg("plain", 25));
             match round % 3 {
                 0 => drop(q.pop()),
@@ -226,7 +279,10 @@ fn priority_scale_round_trips_and_is_monotonic() {
         MessagePriority::Highest,
     ];
     for pair in ladder.windows(2) {
-        let (lower, higher) = (priority_to_int(pair[0].clone()), priority_to_int(pair[1].clone()));
+        let (lower, higher) = (
+            priority_to_int(pair[0].clone()),
+            priority_to_int(pair[1].clone()),
+        );
         assert!(lower < higher, "{pair:?}");
     }
     for p in ladder {

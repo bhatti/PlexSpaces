@@ -15,7 +15,10 @@ use std::collections::HashMap;
 
 /// The decision of the first takeover of an execution.
 fn first_resume() -> ClaimDecision<'static> {
-    ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 60 }
+    ClaimDecision::Resume {
+        expected_attempts: 0,
+        retry_delay_secs: 60,
+    }
 }
 
 fn ctx(tenant: &str, ns: &str) -> RequestContext {
@@ -172,9 +175,16 @@ async fn test_update_execution_status_rejects_foreign_context() {
 
     for foreign in foreign_contexts() {
         let result = storage
-            .update_execution_status(&foreign, &exec_id, ExecutionStatus::ExecutionStatusCancelled)
+            .update_execution_status(
+                &foreign,
+                &exec_id,
+                ExecutionStatus::ExecutionStatusCancelled,
+            )
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
 
         // A version-guarded update must not reveal that the execution exists
         let result = storage
@@ -185,18 +195,27 @@ async fn test_update_execution_status_rejects_foreign_context() {
                 Some(1),
             )
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
-    assert_eq!(execution.status, ExecutionStatus::ExecutionStatusPending as i32);
+    assert_eq!(
+        execution.status,
+        ExecutionStatus::ExecutionStatusPending as i32
+    );
 
     storage
         .update_execution_status(&owner, &exec_id, ExecutionStatus::ExecutionStatusCancelled)
         .await
         .unwrap();
     let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
-    assert_eq!(execution.status, ExecutionStatus::ExecutionStatusCancelled as i32);
+    assert_eq!(
+        execution.status,
+        ExecutionStatus::ExecutionStatusCancelled as i32
+    );
 }
 
 #[tokio::test]
@@ -207,7 +226,10 @@ async fn test_update_execution_status_missing_execution_is_not_found() {
     let result = storage
         .update_execution_status(&owner, "missing", ExecutionStatus::ExecutionStatusCancelled)
         .await;
-    assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::NotFound(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -220,12 +242,18 @@ async fn test_send_signal_rejects_foreign_context() {
         let result = storage
             .send_signal(&foreign, &exec_id, "approval", json!({"approved": true}))
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     // The rejected signals were not stored
     assert_eq!(
-        storage.check_signal(&owner, &exec_id, "approval").await.unwrap(),
+        storage
+            .check_signal(&owner, &exec_id, "approval")
+            .await
+            .unwrap(),
         None
     );
 
@@ -234,7 +262,10 @@ async fn test_send_signal_rejects_foreign_context() {
         .await
         .unwrap();
     assert_eq!(
-        storage.check_signal(&owner, &exec_id, "approval").await.unwrap(),
+        storage
+            .check_signal(&owner, &exec_id, "approval")
+            .await
+            .unwrap(),
         Some(json!({"approved": true}))
     );
 }
@@ -247,7 +278,10 @@ async fn test_send_signal_missing_execution_is_not_found() {
     let result = storage
         .send_signal(&owner, "missing", "approval", json!({}))
         .await;
-    assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::NotFound(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -258,7 +292,10 @@ async fn test_get_step_execution_history_rejects_foreign_context() {
 
     for foreign in foreign_contexts() {
         let result = full_history(&storage, &foreign, &exec_id).await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     let history = full_history(&storage, &owner, &exec_id).await.unwrap();
@@ -287,7 +324,10 @@ async fn test_claim_stale_execution_rejects_foreign_context() {
         let result = storage
             .claim_stale_execution(&foreign, &exec_id, "node-2", 300, first_resume())
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
     let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
     assert_eq!(execution.node_id, "node-1");
@@ -296,7 +336,10 @@ async fn test_claim_stale_execution_rejects_foreign_context() {
     let result = storage
         .claim_stale_execution(&owner, &exec_id, "node-2", 300, first_resume())
         .await;
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{result:?}"
+    );
     let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
     assert_eq!(execution.node_id, "node-1");
 }
@@ -309,7 +352,10 @@ async fn test_update_heartbeat_rejects_foreign_context() {
 
     for foreign in foreign_contexts() {
         let result = storage.update_heartbeat(&foreign, &exec_id, "node-1").await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     storage
@@ -328,7 +374,10 @@ async fn test_update_execution_output_rejects_foreign_context() {
         let result = storage
             .update_execution_output(&foreign, &exec_id, json!({"leak": true}))
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
 
         // A version-guarded update must not reveal that the execution exists
         let result = storage
@@ -339,7 +388,10 @@ async fn test_update_execution_output_rejects_foreign_context() {
                 Some(1),
             )
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
     let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
     assert!(execution.output.is_none());
@@ -362,12 +414,18 @@ async fn test_create_step_execution_rejects_foreign_context() {
         let result = storage
             .create_step_execution(&foreign, &exec_id, "step-2", json!({}))
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
 
         let result = storage
             .create_step_execution_with_attempt(&foreign, &exec_id, "step-2", json!({}), 2)
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
     let history = full_history(&storage, &owner, &exec_id).await.unwrap();
     assert_eq!(history.len(), 1);
@@ -395,7 +453,10 @@ async fn test_get_and_complete_step_execution_reject_foreign_context() {
 
     for foreign in foreign_contexts() {
         let result = storage.get_step_execution(&foreign, &step_exec_id).await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
 
         let result = storage
             .complete_step_execution(
@@ -406,9 +467,15 @@ async fn test_get_and_complete_step_execution_reject_foreign_context() {
                 None,
             )
             .await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
-    let step = storage.get_step_execution(&owner, &step_exec_id).await.unwrap();
+    let step = storage
+        .get_step_execution(&owner, &step_exec_id)
+        .await
+        .unwrap();
     assert_eq!(step.status, StepStatus::StepStatusRunning as i32);
     assert!(step.output.is_none());
 
@@ -422,7 +489,10 @@ async fn test_get_and_complete_step_execution_reject_foreign_context() {
         )
         .await
         .unwrap();
-    let step = storage.get_step_execution(&owner, &step_exec_id).await.unwrap();
+    let step = storage
+        .get_step_execution(&owner, &step_exec_id)
+        .await
+        .unwrap();
     assert_eq!(step.status, StepStatus::StepStatusCompleted as i32);
 }
 
@@ -438,12 +508,18 @@ async fn test_check_signal_rejects_foreign_context() {
 
     for foreign in foreign_contexts() {
         let result = storage.check_signal(&foreign, &exec_id, "approval").await;
-        assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     // The foreign attempts did not consume the signal
     assert_eq!(
-        storage.check_signal(&owner, &exec_id, "approval").await.unwrap(),
+        storage
+            .check_signal(&owner, &exec_id, "approval")
+            .await
+            .unwrap(),
         Some(json!({"approved": true}))
     );
 }
@@ -455,7 +531,10 @@ async fn test_update_heartbeat_by_another_node_is_a_conflict() {
     let exec_id = seed_node_owned_execution(&storage, "node-1").await;
 
     let result = storage.update_heartbeat(&owner, &exec_id, "node-2").await;
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -463,16 +542,28 @@ async fn test_recovery_scope_requires_the_system_scope() {
     let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     seed_owned_execution(&storage).await;
 
-    for tenant_scope in [ctx("tenant-a", "ns1")].into_iter().chain(foreign_contexts()) {
+    for tenant_scope in [ctx("tenant-a", "ns1")]
+        .into_iter()
+        .chain(foreign_contexts())
+    {
         let result = RecoveryScope::from_system_context(&tenant_scope);
-        assert!(matches!(result, Err(WorkflowError::PermissionDenied)), "{result:?}");
+        assert!(
+            matches!(result, Err(WorkflowError::PermissionDenied)),
+            "{result:?}"
+        );
     }
 
     let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
     // The execution is fresh, so a scan with a long threshold finds nothing
-    let stale = all_stale(&storage, &recovery, None, 3600, vec![ExecutionStatus::ExecutionStatusPending])
-        .await
-        .unwrap();
+    let stale = all_stale(
+        &storage,
+        &recovery,
+        None,
+        3600,
+        vec![ExecutionStatus::ExecutionStatusPending],
+    )
+    .await
+    .unwrap();
     assert!(stale.is_empty());
 }
 
@@ -491,12 +582,24 @@ async fn test_unscoped_contexts_cannot_read_across_tenants() {
     ];
     for unscoped in unscoped_contexts {
         let listed = all_executions(&storage, &unscoped, pending.clone(), None).await;
-        assert!(matches!(listed, Err(WorkflowError::PermissionDenied)), "{listed:?}");
+        assert!(
+            matches!(listed, Err(WorkflowError::PermissionDenied)),
+            "{listed:?}"
+        );
         let definitions = all_definitions(&storage, &unscoped, None).await;
-        assert!(matches!(definitions, Err(WorkflowError::PermissionDenied)), "{definitions:?}");
+        assert!(
+            matches!(definitions, Err(WorkflowError::PermissionDenied)),
+            "{definitions:?}"
+        );
         let definition = storage.get_definition(&unscoped, "wf", "1.0").await;
-        assert!(matches!(definition, Err(WorkflowError::PermissionDenied)), "{definition:?}");
+        assert!(
+            matches!(definition, Err(WorkflowError::PermissionDenied)),
+            "{definition:?}"
+        );
         let execution = storage.get_execution(&unscoped, &exec_id).await;
-        assert!(matches!(execution, Err(WorkflowError::PermissionDenied)), "{execution:?}");
+        assert!(
+            matches!(execution, Err(WorkflowError::PermissionDenied)),
+            "{execution:?}"
+        );
     }
 }

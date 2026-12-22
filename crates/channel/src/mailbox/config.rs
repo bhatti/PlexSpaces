@@ -144,7 +144,11 @@ fn positive_env<T>(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<T
 where
     T: std::str::FromStr + PartialOrd + Default,
 {
-    env(name)?.trim().parse::<T>().ok().filter(|n| *n > T::default())
+    env(name)?
+        .trim()
+        .parse::<T>()
+        .ok()
+        .filter(|n| *n > T::default())
 }
 
 #[cfg(test)]
@@ -156,14 +160,22 @@ mod tests {
     }
 
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
     }
 
     #[test]
     fn defaults_resolve_to_fifo_error_in_memory_10k() {
         let s = MailboxSettings::resolve_with(&mailbox_config_default(), &no_env).unwrap();
         assert_eq!(s.ordering, OrderingStrategy::OrderingFifo);
-        assert_eq!(s.backpressure, BackpressureStrategy::BackpressureStrategyError);
+        assert_eq!(
+            s.backpressure,
+            BackpressureStrategy::BackpressureStrategyError
+        );
         assert_eq!((s.capacity, s.retry_after_ms), (10_000, 100));
         assert!(s.is_in_memory() && !s.is_durable());
         assert_eq!(s.backend_type(), "in_memory");
@@ -176,7 +188,10 @@ mod tests {
         c.backpressure_strategy = 0;
         let s = MailboxSettings::resolve_with(&c, &no_env).unwrap();
         assert_eq!(s.ordering, OrderingStrategy::OrderingFifo);
-        assert_eq!(s.backpressure, BackpressureStrategy::BackpressureStrategyError);
+        assert_eq!(
+            s.backpressure,
+            BackpressureStrategy::BackpressureStrategyError
+        );
     }
 
     #[test]
@@ -212,11 +227,26 @@ mod tests {
     #[test]
     fn retry_after_prefers_env_then_proto_then_default() {
         let mut c = mailbox_config_default();
-        assert_eq!(MailboxSettings::resolve_with(&c, &no_env).unwrap().retry_after_ms, 100);
+        assert_eq!(
+            MailboxSettings::resolve_with(&c, &no_env)
+                .unwrap()
+                .retry_after_ms,
+            100
+        );
         c.retry_after_ms = 250;
-        assert_eq!(MailboxSettings::resolve_with(&c, &no_env).unwrap().retry_after_ms, 250);
+        assert_eq!(
+            MailboxSettings::resolve_with(&c, &no_env)
+                .unwrap()
+                .retry_after_ms,
+            250
+        );
         let env = env_of(&[(ENV_RETRY_AFTER_MS, "75")]);
-        assert_eq!(MailboxSettings::resolve_with(&c, &env).unwrap().retry_after_ms, 75);
+        assert_eq!(
+            MailboxSettings::resolve_with(&c, &env)
+                .unwrap()
+                .retry_after_ms,
+            75
+        );
     }
 
     #[test]

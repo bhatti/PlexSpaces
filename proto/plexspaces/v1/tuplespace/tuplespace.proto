@@ -16,94 +16,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces TupleSpace API
+// Linda-style tuple space: actors coordinate by writing, reading and taking tuples through a
+// shared space, without knowing each other or being active at the same time. Tuples are
+// ordered field sequences matched against patterns, e.g. ("sensor", ?, ?) matches any sensor
+// tuple.
 //
-// ## Purpose
-// Implements Linda-style tuple space coordination for decoupled actor communication.
-// TupleSpaces provide spatial and temporal decoupling - actors communicate through
-// shared tuple space without knowing about each other or being active simultaneously.
-//
-// ## Architecture Context
-// This proto file implements **Pillar 1 (TupleSpace - Linda Model)** of PlexSpaces.
-// It provides the foundational coordination mechanism that enables:
-// - Decoupled actor communication (write/read/take tuples)
-// - Pattern matching for tuple retrieval
-// - Blocking/non-blocking operations
-// - Spatial queries for geo-distributed systems
-// - Event subscriptions for reactive patterns
-// - Transactional operations for consistency
-//
-// ### Integration with Other Pillars
-// - **Pillar 2 (Erlang/OTP)**: Actors use TupleSpace for coordination without tight coupling
-// - **Pillar 3 (Durability)**: Tuple operations are journaled for replay after failures
-// - **Pillar 4 (WASM)**: WASM actors can access TupleSpace through host bindings
-// - **Pillar 5 (Firecracker)**: TupleSpaces can span multiple VMs for isolation
-//
-// ## Component Interactions
-// - **Used by**: Actors for coordination, workflows for state sharing, mobile agents for handoff
-// - **Depends on**: common.proto (Metadata, QoSLevel), google.protobuf types
-// - **Provides**: Universal coordination primitive for all PlexSpaces components
-//
-// ## Design Decisions
-// - **Why tuple-based instead of key-value**:
-//   - Pattern matching enables flexible queries (e.g., ("sensor", ?, ?) matches any sensor data)
-//   - Order matters: tuples are sequences, not unordered sets
-//   - Linda model is proven for distributed coordination (30+ years of research)
-//   - Supports both data exchange and synchronization (barriers, semaphores)
-//
-// - **Why support both blocking and non-blocking**:
-//   - Blocking: Simplifies coordination (wait for tuple to appear)
-//   - Non-blocking: Enables polling patterns, avoids deadlocks
-//   - Timeout-based blocking: Best of both (wait with deadline)
-//
-// - **Why spatial coordinates (SpatialLocation)**:
-//   - Geo-distributed systems need location-aware tuple placement
-//   - Mobile agents need to find tuples "nearby" for efficiency
-//   - Enables range queries (find all tuples in region)
-//
-// - **Why transactions**:
-//   - Atomic multi-tuple operations (read tuple X, write tuple Y atomically)
-//   - Isolation levels for consistency vs performance tradeoff
-//   - 2PC for distributed coordination across nodes
-//
-// - **Why subscriptions instead of polling**:
-//   - Push model more efficient than continuous polling
-//   - Reactive patterns (event-driven architectures)
-//   - QoS levels ensure delivery guarantees
-//
-// ## TupleSpace as Universal Coordination
-// TupleSpaces aren't just for messaging - they enable multiple patterns:
-//
-// ### 1. Configuration Management (Orbit-inspired)
-// ```protobuf
-// Write: ("config", "timeout", "30s")
-// Read:  ("config", "timeout", ?)  // Returns "30s"
-// Watch: Subscribe to ("config", ?, ?) for live updates
-// ```
-//
-// ### 2. Service Discovery
-// ```protobuf
-// Write: ("service", "payment-api", "http://node-3:8080")
-// Read:  ("service", "payment-api", ?)  // Find endpoint
-// ```
-//
-// ### 3. Distributed Barriers (N actors wait for each other)
-// ```protobuf
-// Each actor: Write("barrier", "checkpoint-1", actor_id)
-// Coordinator: Count("barrier", "checkpoint-1", ?) == N  // All arrived
-// ```
-//
-// ### 4. Work Queues
-// ```protobuf
-// Producer: Write("job", task_data, "pending")
-// Worker:   Take("job", ?, "pending")  // Claim and remove
-// ```
-//
-// ### 5. Pub/Sub
-// ```protobuf
-// Publisher: Write("event", "user-login", event_data)
-// Subscriber: Subscribe to ("event", "user-login", ?)
-// ```
+// Design notes:
+// - Read and take can block with a timeout (wait for a tuple, or give up) or not (polling).
+// - `SpatialLocation` supports location-aware placement and region queries.
+// - Transactions group several tuple operations atomically, with a chosen isolation level.
+// - Subscriptions push matching tuple events instead of making clients poll.
+// - There is no barrier RPC; use BarrierShardGroup (actor_runtime.proto) for barriers.
+// - All operations are scoped to the caller's tenant and namespace.
+// Typical uses: configuration (`("config", key, ?)` plus a subscription), service discovery,
+// work queues (producers write, workers take) and pub/sub.
 
 syntax = "proto3";
 
@@ -153,17 +79,8 @@ message TupleField {
   }
 }
 
-// Pattern field for tuple matching
-//
-// ## Purpose
-// Enables flexible pattern matching beyond exact value comparison.
-// Supports wildcards, type constraints, and range queries.
-//
-// ## Design Decisions
-// - **Wildcard**: Match any value (Linda "?" operator)
-// - **Type**: Match by type (e.g., any string) without knowing value
-// - **Exact**: Match specific value
-// - **Range**: Future support for numeric ranges
+// One field of a pattern: a wildcard (matches anything, Linda's "?"), a type constraint
+// (any string) or an exact value. Numeric ranges are not supported yet.
 message PatternField {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -190,16 +107,8 @@ enum FieldType {
   FIELD_TYPE_NULL = 6;
 }
 
-// Lease for automatic tuple expiry
-//
-// ## Purpose
-// Manages tuple lifetime with TTL and renewal capabilities.
-// Prevents tuple accumulation and enables resource cleanup.
-//
-// ## Design Decisions
-// - **Renewable**: Allows lease extension without tuple recreation
-// - **Owner**: Identifies lease holder for access control
-// - **TTL**: Time-to-live for automatic expiry
+// Tuple lifetime: expires after `ttl` unless renewed (when renewable); `owner` identifies the
+// holder. Stops tuples accumulating forever.
 message Lease {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -466,35 +375,7 @@ message ExistsResponse {
   bool exists = 2;
 }
 
-// Barrier synchronization request
-//
-// ## Purpose
-// Enables distributed barrier synchronization for multi-actor coordination.
-// A barrier blocks until N actors have reached the same checkpoint.
-//
-// ## Use Case: Byzantine Generals
-// ```protobuf
-// // General 1 writes barrier tuple
-// Write("barrier", "vote-complete", "general-1")
-//
-// // Coordinator waits for all 4 generals
-// Barrier(barrier_name="vote-complete", expected_count=4, timeout=30s)
-// // Returns when all 4 have arrived or timeout
-// ```
-//
-// ## Design Notes
-// - Blocking operation: waits until expected_count actors arrive
-// - Timeout prevents indefinite waiting if some actors fail
-// - Uses tuple pattern ("barrier", barrier_name, actor_id) internally
-// - Distributed: works across nodes via shared backend (Redis/PostgreSQL)
-// NOTE: Barrier synchronization is now handled via TupleSpace primitives (write + count + watch)
-// instead of a dedicated gRPC RPC. See docs/BARRIER_REFACTORING_PLAN.md for rationale.
-//
-// Example barrier pattern using primitives:
-//   1. Write arrival tuple: space.write(("barrier", name, actor_id))
-//   2. Watch for changes: let watcher = space.watch(("barrier", name, _))
-//   3. Count arrivals: let count = space.count(("barrier", name, _))
-//   4. Wait until count >= expected or timeout
+// No barrier RPC exists here; barriers are provided by BarrierShardGroup (actor_runtime.proto).
 
 message SubscribeRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
@@ -628,30 +509,11 @@ message RenewLeaseResponse {
   google.protobuf.Timestamp new_expires_at = 3;
 }
 
-// Response message for GetStats RPC
-//
-// ## Purpose
-// Returns TupleSpace storage statistics for monitoring and performance analysis.
-//
-// ## Why This Exists
-// - Enables monitoring dashboards to track TupleSpace health
-// - Provides metrics for auto-scaling decisions
-// - Helps identify performance bottlenecks
-//
-// ## Design Notes
-// - Uses StorageStats from tuplespace_storage.proto
-// - All storage backends (Memory, Redis, PostgreSQL, SQLite) populate these stats
+// TupleSpace storage statistics for dashboards and capacity planning. All storage backends
+// (memory, Redis, PostgreSQL, SQLite) populate them.
 message GetStatsResponse {
-  // Storage statistics (from tuplespace_storage.proto)
-  //
-  // Includes:
-  // - tuple_count: Number of tuples currently stored
-  // - memory_bytes: Memory usage (approximate for distributed backends)
-  // - total_operations: Total operations since start
-  // - read_operations: Count of read operations
-  // - write_operations: Count of write operations
-  // - take_operations: Count of take operations
-  // - avg_latency_ms: Average operation latency in milliseconds
+  // Storage statistics (see StorageStats in tuplespace_storage.proto): tuple count, memory use
+  // (approximate for distributed backends), operation counts and average latency in ms.
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   plexspaces.tuplespace.v1.StorageStats stats = 2;
 }
@@ -725,8 +587,7 @@ service TupleSpaceService {
     };
   }
 
-  // NOTE: Barrier() RPC removed - use TupleSpace primitives instead (write + count + watch)
-  // See docs/BARRIER_REFACTORING_PLAN.md for migration guide and pattern examples.
+  // There is no Barrier RPC; build barriers from TupleSpace primitives (write + count + watch).
 
   // Subscribe to tuple events
   rpc Subscribe(SubscribeRequest) returns (SubscribeResponse) {
@@ -813,41 +674,7 @@ service TupleSpaceService {
     };
   }
 
-  // Get storage statistics
-  //
-  // ## Purpose
-  // Retrieve performance and usage statistics from the TupleSpace storage backend.
-  //
-  // ## Why This Exists
-  // - **Monitoring**: Track tuple count, memory usage, operation counts
-  // - **Performance**: Measure average latency for optimization
-  // - **Capacity Planning**: Know when to scale storage
-  // - **Debugging**: Identify performance bottlenecks
-  //
-  // ## How It's Used
-  // - Called by monitoring dashboards (Prometheus, Grafana)
-  // - Used by auto-scaling logic to determine when to add nodes
-  // - Debugging tool for investigating slow TupleSpace operations
-  //
-  // ## Design Notes
-  // - Returns StorageStats message (defined in tuplespace_storage.proto)
-  // - Statistics include: tuple_count, memory_bytes, operation counts, avg_latency_ms
-  // - All storage backends (Memory, Redis, PostgreSQL, SQLite) implement this
-  //
-  // ## Examples
-  // ```
-  // GetStatsRequest {} -> GetStatsResponse {
-  //   stats: {
-  //     tuple_count: 10000,
-  //     memory_bytes: 5242880,
-  //     total_operations: 50000,
-  //     read_operations: 30000,
-  //     write_operations: 15000,
-  //     take_operations: 5000,
-  //     avg_latency_ms: 2.5
-  //   }
-  // }
-  // ```
+  // Get storage statistics for monitoring and capacity planning.
   rpc GetStats(plexspaces.common.v1.Empty) returns (GetStatsResponse) {
     option (google.api.http) = {get: "/api/v1/tuplespace/stats"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {

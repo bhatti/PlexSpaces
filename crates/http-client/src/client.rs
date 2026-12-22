@@ -694,7 +694,9 @@ fn validate_path_and_query(path_and_query: &str) -> Result<(), String> {
         .iter()
         .any(|escape| lowered.contains(escape))
     {
-        return Err("path_and_query contains an encoded '.', '/', '\\' or '%' in the path".to_string());
+        return Err(
+            "path_and_query contains an encoded '.', '/', '\\' or '%' in the path".to_string(),
+        );
     }
     if path.contains(';') {
         return Err("path_and_query contains a ';' path parameter".to_string());
@@ -829,7 +831,11 @@ mod tests {
             ("/a\\..\\admin", dotdot),
             ("/a/%2e%2e", encoded),
         ] {
-            assert_eq!(validate_path_and_query(bad).unwrap_err(), reason, "{bad} climbs out");
+            assert_eq!(
+                validate_path_and_query(bad).unwrap_err(),
+                reason,
+                "{bad} climbs out"
+            );
         }
     }
 
@@ -846,14 +852,21 @@ mod tests {
             ("/a/..;/admin", parameter),
             ("/a;jsessionid=1/b", parameter),
         ] {
-            assert_eq!(validate_path_and_query(bad).unwrap_err(), reason, "{bad} must be refused");
+            assert_eq!(
+                validate_path_and_query(bad).unwrap_err(),
+                reason,
+                "{bad} must be refused"
+            );
         }
     }
 
     #[test]
     fn path_and_query_rejects_control_characters_and_oversize() {
         let control = "path_and_query contains a control character";
-        assert_eq!(validate_path_and_query("/a\r\nX-Injected: 1").unwrap_err(), control);
+        assert_eq!(
+            validate_path_and_query("/a\r\nX-Injected: 1").unwrap_err(),
+            control
+        );
         assert_eq!(validate_path_and_query("/a\0b").unwrap_err(), control);
         let long = format!("/{}", "a".repeat(MAX_PATH_AND_QUERY_BYTES));
         assert_eq!(
@@ -881,7 +894,10 @@ mod tests {
         let long = format!("/{}", "a".repeat(500));
         assert_eq!(loggable_path(&long).chars().count(), MAX_LOGGED_PATH_CHARS);
         let multibyte = "é".repeat(500);
-        assert_eq!(loggable_path(&multibyte).chars().count(), MAX_LOGGED_PATH_CHARS);
+        assert_eq!(
+            loggable_path(&multibyte).chars().count(),
+            MAX_LOGGED_PATH_CHARS
+        );
     }
 
     fn header(key: &str, value: &str) -> HttpHeader {
@@ -915,7 +931,10 @@ mod tests {
 
     #[test]
     fn guest_headers_cannot_override_link_or_host_controlled_headers() {
-        let link = link_headers(&[("Authorization", "Bearer link-token"), ("X-Api-Key", "link-key")]);
+        let link = link_headers(&[
+            ("Authorization", "Bearer link-token"),
+            ("X-Api-Key", "link-key"),
+        ]);
         let guest = request_with(vec![
             header("authorization", "Bearer stolen"),
             header("X-API-KEY", "guest-key"),
@@ -932,7 +951,13 @@ mod tests {
         assert_eq!(m.get("authorization").unwrap(), "Bearer link-token");
         assert_eq!(m.get("x-api-key").unwrap(), "link-key");
         assert_eq!(m.get("x-request-tag").unwrap(), "kept");
-        for denied in ["host", "connection", "transfer-encoding", "content-length", "x-forwarded-for"] {
+        for denied in [
+            "host",
+            "connection",
+            "transfer-encoding",
+            "content-length",
+            "x-forwarded-for",
+        ] {
             assert!(m.get(denied).is_none(), "{denied} must not reach the peer");
         }
     }
@@ -991,7 +1016,9 @@ mod tests {
         }
     }
 
-    fn build_with(link: ServiceLinkConfig) -> Result<ResilientOutboundHttpClient, OutboundHttpConfigError> {
+    fn build_with(
+        link: ServiceLinkConfig,
+    ) -> Result<ResilientOutboundHttpClient, OutboundHttpConfigError> {
         let mut rt = RuntimeConfig::default();
         rt.service_links.push(link);
         ResilientOutboundHttpClient::from_runtime_config(&rt)
@@ -1057,7 +1084,10 @@ mod tests {
         let resolved = client.links.get("billing").expect("link kept");
 
         let missing = resolved.missing_credential.as_deref().expect("recorded");
-        assert!(missing.contains(KEY_VAR) && !missing.contains("token-value"), "{missing}");
+        assert!(
+            missing.contains(KEY_VAR) && !missing.contains("token-value"),
+            "{missing}"
+        );
         std::env::remove_var(TOKEN_VAR);
     }
 
@@ -1078,7 +1108,10 @@ mod tests {
         let base = reqwest::Url::parse("https://api.example.com/v1").unwrap();
         let parse = |s: &str| reqwest::Url::parse(s).unwrap();
         assert!(same_origin(&parse("https://api.example.com/other"), &base));
-        assert!(same_origin(&parse("https://api.example.com:443/other"), &base));
+        assert!(same_origin(
+            &parse("https://api.example.com:443/other"),
+            &base
+        ));
         assert!(!same_origin(&parse("http://api.example.com/other"), &base));
         assert!(!same_origin(&parse("https://evil.example.com/"), &base));
         assert!(!same_origin(&parse("https://api.example.com:8443/"), &base));
@@ -1088,14 +1121,32 @@ mod tests {
     fn redirects_must_stay_below_the_links_base_path() {
         let base = reqwest::Url::parse("https://api.example.com/v1/").unwrap();
         let parse = |s: &str| reqwest::Url::parse(s).unwrap();
-        assert!(within_link_scope(&parse("https://api.example.com/v1"), &base));
-        assert!(within_link_scope(&parse("https://api.example.com/v1/items?x=1"), &base));
-        assert!(!within_link_scope(&parse("https://api.example.com/v10/items"), &base));
-        assert!(!within_link_scope(&parse("https://api.example.com/admin"), &base));
-        assert!(!within_link_scope(&parse("https://evil.example.com/v1/items"), &base));
+        assert!(within_link_scope(
+            &parse("https://api.example.com/v1"),
+            &base
+        ));
+        assert!(within_link_scope(
+            &parse("https://api.example.com/v1/items?x=1"),
+            &base
+        ));
+        assert!(!within_link_scope(
+            &parse("https://api.example.com/v10/items"),
+            &base
+        ));
+        assert!(!within_link_scope(
+            &parse("https://api.example.com/admin"),
+            &base
+        ));
+        assert!(!within_link_scope(
+            &parse("https://evil.example.com/v1/items"),
+            &base
+        ));
 
         let root = reqwest::Url::parse("https://api.example.com").unwrap();
-        assert!(within_link_scope(&parse("https://api.example.com/anything"), &root));
+        assert!(within_link_scope(
+            &parse("https://api.example.com/anything"),
+            &root
+        ));
     }
 
     #[test]
@@ -1123,7 +1174,10 @@ mod tests {
             failure_strategy: FailureStrategy::FailureStrategyConsecutive as i32,
             failure_threshold: 1,
             success_threshold: 1,
-            timeout: Some(prost_types::Duration { seconds: 0, nanos: 0 }),
+            timeout: Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            }),
             max_half_open_requests: 2,
             ..Default::default()
         }))
@@ -1134,11 +1188,16 @@ mod tests {
         let breaker = instantly_recovering_breaker();
         breaker.record_failure().await;
         // Entering half-open does not use a slot; the next two admissions do.
-        let first = BreakerPermit::acquire(&breaker).await.expect("moves to half-open");
+        let first = BreakerPermit::acquire(&breaker)
+            .await
+            .expect("moves to half-open");
         drop(first);
         let second = BreakerPermit::acquire(&breaker).await.expect("slot 1");
         let third = BreakerPermit::acquire(&breaker).await.expect("slot 2");
-        assert!(BreakerPermit::acquire(&breaker).await.is_none(), "slots exhausted");
+        assert!(
+            BreakerPermit::acquire(&breaker).await.is_none(),
+            "slots exhausted"
+        );
 
         // Dropping unsettled permits (cancelled calls) frees their slots again.
         drop(second);

@@ -29,7 +29,7 @@ Sources (syslog, app_json, security, infra)
 ## PlexSpaces Primitives Used
 
 - **Shard Groups** — partition workers for parallel pipeline processing
-- **Scatter/Gather** — distribute event batches, collect results
+- **Scatter/Gather** — broadcast a small batch query (`event_count`, `seed`) to every shard and collect results. Each worker generates its own share of the events: `scatterGather` sends the same query to all shards and does not split a payload, so sending the events would give every shard the whole batch
 - **Facets** — virtual_actor (100)
 - **GenServer** — request-reply for all actors
 - **Application Metrics** — compute vs coordination tracking
@@ -37,10 +37,10 @@ Sources (syslog, app_json, security, infra)
 ## Benchmarks
 
 ### Strong Scaling
-Fixed 10K events, vary worker count [2, 4, 8, 16]. Measures speedup and parallel efficiency.
+Fixed 10K events (split evenly across workers, rounded down; the reply's `event_count` is the number processed), vary worker count [2, 4, 8, 16]. Measures speedup and parallel efficiency. Wall time is the slowest shard's compute per batch plus coordination.
 
 ### Weak Scaling
-5K events per shard, grow total with shard count. Efficiency should stay ~100%.
+5K events per shard, grow total with shard count. Efficiency is baseline wall time divided by wall time (ideal weak scaling keeps wall time constant), so it should stay near 100%; on one machine coordination cost grows with shards.
 
 ### Pipeline Depth
 Vary function chain length [1..5] with fixed workers. Measures throughput impact.

@@ -34,8 +34,8 @@
 //! columns of every key and index are `(tenant_id, namespace, actor_id)`.
 
 use super::support::{
-    collect_stats, db_err, encode_err, retrying, AppendError, ReminderDialect, SqlReminders, StatsDialect,
-    ACTOR_TABLES,
+    collect_stats, db_err, encode_err, retrying, AppendError, ReminderDialect, SqlReminders,
+    StatsDialect, ACTOR_TABLES,
 };
 use crate::storage::support::{
     actor_history, entry_type_name, proto_timestamp_to_unix_ms, sequence_bounds,
@@ -47,7 +47,10 @@ use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
 use plexspaces_proto::prost_types::Timestamp;
-use plexspaces_service_traits::{JournalError, JournalResult, CheckpointStore, EventStore, JournalEntryStore, ReminderStore, ScopedPurge};
+use plexspaces_service_traits::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalError, JournalResult, ReminderStore,
+    ScopedPurge,
+};
 use prost::Message;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{Executor, Pool, Postgres, Row};
@@ -69,7 +72,10 @@ const STATS_DIALECT: StatsDialect = StatsDialect {
     params: ["$1", "$2", "$3"],
 };
 
-const REMINDER_DIALECT: ReminderDialect = ReminderDialect { placeholder: '$', active: "TRUE" };
+const REMINDER_DIALECT: ReminderDialect = ReminderDialect {
+    placeholder: '$',
+    active: "TRUE",
+};
 
 const EVENT_COLUMNS: &str =
     "id, actor_id, sequence, event_type, event_data, timestamp, caused_by, metadata";
@@ -91,20 +97,13 @@ const INSERT_EVENT_SQL: &str = "INSERT INTO actor_events \
     $6::text, $7::bytea, to_timestamp($8::double precision / 1000), $9::text, $10::jsonb \
     FROM actor_events WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $4 RETURNING sequence";
 
-/// PostgreSQL-based journal storage.
-///
-/// ## Purpose
-/// Persistent journal storage using PostgreSQL, ideal for:
-/// - Multi-node production deployments
-/// - High-volume write workloads
-/// - ACID transactions with strong consistency
+/// PostgreSQL journal storage for multi-node production use.
 ///
 /// ## Example
 /// ```rust,no_run
 /// use plexspaces_journaling::{JournalStorage, sql::PostgresJournalStorage};
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// // Production database, 10 pooled connections
 /// let storage = PostgresJournalStorage::new("postgresql://user:pass@localhost/plexspaces", 10).await?;
 /// # Ok(())
 /// # }
@@ -144,22 +143,9 @@ fn row_to_event(row: &PgRow) -> JournalResult<ActorEvent> {
 }
 
 impl PostgresJournalStorage {
-    /// Create a new PostgreSQL journal storage.
+    /// Connects with a pool of `max_connections` (0 selects the default of 10).
     ///
-    /// The schema is created by `db/migrations/postgres` and must already exist.
-    ///
-    /// ## Arguments
-    /// - `connection_string`: PostgreSQL connection string (e.g., "postgresql://user:pass@localhost/db")
-    /// - `max_connections`: pool size; 0 selects the default of 10
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_journaling::sql::PostgresJournalStorage;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let storage = PostgresJournalStorage::new("postgresql://localhost/plexspaces", 10).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// The schema from `db/migrations/postgres` must already exist; this does not create it.
     pub async fn new(connection_string: &str, max_connections: u32) -> JournalResult<Self> {
         // The parse error is not forwarded: it can echo the connection string, credentials included.
         let options = PgConnectOptions::from_str(connection_string).map_err(|_| {
@@ -180,7 +166,10 @@ impl PostgresJournalStorage {
             .await
             .map_err(db_err)?;
         tracing::info!(%host, %database, max_connections, "Journal storage initialized");
-        Ok(Self { reminders: SqlReminders::new(pool.clone(), REMINDER_DIALECT), pool })
+        Ok(Self {
+            reminders: SqlReminders::new(pool.clone(), REMINDER_DIALECT),
+            pool,
+        })
     }
 
     /// Insert `entry`, returning the stored sequence.
@@ -198,7 +187,9 @@ impl PostgresJournalStorage {
             .bind(&entry.id)
             .bind(&entry.actor_id)
             .bind(entry.sequence as i64)
-            .bind(proto_timestamp_to_unix_ms(&entry.timestamp).map_err(AppendError::encoding)? as f64)
+            .bind(
+                proto_timestamp_to_unix_ms(&entry.timestamp).map_err(AppendError::encoding)? as f64,
+            )
             .bind(&entry.correlation_id)
             .bind(entry_type_name(entry))
             .bind(entry.encode_to_vec())
@@ -227,7 +218,9 @@ impl PostgresJournalStorage {
             .bind(event.sequence as i64)
             .bind(&event.event_type)
             .bind(&event.event_data)
-            .bind(proto_timestamp_to_unix_ms(&event.timestamp).map_err(AppendError::encoding)? as f64)
+            .bind(
+                proto_timestamp_to_unix_ms(&event.timestamp).map_err(AppendError::encoding)? as f64,
+            )
             .bind(&event.caused_by)
             .bind(metadata)
             .fetch_one(executor)
@@ -266,7 +259,11 @@ impl PostgresJournalStorage {
         Ok(sequences)
     }
 
-    async fn history_bounds(&self, scope: Scope<'_>, actor_id: &str) -> JournalResult<HistoryBounds> {
+    async fn history_bounds(
+        &self,
+        scope: Scope<'_>,
+        actor_id: &str,
+    ) -> JournalResult<HistoryBounds> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT MAX(sequence) as max_seq, MIN({TIMESTAMP_MS}) as min_ts, MAX({TIMESTAMP_MS}) as max_ts \
              FROM actor_events WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3"
@@ -283,7 +280,6 @@ impl PostgresJournalStorage {
             row.try_get("max_ts").map_err(db_err)?,
         ))
     }
-
 }
 
 #[async_trait]
@@ -402,7 +398,9 @@ impl CheckpointStore for PostgresJournalStorage {
             state_data: row.try_get("state_data").map_err(db_err)?,
             compression: row.try_get("compression").map_err(db_err)?,
             metadata: parse_metadata(row.try_get("metadata").map_err(db_err)?)?,
-            state_schema_version: row.try_get::<i32, _>("state_schema_version").map_err(db_err)? as u32,
+            state_schema_version: row
+                .try_get::<i32, _>("state_schema_version")
+                .map_err(db_err)? as u32,
         })
     }
 
@@ -503,7 +501,11 @@ impl ScopedPurge for PostgresJournalStorage {
 
 #[async_trait]
 impl EventStore for PostgresJournalStorage {
-    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+    async fn last_event_sequence(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         let last: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence), 0)::BIGINT FROM actor_events \
@@ -603,7 +605,10 @@ impl EventStore for PostgresJournalStorage {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        let events = rows.iter().map(row_to_event).collect::<JournalResult<Vec<_>>>()?;
+        let events = rows
+            .iter()
+            .map(row_to_event)
+            .collect::<JournalResult<Vec<_>>>()?;
         Ok(window.finish(events))
     }
 
@@ -647,7 +652,9 @@ impl ReminderStore for PostgresJournalStorage {
         actor_id: &str,
         reminder_name: &str,
     ) -> JournalResult<()> {
-        self.reminders.unregister(ctx, actor_id, reminder_name).await
+        self.reminders
+            .unregister(ctx, actor_id, reminder_name)
+            .await
     }
 
     async fn unregister_reminder_if_matches(
@@ -687,7 +694,13 @@ impl ReminderStore for PostgresJournalStorage {
         new_next_fire_ms: u64,
     ) -> JournalResult<bool> {
         self.reminders
-            .claim(ctx, actor_id, reminder_name, expected_next_fire_ms, new_next_fire_ms)
+            .claim(
+                ctx,
+                actor_id,
+                reminder_name,
+                expected_next_fire_ms,
+                new_next_fire_ms,
+            )
             .await
     }
 

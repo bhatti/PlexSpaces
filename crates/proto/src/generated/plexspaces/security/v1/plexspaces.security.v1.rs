@@ -18,17 +18,9 @@ pub struct ServiceIdentity {
     #[prost(string, repeated, tag="5")]
     pub allowed_services: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// mTLS configuration
-///
-/// ## Purpose
-/// Configuration for mutual TLS authentication between nodes.
-/// Supports both configured certificates and auto-generation for local development.
-///
-/// ## Security Best Practices
-/// - Certificates should be stored as file paths (not inline in config)
-/// - Private keys should never be in config files (use env vars or key management)
-/// - Auto-generation only for local development/testing
-/// - Production should use proper certificate management (e.g., cert-manager, Vault)
+/// Mutual TLS between nodes. Give certificates as file paths, never inline; keep private keys out of config
+/// files (env vars or a secret store). Auto-generation is for local development only; in production use
+/// cert-manager, Vault or similar.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MtlsConfig {
     /// Enable mTLS (default: true for production, false for local dev)
@@ -128,23 +120,10 @@ pub struct JwtClaims {
     #[serde(default)]
     pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// JWT configuration for public APIs
-///
-/// ## Purpose
-/// Configuration for JWT authentication for user-facing APIs.
-/// Tokens are signed and verified with an ES256 (ECDSA P-256) key; HS256 shared
-/// secrets are not supported.
-///
-/// ## Security Best Practices
-/// - Prefer a key file (`private_key_file`) or the PLEXSPACES_JWT_PRIVATE_KEY(_FILE) environment
-///    variables. An inline PEM (`private_key_pem`) is a supported field; keep a config that
-///    contains one out of version control.
-/// - Extract tenant_id from JWT claims for multi-tenant isolation
-/// - This message has no TTL fields: token lifetimes are chosen by whoever issues the token.
-///
-/// ## Wire contract
-/// The message carries no `reserved` entries (pre-release rule: no backward compatibility in
-/// protos), so serialized `JwtConfig` data and the SDK wire codecs follow this file.
+/// JWT authentication for user-facing APIs. Tokens are signed and verified with an ES256 (ECDSA P-256)
+/// key; HS256 shared secrets are not supported. Prefer `private_key_file` or the
+/// PLEXSPACES_JWT_PRIVATE_KEY(_FILE) environment variables; keep a config holding an inline PEM out of
+/// version control. There are no TTL fields: whoever issues a token chooses its lifetime.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct JwtConfig {
     /// Enable JWT authentication (default: true). Only selects whether startup validation
@@ -241,24 +220,19 @@ pub struct NamespaceList {
 }
 /// Audit log entry.
 ///
-/// PLANNED, NOT SERVED (decision 2026-11-02): no RPC serves this message and nothing writes it.
-/// AuditLogEntry, GetAuditLogsRequest and GetAuditLogsResponse are the draft contract for a
-/// future audit log, kept because the feature is wanted but not yet designed. The real design
-/// (PROJECT_TRACKER.md TODO "Design a real audit log") must be append-only, per-tenant,
-/// record who / what / when / outcome, have a retention policy and a tenant-scoped query API;
-/// the fields below (service_id, ip_address, user_agent, ...) may change when it is designed.
-/// The earlier AuthenticateService* / AuthenticateApi* drafts were deleted: tokens are signed
-/// JWTs validated by the tower layer, so no authentication RPC exists or is planned.
+/// DRAFT, NOT SERVED: no RPC serves AuditLogEntry, GetAuditLogsRequest or GetAuditLogsResponse and nothing
+/// writes them. They are kept as the starting contract for a future audit log, which must be append-only,
+/// per-tenant and queryable by tenant, record who/what/when/outcome and have a retention policy,
+/// so these fields may change. There is no authentication RPC:
+/// tokens are signed JWTs validated by the tower layer.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AuditLogEntry {
     #[prost(string, tag="1")]
     pub id: ::prost::alloc::string::String,
     #[prost(message, optional, tag="2")]
     pub timestamp: ::core::option::Option<::prost_types::Timestamp>,
-    /// Changed from user_id to service_id
     #[prost(string, tag="3")]
     pub service_id: ::prost::alloc::string::String,
-    /// Changed from username to service_name
     #[prost(string, tag="4")]
     pub service_name: ::prost::alloc::string::String,
     #[prost(string, tag="5")]
@@ -285,7 +259,6 @@ pub struct GetAuditLogsRequest {
     pub start_time: ::core::option::Option<::prost_types::Timestamp>,
     #[prost(message, optional, tag="3")]
     pub end_time: ::core::option::Option<::prost_types::Timestamp>,
-    /// Changed from user_id to service_id
     #[prost(string, tag="4")]
     pub service_id: ::prost::alloc::string::String,
     #[prost(string, tag="5")]

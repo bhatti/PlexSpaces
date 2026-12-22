@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AgentRegistryActor after each message.
+// MarshalStateWASM snapshots AgentRegistryActor for a checkpoint.
 func (a *AgentRegistryActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"registered_at": uint64(a.RegisteredAt),
@@ -26,7 +26,7 @@ func (a *AgentRegistryActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots AgentStateFSM after each message.
+// MarshalStateWASM snapshots AgentStateFSM for a checkpoint.
 func (a *AgentStateFSM) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"fsm_state": a.FSMState,
@@ -47,7 +47,7 @@ func (a *AgentStateFSM) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots AnalysisAgent after each message.
+// MarshalStateWASM snapshots AnalysisAgent for a checkpoint.
 func (a *AnalysisAgent) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"analyses_run": int64(a.AnalysesRun),
@@ -66,7 +66,7 @@ func (a *AnalysisAgent) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots OrchestratorAgent after each message.
+// MarshalStateWASM snapshots OrchestratorAgent for a checkpoint.
 func (a *OrchestratorAgent) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"status":          a.Status,
@@ -89,7 +89,7 @@ func (a *OrchestratorAgent) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ResearchAgent after each message.
+// MarshalStateWASM snapshots ResearchAgent for a checkpoint.
 func (a *ResearchAgent) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"tasks_completed": int64(a.TasksCompleted),
@@ -108,7 +108,7 @@ func (a *ResearchAgent) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots TaskEventActor after each message.
+// MarshalStateWASM snapshots TaskEventActor for a checkpoint.
 func (a *TaskEventActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"events_published": int64(a.EventsPublished),
@@ -127,7 +127,7 @@ func (a *TaskEventActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots WriterAgent after each message.
+// MarshalStateWASM snapshots WriterAgent for a checkpoint.
 func (a *WriterAgent) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"documents_written": int64(a.DocumentsWritten),

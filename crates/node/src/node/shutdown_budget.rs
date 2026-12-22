@@ -88,10 +88,13 @@ impl ShutdownBudget {
     /// configured global bound, and grace and drain are clamped to it so the nesting
     /// `global >= grace, drain` still holds. A config that did not pass the release loader
     /// (a programmatic spec) and is inconsistent is logged and replaced by the defaults.
-    pub(super) fn start(config: Option<&ShutdownConfig>, global_override: Option<Duration>) -> Self {
+    pub(super) fn start(
+        config: Option<&ShutdownConfig>,
+        global_override: Option<Duration>,
+    ) -> Self {
         let limits = effective_limits(config);
-        let global = global_override
-            .unwrap_or_else(|| Duration::from_secs(limits.global_timeout_seconds));
+        let global =
+            global_override.unwrap_or_else(|| Duration::from_secs(limits.global_timeout_seconds));
         Self::new(
             global,
             Duration::from_secs(limits.grace_period_seconds),
@@ -178,10 +181,15 @@ const SHORT_STOP_LIMIT: Duration = Duration::from_secs(10);
 /// so they are warned about at startup instead of rejected.
 pub(super) fn limit_warnings(spec: Option<&ReleaseSpec>) -> Vec<String> {
     let mut warnings = Vec::new();
-    let limits = match spec.and_then(|spec| spec.shutdown.as_ref()).map(normalize_shutdown_config) {
+    let limits = match spec
+        .and_then(|spec| spec.shutdown.as_ref())
+        .map(normalize_shutdown_config)
+    {
         Some(Ok(limits)) => limits,
         Some(Err(error)) => {
-            warnings.push(format!("Invalid shutdown config ({error}); the defaults apply"));
+            warnings.push(format!(
+                "Invalid shutdown config ({error}); the defaults apply"
+            ));
             default_limits()
         }
         None => default_limits(),
@@ -247,31 +255,50 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn built_from_a_config_it_uses_its_three_limits() {
         let budget = ShutdownBudget::start(Some(&config(60, 40, 5)), None);
-        assert_eq!((budget.global(), budget.grace, budget.drain), (secs(60), secs(40), secs(5)));
-        assert_eq!(budget.remaining(), secs(58), "60 s minus the 2 s teardown reserve");
+        assert_eq!(
+            (budget.global(), budget.grace, budget.drain),
+            (secs(60), secs(40), secs(5))
+        );
+        assert_eq!(
+            budget.remaining(),
+            secs(58),
+            "60 s minus the 2 s teardown reserve"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_a_config_or_with_zeros_it_uses_the_defaults() {
         for config in [None, Some(&ShutdownConfig::default())] {
             let budget = ShutdownBudget::start(config, None);
-            assert_eq!((budget.global(), budget.grace, budget.drain), (secs(30), secs(25), secs(10)));
+            assert_eq!(
+                (budget.global(), budget.grace, budget.drain),
+                (secs(30), secs(25), secs(10))
+            );
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_inconsistent_programmatic_config_falls_back_to_the_defaults() {
         let budget = ShutdownBudget::start(Some(&config(10, 20, 5)), None);
-        assert_eq!((budget.global(), budget.grace, budget.drain), (secs(30), secs(25), secs(10)));
+        assert_eq!(
+            (budget.global(), budget.grace, budget.drain),
+            (secs(30), secs(25), secs(10))
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_callers_timeout_replaces_global_and_clamps_grace_and_drain() {
         let longer = ShutdownBudget::start(Some(&config(30, 25, 10)), Some(secs(100)));
-        assert_eq!((longer.global(), longer.grace, longer.drain), (secs(100), secs(25), secs(10)));
+        assert_eq!(
+            (longer.global(), longer.grace, longer.drain),
+            (secs(100), secs(25), secs(10))
+        );
 
         let shorter = ShutdownBudget::start(Some(&config(30, 25, 10)), Some(secs(8)));
-        assert_eq!((shorter.global(), shorter.grace, shorter.drain), (secs(8), secs(8), secs(8)));
+        assert_eq!(
+            (shorter.global(), shorter.grace, shorter.drain),
+            (secs(8), secs(8), secs(8))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -280,11 +307,23 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(budget.stage(secs(10)), t0 + secs(10));
         assert_eq!(budget.stage(secs(25)), t0 + secs(25));
-        assert_eq!(budget.stage(secs(90)), t0 + secs(28), "global 30 s minus the 2 s reserve");
-        assert_eq!(budget.deadline(), t0 + secs(30), "the teardown may use the reserve");
+        assert_eq!(
+            budget.stage(secs(90)),
+            t0 + secs(28),
+            "global 30 s minus the 2 s reserve"
+        );
+        assert_eq!(
+            budget.deadline(),
+            t0 + secs(30),
+            "the teardown may use the reserve"
+        );
 
         tokio::time::advance(secs(12)).await;
-        assert_eq!(budget.stage(secs(25)), t0 + secs(28), "grace from a late stage is capped too");
+        assert_eq!(
+            budget.stage(secs(25)),
+            t0 + secs(28),
+            "grace from a late stage is capped too"
+        );
         assert_eq!(budget.stage(secs(5)), t0 + secs(17));
     }
 
@@ -292,20 +331,35 @@ mod tests {
     async fn remaining_shrinks_with_time_and_stops_at_zero() {
         let budget = ShutdownBudget::start(Some(&config(30, 25, 10)), None);
         tokio::time::advance(secs(12)).await;
-        assert_eq!(budget.remaining(), secs(16), "up to the reserve, not the global bound");
+        assert_eq!(
+            budget.remaining(),
+            secs(16),
+            "up to the reserve, not the global bound"
+        );
         assert_eq!(budget.elapsed(), secs(12));
         assert!(!budget.is_exhausted());
 
         tokio::time::advance(secs(16)).await;
         assert_eq!(budget.remaining(), Duration::ZERO);
-        assert!(!budget.is_exhausted(), "the reserve is still there for the teardown");
+        assert!(
+            !budget.is_exhausted(),
+            "the reserve is still there for the teardown"
+        );
 
         tokio::time::advance(secs(2)).await;
         assert!(budget.is_exhausted());
 
         tokio::time::advance(secs(5)).await;
-        assert_eq!(budget.remaining(), Duration::ZERO, "saturates after the deadline");
-        assert_eq!(budget.stage(secs(10)), Instant::now() - secs(7), "a past stage deadline stays in the past");
+        assert_eq!(
+            budget.remaining(),
+            Duration::ZERO,
+            "saturates after the deadline"
+        );
+        assert_eq!(
+            budget.stage(secs(10)),
+            Instant::now() - secs(7),
+            "a past stage deadline stays in the past"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -317,7 +371,11 @@ mod tests {
             (Duration::ZERO, Duration::ZERO),
         ] {
             let budget = ShutdownBudget::new(global, secs(25), secs(10));
-            assert_eq!(budget.deadline() - budget.stage(global), reserve, "global {global:?}");
+            assert_eq!(
+                budget.deadline() - budget.stage(global),
+                reserve,
+                "global {global:?}"
+            );
             assert_eq!(budget.global(), global);
         }
     }
@@ -325,7 +383,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_explicit_zero_bound_is_zero_but_a_configured_zero_is_the_default() {
         let explicit = ShutdownBudget::start(Some(&config(30, 25, 10)), Some(Duration::ZERO));
-        assert_eq!((explicit.global(), explicit.grace, explicit.drain), (Duration::ZERO, Duration::ZERO, Duration::ZERO));
+        assert_eq!(
+            (explicit.global(), explicit.grace, explicit.drain),
+            (Duration::ZERO, Duration::ZERO, Duration::ZERO)
+        );
         assert!(explicit.is_exhausted());
         assert_eq!(explicit.remaining(), Duration::ZERO);
 
@@ -344,21 +405,39 @@ mod tests {
     #[test]
     fn a_grace_period_that_leaves_no_room_for_the_teardown_reserve_is_warned_about() {
         let tight = limit_warnings(Some(&release(Some(config(30, 30, 5)), vec![])));
-        assert!(tight.iter().any(|warning| warning.contains("teardown reserve")), "{tight:?}");
+        assert!(
+            tight
+                .iter()
+                .any(|warning| warning.contains("teardown reserve")),
+            "{tight:?}"
+        );
         let fits = limit_warnings(Some(&release(Some(config(30, 28, 5)), vec![])));
-        assert!(!fits.iter().any(|warning| warning.contains("teardown reserve")), "{fits:?}");
+        assert!(
+            !fits
+                .iter()
+                .any(|warning| warning.contains("teardown reserve")),
+            "{fits:?}"
+        );
     }
 
     fn app(name: &str, own_seconds: Option<i64>) -> ApplicationSpec {
         ApplicationSpec {
             name: name.to_string(),
-            shutdown_timeout: own_seconds.map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
+            shutdown_timeout: own_seconds
+                .map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
             ..Default::default()
         }
     }
 
-    fn release(shutdown: Option<ShutdownConfig>, applications: Vec<ApplicationSpec>) -> ReleaseSpec {
-        ReleaseSpec { shutdown, applications, ..Default::default() }
+    fn release(
+        shutdown: Option<ShutdownConfig>,
+        applications: Vec<ApplicationSpec>,
+    ) -> ReleaseSpec {
+        ReleaseSpec {
+            shutdown,
+            applications,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -371,30 +450,48 @@ mod tests {
     fn the_defaults_and_a_sane_release_draw_no_warning() {
         assert!(limit_warnings(None).is_empty());
         assert!(limit_warnings(Some(&release(None, vec![]))).is_empty());
-        let sane = release(Some(config(60, 40, 10)), vec![app("a", Some(30)), app("b", None)]);
+        let sane = release(
+            Some(config(60, 40, 10)),
+            vec![app("a", Some(30)), app("b", None)],
+        );
         assert!(limit_warnings(Some(&sane)).is_empty());
     }
 
     #[test]
     fn a_short_grace_period_or_application_limit_is_warned_about() {
-        let release = release(Some(config(30, 9, 5)), vec![app("fast", Some(3)), app("ok", Some(10))]);
+        let release = release(
+            Some(config(30, 9, 5)),
+            vec![app("fast", Some(3)), app("ok", Some(10))],
+        );
         let warnings = limit_warnings(Some(&release));
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("grace_period_seconds (9)"), "{warnings:?}");
-        assert!(warnings[1].contains("'fast'") && warnings[1].contains("(3)"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("grace_period_seconds (9)"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("'fast'") && warnings[1].contains("(3)"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
     fn drain_plus_grace_above_global_is_warned_about_but_legal() {
         let warnings = limit_warnings(Some(&release(Some(config(30, 25, 25)), vec![])));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("exceed global_timeout_seconds (30)"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("exceed global_timeout_seconds (30)"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
     fn an_invalid_programmatic_config_is_reported_at_startup() {
         let warnings = limit_warnings(Some(&release(Some(config(10, 20, 5)), vec![])));
-        assert!(warnings[0].contains("Invalid shutdown config"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("Invalid shutdown config"),
+            "{warnings:?}"
+        );
         assert!(warnings[0].contains("grace_period_seconds"), "{warnings:?}");
     }
 }

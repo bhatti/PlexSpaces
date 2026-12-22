@@ -2,6 +2,8 @@
 
 Demonstrates Agent-to-Agent (A2A) communication and multi-agent collaboration patterns using PlexSpaces Go WASM actors.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Overview
 
 Five actors collaborate to decompose a high-level task into specialist sub-tasks:

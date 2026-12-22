@@ -7,7 +7,7 @@
 //!   app.zip
 //!   ├── app.wasm          (required)
 //!   ├── app-config.toml   (optional)
-//!   └── static/           (optional — served at /apps/<tenant>/<app_id>/ after deploy)
+//!   └── static/           (optional — served at `/apps/<tenant>/<app_id>/` after deploy)
 //!
 //! The zip is extracted in memory. Static files are written to a staging directory beside
 //! `{wasm_apps_dir}/{tenant}/{app_id}/static/` and swapped in only when the deploy succeeded, so
@@ -21,18 +21,20 @@ use std::sync::Arc;
 
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, State},
-    http::StatusCode,
     http::header::RETRY_AFTER,
+    http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::{delete, post},
     Router,
 };
-use std::future::Future;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use plexspaces_actor::ServiceLocator;
 use plexspaces_common::validate_application_id;
-use plexspaces_services::application_service::{ApplicationDeployServiceImpl, ApplicationServiceImpl};
+use plexspaces_services::application_service::{
+    ApplicationDeployServiceImpl, ApplicationServiceImpl,
+};
 use plexspaces_services::user_service::TenantRepository;
+use std::future::Future;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::http_gateway::{identity_of, scoped_grpc_request};
 use crate::http_jwt::JwtClaims;
@@ -208,7 +210,12 @@ fn tenant_of_authorized_caller(
     claims: Option<JwtClaims>,
     route: &policy_gate::GatedRoute,
 ) -> Result<String, (StatusCode, String)> {
-    authorize_caller(auth_disabled, key_configured, claims.as_ref(), route.grpc_method)?;
+    authorize_caller(
+        auth_disabled,
+        key_configured,
+        claims.as_ref(),
+        route.grpc_method,
+    )?;
     Ok(claims.map(|claims| claims.tenant_id).unwrap_or_default())
 }
 
@@ -265,14 +272,13 @@ async fn deploy_upload(
         Ok(grpc_request) => s.deployer.deploy_application(grpc_request).await,
         Err(status) => Err(status),
     };
-    let response = outcome
-        .map_err(|e| {
-            let mapped = map_deploy_error(&application_id, &e);
-            if let Some(staged) = &staged_static {
-                discard_staged_static(staged);
-            }
-            DeployFailure::from(mapped)
-        })?;
+    let response = outcome.map_err(|e| {
+        let mapped = map_deploy_error(&application_id, &e);
+        if let Some(staged) = &staged_static {
+            discard_staged_static(staged);
+        }
+        DeployFailure::from(mapped)
+    })?;
     if let Some(staged) = staged_static {
         publish_static_files(&s.static_registry, staged).await?;
     }
@@ -318,18 +324,22 @@ fn map_deploy_error(application_id: &str, e: &tonic::Status) -> (StatusCode, Str
     tracing::error!(application_id = %application_id, error = %e, "deploy_application failed");
     // Only a refusal's reason is for the client; any other status text can name paths or nodes.
     match e.code() {
-        tonic::Code::InvalidArgument => {
-            (StatusCode::BAD_REQUEST, format!("Deployment failed: {}", e.message()))
-        }
-        tonic::Code::PermissionDenied => {
-            (StatusCode::FORBIDDEN, format!("Deployment failed: {}", e.message()))
-        }
-        tonic::Code::ResourceExhausted => {
-            (StatusCode::TOO_MANY_REQUESTS, format!("Deployment failed: {}", e.message()))
-        }
-        tonic::Code::AlreadyExists => {
-            (StatusCode::CONFLICT, format!("Deployment failed: {}", e.message()))
-        }
+        tonic::Code::InvalidArgument => (
+            StatusCode::BAD_REQUEST,
+            format!("Deployment failed: {}", e.message()),
+        ),
+        tonic::Code::PermissionDenied => (
+            StatusCode::FORBIDDEN,
+            format!("Deployment failed: {}", e.message()),
+        ),
+        tonic::Code::ResourceExhausted => (
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Deployment failed: {}", e.message()),
+        ),
+        tonic::Code::AlreadyExists => (
+            StatusCode::CONFLICT,
+            format!("Deployment failed: {}", e.message()),
+        ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Deployment failed: internal error".to_string(),
@@ -433,8 +443,12 @@ impl DeployForm {
 
         // The id becomes a namespace and a directory name: the shared validator keeps it from
         // escaping the apps directory.
-        validate_application_id(&application_id)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("application_id is invalid: {e}")))?;
+        validate_application_id(&application_id).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("application_id is invalid: {e}"),
+            )
+        })?;
 
         let version = self.version.unwrap_or_else(|| "1.0.0".to_string());
 
@@ -534,7 +548,8 @@ async fn stage_static_files(
     if static_files.is_empty() {
         return Ok(None);
     }
-    let live = static_dir_of(tenant_id, application_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let live =
+        static_dir_of(tenant_id, application_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let staging = live.with_file_name(format!("static.staging-{}", ulid::Ulid::new()));
     if let Err(e) = persist_static_files(&staging, static_files).await {
         // A half-written staging directory is this request's own; nothing else refers to it.
@@ -557,7 +572,9 @@ async fn publish_static_files(
     registry: &StaticRegistry,
     staged: StagedStatic,
 ) -> Result<(), (StatusCode, String)> {
-    let aside = staged.live.with_file_name(format!("static.old-{}", ulid::Ulid::new()));
+    let aside = staged
+        .live
+        .with_file_name(format!("static.old-{}", ulid::Ulid::new()));
     let had_live = match tokio::fs::rename(&staged.live, &aside).await {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -569,7 +586,10 @@ async fn publish_static_files(
         }
         return Err(publish_failed(&staged, &e));
     }
-    registry.write().await.insert(staged.mount.clone(), staged.live.clone());
+    registry
+        .write()
+        .await
+        .insert(staged.mount.clone(), staged.live.clone());
     if had_live {
         if let Err(e) = tokio::fs::remove_dir_all(&aside).await {
             tracing::warn!(dir = %aside.display(), error = %e, "Failed to remove replaced static files");
@@ -606,7 +626,10 @@ fn discard_staged_static(staged: &StagedStatic) {
 /// Makes sure the deploying tenant exists; a failure is logged and does not stop the deploy.
 async fn ensure_tenant(s: &DeployRouteState, tenant_id: &str) {
     if let Some(ref tenant_repo) = s.tenant_repo {
-        match tenant_repo.get_or_create_by_slug(tenant_id, tenant_id).await {
+        match tenant_repo
+            .get_or_create_by_slug(tenant_id, tenant_id)
+            .await
+        {
             Ok(_) => tracing::info!(tenant_id = %tenant_id, "Tenant ensured on deploy"),
             Err(e) => tracing::warn!(tenant_id = %tenant_id, error = %e, "Failed to ensure tenant"),
         }
@@ -625,8 +648,12 @@ async fn handle_undeploy(
     let identity = identity_of(claims.as_ref().map(|Extension(claims)| claims));
     let tenant_id = authorized_tenant(&s, claims, &policy_gate::UNDEPLOY)?;
 
-    validate_application_id(&application_id)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("application_id is invalid: {e}")))?;
+    validate_application_id(&application_id).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("application_id is invalid: {e}"),
+        )
+    })?;
 
     let grpc_request = scoped_grpc_request(
         UndeployApplicationRequest {
@@ -641,13 +668,12 @@ async fn handle_undeploy(
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e.message().to_string()))?;
 
-    let response = s
-        .application
-        .undeploy_application(grpc_request)
-        .await;
+    let response = s.application.undeploy_application(grpc_request).await;
     // The files go with the application; an application that is gone already (NotFound) may
     // still have left some, but a failed undeploy leaves a running application its files.
-    if matches!(&response, Ok(_)) || matches!(&response, Err(e) if e.code() == tonic::Code::NotFound) {
+    if matches!(&response, Ok(_))
+        || matches!(&response, Err(e) if e.code() == tonic::Code::NotFound)
+    {
         remove_static_files(&tenant_id, &application_id, &s.static_registry).await;
     }
     let response = response.map_err(|e| map_undeploy_error(&application_id, &e))?;
@@ -668,7 +694,10 @@ fn map_undeploy_error(application_id: &str, e: &tonic::Status) -> (StatusCode, S
         tonic::Code::PermissionDenied => (StatusCode::FORBIDDEN, e.message().to_string()),
         _ => {
             tracing::error!(application_id = %application_id, error = %e, "undeploy_application failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Undeployment failed: internal error".to_string())
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Undeployment failed: internal error".to_string(),
+            )
         }
     }
 }
@@ -733,7 +762,8 @@ fn extract_app_zip_with_cap(
             return Err(decompressed_too_large(cap));
         }
         let read_limit = entry_read_limit(&name, entry.size())?.min(remaining as u64 + 1);
-        let mut buf = Vec::with_capacity(entry_buffer_capacity(read_limit, entry.size(), remaining));
+        let mut buf =
+            Vec::with_capacity(entry_buffer_capacity(read_limit, entry.size(), remaining));
         entry
             .by_ref()
             .take(read_limit)
@@ -770,7 +800,9 @@ fn extract_app_zip_with_cap(
 /// Refuses a zip of more than `MAX_ZIP_ENTRIES` entries.
 fn check_entry_count(count: usize) -> Result<(), String> {
     if count > MAX_ZIP_ENTRIES {
-        return Err(format!("Zip has {count} entries; the limit is {MAX_ZIP_ENTRIES}"));
+        return Err(format!(
+            "Zip has {count} entries; the limit is {MAX_ZIP_ENTRIES}"
+        ));
     }
     Ok(())
 }
@@ -796,7 +828,10 @@ fn is_used_entry(name: &str) -> bool {
 
 /// The refusal of a zip whose entries inflate to more than `cap` bytes in total.
 fn decompressed_too_large(cap: usize) -> String {
-    format!("Zip decompressed content exceeds {} MB limit", cap / (1024 * 1024))
+    format!(
+        "Zip decompressed content exceeds {} MB limit",
+        cap / (1024 * 1024)
+    )
 }
 
 /// The most bytes to inflate from the zip entry `name`, whose header declares `declared_size`.
@@ -947,7 +982,11 @@ mod tests {
 
         for route in ROUTES {
             let method = route.grpc_method;
-            assert_eq!(policy_for(method).map(|p| p.user), Some(UserAccess::TenantAdmin), "{method}");
+            assert_eq!(
+                policy_for(method).map(|p| p.user),
+                Some(UserAccess::TenantAdmin),
+                "{method}"
+            );
         }
     }
 
@@ -963,17 +1002,20 @@ mod tests {
     #[test]
     fn an_admin_passes_the_gate_with_its_own_tenant() {
         for route in ROUTES {
-            let tenant = tenant_of_authorized_caller(false, true, Some(claims(true)), route).unwrap();
+            let tenant =
+                tenant_of_authorized_caller(false, true, Some(claims(true)), route).unwrap();
             assert_eq!(tenant, "tenant-a", "{}", route.path);
         }
     }
 
     #[test]
     fn an_unauthenticated_caller_is_unauthorized_and_a_missing_key_is_unavailable() {
-        let (status, _) = tenant_of_authorized_caller(false, true, None, &policy_gate::DEPLOY).unwrap_err();
+        let (status, _) =
+            tenant_of_authorized_caller(false, true, None, &policy_gate::DEPLOY).unwrap_err();
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _) =
-            tenant_of_authorized_caller(false, false, Some(claims(true)), &policy_gate::DEPLOY).unwrap_err();
+            tenant_of_authorized_caller(false, false, Some(claims(true)), &policy_gate::DEPLOY)
+                .unwrap_err();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -990,8 +1032,12 @@ mod tests {
 
         let locator: Arc<dyn ServiceLocator> =
             Arc::new(plexspaces_actor::TestServiceLocatorStub::new());
-        let application =
-            ApplicationServiceImpl::new(locator.clone(), None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
+        let application = ApplicationServiceImpl::new(
+            locator.clone(),
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        );
         let router = deploy_router(
             locator,
             &application,
@@ -1012,7 +1058,12 @@ mod tests {
     /// Statuses of a deploy and an undeploy request carrying `authorization`.
     async fn deploy_statuses(router: &Router, authorization: Option<&str>) -> Vec<StatusCode> {
         use crate::http_gateway::test_support::{request, status_of};
-        let deploy = request("POST", policy_gate::DEPLOY.path, authorization, Some(MULTIPART));
+        let deploy = request(
+            "POST",
+            policy_gate::DEPLOY.path,
+            authorization,
+            Some(MULTIPART),
+        );
         let undeploy = request("DELETE", "/api/v1/applications/chat", authorization, None);
         vec![
             status_of(router.clone(), deploy).await,
@@ -1021,14 +1072,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn behind_the_middleware_a_member_cannot_deploy_or_undeploy_and_no_token_is_unauthorized() {
+    async fn behind_the_middleware_a_member_cannot_deploy_or_undeploy_and_no_token_is_unauthorized()
+    {
         use crate::http_gateway::test_support::{bearer, test_key};
         let key = test_key();
         let router = deploy_stack(&key, true);
 
-        assert_eq!(deploy_statuses(&router, None).await, vec![StatusCode::UNAUTHORIZED; 2]);
+        assert_eq!(
+            deploy_statuses(&router, None).await,
+            vec![StatusCode::UNAUTHORIZED; 2]
+        );
         let member = bearer(&key, false);
-        assert_eq!(deploy_statuses(&router, Some(&member)).await, vec![StatusCode::FORBIDDEN; 2]);
+        assert_eq!(
+            deploy_statuses(&router, Some(&member)).await,
+            vec![StatusCode::FORBIDDEN; 2]
+        );
     }
 
     #[tokio::test]
@@ -1047,7 +1105,10 @@ mod tests {
             Some(MULTIPART),
         );
         let status = crate::http_gateway::test_support::status_of(router, deploy).await;
-        assert!(status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN, "{status}");
+        assert!(
+            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+            "{status}"
+        );
     }
 
     /// A router built without the middleware layer fails closed: the handlers see no verified
@@ -1059,17 +1120,35 @@ mod tests {
         let router = deploy_stack(&key, false);
         let admin = bearer(&key, true);
 
-        assert_eq!(deploy_statuses(&router, Some(&admin)).await, vec![StatusCode::UNAUTHORIZED; 2]);
+        assert_eq!(
+            deploy_statuses(&router, Some(&admin)).await,
+            vec![StatusCode::UNAUTHORIZED; 2]
+        );
     }
 
     #[test]
     fn a_refused_deploy_maps_to_403_400_409_or_429() {
         let cases = [
-            (tonic::Status::permission_denied("seed_nodes may only be set"), StatusCode::FORBIDDEN),
-            (tonic::Status::invalid_argument("bad"), StatusCode::BAD_REQUEST),
-            (tonic::Status::already_exists("an application with this id is already registered"), StatusCode::CONFLICT),
-            (tonic::Status::internal("boom"), StatusCode::INTERNAL_SERVER_ERROR),
-            (tonic::Status::resource_exhausted("the actor limit of the tenant is reached"), StatusCode::TOO_MANY_REQUESTS),
+            (
+                tonic::Status::permission_denied("seed_nodes may only be set"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                tonic::Status::invalid_argument("bad"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                tonic::Status::already_exists("an application with this id is already registered"),
+                StatusCode::CONFLICT,
+            ),
+            (
+                tonic::Status::internal("boom"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                tonic::Status::resource_exhausted("the actor limit of the tenant is reached"),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
         ];
         for (status, want) in cases {
             assert_eq!(map_deploy_error("app", &status).0, want, "{status:?}");
@@ -1082,12 +1161,16 @@ mod tests {
         let (status, text) = map_deploy_error("app", &internal);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(text, "Deployment failed: internal error");
-        let unavailable = map_deploy_error("app", &tonic::Status::unavailable("node-7 at 10.0.0.7"));
+        let unavailable =
+            map_deploy_error("app", &tonic::Status::unavailable("node-7 at 10.0.0.7"));
         assert_eq!(unavailable.1, text);
 
         let refused = map_deploy_error("app", &tonic::Status::invalid_argument("bad version"));
         assert!(refused.1.contains("bad version"), "{}", refused.1);
-        let denied = map_deploy_error("app", &tonic::Status::permission_denied("seed_nodes may only be set"));
+        let denied = map_deploy_error(
+            "app",
+            &tonic::Status::permission_denied("seed_nodes may only be set"),
+        );
         assert!(denied.1.contains("seed_nodes"), "{}", denied.1);
     }
 
@@ -1130,7 +1213,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.required_service_links.len(), 1);
-        assert!(application_spec(None, &upload()).unwrap().supervisor.is_some());
+        assert!(application_spec(None, &upload())
+            .unwrap()
+            .supervisor
+            .is_some());
     }
 
     #[test]
@@ -1235,7 +1321,10 @@ mod tests {
     fn the_config_entry_is_read_one_byte_past_the_cap_and_refused_by_declared_size_first() {
         let name = "app-config.toml";
         assert_eq!(entry_read_limit(name, 0), Ok(MAX_APP_FILE_BYTES + 1));
-        assert_eq!(entry_read_limit(name, MAX_APP_FILE_BYTES), Ok(MAX_APP_FILE_BYTES + 1));
+        assert_eq!(
+            entry_read_limit(name, MAX_APP_FILE_BYTES),
+            Ok(MAX_APP_FILE_BYTES + 1)
+        );
         assert_eq!(
             entry_read_limit(name, MAX_APP_FILE_BYTES + 1),
             Err("app-config.toml is larger than 1048576 bytes".to_string())
@@ -1250,11 +1339,18 @@ mod tests {
     fn a_config_entry_whose_header_understates_its_size_is_refused() {
         // The header says 10 bytes; the entry inflates to cap + 2. The zip reader (v9+) stops
         // such an entry at its declared size; the node's bounded read is the second line.
-        let lying = declare_size(zip_with_config(MAX_APP_FILE_BYTES as usize + 2), "app-config.toml", 10);
+        let lying = declare_size(
+            zip_with_config(MAX_APP_FILE_BYTES as usize + 2),
+            "app-config.toml",
+            10,
+        );
         let error = extract_app_zip(&lying).unwrap_err();
         assert!(error.contains(UNDERSTATED), "{error}");
         let honest = declare_size(zip_with_config(100), "app-config.toml", 100);
-        assert_eq!(extract_app_zip(&honest).unwrap().1.map(|c| c.len()), Some(100));
+        assert_eq!(
+            extract_app_zip(&honest).unwrap().1.map(|c| c.len()),
+            Some(100)
+        );
     }
 
     #[test]
@@ -1267,9 +1363,13 @@ mod tests {
         let error = extract_app_zip(&build(MAX_APP_FILE_BYTES as usize + 1)).unwrap_err();
         assert_eq!(error, "app-config.toml is larger than 1048576 bytes");
         // The route reports it as a 400 with the zip prefix.
-        let (status, message) = unpack_app_zip(&build(MAX_APP_FILE_BYTES as usize + 1)).unwrap_err();
+        let (status, message) =
+            unpack_app_zip(&build(MAX_APP_FILE_BYTES as usize + 1)).unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(message.contains("app-config.toml is larger than"), "{message}");
+        assert!(
+            message.contains("app-config.toml is larger than"),
+            "{message}"
+        );
     }
 
     /// A deflated zip of `(name, content)` entries.
@@ -1305,11 +1405,18 @@ mod tests {
     fn an_entry_whose_header_understates_its_size_is_refused_by_the_zip_reader() {
         // Whatever the budget, an entry that inflates past its declared size is refused, even
         // when what it really holds would fit.
-        for (name, size) in [("static/a.bin", 1000usize), ("static/a.bin", 1001), ("app.wasm", 5000)] {
+        for (name, size) in [
+            ("static/a.bin", 1000usize),
+            ("static/a.bin", 1001),
+            ("app.wasm", 5000),
+        ] {
             let lying = declare_size(zip_of(&[(name, &vec![7u8; size])]), name, 10);
             for cap in [1000, 5000] {
                 let error = extract_app_zip_with_cap(&lying, cap).unwrap_err();
-                assert!(error.contains(UNDERSTATED), "{name} {size} cap {cap}: {error}");
+                assert!(
+                    error.contains(UNDERSTATED),
+                    "{name} {size} cap {cap}: {error}"
+                );
             }
         }
     }
@@ -1318,15 +1425,18 @@ mod tests {
     fn the_entry_buffer_capacity_never_exceeds_the_remaining_budget_plus_one() {
         // (read_limit, declared, remaining, expected)
         let table: [(u64, u64, usize, usize); 6] = [
-            (101, 100, 100, 101),            // honest header: one exact allocation
-            (101, 0, 100, 1),                // understated header: grows from the declared size
-            (101, 4 << 30, 100, 101),        // 4 GiB header: clamped to remaining + 1
-            (50, 100, 100, 50),              // the read limit bounds it too
-            (u64::MAX, u64::MAX, 7, 8),      // saturating declared size
-            (1_048_577, 10, 1 << 30, 11),    // config entry: declared + 1
+            (101, 100, 100, 101),         // honest header: one exact allocation
+            (101, 0, 100, 1),             // understated header: grows from the declared size
+            (101, 4 << 30, 100, 101),     // 4 GiB header: clamped to remaining + 1
+            (50, 100, 100, 50),           // the read limit bounds it too
+            (u64::MAX, u64::MAX, 7, 8),   // saturating declared size
+            (1_048_577, 10, 1 << 30, 11), // config entry: declared + 1
         ];
         for (read_limit, declared, remaining, expected) in table {
-            assert_eq!(entry_buffer_capacity(read_limit, declared, remaining), expected);
+            assert_eq!(
+                entry_buffer_capacity(read_limit, declared, remaining),
+                expected
+            );
         }
     }
 
@@ -1369,7 +1479,11 @@ mod tests {
 
     #[test]
     fn traversal_names_are_rejected_whether_or_not_the_entry_is_used() {
-        let used = rename_entry(zip_of(&[("static/aa/x", b"x")]), "static/aa/x", "static/../x");
+        let used = rename_entry(
+            zip_of(&[("static/aa/x", b"x")]),
+            "static/aa/x",
+            "static/../x",
+        );
         assert_eq!(
             extract_app_zip(&used).unwrap_err(),
             "Path traversal in zip entry: 'static/../x'"
@@ -1403,7 +1517,10 @@ mod tests {
         assert_eq!(MAX_DECOMPRESSED_STATIC_BYTES, 200 * 1024 * 1024);
         assert_eq!(MAX_DECOMPRESSED_STATIC_BYTES, MAX_APP_BODY_SIZE);
         assert_eq!(MAX_CONCURRENT_DEPLOY_UNPACKS, 4);
-        assert_eq!(decompressed_too_large(MAX_DECOMPRESSED_STATIC_BYTES), "Zip decompressed content exceeds 200 MB limit");
+        assert_eq!(
+            decompressed_too_large(MAX_DECOMPRESSED_STATIC_BYTES),
+            "Zip decompressed content exceeds 200 MB limit"
+        );
     }
 
     #[test]
@@ -1436,7 +1553,10 @@ mod tests {
         let busy = take_slot(&limiter).unwrap_err();
         let response = busy.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), DEPLOY_RETRY_AFTER_SECONDS);
+        assert_eq!(
+            response.headers().get(RETRY_AFTER).unwrap(),
+            DEPLOY_RETRY_AFTER_SECONDS
+        );
 
         drop(held);
         assert!(take_slot(&limiter).is_ok());
@@ -1459,7 +1579,10 @@ mod tests {
             let task = tokio::spawn(hold_slot_while(slot, phase));
 
             started_rx.await.unwrap();
-            assert_eq!(limiter.available_permits(), MAX_CONCURRENT_DEPLOY_UNPACKS - 1);
+            assert_eq!(
+                limiter.available_permits(),
+                MAX_CONCURRENT_DEPLOY_UNPACKS - 1
+            );
             release_tx.send(()).unwrap();
             assert_eq!(task.await.unwrap(), outcome);
             assert_eq!(limiter.available_permits(), MAX_CONCURRENT_DEPLOY_UNPACKS);
@@ -1514,7 +1637,12 @@ mod tests {
         let router = deploy_stack(&key, true);
         let admin = bearer(&key, true);
 
-        let deploy = request("POST", policy_gate::DEPLOY.path, Some(&admin), Some(MULTIPART));
+        let deploy = request(
+            "POST",
+            policy_gate::DEPLOY.path,
+            Some(&admin),
+            Some(MULTIPART),
+        );
         assert_eq!(status_of(router, deploy).await, StatusCode::BAD_REQUEST);
     }
 }
@@ -1534,9 +1662,12 @@ mod mount_and_undeploy_tests {
         for tenant in ["t1", "t2"] {
             let live = tmp.path().join(tenant).join("static");
             let staging = tmp.path().join(tenant).join("static.staging-1");
-            persist_static_files(&staging, &[("index.html".into(), tenant.as_bytes().to_vec())])
-                .await
-                .unwrap();
+            persist_static_files(
+                &staging,
+                &[("index.html".into(), tenant.as_bytes().to_vec())],
+            )
+            .await
+            .unwrap();
             let staged = StagedStatic {
                 mount: static_mount_key(tenant, "app"),
                 staging,
@@ -1561,34 +1692,64 @@ mod mount_and_undeploy_tests {
             let body = body.as_bytes().to_vec();
             let live = live.clone();
             async move {
-                persist_static_files(&staging, &[("index.html".into(), body)]).await.unwrap();
-                StagedStatic { mount: "t/app".into(), staging, live }
+                persist_static_files(&staging, &[("index.html".into(), body)])
+                    .await
+                    .unwrap();
+                StagedStatic {
+                    mount: "t/app".into(),
+                    staging,
+                    live,
+                }
             }
         };
-        publish_static_files(&mounts, stage("s1", "v1").await).await.unwrap();
+        publish_static_files(&mounts, stage("s1", "v1").await)
+            .await
+            .unwrap();
 
         // A failed redeploy removes only its own staging directory.
         let failed = stage("s2", "v2").await;
         tokio::fs::remove_dir_all(&failed.staging).await.unwrap();
-        assert_eq!(tokio::fs::read(live.join("index.html")).await.unwrap(), b"v1");
+        assert_eq!(
+            tokio::fs::read(live.join("index.html")).await.unwrap(),
+            b"v1"
+        );
 
-        publish_static_files(&mounts, stage("s3", "v3").await).await.unwrap();
-        assert_eq!(tokio::fs::read(live.join("index.html")).await.unwrap(), b"v3");
+        publish_static_files(&mounts, stage("s3", "v3").await)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(live.join("index.html")).await.unwrap(),
+            b"v3"
+        );
         let mut entries = tokio::fs::read_dir(tmp.path()).await.unwrap();
         let mut names = Vec::new();
         while let Some(entry) = entries.next_entry().await.unwrap() {
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
-        assert_eq!(names, ["static"], "no staging or replaced directory is left behind");
+        assert_eq!(
+            names,
+            ["static"],
+            "no staging or replaced directory is left behind"
+        );
     }
 
     #[test]
     fn an_undeploy_failure_shows_only_a_refusal_reason_never_internal_text() {
-        let status = |code, message: &str| map_undeploy_error("app", &tonic::Status::new(code, message));
+        let status =
+            |code, message: &str| map_undeploy_error("app", &tonic::Status::new(code, message));
 
-        assert_eq!(status(tonic::Code::NotFound, "no app").0, StatusCode::NOT_FOUND);
-        assert_eq!(status(tonic::Code::InvalidArgument, "bad id").0, StatusCode::BAD_REQUEST);
-        assert_eq!(status(tonic::Code::PermissionDenied, "not yours").0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status(tonic::Code::NotFound, "no app").0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(tonic::Code::InvalidArgument, "bad id").0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(tonic::Code::PermissionDenied, "not yours").0,
+            StatusCode::FORBIDDEN
+        );
         let (code, body) = status(tonic::Code::Internal, "failed at /var/lib/node-7/secret");
         assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body, "Undeployment failed: internal error");

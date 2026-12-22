@@ -50,6 +50,7 @@ pub struct MetricsServiceImpl {
 }
 
 impl MetricsServiceImpl {
+    /// A service exposing `prometheus_handle`'s registry and recording user series into it.
     pub fn new(prometheus_handle: PrometheusHandle) -> Self {
         Self {
             prometheus_handle,
@@ -68,7 +69,11 @@ impl MetricsServiceImpl {
         request: &Request<T>,
         namespace: &str,
     ) -> Result<Arc<ScopeLabels>, Status> {
-        let namespace = if namespace.is_empty() { "default" } else { namespace };
+        let namespace = if namespace.is_empty() {
+            "default"
+        } else {
+            namespace
+        };
         Ok(self.scopes.get(&tenant_of(request)?, namespace))
     }
 }
@@ -99,8 +104,9 @@ impl plexspaces_actor::Service for MetricsServiceImpl {
 /// # Errors
 /// `Unauthenticated` without the layer's marker or, under authentication, without a tenant.
 fn tenant_of<T>(request: &Request<T>) -> Result<String, Status> {
-    let marker = plexspaces_actor::AuthLayerApplied::of(request.extensions())
-        .ok_or_else(|| Status::unauthenticated("the request did not pass the authentication layer"))?;
+    let marker = plexspaces_actor::AuthLayerApplied::of(request.extensions()).ok_or_else(|| {
+        Status::unauthenticated("the request did not pass the authentication layer")
+    })?;
     let caller = plexspaces_actor::request_context_from_grpc_metadata(
         request.metadata(),
         &HashMap::new(),
@@ -144,8 +150,9 @@ fn visibility_of_call<T>(request: &Request<T>) -> Result<MetricsVisibility, Stat
     if internal_node_call {
         return Ok(MetricsVisibility::All);
     }
-    let marker = plexspaces_actor::AuthLayerApplied::of(request.extensions())
-        .ok_or_else(|| Status::unauthenticated("the request did not pass the authentication layer"))?;
+    let marker = plexspaces_actor::AuthLayerApplied::of(request.extensions()).ok_or_else(|| {
+        Status::unauthenticated("the request did not pass the authentication layer")
+    })?;
     let caller = plexspaces_actor::request_context_from_grpc_metadata(
         request.metadata(),
         &HashMap::new(),
@@ -179,11 +186,9 @@ const MAX_COUNTER_INCREMENT: f64 = 9_007_199_254_740_992.0;
 /// every rate or sum over the series).
 fn check_metric_value(value: &Option<MetricValue>) -> Result<(), Status> {
     match value {
-        Some(MetricValue::CounterValue(v)) if !(0.0..=MAX_COUNTER_INCREMENT).contains(v) => {
-            Err(Status::invalid_argument(
-                "counter value must be between 0 and 2^53 (not NaN)",
-            ))
-        }
+        Some(MetricValue::CounterValue(v)) if !(0.0..=MAX_COUNTER_INCREMENT).contains(v) => Err(
+            Status::invalid_argument("counter value must be between 0 and 2^53 (not NaN)"),
+        ),
         Some(MetricValue::GaugeValue(v)) if !v.is_finite() => {
             Err(Status::invalid_argument("gauge value must be finite"))
         }

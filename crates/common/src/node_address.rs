@@ -40,7 +40,9 @@ const LOOPBACK_KEY: &str = "[loopback]";
 fn canonicalize_host(host: &str) -> String {
     let lower = host.to_ascii_lowercase();
     match lower.as_str() {
-        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]" | "[::]" => LOOPBACK_KEY.to_string(),
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]" | "[::]" => {
+            LOOPBACK_KEY.to_string()
+        }
         // A host with an inner colon is an opaque id (`thin:{tenant}:{client}`), not a DNS
         // name, so its case is significant.
         _ if host.contains(':') && !host.starts_with('[') => host.to_string(),
@@ -61,7 +63,9 @@ fn without_any_scheme(address: &str) -> &str {
 /// RFC 3986 scheme: ALPHA followed by ALPHA, DIGIT, `+`, `-` or `.`.
 fn is_uri_scheme(text: &str) -> bool {
     let mut chars = text.chars();
-    chars.next().is_some_and(|first| first.is_ascii_alphabetic())
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
@@ -150,8 +154,9 @@ fn split_host(authority_and_path: &str) -> (&str, &str) {
     if authority_and_path.starts_with('[') {
         return match authority_and_path.find(']') {
             // Only ':port' or '/path' may follow the bracket; anything else is not a host.
-            Some(end) if authority_and_path[end + 1..].is_empty()
-                || authority_and_path[end + 1..].starts_with([':', '/']) =>
+            Some(end)
+                if authority_and_path[end + 1..].is_empty()
+                    || authority_and_path[end + 1..].starts_with([':', '/']) =>
             {
                 authority_and_path.split_at(end + 1)
             }
@@ -159,7 +164,9 @@ fn split_host(authority_and_path: &str) -> (&str, &str) {
         };
     }
     let end = if authority_and_path.matches(':').count() > 1 {
-        authority_and_path.find('/').unwrap_or(authority_and_path.len())
+        authority_and_path
+            .find('/')
+            .unwrap_or(authority_and_path.len())
     } else {
         authority_and_path
             .find([':', '/'])
@@ -185,9 +192,8 @@ pub fn advertised_grpc_address(config: &plexspaces_proto::node::v1::NodeConfig) 
 #[cfg(test)]
 mod tests {
     use super::{
-        advertised_grpc_address, canonical_node_address_key, dial_endpoint,
-        dialable_node_address, is_thin_node_id, node_addresses_equivalent, thin_node_address,
-        thin_node_id,
+        advertised_grpc_address, canonical_node_address_key, dial_endpoint, dialable_node_address,
+        is_thin_node_id, node_addresses_equivalent, thin_node_address, thin_node_id,
     };
 
     #[test]
@@ -222,7 +228,10 @@ mod tests {
             ("127.0.0.100:9000", "http://127.0.0.100:9000"),
             ("127.0.0.10:9000", "http://127.0.0.10:9000"),
             ("0.0.0.00:9000", "http://0.0.0.00:9000"),
-            ("0.0.0.0.example.com:9000", "http://0.0.0.0.example.com:9000"),
+            (
+                "0.0.0.0.example.com:9000",
+                "http://0.0.0.0.example.com:9000",
+            ),
             ("[::1]5:9000", "http://[::1]5:9000"),
             ("::12", "http://::12"),
             ("[::2]:9000", "http://[::2]:9000"),
@@ -273,7 +282,10 @@ mod tests {
             canonical_node_address_key("LOCALHOST:8091"),
             canonical_node_address_key("127.0.0.1:8091")
         );
-        assert_eq!(canonical_node_address_key("LocalHost:8091"), "[loopback]:8091");
+        assert_eq!(
+            canonical_node_address_key("LocalHost:8091"),
+            "[loopback]:8091"
+        );
     }
 
     #[test]

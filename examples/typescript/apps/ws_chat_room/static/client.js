@@ -10,9 +10,6 @@
   var log = () => void 0;
   var nowMs = () => void 0;
 
-  // node_modules/@plexspaces/sdk/dist/decorators.js
-  var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
-
   // node_modules/@plexspaces/sdk/dist/wit-payload.js
   function decodeWitPayloadUtf8(input) {
     if (typeof input === "string") {

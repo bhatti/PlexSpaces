@@ -83,7 +83,7 @@ async fn test_update_execution_status() {
         .unwrap();
 
     storage
-        .update_execution_status(&ctx, &execution_id,ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
@@ -223,22 +223,30 @@ async fn test_list_executions_by_status() {
         .unwrap();
 
     storage
-        .update_execution_status(&ctx, &exec1,ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &exec1, ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
-    let running =
-        all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
-            .await
-            .unwrap();
+    let running = all_executions(
+        &storage,
+        &ctx,
+        vec![ExecutionStatus::ExecutionStatusRunning],
+        None,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].execution_id, exec1);
 
-    let pending =
-        all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusPending], None)
-            .await
-            .unwrap();
+    let pending = all_executions(
+        &storage,
+        &ctx,
+        vec![ExecutionStatus::ExecutionStatusPending],
+        None,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].execution_id, exec2);
@@ -313,16 +321,21 @@ async fn test_list_stale_executions() {
         .unwrap();
 
     storage
-        .update_execution_status(&ctx, &exec1,ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &exec1, ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
     // Should not be stale immediately
     let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
-    let stale =
-        all_stale(&storage, &recovery, None, 300, vec![ExecutionStatus::ExecutionStatusRunning])
-            .await
-            .unwrap();
+    let stale = all_stale(
+        &storage,
+        &recovery,
+        None,
+        300,
+        vec![ExecutionStatus::ExecutionStatusRunning],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(stale.len(), 0);
 }
@@ -359,7 +372,7 @@ async fn test_send_and_check_signal() {
         .unwrap();
 
     storage
-        .send_signal(&ctx, &execution_id,"approval", json!({"approved": true}))
+        .send_signal(&ctx, &execution_id, "approval", json!({"approved": true}))
         .await
         .unwrap();
 
@@ -409,7 +422,10 @@ async fn test_step_execution_lifecycle() {
         .await
         .unwrap();
 
-    let step_exec = storage.get_step_execution(&ctx, &step_exec_id).await.unwrap();
+    let step_exec = storage
+        .get_step_execution(&ctx, &step_exec_id)
+        .await
+        .unwrap();
 
     assert_eq!(step_exec.step_status(), StepStatus::StepStatusCompleted);
     assert_eq!(step_exec.attempt, 1);
@@ -515,10 +531,16 @@ async fn test_complete_execution_writes_output_and_status_together() {
     let id = running_execution(&storage, &ctx).await;
     let before = storage.get_execution(&ctx, &id).await.unwrap();
 
-    storage.complete_execution(&ctx, &id, json!({"result": "ok"})).await.unwrap();
+    storage
+        .complete_execution(&ctx, &id, json!({"result": "ok"}))
+        .await
+        .unwrap();
 
     let after = storage.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!(after.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        after.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
     assert_eq!(after.output_value().unwrap()["result"], "ok");
     assert!(before.output.is_none());
 }
@@ -534,11 +556,19 @@ async fn test_complete_execution_never_overwrites_a_final_execution() {
         .unwrap();
 
     // A zombie executor that finishes late
-    let late = storage.complete_execution(&ctx, &id, json!({"late": true})).await;
+    let late = storage
+        .complete_execution(&ctx, &id, json!({"late": true}))
+        .await;
 
-    assert!(matches!(late, Err(WorkflowError::ConcurrentUpdate(_))), "{late:?}");
+    assert!(
+        matches!(late, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{late:?}"
+    );
     let after = storage.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!(after.status, ExecutionStatus::ExecutionStatusCancelled as i32);
+    assert_eq!(
+        after.status,
+        ExecutionStatus::ExecutionStatusCancelled as i32
+    );
     assert!(after.output.is_none());
 }
 
@@ -549,7 +579,10 @@ async fn test_complete_execution_of_an_unknown_execution_is_not_found() {
 
     let result = storage.complete_execution(&ctx, "missing", json!({})).await;
 
-    assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::NotFound(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -559,9 +592,14 @@ async fn test_complete_execution_refuses_another_tenant() {
     let foreign = RequestContext::new_without_auth("tenant-b".into(), "ns1".into());
     let id = running_execution(&storage, &owner).await;
 
-    let result = storage.complete_execution(&foreign, &id, json!({"leak": true})).await;
+    let result = storage
+        .complete_execution(&foreign, &id, json!({"leak": true}))
+        .await;
 
-    assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::NotFound(_))),
+        "{result:?}"
+    );
     let after = storage.get_execution(&owner, &id).await.unwrap();
     assert_eq!(after.status, ExecutionStatus::ExecutionStatusRunning as i32);
     assert!(after.output.is_none());
@@ -619,7 +657,12 @@ async fn test_update_execution_output_with_version() {
 
     // Update output with correct version (should succeed)
     storage
-        .update_execution_output_with_version(&ctx, &execution_id, json!({"result": "success"}), Some(1))
+        .update_execution_output_with_version(
+            &ctx,
+            &execution_id,
+            json!({"result": "success"}),
+            Some(1),
+        )
         .await
         .unwrap();
 
@@ -631,7 +674,12 @@ async fn test_update_execution_output_with_version() {
 
     // Update with wrong version (should fail)
     let result = storage
-        .update_execution_output_with_version(&ctx, &execution_id, json!({"result": "fail"}), Some(1))
+        .update_execution_output_with_version(
+            &ctx,
+            &execution_id,
+            json!({"result": "fail"}),
+            Some(1),
+        )
         .await;
 
     assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))));
@@ -658,7 +706,7 @@ async fn test_recovery_scenario_live_owner_keeps_its_execution() {
         .unwrap();
 
     storage
-        .update_execution_status(&ctx, &execution_id,ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
@@ -682,10 +730,16 @@ async fn test_recovery_scenario_live_owner_keeps_its_execution() {
             &execution_id,
             "node-2",
             300,
-            ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 60 },
+            ClaimDecision::Resume {
+                expected_attempts: 0,
+                retry_delay_secs: 60,
+            },
         )
         .await;
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{result:?}"
+    );
 
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
     assert_eq!(execution.node_id, "node-1");
@@ -734,7 +788,10 @@ async fn test_recovery_scenario_concurrent_status_updates() {
 
     assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))));
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusRunning);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusRunning
+    );
 }
 
 #[tokio::test]
@@ -758,7 +815,7 @@ async fn test_heartbeat_updates_health_monitoring() {
         .unwrap();
 
     storage
-        .update_execution_status(&ctx, &execution_id,ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
@@ -818,15 +875,15 @@ async fn test_multiple_signals_same_name() {
         .unwrap();
 
     storage
-        .send_signal(&ctx, &execution_id,"approval", json!({"id": 1}))
+        .send_signal(&ctx, &execution_id, "approval", json!({"id": 1}))
         .await
         .unwrap();
     storage
-        .send_signal(&ctx, &execution_id,"approval", json!({"id": 2}))
+        .send_signal(&ctx, &execution_id, "approval", json!({"id": 2}))
         .await
         .unwrap();
     storage
-        .send_signal(&ctx, &execution_id,"approval", json!({"id": 3}))
+        .send_signal(&ctx, &execution_id, "approval", json!({"id": 3}))
         .await
         .unwrap();
 
@@ -860,10 +917,14 @@ async fn test_list_executions_empty() {
     let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
-    let running =
-        all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
-            .await
-            .unwrap();
+    let running = all_executions(
+        &storage,
+        &ctx,
+        vec![ExecutionStatus::ExecutionStatusRunning],
+        None,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(running.len(), 0);
 }
@@ -873,10 +934,15 @@ async fn test_list_stale_executions_empty() {
     let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
 
-    let stale =
-        all_stale(&storage, &recovery, None, 300, vec![ExecutionStatus::ExecutionStatusRunning])
-            .await
-            .unwrap();
+    let stale = all_stale(
+        &storage,
+        &recovery,
+        None,
+        300,
+        vec![ExecutionStatus::ExecutionStatusRunning],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(stale.len(), 0);
 }

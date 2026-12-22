@@ -35,8 +35,7 @@ async fn test_join_group() {
         .await
         .unwrap();
 
-    let ctx =
-        RequestContext::new_without_auth(TEST_TENANT.to_string(), TEST_NAMESPACE.to_string());
+    let ctx = RequestContext::new_without_auth(TEST_TENANT.to_string(), TEST_NAMESPACE.to_string());
     let members = registry.get_members(&ctx, "test-group").await.unwrap();
     assert_eq!(members.len(), 1);
     assert_eq!(members[0], test_actor_id("actor-1"));
@@ -99,8 +98,7 @@ async fn test_leave_group() {
         .join_group(&test_ctx(), "test-group", &test_actor_id("actor-1"), vec![])
         .await
         .unwrap();
-    let ctx =
-        RequestContext::new_without_auth(TEST_TENANT.to_string(), TEST_NAMESPACE.to_string());
+    let ctx = RequestContext::new_without_auth(TEST_TENANT.to_string(), TEST_NAMESPACE.to_string());
     registry
         .leave_group(&ctx, "test-group", &test_actor_id("actor-1"))
         .await

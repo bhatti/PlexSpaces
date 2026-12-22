@@ -67,7 +67,11 @@ pub async fn scopes_are_isolated(root: Arc<dyn TupleSpaceStorage>) {
         .is_empty());
     assert_eq!(a.stats().await.unwrap().tuple_count, 1);
     assert_eq!(b.stats().await.unwrap().tuple_count, 0);
-    assert_eq!(a.count(any_tuple()).await.unwrap(), 1, "b's take must not remove a's tuple");
+    assert_eq!(
+        a.count(any_tuple()).await.unwrap(),
+        1,
+        "b's take must not remove a's tuple"
+    );
 }
 
 /// `clear` removes only the calling scope's tuples.
@@ -128,7 +132,11 @@ pub async fn concurrent_takers_claim_distinct_tuples(root: Arc<dyn TupleSpaceSto
         all.extend(taker.await.unwrap());
     }
     assert_eq!(all.len(), 20, "every tuple taken exactly once");
-    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), 20, "no tuple taken twice");
+    assert_eq!(
+        all.iter().collect::<BTreeSet<_>>().len(),
+        20,
+        "no tuple taken twice"
+    );
 }
 
 /// Writes, pattern reads, counts, existence checks and statistics agree.
@@ -143,7 +151,10 @@ pub async fn basic_operations(root: Arc<dyn TupleSpaceStorage>) {
     space.write(job(1)).await.unwrap();
     space.write_batch(vec![job(2), job(3)]).await.unwrap();
     space
-        .write(Tuple::new(vec![TupleField::String("log".into()), TupleField::Integer(9)]))
+        .write(Tuple::new(vec![
+            TupleField::String("log".into()),
+            TupleField::Integer(9),
+        ]))
         .await
         .unwrap();
 
@@ -160,7 +171,11 @@ pub async fn basic_operations(root: Arc<dyn TupleSpaceStorage>) {
     assert_eq!(space.read(jobs.clone(), None).await.unwrap().len(), 3);
     assert_eq!(space.count(jobs.clone()).await.unwrap(), 3);
     assert!(space.exists(exact.clone()).await.unwrap());
-    assert_eq!(space.count(wrong_arity).await.unwrap(), 0, "arity must match");
+    assert_eq!(
+        space.count(wrong_arity).await.unwrap(),
+        0,
+        "arity must match"
+    );
     assert_eq!(space.read(exact, None).await.unwrap().len(), 1);
     assert_eq!(space.stats().await.unwrap().tuple_count, 4);
 }

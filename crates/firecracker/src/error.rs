@@ -19,7 +19,6 @@
 //! Firecracker-specific error types
 
 /// Firecracker error type
-
 #[derive(Debug, thiserror::Error)]
 pub enum FirecrackerError {
     /// VM creation failed
@@ -106,7 +105,11 @@ impl FirecrackerError {
     pub fn invalid_id(kind: &'static str, id: &str) -> Self {
         const MAX_SHOWN_CHARS: usize = 64;
         let shown: String = id.chars().take(MAX_SHOWN_CHARS).collect();
-        let ellipsis = if id.chars().count() > MAX_SHOWN_CHARS { "..." } else { "" };
+        let ellipsis = if id.chars().count() > MAX_SHOWN_CHARS {
+            "..."
+        } else {
+            ""
+        };
         Self::InvalidId {
             kind,
             id: format!("{shown:?}{ellipsis}"),

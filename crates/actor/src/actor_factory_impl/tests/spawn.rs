@@ -121,14 +121,20 @@ mod mailbox_idempotency {
     }
 
     fn dedup_config() -> IdempotencyConfig {
-        IdempotencyConfig { enabled: true, ..Default::default() }
+        IdempotencyConfig {
+            enabled: true,
+            ..Default::default()
+        }
     }
 
     /// A spec for `name` whose mailbox deduplicates with `idempotency`.
     fn opted_in(name: &str, idempotency: IdempotencyConfig) -> ActorSpawnSpec {
         let mut spec = spec(name, "ns");
         spec.config = Some(ActorConfig {
-            mailbox: Some(MailboxConfig { idempotency: Some(idempotency), ..Default::default() }),
+            mailbox: Some(MailboxConfig {
+                idempotency: Some(idempotency),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         spec
@@ -148,9 +154,16 @@ mod mailbox_idempotency {
         mailbox.close_intake();
         // The first copy is always delivered, so it gets the generous wait; a second copy would
         // be queued before it, so the short wait only has to cover the pump hand-over.
-        assert!(receiver.dequeue_with_timeout(Some(Duration::from_secs(10))).await.is_some());
+        assert!(receiver
+            .dequeue_with_timeout(Some(Duration::from_secs(10)))
+            .await
+            .is_some());
         let mut count = 1;
-        while receiver.dequeue_with_timeout(Some(Duration::from_millis(500))).await.is_some() {
+        while receiver
+            .dequeue_with_timeout(Some(Duration::from_millis(500)))
+            .await
+            .is_some()
+        {
             count += 1;
         }
         count
@@ -169,18 +182,41 @@ mod mailbox_idempotency {
 
     #[tokio::test]
     async fn a_disabled_config_means_no_deduplication() {
-        let spec = opted_in("w3", IdempotencyConfig { enabled: false, ..Default::default() });
+        let spec = opted_in(
+            "w3",
+            IdempotencyConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
         assert_eq!(delivered(&factory(), &spec, "key-1").await, 2);
     }
 
     #[tokio::test]
     async fn actors_with_one_config_share_a_store_but_not_their_keys() {
         let factory = factory();
-        let (a, b) = (opted_in("w4", dedup_config()), opted_in("w5", dedup_config()));
+        let (a, b) = (
+            opted_in("w4", dedup_config()),
+            opted_in("w5", dedup_config()),
+        );
         assert_eq!(delivered(&factory, &a, "shared-key").await, 1);
-        assert_eq!(delivered(&factory, &b, "shared-key").await, 1, "keys are per mailbox");
-        let first = factory.idempotency.get(Some(&dedup_config())).await.unwrap().unwrap();
-        let again = factory.idempotency.get(Some(&dedup_config())).await.unwrap().unwrap();
+        assert_eq!(
+            delivered(&factory, &b, "shared-key").await,
+            1,
+            "keys are per mailbox"
+        );
+        let first = factory
+            .idempotency
+            .get(Some(&dedup_config()))
+            .await
+            .unwrap()
+            .unwrap();
+        let again = factory
+            .idempotency
+            .get(Some(&dedup_config()))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &again), "one store per configuration");
     }
 
@@ -190,7 +226,10 @@ mod mailbox_idempotency {
             let mut spec = ActorSpawnSpec::default();
             spec.config = Some(ActorConfig {
                 max_mailbox_size: shorthand,
-                mailbox: Some(MailboxConfig { capacity, ..Default::default() }),
+                mailbox: Some(MailboxConfig {
+                    capacity,
+                    ..Default::default()
+                }),
                 ..Default::default()
             });
             mailbox_config_for(&spec).capacity

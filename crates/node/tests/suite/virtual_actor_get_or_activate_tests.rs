@@ -6,15 +6,15 @@ use super::test_helpers::{
 };
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::Message;
 use plexspaces_actor::ActorBuilder;
-use plexspaces_test_utils::test_db::TestDb;
+use plexspaces_actor::Message;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType, RequestContextExt,
 };
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
 use plexspaces_test_utils::messages::create_test_message;
+use plexspaces_test_utils::test_db::TestDb;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -123,7 +123,10 @@ async fn test_get_or_activate_with_virtual_facet_eager() {
     let behavior = Box::new(TestActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -132,7 +135,8 @@ async fn test_get_or_activate_with_virtual_facet_eager() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -173,13 +177,22 @@ async fn test_get_or_activate_with_virtual_facet_lazy() {
     // Register BehaviorRegistry so that activate_virtual_actor can rebuild the actor
     // from its stored actor_type ("GenServer") when the lazy actor receives its first message.
     use plexspaces_actor::ServiceLocator;
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     registry
-        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
-            Box::pin(
-                async move { Ok(Box::new(TestActor::new()) as Box<dyn plexspaces_actor::Actor>) },
-            )
-        })
+        .register_simple(
+            &super::test_helpers::default_behavior_scope(),
+            "test",
+            "gen_server",
+            || {
+                Box::pin(async move {
+                    Ok(Box::new(TestActor::new()) as Box<dyn plexspaces_actor::Actor>)
+                })
+            },
+        )
         .await
         .unwrap();
 
@@ -189,7 +202,10 @@ async fn test_get_or_activate_with_virtual_facet_lazy() {
     let behavior = Box::new(TestActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -198,7 +214,8 @@ async fn test_get_or_activate_with_virtual_facet_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();

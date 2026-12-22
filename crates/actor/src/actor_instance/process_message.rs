@@ -50,7 +50,10 @@ enum Dispatch {
     /// A facet answered the message with this payload; the handler must not run.
     ShortCircuit(Vec<u8>),
     /// A facet refused the message; the handler must not run.
-    Reject { facet: String, rejection: FacetRejection },
+    Reject {
+        facet: String,
+        rejection: FacetRejection,
+    },
     /// Deliver to the handler, with the payload a facet substituted, if any.
     Call { replacement: Option<Vec<u8>> },
 }
@@ -75,7 +78,10 @@ pub(super) struct MessageFailure {
 impl MessageFailure {
     /// A failure after which the actor keeps running.
     fn recoverable(error: ActorError) -> Self {
-        Self { error, poisons_instance: false }
+        Self {
+            error,
+            poisons_instance: false,
+        }
     }
 }
 
@@ -121,7 +127,10 @@ impl MessageLoop {
     ///
     /// Borrows the message because the caller still needs it to settle it with the mailbox;
     /// the handler gets one clone.
-    pub(super) async fn process_message(&mut self, message: &Message) -> Result<(), MessageFailure> {
+    pub(super) async fn process_message(
+        &mut self,
+        message: &Message,
+    ) -> Result<(), MessageFailure> {
         let started = Instant::now();
         let slot = self.begin_message(message);
 
@@ -146,8 +155,14 @@ impl MessageLoop {
                 Box::pin(self.finish_rejected(message, &facet, &rejection, slot)).await
             }
             Dispatch::Call { replacement } => {
-                self.dispatch_to_behavior(message, replacement, interception.facets_attached, slot, started)
-                    .await
+                self.dispatch_to_behavior(
+                    message,
+                    replacement,
+                    interception.facets_attached,
+                    slot,
+                    started,
+                )
+                .await
             }
         }
     }
@@ -187,7 +202,12 @@ impl MessageLoop {
         let ack = crate::parallel::barrier_ack(self.actor_id.as_str(), message);
         let result = self
             .context
-            .send_reply(Some(&message.correlation_id), &message.sender_id, ActorId::clone(&self.actor_id), ack)
+            .send_reply(
+                Some(&message.correlation_id),
+                &message.sender_id,
+                ActorId::clone(&self.actor_id),
+                ack,
+            )
             .await
             .map_err(|e| ActorError::BehaviorError(format!("barrier ack failed: {e}")));
         match &result {
@@ -218,30 +238,50 @@ impl MessageLoop {
             .await;
         let dispatch = match outcome {
             Ok(BeforeInterceptOutcome::ShortCircuit(reply)) => Dispatch::ShortCircuit(reply),
-            Ok(BeforeInterceptOutcome::Reject { facet, rejection }) => Dispatch::Reject { facet, rejection },
+            Ok(BeforeInterceptOutcome::Reject { facet, rejection }) => {
+                Dispatch::Reject { facet, rejection }
+            }
             Ok(BeforeInterceptOutcome::CallActor) => Dispatch::Call { replacement: None },
-            Ok(BeforeInterceptOutcome::CallActorWithArgs(args)) => Dispatch::Call { replacement: Some(args) },
+            Ok(BeforeInterceptOutcome::CallActorWithArgs(args)) => Dispatch::Call {
+                replacement: Some(args),
+            },
             Err(error) => {
-                self.close_after_before_failure(&facets, message, &error).await;
+                self.close_after_before_failure(&facets, message, &error)
+                    .await;
                 return Err(ActorError::FacetError(error));
             }
         };
-        Ok(Interception { dispatch, facets_attached: true })
+        Ok(Interception {
+            dispatch,
+            facets_attached: true,
+        })
     }
 
     /// A before-hook failed. An earlier facet (durability journals `MessageReceived` there) may
     /// already have opened the message; the error path closes it so recovery does not replay a
     /// message that never ran.
-    async fn close_after_before_failure(&self, facets: &FacetContainer, message: &Message, error: &FacetError) {
+    async fn close_after_before_failure(
+        &self,
+        facets: &FacetContainer,
+        message: &Message,
+        error: &FacetError,
+    ) {
         self.metrics.record_intercept_error(error);
         tracing::error!(actor_id = %self.actor_id, method = %message.message_type, error = %error, "Facet interception error");
-        self.close_through_error_path(facets, &message.message_type, &error.to_string()).await;
+        self.close_through_error_path(facets, &message.message_type, &error.to_string())
+            .await;
     }
 
     /// Runs the facets' error hook for `method` and reports hook failures.
     async fn close_through_error_path(&self, facets: &FacetContainer, method: &str, reason: &str) {
         for close_error in facets.intercept_error(method, reason).await {
-            report_after_method_error(&self.actor_id, &self.context, method, "on_error", &close_error);
+            report_after_method_error(
+                &self.actor_id,
+                &self.context,
+                method,
+                "on_error",
+                &close_error,
+            );
         }
     }
 
@@ -261,7 +301,8 @@ impl MessageLoop {
     ) -> Result<(), MessageFailure> {
         {
             let facets = self.facets.read().await;
-            self.close_through_error_path(&facets, &message.message_type, SHORT_CIRCUITED_REASON).await;
+            self.close_through_error_path(&facets, &message.message_type, SHORT_CIRCUITED_REASON)
+                .await;
         }
         self.metrics.record_ok(slot, started.elapsed());
         self.metrics.record_short_circuit(slot);
@@ -290,9 +331,11 @@ impl MessageLoop {
     ) -> Result<(), MessageFailure> {
         {
             let facets = self.facets.read().await;
-            self.close_through_error_path(&facets, &message.message_type, &rejection.to_string()).await;
+            self.close_through_error_path(&facets, &message.message_type, &rejection.to_string())
+                .await;
         }
-        self.metrics.record_rejected(slot, facet, rejection.code_label());
+        self.metrics
+            .record_rejected(slot, facet, rejection.code_label());
         let is_ask = !message.correlation_id.is_empty() && !message.sender_id.is_empty();
         if is_ask {
             let payload = serde_json::json!({
@@ -300,8 +343,12 @@ impl MessageLoop {
                 "success": false,
                 "code": rejection.code_label(),
             });
-            self.send_facet_reply_of_type(message, ERROR_REPLY_TYPE.to_string(), payload.to_string().into_bytes())
-                .await;
+            self.send_facet_reply_of_type(
+                message,
+                ERROR_REPLY_TYPE.to_string(),
+                payload.to_string().into_bytes(),
+            )
+            .await;
         } else if tracing::enabled!(tracing::Level::WARN) {
             tracing::warn!(
                 actor_id = %self.actor_id,
@@ -319,11 +366,17 @@ impl MessageLoop {
     /// Sends the payload a facet produced back to the asking actor.
     async fn send_facet_reply(&self, message: &Message, payload: Vec<u8>) {
         let message_type = format!("{}_reply", message.message_type);
-        self.send_facet_reply_of_type(message, message_type, payload).await;
+        self.send_facet_reply_of_type(message, message_type, payload)
+            .await;
     }
 
     /// Sends `payload` as a `message_type` reply to the asking actor.
-    async fn send_facet_reply_of_type(&self, message: &Message, message_type: String, payload: Vec<u8>) {
+    async fn send_facet_reply_of_type(
+        &self,
+        message: &Message,
+        message_type: String,
+        payload: Vec<u8>,
+    ) {
         let reply = Message {
             id: format!("res-{}", ulid::Ulid::new()),
             payload,
@@ -336,7 +389,12 @@ impl MessageLoop {
         };
         let sent = self
             .context
-            .send_reply(Some(&message.correlation_id), &message.sender_id, ActorId::clone(&self.actor_id), reply)
+            .send_reply(
+                Some(&message.correlation_id),
+                &message.sender_id,
+                ActorId::clone(&self.actor_id),
+                reply,
+            )
             .await;
         match sent {
             Ok(()) => {
@@ -393,7 +451,11 @@ impl MessageLoop {
 
     /// Step 4: hands `delivered` to the behavior. The behavior write lock is released on return,
     /// before any after-method hook runs.
-    async fn call_handler(&self, original: &Message, delivered: Message) -> Result<(), BehaviorError> {
+    async fn call_handler(
+        &self,
+        original: &Message,
+        delivered: Message,
+    ) -> Result<(), BehaviorError> {
         let mut behavior = self.behavior.write().await;
         if tracing::enabled!(tracing::Level::DEBUG) {
             let kind = behavior.behavior_kind();
@@ -427,29 +489,50 @@ impl MessageLoop {
     /// error path so durability can journal the failure and recovery does not re-run the
     /// message. Facet errors in either path cannot change the handler's outcome; they are
     /// counted and logged.
-    async fn run_after_hooks(&self, message: &Message, payload: &[u8], result: &Result<(), BehaviorError>) {
+    async fn run_after_hooks(
+        &self,
+        message: &Message,
+        payload: &[u8],
+        result: &Result<(), BehaviorError>,
+    ) {
         let facets = self.facets.read().await;
         let method = message.message_type.as_str();
         match result {
             Ok(()) => {
-                if let Err(error) = facets.intercept_after(method, payload, &[], &message.headers).await {
-                    report_after_method_error(&self.actor_id, &self.context, method, "after_method", &error);
+                if let Err(error) = facets
+                    .intercept_after(method, payload, &[], &message.headers)
+                    .await
+                {
+                    report_after_method_error(
+                        &self.actor_id,
+                        &self.context,
+                        method,
+                        "after_method",
+                        &error,
+                    );
                 }
             }
             Err(handler_error) => {
-                self.close_through_error_path(&facets, method, &handler_error.to_string()).await;
+                self.close_through_error_path(&facets, method, &handler_error.to_string())
+                    .await;
             }
         }
     }
 
     /// Step 6: records the handler outcome and latency through the cached handles.
-    fn record_outcome(&mut self, slot: MessageSlot, started: Instant, result: &Result<(), BehaviorError>) {
+    fn record_outcome(
+        &mut self,
+        slot: MessageSlot,
+        started: Instant,
+        result: &Result<(), BehaviorError>,
+    ) {
         match result {
             Ok(()) => self.metrics.record_ok(slot, started.elapsed()),
             Err(error) => {
                 self.metrics.record_err(slot);
                 // Error path only: labelled by the error variant, never its payload text.
-                self.metrics.record_processing_error(slot, error_kind(error));
+                self.metrics
+                    .record_processing_error(slot, error_kind(error));
             }
         }
     }

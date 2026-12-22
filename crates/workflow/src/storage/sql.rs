@@ -18,7 +18,6 @@
 
 //! Workflow storage layer
 //!
-//! ## Purpose
 //! Manages workflow definitions, executions, step history and signals in a SQL database.
 //! Execution state lives in these tables; the executor records every step here.
 //! [`SqlWorkflowStorage`] is one of the two implementations of [`WorkflowStorage`], the storage
@@ -31,7 +30,7 @@
 //!   Pre-release: the schema is edited in place, so databases created by an earlier build must
 //!   be recreated (sqlx also rejects the changed migration checksums).
 //! - Database-agnostic SQL where possible; sqlx for type-safe queries.
-//! - Rows are read by one parser per row kind ([`parse_execution_row`], [`parse_step_row`]);
+//! - Rows are read by one parser per row kind (`parse_execution_row`, `parse_step_row`);
 //!   lists skip a row that does not parse, single reads report it.
 
 use prost::Message as ProstMessage;
@@ -50,13 +49,13 @@ use super::paging::{
     decode_key, encode_key, malformed_token, map_page, require_token_scope, scoped_fields,
     CursorPageRequest,
 };
+use super::transient::{storage_error, storage_error_in};
 use super::{
     is_in_flight, require_claim_decision, require_definition_part, require_filter_scope,
     require_node_id, require_scope, require_token_part, skip_unreadable, unreadable_row,
     ClaimDecision, MonotonicIds, RecoveryScope, WorkflowStorage, FINAL_STATUS_STRINGS,
 };
 use crate::types::*;
-use super::transient::{storage_error, storage_error_in};
 use async_trait::async_trait;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_common::paging::{overfetch_limit, Page};
@@ -160,13 +159,8 @@ enum SqlPool {
 
 /// Workflow storage for definitions, executions, step history and signals
 ///
-/// ## Purpose
-/// Provides SQL persistence for workflow definitions and executions; the executor records
-/// every status change, step attempt and signal here as it runs.
-///
-/// ## Database Support
-/// - **SQLite**: For testing and embedded use cases
-/// - **PostgreSQL**: For production multi-node deployments
+/// The executor records every status change, step attempt and signal here as it runs. SQLite
+/// is for tests and embedded use, PostgreSQL for multi-node deployments.
 #[derive(Clone)]
 pub struct SqlWorkflowStorage {
     pool: SqlPool,
@@ -268,21 +262,13 @@ async fn run_workflow_memory_schema_sqlite(pool: &SqlitePool) -> Result<(), Work
 }
 
 impl SqlWorkflowStorage {
-    /// Create in-memory storage for testing
-    ///
-    /// ## TDD Note
-    /// Minimal implementation to pass tests
+    /// In-memory SQLite database (inline schema, no migrations); for tests.
     pub async fn new_in_memory() -> Result<Self, WorkflowError> {
         Self::new_sqlite("sqlite::memory:").await
     }
 
-    /// Create SQLite storage (file-based or in-memory)
-    ///
-    /// ## Arguments
-    /// * `connection_string` - SQLite connection string (e.g., "sqlite://workflow.db" or "sqlite::memory:")
-    ///
-    /// ## Returns
-    /// SqlWorkflowStorage instance connected to SQLite database
+    /// Create SQLite storage (file-based or in-memory); `connection_string` is e.g.
+    /// `sqlite://workflow.db` or `sqlite::memory:`.
     pub async fn new_sqlite(connection_string: &str) -> Result<Self, WorkflowError> {
         let conn_str = Self::sqlite_connection_string(connection_string)?;
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -328,7 +314,10 @@ impl SqlWorkflowStorage {
             return Ok("sqlite::memory:".to_string());
         }
         let path = std::path::Path::new(connection_string);
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent).map_err(|e| {
                 WorkflowError::Storage(format!("Failed to create directory: {}", e))
             })?;
@@ -387,13 +376,7 @@ impl SqlWorkflowStorage {
         Ok(())
     }
 
-    /// Create PostgreSQL storage
-    ///
-    /// ## Arguments
-    /// * `connection_string` - PostgreSQL connection string (e.g., "postgresql://user:pass@localhost/dbname")
-    ///
-    /// ## Returns
-    /// SqlWorkflowStorage instance connected to PostgreSQL database
+    /// Create PostgreSQL storage; `connection_string` is e.g. `postgresql://user:pass@localhost/dbname`.
     pub async fn new_postgres(connection_string: &str) -> Result<Self, WorkflowError> {
         let pool = PgPool::connect(connection_string).await.map_err(|e| {
             WorkflowError::Storage(format!("Failed to connect to PostgreSQL: {}", e))
@@ -439,7 +422,9 @@ impl SqlWorkflowStorage {
 
     /// Runs `template` (see [`Self::dialect`]) with `binds` and returns the rows it changed.
     async fn execute(&self, template: &str, binds: &[Bind<'_>]) -> Result<u64, WorkflowError> {
-        self.execute_raw(template, binds).await.map_err(storage_error)
+        self.execute_raw(template, binds)
+            .await
+            .map_err(storage_error)
     }
 
     /// Like [`Self::execute`], with the database error as it is, for a caller that gives one
@@ -498,7 +483,12 @@ impl SqlWorkflowStorage {
         limit: usize,
     ) -> Result<Page<WorkflowExecutionRow>, WorkflowError> {
         let fetched = self
-            .fetch_rows(template, binds, execution_keyed::<SqliteRow>, execution_keyed::<PgRow>)
+            .fetch_rows(
+                template,
+                binds,
+                execution_keyed::<SqliteRow>,
+                execution_keyed::<PgRow>,
+            )
             .await?;
         let mut page = map_page(Keyed::page(fetched, limit), |keyed| {
             skip_unreadable("execution", &keyed.id, keyed.row)
@@ -571,24 +561,31 @@ impl SqlWorkflowStorage {
                 vec!["?"; ids.len()].join(",")
             ));
             let labels: Vec<(String, String, String)> = match &self.pool {
-                SqlPool::Sqlite(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
-                    .fetch_all(pool)
-                    .await
-                    .map_err(storage_error)?
-                    .iter()
-                    .map(|row| Ok((column(row, 0)?, column(row, 1)?, column(row, 2)?)))
-                    .collect::<Result<_, WorkflowError>>()?,
-                SqlPool::Postgres(pool) => bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
-                    .fetch_all(pool)
-                    .await
-                    .map_err(storage_error)?
-                    .iter()
-                    .map(|row| Ok((column(row, 0)?, column(row, 1)?, column(row, 2)?)))
-                    .collect::<Result<_, WorkflowError>>()?,
+                SqlPool::Sqlite(pool) => {
+                    bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
+                        .fetch_all(pool)
+                        .await
+                        .map_err(storage_error)?
+                        .iter()
+                        .map(|row| Ok((column(row, 0)?, column(row, 1)?, column(row, 2)?)))
+                        .collect::<Result<_, WorkflowError>>()?
+                }
+                SqlPool::Postgres(pool) => {
+                    bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
+                        .fetch_all(pool)
+                        .await
+                        .map_err(storage_error)?
+                        .iter()
+                        .map(|row| Ok((column(row, 0)?, column(row, 1)?, column(row, 2)?)))
+                        .collect::<Result<_, WorkflowError>>()?
+                }
             };
             let mut by_execution: HashMap<String, HashMap<String, String>> = HashMap::new();
             for (execution_id, key, value) in labels {
-                by_execution.entry(execution_id).or_default().insert(key, value);
+                by_execution
+                    .entry(execution_id)
+                    .or_default()
+                    .insert(key, value);
             }
             for row in chunk {
                 row.labels = by_execution.remove(&row.execution_id).unwrap_or_default();
@@ -661,20 +658,11 @@ impl SqlWorkflowStorage {
         }
     }
 
-    /// Create file-based persistent storage (SQLite)
+    /// Create file-based SQLite storage at `path` (e.g. `workflow.db`), so workflows survive a
+    /// restart and can be recovered after a node crash.
     ///
-    /// ## Purpose
-    /// Creates a SQLite database file that persists across restarts,
-    /// enabling workflow recovery after node crashes or interruptions.
-    ///
-    /// ## Arguments
-    /// * `path` - Path to SQLite database file (e.g., "workflow.db")
-    ///
-    /// ## Returns
-    /// SqlWorkflowStorage instance connected to the file-based database
-    ///
-    /// ## Errors
-    /// WorkflowError if database connection or migration fails
+    /// # Errors
+    /// `WorkflowError` if the connection or migration fails.
     pub async fn new_file(path: &str) -> Result<Self, WorkflowError> {
         Self::new_sqlite(path).await
     }

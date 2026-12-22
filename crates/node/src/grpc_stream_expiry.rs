@@ -18,7 +18,6 @@
 
 //! Ends a gRPC response at the expiry of the token that authorized it.
 //!
-//! ## Purpose
 //! The auth layer checks a token when a call opens. A server stream (`Health/Watch`,
 //! `StreamMessages`, `StreamConnectedNodes`, `DownloadBlob`, ...) can outlive that token, so
 //! an expired or since-revoked credential would keep receiving data. Wrapping the response body
@@ -38,10 +37,10 @@
 //!   latest the credential could have been used anyway.
 
 use axum::{body::Body, response::Response};
-use futures::StreamExt as _;
-use http_body_util::{BodyStream, StreamBody};
 use bytes::Bytes;
+use futures::StreamExt as _;
 use http_body::Frame;
+use http_body_util::{BodyStream, StreamBody};
 use plexspaces_common::{Clock, GrpcKind};
 use std::pin::Pin;
 use std::time::Duration;
@@ -70,8 +69,8 @@ pub(crate) fn end_at_expiry(response: Response, exp_secs: i64, clock: &dyn Clock
         .max(0);
     // A huge `exp` must not overflow the instant arithmetic; a deadline beyond the horizon is
     // never reached by a real stream anyway.
-    let remaining = Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(0))
-        .min(MAX_EXPIRY_HORIZON);
+    let remaining =
+        Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(0)).min(MAX_EXPIRY_HORIZON);
     let deadline = tokio::time::Instant::now() + remaining;
     let (parts, body) = response.into_parts();
     let on_expiry = expiry_frame(GrpcKind::of_headers(&parts.headers));
@@ -114,8 +113,20 @@ fn expiry_frame(kind: Option<GrpcKind>) -> Option<Frame<Bytes>> {
         return Some(Frame::data(Bytes::from(frame)));
     }
     let mut trailers = axum::http::HeaderMap::new();
-    trailers.insert("grpc-status", status.to_string().parse().expect("digits are a header value"));
-    trailers.insert("grpc-message", EXPIRED_MESSAGE.replace(' ', "%20").parse().expect("percent-encoded text"));
+    trailers.insert(
+        "grpc-status",
+        status
+            .to_string()
+            .parse()
+            .expect("digits are a header value"),
+    );
+    trailers.insert(
+        "grpc-message",
+        EXPIRED_MESSAGE
+            .replace(' ', "%20")
+            .parse()
+            .expect("percent-encoded text"),
+    );
     Some(Frame::trailers(trailers))
 }
 
@@ -127,7 +138,12 @@ mod tests {
     use std::sync::Arc;
 
     /// A response whose body stays open until the returned sender is dropped.
-    fn open_stream(content_type: &str) -> (tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>, Response) {
+    fn open_stream(
+        content_type: &str,
+    ) -> (
+        tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+        Response,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
         let response = Response::builder()
@@ -156,12 +172,18 @@ mod tests {
         let last = body.frame().await.unwrap().unwrap();
         let trailers = last.into_trailers().unwrap();
         assert_eq!(trailers["grpc-status"], "16");
-        assert!(trailers["grpc-message"].to_str().unwrap().contains("expired"));
+        assert!(trailers["grpc-message"]
+            .to_str()
+            .unwrap()
+            .contains("expired"));
         assert!(body.frame().await.is_none(), "nothing follows the status");
         tx.send(Ok(Bytes::from_static(b"late")))
             .await
             .expect_err("the handler's stream is cancelled");
-        assert!(tx.is_closed(), "the send failed because the receiving side was dropped");
+        assert!(
+            tx.is_closed(),
+            "the send failed because the receiving side was dropped"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -183,9 +205,14 @@ mod tests {
         let mut body = end_at_expiry(response, 1_030, clock.as_ref()).into_body();
 
         tokio::time::advance(Duration::from_secs(29)).await;
-        tx.send(Ok(Bytes::from_static(b"still-valid"))).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"still-valid")))
+            .await
+            .unwrap();
         let frame = body.frame().await.unwrap().unwrap();
-        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"still-valid"));
+        assert_eq!(
+            frame.into_data().unwrap(),
+            Bytes::from_static(b"still-valid")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -206,7 +233,13 @@ mod tests {
         let (_tx, response) = open_stream("application/grpc");
         let mut body = end_at_expiry(response, 1_000, clock.as_ref()).into_body();
 
-        let trailers = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
+        let trailers = body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
         assert_eq!(trailers["grpc-status"], "16");
     }
 

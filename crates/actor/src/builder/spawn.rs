@@ -32,11 +32,9 @@ impl ActorBuilder {
     /// The actor lives in the tenant and namespace of `ctx`. The returned reference is bound to
     /// the actor's mailbox.
     ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext for tenant isolation (first parameter)
-    /// * `service_locator` - ServiceLocator to get the registry and facet manager from
+    /// `service_locator` supplies the registry and facet manager.
     ///
-    /// ## Example
+    /// # Examples
     /// ```rust,ignore
     /// let ctx = RequestContext::new_without_auth("tenant-123".to_string(), "production".to_string());
     /// let actor_ref = ActorBuilder::new(Box::new(MyBehavior))
@@ -72,8 +70,7 @@ impl ActorBuilder {
         );
         Self::attach_facets(&actor, facets).await?;
 
-        // init -> on_activate -> background message loop; registering after start makes the
-        // actor visible to discovery and routing only once it runs.
+        // Registering after start makes the actor visible to routing only once it runs.
         let join_handle = actor
             .start()
             .await
@@ -91,7 +88,11 @@ impl ActorBuilder {
             .await;
         if let Err(refusal) = actor.register_started(&registry, visibility).await {
             facet_manager
-                .remove_facets(ctx.tenant_id(), actor.id().namespace(), actor.id().to_string())
+                .remove_facets(
+                    ctx.tenant_id(),
+                    actor.id().namespace(),
+                    actor.id().to_string(),
+                )
                 .await;
             return Err(refusal.into());
         }
@@ -112,7 +113,10 @@ impl ActorBuilder {
     async fn node_services(
         service_locator: &Arc<dyn crate::ServiceLocator>,
     ) -> Result<
-        (Arc<crate::ActorRegistry>, Arc<plexspaces_facet::FacetManager>),
+        (
+            Arc<crate::ActorRegistry>,
+            Arc<plexspaces_facet::FacetManager>,
+        ),
         Box<dyn std::error::Error + Send + Sync>,
     > {
         let registry = service_locator.actor_registry().await.ok_or_else(|| {

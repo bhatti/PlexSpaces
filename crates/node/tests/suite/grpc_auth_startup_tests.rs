@@ -22,9 +22,7 @@ use plexspaces_proto::object_registry::v1::{
     object_registry_client, DiscoverRequest, LookupRequest, ObjectRegistration, ObjectType,
 };
 
-use super::test_helpers::{
-    capture_logs, start_node_until_listening, RunningNode, HANG_GUARD,
-};
+use super::test_helpers::{capture_logs, start_node_until_listening, RunningNode, HANG_GUARD};
 
 pub(super) struct AuthNode {
     pub(super) node: Arc<Node>,
@@ -77,7 +75,13 @@ pub(super) async fn auth_node_with(
         },
     )
     .await;
-    AuthNode { node, port, key, db, _dir: dir }
+    AuthNode {
+        node,
+        port,
+        key,
+        db,
+        _dir: dir,
+    }
 }
 
 /// Starts the node and returns once it is ready, or its start error. The server runs as long as
@@ -93,7 +97,10 @@ async fn start_refuses_to_run_with_auth_but_without_a_persistent_jwt_key() {
 
     let error = start(&auth).await.unwrap_err();
 
-    assert!(matches!(&error, NodeError::ConfigError(m) if m.contains("JWT key")), "{error}");
+    assert!(
+        matches!(&error, NodeError::ConfigError(m) if m.contains("JWT key")),
+        "{error}"
+    );
 }
 
 /// Gives the node a seed node, i.e. a peer it would send its node token to.
@@ -112,7 +119,10 @@ async fn start_refuses_to_send_the_node_token_over_plaintext_without_the_opt_in(
 
     let error = start(&auth).await.unwrap_err();
 
-    assert!(matches!(&error, NodeError::ConfigError(m) if m.contains("plaintext")), "{error}");
+    assert!(
+        matches!(&error, NodeError::ConfigError(m) if m.contains("plaintext")),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -122,7 +132,9 @@ async fn a_node_without_seed_nodes_needs_neither_tls_nor_the_plaintext_opt_in() 
     // connection manager's interceptor still refuses to send one over plaintext.
     let auth = auth_node("startup-lone", true, false).await;
 
-    let _running = start(&auth).await.expect("a lone node starts with auth on and no TLS");
+    let _running = start(&auth)
+        .await
+        .expect("a lone node starts with auth on and no TLS");
 }
 
 /// Points the node's JWT config at `key_path`, which need not exist.
@@ -153,8 +165,14 @@ async fn start_refuses_to_generate_a_missing_key_file_when_the_node_has_seed_nod
     let error = start(&auth).await.unwrap_err();
 
     let named = missing.to_string_lossy().to_string();
-    assert!(matches!(&error, NodeError::ConfigError(m) if m.contains(&named)), "{error}");
-    assert!(!missing.exists(), "a clustered node must not create its own key");
+    assert!(
+        matches!(&error, NodeError::ConfigError(m) if m.contains(&named)),
+        "{error}"
+    );
+    assert!(
+        !missing.exists(),
+        "a clustered node must not create its own key"
+    );
 }
 
 #[tokio::test]
@@ -164,7 +182,9 @@ async fn a_node_without_seed_nodes_still_generates_a_missing_key_file() {
     let missing = auth._dir.path().join("generated-jwt-es256.pem");
     use_key_file(&auth, &missing).await;
 
-    let _running = start(&auth).await.expect("a lone node may generate its key");
+    let _running = start(&auth)
+        .await
+        .expect("a lone node may generate its key");
 
     assert!(missing.exists());
 }
@@ -226,7 +246,9 @@ async fn disabled_auth_on_a_public_bind_starts_with_the_explicit_opt_in_and_warn
     let auth = unauthenticated_node("startup-open-optin", "0.0.0.0:{port}", true).await;
     let (logs, _subscriber) = capture_logs();
 
-    let _running = start(&auth).await.expect("the opt-in allows a public unauthenticated bind");
+    let _running = start(&auth)
+        .await
+        .expect("the opt-in allows a public unauthenticated bind");
 
     let output = logs.output();
     assert!(output.contains("AUTHENTICATION IS DISABLED"), "{output}");
@@ -236,7 +258,9 @@ async fn disabled_auth_on_a_public_bind_starts_with_the_explicit_opt_in_and_warn
 #[serial]
 async fn the_auth_switch_is_frozen_when_the_node_starts() {
     let auth = auth_node("startup-frozen", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let locator = auth.node.service_locator();
     assert!(!locator.is_auth_disabled().await);
 
@@ -276,7 +300,10 @@ async fn every_classified_method_exists_on_the_real_server() {
     let _running = start(&auth).await.expect("an auth-disabled node starts");
 
     let base = format!("http://127.0.0.1:{port}");
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     // Per service: (methods the server routes, methods it answers UNIMPLEMENTED). A service the
     // node does not register in this setup (blob storage, dashboard) is unrouted as a whole;
     // for any service it does register, every classified method must be routed.
@@ -290,7 +317,10 @@ async fn every_classified_method_exists_on_the_real_server() {
             .unwrap();
         // The generated router answers an unknown path with a bare UNIMPLEMENTED; a handler
         // that is itself unimplemented says why in `grpc-message`.
-        let unimplemented = response.headers().get("grpc-status").and_then(|v| v.to_str().ok())
+        let unimplemented = response
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
             == Some("12")
             && !response.headers().contains_key("grpc-message");
         let service = path.rsplit_once('/').unwrap().0.to_string();
@@ -367,11 +397,19 @@ pub(super) fn tenant_token(
 #[serial]
 async fn the_started_node_rejects_unauthenticated_calls_to_every_service_and_enforces_the_policy() {
     let auth = auth_node("startup-wired", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     let grpc_status = |r: &reqwest::Response| {
-        r.headers().get("grpc-status").and_then(|v| v.to_str().ok()).map(str::to_string)
+        r.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
     };
 
     let mut checked = 0;
@@ -394,7 +432,11 @@ async fn the_started_node_rejects_unauthenticated_calls_to_every_service_and_enf
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
         checked += 1;
     }
     assert!(checked > 100, "the whole policy table was exercised");
@@ -411,7 +453,9 @@ async fn the_started_node_rejects_unauthenticated_calls_to_every_service_and_enf
     // A non-admin user is denied the control plane; the layer is in front of the handler.
     let member = user_token(&auth.key, false);
     let denied = h2
-        .post(format!("{base}/plexspaces.node.v1.NodeService/ConnectNodes"))
+        .post(format!(
+            "{base}/plexspaces.node.v1.NodeService/ConnectNodes"
+        ))
         .header("content-type", "application/grpc")
         .bearer_auth(&member)
         .send()
@@ -421,7 +465,9 @@ async fn the_started_node_rejects_unauthenticated_calls_to_every_service_and_enf
 
     // A cookie does not authenticate an RPC.
     let cookie = h2
-        .post(format!("{base}/plexspaces.actor.v1.ActorService/ListActors"))
+        .post(format!(
+            "{base}/plexspaces.actor.v1.ActorService/ListActors"
+        ))
         .header("content-type", "application/grpc")
         .header("cookie", format!("plexspaces_token={member}"))
         .send()
@@ -434,27 +480,40 @@ async fn the_started_node_rejects_unauthenticated_calls_to_every_service_and_enf
 #[serial]
 async fn the_shutdown_rpc_is_system_only_and_a_denied_call_does_not_stop_the_node() {
     let auth = auth_node("startup-shutdown-denied", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
 
     // A tenant admin is still not the system: the policy layer answers PERMISSION_DENIED (7)
     // before the handler could start the shutdown.
     for admin in [false, true] {
         let denied = h2
-            .post(format!("{base}/plexspaces.system.v1.SystemService/Shutdown"))
+            .post(format!(
+                "{base}/plexspaces.system.v1.SystemService/Shutdown"
+            ))
             .header("content-type", "application/grpc")
             .bearer_auth(user_token(&auth.key, admin))
             .send()
             .await
             .unwrap();
-        let status = denied.headers().get("grpc-status").and_then(|v| v.to_str().ok());
+        let status = denied
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok());
         assert_eq!(status, Some("7"), "admin={admin}");
     }
 
     // The node never started its shutdown, so a caller that asks for it starts the first one.
     use plexspaces_service_traits::NodeShutdown;
-    assert!(auth.node.shutdown_in_background(), "no denied call started a shutdown");
+    assert!(
+        auth.node.shutdown_in_background(),
+        "no denied call started a shutdown"
+    );
     tokio::time::timeout(HANG_GUARD, auth.node.shutdown(HANG_GUARD))
         .await
         .expect("the shutdown did not finish")
@@ -468,30 +527,49 @@ async fn the_shutdown_rpc_is_system_only_and_a_denied_call_does_not_stop_the_nod
 #[serial]
 async fn a_started_node_refuses_a_namespace_outside_the_token_grant() {
     let auth = auth_node("startup-namespace-grant", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     let restricted = user_token_holding(&auth.key, false, &["team-a"]);
     let call = |namespace: &'static str, token: String| {
-        h2.post(format!("{base}/plexspaces.actor.v1.ActorService/ListActors"))
-            .header("content-type", "application/grpc")
-            .header("x-namespace", namespace)
-            .header("x-allowed-namespaces", "*")
-            .bearer_auth(token)
-            .send()
+        h2.post(format!(
+            "{base}/plexspaces.actor.v1.ActorService/ListActors"
+        ))
+        .header("content-type", "application/grpc")
+        .header("x-namespace", namespace)
+        .header("x-allowed-namespaces", "*")
+        .bearer_auth(token)
+        .send()
     };
 
     let outside = call("team-b", restricted.clone()).await.unwrap();
     assert_eq!(outside.headers()["grpc-status"], "7");
-    let message = outside.headers()["grpc-message"].to_str().unwrap().to_string();
-    assert!(!message.contains("team-a"), "the grant is not listed: {message}");
+    let message = outside.headers()["grpc-message"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !message.contains("team-a"),
+        "the grant is not listed: {message}"
+    );
 
     let inside = call("team-a", restricted).await.unwrap();
     assert_ne!(inside.headers()["grpc-status"], "7");
     assert_ne!(inside.headers()["grpc-status"], "16");
 
-    let none = call("team-a", user_token_holding(&auth.key, false, &[])).await.unwrap();
-    assert_eq!(none.headers()["grpc-status"], "7", "a token without namespaces reaches none");
+    let none = call("team-a", user_token_holding(&auth.key, false, &[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        none.headers()["grpc-status"],
+        "7",
+        "a token without namespaces reaches none"
+    );
 }
 
 /// An application that starts and stops without doing anything; its name is its namespace.
@@ -552,8 +630,15 @@ async fn two_namespaces(name: &str) -> TwoNamespaces {
     use plexspaces_common::{RequestContext, RequestContextExt};
 
     let auth = auth_node(name, true, true).await;
-    let running = start(&auth).await.expect("a node with a key and the opt-in starts");
-    let registry = auth.node.service_locator().get_object_registry().await.expect("registry");
+    let running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
+    let registry = auth
+        .node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("registry");
     for namespace in ["team-a", "team-b"] {
         let ctx = RequestContext::new_without_auth("tenant-a".to_string(), namespace.to_string());
         let worker = ObjectRegistration {
@@ -565,7 +650,11 @@ async fn two_namespaces(name: &str) -> TwoNamespaces {
             ..Default::default()
         };
         registry.register(&ctx, worker).await.unwrap();
-        auth.node.application_manager().register(&ctx, Box::new(Idle(namespace))).await.unwrap();
+        auth.node
+            .application_manager()
+            .register(&ctx, Box::new(Idle(namespace)))
+            .await
+            .unwrap();
     }
     let channel = tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{}", auth.port))
         .unwrap()
@@ -617,19 +706,37 @@ async fn a_registry_lookup_is_refused_outside_the_tokens_grant_and_finds_inside_
     let nothing = &fixture.nothing;
     let lookup = lookup_of_worker();
 
-    let own = objects.lookup(with_token(lookup.clone(), &restricted, "team-a")).await.unwrap();
+    let own = objects
+        .lookup(with_token(lookup.clone(), &restricted, "team-a"))
+        .await
+        .unwrap();
     let found = own.into_inner();
     assert!(found.found);
     assert_eq!(found.registration.unwrap().namespace, "team-a");
     for namespace in ["team-b", ""] {
-        let denied = objects.lookup(with_token(lookup.clone(), &restricted, namespace)).await;
-        assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied, "{namespace:?}");
+        let denied = objects
+            .lookup(with_token(lookup.clone(), &restricted, namespace))
+            .await;
+        assert_eq!(
+            denied.unwrap_err().code(),
+            tonic::Code::PermissionDenied,
+            "{namespace:?}"
+        );
     }
-    let other = objects.lookup(with_token(lookup.clone(), &wildcard, "team-b")).await.unwrap();
+    let other = objects
+        .lookup(with_token(lookup.clone(), &wildcard, "team-b"))
+        .await
+        .unwrap();
     assert_eq!(other.into_inner().registration.unwrap().namespace, "team-b");
     for namespace in ["team-a", "team-b", ""] {
-        let denied = objects.lookup(with_token(lookup.clone(), &nothing, namespace)).await;
-        assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied, "{namespace:?}");
+        let denied = objects
+            .lookup(with_token(lookup.clone(), &nothing, namespace))
+            .await;
+        assert_eq!(
+            denied.unwrap_err().code(),
+            tonic::Code::PermissionDenied,
+            "{namespace:?}"
+        );
     }
 }
 
@@ -646,15 +753,26 @@ async fn registry_and_application_lists_show_each_token_only_its_namespaces() {
         ("wildcard", &fixture.wildcard, vec!["team-a", "team-b"]),
         ("no grant", &fixture.nothing, vec![]),
     ] {
-        let rows = objects.discover(with_token(discover_actors(), token, "")).await.unwrap();
-        assert_eq!(namespaces_of(rows.into_inner().registrations), visible, "discover / {label}");
+        let rows = objects
+            .discover(with_token(discover_actors(), token, ""))
+            .await
+            .unwrap();
+        assert_eq!(
+            namespaces_of(rows.into_inner().registrations),
+            visible,
+            "discover / {label}"
+        );
 
         let listed = applications
             .list_applications(with_token(ListApplicationsRequest::default(), token, ""))
             .await
             .unwrap()
             .into_inner();
-        let names: Vec<_> = listed.applications.iter().map(|a| a.name.as_str()).collect();
+        let names: Vec<_> = listed
+            .applications
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
         assert_eq!(names, visible, "list applications / {label}");
     }
 }
@@ -668,15 +786,29 @@ async fn a_list_naming_a_namespace_outside_the_grant_is_refused_not_emptied() {
     let (mut objects, mut applications) = (fixture.objects.clone(), fixture.applications.clone());
     let restricted = &fixture.restricted;
 
-    let named = DiscoverRequest { namespace: "team-b".to_string(), ..discover_actors() };
+    let named = DiscoverRequest {
+        namespace: "team-b".to_string(),
+        ..discover_actors()
+    };
     let denied = objects.discover(with_token(named, &restricted, "")).await;
     assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
-    let denied = objects.discover(with_token(discover_actors(), &restricted, "team-b")).await;
+    let denied = objects
+        .discover(with_token(discover_actors(), &restricted, "team-b"))
+        .await;
     assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
-    let own_rows = objects.discover(with_token(discover_actors(), &restricted, "team-a")).await;
-    assert_eq!(namespaces_of(own_rows.unwrap().into_inner().registrations), ["team-a"]);
+    let own_rows = objects
+        .discover(with_token(discover_actors(), &restricted, "team-a"))
+        .await;
+    assert_eq!(
+        namespaces_of(own_rows.unwrap().into_inner().registrations),
+        ["team-a"]
+    );
     let denied = applications
-        .list_applications(with_token(ListApplicationsRequest::default(), &restricted, "team-b"))
+        .list_applications(with_token(
+            ListApplicationsRequest::default(),
+            &restricted,
+            "team-b",
+        ))
         .await;
     assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
 }
@@ -685,7 +817,9 @@ async fn a_list_naming_a_namespace_outside_the_grant_is_refused_not_emptied() {
 #[serial]
 async fn http_metrics_and_node_listing_are_closed_to_other_tenants_on_a_started_node() {
     let auth = auth_node("startup-http-metrics", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
     let http = reqwest::Client::new();
     // The recorder is installed by the node, so series recorded now are exposed.
@@ -707,9 +841,18 @@ async fn http_metrics_and_node_listing_are_closed_to_other_tenants_on_a_started_
         .text()
         .await
         .unwrap();
-    assert!(body.contains("plexspaces_isolation_http_total{tenant_id=\"tenant-a\"} 1"), "{body}");
-    assert!(!body.contains("tenant-b"), "another tenant's series leaked: {body}");
-    assert!(!body.contains("plexspaces_isolation_http_node_level"), "node-level series leaked: {body}");
+    assert!(
+        body.contains("plexspaces_isolation_http_total{tenant_id=\"tenant-a\"} 1"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("tenant-b"),
+        "another tenant's series leaked: {body}"
+    );
+    assert!(
+        !body.contains("plexspaces_isolation_http_node_level"),
+        "node-level series leaked: {body}"
+    );
 
     // The node list is cluster infrastructure: closed to every user token, admin or not.
     for admin in [false, true] {
@@ -719,6 +862,10 @@ async fn http_metrics_and_node_listing_are_closed_to_other_tenants_on_a_started_
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN, "admin={admin}");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "admin={admin}"
+        );
     }
 }

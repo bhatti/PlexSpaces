@@ -107,11 +107,14 @@ impl StartReport {
     pub fn is_success(&self) -> bool {
         self.abnormal.is_none()
             && self.groups.iter().all(|group| {
-            group.invalid.is_none()
-                && group.apps.iter().all(|app| {
-                    matches!(app.outcome, StartOutcome::Started | StartOutcome::SkippedRunning)
-                })
-        })
+                group.invalid.is_none()
+                    && group.apps.iter().all(|app| {
+                        matches!(
+                            app.outcome,
+                            StartOutcome::Started | StartOutcome::SkippedRunning
+                        )
+                    })
+            })
     }
 
     /// The report of a start of one requested application, as the error `start` returns.
@@ -151,11 +154,12 @@ impl StartReport {
                 _ => {}
             }
         }
-        if group
-            .apps
-            .iter()
-            .any(|app| matches!(app.outcome, StartOutcome::NotAttempted(NotAttempted::ShuttingDown)))
-        {
+        if group.apps.iter().any(|app| {
+            matches!(
+                app.outcome,
+                StartOutcome::NotAttempted(NotAttempted::ShuttingDown)
+            )
+        }) {
             return Err(ApplicationError::ShuttingDown);
         }
         for app in group.apps {
@@ -181,7 +185,11 @@ mod tests {
     use super::*;
 
     fn app(name: &str, outcome: StartOutcome) -> AppStart {
-        AppStart { tenant_id: "t".to_string(), name: name.to_string(), outcome }
+        AppStart {
+            tenant_id: "t".to_string(),
+            name: name.to_string(),
+            outcome,
+        }
     }
 
     fn failure() -> ApplicationError {
@@ -189,12 +197,21 @@ mod tests {
     }
 
     fn report(apps: Vec<AppStart>) -> StartReport {
-        StartReport { groups: vec![GroupReport { apps, invalid: None }], ..Default::default() }
+        StartReport {
+            groups: vec![GroupReport {
+                apps,
+                invalid: None,
+            }],
+            ..Default::default()
+        }
     }
 
     #[test]
     fn a_report_of_started_and_running_applications_is_a_success() {
-        let report = report(vec![app("db", StartOutcome::SkippedRunning), app("web", StartOutcome::Started)]);
+        let report = report(vec![
+            app("db", StartOutcome::SkippedRunning),
+            app("web", StartOutcome::Started),
+        ]);
         assert!(report.is_success());
         assert!(report.into_single_result().is_ok());
     }
@@ -203,8 +220,14 @@ mod tests {
     fn one_failed_group_makes_the_report_unsuccessful_whatever_the_others_did() {
         let report = StartReport {
             groups: vec![
-                GroupReport { apps: vec![app("a", StartOutcome::Started)], invalid: None },
-                GroupReport { apps: vec![app("b", StartOutcome::Failed(failure()))], invalid: None },
+                GroupReport {
+                    apps: vec![app("a", StartOutcome::Started)],
+                    invalid: None,
+                },
+                GroupReport {
+                    apps: vec![app("b", StartOutcome::Failed(failure()))],
+                    invalid: None,
+                },
             ],
             ..Default::default()
         };
@@ -218,25 +241,41 @@ mod tests {
     fn a_dependency_that_fails_first_returns_its_own_error_whatever_waited_behind_it() {
         let report = report(vec![
             app("db", StartOutcome::Failed(failure())),
-            app("web", StartOutcome::NotAttempted(NotAttempted::GroupFailed { failed: "db".to_string() })),
+            app(
+                "web",
+                StartOutcome::NotAttempted(NotAttempted::GroupFailed {
+                    failed: "db".to_string(),
+                }),
+            ),
         ]);
-        assert!(matches!(report.into_single_result(), Err(ApplicationError::StartupFailed(_))));
+        assert!(matches!(
+            report.into_single_result(),
+            Err(ApplicationError::StartupFailed(_))
+        ));
     }
 
     #[test]
     fn an_abnormal_batch_is_not_a_success_and_its_single_result_is_an_error() {
         let report = StartReport {
-            groups: vec![GroupReport { apps: vec![app("a", StartOutcome::Started)], invalid: None }],
+            groups: vec![GroupReport {
+                apps: vec![app("a", StartOutcome::Started)],
+                invalid: None,
+            }],
             abnormal: Some("panicked".to_string()),
         };
         assert!(!report.is_success());
-        assert!(matches!(report.into_single_result(), Err(ApplicationError::LifecycleTaskFailed(message)) if message == "panicked"));
+        assert!(
+            matches!(report.into_single_result(), Err(ApplicationError::LifecycleTaskFailed(message)) if message == "panicked")
+        );
     }
 
     #[test]
     fn a_failure_of_the_only_application_returns_its_own_error() {
         let report = report(vec![app("only", StartOutcome::Failed(failure()))]);
-        assert!(matches!(report.into_single_result(), Err(ApplicationError::StartupFailed(_))));
+        assert!(matches!(
+            report.into_single_result(),
+            Err(ApplicationError::StartupFailed(_))
+        ));
     }
 
     #[test]
@@ -248,7 +287,12 @@ mod tests {
             app("top", StartOutcome::Failed(failure())),
         ]);
         match report.into_single_result() {
-            Err(ApplicationError::StartAborted { application, rolled_back, rollback_failed, .. }) => {
+            Err(ApplicationError::StartAborted {
+                application,
+                rolled_back,
+                rollback_failed,
+                ..
+            }) => {
                 assert_eq!(application, "top");
                 assert_eq!(rolled_back, ["y", "x"]);
                 assert_eq!(rollback_failed, ["z"]);
@@ -261,11 +305,20 @@ mod tests {
     fn an_invalid_group_returns_its_error() {
         let report = StartReport {
             groups: vec![GroupReport {
-                apps: vec![app("a", StartOutcome::NotAttempted(NotAttempted::InvalidGroup))],
-                invalid: Some(ApplicationError::DependencyCycle(vec!["a".into(), "a".into()])),
+                apps: vec![app(
+                    "a",
+                    StartOutcome::NotAttempted(NotAttempted::InvalidGroup),
+                )],
+                invalid: Some(ApplicationError::DependencyCycle(vec![
+                    "a".into(),
+                    "a".into(),
+                ])),
             }],
             ..Default::default()
         };
-        assert!(matches!(report.into_single_result(), Err(ApplicationError::DependencyCycle(_))));
+        assert!(matches!(
+            report.into_single_result(),
+            Err(ApplicationError::DependencyCycle(_))
+        ));
     }
 }

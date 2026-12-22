@@ -226,7 +226,9 @@ pub fn actor_metrics_from_exposition_for_namespace(
         None => sum_counter_for_labels(exposition, name, &[("namespace", namespace)]),
     };
     let on_node = |name: &str| {
-        node_id.map_or(0, |node| sum_counter_for_labels(exposition, name, &[("node_id", node)]))
+        node_id.map_or(0, |node| {
+            sum_counter_for_labels(exposition, name, &[("node_id", node)])
+        })
     };
     let failed = in_namespace("plexspaces_actor_messages_failed_total");
     ActorMetrics {
@@ -444,10 +446,17 @@ plexspaces_actor_messages_routed_total{tenant_id="t2",namespace="app1"} 7
 plexspaces_actor_shard_operations_total{node_id="n1"} 4
 "#;
         let t1 = actor_metrics_from_exposition_for_namespace(text, Some("t1"), "app1", None, true);
-        assert_eq!(t1.messages_routed, 10, "the other tenant's namespace of the same name is not summed");
-        assert_eq!(t1.shard_operations_total, 0, "node-wide shard counters are system-scope only");
+        assert_eq!(
+            t1.messages_routed, 10,
+            "the other tenant's namespace of the same name is not summed"
+        );
+        assert_eq!(
+            t1.shard_operations_total, 0,
+            "node-wide shard counters are system-scope only"
+        );
 
-        let system = actor_metrics_from_exposition_for_namespace(text, None, "app1", Some("n1"), true);
+        let system =
+            actor_metrics_from_exposition_for_namespace(text, None, "app1", Some("n1"), true);
         assert_eq!(system.messages_routed, 17);
         assert_eq!(system.shard_operations_total, 4);
     }

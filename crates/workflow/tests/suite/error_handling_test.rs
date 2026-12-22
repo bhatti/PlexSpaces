@@ -24,9 +24,9 @@
 
 use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 use plexspaces_workflow::*;
 use serde_json::json;
-use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 use std::sync::Arc;
 
 fn executor(storage: &Arc<dyn WorkflowStorage>) -> WorkflowExecutor {
@@ -84,9 +84,9 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-greater-than", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-greater-than", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -153,9 +153,9 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-less-than", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-less-than", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -193,13 +193,9 @@ async fn test_wait_invalid_timestamp() -> Result<(), Box<dyn std::error::Error>>
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = executor(&storage).start_execution(
-        &ctx,
-        "wait-invalid-timestamp",
-        "1.0",
-        json!({}),
-    )
-    .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "wait-invalid-timestamp", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -242,13 +238,9 @@ async fn test_signal_missing_config() -> Result<(), Box<dyn std::error::Error>> 
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = executor(&storage).start_execution(
-        &ctx,
-        "signal-missing-config",
-        "1.0",
-        json!({}),
-    )
-    .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "signal-missing-config", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -281,13 +273,9 @@ async fn test_wait_missing_duration() -> Result<(), Box<dyn std::error::Error>> 
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = executor(&storage).start_execution(
-        &ctx,
-        "wait-missing-duration",
-        "1.0",
-        json!({}),
-    )
-    .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "wait-missing-duration", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -359,9 +347,9 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-non-numeric", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-non-numeric", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -428,9 +416,9 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-float-gt", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-float-gt", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -496,9 +484,9 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-float-lt", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-float-lt", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -536,7 +524,9 @@ async fn test_execute_from_state_empty_workflow() -> Result<(), Box<dyn std::err
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
 
-    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
+    executor(&storage)
+        .execute_from_state(&ctx, &execution_id)
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -580,9 +570,9 @@ async fn test_choice_invalid_next_step() -> Result<(), Box<dyn std::error::Error
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-invalid-next", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-invalid-next", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -635,9 +625,9 @@ async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Err
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-no-match", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-no-match", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -703,9 +693,9 @@ async fn test_choice_path_invalid_next() -> Result<(), Box<dyn std::error::Error
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-path-invalid", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-path-invalid", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(

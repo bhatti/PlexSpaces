@@ -20,9 +20,9 @@
 
 use std::sync::Arc;
 
+use crate::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use async_trait::async_trait;
 use plexspaces_keyvalue::locks::MemoryLockManager;
-use crate::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 
 use crate::facet_factories::{
     HttpClientFacetFactory, LocatorOutboundHttpClient, LockFacetFactory, ProcessGroupFacetFactory,
@@ -38,9 +38,10 @@ pub(super) fn http_client_factory() -> HttpClientFacetFactory {
 }
 
 pub(super) async fn object_registry() -> Arc<dyn ObjectRegistry> {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-        .await
-        .unwrap();
+    let repo =
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
+            .await
+            .unwrap();
     Arc::new(ObjectRegistryImpl::new(Arc::new(repo)))
 }
 
@@ -113,7 +114,8 @@ impl ProcessGroupService for TestProcessGroupService {
         _group_name: &str,
         _topic: Option<&str>,
         _message: crate::Message,
-    ) -> Result<plexspaces_service_traits::PublishOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<plexspaces_service_traits::PublishOutcome, Box<dyn std::error::Error + Send + Sync>>
+    {
         Ok(Default::default())
     }
 }

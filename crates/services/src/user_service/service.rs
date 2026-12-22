@@ -24,6 +24,7 @@ pub struct UserServiceImpl {
 }
 
 impl UserServiceImpl {
+    /// A handler over the three repositories; `service_locator` resolves request contexts.
     pub fn new(
         user_repo: Arc<dyn UserRepository>,
         tenant_repo: Arc<dyn TenantRepository>,
@@ -62,7 +63,11 @@ impl UserServiceImpl {
         )
         .await
         .map_err(|e| {
-            plexspaces_actor::request_context_status(&e, plexspaces_actor::FallbackStatus::Unauthenticated, "")
+            plexspaces_actor::request_context_status(
+                &e,
+                plexspaces_actor::FallbackStatus::Unauthenticated,
+                "",
+            )
         })
     }
 }

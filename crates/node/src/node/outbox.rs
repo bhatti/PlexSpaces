@@ -46,10 +46,17 @@ impl MessageDelivery for RegistryDelivery {
     async fn deliver(&self, message: &Message) -> Result<(), DeliveryError> {
         let target = ActorId::from_canonical(&message.receiver_id)
             .map_err(|e| DeliveryError::Transient(format!("bad receiver id: {e}")))?;
-        match self.registry.tell(&self.ctx, &target, message.clone()).await {
+        match self
+            .registry
+            .tell(&self.ctx, &target, message.clone())
+            .await
+        {
             Ok(()) => Ok(()),
             Err(error @ ActorRegistryError::MailboxFull { retry_after_ms, .. }) => {
-                Err(DeliveryError::Capacity { message: error.to_string(), retry_after_ms })
+                Err(DeliveryError::Capacity {
+                    message: error.to_string(),
+                    retry_after_ms,
+                })
             }
             Err(error) => Err(DeliveryError::Transient(error.to_string())),
         }
@@ -80,14 +87,21 @@ impl Node {
                     .to_string(),
             ));
         }
-        let repository = self.service_locator.get_channel_repository().await.ok_or_else(|| {
-            NodeError::ConfigError(
-                "runtime.outbox needs the shared database's channel repository".to_string(),
-            )
-        })?;
+        let repository = self
+            .service_locator
+            .get_channel_repository()
+            .await
+            .ok_or_else(|| {
+                NodeError::ConfigError(
+                    "runtime.outbox needs the shared database's channel repository".to_string(),
+                )
+            })?;
         let registry = self.actor_registry().await?;
         let delivery: DeliveryFactory = Arc::new(move |ctx, _destination| {
-            Arc::new(RegistryDelivery { registry: registry.clone(), ctx: ctx.clone() })
+            Arc::new(RegistryDelivery {
+                registry: registry.clone(),
+                ctx: ctx.clone(),
+            })
         });
         let service = OutboxRelayService::start(
             &config,

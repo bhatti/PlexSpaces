@@ -167,11 +167,18 @@ impl SwimProtocol {
 /// Health status of the SWIM protocol
 #[derive(Debug, Clone)]
 pub struct SwimHealthStatus {
+    /// Whether the protocol loop is running.
     pub is_running: bool,
+    /// This node's incarnation: raised to refute a suspicion about itself.
     pub local_incarnation: u64,
+    /// Members known in any state.
     pub total_members: usize,
+    /// Members currently alive.
     pub alive_members: usize,
+    /// Members under suspicion, not yet declared dead.
     pub suspect_members: usize,
+    /// Members declared dead and not yet reaped.
     pub dead_members: usize,
+    /// Protocol counters at the time of the snapshot.
     pub stats: SwimStatsSnapshot,
 }

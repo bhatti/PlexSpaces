@@ -352,7 +352,11 @@ mod tests {
         .await;
 
         assert!(!met);
-        assert_eq!(checks.load(Ordering::SeqCst), 5, "one check per second until the deadline");
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            5,
+            "one check per second until the deadline"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -373,7 +377,10 @@ mod tests {
         // step of the 5 s.
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
-        assert!(elapsed <= Duration::from_secs(5) + PAUSED_STEP, "{elapsed:?}");
+        assert!(
+            elapsed <= Duration::from_secs(5) + PAUSED_STEP,
+            "{elapsed:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -389,7 +396,11 @@ mod tests {
 
         assert!(!met);
         assert_eq!(started.elapsed(), Duration::from_millis(50));
-        assert_eq!(checks.load(Ordering::SeqCst), 51, "one check per step, the first at 0 ms");
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            51,
+            "one check per step, the first at 0 ms"
+        );
     }
 
     #[tokio::test(start_paused = true)]

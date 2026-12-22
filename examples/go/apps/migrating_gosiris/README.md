@@ -2,6 +2,8 @@
 
 **Use Case**: Industrial IoT monitoring — temperature/humidity sensors across data center zones reporting to an aggregation actor that computes rolling statistics and detects anomalies.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## PlexSpaces Abstractions Used
 
 | Abstraction | Usage |
@@ -59,3 +61,7 @@ PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli 
 | `build.sh` | TinyGo WASM build |
 | `test.sh` | Deploy + integration test with benchmarks |
 | `native/sensor_system.go` | Gosiris-style reference implementation |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

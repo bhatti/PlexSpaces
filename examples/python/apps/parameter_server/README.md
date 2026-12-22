@@ -64,3 +64,7 @@ cd examples/python/apps/parameter_server
 - The leader uses shard-group placement with `from_registry`, so worker actor IDs come from the framework and the example does not invent remote actor IDs itself.
 - The supervisor declares one reusable `worker` child type, which is what `create_shard_group(actor_type="worker")` resolves through the registered behavior factory on every node.
 - Worker replies carry per-iteration latency and throughput details, while node-local `ApplicationMetrics` provide the final per-node and per-role totals printed by `test.sh`.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

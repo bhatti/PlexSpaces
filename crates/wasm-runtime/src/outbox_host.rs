@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
-//
-// Shared outbox host logic for WASM actors.
-// Uses the core ConcurrencyLimiter (AIMD) from `plexspaces_channel::outbox` and compute_backoff
-// from plexspaces-common — the same flow control that embedded Rust actors get. Limiter, stats
-// and metrics live in the actor's [`ScopeOutbox`], shared by all actors of its tenant/namespace.
+
+//! Shared outbox host logic for WASM actors.
+//! Uses the core ConcurrencyLimiter (AIMD) from `plexspaces_channel::outbox` and compute_backoff
+//! from plexspaces-common — the same flow control that embedded Rust actors get. Limiter, stats
+//! and metrics live in the actor's [`ScopeOutbox`], shared by all actors of its tenant/namespace.
 
 use crate::host_functions::HostFunctions;
 use crate::outbox_scopes::ScopeOutbox;
@@ -220,7 +220,10 @@ mod tests {
 
     fn test_outbox() -> Arc<ScopeOutbox> {
         OutboxScopes::default()
-            .outbox_for(&RequestContext::new_without_auth("tenant".into(), "ns".into()))
+            .outbox_for(&RequestContext::new_without_auth(
+                "tenant".into(),
+                "ns".into(),
+            ))
             .unwrap()
     }
 
@@ -308,21 +311,36 @@ mod tests {
         };
         let (a1, a2, b) = (host("tenant-a"), host("tenant-a"), host("tenant-b"));
         let oa1 = a1.outbox_scope().unwrap();
-        assert!(Arc::ptr_eq(&oa1, &a2.outbox_scope().unwrap()), "actors of one scope share");
+        assert!(
+            Arc::ptr_eq(&oa1, &a2.outbox_scope().unwrap()),
+            "actors of one scope share"
+        );
         assert_eq!(oa1.limiter.scope().tenant_id, "tenant-a");
 
         let permit = oa1.limiter.try_acquire().unwrap();
         oa1.limiter.on_rejection(permit);
         assert_eq!(a2.outbox_scope().unwrap().limiter.current_limit(), 5);
-        assert_eq!(b.outbox_scope().unwrap().limiter.current_limit(), 10, "tenant-b is unaffected");
+        assert_eq!(
+            b.outbox_scope().unwrap().limiter.current_limit(),
+            10,
+            "tenant-b is unaffected"
+        );
     }
 
     #[test]
     fn host_functions_without_a_tenant_or_registry_have_no_outbox() {
         let no_tenant = HostFunctions::new().with_outbox_scopes(Arc::new(OutboxScopes::default()));
-        assert!(no_tenant.outbox_scope().err().unwrap().contains("tenant_id"));
+        assert!(no_tenant
+            .outbox_scope()
+            .err()
+            .unwrap()
+            .contains("tenant_id"));
         let no_registry = HostFunctions::new().with_tenant("t".into(), "ns".into());
-        assert!(no_registry.outbox_scope().err().unwrap().contains("registry"));
+        assert!(no_registry
+            .outbox_scope()
+            .err()
+            .unwrap()
+            .contains("registry"));
     }
 
     /// Sender whose `send_message` results follow a script; once the script is empty it succeeds.
@@ -359,7 +377,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::GuestMessageSender for ScriptedSender {
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
+        async fn send_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), GuestSendError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.script.lock().unwrap().pop_front().unwrap_or(Ok(()))
         }
@@ -382,7 +406,14 @@ mod tests {
             }
         }
 
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
+        async fn ask(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: u64,
+        ) -> Result<Vec<u8>, GuestSendError> {
             Ok(Vec::new())
         }
 
@@ -419,15 +450,24 @@ mod tests {
     }
 
     fn exhausted() -> Result<(), GuestSendError> {
-        Err(GuestSendError::new(SendErrorKind::ResourceExhausted, "mailbox full"))
+        Err(GuestSendError::new(
+            SendErrorKind::ResourceExhausted,
+            "mailbox full",
+        ))
     }
 
     /// Two retries at 100 ms then 200 ms, no jitter.
     fn policy() -> plexspaces_proto::common::v1::RetryPolicy {
         plexspaces_proto::common::v1::RetryPolicy {
             max_attempts: 2,
-            initial_delay: Some(prost_types::Duration { seconds: 0, nanos: 100_000_000 }),
-            max_delay: Some(prost_types::Duration { seconds: 10, nanos: 0 }),
+            initial_delay: Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 100_000_000,
+            }),
+            max_delay: Some(prost_types::Duration {
+                seconds: 10,
+                nanos: 0,
+            }),
             backoff_multiplier: 2.0,
             jitter_ratio: 0.0,
             ..Default::default()
@@ -456,7 +496,10 @@ mod tests {
     async fn delivery_increases_the_limit_additively() {
         let (outbox, sender) = (test_outbox(), ScriptedSender::new([]));
         let result = dispatch(&sender, &outbox).await;
-        assert_eq!(result, serde_json::json!({"accepted": 1, "queued": 0, "rejected": 0, "aimd_limit": 11}));
+        assert_eq!(
+            result,
+            serde_json::json!({"accepted": 1, "queued": 0, "rejected": 0, "aimd_limit": 11})
+        );
         assert_eq!(outbox.limiter.in_flight(), 0);
     }
 
@@ -466,7 +509,10 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = dispatch(&sender, &outbox).await;
         // 10 halved to 5 by the rejection, then +1 by the delivery after the retry.
-        assert_eq!(result, serde_json::json!({"accepted": 1, "queued": 0, "rejected": 0, "aimd_limit": 6}));
+        assert_eq!(
+            result,
+            serde_json::json!({"accepted": 1, "queued": 0, "rejected": 0, "aimd_limit": 6})
+        );
         assert_eq!(sender.calls(), 2);
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(100));
         assert_eq!(outbox.limiter.in_flight(), 0);
@@ -482,18 +528,31 @@ mod tests {
         let result = dispatch(&sender, &outbox).await;
         // First send plus two retries; each rejection halves 10 -> 5 -> 2 -> 1.
         assert_eq!(sender.calls(), 3);
-        assert_eq!(result, serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 1}));
+        assert_eq!(
+            result,
+            serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 1})
+        );
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(300));
     }
 
     #[tokio::test(start_paused = true)]
     async fn permanent_errors_are_not_retried_and_leave_the_limit_alone() {
-        let (outbox, sender) = (test_outbox(), ScriptedSender::new([Err("actor not found".into())]));
+        let (outbox, sender) = (
+            test_outbox(),
+            ScriptedSender::new([Err("actor not found".into())]),
+        );
         let start = tokio::time::Instant::now();
         let result = dispatch(&sender, &outbox).await;
-        assert_eq!(result, serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 10}));
+        assert_eq!(
+            result,
+            serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 10})
+        );
         assert_eq!(sender.calls(), 1);
-        assert_eq!(start.elapsed(), std::time::Duration::ZERO, "no backoff for a permanent error");
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::ZERO,
+            "no backoff for a permanent error"
+        );
         assert_eq!(outbox.limiter.in_flight(), 0, "the permit is released");
     }
 
@@ -505,7 +564,10 @@ mod tests {
             .collect();
         let start = tokio::time::Instant::now();
         let result = dispatch(&sender, &outbox).await;
-        assert_eq!(result, serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 10}));
+        assert_eq!(
+            result,
+            serde_json::json!({"accepted": 0, "queued": 0, "rejected": 1, "aimd_limit": 10})
+        );
         assert_eq!(sender.calls(), 0);
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(300));
         drop(held);
@@ -531,15 +593,20 @@ mod tests {
         );
         let result = dispatch(&sender, &outbox).await;
         assert_eq!(result["queued"], 1);
-        assert_eq!((result["accepted"].clone(), result["rejected"].clone()), (0.into(), 0.into()));
+        assert_eq!(
+            (result["accepted"].clone(), result["rejected"].clone()),
+            (0.into(), 0.into())
+        );
         assert_eq!(sender.stored(), Some(vec!["target".to_string()]));
         assert_eq!(outbox.stats().queued, 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_permanent_failure_is_stored_in_the_node_outbox() {
-        let (outbox, sender) =
-            (test_outbox(), ScriptedSender::new([Err("destination down".into())]).with_outbox());
+        let (outbox, sender) = (
+            test_outbox(),
+            ScriptedSender::new([Err("destination down".into())]).with_outbox(),
+        );
         let result = dispatch(&sender, &outbox).await;
         assert_eq!(result["queued"], 1);
         assert_eq!(sender.calls(), 1, "not retried in process");
@@ -548,7 +615,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn without_an_outbox_a_give_up_is_rejected_not_persisted() {
-        let (outbox, sender) = (test_outbox(), ScriptedSender::new([Err("destination down".into())]));
+        let (outbox, sender) = (
+            test_outbox(),
+            ScriptedSender::new([Err("destination down".into())]),
+        );
         let result = dispatch(&sender, &outbox).await;
         assert_eq!(result["queued"], 0);
         assert_eq!(result["rejected"], 1);

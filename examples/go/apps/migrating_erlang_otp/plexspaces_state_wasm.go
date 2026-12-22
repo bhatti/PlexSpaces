@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots SlidingWindowLimiter after each message.
+// MarshalStateWASM snapshots SlidingWindowLimiter for a checkpoint.
 func (a *SlidingWindowLimiter) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"window_size_ms":   uint64(a.WindowSizeMs),

@@ -18,7 +18,6 @@
 
 //! Limits how many failed authentications one client address may make.
 //!
-//! ## Purpose
 //! Token guessing is stopped by the signature, but a flood of bad tokens still costs a
 //! signature check each. After [`FAILED_AUTH_MAX`] counted failures within
 //! [`FAILED_AUTH_WINDOW`] a client address is answered before its token is read.
@@ -96,7 +95,10 @@ struct ClientKeys {
 impl ClientKeys {
     fn of(addr: IpAddr) -> Self {
         match addr {
-            IpAddr::V4(v4) => Self { primary: ClientKey::V4(u32::from(v4)), aggregate: None },
+            IpAddr::V4(v4) => Self {
+                primary: ClientKey::V4(u32::from(v4)),
+                aggregate: None,
+            },
             IpAddr::V6(v6) => {
                 let bits = u128::from(v6);
                 Self {
@@ -187,10 +189,25 @@ impl LimiterState {
             Some(window) if !window.is_over(now_ms) => {
                 window.failures = window.failures.saturating_add(1);
             }
-            Some(window) => *window = Window { started_ms: now_ms, failures: 1 },
+            Some(window) => {
+                *window = Window {
+                    started_ms: now_ms,
+                    failures: 1,
+                }
+            }
             None => {
                 // The key is absent, so a returned entry is the least recently used one evicted.
-                if self.windows.push(key, Window { started_ms: now_ms, failures: 1 }).is_some() {
+                if self
+                    .windows
+                    .push(
+                        key,
+                        Window {
+                            started_ms: now_ms,
+                            failures: 1,
+                        },
+                    )
+                    .is_some()
+                {
                     metrics::counter!("plexspaces_auth_limiter_evictions_total").increment(1);
                 }
             }
@@ -225,8 +242,14 @@ impl FailedAuthLimiter {
             Some(capacity) => capacity,
             None => panic!("FAILED_AUTH_MAX_KEYS must not be zero"),
         };
-        let state = LimiterState { windows: LruCache::new(CAPACITY), in_flight: HashMap::new() };
-        Self { clock, state: Mutex::new(state) }
+        let state = LimiterState {
+            windows: LruCache::new(CAPACITY),
+            in_flight: HashMap::new(),
+        };
+        Self {
+            clock,
+            state: Mutex::new(state),
+        }
     }
 
     /// Reserves a slot for a request of `client`, or `Err(retry after)` when the failures of any
@@ -307,7 +330,9 @@ const OPEN_REQUEST_RETRY: Duration = Duration::from_secs(1);
 enum Slot {
     Held,
     /// The slot was given back; `failure_counted` tells whether a failure was counted with it.
-    Settled { failure_counted: bool },
+    Settled {
+        failure_counted: bool,
+    },
 }
 
 /// A slot taken by [`FailedAuthLimiter::admit`], settled by the auth layer's [`AuthDecision`], by
@@ -321,20 +346,29 @@ struct Reservation {
 
 impl Reservation {
     fn new(limiter: Arc<FailedAuthLimiter>, keys: Option<ClientKeys>) -> Arc<Self> {
-        Arc::new(Self { limiter, keys, slot: Mutex::new(Slot::Held) })
+        Arc::new(Self {
+            limiter,
+            keys,
+            slot: Mutex::new(Slot::Held),
+        })
     }
 
     /// Releases the slot if it is held and counts the failure if `failed` and not yet counted.
     /// Returns whether a failure was counted by this call.
     fn settle(&self, failed: bool) -> bool {
         let Some(keys) = self.keys else { return false };
-        let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let failure_counted = match *slot {
             Slot::Held => {
                 self.limiter.settle(keys, failed);
                 failed
             }
-            Slot::Settled { failure_counted: false } if failed => {
+            Slot::Settled {
+                failure_counted: false,
+            } if failed => {
                 self.limiter.count_failure(keys);
                 true
             }
@@ -362,7 +396,10 @@ pub struct FailedAuthGuard {
 impl FailedAuthGuard {
     /// A guard with empty counts that reads time from `clock`.
     pub fn new(clock: Arc<dyn Clock>, proxies: TrustedProxies) -> Self {
-        Self { limiter: Arc::new(FailedAuthLimiter::new(clock)), proxies: Arc::new(proxies) }
+        Self {
+            limiter: Arc::new(FailedAuthLimiter::new(clock)),
+            proxies: Arc::new(proxies),
+        }
     }
 
     /// The warning to log at startup, if the proxy list leaves the limiter keyed wrongly.
@@ -401,7 +438,10 @@ async fn enforce(
             // proxy that names no client must not lock out the clients behind it.
             metrics::counter!("plexspaces_auth_limiter_unkeyed_requests_total", "reason" => reason.label())
                 .increment(1);
-            tracing::debug!(reason = reason.label(), "failed-auth limiter: no client to key on");
+            tracing::debug!(
+                reason = reason.label(),
+                "failed-auth limiter: no client to key on"
+            );
             return next.run(request).await;
         }
     };
@@ -422,10 +462,16 @@ async fn enforce(
     };
     // The auth layer settles the slot at its decision; the reservation is also settled when the
     // response is known and, if this future is cancelled, on drop.
-    let sink = Arc::new(DecisionSink { reservation: reservation.clone(), surface });
+    let sink = Arc::new(DecisionSink {
+        reservation: reservation.clone(),
+        surface,
+    });
     request.extensions_mut().insert(AuthDecision::new(sink));
     let response = next.run(request).await;
-    count_metric(surface, reservation.settle(response.extensions().get::<CountedAuthFailure>().is_some()));
+    count_metric(
+        surface,
+        reservation.settle(response.extensions().get::<CountedAuthFailure>().is_some()),
+    );
     response
 }
 
@@ -466,8 +512,10 @@ impl Unkeyed {
 
 /// The client of the request: the peer, or when the peer is a trusted proxy the client it names.
 fn client_address(request: &Request, proxies: &TrustedProxies) -> Result<IpAddr, Unkeyed> {
-    let ConnectInfo(peer) =
-        request.extensions().get::<ConnectInfo<SocketAddr>>().ok_or(Unkeyed::NoPeer)?;
+    let ConnectInfo(peer) = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .ok_or(Unkeyed::NoPeer)?;
     let peer = canonical_ip(peer.ip());
     if !proxies.contains(peer) {
         return Ok(peer);
@@ -508,21 +556,23 @@ fn too_many_failures(request: &Request, retry_after: Duration) -> Response {
     let kind = GrpcKind::of_headers(request.headers());
     let mut response = match kind {
         // gRPC clients read the status from headers, so the refusal is HTTP 200 with grpc-status.
-        Some(kind) => crate::grpc_auth::rejection_response(
-            Status::resource_exhausted(MESSAGE),
-            kind.is_web(),
-        ),
+        Some(kind) => {
+            crate::grpc_auth::rejection_response(Status::resource_exhausted(MESSAGE), kind.is_web())
+        }
         None => {
             let body = serde_json::json!({ "code": 429, "message": MESSAGE }).to_string();
             let mut response = Response::new(Body::from(body));
             *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
             response
         }
     };
-    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
     response
 }
 
@@ -541,27 +591,42 @@ mod tests {
     const CLIENT: &str = "203.0.113.9:4000";
 
     fn counted(status: StatusCode) -> Response {
-        let mut response = Response::builder().status(status).body(Body::empty()).unwrap();
+        let mut response = Response::builder()
+            .status(status)
+            .body(Body::empty())
+            .unwrap();
         response.extensions_mut().insert(CountedAuthFailure);
         response
     }
 
     fn uncounted(status: StatusCode) -> Response {
-        Response::builder().status(status).body(Body::empty()).unwrap()
+        Response::builder()
+            .status(status)
+            .body(Body::empty())
+            .unwrap()
     }
 
     /// An app whose routes answer with the outcome each auth layer would mark.
     fn app(clock: Arc<ManualClock>, proxies: &[&str]) -> Router {
         let routes = Router::new()
-            .route(BAD_TOKEN_PATH, get(|| async { counted(StatusCode::UNAUTHORIZED) }))
+            .route(
+                BAD_TOKEN_PATH,
+                get(|| async { counted(StatusCode::UNAUTHORIZED) }),
+            )
             .route(GRPC_PATH, post(|| async { counted(StatusCode::OK) }))
             .route(WS_PATH, get(|| async { counted(StatusCode::UNAUTHORIZED) }))
             .route(
                 NO_CREDENTIAL_PATH,
                 get(|| async { uncounted(StatusCode::UNAUTHORIZED) }),
             )
-            .route("/forbidden", get(|| async { uncounted(StatusCode::FORBIDDEN) }))
-            .route("/unavailable", get(|| async { uncounted(StatusCode::SERVICE_UNAVAILABLE) }))
+            .route(
+                "/forbidden",
+                get(|| async { uncounted(StatusCode::FORBIDDEN) }),
+            )
+            .route(
+                "/unavailable",
+                get(|| async { uncounted(StatusCode::SERVICE_UNAVAILABLE) }),
+            )
             .route(OK_PATH, get(|| async { uncounted(StatusCode::OK) }));
         let proxies: Vec<String> = proxies.iter().map(|p| p.to_string()).collect();
         let guard = FailedAuthGuard::new(clock, TrustedProxies::parse(&proxies).unwrap());
@@ -584,12 +649,19 @@ mod tests {
 
     async fn status_of(app: &Router, path: &str, peer: &str) -> StatusCode {
         let method = if path == GRPC_PATH { "POST" } else { "GET" };
-        app.clone().oneshot(request(method, path, peer, &[])).await.unwrap().status()
+        app.clone()
+            .oneshot(request(method, path, peer, &[]))
+            .await
+            .unwrap()
+            .status()
     }
 
     async fn fail_times(app: &Router, path: &str, peer: &str, times: u32) {
         for _ in 0..times {
-            assert_ne!(status_of(app, path, peer).await, StatusCode::TOO_MANY_REQUESTS);
+            assert_ne!(
+                status_of(app, path, peer).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
         }
     }
 
@@ -598,7 +670,11 @@ mod tests {
         let app = app(Arc::new(ManualClock::new()), &[]);
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
 
-        let response = app.clone().oneshot(request("GET", OK_PATH, CLIENT, &[])).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request("GET", OK_PATH, CLIENT, &[]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::RETRY_AFTER], "60");
     }
@@ -610,10 +686,17 @@ mod tests {
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
         clock.advance(Duration::from_secs(45));
 
-        let blocked = app.clone().oneshot(request("GET", OK_PATH, CLIENT, &[])).await.unwrap();
+        let blocked = app
+            .clone()
+            .oneshot(request("GET", OK_PATH, CLIENT, &[]))
+            .await
+            .unwrap();
         assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(blocked.headers()[header::RETRY_AFTER], "15");
-        assert_eq!(status_of(&app, OK_PATH, "203.0.113.10:4000").await, StatusCode::OK);
+        assert_eq!(
+            status_of(&app, OK_PATH, "203.0.113.10:4000").await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -621,13 +704,19 @@ mod tests {
         let clock = Arc::new(ManualClock::new());
         let app = app(clock.clone(), &[]);
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
-        assert_eq!(status_of(&app, OK_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_of(&app, OK_PATH, CLIENT).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         clock.advance(FAILED_AUTH_WINDOW);
         assert_eq!(status_of(&app, OK_PATH, CLIENT).await, StatusCode::OK);
         // A new window: the tenth failure of it passes again.
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
-        assert_eq!(status_of(&app, OK_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_of(&app, OK_PATH, CLIENT).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -646,7 +735,10 @@ mod tests {
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
         clock.advance(Duration::from_secs(59));
         for _ in 0..50 {
-            assert_eq!(status_of(&app, BAD_TOKEN_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                status_of(&app, BAD_TOKEN_PATH, CLIENT).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
         }
         clock.advance(Duration::from_secs(1));
         assert_eq!(status_of(&app, OK_PATH, CLIENT).await, StatusCode::OK);
@@ -657,8 +749,11 @@ mod tests {
         let app = app(Arc::new(ManualClock::new()), &[]);
         fail_times(&app, GRPC_PATH, CLIENT, FAILED_AUTH_MAX).await;
 
-        let response =
-            app.clone().oneshot(request("POST", GRPC_PATH, CLIENT, &[])).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request("POST", GRPC_PATH, CLIENT, &[]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()["grpc-status"],
@@ -671,7 +766,10 @@ mod tests {
     async fn a_websocket_upgrade_counts_and_is_refused_like_any_request() {
         let app = app(Arc::new(ManualClock::new()), &[]);
         fail_times(&app, WS_PATH, CLIENT, FAILED_AUTH_MAX).await;
-        assert_eq!(status_of(&app, WS_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_of(&app, WS_PATH, CLIENT).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -680,7 +778,10 @@ mod tests {
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, 4).await;
         fail_times(&app, GRPC_PATH, CLIENT, 3).await;
         fail_times(&app, WS_PATH, CLIENT, 3).await;
-        assert_eq!(status_of(&app, OK_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_of(&app, OK_PATH, CLIENT).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -692,7 +793,10 @@ mod tests {
             status_of(&app, OK_PATH, "[2001:db8:1:2::77]:4000").await,
             StatusCode::TOO_MANY_REQUESTS
         );
-        assert_eq!(status_of(&app, OK_PATH, "[2001:db8:1:3::1]:4000").await, StatusCode::OK);
+        assert_eq!(
+            status_of(&app, OK_PATH, "[2001:db8:1:3::1]:4000").await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -708,14 +812,26 @@ mod tests {
     async fn a_connection_without_a_peer_address_is_not_limited() {
         let app = app(Arc::new(ManualClock::new()), &[]);
         for _ in 0..FAILED_AUTH_MAX * 2 {
-            let request = Request::builder().uri(BAD_TOKEN_PATH).body(Body::empty()).unwrap();
+            let request = Request::builder()
+                .uri(BAD_TOKEN_PATH)
+                .body(Body::empty())
+                .unwrap();
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
     }
 
-    async fn forwarded_status(app: &Router, peer: &str, forwarded: &[&str], path: &str) -> StatusCode {
-        app.clone().oneshot(request("GET", path, peer, forwarded)).await.unwrap().status()
+    async fn forwarded_status(
+        app: &Router,
+        peer: &str,
+        forwarded: &[&str],
+        path: &str,
+    ) -> StatusCode {
+        app.clone()
+            .oneshot(request("GET", path, peer, forwarded))
+            .await
+            .unwrap()
+            .status()
     }
 
     #[tokio::test]
@@ -733,7 +849,10 @@ mod tests {
             forwarded_status(&app, CLIENT, &["198.51.100.250"], OK_PATH).await,
             StatusCode::TOO_MANY_REQUESTS
         );
-        assert_eq!(status_of(&app, OK_PATH, "198.51.100.0:1").await, StatusCode::OK);
+        assert_eq!(
+            status_of(&app, OK_PATH, "198.51.100.0:1").await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -768,7 +887,10 @@ mod tests {
                 );
             }
             // The proxy is not locked out, so the other clients behind it keep their budget.
-            assert_eq!(forwarded_status(&app, proxy, &[], OK_PATH).await, StatusCode::OK);
+            assert_eq!(
+                forwarded_status(&app, proxy, &[], OK_PATH).await,
+                StatusCode::OK
+            );
             assert_eq!(
                 forwarded_status(&app, proxy, &["203.0.113.50"], OK_PATH).await,
                 StatusCode::OK
@@ -777,7 +899,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwarded_entries_are_read_right_to_left_and_those_left_of_the_answer_are_not_parsed() {
+    async fn forwarded_entries_are_read_right_to_left_and_those_left_of_the_answer_are_not_parsed()
+    {
         let app = app(Arc::new(ManualClock::new()), &["10.0.0.0/8"]);
         let proxy = "10.1.1.1:5000";
         // The entry the proxy added is right of a client-written garbage entry: it still keys.
@@ -809,7 +932,13 @@ mod tests {
         ] {
             assert_eq!(forwarded_entry(entry), Some(ip(expected)), "{entry}");
         }
-        for entry in ["", "unknown", "203.0.113.9:port", "[2001:db8::7", "203.0.113.9:70000"] {
+        for entry in [
+            "",
+            "unknown",
+            "203.0.113.9:port",
+            "[2001:db8::7",
+            "203.0.113.9:70000",
+        ] {
             assert_eq!(forwarded_entry(entry), None, "{entry}");
         }
     }
@@ -833,9 +962,21 @@ mod tests {
     #[tokio::test]
     async fn a_non_loopback_ipv4_mapped_peer_is_keyed_as_its_ipv4_address() {
         let app = app(Arc::new(ManualClock::new()), &[]);
-        fail_times(&app, BAD_TOKEN_PATH, "[::ffff:203.0.113.9]:4000", FAILED_AUTH_MAX).await;
-        assert_eq!(status_of(&app, OK_PATH, "203.0.113.9:4000").await, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(status_of(&app, OK_PATH, "[::ffff:203.0.113.9]:1").await, StatusCode::TOO_MANY_REQUESTS);
+        fail_times(
+            &app,
+            BAD_TOKEN_PATH,
+            "[::ffff:203.0.113.9]:4000",
+            FAILED_AUTH_MAX,
+        )
+        .await;
+        assert_eq!(
+            status_of(&app, OK_PATH, "203.0.113.9:4000").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status_of(&app, OK_PATH, "[::ffff:203.0.113.9]:1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -872,7 +1013,10 @@ mod tests {
         for _ in 0..PARALLEL {
             let app = app.clone();
             requests.spawn(async move {
-                app.oneshot(request("GET", BAD_TOKEN_PATH, CLIENT, &[])).await.unwrap().status()
+                app.oneshot(request("GET", BAD_TOKEN_PATH, CLIENT, &[]))
+                    .await
+                    .unwrap()
+                    .status()
             });
         }
 
@@ -880,7 +1024,10 @@ mod tests {
         let hang_guard = Duration::from_secs(30);
         for _ in 0..PARALLEL - allowance {
             let status = tokio::time::timeout(hang_guard, requests.join_next()).await;
-            assert_eq!(status.unwrap().unwrap().unwrap(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                status.unwrap().unwrap().unwrap(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
         }
         gate.add_permits(PARALLEL);
         // All requests were open together, so exactly the allowance passed.
@@ -888,7 +1035,10 @@ mod tests {
             let status = tokio::time::timeout(hang_guard, requests.join_next()).await;
             assert_eq!(status.unwrap().unwrap().unwrap(), StatusCode::UNAUTHORIZED);
         }
-        assert_eq!(status_of(&app, BAD_TOKEN_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_of(&app, BAD_TOKEN_PATH, CLIENT).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -916,14 +1066,22 @@ mod tests {
         for _ in 0..PARALLEL {
             let app = app.clone();
             requests.spawn(async move {
-                app.oneshot(request("GET", OK_PATH, CLIENT, &[])).await.unwrap().status()
+                app.oneshot(request("GET", OK_PATH, CLIENT, &[]))
+                    .await
+                    .unwrap()
+                    .status()
             });
         }
 
         // Every call reached its decision while all are still open: none was refused.
         let hang_guard = Duration::from_secs(30);
         let all_decided = decided.acquire_many(PARALLEL as u32);
-        drop(tokio::time::timeout(hang_guard, all_decided).await.unwrap().unwrap());
+        drop(
+            tokio::time::timeout(hang_guard, all_decided)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
         gate.add_permits(PARALLEL);
         for _ in 0..PARALLEL {
             let status = tokio::time::timeout(hang_guard, requests.join_next()).await;
@@ -945,24 +1103,36 @@ mod tests {
 
         fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
 
-        assert_eq!(status_of(&app, BAD_TOKEN_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status_of(&app, BAD_TOKEN_PATH, CLIENT).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[test]
     fn a_decision_gives_the_slot_back_once_and_a_cancelled_request_gives_it_back_on_drop() {
         let limiter = limiter(&Arc::new(ManualClock::new()));
-        let open: Vec<_> =
-            (0..FAILED_AUTH_MAX_IN_FLIGHT).map(|_| limiter.admit(v4(7)).unwrap()).collect();
+        let open: Vec<_> = (0..FAILED_AUTH_MAX_IN_FLIGHT)
+            .map(|_| limiter.admit(v4(7)).unwrap())
+            .collect();
         assert_eq!(limiter.admit(v4(7)).err(), Some(OPEN_REQUEST_RETRY));
 
-        assert!(!open[0].settle(false), "an accepted caller counts no failure");
+        assert!(
+            !open[0].settle(false),
+            "an accepted caller counts no failure"
+        );
         assert!(!open[0].settle(false), "a second decision changes nothing");
-        let replacement = limiter.admit(v4(7)).expect("the decided request holds no slot");
+        let replacement = limiter
+            .admit(v4(7))
+            .expect("the decided request holds no slot");
         assert_eq!(limiter.admit(v4(7)).err(), Some(OPEN_REQUEST_RETRY));
 
         drop(open);
         drop(replacement);
-        assert!(limiter.admit(v4(7)).is_ok(), "cancelled requests gave their slots back");
+        assert!(
+            limiter.admit(v4(7)).is_ok(),
+            "cancelled requests gave their slots back"
+        );
     }
 
     #[test]
@@ -973,15 +1143,23 @@ mod tests {
         assert!(!reservation.settle(true));
         let handler_marked = limiter.admit(v4(7)).unwrap();
         assert!(!handler_marked.settle(false));
-        assert!(handler_marked.settle(true), "a failure marked after an accepted decision counts");
+        assert!(
+            handler_marked.settle(true),
+            "a failure marked after an accepted decision counts"
+        );
     }
 
     #[test]
     fn the_startup_warning_names_the_load_balancer_and_the_loopback_proxy_hazard() {
         let clock = Arc::new(ManualClock::new());
         let none = FailedAuthGuard::new(clock.clone(), TrustedProxies::default());
-        let warning = none.startup_warning().expect("no trusted proxy is warned about");
-        assert!(warning.contains("load balancer") && warning.contains("loopback"), "{warning}");
+        let warning = none
+            .startup_warning()
+            .expect("no trusted proxy is warned about");
+        assert!(
+            warning.contains("load balancer") && warning.contains("loopback"),
+            "{warning}"
+        );
 
         let listed = TrustedProxies::parse(&["127.0.0.1".to_string()]).unwrap();
         assert_eq!(FailedAuthGuard::new(clock, listed).startup_warning(), None);
@@ -992,7 +1170,7 @@ mod tests {
     mod over_the_http_auth_layer {
         use super::*;
         use crate::http_gateway::test_support::{
-            behind_auth, bearer, gateway_state, signed_api_token_for, test_key,
+            bearer, behind_auth, gateway_state, signed_api_token_for, test_key,
         };
         use plexspaces_grpc_middleware::JwtKeyPair;
 
@@ -1002,7 +1180,8 @@ mod tests {
                 .route("/api/v1/x", get(|| async { "ok" }))
                 .route("/ws", get(|| async { "ok" }));
             let guarded = behind_auth(routes, gateway_state(Some(key.clone()), revocation));
-            let guard = FailedAuthGuard::new(Arc::new(ManualClock::new()), TrustedProxies::default());
+            let guard =
+                FailedAuthGuard::new(Arc::new(ManualClock::new()), TrustedProxies::default());
             let limited = limit_failed_auth(guarded, &guard);
             (limited, key)
         }
@@ -1013,7 +1192,9 @@ mod tests {
                 builder = builder.header("authorization", value);
             }
             let mut request = builder.body(Body::empty()).unwrap();
-            request.extensions_mut().insert(ConnectInfo(CLIENT.parse::<SocketAddr>().unwrap()));
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(CLIENT.parse::<SocketAddr>().unwrap()));
             app.clone().oneshot(request).await.unwrap()
         }
 
@@ -1080,7 +1261,9 @@ mod tests {
                     .header("cookie", format!("plexspaces_token={token}"))
                     .body(Body::empty())
                     .unwrap();
-                request.extensions_mut().insert(ConnectInfo(CLIENT.parse::<SocketAddr>().unwrap()));
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(CLIENT.parse::<SocketAddr>().unwrap()));
                 let response = app.clone().oneshot(request).await.unwrap();
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             }
@@ -1117,7 +1300,9 @@ mod tests {
                     .header("x-namespace", "b")
                     .body(Body::empty())
                     .unwrap();
-                request.extensions_mut().insert(ConnectInfo(CLIENT.parse::<SocketAddr>().unwrap()));
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(CLIENT.parse::<SocketAddr>().unwrap()));
                 let response = app.clone().oneshot(request).await.unwrap();
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
             }
@@ -1137,7 +1322,10 @@ mod tests {
     }
 
     fn fail(limiter: &Arc<FailedAuthLimiter>, client: IpAddr) {
-        limiter.admit(client).expect("the client is not blocked").settle(true);
+        limiter
+            .admit(client)
+            .expect("the client is not blocked")
+            .settle(true);
     }
 
     fn fail_up_to_the_bound(limiter: &Arc<FailedAuthLimiter>, client: IpAddr) {
@@ -1164,7 +1352,10 @@ mod tests {
             Some(FAILED_AUTH_WINDOW),
             "a recently used address keeps its count"
         );
-        assert!(limiter.admit(v4(1)).is_ok(), "the least recently used address was evicted");
+        assert!(
+            limiter.admit(v4(1)).is_ok(),
+            "the least recently used address was evicted"
+        );
     }
 
     #[test]
@@ -1178,28 +1369,40 @@ mod tests {
         .join();
 
         for _ in 0..FAILED_AUTH_MAX * 2 {
-            limiter.admit(v4(1)).expect("a poisoned limiter admits").settle(true);
+            limiter
+                .admit(v4(1))
+                .expect("a poisoned limiter admits")
+                .settle(true);
         }
     }
 
     #[test]
     fn open_requests_do_not_count_toward_the_failure_cap() {
         let limiter = limiter(&Arc::new(ManualClock::new()));
-        let _open: Vec<_> = (0..FAILED_AUTH_MAX * 2).map(|_| limiter.admit(v4(7)).unwrap()).collect();
-        assert!(limiter.admit(v4(7)).is_ok(), "twice the failure cap of requests may be open");
+        let _open: Vec<_> = (0..FAILED_AUTH_MAX * 2)
+            .map(|_| limiter.admit(v4(7)).unwrap())
+            .collect();
+        assert!(
+            limiter.admit(v4(7)).is_ok(),
+            "twice the failure cap of requests may be open"
+        );
     }
 
     #[test]
     fn the_in_flight_allowance_is_per_network_and_a_cancelled_request_gives_its_slot_back() {
         let limiter = limiter(&Arc::new(ManualClock::new()));
-        let mut open: Vec<_> =
-            (0..FAILED_AUTH_MAX_IN_FLIGHT).map(|_| limiter.admit(v4(7)).unwrap()).collect();
+        let mut open: Vec<_> = (0..FAILED_AUTH_MAX_IN_FLIGHT)
+            .map(|_| limiter.admit(v4(7)).unwrap())
+            .collect();
         assert_eq!(
             limiter.admit(v4(7)).err(),
             Some(OPEN_REQUEST_RETRY),
             "the open requests reached the allowance"
         );
-        assert!(limiter.admit(v4(8)).is_ok(), "another address has its own allowance");
+        assert!(
+            limiter.admit(v4(8)).is_ok(),
+            "another address has its own allowance"
+        );
 
         // A request that is answered without a failure, and one that is dropped, free a slot.
         open.pop().unwrap().settle(false);
@@ -1217,7 +1420,8 @@ mod tests {
     #[test]
     fn the_in_flight_allowance_is_held_on_the_64_only_not_on_the_48_aggregate() {
         let limiter = limiter(&Arc::new(ManualClock::new()));
-        let in_48 = |network: u16| -> IpAddr { format!("2001:db8:1:{network:x}::1").parse().unwrap() };
+        let in_48 =
+            |network: u16| -> IpAddr { format!("2001:db8:1:{network:x}::1").parse().unwrap() };
         let _open: Vec<_> = (0..FAILED_AUTH_MAX_IN_FLIGHT)
             .map(|_| limiter.admit(in_48(1)).unwrap())
             .collect();
@@ -1226,14 +1430,18 @@ mod tests {
             Some(OPEN_REQUEST_RETRY),
             "the /64 reached its allowance"
         );
-        assert!(limiter.admit(in_48(2)).is_ok(), "another /64 of the /48 has its own allowance");
+        assert!(
+            limiter.admit(in_48(2)).is_ok(),
+            "another /64 of the /48 has its own allowance"
+        );
     }
 
     #[test]
     fn an_open_request_refusal_asks_for_a_short_wait() {
         let limiter = limiter(&Arc::new(ManualClock::new()));
-        let _open: Vec<_> =
-            (0..FAILED_AUTH_MAX_IN_FLIGHT).map(|_| limiter.admit(v4(7)).unwrap()).collect();
+        let _open: Vec<_> = (0..FAILED_AUTH_MAX_IN_FLIGHT)
+            .map(|_| limiter.admit(v4(7)).unwrap())
+            .collect();
         assert_eq!(limiter.admit(v4(7)).err(), Some(OPEN_REQUEST_RETRY));
     }
 
@@ -1260,7 +1468,10 @@ mod tests {
         assert_eq!(limiter.admit(v4(1)).err(), Some(FAILED_AUTH_WINDOW));
 
         clock.set(ManualClock::DEFAULT_START_MS - 3_600_000);
-        assert!(limiter.admit(v4(1)).is_ok(), "the window began after `now`: it is over");
+        assert!(
+            limiter.admit(v4(1)).is_ok(),
+            "the window began after `now`: it is over"
+        );
     }
 
     #[test]
@@ -1296,7 +1507,8 @@ mod tests {
     #[test]
     fn an_ipv6_host_rotating_its_slash_64_meets_the_slash_48_bound() {
         let limiter = limiter(&Arc::new(ManualClock::new()));
-        let in_48 = |network: u16| -> IpAddr { format!("2001:db8:1:{network:x}::1").parse().unwrap() };
+        let in_48 =
+            |network: u16| -> IpAddr { format!("2001:db8:1:{network:x}::1").parse().unwrap() };
         // Each /64 stays under its own bound of 10, the /48 reaches 100.
         for network in 0..FAILED_AUTH_MAX_PER_PREFIX_48 as u16 / 5 {
             for _ in 0..5 {
@@ -1336,32 +1548,42 @@ mod tests {
         }
 
         pub(super) fn keys_gauge(snapshotter: &Snapshotter) -> Option<f64> {
-            snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
-                match value {
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| match value {
                     DebugValue::Gauge(v) if key.key().name() == "plexspaces_auth_limiter_keys" => {
                         Some(v.into_inner())
                     }
                     _ => None,
-                }
-            })
+                })
         }
 
         #[test]
         fn counted_failures_and_refusals_carry_their_surface_and_the_keys_gauge_follows() {
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
-            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
             metrics::with_local_recorder(&recorder, || {
                 runtime.block_on(async {
                     let app = app(Arc::new(ManualClock::new()), &[]);
                     fail_times(&app, BAD_TOKEN_PATH, CLIENT, FAILED_AUTH_MAX).await;
-                    assert_eq!(status_of(&app, OK_PATH, CLIENT).await, StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(
+                        status_of(&app, OK_PATH, CLIENT).await,
+                        StatusCode::TOO_MANY_REQUESTS
+                    );
                     fail_times(&app, GRPC_PATH, "203.0.113.10:4000", 3).await;
                 });
             });
 
             let counted = "plexspaces_auth_failures_counted_total";
-            assert_eq!(counter(&snapshotter, counted, Some("http")), u64::from(FAILED_AUTH_MAX));
+            assert_eq!(
+                counter(&snapshotter, counted, Some("http")),
+                u64::from(FAILED_AUTH_MAX)
+            );
             assert_eq!(counter(&snapshotter, counted, Some("grpc")), 3);
             let limited = "plexspaces_auth_rate_limited_total";
             assert_eq!(counter(&snapshotter, limited, Some("http")), 1);
@@ -1373,11 +1595,16 @@ mod tests {
         fn a_request_without_a_client_is_passed_and_counted_by_reason() {
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
-            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
             metrics::with_local_recorder(&recorder, || {
                 runtime.block_on(async {
                     let app = app(Arc::new(ManualClock::new()), &["10.0.0.0/8"]);
-                    let no_peer = Request::builder().uri(BAD_TOKEN_PATH).body(Body::empty()).unwrap();
+                    let no_peer = Request::builder()
+                        .uri(BAD_TOKEN_PATH)
+                        .body(Body::empty())
+                        .unwrap();
                     assert_eq!(app.clone().oneshot(no_peer).await.unwrap().status(), 401);
                     for _ in 0..2 {
                         let status =
@@ -1395,7 +1622,9 @@ mod tests {
                     .into_iter()
                     .filter_map(|(key, _, _, value)| {
                         let key = key.key();
-                        let named = key.labels().any(|l| l.key() == "reason" && l.value() == reason);
+                        let named = key
+                            .labels()
+                            .any(|l| l.key() == "reason" && l.value() == reason);
                         match value {
                             DebugValue::Counter(n) if key.name() == unkeyed && named => Some(n),
                             _ => None,
@@ -1418,7 +1647,14 @@ mod tests {
                 }
             });
 
-            assert_eq!(counter(&snapshotter, "plexspaces_auth_limiter_evictions_total", None), 2);
+            assert_eq!(
+                counter(
+                    &snapshotter,
+                    "plexspaces_auth_limiter_evictions_total",
+                    None
+                ),
+                2
+            );
             assert_eq!(keys_gauge(&snapshotter), Some(FAILED_AUTH_MAX_KEYS as f64));
         }
 
@@ -1438,7 +1674,10 @@ mod tests {
                 fail(&limiter, v4(1));
             });
 
-            assert_eq!(counter(&snapshotter, "plexspaces_auth_limiter_poisoned_total", None), 1);
+            assert_eq!(
+                counter(&snapshotter, "plexspaces_auth_limiter_poisoned_total", None),
+                1
+            );
         }
     }
 }

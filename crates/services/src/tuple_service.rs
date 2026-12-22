@@ -13,7 +13,6 @@
 
 //! gRPC TupleSpace service.
 //!
-//! ## Purpose
 //! Implements `TupleSpaceService` so actors on other nodes and external clients can use a
 //! tenant's tuple space.
 //!
@@ -29,6 +28,9 @@
 //!   `UNIMPLEMENTED`; watching is available in-process via `TupleSpace::watch`.
 //! - **Error mapping**: `TupleSpaceError` becomes the matching gRPC status.
 
+use crate::metrics_service::admit_established_scope;
+use plexspaces_actor::grpc_request_context::authorized_request_context;
+use plexspaces_actor::{BoundedScopes, ScopeLabels};
 use plexspaces_proto::{
     tuplespace::v1::{
         tuple_space_service_server::TupleSpaceService, CountRequest, CountResponse, ExistsRequest,
@@ -41,9 +43,6 @@ use plexspaces_tuplespace::{
     proto_template_to_pattern, proto_tuple_to_tuple, tuple_to_proto_tuple, Pattern, Tuple,
     TupleSpaceError, TupleSpaceProvider,
 };
-use crate::metrics_service::admit_established_scope;
-use plexspaces_actor::grpc_request_context::authorized_request_context;
-use plexspaces_actor::{BoundedScopes, ScopeLabels};
 use std::sync::Arc;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
@@ -145,7 +144,13 @@ impl TupleSpaceServiceImpl {
         &self,
         metadata: &MetadataMap,
         extensions: &tonic::codegen::http::Extensions,
-    ) -> Result<(plexspaces_actor::RequestContext, Arc<dyn TupleSpaceProvider>), Status> {
+    ) -> Result<
+        (
+            plexspaces_actor::RequestContext,
+            Arc<dyn TupleSpaceProvider>,
+        ),
+        Status,
+    > {
         // The one chokepoint of every RPC: the space is the context's tenant and namespace, so
         // an empty namespace (a restricted token that sent no `x-namespace`) is refused here,
         // before a space is opened or its scope admitted to the metrics.
@@ -249,7 +254,10 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
         self.record("write", &ctx);
         // All or nothing except on DynamoDB (see `TupleSpace::write_batch`).
-        space.write_batch(tuples).await.map_err(Self::tuplespace_error_to_status)?;
+        space
+            .write_batch(tuples)
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         let tuple_ids = req
             .tuples
             .iter()
@@ -279,17 +287,26 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
             req.max_results,
         )?;
         if req.take {
-            return Err(Status::invalid_argument("take belongs to the Take call, not Read"));
+            return Err(Status::invalid_argument(
+                "take belongs to the Take call, not Read",
+            ));
         }
         let pattern = Self::pattern_of(req.template, "read")?;
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
         self.record("read", &ctx);
-        let tuples = space.read(&pattern).await.map_err(Self::tuplespace_error_to_status)?;
+        let tuples = space
+            .read(&pattern)
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(ReadResponse {
             request_id: req.request_id,
             has_more: tuples.len() > limit,
-            tuples: tuples.iter().take(limit).map(tuple_to_proto_tuple).collect(),
+            tuples: tuples
+                .iter()
+                .take(limit)
+                .map(tuple_to_proto_tuple)
+                .collect(),
         }))
     }
 
@@ -309,7 +326,10 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
         self.record("take", &ctx);
-        let taken = space.take(&pattern).await.map_err(Self::tuplespace_error_to_status)?;
+        let taken = space
+            .take(&pattern)
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(ReadResponse {
             request_id: req.request_id,
             has_more: false,
@@ -335,7 +355,10 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
         self.record("count", &ctx);
-        let count = space.count(&pattern).await.map_err(Self::tuplespace_error_to_status)?;
+        let count = space
+            .count(&pattern)
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(CountResponse {
             request_id: req.request_id,
             count: count as i64,
@@ -353,7 +376,10 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
         self.record("exists", &ctx);
-        let count = space.count(&pattern).await.map_err(Self::tuplespace_error_to_status)?;
+        let count = space
+            .count(&pattern)
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(ExistsResponse {
             request_id: req.request_id,
             exists: count > 0,
@@ -402,9 +428,14 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
 
     /// Clear every tuple in the caller's tuple space
     async fn clear(&self, request: Request<Empty>) -> Result<Response<Empty>, Status> {
-        let (ctx, space) = self.scoped_space(request.metadata(), request.extensions()).await?;
+        let (ctx, space) = self
+            .scoped_space(request.metadata(), request.extensions())
+            .await?;
         self.record("clear", &ctx);
-        space.clear().await.map_err(Self::tuplespace_error_to_status)?;
+        space
+            .clear()
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(Empty {}))
     }
 
@@ -421,9 +452,14 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         &self,
         request: Request<Empty>,
     ) -> Result<Response<GetStatsResponse>, Status> {
-        let (ctx, space) = self.scoped_space(request.metadata(), request.extensions()).await?;
+        let (ctx, space) = self
+            .scoped_space(request.metadata(), request.extensions())
+            .await?;
         self.record("get_stats", &ctx);
-        let stats = space.stats().await.map_err(Self::tuplespace_error_to_status)?;
+        let stats = space
+            .stats()
+            .await
+            .map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(GetStatsResponse {
             request_id: ulid::Ulid::new().to_string(),
             stats: Some(StorageStats {

@@ -2,6 +2,8 @@
 
 Privacy-preserving federated learning — Go WASM implementation.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 Multiple client actors train locally on disjoint data partitions, push gradients to a central aggregator that applies FedAvg with differential privacy (Gaussian noise), broadcasts updated weights, and tracks convergence.
 
 ## Features

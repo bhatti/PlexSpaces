@@ -20,7 +20,6 @@
 
 use super::*;
 
-
 #[async_trait]
 impl WorkflowStorage for SqlWorkflowStorage {
     /// Save workflow definition (serialized as proto binary)
@@ -139,8 +138,15 @@ impl WorkflowStorage for SqlWorkflowStorage {
             )
             .await?;
         let page = Keyed::page(fetched, limit);
-        let items = page.items.into_iter().map(|keyed| keyed.row).collect::<Result<_, _>>()?;
-        Ok(Page { items, next: page.next })
+        let items = page
+            .items
+            .into_iter()
+            .map(|keyed| keyed.row)
+            .collect::<Result<_, _>>()?;
+        Ok(Page {
+            items,
+            next: page.next,
+        })
     }
 
     /// One page of the workflow definitions of the caller's scope, ordered by id, then version,
@@ -200,15 +206,7 @@ impl WorkflowStorage for SqlWorkflowStorage {
         }))
     }
 
-    /// Delete workflow definition
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context for tenant isolation
-    /// * `id` - Definition ID
-    /// * `version` - Version to delete (empty = delete all versions)
-    ///
-    /// ## Returns
-    /// Ok if deleted successfully
+    /// Delete a workflow definition; an empty `version` deletes all versions.
     async fn delete_definition(
         &self,
         ctx: &RequestContext,
@@ -231,7 +229,8 @@ impl WorkflowStorage for SqlWorkflowStorage {
             "SELECT definition_version FROM workflow_executions
              WHERE tenant_id = ? AND namespace = ? AND definition_id = ?",
         );
-        let mut reference_binds = vec![Bind::Text(tenant_id), Bind::Text(namespace), Bind::Text(id)];
+        let mut reference_binds =
+            vec![Bind::Text(tenant_id), Bind::Text(namespace), Bind::Text(id)];
         let mut sql = String::from(
             "DELETE FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND namespace = ?",
         );
@@ -321,12 +320,18 @@ impl WorkflowStorage for SqlWorkflowStorage {
                     .rows_affected();
                 if inserted > 0 {
                     for (key, value) in &labels {
-                        let label_binds =
-                            [Bind::Text(&execution_id), Bind::Text(key), Bind::Text(value)];
-                        bind_values(sqlx::query(sqlx::AssertSqlSafe(&*insert_label)), &label_binds)
-                            .execute(&mut *transaction)
-                            .await
-                            .map_err(storage_error)?;
+                        let label_binds = [
+                            Bind::Text(&execution_id),
+                            Bind::Text(key),
+                            Bind::Text(value),
+                        ];
+                        bind_values(
+                            sqlx::query(sqlx::AssertSqlSafe(&*insert_label)),
+                            &label_binds,
+                        )
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(storage_error)?;
                     }
                     transaction.commit().await.map_err(storage_error)?;
                 }
@@ -398,7 +403,10 @@ impl WorkflowStorage for SqlWorkflowStorage {
         let (tenant_id, namespace) = require_scope(ctx)?;
         // A beat after `not_before` proves the run outlived its backoff: the counter and the
         // backoff are reset in the same write (both CASEs read the row as it was before)
-        let outlived = format!("not_before IS NOT NULL AND not_before <= {}", self.now_sql());
+        let outlived = format!(
+            "not_before IS NOT NULL AND not_before <= {}",
+            self.now_sql()
+        );
         let rows_affected = self
             .execute(
                 &format!(
@@ -507,7 +515,9 @@ impl WorkflowStorage for SqlWorkflowStorage {
             Bind::Text(namespace),
         ];
         if self.execute(&sql, &binds).await? == 0 {
-            return self.explain_lost_update(execution_id, tenant_id, namespace, None).await;
+            return self
+                .explain_lost_update(execution_id, tenant_id, namespace, None)
+                .await;
         }
         Ok(())
     }
@@ -672,7 +682,10 @@ impl WorkflowStorage for SqlWorkflowStorage {
                     .map_err(|error| unreadable_row("step_execution", &id, &error))
             })
             .collect::<Result<_, _>>()?;
-        Ok(Page { items, next: rows.next })
+        Ok(Page {
+            items,
+            next: rows.next,
+        })
     }
 
     /// Send a signal to a workflow execution.
@@ -713,9 +726,9 @@ impl WorkflowStorage for SqlWorkflowStorage {
                 WorkflowError::Storage(message) => {
                     WorkflowError::Storage(format!("Failed to store signal: {}", message))
                 }
-                WorkflowError::StorageUnavailable(message) => {
-                    WorkflowError::StorageUnavailable(format!("Failed to store signal: {}", message))
-                }
+                WorkflowError::StorageUnavailable(message) => WorkflowError::StorageUnavailable(
+                    format!("Failed to store signal: {}", message),
+                ),
                 other => other,
             })?;
 
@@ -784,7 +797,9 @@ impl WorkflowStorage for SqlWorkflowStorage {
         }
         // The filters are ids the storage could hold, refused like on every other call
         node_id.map(require_node_id).transpose()?;
-        definition_id.map(|id| require_definition_part("id", id)).transpose()?;
+        definition_id
+            .map(|id| require_definition_part("id", id))
+            .transpose()?;
         let rows = self
             .list_execution_rows_by_status(
                 statuses,
@@ -875,7 +890,10 @@ impl WorkflowStorage for SqlWorkflowStorage {
         require_node_id(new_node_id)?;
         require_claim_decision(&decision)?;
         let (set, set_binds, expected_attempts) = match decision {
-            ClaimDecision::Resume { expected_attempts, retry_delay_secs } => (
+            ClaimDecision::Resume {
+                expected_attempts,
+                retry_delay_secs,
+            } => (
                 format!(
                     "node_id = ?, last_heartbeat = CURRENT_TIMESTAMP,
                      resume_attempts = resume_attempts + 1, not_before = {}",
@@ -891,7 +909,10 @@ impl WorkflowStorage for SqlWorkflowStorage {
             // execution fails its next heartbeat (`node_id = ?` never matches NULL) and stops;
             // the reason already says why. Rejected: keeping `node_id` as "who ran it" (the
             // zombie's heartbeat would still match and keep a failed run alive).
-            ClaimDecision::Exhausted { expected_attempts, reason } => (
+            ClaimDecision::Exhausted {
+                expected_attempts,
+                reason,
+            } => (
                 "status = 'FAILED', error = ?, completed_at = CURRENT_TIMESTAMP, node_id = NULL"
                     .to_string(),
                 vec![Bind::Text(reason)],

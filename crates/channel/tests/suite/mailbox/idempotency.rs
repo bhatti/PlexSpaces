@@ -5,8 +5,8 @@
 
 use super::common::*;
 use plexspaces_channel::mailbox::{
-    idempotency_store_key, mailbox_config_default, BackpressureStrategy, InMemoryIdempotencyStore, Mailbox,
-    MailboxError, OrderingStrategy,
+    idempotency_store_key, mailbox_config_default, BackpressureStrategy, InMemoryIdempotencyStore,
+    Mailbox, MailboxError, OrderingStrategy,
 };
 use plexspaces_service_traits::{IdempotencyClaim, IdempotencyStore};
 use std::sync::Arc;
@@ -85,9 +85,21 @@ async fn one_key_sent_to_two_actors_is_delivered_to_both_but_not_across_tenants_
     a_again.enqueue(keyed("retry-to-a", "k")).await.unwrap();
 
     assert_eq!(take(&mut rx_a, 1).await, ["from-a"]);
-    assert_eq!(take(&mut rx_a2, 1).await, ["to-a2"], "another actor's copy of the key is not a duplicate");
-    assert_eq!(take(&mut rx_b, 1).await, ["from-b"], "another tenant's neither");
-    assert_eq!(a_again.size(), 0, "the same actor still sees its own key as a duplicate");
+    assert_eq!(
+        take(&mut rx_a2, 1).await,
+        ["to-a2"],
+        "another actor's copy of the key is not a duplicate"
+    );
+    assert_eq!(
+        take(&mut rx_b, 1).await,
+        ["from-b"],
+        "another tenant's neither"
+    );
+    assert_eq!(
+        a_again.size(),
+        0,
+        "the same actor still sees its own key as a duplicate"
+    );
 }
 
 #[tokio::test]
@@ -115,7 +127,11 @@ async fn a_key_can_be_delivered_again_after_its_ttl() {
 async fn a_rejected_message_can_be_retried_with_the_same_key() {
     // Capacity 1: the second message is refused with Full. Its idempotency key must NOT stay
     // recorded, or the client's retry would be mistaken for a duplicate and silently lost.
-    let cfg = config(OrderingStrategy::OrderingFifo, BackpressureStrategy::BackpressureStrategyError, 1);
+    let cfg = config(
+        OrderingStrategy::OrderingFifo,
+        BackpressureStrategy::BackpressureStrategyError,
+        1,
+    );
     let (mailbox, mut rx) = Mailbox::new(
         cfg,
         "m-retry".into(),
@@ -128,7 +144,10 @@ async fn a_rejected_message_can_be_retried_with_the_same_key() {
     .unwrap();
 
     mailbox.enqueue(keyed("a", "ka")).await.unwrap();
-    assert!(matches!(mailbox.enqueue(keyed("b", "kb")).await, Err(MailboxError::Full { .. })));
+    assert!(matches!(
+        mailbox.enqueue(keyed("b", "kb")).await,
+        Err(MailboxError::Full { .. })
+    ));
     assert_eq!(take(&mut rx, 1).await, ["a"]);
 
     mailbox.enqueue(keyed("b-retry", "kb")).await.unwrap();
@@ -163,7 +182,16 @@ async fn bounded(
     store: Arc<dyn IdempotencyStore>,
 ) -> (Mailbox, plexspaces_channel::mailbox::MailboxReceiver) {
     let cfg = config(OrderingStrategy::OrderingFifo, backpressure, capacity);
-    Mailbox::new(cfg, "m-bounded".into(), "t".into(), "ns".into(), Some(store), None).await.unwrap()
+    Mailbox::new(
+        cfg,
+        "m-bounded".into(),
+        "t".into(),
+        "ns".into(),
+        Some(store),
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -172,12 +200,21 @@ async fn the_key_completes_when_the_actor_acks_not_when_the_message_is_queued() 
     let (mailbox, mut rx) = with_store_as(shared.clone(), "t", "actor-x").await;
     let stored = idempotency_store_key("actor-x", "k");
     mailbox.enqueue(keyed("job", "k")).await.unwrap();
-    assert!(matches!(shared.claim("t", "ns", &stored).await.unwrap(), IdempotencyClaim::InFlight));
+    assert!(matches!(
+        shared.claim("t", "ns", &stored).await.unwrap(),
+        IdempotencyClaim::InFlight
+    ));
 
     let delivered = rx.dequeue().await.unwrap();
-    assert!(matches!(shared.claim("t", "ns", &stored).await.unwrap(), IdempotencyClaim::InFlight));
+    assert!(matches!(
+        shared.claim("t", "ns", &stored).await.unwrap(),
+        IdempotencyClaim::InFlight
+    ));
     mailbox.ack_message(&delivered).await.unwrap();
-    assert!(matches!(shared.claim("t", "ns", &stored).await.unwrap(), IdempotencyClaim::Completed(None)));
+    assert!(matches!(
+        shared.claim("t", "ns", &stored).await.unwrap(),
+        IdempotencyClaim::Completed(None)
+    ));
 }
 
 #[tokio::test]
@@ -214,9 +251,18 @@ async fn a_message_evicted_by_drop_oldest_releases_its_key() {
 #[tokio::test]
 async fn last_write_wins_messages_ignore_the_store() {
     let (mailbox, mut rx) = with_store(store(100, Duration::from_secs(60)), "t").await;
-    mailbox.enqueue(overwrite("v1", "slot", None)).await.unwrap();
-    mailbox.enqueue(overwrite("v2", "slot", None)).await.unwrap();
+    mailbox
+        .enqueue(overwrite("v1", "slot", None))
+        .await
+        .unwrap();
+    mailbox
+        .enqueue(overwrite("v2", "slot", None))
+        .await
+        .unwrap();
     assert_eq!(take(&mut rx, 1).await, ["v2"]);
-    mailbox.enqueue(overwrite("v3", "slot", None)).await.unwrap();
+    mailbox
+        .enqueue(overwrite("v3", "slot", None))
+        .await
+        .unwrap();
     assert_eq!(take(&mut rx, 1).await, ["v3"]);
 }

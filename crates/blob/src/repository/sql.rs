@@ -176,8 +176,7 @@ fn integer(row: &sqlx::any::AnyRow, column: &str) -> BlobResult<Option<i64>> {
 }
 
 fn required_integer(row: &sqlx::any::AnyRow, column: &str) -> BlobResult<i64> {
-    integer(row, column)?
-        .ok_or_else(|| BlobError::InternalError(format!("{column} is NULL")))
+    integer(row, column)?.ok_or_else(|| BlobError::InternalError(format!("{column} is NULL")))
 }
 
 /// Escapes `\`, `%` and `_` so a prefix can be used in a `LIKE ... ESCAPE '\'` pattern.

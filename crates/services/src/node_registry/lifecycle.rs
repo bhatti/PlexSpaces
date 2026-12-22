@@ -19,7 +19,6 @@
 //! Changing the membership: registering and unregistering nodes, heartbeats, and starting and
 //! stopping the gossip protocol.
 
-
 use tracing::{debug, info, trace, warn, Level};
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
@@ -58,7 +57,9 @@ impl NodeRegistry {
             .await;
         // Registering a node again (by id) is the decision to talk to it: one that left or was
         // dead is probe-able again, which `upsert_member` alone does not do for a known id.
-        self.swim.reactivate_member(&node_id, &registration.node_address).await;
+        self.swim
+            .reactivate_member(&node_id, &registration.node_address)
+            .await;
 
         // Update cache
         self.update_cache(&node_id, registration.clone()).await;
@@ -94,7 +95,11 @@ impl NodeRegistry {
             registration.clone()
         };
         // The owner is this node for a thin node (it holds the socket), so a restart can sweep it.
-        let owner_node_id = if is_thin { self.swim.local_node_id() } else { "" };
+        let owner_node_id = if is_thin {
+            self.swim.local_node_id()
+        } else {
+            ""
+        };
         if let Err(e) = Self::persist_node_registration_with_registry(
             &self.object_registry,
             self.clock.as_ref(),
@@ -220,7 +225,12 @@ impl NodeRegistry {
             if member.state != super::swim::NodeState::Left {
                 let was_alive = member.state == super::swim::NodeState::Alive;
                 let observed_since = member.state_changed_at;
-                if self.swim.confirm_probe_success(member, observed_since).await && !was_alive {
+                if self
+                    .swim
+                    .confirm_probe_success(member, observed_since)
+                    .await
+                    && !was_alive
+                {
                     self.swim.notify_changed();
                 }
             }
@@ -306,8 +316,14 @@ impl NodeRegistry {
             return;
         }
 
-        let mut slot = self.gossip_loop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref().is_some_and(|running| !running.task.is_finished()) {
+        let mut slot = self
+            .gossip_loop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
+        {
             warn!("SWIM gossip protocol already running");
             return;
         }
@@ -347,8 +363,10 @@ impl NodeRegistry {
         let task = {
             // The slot stays locked until the running flag is cleared, so a start that follows
             // cannot have its flag cleared by this stop. The lock is not held while waiting.
-            let mut slot =
-                self.gossip_loop.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut slot = self
+                .gossip_loop
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(running) = slot.take() else {
                 return;
             };

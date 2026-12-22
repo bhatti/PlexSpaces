@@ -52,9 +52,7 @@ impl ApplicationServiceImpl {
         request: DeployApplicationRequest,
     ) -> Result<plexspaces_actor::RequestContext, Status> {
         let origin = self.operator_deploy_origin(tenant_id).await?;
-        self.deploy_with(origin, request)
-            .await
-            .map(|(_, ctx)| ctx)
+        self.deploy_with(origin, request).await.map(|(_, ctx)| ctx)
     }
 
     /// Starts applications registered by [`Self::register_wasm_deployment`] in one
@@ -66,13 +64,10 @@ impl ApplicationServiceImpl {
         targets: &[(plexspaces_actor::RequestContext, String)],
     ) -> Result<plexspaces_application::application_manager::StartReport, Status> {
         let application_manager = self.get_application_manager().await?;
-        application_manager
-            .start_many(targets)
-            .await
-            .map_err(|e| {
-                tracing::debug!(error = %e, "starting applications failed");
-                Status::internal("Failed to start applications")
-            })
+        application_manager.start_many(targets).await.map_err(|e| {
+            tracing::debug!(error = %e, "starting applications failed");
+            Status::internal("Failed to start applications")
+        })
     }
 
     /// Whether `ctx`'s tenant has an application called `name`. The apps-directory loader uses
@@ -83,22 +78,38 @@ impl ApplicationServiceImpl {
         name: &str,
     ) -> Result<bool, Status> {
         let application_manager = self.get_application_manager().await?;
-        Ok(plexspaces_actor::ApplicationManager::get_state(application_manager.as_ref(), ctx, name)
+        Ok(
+            plexspaces_actor::ApplicationManager::get_state(
+                application_manager.as_ref(),
+                ctx,
+                name,
+            )
             .await
-            .is_some())
+            .is_some(),
+        )
     }
 
     async fn deploy_with(
         &self,
         origin: DeployOrigin,
         mut req: DeployApplicationRequest,
-    ) -> Result<(Response<DeployApplicationResponse>, plexspaces_actor::RequestContext), Status> {
+    ) -> Result<
+        (
+            Response<DeployApplicationResponse>,
+            plexspaces_actor::RequestContext,
+        ),
+        Status,
+    > {
         let ctx = origin.context().clone();
         let tenant_id = ctx.tenant_id().to_string();
         let namespace = ctx.namespace().to_string();
 
         // OBSERVABILITY: Record metrics and log deployment attempt
-        self.count_application_event("plexspaces_node_application_deploy_attempts_total", &tenant_id, &namespace);
+        self.count_application_event(
+            "plexspaces_node_application_deploy_attempts_total",
+            &tenant_id,
+            &namespace,
+        );
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
                 application_id = %req.application_id,
@@ -156,7 +167,8 @@ impl ApplicationServiceImpl {
             // Design decision: a deferred deployment is registered, not deployed-and-running, so
             // it answers `Loading` and does not count `deploy_success`; the caller's batch start
             // reports the outcome (the apps-directory loader counts it per application).
-            self.connect_seed_nodes(&req.application_id, seed_nodes).await;
+            self.connect_seed_nodes(&req.application_id, seed_nodes)
+                .await;
             tracing::info!(
                 application_id = %req.application_id,
                 tenant_id = %tenant_id,
@@ -168,7 +180,12 @@ impl ApplicationServiceImpl {
             .await?;
 
         // OBSERVABILITY: Log successful deployment with metrics
-        self.count_established_event("plexspaces_node_application_deploy_success_total", &tenant_id, &namespace).await;
+        self.count_established_event(
+            "plexspaces_node_application_deploy_success_total",
+            &tenant_id,
+            &namespace,
+        )
+        .await;
         tracing::info!(
             application_id = %req.application_id,
             version = %req.version,
@@ -188,7 +205,14 @@ impl ApplicationServiceImpl {
         is_api_deployment: bool,
         req: &DeployApplicationRequest,
         wasm_module: &WasmModule,
-    ) -> Result<(std::sync::Arc<plexspaces_application::ApplicationManagerImpl>, String, ApplicationSpec), Status> {
+    ) -> Result<
+        (
+            std::sync::Arc<plexspaces_application::ApplicationManagerImpl>,
+            String,
+            ApplicationSpec,
+        ),
+        Status,
+    > {
         let tenant_id = ctx.tenant_id().to_string();
         // A duplicate is refused before the module is compiled and cached (the runtime keys
         // modules by content hash, so a refused duplicate never replaces the running module).
@@ -201,7 +225,13 @@ impl ApplicationServiceImpl {
         // restricted token that sent no `x-namespace`. Rejected alternative: authorizing the
         // caller's context (it would refuse a legitimate deploy that names its target in the body).
         let module_hash = self
-            .deploy_wasm_module(&wasm_runtime, wasm_module, req, &tenant_id, &req.application_id)
+            .deploy_wasm_module(
+                &wasm_runtime,
+                wasm_module,
+                req,
+                &tenant_id,
+                &req.application_id,
+            )
             .await?;
 
         // Store in ApplicationManager by application_id
@@ -264,17 +294,21 @@ impl ApplicationServiceImpl {
         );
         // Connect to ApplicationSpec.seed_nodes BEFORE start() so seeds are always
         // registered even if start() blocks for a long time (e.g. WASM compilation).
-        self.connect_seed_nodes(&req.application_id, seed_nodes).await;
+        self.connect_seed_nodes(&req.application_id, seed_nodes)
+            .await;
 
         // No rollback here: the caller must see the start failure, not a later cleanup error.
-        application_manager.start(ctx, &req.application_id).await.map_err(|e| {
-            tracing::error!(
-                application_id = %req.application_id,
-                error = %e,
-                "Failed to start WASM application"
-            );
-            start_error_status(&e)
-        })?;
+        application_manager
+            .start(ctx, &req.application_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    application_id = %req.application_id,
+                    error = %e,
+                    "Failed to start WASM application"
+                );
+                start_error_status(&e)
+            })?;
         Ok(())
     }
 
@@ -413,10 +447,12 @@ impl ApplicationServiceImpl {
         self.validate_required_service_links(&merged_config).await?;
         let seed_nodes = merged_config.seed_nodes.clone();
 
-        self.register_and_start_native(ctx, &req, merged_config).await?;
+        self.register_and_start_native(ctx, &req, merged_config)
+            .await?;
 
         // Connect to ApplicationSpec.seed_nodes if configured (idempotent; already-connected are skipped)
-        self.connect_seed_nodes(&req.application_id, seed_nodes).await;
+        self.connect_seed_nodes(&req.application_id, seed_nodes)
+            .await;
 
         Ok(Response::new(running_response(&req)))
     }
@@ -454,14 +490,17 @@ impl ApplicationServiceImpl {
             application_id = %req.application_id,
             "Starting native application"
         );
-        application_manager.start(ctx, &req.application_id).await.map_err(|e| {
-            tracing::error!(
-                application_id = %req.application_id,
-                error = %e,
-                "Failed to start native application"
-            );
-            start_error_status(&e)
-        })?;
+        application_manager
+            .start(ctx, &req.application_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    application_id = %req.application_id,
+                    error = %e,
+                    "Failed to start native application"
+                );
+                start_error_status(&e)
+            })?;
 
         tracing::info!(
             application_id = %req.application_id,
@@ -567,9 +606,8 @@ fn validate_deploy_request(req: &DeployApplicationRequest) -> Result<(), Status>
         )
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
         validate_dependencies(&config.dependencies)?;
-        plexspaces_common::validate_explicit_namespaces(&config.allowed_namespaces).map_err(
-            |e| Status::invalid_argument(format!("allowed_namespaces is invalid: {e}")),
-        )?;
+        plexspaces_common::validate_explicit_namespaces(&config.allowed_namespaces)
+            .map_err(|e| Status::invalid_argument(format!("allowed_namespaces is invalid: {e}")))?;
     }
     Ok(())
 }
@@ -585,7 +623,11 @@ fn authorize_seed_nodes(
     req: &DeployApplicationRequest,
     allowlist: &[String],
 ) -> Result<(), Status> {
-    let seeds = req.config.as_ref().map(|c| c.seed_nodes.as_slice()).unwrap_or_default();
+    let seeds = req
+        .config
+        .as_ref()
+        .map(|c| c.seed_nodes.as_slice())
+        .unwrap_or_default();
     match origin {
         DeployOrigin::Api(ctx) if ctx.is_scoped_to_tenant() => {
             match seeds.iter().find(|seed| !allowlist.contains(seed)) {
@@ -612,7 +654,10 @@ fn authorize_extra_namespaces(
     let (DeployOrigin::Api(ctx), Some(config)) = (origin, &req.config) else {
         return Ok(());
     };
-    config.allowed_namespaces.iter().try_for_each(|namespace| authorize(ctx, namespace))
+    config
+        .allowed_namespaces
+        .iter()
+        .try_for_each(|namespace| authorize(ctx, namespace))
 }
 
 /// Most dependencies one application may declare.
@@ -632,18 +677,16 @@ fn validate_dependencies(dependencies: &[String]) -> Result<(), Status> {
                 "a dependency name is longer than {MAX_LABEL_BYTES} bytes"
             )));
         }
-        plexspaces_common::validate_application_id(dependency)
-            .map_err(|e| Status::invalid_argument(format!("dependency '{dependency}' is invalid: {e}")))?;
+        plexspaces_common::validate_application_id(dependency).map_err(|e| {
+            Status::invalid_argument(format!("dependency '{dependency}' is invalid: {e}"))
+        })?;
     }
     Ok(())
 }
 
 /// The spec a WASM deployment runs under: the request's config, or the default
 /// supervisor-tree spec, always with a supervisor and the resolved tenant.
-fn wasm_application_spec(
-    req: &DeployApplicationRequest,
-    tenant_id: &str,
-) -> ApplicationSpec {
+fn wasm_application_spec(req: &DeployApplicationRequest, tenant_id: &str) -> ApplicationSpec {
     // Get or create ApplicationSpec with default supervisor tree
     // This ensures consistent behavior with HTTP deployment path
     let mut merged_config = req.config.clone().unwrap_or_else(|| {
@@ -735,7 +778,10 @@ fn registered_response(req: &DeployApplicationRequest) -> DeployApplicationRespo
     deployed_response(req, ApplicationStatus::ApplicationStatusLoading)
 }
 
-fn deployed_response(req: &DeployApplicationRequest, status: ApplicationStatus) -> DeployApplicationResponse {
+fn deployed_response(
+    req: &DeployApplicationRequest,
+    status: ApplicationStatus,
+) -> DeployApplicationResponse {
     DeployApplicationResponse {
         request_id: req.request_id.clone(),
         success: true,
@@ -836,7 +882,8 @@ mod tests {
         let service = ApplicationServiceImpl::new(
             service_locator,
             Some(connectivity.clone() as Arc<dyn NodeConnectivity>),
-            std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
         )
         .with_application_manager(app_manager);
 
@@ -863,7 +910,9 @@ mod tests {
             .metadata_mut()
             .insert("x-namespace", MetadataValue::from_static("seeded-app"));
         // With authentication off an API caller may name seed nodes (docs/security.md).
-        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
+        request
+            .extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(false));
 
         let response = deployer(&service)
             .deploy_application(request)
@@ -902,14 +951,19 @@ mod tests {
             .await;
         let app_manager = Arc::new(ApplicationManagerImpl::new());
         app_manager
-            .set_node_context(Arc::new(TestNode { service_locator: service_locator.clone() }))
+            .set_node_context(Arc::new(TestNode {
+                service_locator: service_locator.clone(),
+            }))
             .await;
-        service_locator.register_application_manager(app_manager.clone()).await;
+        service_locator
+            .register_application_manager(app_manager.clone())
+            .await;
         let connectivity = Arc::new(RecordingNodeConnectivity::default());
         let service = ApplicationServiceImpl::new(
             service_locator,
             Some(connectivity.clone() as Arc<dyn NodeConnectivity>),
-            std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
         )
         .with_application_manager(app_manager.clone());
 
@@ -926,19 +980,39 @@ mod tests {
             initial_state: vec![],
             request_id: ulid::Ulid::new().to_string(),
         });
-        request.metadata_mut().insert("x-tenant-id", MetadataValue::from_static("acme"));
-        request.metadata_mut().insert("x-namespace", MetadataValue::from_static("ssrf-app"));
-        request.metadata_mut().insert("x-allowed-namespaces", MetadataValue::from_static("*"));
-        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", MetadataValue::from_static("acme"));
+        request
+            .metadata_mut()
+            .insert("x-namespace", MetadataValue::from_static("ssrf-app"));
+        request
+            .metadata_mut()
+            .insert("x-allowed-namespaces", MetadataValue::from_static("*"));
+        request
+            .extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(true));
 
-        let status = deployer(&service).deploy_application(request).await.unwrap_err();
+        let status = deployer(&service)
+            .deploy_application(request)
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
-        assert!(connectivity.calls.lock().expect("recording connectivity lock poisoned").is_empty());
-        let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "ssrf-app".into());
-        assert!(plexspaces_actor::ApplicationManager::get_state(app_manager.as_ref(), &ctx, "ssrf-app")
-            .await
-            .is_none());
+        assert!(connectivity
+            .calls
+            .lock()
+            .expect("recording connectivity lock poisoned")
+            .is_empty());
+        let ctx =
+            plexspaces_actor::RequestContext::new_without_auth("acme".into(), "ssrf-app".into());
+        assert!(plexspaces_actor::ApplicationManager::get_state(
+            app_manager.as_ref(),
+            &ctx,
+            "ssrf-app"
+        )
+        .await
+        .is_none());
     }
 
     #[tokio::test]
@@ -966,9 +1040,16 @@ mod tests {
                 service_locator: service_locator.clone(),
             }))
             .await;
-        service_locator.register_application_manager(app_manager.clone()).await;
-        let service = ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), metrics.clone())
-            .with_application_manager(app_manager);
+        service_locator
+            .register_application_manager(app_manager.clone())
+            .await;
+        let service = ApplicationServiceImpl::new(
+            service_locator,
+            None,
+            std::time::Duration::from_secs(25),
+            metrics.clone(),
+        )
+        .with_application_manager(app_manager);
 
         let mut request = Request::new(DeployApplicationRequest {
             application_id: "metered-app".to_string(),
@@ -989,9 +1070,18 @@ mod tests {
             .metadata_mut()
             .insert("x-namespace", MetadataValue::from_static("metered-app"));
         // An API deployment is a request the auth layer processed (here: a node without auth).
-        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
+        request
+            .extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(false));
 
-        assert!(deployer(&service).deploy_application(request).await.unwrap().into_inner().success);
+        assert!(
+            deployer(&service)
+                .deploy_application(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .success
+        );
 
         assert!(
             metrics
@@ -1020,24 +1110,42 @@ mod tests {
         for seconds in [-1, 3601] {
             let status = validate_deploy_request(&request_with_start_timeout(seconds)).unwrap_err();
             assert_eq!(status.code(), tonic::Code::InvalidArgument, "{seconds}");
-            assert!(status.message().contains("start_timeout"), "{}", status.message());
+            assert!(
+                status.message().contains("start_timeout"),
+                "{}",
+                status.message()
+            );
         }
         for seconds in [0, 1, 3600] {
-            assert!(validate_deploy_request(&request_with_start_timeout(seconds)).is_ok(), "{seconds}");
+            assert!(
+                validate_deploy_request(&request_with_start_timeout(seconds)).is_ok(),
+                "{seconds}"
+            );
         }
     }
 
     #[test]
     fn a_deferred_deployment_answers_loading_and_a_started_one_running() {
         let request = request_with_start_timeout(0);
-        assert_eq!(registered_response(&request).status, ApplicationStatus::ApplicationStatusLoading as i32);
-        assert_eq!(running_response(&request).status, ApplicationStatus::ApplicationStatusRunning as i32);
+        assert_eq!(
+            registered_response(&request).status,
+            ApplicationStatus::ApplicationStatusLoading as i32
+        );
+        assert_eq!(
+            running_response(&request).status,
+            ApplicationStatus::ApplicationStatusRunning as i32
+        );
     }
 
     #[tokio::test]
     async fn a_deferred_deployment_without_a_wasm_module_is_refused() {
         let locator = Arc::new(ServiceLocatorImpl::new());
-        let service = ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
+        let service = ApplicationServiceImpl::new(
+            locator,
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        );
 
         let status = service
             .register_wasm_deployment("acme", request_with_start_timeout(0))
@@ -1068,10 +1176,23 @@ mod tests {
             .await;
         let app_manager = Arc::new(ApplicationManagerImpl::new());
         app_manager
-            .set_node_context(Arc::new(TestNode { service_locator: service_locator.clone() }))
+            .set_node_context(Arc::new(TestNode {
+                service_locator: service_locator.clone(),
+            }))
             .await;
-        service_locator.register_application_manager(app_manager.clone()).await;
-        (ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)).with_application_manager(app_manager.clone()), app_manager)
+        service_locator
+            .register_application_manager(app_manager.clone())
+            .await;
+        (
+            ApplicationServiceImpl::new(
+                service_locator,
+                None,
+                std::time::Duration::from_secs(25),
+                std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+            )
+            .with_application_manager(app_manager.clone()),
+            app_manager,
+        )
     }
 
     /// An API request of tenant `acme` in namespace `app` holding the namespace grant `grant`,
@@ -1099,7 +1220,9 @@ mod tests {
         metadata.insert("x-tenant-id", MetadataValue::from_static("acme"));
         metadata.insert("x-namespace", MetadataValue::try_from(app).unwrap());
         metadata.insert("x-allowed-namespaces", MetadataValue::from_static(grant));
-        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+        request
+            .extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(true));
         request
     }
 
@@ -1118,10 +1241,14 @@ mod tests {
         };
         assert_eq!(parts.spec.name, "mine");
 
-        service.register_wasm_application(&ctx, &request, parts).await.unwrap();
+        service
+            .register_wasm_application(&ctx, &request, parts)
+            .await
+            .unwrap();
 
         assert!(manager.get_state(&ctx, "mine").await.is_some());
-        let victim = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "victim-ns".into());
+        let victim =
+            plexspaces_actor::RequestContext::new_without_auth("acme".into(), "victim-ns".into());
         assert!(manager.get_state(&victim, "victim-ns").await.is_none());
     }
 
@@ -1131,11 +1258,19 @@ mod tests {
         let (service, manager) = native_fixture(false).await;
         let request = api_request("mine", "mine", &[], "");
 
-        assert!(deployer(&service).deploy_application(request).await.unwrap().into_inner().success);
+        assert!(
+            deployer(&service)
+                .deploy_application(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .success
+        );
 
         let own = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "mine".into());
         assert!(manager.get_state(&own, "mine").await.is_some());
-        let victim = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "victim-ns".into());
+        let victim =
+            plexspaces_actor::RequestContext::new_without_auth("acme".into(), "victim-ns".into());
         assert!(manager.get_state(&victim, "victim-ns").await.is_none());
     }
 
@@ -1147,10 +1282,14 @@ mod tests {
         request.get_mut().application_id = "victim-ns".to_string();
         request.get_mut().config.as_mut().unwrap().name = "victim-ns".to_string();
 
-        let status = deployer(&service).deploy_application(request).await.unwrap_err();
+        let status = deployer(&service)
+            .deploy_application(request)
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
-        let victim = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "victim-ns".into());
+        let victim =
+            plexspaces_actor::RequestContext::new_without_auth("acme".into(), "victim-ns".into());
         assert!(manager.get_state(&victim, "victim-ns").await.is_none());
     }
 
@@ -1165,9 +1304,11 @@ mod tests {
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
         let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "app-a".into());
-        assert!(plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &ctx, "app-a")
-            .await
-            .is_none());
+        assert!(
+            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &ctx, "app-a")
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1193,19 +1334,29 @@ mod tests {
             .unwrap();
 
         let own = plexspaces_actor::RequestContext::new_without_auth("acme".into(), "app-a".into());
-        let other = plexspaces_actor::RequestContext::new_without_auth("globex".into(), "app-a".into());
-        let state = |ctx| plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), ctx, "app-a");
+        let other =
+            plexspaces_actor::RequestContext::new_without_auth("globex".into(), "app-a".into());
+        let state =
+            |ctx| plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), ctx, "app-a");
         assert!(state(&own).await.is_some());
-        assert!(state(&other).await.is_none(), "an extra namespace never carries a tenant");
+        assert!(
+            state(&other).await.is_none(),
+            "an extra namespace never carries a tenant"
+        );
     }
 
     #[tokio::test]
     async fn a_deploy_request_without_the_layer_marker_is_unauthenticated() {
         let (service, _manager) = native_fixture(true).await;
         let mut request = api_request("app-a", "*", &[], "");
-        request.extensions_mut().remove::<plexspaces_actor::AuthLayerApplied>();
+        request
+            .extensions_mut()
+            .remove::<plexspaces_actor::AuthLayerApplied>();
 
-        let status = deployer(&service).deploy_application(request).await.unwrap_err();
+        let status = deployer(&service)
+            .deploy_application(request)
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
@@ -1224,19 +1375,22 @@ mod tests {
     fn an_operator_spec_may_name_any_namespace_of_its_tenant_but_an_api_deployer_only_its_own() {
         let mut request = request_with_start_timeout(0);
         request.config.as_mut().unwrap().allowed_namespaces = vec!["anything".to_string()];
-        let restricted = plexspaces_actor::RequestContext::deployed_code("acme".into(), "timed-app".into(), &[]);
+        let restricted =
+            plexspaces_actor::RequestContext::deployed_code("acme".into(), "timed-app".into(), &[]);
         let operator = DeployOrigin::Operator(plexspaces_actor::RequestContext::new_without_auth(
             "acme".into(),
             String::new(),
         ));
 
         assert!(authorize_extra_namespaces(&operator, &request).is_ok());
-        let denied = authorize_extra_namespaces(&DeployOrigin::Api(restricted), &request).unwrap_err();
+        let denied =
+            authorize_extra_namespaces(&DeployOrigin::Api(restricted), &request).unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
     }
 
     #[test]
-    fn seed_nodes_are_for_vetted_addresses_a_system_admin_the_operator_or_a_node_without_authentication() {
+    fn seed_nodes_are_for_vetted_addresses_a_system_admin_the_operator_or_a_node_without_authentication(
+    ) {
         let mut request = request_with_start_timeout(0);
         request.config.as_mut().unwrap().seed_nodes = vec!["10.0.0.1:8091".to_string()];
         let tenant = || {
@@ -1275,7 +1429,12 @@ mod tests {
         // An address the operator vetted is allowed for a tenant deployer; any other is not.
         let vetted = vec!["10.0.0.1:8091".to_string()];
         assert!(authorize_seed_nodes(&tenant(), &request, &vetted).is_ok());
-        request.config.as_mut().unwrap().seed_nodes.push("10.9.9.9:1".to_string());
+        request
+            .config
+            .as_mut()
+            .unwrap()
+            .seed_nodes
+            .push("10.9.9.9:1".to_string());
         let denied = authorize_seed_nodes(&tenant(), &request, &vetted).unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         assert!(denied.message().contains("10.9.9.9:1"));
@@ -1286,40 +1445,83 @@ mod tests {
         let locator = Arc::new(ServiceLocatorImpl::new());
         let manager = Arc::new(ApplicationManagerImpl::new());
         locator.register_application_manager(manager.clone()).await;
-        let service = ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes))
-            .with_application_manager(manager.clone());
-        let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".to_string(), "chat".to_string());
+        let service = ApplicationServiceImpl::new(
+            locator,
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        )
+        .with_application_manager(manager.clone());
+        let ctx = plexspaces_actor::RequestContext::new_without_auth(
+            "acme".to_string(),
+            "chat".to_string(),
+        );
 
         assert!(!service.is_registered(&ctx, "chat").await.unwrap());
         manager
-            .register(&ctx, Box::new(plexspaces_application::SpecApplication::new(ApplicationSpec {
-                name: "chat".to_string(),
-                version: "1.0.0".to_string(),
-                ..Default::default()
-            })))
+            .register(
+                &ctx,
+                Box::new(plexspaces_application::SpecApplication::new(
+                    ApplicationSpec {
+                        name: "chat".to_string(),
+                        version: "1.0.0".to_string(),
+                        ..Default::default()
+                    },
+                )),
+            )
             .await
             .unwrap();
 
         assert!(service.is_registered(&ctx, "chat").await.unwrap());
-        let other_tenant = plexspaces_actor::RequestContext::new_without_auth("globex".to_string(), "chat".to_string());
+        let other_tenant = plexspaces_actor::RequestContext::new_without_auth(
+            "globex".to_string(),
+            "chat".to_string(),
+        );
         assert!(!service.is_registered(&other_tenant, "chat").await.unwrap());
     }
 
     #[test]
     fn start_failures_map_to_the_code_that_tells_the_caller_what_to_do() {
         use plexspaces_application::{ApplicationError as E, FailureCause};
-        let duration = prost_types::Duration { seconds: 5, nanos: 0 };
+        let duration = prost_types::Duration {
+            seconds: 5,
+            nanos: 0,
+        };
         let cases = [
-            (E::DependencyCycle(vec!["a".into(), "a".into()]), tonic::Code::InvalidArgument),
-            (E::MissingDependency { application: "a".into(), dependency: "b".into() }, tonic::Code::InvalidArgument),
+            (
+                E::DependencyCycle(vec!["a".into(), "a".into()]),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                E::MissingDependency {
+                    application: "a".into(),
+                    dependency: "b".into(),
+                },
+                tonic::Code::InvalidArgument,
+            ),
             (E::ConfigError("x".into()), tonic::Code::InvalidArgument),
-            (E::DependencyFailed("x".into()), tonic::Code::FailedPrecondition),
-            (E::NotRestartable { application: "a".into(), cause: FailureCause::StopFailed }, tonic::Code::FailedPrecondition),
+            (
+                E::DependencyFailed("x".into()),
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                E::NotRestartable {
+                    application: "a".into(),
+                    cause: FailureCause::StopFailed,
+                },
+                tonic::Code::FailedPrecondition,
+            ),
             (E::NotFound("a".into()), tonic::Code::NotFound),
             (E::ShuttingDown, tonic::Code::Unavailable),
-            (E::StartTimeout(duration.clone()), tonic::Code::DeadlineExceeded),
+            (
+                E::StartTimeout(duration.clone()),
+                tonic::Code::DeadlineExceeded,
+            ),
             (E::StartupFailed("x".into()), tonic::Code::Internal),
-            (E::ActorLimitReached("the actor limit of the tenant is reached"), tonic::Code::ResourceExhausted),
+            (
+                E::ActorLimitReached("the actor limit of the tenant is reached"),
+                tonic::Code::ResourceExhausted,
+            ),
         ];
         for (error, expected) in cases {
             assert_eq!(start_error_status(&error).code(), expected, "{error:?}");
@@ -1332,7 +1534,9 @@ mod tests {
         let refusal = E::ActorLimitReached("the actor limit of the tenant is reached");
         let aborted = E::StartAborted {
             application: "app".into(),
-            cause: Box::new(E::ActorLimitReached("the actor limit of the tenant is reached")),
+            cause: Box::new(E::ActorLimitReached(
+                "the actor limit of the tenant is reached",
+            )),
             rolled_back: vec![],
             rollback_failed: vec![],
         };
@@ -1340,7 +1544,13 @@ mod tests {
         for error in [refusal, aborted] {
             let status = start_error_status(&error);
             assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{error:?}");
-            assert!(status.message().contains("the actor limit of the tenant is reached"), "{}", status.message());
+            assert!(
+                status
+                    .message()
+                    .contains("the actor limit of the tenant is reached"),
+                "{}",
+                status.message()
+            );
         }
     }
 
@@ -1349,7 +1559,10 @@ mod tests {
         use plexspaces_application::ApplicationError as E;
         let aborted = E::StartAborted {
             application: "db".into(),
-            cause: Box::new(E::StartTimeout(prost_types::Duration { seconds: 5, nanos: 0 })),
+            cause: Box::new(E::StartTimeout(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            })),
             rolled_back: vec![],
             rollback_failed: vec![],
         };
@@ -1363,17 +1576,28 @@ mod tests {
     #[test]
     fn declared_dependencies_are_bounded_and_must_be_valid_application_names() {
         let with = |dependencies: Vec<String>| DeployApplicationRequest {
-            config: Some(ApplicationSpec { dependencies, ..Default::default() }),
+            config: Some(ApplicationSpec {
+                dependencies,
+                ..Default::default()
+            }),
             ..request_with_start_timeout(0)
         };
         let invalid = |dependencies: Vec<String>| {
-            validate_deploy_request(&with(dependencies)).unwrap_err().code()
+            validate_deploy_request(&with(dependencies))
+                .unwrap_err()
+                .code()
         };
 
         assert!(validate_deploy_request(&with(vec!["db".into(), "cache".into()])).is_ok());
-        assert_eq!(invalid((0..=MAX_DEPENDENCIES).map(|n| format!("dep-{n}")).collect()), tonic::Code::InvalidArgument);
+        assert_eq!(
+            invalid((0..=MAX_DEPENDENCIES).map(|n| format!("dep-{n}")).collect()),
+            tonic::Code::InvalidArgument
+        );
         assert_eq!(invalid(vec!["../etc".into()]), tonic::Code::InvalidArgument);
         assert_eq!(invalid(vec![String::new()]), tonic::Code::InvalidArgument);
-        assert_eq!(invalid(vec!["x".repeat(MAX_LABEL_BYTES + 1)]), tonic::Code::InvalidArgument);
+        assert_eq!(
+            invalid(vec!["x".repeat(MAX_LABEL_BYTES + 1)]),
+            tonic::Code::InvalidArgument
+        );
     }
 }

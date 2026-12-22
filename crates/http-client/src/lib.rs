@@ -3,7 +3,7 @@
 //! Resilient outbound HTTP client for PlexSpaces [`RuntimeConfig::service_links`](plexspaces_proto::node::v1::RuntimeConfig).
 //!
 //! Features: connection/request timeouts, exponential backoff with full jitter, circuit breaker
-//! integration (`plexspaces-circuit-breaker`), Prometheus-style metrics, and structured tracing.
+//! integration (`plexspaces_common::circuit_breaker`), Prometheus-style metrics, and structured tracing.
 
 #![warn(missing_docs)]
 
@@ -14,4 +14,6 @@ mod retry;
 
 pub use client::ResilientOutboundHttpClient;
 pub use error::{OutboundHttpClientError, OutboundHttpConfigError};
-pub use policy::{merge_client_transport_policy, tenant_allowed, validate_application_service_links};
+pub use policy::{
+    merge_client_transport_policy, tenant_allowed, validate_application_service_links,
+};

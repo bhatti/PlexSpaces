@@ -28,9 +28,7 @@
 //!
 //! A batch is one `TransactWriteItems` call (all or none), so it is limited to 100 rows.
 
-use super::items::{
-    condition_failed, ensure_fits, jitter, sdk_err, sequence_of, ActorKey, Item,
-};
+use super::items::{condition_failed, ensure_fits, jitter, sdk_err, sequence_of, ActorKey, Item};
 use super::DynamoDBJournalStorage;
 use crate::storage::support::Scope;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
@@ -118,7 +116,10 @@ impl DynamoDBJournalStorage {
             }
         }
         Err(JournalError::SequenceConflict {
-            actor_id: rows.first().map(|r| r.actor_id().to_string()).unwrap_or_default(),
+            actor_id: rows
+                .first()
+                .map(|r| r.actor_id().to_string())
+                .unwrap_or_default(),
             sequence: 0,
         })
     }
@@ -136,7 +137,8 @@ impl DynamoDBJournalStorage {
             if !last.contains_key(row.actor_id()) {
                 last.insert(
                     row.actor_id(),
-                    self.last_sequence::<R>(table, &ActorKey::new(scope, row.actor_id())).await?,
+                    self.last_sequence::<R>(table, &ActorKey::new(scope, row.actor_id()))
+                        .await?,
                 );
             }
         }
@@ -157,7 +159,11 @@ impl DynamoDBJournalStorage {
     }
 
     /// Highest stored sequence of the actor for this kind of row, 0 when there is none.
-    pub(super) async fn last_sequence<R: AppendRow>(&self, table: &str, key: &ActorKey<'_>) -> JournalResult<u64> {
+    pub(super) async fn last_sequence<R: AppendRow>(
+        &self,
+        table: &str,
+        key: &ActorKey<'_>,
+    ) -> JournalResult<u64> {
         let page = self
             .sequence_range(table, key, R::PREFIX, 0, u64::MAX)
             .scan_index_forward(false)
@@ -166,7 +172,9 @@ impl DynamoDBJournalStorage {
             .send()
             .await
             .map_err(sdk_err("query"))?;
-        page.items().first().map_or(Ok(0), |item| sequence_of(item, R::PREFIX))
+        page.items()
+            .first()
+            .map_or(Ok(0), |item| sequence_of(item, R::PREFIX))
     }
 
     /// Store `items` only if none of their keys exist; several items are one transaction.
@@ -199,7 +207,9 @@ impl DynamoDBJournalStorage {
                     .condition_expression("attribute_not_exists(pk)")
                     .build()
                     .map(|put| TransactWriteItem::builder().put(put).build())
-                    .map_err(|e| JournalError::Storage(format!("Failed to build transaction item: {e}")))
+                    .map_err(|e| {
+                        JournalError::Storage(format!("Failed to build transaction item: {e}"))
+                    })
             })
             .collect::<JournalResult<Vec<_>>>()?;
         match self
@@ -210,18 +220,20 @@ impl DynamoDBJournalStorage {
             .await
         {
             Ok(_) => Ok(Written::Done),
-            Err(e) => {
-                match e.as_service_error() {
-                    Some(TransactWriteItemsError::TransactionCanceledException(cancelled)) => {
-                        let conflict = cancelled
-                            .cancellation_reasons()
-                            .iter()
-                            .any(|r| r.code() == Some("ConditionalCheckFailed"));
-                        Ok(if conflict { Written::Conflict } else { Written::Contended })
-                    }
-                    _ => Err(sdk_err("transact_write_items")(e)),
+            Err(e) => match e.as_service_error() {
+                Some(TransactWriteItemsError::TransactionCanceledException(cancelled)) => {
+                    let conflict = cancelled
+                        .cancellation_reasons()
+                        .iter()
+                        .any(|r| r.code() == Some("ConditionalCheckFailed"));
+                    Ok(if conflict {
+                        Written::Conflict
+                    } else {
+                        Written::Contended
+                    })
                 }
-            }
+                _ => Err(sdk_err("transact_write_items")(e)),
+            },
         }
     }
 }

@@ -5,9 +5,7 @@
 //! its namespace (supervised and virtual) and forgets its virtual registrations, and an idle
 //! virtual actor is passivated once, not retried on every later pass.
 
-use super::test_helpers::{
-    app_request_with_tenant, deployer, register_noop_class,
-};
+use super::test_helpers::{app_request_with_tenant, deployer, register_noop_class};
 use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
 use plexspaces_common::ManualClock;
 use plexspaces_journaling::{virtual_actor_facet_to_lifecycle_facet, VirtualActorFacet};
@@ -145,7 +143,10 @@ async fn register_session(node: &Node, app_id: &str, idle_timeout: &str) -> Acto
             TENANT,
             vec![plexspaces_test_utils::actors::proto_facet(
                 "virtual_actor",
-                &[("idle_timeout", idle_timeout), ("activation_strategy", "lazy")],
+                &[
+                    ("idle_timeout", idle_timeout),
+                    ("activation_strategy", "lazy"),
+                ],
             )],
         ))
         .await
@@ -155,9 +156,11 @@ async fn register_session(node: &Node, app_id: &str, idle_timeout: &str) -> Acto
         .register(
             &app_scope(app_id),
             actor_id.clone(),
-            Arc::new(tokio::sync::RwLock::new(virtual_actor_facet_to_lifecycle_facet(
-                VirtualActorFacet::new(facet_config, 100).expect("facet config"),
-            ))),
+            Arc::new(tokio::sync::RwLock::new(
+                virtual_actor_facet_to_lifecycle_facet(
+                    VirtualActorFacet::new(facet_config, 100).expect("facet config"),
+                ),
+            )),
             ActorSpawnSpec {
                 identity: Some(ActorIdentity {
                     name: actor_id.name().to_string(),
@@ -213,7 +216,10 @@ async fn registered_actors(node: &Node, app_id: &str) -> Vec<ActorId> {
 
 async fn run_passivation_pass(node: &Node) -> Vec<ActorId> {
     let locator = node.service_locator();
-    let manager = locator.virtual_actor_manager().await.expect("virtual actor manager");
+    let manager = locator
+        .virtual_actor_manager()
+        .await
+        .expect("virtual actor manager");
     let factory = locator.get_actor_factory().await.expect("actor factory");
     manager.run_passivation_pass(&factory).await
 }
@@ -234,11 +240,21 @@ async fn undeploy_leaves_no_live_or_registered_actor_of_the_application() {
 
     let actor_id = register_session(&node, app_id, "10m").await;
     activate(&node, app_id, &actor_id).await;
-    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+    let manager = node
+        .service_locator()
+        .virtual_actor_manager()
+        .await
+        .unwrap();
     assert!(manager.is_active(&app_scope(app_id), &actor_id).await);
     let live = live_actors(&node, app_id).await;
-    assert!(live.contains(&actor_id), "the virtual actor is live: {live:?}");
-    assert!(live.len() >= 2, "the supervised worker is live too: {live:?}");
+    assert!(
+        live.contains(&actor_id),
+        "the virtual actor is live: {live:?}"
+    );
+    assert!(
+        live.len() >= 2,
+        "the supervised worker is live too: {live:?}"
+    );
 
     service
         .undeploy_application(app_request_with_tenant(UndeployApplicationRequest {
@@ -249,7 +265,10 @@ async fn undeploy_leaves_no_live_or_registered_actor_of_the_application() {
         .await
         .expect("undeploy");
 
-    assert!(live_actors(&node, app_id).await.is_empty(), "no live actor survives undeploy");
+    assert!(
+        live_actors(&node, app_id).await.is_empty(),
+        "no live actor survives undeploy"
+    );
     assert!(
         registered_actors(&node, app_id).await.is_empty(),
         "no registration keeps counting against the tenant's actor cap: {:?}",
@@ -257,7 +276,10 @@ async fn undeploy_leaves_no_live_or_registered_actor_of_the_application() {
     );
     assert!(!manager.is_active(&app_scope(app_id), &actor_id).await);
     assert!(!manager.is_virtual(&app_scope(app_id), &actor_id).await);
-    assert!(manager.get_metadata(&app_scope(app_id), &actor_id).await.is_none());
+    assert!(manager
+        .get_metadata(&app_scope(app_id), &actor_id)
+        .await
+        .is_none());
 
     // The same application deployed again does not find the old actor.
     deployer(&service)
@@ -280,16 +302,26 @@ async fn an_idle_virtual_actor_is_passivated_once_and_not_retried() {
     let node = node_with_clock(&clock).await;
     register_noop_class(&node, app_id, SESSION_CLASS).await;
     let actor_id = register_session(&node, app_id, "2s").await;
-    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+    let manager = node
+        .service_locator()
+        .virtual_actor_manager()
+        .await
+        .unwrap();
 
     activate(&node, app_id, &actor_id).await;
     clock.advance(Duration::from_millis(1999));
-    assert!(run_passivation_pass(&node).await.is_empty(), "not idle long enough yet");
+    assert!(
+        run_passivation_pass(&node).await.is_empty(),
+        "not idle long enough yet"
+    );
     clock.advance(Duration::from_millis(1));
     assert_eq!(run_passivation_pass(&node).await, vec![actor_id.clone()]);
 
     assert!(!manager.is_active(&app_scope(app_id), &actor_id).await);
-    assert!(manager.is_virtual(&app_scope(app_id), &actor_id).await, "still addressable");
+    assert!(
+        manager.is_virtual(&app_scope(app_id), &actor_id).await,
+        "still addressable"
+    );
     assert!(!live_actors(&node, app_id).await.contains(&actor_id));
     clock.advance(Duration::from_secs(60));
     assert!(

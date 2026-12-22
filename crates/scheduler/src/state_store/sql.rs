@@ -65,9 +65,8 @@ fn claimed_by(request: &SchedulingRequest) -> Option<&str> {
 impl SqliteSchedulingStateStore {
     /// Create a new SQLite scheduling state store.
     ///
-    /// ## Arguments
-    /// - `path`: Database file path (use ":memory:" for in-memory database)
-    /// - `clock`: time source of claim expiry
+    /// `path` is the database file (`":memory:"` for tests); `clock` is the time source of
+    /// claim expiry.
     pub async fn new(
         path: &str,
         clock: Arc<dyn Clock>,
@@ -481,10 +480,17 @@ async fn verify_columns(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     use sqlx::Row;
-    let rows = sqlx::query("PRAGMA table_info(scheduling_requests)").fetch_all(&mut *conn).await?;
-    let present: Vec<String> = rows.iter().map(|row| row.get::<String, _>("name")).collect();
-    let missing: Vec<&str> =
-        REQUIRED_COLUMNS.into_iter().filter(|c| !present.iter().any(|p| p == c)).collect();
+    let rows = sqlx::query("PRAGMA table_info(scheduling_requests)")
+        .fetch_all(&mut *conn)
+        .await?;
+    let present: Vec<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("name"))
+        .collect();
+    let missing: Vec<&str> = REQUIRED_COLUMNS
+        .into_iter()
+        .filter(|c| !present.iter().any(|p| p == c))
+        .collect();
     if missing.is_empty() {
         return Ok(());
     }
@@ -529,7 +535,9 @@ fn row_to_scheduling_request(
     };
 
     // Parse requirements (proto message - decode from base64)
-    let requirements_bytes = general_purpose::STANDARD.decode(&requirements_proto_b64).map_err(backend)?;
+    let requirements_bytes = general_purpose::STANDARD
+        .decode(&requirements_proto_b64)
+        .map_err(backend)?;
     let requirements =
         ActorResourceRequirements::decode(requirements_bytes.as_slice()).map_err(backend)?;
     let claim_expires_at = claim_expires_at_ms.map(|ms| plexspaces_proto::prost_types::Timestamp {
@@ -606,7 +614,9 @@ mod tests {
 
     async fn store_with_clock() -> (Arc<dyn SchedulingStateStore>, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new());
-        let store = SqliteSchedulingStateStore::new_in_memory(clock.clone()).await.unwrap();
+        let store = SqliteSchedulingStateStore::new_in_memory(clock.clone())
+            .await
+            .unwrap();
         (Arc::new(store), clock)
     }
 
@@ -619,7 +629,10 @@ mod tests {
     async fn two_concurrent_claimants_never_both_win() {
         let (store, _) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
 
         let (a, b) = tokio::join!(
             store.claim_request(&ctx, "r1", "node-a", LEASE),
@@ -629,7 +642,10 @@ mod tests {
         let wins = [a.unwrap(), b.unwrap()];
         assert_eq!(wins.iter().filter(|won| **won).count(), 1, "{wins:?}");
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
-        assert_eq!(stored.status, SchedulingStatus::SchedulingStatusClaimed as i32);
+        assert_eq!(
+            stored.status,
+            SchedulingStatus::SchedulingStatusClaimed as i32
+        );
         let winner = if wins[0] { "node-a" } else { "node-b" };
         assert_eq!(stored.claimed_by, winner);
     }
@@ -638,14 +654,23 @@ mod tests {
     async fn a_claim_records_its_claimant_and_expiry() {
         let (store, clock) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
 
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
 
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         let expires = stored.claim_expires_at.expect("a claim has an expiry");
         let expected_ms = clock.now_ms() + LEASE.as_millis() as i64;
-        assert_eq!(expires.seconds * 1000 + i64::from(expires.nanos) / 1_000_000, expected_ms);
+        assert_eq!(
+            expires.seconds * 1000 + i64::from(expires.nanos) / 1_000_000,
+            expected_ms
+        );
     }
 
     #[tokio::test]
@@ -661,7 +686,13 @@ mod tests {
             finished.status = status as i32;
             store.update_request(&ctx, finished).await.unwrap();
 
-            assert!(!store.claim_request(&ctx, id, "node-a", LEASE).await.unwrap(), "{id}");
+            assert!(
+                !store
+                    .claim_request(&ctx, id, "node-a", LEASE)
+                    .await
+                    .unwrap(),
+                "{id}"
+            );
         }
     }
 
@@ -669,14 +700,26 @@ mod tests {
     async fn a_held_claim_blocks_others_until_it_lapses() {
         let (store, clock) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
 
         clock.advance(LEASE - Duration::from_millis(1));
-        assert!(!store.claim_request(&ctx, "r1", "node-b", LEASE).await.unwrap());
+        assert!(!store
+            .claim_request(&ctx, "r1", "node-b", LEASE)
+            .await
+            .unwrap());
 
         clock.advance(Duration::from_millis(2));
-        assert!(store.claim_request(&ctx, "r1", "node-b", LEASE).await.unwrap());
+        assert!(store
+            .claim_request(&ctx, "r1", "node-b", LEASE)
+            .await
+            .unwrap());
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         assert_eq!(stored.claimed_by, "node-b");
     }
@@ -688,28 +731,47 @@ mod tests {
         for id in ["fresh", "held"] {
             store.store_request(&ctx, pending("t1", id)).await.unwrap();
         }
-        assert!(store.claim_request(&ctx, "held", "node-a", LEASE).await.unwrap());
+        assert!(store
+            .claim_request(&ctx, "held", "node-a", LEASE)
+            .await
+            .unwrap());
 
         let ids = |requests: Vec<SchedulingRequest>| -> Vec<String> {
             let mut ids: Vec<String> = requests.into_iter().map(|r| r.request_id).collect();
             ids.sort();
             ids
         };
-        assert_eq!(ids(store.query_pending_requests(&ctx, 100).await.unwrap()), ["fresh"]);
+        assert_eq!(
+            ids(store.query_pending_requests(&ctx, 100).await.unwrap()),
+            ["fresh"]
+        );
 
         clock.advance(LEASE + Duration::from_millis(1));
-        assert_eq!(ids(store.query_pending_requests(&ctx, 100).await.unwrap()), ["fresh", "held"]);
+        assert_eq!(
+            ids(store.query_pending_requests(&ctx, 100).await.unwrap()),
+            ["fresh", "held"]
+        );
     }
 
     #[tokio::test]
     async fn another_tenant_cannot_claim_or_see_a_request() {
         let (store, _) = store_with_clock().await;
-        store.store_request(&tenant("t1"), pending("t1", "r1")).await.unwrap();
+        store
+            .store_request(&tenant("t1"), pending("t1", "r1"))
+            .await
+            .unwrap();
         let other = tenant("t2");
 
         let claim = store.claim_request(&other, "r1", "node-a", LEASE).await;
-        assert!(matches!(claim, Err(SchedulingStoreError::NotFound(_))), "{claim:?}");
-        assert!(store.query_pending_requests(&other, 100).await.unwrap().is_empty());
+        assert!(
+            matches!(claim, Err(SchedulingStoreError::NotFound(_))),
+            "{claim:?}"
+        );
+        assert!(store
+            .query_pending_requests(&other, 100)
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(
             status_of(&store, "r1").await,
             SchedulingStatus::SchedulingStatusPending as i32,
@@ -718,63 +780,117 @@ mod tests {
 
         let namespace = RequestContext::new_without_auth("t1".to_string(), "other".to_string());
         let claim = store.claim_request(&namespace, "r1", "node-a", LEASE).await;
-        assert!(matches!(claim, Err(SchedulingStoreError::NotFound(_))), "{claim:?}");
+        assert!(
+            matches!(claim, Err(SchedulingStoreError::NotFound(_))),
+            "{claim:?}"
+        );
     }
 
     #[tokio::test]
     async fn only_the_system_scope_discovers_work_across_tenants() {
         let (store, _) = store_with_clock().await;
-        store.store_request(&tenant("t1"), pending("t1", "r1")).await.unwrap();
-        store.store_request(&tenant("t2"), pending("t2", "r2")).await.unwrap();
+        store
+            .store_request(&tenant("t1"), pending("t1", "r1"))
+            .await
+            .unwrap();
+        store
+            .store_request(&tenant("t2"), pending("t2", "r2"))
+            .await
+            .unwrap();
 
         // system-scope: the background scheduler discovers the queued work of every tenant.
-        let all = store.query_pending_requests(&RequestContext::system_admin(), 100).await.unwrap();
+        let all = store
+            .query_pending_requests(&RequestContext::system_admin(), 100)
+            .await
+            .unwrap();
 
         assert_eq!(all.len(), 2);
-        assert_eq!(store.query_pending_requests(&tenant("t1"), 100).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .query_pending_requests(&tenant("t1"), 100)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn claiming_a_missing_request_is_not_found() {
         let (store, _) = store_with_clock().await;
 
-        let claim = store.claim_request(&tenant("t1"), "nope", "node-a", LEASE).await;
+        let claim = store
+            .claim_request(&tenant("t1"), "nope", "node-a", LEASE)
+            .await;
 
-        assert!(matches!(claim, Err(SchedulingStoreError::NotFound(_))), "{claim:?}");
+        assert!(
+            matches!(claim, Err(SchedulingStoreError::NotFound(_))),
+            "{claim:?}"
+        );
     }
 
     #[tokio::test]
     async fn store_failures_are_typed() {
         let (store, _) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
 
-        let duplicate = store.store_request(&ctx, pending("t1", "r1")).await.unwrap_err();
+        let duplicate = store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap_err();
         assert!(
             matches!(duplicate, SchedulingStoreError::AlreadyExists(ref m)
                 if m == "Request r1 already exists"),
             "{duplicate:?}"
         );
 
-        let foreign = store.store_request(&ctx, pending("t2", "r9")).await.unwrap_err();
-        assert!(matches!(foreign, SchedulingStoreError::ScopeMismatch(_)), "{foreign:?}");
-        let foreign = store.update_request(&ctx, pending("t2", "r1")).await.unwrap_err();
-        assert!(matches!(foreign, SchedulingStoreError::ScopeMismatch(_)), "{foreign:?}");
+        let foreign = store
+            .store_request(&ctx, pending("t2", "r9"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(foreign, SchedulingStoreError::ScopeMismatch(_)),
+            "{foreign:?}"
+        );
+        let foreign = store
+            .update_request(&ctx, pending("t2", "r1"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(foreign, SchedulingStoreError::ScopeMismatch(_)),
+            "{foreign:?}"
+        );
 
         let mut bare = pending("t1", "r2");
         bare.requirements = None;
         let invalid = store.store_request(&ctx, bare).await.unwrap_err();
-        assert!(matches!(invalid, SchedulingStoreError::InvalidRequest(_)), "{invalid:?}");
+        assert!(
+            matches!(invalid, SchedulingStoreError::InvalidRequest(_)),
+            "{invalid:?}"
+        );
 
-        store.store_request(&tenant("t2"), pending("t2", "r1")).await.unwrap();
+        store
+            .store_request(&tenant("t2"), pending("t2", "r1"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn finishing_a_request_clears_its_claim() {
         let (store, _) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
 
         let mut done = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         done.status = SchedulingStatus::SchedulingStatusScheduled as i32;
@@ -783,7 +899,10 @@ mod tests {
         store.update_request(&ctx, done).await.unwrap();
 
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
-        assert_eq!(stored.status, SchedulingStatus::SchedulingStatusScheduled as i32);
+        assert_eq!(
+            stored.status,
+            SchedulingStatus::SchedulingStatusScheduled as i32
+        );
         assert!(stored.claimed_by.is_empty() && stored.claim_expires_at.is_none());
     }
 
@@ -799,15 +918,26 @@ mod tests {
     async fn the_claimant_finishes_its_request_and_the_claim_is_cleared() {
         let (store, _) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
         let claimed = store.get_request(&ctx, "r1").await.unwrap().unwrap();
 
-        let finished = store.finish_request(&ctx, &outcome(&claimed, "node-1"), "node-a").await;
+        let finished = store
+            .finish_request(&ctx, &outcome(&claimed, "node-1"), "node-a")
+            .await;
 
         assert!(finished.unwrap());
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
-        assert_eq!(stored.status, SchedulingStatus::SchedulingStatusScheduled as i32);
+        assert_eq!(
+            stored.status,
+            SchedulingStatus::SchedulingStatusScheduled as i32
+        );
         assert_eq!(stored.selected_node_id, "node-1");
         assert!(stored.claimed_by.is_empty() && stored.claim_expires_at.is_none());
         assert!(stored.completed_at.is_some());
@@ -817,20 +947,38 @@ mod tests {
     async fn a_claim_taken_over_by_another_claimant_cannot_be_finished_by_the_old_one() {
         let (store, clock) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
         let stale = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         clock.advance(LEASE + Duration::from_millis(1));
-        assert!(store.claim_request(&ctx, "r1", "node-b", LEASE).await.unwrap());
+        assert!(store
+            .claim_request(&ctx, "r1", "node-b", LEASE)
+            .await
+            .unwrap());
 
         // The old claimant's late outcome is dropped; the new claimant's outcome stands.
-        assert!(!store.finish_request(&ctx, &outcome(&stale, "late"), "node-a").await.unwrap());
+        assert!(!store
+            .finish_request(&ctx, &outcome(&stale, "late"), "node-a")
+            .await
+            .unwrap());
         let held = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         assert_eq!(held.claimed_by, "node-b");
         assert!(held.selected_node_id.is_empty());
 
-        assert!(store.finish_request(&ctx, &outcome(&held, "node-1"), "node-b").await.unwrap());
-        assert!(!store.finish_request(&ctx, &outcome(&stale, "late"), "node-a").await.unwrap());
+        assert!(store
+            .finish_request(&ctx, &outcome(&held, "node-1"), "node-b")
+            .await
+            .unwrap());
+        assert!(!store
+            .finish_request(&ctx, &outcome(&stale, "late"), "node-a")
+            .await
+            .unwrap());
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         assert_eq!(stored.selected_node_id, "node-1");
     }
@@ -842,13 +990,28 @@ mod tests {
         let queued = pending("t1", "r1");
         store.store_request(&ctx, queued.clone()).await.unwrap();
 
-        assert!(!store.finish_request(&ctx, &outcome(&queued, "node-1"), "node-a").await.unwrap());
-        assert_eq!(status_of(&store, "r1").await, SchedulingStatus::SchedulingStatusPending as i32);
+        assert!(!store
+            .finish_request(&ctx, &outcome(&queued, "node-1"), "node-a")
+            .await
+            .unwrap());
+        assert_eq!(
+            status_of(&store, "r1").await,
+            SchedulingStatus::SchedulingStatusPending as i32
+        );
 
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
-        assert!(store.finish_request(&ctx, &outcome(&queued, "node-1"), "node-a").await.unwrap());
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
+        assert!(store
+            .finish_request(&ctx, &outcome(&queued, "node-1"), "node-a")
+            .await
+            .unwrap());
         // A finished request cannot be finished again.
-        assert!(!store.finish_request(&ctx, &outcome(&queued, "node-2"), "node-a").await.unwrap());
+        assert!(!store
+            .finish_request(&ctx, &outcome(&queued, "node-2"), "node-a")
+            .await
+            .unwrap());
         let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
         assert_eq!(stored.selected_node_id, "node-1");
     }
@@ -857,21 +1020,38 @@ mod tests {
     async fn finishing_is_scoped_to_the_tenant_and_namespace() {
         let (store, _) = store_with_clock().await;
         let owner = tenant("t1");
-        store.store_request(&owner, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&owner, "r1", "node-a", LEASE).await.unwrap());
+        store
+            .store_request(&owner, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&owner, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
         let claimed = store.get_request(&owner, "r1").await.unwrap().unwrap();
 
-        let foreign = store.finish_request(&tenant("t2"), &outcome(&claimed, "n"), "node-a").await;
-        assert!(matches!(foreign, Err(SchedulingStoreError::ScopeMismatch(_))), "{foreign:?}");
+        let foreign = store
+            .finish_request(&tenant("t2"), &outcome(&claimed, "n"), "node-a")
+            .await;
+        assert!(
+            matches!(foreign, Err(SchedulingStoreError::ScopeMismatch(_))),
+            "{foreign:?}"
+        );
 
         // The request's own scope fields name another tenant's context: nothing is found there.
         let mut other = outcome(&claimed, "n");
         other.tenant_id = "t2".to_string();
         let missing = store.finish_request(&tenant("t2"), &other, "node-a").await;
-        assert!(matches!(missing, Err(SchedulingStoreError::NotFound(_))), "{missing:?}");
+        assert!(
+            matches!(missing, Err(SchedulingStoreError::NotFound(_))),
+            "{missing:?}"
+        );
 
         let stored = store.get_request(&owner, "r1").await.unwrap().unwrap();
-        assert_eq!(stored.status, SchedulingStatus::SchedulingStatusClaimed as i32);
+        assert_eq!(
+            stored.status,
+            SchedulingStatus::SchedulingStatusClaimed as i32
+        );
         assert_eq!(stored.claimed_by, "node-a");
     }
 
@@ -879,18 +1059,29 @@ mod tests {
     async fn updating_a_missing_request_is_not_found() {
         let (store, _) = store_with_clock().await;
 
-        let update = store.update_request(&tenant("t1"), pending("t1", "nope")).await;
+        let update = store
+            .update_request(&tenant("t1"), pending("t1", "nope"))
+            .await;
 
-        assert!(matches!(update, Err(SchedulingStoreError::NotFound(_))), "{update:?}");
+        assert!(
+            matches!(update, Err(SchedulingStoreError::NotFound(_))),
+            "{update:?}"
+        );
     }
 
     #[tokio::test]
     async fn every_claim_counts_as_an_attempt() {
         let (store, clock) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
         for expected in 1..=3u32 {
-            assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+            assert!(store
+                .claim_request(&ctx, "r1", "node-a", LEASE)
+                .await
+                .unwrap());
             let stored = store.get_request(&ctx, "r1").await.unwrap().unwrap();
             assert_eq!(stored.attempts, expected);
             // The claim lapses, as when its scheduler died.
@@ -915,8 +1106,14 @@ mod tests {
     async fn an_outcome_that_would_requeue_the_request_is_refused() {
         let (store, _) = store_with_clock().await;
         let ctx = tenant("t1");
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
         for status in [
             SchedulingStatus::SchedulingStatusPending,
             SchedulingStatus::SchedulingStatusClaimed,
@@ -925,7 +1122,10 @@ mod tests {
             let mut outcome = pending("t1", "r1");
             outcome.status = status.clone() as i32;
             let result = store.finish_request(&ctx, &outcome, "node-a").await;
-            assert!(matches!(result, Err(SchedulingStoreError::InvalidRequest(_))), "{status:?}");
+            assert!(
+                matches!(result, Err(SchedulingStoreError::InvalidRequest(_))),
+                "{status:?}"
+            );
         }
     }
 
@@ -944,10 +1144,26 @@ mod tests {
         pool.close().await;
 
         let (clock, ctx) = (Arc::new(ManualClock::new()), tenant("t1"));
-        let store = SqliteSchedulingStateStore::new(path.to_str().unwrap(), clock).await.unwrap();
-        store.store_request(&ctx, pending("t1", "r1")).await.unwrap();
-        assert!(store.claim_request(&ctx, "r1", "node-a", LEASE).await.unwrap());
-        assert_eq!(store.get_request(&ctx, "r1").await.unwrap().unwrap().attempts, 1);
+        let store = SqliteSchedulingStateStore::new(path.to_str().unwrap(), clock)
+            .await
+            .unwrap();
+        store
+            .store_request(&ctx, pending("t1", "r1"))
+            .await
+            .unwrap();
+        assert!(store
+            .claim_request(&ctx, "r1", "node-a", LEASE)
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .get_request(&ctx, "r1")
+                .await
+                .unwrap()
+                .unwrap()
+                .attempts,
+            1
+        );
     }
 
     #[tokio::test]
@@ -983,8 +1199,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&store.pool).await.unwrap();
-        let checkpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint").fetch_one(&store.pool).await.unwrap();
+        let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let checkpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
         assert_eq!(busy, plexspaces_db::SQLITE_BUSY_TIMEOUT.as_millis() as i64);
         assert_eq!(checkpoint, 1000);
     }

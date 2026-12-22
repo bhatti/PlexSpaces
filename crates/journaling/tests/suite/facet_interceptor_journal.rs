@@ -14,9 +14,7 @@ mod facet_interceptor_journal_tests {
     use plexspaces_common::{RequestContext, RequestContextExt};
     use plexspaces_facet::{ErrorHandling, Facet, FacetError, InterceptResult};
     use plexspaces_journaling::sql::SqliteJournalStorage;
-    use plexspaces_journaling::{
-        DurabilityFacet, Entry, JournalStorage, ProcessingResult,
-    };
+    use plexspaces_journaling::{DurabilityFacet, Entry, JournalStorage, ProcessingResult};
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,9 +137,12 @@ mod facet_interceptor_journal_tests {
 
     async fn actor(observed: Arc<AtomicU64>) -> ActorInstance {
         let id = actor_id();
-        let locator = plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await;
+        let locator =
+            plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
+                .await;
         let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = locator;
-        let self_ref = plexspaces_service_traits::SpawnedActorRef::new(id.clone()).expect("self ref");
+        let self_ref =
+            plexspaces_service_traits::SpawnedActorRef::new(id.clone()).expect("self ref");
         let context = Arc::new(
             ActorContext::new(
                 id.node_id().to_string(),
@@ -152,9 +153,16 @@ mod facet_interceptor_journal_tests {
             )
             .with_self_ref(self_ref),
         );
-        let mailbox = Mailbox::new(mailbox_config_default(), id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox = Mailbox::new(
+            mailbox_config_default(),
+            id.to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         ActorInstance::new(
             id,
             Box::new(TallyActor { total: 0, observed }),
@@ -169,7 +177,11 @@ mod facet_interceptor_journal_tests {
     ) -> mpsc::UnboundedReceiver<()> {
         let (tx, rx) = mpsc::unbounded_channel();
         actor
-            .attach_facet(Box::new(DurabilityFacet::new(Arc::clone(storage), serde_json::json!({}), 50)))
+            .attach_facet(Box::new(DurabilityFacet::new(
+                Arc::clone(storage),
+                serde_json::json!({}),
+                50,
+            )))
             .await
             .unwrap();
         actor.attach_facet(Box::new(Gate)).await.unwrap();
@@ -201,10 +213,14 @@ mod facet_interceptor_journal_tests {
             .unwrap()
             .into_iter()
             .filter_map(|entry| match entry.entry {
-                Some(Entry::MessageReceived(received)) => Some(format!("received:{}", received.message_type)),
+                Some(Entry::MessageReceived(received)) => {
+                    Some(format!("received:{}", received.message_type))
+                }
                 Some(Entry::MessageProcessed(processed)) => Some(format!(
                     "processed:{}",
-                    ProcessingResult::try_from(processed.result).unwrap().as_str_name()
+                    ProcessingResult::try_from(processed.result)
+                        .unwrap()
+                        .as_str_name()
                 )),
                 _ => None,
             })
@@ -223,7 +239,11 @@ mod facet_interceptor_journal_tests {
         for _ in 0..3 {
             done.recv().await.unwrap();
         }
-        assert_eq!(observed.load(Ordering::SeqCst), 2, "the rejected message never reached the handler");
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            2,
+            "the rejected message never reached the handler"
+        );
         assert_eq!(
             outcomes(&storage).await,
             [
@@ -240,7 +260,11 @@ mod facet_interceptor_journal_tests {
         observed.store(0, Ordering::SeqCst);
         let mut second = actor(Arc::clone(&observed)).await;
         let _done = start(&mut second, &storage).await;
-        assert_eq!(observed.load(Ordering::SeqCst), 2, "recovery did not replay the rejected message");
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            2,
+            "recovery did not replay the rejected message"
+        );
     }
 
     #[tokio::test]
@@ -256,7 +280,11 @@ mod facet_interceptor_journal_tests {
             done.recv().await.unwrap();
         }
 
-        assert_eq!(observed.load(Ordering::SeqCst), 2, "the handler did not run for the short-circuited message");
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            2,
+            "the handler did not run for the short-circuited message"
+        );
         assert_eq!(
             outcomes(&storage).await,
             [
@@ -274,6 +302,10 @@ mod facet_interceptor_journal_tests {
         observed.store(0, Ordering::SeqCst);
         let mut second = actor(Arc::clone(&observed)).await;
         let _done = start(&mut second, &storage).await;
-        assert_eq!(observed.load(Ordering::SeqCst), 2, "recovery did not replay the short-circuited message");
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            2,
+            "recovery did not replay the short-circuited message"
+        );
     }
 }

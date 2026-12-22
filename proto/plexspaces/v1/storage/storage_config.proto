@@ -16,23 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Unified Storage Configuration
-//
-// ## Purpose
-// Defines unified storage configuration for all PlexSpaces components.
-// Supports convention-over-configuration with sensible defaults while
-// maintaining flexibility for production deployments.
-//
-// ## Architecture Context
-// This proto consolidates storage configurations for:
-// - Shared relational database (scheduler, workflow, object-registry, journaling, blob)
-// - Flexible backends (locks, channel, keyvalue, tuplespace)
-//
-// ## Design Principles
-// - Convention over configuration: Sensible defaults, minimal required config
-// - Environment variable support: 12-factor app compliance
-// - Security: Secrets via env vars, not config files
-// - Cloud native: Docker/Kubernetes ready
+// Storage configuration shared by all components: one relational database (scheduler,
+// workflow, object registry, journaling, blob) plus per-component providers (locks, channel,
+// keyvalue, tuplespace). Convention over configuration: sensible defaults, secrets come from
+// environment variables rather than config files.
 
 syntax = "proto3";
 
@@ -46,28 +33,10 @@ option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/storage;p
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.storage.v1";
 
-// Shared database configuration
-//
-// ## Purpose
-// Configuration for components that use a shared relational database:
-// - scheduler (crates/scheduler/migrations)
-// - workflow (crates/workflow/migrations)
-// - object-registry (via KeyValueStore SQL backend)
-// - journaling (crates/journaling/migrations)
-// - blob (crates/blob/migrations)
-// - locks (crates/locks/migrations)
-// - channel (crates/channel/migrations)
-// - keyvalue (crates/keyvalue/migrations)
-// - tuplespace (crates/tuplespace/migrations)
-//
-// ## Convention
-// All these components share the same database connection by default.
-// Can be overridden per-component if needed.
-//
-// ## Environment Variables
-// - PLEXSPACES_DATABASE_URL: Connection string (can use ${VAR} syntax)
-// - PLEXSPACES_DATABASE_POOL_SIZE: Connection pool size (default: 10)
-// - PLEXSPACES_DATABASE_AUTO_MIGRATE: Auto-migrate on startup (default: true)
+// Connection settings for components that share one relational database: scheduler,
+// workflow, object registry (via the KeyValueStore SQL backend), journaling, blob, locks,
+// channel, keyvalue and tuplespace. They share one connection by default and each can be
+// overridden. `PLEXSPACES_DATABASE_URL` sets the connection string (`${VAR}` is expanded).
 message SharedDbConfig {
   // Connection string (can use environment variable: ${DATABASE_URL})
   // Format: postgres://user:password@host:port/database
@@ -169,26 +138,12 @@ enum StorageProvider {
   STORAGE_PROVIDER_DYNAMODB = 4; // AWS DynamoDB
 }
 
-// Storage provider configuration
-//
-// ## Purpose
-// Configuration for components that support multiple storage providers.
-// Uses provider pattern (similar to Kubernetes StorageClass) for cleaner design.
-//
-// ## Industry Best Practices
-// - Provider-based: One provider per config (not oneof with all options)
-// - Explicit: Must specify provider (no magic defaults)
-// - Extensible: Easy to add new providers without breaking changes
-//
-// ## Backend Selection Logic
-// 1. Provider must be explicitly specified (no auto-detection)
-// 2. If provider is UNSPECIFIED, config_manager sets defaults:
-//    - locks: REDIS (if available), else use shared db
-// 3. Validation: Fail if provider not available (feature flags)
-//
-// ## Environment Variables
-// - PLEXSPACES_{COMPONENT}_PROVIDER: Provider type (e.g., "redis", "postgres")
-// - Provider-specific env vars follow pattern: PLEXSPACES_{COMPONENT}_{PROVIDER}_{SETTING}
+// Provider choice for components that support several backends (one provider per config,
+// like a Kubernetes StorageClass). The provider must be named explicitly: there is no
+// auto-detection, except that an UNSPECIFIED locks provider defaults to REDIS when available,
+// else the shared database. Startup fails if the chosen provider's feature is not compiled in.
+// Env: `PLEXSPACES_{COMPONENT}_PROVIDER` (for example "redis", "postgres"); provider
+// settings use `PLEXSPACES_{COMPONENT}_{PROVIDER}_{SETTING}`.
 message StorageProviderConfig {
   // Storage provider type (required)
   StorageProvider provider = 1;

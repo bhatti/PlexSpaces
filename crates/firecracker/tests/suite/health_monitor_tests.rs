@@ -162,7 +162,10 @@ async fn test_health_monitor_start_stop() {
         .expect("a health check runs within the hang guard")
         .expect("the monitor is still running");
     assert!(first.previous_status.is_none());
-    assert!(matches!(first.status, HealthStatus::Unhealthy(_)), "a VM that was never booted is not healthy");
+    assert!(
+        matches!(first.status, HealthStatus::Unhealthy(_)),
+        "a VM that was never booted is not healthy"
+    );
 
     // Stop monitoring
     monitor.stop().await.unwrap();

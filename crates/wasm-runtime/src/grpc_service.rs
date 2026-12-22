@@ -18,34 +18,11 @@
 
 //! gRPC Service Implementation for WASM Runtime
 //!
-//! ## Purpose
 //! Implements the WasmRuntimeService gRPC interface defined in wasm.proto
 //! (module deployment), wrapping the WasmDeploymentService.
 //!
-//! ## Architecture
 //! ```text
 //! gRPC Client → WasmRuntimeServiceImpl → WasmDeploymentService → WasmRuntime
-//! ```
-//!
-//! ## Usage
-//! ```rust,ignore
-//! use plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl;
-//! use plexspaces_wasm_runtime::WasmRuntime;
-//! use plexspaces_proto::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
-//! use std::sync::Arc;
-//! use tonic::transport::Server;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let runtime = WasmRuntime::new().await?;
-//! let service = WasmRuntimeServiceImpl::new(Arc::new(runtime));
-//!
-//! // Start gRPC server
-//! Server::builder()
-//!     .add_service(WasmRuntimeServiceServer::new(service))
-//!     .serve("0.0.0.0:8000".parse()?)
-//!     .await?;
-//! # Ok(())
-//! # }
 //! ```
 
 use crate::deployment_service::WasmDeploymentService;
@@ -283,7 +260,8 @@ mod tests {
     /// tell a caller whether another one deployed the same bytes first.
     #[tokio::test]
     async fn a_deploy_answers_the_same_for_a_new_and_an_already_deployed_module() {
-        let runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait> = Arc::new(WasmRuntime::new().await.unwrap());
+        let runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait> =
+            Arc::new(WasmRuntime::new().await.unwrap());
         let service = WasmRuntimeServiceImpl::new(runtime);
         let deploy = |name: &'static str, version: &'static str| {
             let service = &service;
@@ -298,7 +276,11 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                service.deploy_module(Request::new(request)).await.unwrap().into_inner()
+                service
+                    .deploy_module(Request::new(request))
+                    .await
+                    .unwrap()
+                    .into_inner()
             }
         };
 

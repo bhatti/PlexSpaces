@@ -18,7 +18,6 @@
 
 //! Shared unit-test doubles for the narrow service traits injected into journaling facets.
 //!
-//! # Purpose
 //! `TimerFacet`, `ReminderFacet` and their factories receive `ActorService`,
 //! `ActorStateChecker` and `ActorFactory` through their constructors. These minimal
 //! doubles let unit tests build them without a node.
@@ -27,7 +26,7 @@ use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_service_traits::{
-    ActorFactory, ActorId, SpawnedActorRef, ActorService, ActorStateChecker, MessageSender,
+    ActorFactory, ActorId, ActorService, ActorStateChecker, MessageSender, SpawnedActorRef,
 };
 use std::sync::Arc;
 

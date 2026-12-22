@@ -93,14 +93,22 @@ impl ActorInstance {
         let elapsed = started.elapsed();
 
         let Err(error) = result else {
-            labels.counter_with("plexspaces_actor_init_total", "outcome", "success").increment(1);
+            labels
+                .counter_with("plexspaces_actor_init_total", "outcome", "success")
+                .increment(1);
             return Ok(());
         };
         self.set_error_message(error.to_string()).await;
         transition(&self.state, labels, ActorState::ActorStateFailed).await;
-        labels.counter_with("plexspaces_actor_init_total", "outcome", "failure").increment(1);
         labels
-            .counter_with("plexspaces_actor_init_errors_total", "reason", error_kind(&error))
+            .counter_with("plexspaces_actor_init_total", "outcome", "failure")
+            .increment(1);
+        labels
+            .counter_with(
+                "plexspaces_actor_init_errors_total",
+                "reason",
+                error_kind(&error),
+            )
             .increment(1);
         tracing::error!(
             actor_id = %self.id,
@@ -129,7 +137,12 @@ impl ActorInstance {
     /// Step 4: lets the behavior set up state that depends on the attached facets.
     async fn notify_behavior_facets_ready(&self, labels: &ActorLabels) {
         let started = Instant::now();
-        let result = self.behavior.write().await.on_facets_ready(&self.context).await;
+        let result = self
+            .behavior
+            .write()
+            .await
+            .on_facets_ready(&self.context)
+            .await;
         let elapsed = started.elapsed();
         match result {
             Ok(()) => {
@@ -139,7 +152,11 @@ impl ActorInstance {
             }
             Err(error) => {
                 labels
-                    .counter_with("plexspaces_actor_facets_ready_errors_total", "reason", error_kind(&error))
+                    .counter_with(
+                        "plexspaces_actor_facets_ready_errors_total",
+                        "reason",
+                        error_kind(&error),
+                    )
                     .increment(1);
                 tracing::warn!(
                     actor_id = %self.id,
@@ -156,7 +173,9 @@ impl ActorInstance {
     async fn message_type_labels(&self) -> Arc<MessageTypeLabels> {
         let registry = self.context.service_locator.actor_registry().await;
         match registry {
-            Some(registry) => registry.message_type_labels(&self.context.tenant_id, &self.context.namespace),
+            Some(registry) => {
+                registry.message_type_labels(&self.context.tenant_id, &self.context.namespace)
+            }
             None => Arc::default(),
         }
     }
@@ -182,9 +201,14 @@ impl ActorInstance {
     /// `on_activate` already made the actor `Active`, and nothing else can change its state
     /// before `start` returns (it holds `&mut self`), so the handshake only has to prove the loop
     /// task is alive.
-    async fn spawn_message_loop(&mut self, labels: ActorLabels) -> Result<JoinHandle<()>, ActorError> {
+    async fn spawn_message_loop(
+        &mut self,
+        labels: ActorLabels,
+    ) -> Result<JoinHandle<()>, ActorError> {
         let receiver = self.mailbox_receiver.take().ok_or_else(|| {
-            ActorError::InvalidState("Mailbox receiver already consumed; an actor instance starts once".to_string())
+            ActorError::InvalidState(
+                "Mailbox receiver already consumed; an actor instance starts once".to_string(),
+            )
         })?;
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let (done_tx, done_rx) = watch::channel(false);
@@ -192,8 +216,12 @@ impl ActorInstance {
         let cancel = Arc::new(Notify::new());
         let message_types = self.message_type_labels().await;
         let access = self.virtual_access_handle().await;
-        let pending_asks =
-            self.context.service_locator.actor_registry().await.map(|r| r.pending_asks_handle());
+        let pending_asks = self
+            .context
+            .service_locator
+            .actor_registry()
+            .await
+            .map(|r| r.pending_asks_handle());
 
         let message_loop = MessageLoop {
             actor_id: self.id.clone(),
@@ -211,11 +239,22 @@ impl ActorInstance {
             teardown: Arc::clone(&self.teardown),
             pending_asks,
         };
-        let handle = tokio::spawn(message_loop.run(active_tx, LoopExitGuard::new(done_tx), Arc::clone(&cancel)));
-        self.loop_handle = Some(LoopHandle::new(handle.abort_handle(), shutdown_tx, cancel, done_rx));
+        let handle = tokio::spawn(message_loop.run(
+            active_tx,
+            LoopExitGuard::new(done_tx),
+            Arc::clone(&cancel),
+        ));
+        self.loop_handle = Some(LoopHandle::new(
+            handle.abort_handle(),
+            shutdown_tx,
+            cancel,
+            done_rx,
+        ));
 
         active_rx.await.map_err(|_| {
-            ActorError::InvalidState("Failed to wait for actor activation; message loop may have exited".to_string())
+            ActorError::InvalidState(
+                "Failed to wait for actor activation; message loop may have exited".to_string(),
+            )
         })?;
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.id, "Actor active and ready to process messages");

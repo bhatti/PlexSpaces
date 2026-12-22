@@ -122,7 +122,10 @@ impl MailboxMetrics {
 
     /// Record the outcome of a data-message enqueue.
     pub(crate) fn enqueue(&self, outcome: Outcome) {
-        let slot = OUTCOMES.iter().position(|(o, _)| *o == outcome).unwrap_or(0);
+        let slot = OUTCOMES
+            .iter()
+            .position(|(o, _)| *o == outcome)
+            .unwrap_or(0);
         self.outcomes[slot]
             .get_or_init(|| {
                 metrics::counter!(
@@ -138,7 +141,10 @@ impl MailboxMetrics {
 
     /// Record what happened to a message on its way to, or back from, the actor.
     pub(crate) fn delivery(&self, delivery: Delivery) {
-        let slot = DELIVERIES.iter().position(|(d, _)| *d == delivery).unwrap_or(0);
+        let slot = DELIVERIES
+            .iter()
+            .position(|(d, _)| *d == delivery)
+            .unwrap_or(0);
         self.deliveries[slot]
             .get_or_init(|| {
                 metrics::counter!(

@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorBuilder, ActorContext, ActorId, BehaviorError, BehaviorType,
-    Message, RequestContext, RequestContextExt,
+    Actor as ActorTrait, ActorBuilder, ActorContext, ActorId, BehaviorError, BehaviorType, Message,
+    RequestContext, RequestContextExt,
 };
 use plexspaces_node::NodeBuilder;
 use plexspaces_test_utils::messages::create_test_message;
@@ -50,7 +50,9 @@ impl GenServer for EchoActor {
         let request: Value = serde_json::from_slice(&msg.payload)
             .map_err(|e| BehaviorError::ProcessingError(format!("Failed to parse: {e}")))?;
         if request["action"] == "explode" {
-            return Err(BehaviorError::ProcessingError("the handler failed".to_string()));
+            return Err(BehaviorError::ProcessingError(
+                "the handler failed".to_string(),
+            ));
         }
         let reply = create_test_message(
             serde_json::to_vec(&json!({
@@ -63,9 +65,14 @@ impl GenServer for EchoActor {
         );
         let from = ActorId::from_canonical(&msg.receiver_id)
             .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
-        ctx.send_reply(Some(msg.correlation_id.as_str()), &msg.sender_id, from, reply)
-            .await
-            .map_err(|e| BehaviorError::ProcessingError(format!("Failed to send reply: {e}")))
+        ctx.send_reply(
+            Some(msg.correlation_id.as_str()),
+            &msg.sender_id,
+            from,
+            reply,
+        )
+        .await
+        .map_err(|e| BehaviorError::ProcessingError(format!("Failed to send reply: {e}")))
     }
 }
 
@@ -76,7 +83,10 @@ async fn run_task_workflow(
     scope: &RequestContext,
     actor: &str,
     method: &str,
-) -> (plexspaces_workflow::WorkflowExecution, Vec<plexspaces_workflow::StepExecution>) {
+) -> (
+    plexspaces_workflow::WorkflowExecution,
+    Vec<plexspaces_workflow::StepExecution>,
+) {
     let runner = wait_for(HANG_GUARD, || async { node.workflow_runner() })
         .await
         .expect("start never created the workflow runner");
@@ -92,7 +102,10 @@ async fn run_task_workflow(
     .unwrap();
     let storage = runner.storage().clone();
     storage
-        .save_definition(scope, &make_workflow_definition("call", "Call", "1.0", vec![step]))
+        .save_definition(
+            scope,
+            &make_workflow_definition("call", "Call", "1.0", vec![step]),
+        )
         .await
         .unwrap();
     let id = runner
@@ -113,7 +126,11 @@ async fn run_task_workflow(
     .await
     .expect("the execution never finished");
     let history = storage
-        .get_step_execution_history(scope, &id, plexspaces_workflow::CursorPageRequest::first(10))
+        .get_step_execution_history(
+            scope,
+            &id,
+            plexspaces_workflow::CursorPageRequest::first(10),
+        )
         .await
         .unwrap()
         .items;
@@ -140,7 +157,10 @@ pub(super) async fn spawn_echo(node: &plexspaces_node::Node, name: &str) -> Acto
         .with_name(actor_id.name().to_string())
         .with_tenant_id("default")
         .with_namespace("default")
-        .build(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     spawn_actor_helper(node, actor).await.unwrap();
@@ -150,15 +170,22 @@ pub(super) async fn spawn_echo(node: &plexspaces_node::Node, name: &str) -> Acto
 #[tokio::test]
 async fn a_task_step_calls_the_actor_and_its_reply_is_the_output() {
     let node = started_node("task-dispatch-node").await;
-    wait_for(HANG_GUARD, || async { node.workflow_runner() }).await.unwrap();
+    wait_for(HANG_GUARD, || async { node.workflow_runner() })
+        .await
+        .unwrap();
     let actor_id = spawn_echo(&node, "echo-ok").await;
     let scope = RequestContext::new_without_auth("default".into(), "default".into());
 
     let (execution, history) =
         run_task_workflow(&node, &scope, &actor_id.to_string(), "greet").await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
-    let output = execution.output_value().expect("the execution has an output");
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
+    let output = execution
+        .output_value()
+        .expect("the execution has an output");
     assert_eq!(output["handled"], "greet");
     assert_eq!(output["input"], json!({"n": 7}));
     assert_eq!(output["message_type"], "call");
@@ -170,27 +197,41 @@ async fn a_task_step_calls_the_actor_and_its_reply_is_the_output() {
 #[tokio::test]
 async fn a_failing_handler_fails_the_step_with_the_actors_error() {
     let node = started_node("task-dispatch-failing-node").await;
-    wait_for(HANG_GUARD, || async { node.workflow_runner() }).await.unwrap();
+    wait_for(HANG_GUARD, || async { node.workflow_runner() })
+        .await
+        .unwrap();
     let actor_id = spawn_echo(&node, "echo-failing").await;
     let scope = RequestContext::new_without_auth("default".into(), "default".into());
 
     let (execution, history) =
         run_task_workflow(&node, &scope, &actor_id.to_string(), "explode").await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
-    assert!(history[0].error.contains("the handler failed"), "{}", history[0].error);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
+    assert!(
+        history[0].error.contains("the handler failed"),
+        "{}",
+        history[0].error
+    );
 }
 
 #[tokio::test]
 async fn a_task_step_never_reaches_an_actor_of_another_tenant() {
     let node = started_node("task-dispatch-tenant-node").await;
-    wait_for(HANG_GUARD, || async { node.workflow_runner() }).await.unwrap();
+    wait_for(HANG_GUARD, || async { node.workflow_runner() })
+        .await
+        .unwrap();
     let actor_id = spawn_echo(&node, "echo-tenant").await;
     let other = RequestContext::new_without_auth("other-tenant".into(), "default".into());
 
     let (execution, history) =
         run_task_workflow(&node, &other, &actor_id.to_string(), "greet").await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert!(!history.is_empty());
 }

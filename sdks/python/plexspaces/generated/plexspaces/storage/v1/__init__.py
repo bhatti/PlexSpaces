@@ -148,15 +148,8 @@ class BlobMetadata(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class BlobConfig(betterproto.Message):
     """
-    Blob storage configuration
-
-     ## Purpose
-     Configuration for S3-compatible blob storage backend (S3, embedded, GCP, Azure).
-     Used for storing large binary objects with metadata management.
-
-     ## Usage
-     This config is typically included in RuntimeConfig for node-level configuration,
-     but can also be used standalone for service-specific configuration.
+    Blob backend configuration (S3, embedded, GCP, Azure). Normally part of RuntimeConfig;
+     can also be used standalone.
     """
 
     backend: str = betterproto.string_field(1)
@@ -371,28 +364,10 @@ class GeneratePresignedUrlResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class SharedDbConfig(betterproto.Message):
     """
-    Shared database configuration
-
-     ## Purpose
-     Configuration for components that use a shared relational database:
-     - scheduler (crates/scheduler/migrations)
-     - workflow (crates/workflow/migrations)
-     - object-registry (via KeyValueStore SQL backend)
-     - journaling (crates/journaling/migrations)
-     - blob (crates/blob/migrations)
-     - locks (crates/locks/migrations)
-     - channel (crates/channel/migrations)
-     - keyvalue (crates/keyvalue/migrations)
-     - tuplespace (crates/tuplespace/migrations)
-
-     ## Convention
-     All these components share the same database connection by default.
-     Can be overridden per-component if needed.
-
-     ## Environment Variables
-     - PLEXSPACES_DATABASE_URL: Connection string (can use ${VAR} syntax)
-     - PLEXSPACES_DATABASE_POOL_SIZE: Connection pool size (default: 10)
-     - PLEXSPACES_DATABASE_AUTO_MIGRATE: Auto-migrate on startup (default: true)
+    Connection settings for components that share one relational database: scheduler,
+     workflow, object registry (via the KeyValueStore SQL backend), journaling, blob, locks,
+     channel, keyvalue and tuplespace. They share one connection by default and each can be
+     overridden. `PLEXSPACES_DATABASE_URL` sets the connection string (`${VAR}` is expanded).
     """
 
     connection_string: str = betterproto.string_field(1)
@@ -495,26 +470,12 @@ class DynamoDbBackendConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class StorageProviderConfig(betterproto.Message):
     """
-    Storage provider configuration
-
-     ## Purpose
-     Configuration for components that support multiple storage providers.
-     Uses provider pattern (similar to Kubernetes StorageClass) for cleaner design.
-
-     ## Industry Best Practices
-     - Provider-based: One provider per config (not oneof with all options)
-     - Explicit: Must specify provider (no magic defaults)
-     - Extensible: Easy to add new providers without breaking changes
-
-     ## Backend Selection Logic
-     1. Provider must be explicitly specified (no auto-detection)
-     2. If provider is UNSPECIFIED, config_manager sets defaults:
-        - locks: REDIS (if available), else use shared db
-     3. Validation: Fail if provider not available (feature flags)
-
-     ## Environment Variables
-     - PLEXSPACES_{COMPONENT}_PROVIDER: Provider type (e.g., "redis", "postgres")
-     - Provider-specific env vars follow pattern: PLEXSPACES_{COMPONENT}_{PROVIDER}_{SETTING}
+    Provider choice for components that support several backends (one provider per config,
+     like a Kubernetes StorageClass). The provider must be named explicitly: there is no
+     auto-detection, except that an UNSPECIFIED locks provider defaults to REDIS when available,
+     else the shared database. Startup fails if the chosen provider's feature is not compiled in.
+     Env: `PLEXSPACES_{COMPONENT}_PROVIDER` (for example "redis", "postgres"); provider
+     settings use `PLEXSPACES_{COMPONENT}_{PROVIDER}_{SETTING}`.
     """
 
     provider: "StorageProvider" = betterproto.enum_field(1)

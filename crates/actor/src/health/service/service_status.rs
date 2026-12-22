@@ -23,29 +23,12 @@ use plexspaces_proto::system::v1::ServingStatus;
 use super::reporter::PlexSpacesHealthReporter;
 
 impl PlexSpacesHealthReporter {
-    /// Set service-specific health status
-    ///
-    /// ## Purpose
-    /// Tracks health status for individual services (e.g., ActorService, TupleSpaceService).
-    /// This enables service-specific health checks via gRPC Health Protocol.
-    ///
-    /// ## Arguments
-    /// * `service_name` - Service name (e.g., "plexspaces.actor.v1.ActorService")
-    /// * `status` - Serving status for the service
-    ///
-    /// ## Examples
-    /// ```rust,ignore
-    /// reporter.set_service_status(
-    ///     "plexspaces.actor.v1.ActorService",
-    ///     ServingStatus::ServingStatusServing
-    /// ).await;
-    /// ```
+    /// Sets the serving status of one gRPC service (e.g. `plexspaces.actor.v1.ActorService`)
+    /// and publishes it to watchers.
     pub async fn set_service_status(&self, service_name: &str, status: ServingStatus) {
-        // Convert to i32 first to avoid move issues
         let status_i32 = status as i32;
         {
             let mut service_status = self.service_status.write().await;
-            // Recreate enum from i32 to avoid move
             let status_to_insert = match status_i32 {
                 1 => ServingStatus::ServingStatusServing,
                 2 => ServingStatus::ServingStatusNotServing,
@@ -67,13 +50,7 @@ impl PlexSpacesHealthReporter {
         }
     }
 
-    /// Get service-specific health status
-    ///
-    /// ## Arguments
-    /// * `service_name` - Service name to check
-    ///
-    /// ## Returns
-    /// `ServingStatus` for the service, or `ServingStatus::ServingStatusUnknown` if not tracked
+    /// The status of `service_name`, or `ServingStatusUnknown` if it was never set.
     pub async fn get_service_status(&self, service_name: &str) -> ServingStatus {
         let service_status = self.service_status.read().await;
         service_status
@@ -82,10 +59,7 @@ impl PlexSpacesHealthReporter {
             .unwrap_or(ServingStatus::ServingStatusUnknown)
     }
 
-    /// Get all service health statuses
-    ///
-    /// ## Returns
-    /// HashMap of service names to their health statuses
+    /// A copy of every tracked service status.
     pub async fn get_all_service_statuses(
         &self,
     ) -> std::collections::HashMap<String, ServingStatus> {

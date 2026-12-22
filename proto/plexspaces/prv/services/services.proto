@@ -16,21 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// Internal service canonical data types for PlexSpaces.
+// Canonical data types shared across crates without a better home, or serialized to storage or the wire.
 //
-// ## Design
-// prv protos are Rust-only internal contracts; no polyglot generation needed.
-// No gRPC service blocks — these are in-process trait contracts.
-//
-// ## What belongs here
-// Only canonical data shapes that are:
-//   a) shared across multiple crates without a better home, OR
-//   b) serialized to storage / wire and need a canonical schema
-//
-// ## What does NOT belong here
-// Request/response wrapper messages that merely mirror a Rust trait
-// method signature — the async fn signature is the contract for in-process
-// calls. Proto adds no value for unserialised, single-process invocations.
+// prv protos are Rust-only and define no gRPC services. Request/response wrappers that only mirror a
+// Rust trait method do not belong here: the async fn signature is the in-process contract.
 
 syntax = "proto3";
 

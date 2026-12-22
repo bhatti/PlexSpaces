@@ -64,13 +64,19 @@ fn not_ready_reason(result: Result<(), NodeError>) -> String {
 #[tokio::test(start_paused = true)]
 async fn wait_ready_waits_while_starting_and_resolves_when_the_node_serves() {
     let node = bare_node();
-    assert!(is_waiting(&node).await, "a node that has not started is not ready");
+    assert!(
+        is_waiting(&node).await,
+        "a node that has not started is not ready"
+    );
     let waiter = spawn_waiter(&node);
 
     node.mark_ready();
 
     assert!(resolved(waiter).await.is_ok());
-    assert!(node.wait_ready().await.is_ok(), "a later caller sees the node ready at once");
+    assert!(
+        node.wait_ready().await.is_ok(),
+        "a later caller sees the node ready at once"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -80,7 +86,10 @@ async fn wait_ready_errors_with_the_reason_when_startup_ends_without_serving() {
 
     node.end_startup("startup failed: bad listen address");
 
-    assert_eq!(not_ready_reason(resolved(waiter).await), "startup failed: bad listen address");
+    assert_eq!(
+        not_ready_reason(resolved(waiter).await),
+        "startup failed: bad listen address"
+    );
     assert_eq!(
         not_ready_reason(node.wait_ready().await),
         "startup failed: bad listen address",
@@ -104,7 +113,9 @@ async fn a_shutdown_that_begins_before_the_node_is_ready_releases_waiters_with_a
     let node = bare_node();
     let waiter = spawn_waiter(&node);
 
-    node.shutdown(Duration::from_secs(30)).await.expect("a bare node shuts down");
+    node.shutdown(Duration::from_secs(30))
+        .await
+        .expect("a bare node shuts down");
 
     let reason = not_ready_reason(resolved(waiter).await);
     assert!(reason.contains("shutdown"), "{reason}");
@@ -121,9 +132,14 @@ async fn a_node_that_became_ready_stays_ready_and_a_late_end_changes_nothing() {
 
     node.end_startup("too late");
     drop(node.startup_guard());
-    node.shutdown(Duration::from_secs(30)).await.expect("a bare node shuts down");
+    node.shutdown(Duration::from_secs(30))
+        .await
+        .expect("a bare node shuts down");
 
-    assert!(node.wait_ready().await.is_ok(), "readiness is a fact, a later shutdown does not undo it");
+    assert!(
+        node.wait_ready().await.is_ok(),
+        "readiness is a fact, a later shutdown does not undo it"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -133,13 +149,18 @@ async fn a_node_that_ended_cannot_become_ready_afterwards() {
 
     node.mark_ready();
 
-    assert_eq!(not_ready_reason(node.wait_ready().await), "startup failed: first");
+    assert_eq!(
+        not_ready_reason(node.wait_ready().await),
+        "startup failed: first"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn start_after_a_shutdown_began_returns_without_serving_and_is_never_ready() {
     let node = bare_node();
-    node.shutdown(Duration::from_secs(30)).await.expect("a bare node shuts down");
+    node.shutdown(Duration::from_secs(30))
+        .await
+        .expect("a bare node shuts down");
 
     let started = tokio::time::timeout(HANG_GUARD, node.clone().start())
         .await
@@ -147,5 +168,8 @@ async fn start_after_a_shutdown_began_returns_without_serving_and_is_never_ready
 
     assert!(started.is_ok(), "{started:?}");
     assert!(node.shutdown_result().is_some_and(|result| result.is_ok()));
-    assert!(matches!(node.wait_ready().await, Err(NodeError::NotReady(_))));
+    assert!(matches!(
+        node.wait_ready().await,
+        Err(NodeError::NotReady(_))
+    ));
 }

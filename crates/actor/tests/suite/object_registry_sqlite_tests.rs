@@ -239,13 +239,11 @@ async fn test_discover_by_capability() {
     // Register actors with different capabilities
     let registry = ObjectRegistryImpl::new(repo.clone());
 
-    let mut reg1 =
-        create_test_registration("actor1@node1", ObjectType::ObjectTypeActor, "node1");
+    let mut reg1 = create_test_registration("actor1@node1", ObjectType::ObjectTypeActor, "node1");
     reg1.capabilities.push("wasm".to_string());
     registry.register(&ctx, reg1).await.unwrap();
 
-    let mut reg2 =
-        create_test_registration("actor2@node2", ObjectType::ObjectTypeActor, "node2");
+    let mut reg2 = create_test_registration("actor2@node2", ObjectType::ObjectTypeActor, "node2");
     reg2.capabilities.push("firecracker".to_string());
     registry.register(&ctx, reg2).await.unwrap();
 
@@ -280,14 +278,12 @@ async fn test_tenant_namespace_isolation() {
     let registry = ObjectRegistryImpl::new(repo.clone());
 
     // Register in tenant1:namespace1
-    let ctx1 =
-        RequestContext::new_without_auth("tenant1".to_string(), "namespace1".to_string());
+    let ctx1 = RequestContext::new_without_auth("tenant1".to_string(), "namespace1".to_string());
     let reg1 = create_test_registration("actor1@node1", ObjectType::ObjectTypeActor, "node1");
     registry.register(&ctx1, reg1).await.unwrap();
 
     // Register in tenant2:namespace2
-    let ctx2 =
-        RequestContext::new_without_auth("tenant2".to_string(), "namespace2".to_string());
+    let ctx2 = RequestContext::new_without_auth("tenant2".to_string(), "namespace2".to_string());
     let reg2 = create_test_registration("actor2@node2", ObjectType::ObjectTypeActor, "node2");
     registry.register(&ctx2, reg2).await.unwrap();
 
@@ -367,7 +363,12 @@ async fn test_update_health_status() {
 
     // Update health status
     registry
-        .update_health_status(&ctx, ObjectType::ObjectTypeActor, "actor1@node1", HealthStatus::HealthStatusDead)
+        .update_health_status(
+            &ctx,
+            ObjectType::ObjectTypeActor,
+            "actor1@node1",
+            HealthStatus::HealthStatusDead,
+        )
         .await
         .unwrap();
 

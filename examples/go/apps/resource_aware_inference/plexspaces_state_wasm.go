@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots BudgetFSM after each message.
+// MarshalStateWASM snapshots BudgetFSM for a checkpoint.
 func (a *BudgetFSM) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"fsm_state": a.FSMState,
@@ -32,7 +32,7 @@ func (a *BudgetFSM) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots BudgetManagerActor after each message.
+// MarshalStateWASM snapshots BudgetManagerActor for a checkpoint.
 func (a *BudgetManagerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"tenant_count": int64(a.TenantCount),
@@ -49,7 +49,7 @@ func (a *BudgetManagerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots InferenceActor after each message.
+// MarshalStateWASM snapshots InferenceActor for a checkpoint.
 func (a *InferenceActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"model_name":       a.ModelName,
@@ -78,7 +78,7 @@ func (a *InferenceActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots InferenceEventActor after each message.
+// MarshalStateWASM snapshots InferenceEventActor for a checkpoint.
 func (a *InferenceEventActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"total_events_emitted": int64(a.TotalEventsEmitted),
@@ -97,7 +97,7 @@ func (a *InferenceEventActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ModelRegistryActor after each message.
+// MarshalStateWASM snapshots ModelRegistryActor for a checkpoint.
 func (a *ModelRegistryActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"model_count": int64(a.ModelCount),
@@ -114,7 +114,7 @@ func (a *ModelRegistryActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots RoutingWorkflow after each message.
+// MarshalStateWASM snapshots RoutingWorkflow for a checkpoint.
 func (a *RoutingWorkflow) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"status":         a.Status,

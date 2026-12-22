@@ -53,8 +53,7 @@ pub(super) const METRIC_ROUND_DURATION: &str = "plexspaces_swim_round_duration_s
 /// Metric: Probe latency histogram
 pub(super) const METRIC_PROBE_LATENCY: &str = "plexspaces_swim_probe_latency_seconds";
 /// Metric: Gossip about a thin node id that was ignored
-pub(super) const METRIC_GOSSIPED_THIN_REFUSED: &str =
-    "plexspaces_swim_gossiped_thin_refused_total";
+pub(super) const METRIC_GOSSIPED_THIN_REFUSED: &str = "plexspaces_swim_gossiped_thin_refused_total";
 /// Metric: Ping responses whose identity claim was refused (recorded by the prober)
 pub(in crate::node_registry) const METRIC_PEER_IDENTITY_REJECTED: &str =
     "plexspaces_swim_peer_identity_rejected_total";

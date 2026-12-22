@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots ChatRoomActor after each message.
+// MarshalStateWASM snapshots ChatRoomActor for a checkpoint.
 func (a *ChatRoomActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"room_id": a.RoomID,
@@ -32,7 +32,7 @@ func (a *ChatRoomActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots PresenceActor after each message.
+// MarshalStateWASM snapshots PresenceActor for a checkpoint.
 func (a *PresenceActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"user_id":   a.UserID,

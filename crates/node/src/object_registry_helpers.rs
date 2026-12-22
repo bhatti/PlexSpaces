@@ -26,18 +26,7 @@ use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, Ob
 use prost_types::Timestamp;
 use std::time::SystemTime;
 
-/// Register a workflow in object-registry
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `workflow_id` - Workflow execution ID
-/// * `definition_id` - Workflow definition ID
-/// * `node_id` - Node where workflow is running
-/// * `grpc_address` - Node's gRPC address
-///
-/// ## Returns
-/// Result indicating success or failure
+/// Registers a workflow execution under `ctx`'s tenant; `grpc_address` is the address of the node running it.
 pub async fn register_workflow(
     object_registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     ctx: &RequestContext,
@@ -79,14 +68,6 @@ pub async fn register_workflow(
 }
 
 /// Discover applications by name across all nodes
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `app_name` - Application name to search for
-///
-/// ## Returns
-/// Vector of ObjectRegistration for all nodes that have this application
 pub async fn discover_application_nodes(
     object_registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     ctx: &RequestContext,
@@ -112,14 +93,6 @@ pub async fn discover_application_nodes(
 }
 
 /// Discover workflows by definition ID across all nodes
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `definition_id` - Workflow definition ID to search for
-///
-/// ## Returns
-/// Vector of ObjectRegistration for all nodes that have workflows with this definition
 pub async fn discover_workflow_nodes(
     object_registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     ctx: &RequestContext,
@@ -144,15 +117,7 @@ pub async fn discover_workflow_nodes(
     Ok(registrations)
 }
 
-/// Send heartbeat for a node
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `node_id` - Node identifier
-///
-/// ## Returns
-/// Result indicating success or failure
+/// Refreshes the node's heartbeat timestamp without re-registering it.
 pub async fn heartbeat_node(
     object_registry: &dyn plexspaces_actor::ObjectRegistry,
     ctx: &RequestContext,

@@ -324,7 +324,10 @@ async fn test_ws_registry_is_connected() {
         .expect("WsRegistry");
 
     assert!(ws_reg.is_connected("thin::thin-conn-check").await);
-    assert!(!ws_reg.is_connected("thin-conn-check").await, "the client's own spelling is not an id");
+    assert!(
+        !ws_reg.is_connected("thin-conn-check").await,
+        "the client's own spelling is not an id"
+    );
     assert!(!ws_reg.is_connected("no-such-node").await);
 }
 
@@ -349,7 +352,14 @@ async fn test_ws_multiple_sessions() {
 
     let mut all = ws_reg.list_all_nodes().await;
     all.sort();
-    assert_eq!(all, vec!["thin::thin-multi-1", "thin::thin-multi-2", "thin::thin-multi-3"]);
+    assert_eq!(
+        all,
+        vec![
+            "thin::thin-multi-1",
+            "thin::thin-multi-2",
+            "thin::thin-multi-3"
+        ]
+    );
 }
 
 /// A second client attempting to register with the same node_id as an existing
@@ -600,10 +610,15 @@ async fn connect_with_registration(
         request_id: "handshake-raw".to_string(),
         payload: Some(ws_frame::Payload::NodeRegister(registration)),
     };
-    write.send(encode_ws_frame(&frame)).await.expect("send NodeRegister");
+    write
+        .send(encode_ws_frame(&frame))
+        .await
+        .expect("send NodeRegister");
     let ack = decode_ws_message(read.next().await.expect("ack").expect("ack recv"));
     match ack.payload {
-        Some(ws_frame::Payload::NodeRegisterAck(a)) if a.success => (write, read, a.assigned_node_id),
+        Some(ws_frame::Payload::NodeRegisterAck(a)) if a.success => {
+            (write, read, a.assigned_node_id)
+        }
         other => panic!("Expected a successful NodeRegisterAck, got {:?}", other),
     }
 }
@@ -614,7 +629,11 @@ async fn connect_with_registration(
 async fn test_ws_registration_cannot_choose_address_cluster_or_id() {
     let port = reserve_free_port();
     let (_db, node) = start_node_on_port("ws-no-redirect", port).await;
-    let nr = node.service_locator().get_node_registry().await.expect("NodeRegistry");
+    let nr = node
+        .service_locator()
+        .get_node_registry()
+        .await
+        .expect("NodeRegistry");
     let system = RequestContext::system_admin();
 
     let (_write, _read, assigned) = connect_with_registration(
@@ -631,16 +650,27 @@ async fn test_ws_registration_cannot_choose_address_cluster_or_id() {
     )
     .await;
 
-    assert_eq!(assigned, "thin::evil", "auth off, no tenant header: the empty tenant");
+    assert_eq!(
+        assigned, "thin::evil",
+        "auth off, no tenant header: the empty tenant"
+    );
     let reg = wait_for(HANG_GUARD, || async {
         nr.lookup_node(&system, &assigned).await.ok().flatten()
     })
     .await
     .expect("the thin node is registered under its assigned id");
     assert_eq!(reg.node_address, "ws://thin::evil");
-    assert!(!reg.capabilities.contains_key("cluster"), "{:?}", reg.capabilities);
+    assert!(
+        !reg.capabilities.contains_key("cluster"),
+        "{:?}",
+        reg.capabilities
+    );
     assert!(nr.lookup_node(&system, "evil").await.unwrap().is_none());
-    assert!(nr.lookup_node(&system, "http://203.0.113.5:9000").await.unwrap().is_none());
+    assert!(nr
+        .lookup_node(&system, "http://203.0.113.5:9000")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// A client naming the id of a real node neither overwrites that node's row nor, when its
@@ -649,7 +679,11 @@ async fn test_ws_registration_cannot_choose_address_cluster_or_id() {
 async fn test_ws_session_cannot_take_over_or_unregister_a_full_node() {
     let port = reserve_free_port();
     let (_db, node) = start_node_on_port("ws-no-takeover", port).await;
-    let nr = node.service_locator().get_node_registry().await.expect("NodeRegistry");
+    let nr = node
+        .service_locator()
+        .get_node_registry()
+        .await
+        .expect("NodeRegistry");
     let system = RequestContext::system_admin();
     let own_id = node.id().as_str().to_string();
     let own = wait_for(HANG_GUARD, || async {
@@ -671,13 +705,20 @@ async fn test_ws_session_cannot_take_over_or_unregister_a_full_node() {
     let _ = write.close().await;
     assert!(
         wait_until(HANG_GUARD, || async {
-            nr.lookup_node(&system, &assigned).await.expect("lookup").is_none()
+            nr.lookup_node(&system, &assigned)
+                .await
+                .expect("lookup")
+                .is_none()
         })
         .await,
         "the thin session is unregistered on close"
     );
 
-    let after = nr.lookup_node(&system, &own_id).await.unwrap().expect("the full node stays");
+    let after = nr
+        .lookup_node(&system, &own_id)
+        .await
+        .unwrap()
+        .expect("the full node stays");
     assert_eq!(after.node_address, own.node_address);
     assert_eq!(after.node_role, own.node_role);
 }
@@ -688,7 +729,11 @@ async fn test_ws_session_cannot_take_over_or_unregister_a_full_node() {
 async fn test_ws_bad_client_id_gets_a_failed_ack_and_no_session() {
     let port = reserve_free_port();
     let (_db, node) = start_node_on_port("ws-bad-id", port).await;
-    let ws_reg = node.service_locator().get_ws_registry().await.expect("WsRegistry");
+    let ws_reg = node
+        .service_locator()
+        .get_ws_registry()
+        .await
+        .expect("WsRegistry");
 
     for bad in ["a:b", "a@b", "a\0b", "a\nb", "..", &"x".repeat(129)] {
         let url = format!("ws://127.0.0.1:{port}/ws");
@@ -701,7 +746,10 @@ async fn test_ws_bad_client_id_gets_a_failed_ack_and_no_session() {
                 ..Default::default()
             })),
         };
-        write.send(encode_ws_frame(&frame)).await.expect("send NodeRegister");
+        write
+            .send(encode_ws_frame(&frame))
+            .await
+            .expect("send NodeRegister");
 
         let ack = decode_ws_message(read.next().await.expect("ack").expect("ack recv"));
         assert_eq!(ack.request_id, "bad-id");
@@ -709,12 +757,19 @@ async fn test_ws_bad_client_id_gets_a_failed_ack_and_no_session() {
             Some(ws_frame::Payload::NodeRegisterAck(a)) => {
                 assert!(!a.success, "{bad:?}");
                 assert!(a.assigned_node_id.is_empty());
-                assert!(a.error_message.contains("invalid node_id"), "{}", a.error_message);
+                assert!(
+                    a.error_message.contains("invalid node_id"),
+                    "{}",
+                    a.error_message
+                );
             }
             other => panic!("Expected a failed NodeRegisterAck for {bad:?}, got {other:?}"),
         }
         assert!(
-            matches!(read.next().await, Some(Ok(TungsteniteMessage::Close(_))) | None | Some(Err(_))),
+            matches!(
+                read.next().await,
+                Some(Ok(TungsteniteMessage::Close(_))) | None | Some(Err(_))
+            ),
             "the socket is closed after the refusal"
         );
     }
@@ -729,8 +784,12 @@ async fn test_ws_upgrade_refuses_an_invalid_tenant_header() {
     let port = reserve_free_port();
     let (_db, _node) = start_node_on_port("ws-bad-tenant", port).await;
 
-    let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
-    request.headers_mut().insert("x-tenant-id", "a:b".parse().unwrap());
+    let mut request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("x-tenant-id", "a:b".parse().unwrap());
 
     let refused = connect_async(request).await;
     assert!(
@@ -749,14 +808,24 @@ async fn test_ws_reconnect_after_close_keeps_the_new_session_and_its_objects() {
 
     let port = reserve_free_port();
     let (_db, node) = start_node_on_port("ws-reconnect", port).await;
-    let ws_reg = node.service_locator().get_ws_registry().await.expect("WsRegistry");
-    let object_registry =
-        node.service_locator().get_object_registry().await.expect("ObjectRegistry");
+    let ws_reg = node
+        .service_locator()
+        .get_ws_registry()
+        .await
+        .expect("WsRegistry");
+    let object_registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("ObjectRegistry");
 
     let (mut first_write, _first_read, node_id) = connect_and_register(port, "reconnect-1").await;
     let _ = first_write.close().await;
     assert!(
-        wait_until(HANG_GUARD, || async { !ws_reg.is_connected(&node_id).await }).await,
+        wait_until(HANG_GUARD, || async {
+            !ws_reg.is_connected(&node_id).await
+        })
+        .await,
         "the first session ends"
     );
 
@@ -780,11 +849,19 @@ async fn test_ws_reconnect_after_close_keeps_the_new_session_and_its_objects() {
         .expect("register an object on the new session's node");
 
     // The registration of the new session is in place, which is after the old unregistration.
-    let nr = node.service_locator().get_node_registry().await.expect("NodeRegistry");
+    let nr = node
+        .service_locator()
+        .get_node_registry()
+        .await
+        .expect("NodeRegistry");
     let system = RequestContext::system_admin();
     assert!(
         wait_until(HANG_GUARD, || async {
-            nr.lookup_node(&system, &node_id).await.ok().flatten().is_some()
+            nr.lookup_node(&system, &node_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
         })
         .await,
         "the new session is registered in the NodeRegistry"
@@ -803,7 +880,11 @@ async fn test_ws_reconnect_after_close_keeps_the_new_session_and_its_objects() {
 async fn test_ws_concurrent_upgrades_of_one_id_have_exactly_one_winner() {
     let port = reserve_free_port();
     let (_db, node) = start_node_on_port("ws-concurrent", port).await;
-    let ws_reg = node.service_locator().get_ws_registry().await.expect("WsRegistry");
+    let ws_reg = node
+        .service_locator()
+        .get_ws_registry()
+        .await
+        .expect("WsRegistry");
 
     let attempt = || async move {
         let url = format!("ws://127.0.0.1:{port}/ws");
@@ -816,10 +897,16 @@ async fn test_ws_concurrent_upgrades_of_one_id_have_exactly_one_winner() {
                 ..Default::default()
             })),
         };
-        write.send(encode_ws_frame(&frame)).await.expect("send NodeRegister");
+        write
+            .send(encode_ws_frame(&frame))
+            .await
+            .expect("send NodeRegister");
         let answer = decode_ws_message(read.next().await.expect("answer").expect("recv"));
-        (matches!(answer.payload, Some(ws_frame::Payload::NodeRegisterAck(ref a)) if a.success),
-         write, read)
+        (
+            matches!(answer.payload, Some(ws_frame::Payload::NodeRegisterAck(ref a)) if a.success),
+            write,
+            read,
+        )
     };
     let ((won_a, _wa, _ra), (won_b, _wb, _rb)) = tokio::join!(attempt(), attempt());
 

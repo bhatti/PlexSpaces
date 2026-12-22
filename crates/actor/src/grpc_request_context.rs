@@ -37,15 +37,10 @@ pub const NODE_CALLER_HEADER: &str = "x-node-caller";
 
 /// Proof that a request was authenticated with a valid node token.
 ///
-/// # Purpose
-/// The system scope (cross-tenant) must be granted on positive proof from the auth layer, not
-/// on a combination of headers a client could forge if the layer were ever skipped. The layer
-/// inserts this value into the request extensions of an authenticated node call, and nothing
-/// else does: extensions never cross the wire, and the layer removes any it finds on a
-/// request before authenticating.
-///
-/// # Architecture Context
-/// Inserted by `node::grpc_auth`, read by [`request_context_from_grpc_call`].
+/// The cross-tenant system scope must rest on positive proof, not on headers a client could
+/// forge if the auth layer were skipped. The layer (`node::grpc_auth`) inserts this value into the
+/// request extensions; extensions never cross the wire, and the layer removes any it finds
+/// before authenticating. Read by [`request_context_from_grpc_call`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedNodeCall {
     node_id: String,
@@ -150,15 +145,13 @@ async fn auth_enabled_of(
 }
 
 /// Creates the [`RequestContext`] of a gRPC request, deciding whether authentication is enabled
-/// as [`auth_enabled_of`] does (the layer's marker and the node's security configuration).
+/// as `auth_enabled_of` does (the layer's marker and the node's security configuration).
 ///
 /// See [`request_context_from_grpc_metadata`] for the sources and precedence.
 ///
-/// ## Arguments
-/// * `metadata` - gRPC metadata after the authentication layer (tenant id must originate from auth, not from raw client metadata)
-/// * `extensions` - the request extensions, which carry the layer's [`AuthLayerApplied`] marker
-/// * `labels` - Request labels (for fallback)
-/// * `service_locator` - ServiceLocator to get `auth_enabled` from the SecurityConfig
+/// `metadata` must come from after the auth layer (the tenant id must originate from auth, not
+/// from raw client metadata). `extensions` carry the layer's [`AuthLayerApplied`] marker, and
+/// `labels` are the fallback source of tenant and namespace.
 pub async fn request_context_from_grpc_request(
     metadata: &tonic::metadata::MetadataMap,
     extensions: &tonic::codegen::http::Extensions,
@@ -415,7 +408,7 @@ mod tests {
         assert_eq!((ctx.tenant_id(), ctx.namespace()), ("t1", "ns1"));
     }
 
-    use crate::namespace_test_callers::{request_in, Case, Caller, CALLERS};
+    use crate::namespace_test_callers::{request_in, Caller, Case, CALLERS};
 
     /// The identity headers the layer stamps for `caller` naming `namespace` ("" = none).
     fn stamped(caller: &Caller, namespace: &str) -> MetadataMap {
@@ -433,7 +426,10 @@ mod tests {
                 let label = format!("{} / {case:?}", caller.name);
                 if caller.is_denied(case) {
                     assert!(
-                        matches!(built, Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)),
+                        matches!(
+                            built,
+                            Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)
+                        ),
                         "{label} should be refused"
                     );
                 } else if let Err(error) = built {
@@ -543,9 +539,13 @@ mod tests {
 
     #[test]
     fn an_absent_or_empty_header_cannot_widen_the_grant() {
-        for headers in [vec![("x-tenant-id", "t1")], vec![("x-tenant-id", "t1"), (ALLOWED_NAMESPACES_HEADER, "")]] {
-            let ctx = request_context_from_grpc_metadata(&metadata(&headers), &HashMap::new(), true)
-                .unwrap();
+        for headers in [
+            vec![("x-tenant-id", "t1")],
+            vec![("x-tenant-id", "t1"), (ALLOWED_NAMESPACES_HEADER, "")],
+        ] {
+            let ctx =
+                request_context_from_grpc_metadata(&metadata(&headers), &HashMap::new(), true)
+                    .unwrap();
             assert!(ctx.allowed_namespaces.is_empty());
             assert!(matches!(
                 ctx.authorize_namespace("a"),
@@ -574,18 +574,31 @@ mod tests {
     #[test]
     fn the_status_of_a_denial_is_permission_denied_and_the_rest_is_the_callers_mapping() {
         use plexspaces_common::RequestContextError::{MissingTenantId, NamespaceNotAllowed};
-        for fallback in [FallbackStatus::InvalidArgument, FallbackStatus::Unauthenticated] {
+        for fallback in [
+            FallbackStatus::InvalidArgument,
+            FallbackStatus::Unauthenticated,
+        ] {
             let denied = request_context_status(&NamespaceNotAllowed, fallback, "Invalid: ");
             assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-            assert_eq!(denied.message(), NamespaceNotAllowed.to_string(), "no prefix on a denial");
+            assert_eq!(
+                denied.message(),
+                NamespaceNotAllowed.to_string(),
+                "no prefix on a denial"
+            );
         }
         let missing = request_context_status(&MissingTenantId, FallbackStatus::Unauthenticated, "");
         assert_eq!(missing.code(), tonic::Code::Unauthenticated);
         assert_eq!(missing.message(), MissingTenantId.to_string());
-        let prefixed =
-            request_context_status(&MissingTenantId, FallbackStatus::InvalidArgument, "Invalid request context: ");
+        let prefixed = request_context_status(
+            &MissingTenantId,
+            FallbackStatus::InvalidArgument,
+            "Invalid request context: ",
+        );
         assert_eq!(prefixed.code(), tonic::Code::InvalidArgument);
-        assert_eq!(prefixed.message(), format!("Invalid request context: {MissingTenantId}"));
+        assert_eq!(
+            prefixed.message(),
+            format!("Invalid request context: {MissingTenantId}")
+        );
     }
 
     #[test]
@@ -625,8 +638,8 @@ mod tests {
 
     #[test]
     fn without_auth_a_tenantless_request_belongs_to_the_no_auth_tenant() {
-        let ctx =
-            request_context_from_grpc_metadata(&MetadataMap::new(), &HashMap::new(), false).unwrap();
+        let ctx = request_context_from_grpc_metadata(&MetadataMap::new(), &HashMap::new(), false)
+            .unwrap();
         assert_eq!(ctx.tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
     }
 
@@ -675,8 +688,14 @@ mod tests {
         assert_eq!(md.get("x-tenant-id").unwrap(), "t1");
         assert_eq!(md.get("x-namespace").unwrap(), "ns1");
         assert_eq!(md.get("x-user-id").unwrap(), "u1");
-        assert!(md.get("x-admin").is_none(), "an admin flag is never delegated");
-        assert!(md.get("authorization").is_none(), "the user token is never forwarded");
+        assert!(
+            md.get("x-admin").is_none(),
+            "an admin flag is never delegated"
+        );
+        assert!(
+            md.get("authorization").is_none(),
+            "the user token is never forwarded"
+        );
     }
 
     #[test]
@@ -734,23 +753,36 @@ mod tests {
         let error = request_context_from_grpc_request(&md, &bare, &HashMap::new(), &stub())
             .await
             .unwrap_err();
-        assert!(matches!(error, plexspaces_common::RequestContextError::MissingTenantId));
+        assert!(matches!(
+            error,
+            plexspaces_common::RequestContextError::MissingTenantId
+        ));
         let internal_without_marker = {
             let mut request = tonic::Request::new(());
-            request
-                .extensions_mut()
-                .insert(AuthenticatedNodeCall::new("node:n1", NodeCallKind::Internal));
+            request.extensions_mut().insert(AuthenticatedNodeCall::new(
+                "node:n1",
+                NodeCallKind::Internal,
+            ));
             request.extensions().clone()
         };
-        let error = request_context_from_grpc_call(&md, &internal_without_marker, &HashMap::new(), &stub())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, plexspaces_common::RequestContextError::MissingTenantId));
+        let error =
+            request_context_from_grpc_call(&md, &internal_without_marker, &HashMap::new(), &stub())
+                .await
+                .unwrap_err();
+        assert!(matches!(
+            error,
+            plexspaces_common::RequestContextError::MissingTenantId
+        ));
 
         // The same request with the marker is read as the layer left it.
-        let ctx = request_context_from_grpc_request(&md, &extensions_with(None), &HashMap::new(), &stub())
-            .await
-            .unwrap();
+        let ctx = request_context_from_grpc_request(
+            &md,
+            &extensions_with(None),
+            &HashMap::new(),
+            &stub(),
+        )
+        .await
+        .unwrap();
         assert_eq!(ctx.tenant_id(), "t1");
         assert!(ctx.authorize_namespace("any").is_ok());
     }
@@ -760,11 +792,14 @@ mod tests {
         // The stub is a node that authenticates: a marker of an authentication-off layer cannot
         // turn the request into an unrestricted one.
         let mut request = tonic::Request::new(());
-        request.extensions_mut().insert(AuthLayerApplied::new(false));
+        request
+            .extensions_mut()
+            .insert(AuthLayerApplied::new(false));
         let md = metadata(&[("x-tenant-id", "t1")]);
-        let ctx = request_context_from_grpc_request(&md, request.extensions(), &HashMap::new(), &stub())
-            .await
-            .unwrap();
+        let ctx =
+            request_context_from_grpc_request(&md, request.extensions(), &HashMap::new(), &stub())
+                .await
+                .unwrap();
         assert!(
             matches!(
                 ctx.authorize_namespace("any"),
@@ -779,13 +814,19 @@ mod tests {
         let mut extensions = tonic::codegen::http::Extensions::new();
         assert_eq!(AuthLayerApplied::of(&extensions), None);
         extensions.insert(AuthLayerApplied::new(false));
-        assert_eq!(AuthLayerApplied::of(&extensions).map(|m| m.auth_enabled()), Some(false));
+        assert_eq!(
+            AuthLayerApplied::of(&extensions).map(|m| m.auth_enabled()),
+            Some(false)
+        );
     }
 
     #[tokio::test]
     async fn only_the_layers_proof_of_an_internal_node_call_yields_the_system_scope() {
         let md = metadata(&[("x-namespace", "ns1")]);
-        let internal = extensions_with(Some(AuthenticatedNodeCall::new("node:n1", NodeCallKind::Internal)));
+        let internal = extensions_with(Some(AuthenticatedNodeCall::new(
+            "node:n1",
+            NodeCallKind::Internal,
+        )));
         let ctx = request_context_from_grpc_call(&md, &internal, &HashMap::new(), &stub())
             .await
             .unwrap();
@@ -793,28 +834,44 @@ mod tests {
         assert_eq!(ctx.namespace(), "ns1");
 
         // A delegated node call is a tenant call, so without a tenant it has no context.
-        let delegated = extensions_with(Some(AuthenticatedNodeCall::new("node:n1", NodeCallKind::Delegated)));
+        let delegated = extensions_with(Some(AuthenticatedNodeCall::new(
+            "node:n1",
+            NodeCallKind::Delegated,
+        )));
         let error = request_context_from_grpc_call(&md, &delegated, &HashMap::new(), &stub())
             .await
             .unwrap_err();
-        assert!(matches!(error, plexspaces_common::RequestContextError::MissingTenantId));
+        assert!(matches!(
+            error,
+            plexspaces_common::RequestContextError::MissingTenantId
+        ));
         // No proof: forged headers get nothing, however complete they look.
         let forged = metadata(&[
             (NODE_CALLER_HEADER, "node:n1"),
             (NODE_CALL_KIND_HEADER, "internal"),
             ("x-admin", "true"),
         ]);
-        let error =
-            request_context_from_grpc_call(&forged, &extensions_with(None), &HashMap::new(), &stub())
-                .await
-                .unwrap_err();
-        assert!(matches!(error, plexspaces_common::RequestContextError::MissingTenantId));
+        let error = request_context_from_grpc_call(
+            &forged,
+            &extensions_with(None),
+            &HashMap::new(),
+            &stub(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            plexspaces_common::RequestContextError::MissingTenantId
+        ));
     }
 
     #[test]
     fn proof_exposes_the_node_and_kind() {
         let call = AuthenticatedNodeCall::new("node:n1", NodeCallKind::Delegated);
-        assert_eq!((call.node_id(), call.kind()), ("node:n1", NodeCallKind::Delegated));
+        assert_eq!(
+            (call.node_id(), call.kind()),
+            ("node:n1", NodeCallKind::Delegated)
+        );
     }
 
     #[test]

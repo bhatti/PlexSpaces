@@ -33,13 +33,8 @@
 //! - Verify graceful shutdown with all facets
 
 use async_trait::async_trait;
-use plexspaces_test_utils::test_db::TestDb;
-use plexspaces_actor::{
-    ApplicationManager, RequestContext, RequestContextExt,
-};
-use plexspaces_application::{
-    Application, ApplicationNode,
-};
+use plexspaces_actor::{ApplicationManager, RequestContext, RequestContextExt};
+use plexspaces_application::{Application, ApplicationNode};
 use plexspaces_facet::{Facet, FacetError, FacetFactory, FacetMetadata};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::application::v1::ApplicationSpec;
@@ -47,6 +42,7 @@ use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
 };
+use plexspaces_test_utils::test_db::TestDb;
 use prost_types::Duration as ProstDuration;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -196,10 +192,7 @@ async fn register_all_facet_factories(
             service_locator: service_locator.clone(),
         }),
     );
-    new_registry.register(
-        "reminder".to_string(),
-        Arc::new(ReminderFacetFactory),
-    );
+    new_registry.register("reminder".to_string(), Arc::new(ReminderFacetFactory));
     new_registry.register("durability".to_string(), Arc::new(DurabilityFacetFactory));
     new_registry.register(
         "virtual_actor".to_string(),
@@ -316,7 +309,8 @@ async fn test_application_undeploy_with_multiple_facets_cleanup() {
     register_all_facet_factories(service_locator.clone()).await;
 
     // Create ApplicationSpec with multiple facet types
-    super::test_helpers::register_noop_class(&node, "test-app-undeploy-multi", "test_wasm_actor").await;
+    super::test_helpers::register_noop_class(&node, "test-app-undeploy-multi", "test_wasm_actor")
+        .await;
     let app_spec = create_application_spec_with_multiple_facets("test-app-undeploy-multi", "1.0.0");
 
     // ACT: Deploy application
@@ -371,7 +365,9 @@ async fn test_application_undeploy_with_multiple_facets_cleanup() {
         .expect("Failed to stop application");
 
     // ASSERT: Verify application is stopped
-    let app_state = app_manager.get_state(&ctx(), "test-app-undeploy-multi").await;
+    let app_state = app_manager
+        .get_state(&ctx(), "test-app-undeploy-multi")
+        .await;
     assert!(
         app_state.is_none()
             || matches!(app_state, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -504,10 +500,7 @@ async fn test_application_with_reminder_facet_only() {
     use plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper;
 
     let mut new_registry = plexspaces_facet::FacetRegistry::new();
-    new_registry.register(
-        "reminder".to_string(),
-        Arc::new(ReminderFacetFactory),
-    );
+    new_registry.register("reminder".to_string(), Arc::new(ReminderFacetFactory));
 
     let new_wrapper = Arc::new(FacetRegistryServiceWrapper::new(Arc::new(new_registry)));
     service_locator.register_facet_registry(new_wrapper).await;
@@ -953,7 +946,8 @@ async fn test_observability_metrics_for_facet_lifecycle() {
     register_all_facet_factories(service_locator.clone()).await;
 
     // Create ApplicationSpec with multiple facet types
-    super::test_helpers::register_noop_class(&node, "test-app-observability", "test_wasm_actor").await;
+    super::test_helpers::register_noop_class(&node, "test-app-observability", "test_wasm_actor")
+        .await;
     let app_spec = create_application_spec_with_multiple_facets("test-app-observability", "1.0.0");
 
     // ACT: Deploy application
@@ -998,7 +992,9 @@ async fn test_observability_metrics_for_facet_lifecycle() {
         .expect("Failed to start application");
 
     // ASSERT: Verify application is running
-    let app_state = app_manager.get_state(&ctx(), "test-app-observability").await;
+    let app_state = app_manager
+        .get_state(&ctx(), "test-app-observability")
+        .await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // Verify metrics are available (metrics are recorded by facets during lifecycle)
@@ -1013,7 +1009,9 @@ async fn test_observability_metrics_for_facet_lifecycle() {
         .expect("Failed to stop application");
 
     // Verify stopped
-    let app_state_after = app_manager.get_state(&ctx(), "test-app-observability").await;
+    let app_state_after = app_manager
+        .get_state(&ctx(), "test-app-observability")
+        .await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),

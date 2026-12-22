@@ -64,9 +64,9 @@ impl JwtKeyPair {
 
         // jsonwebtoken's EncodingKey::from_ec_pem only accepts PKCS#8, so SEC1 input is
         // re-encoded from the parsed key.
-        let pkcs8_pem = secret
-            .to_pkcs8_pem(LineEnding::LF)
-            .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to encode EC private key: {e}")))?;
+        let pkcs8_pem = secret.to_pkcs8_pem(LineEnding::LF).map_err(|e| {
+            JwtKeyError::InvalidKey(format!("Failed to encode EC private key: {e}"))
+        })?;
         let encoding_key = EncodingKey::from_ec_pem(pkcs8_pem.as_bytes())
             .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to parse EC private key: {e}")))?;
 
@@ -224,7 +224,7 @@ impl JwtKeyPair {
     /// `tenant_id` and `is_admin` map to `jti`, `sub`, `tenant_id` and `is_admin`. The expiry
     /// is `ttl_secs` from now; the caller computes the record's `expires_at` from the same TTL.
     ///
-    /// The claims are a [`JwtClaims`] signed by `sign_jwt_with_keypair`, so API and session
+    /// The claims are a `JwtClaims` signed by `sign_jwt_with_keypair`, so API and session
     /// tokens cannot drift apart.
     pub fn sign_api_token(
         &self,
@@ -398,7 +398,9 @@ fn public_coordinates(public: &PublicKey) -> Result<(String, String), JwtKeyErro
     let point = public.to_sec1_point(false);
     match (point.x(), point.y()) {
         (Some(x), Some(y)) => Ok((engine.encode(x), engine.encode(y))),
-        _ => Err(JwtKeyError::InvalidKey("EC public key has no affine coordinates".into())),
+        _ => Err(JwtKeyError::InvalidKey(
+            "EC public key has no affine coordinates".into(),
+        )),
     }
 }
 
@@ -457,8 +459,12 @@ mod tests {
             "tenant_id": "t1",
             "exp": chrono::Utc::now().timestamp() + 3600,
         });
-        let token = encode(&Header::new(Algorithm::ES256), &claims, signer.encoding_key())
-            .expect("sign");
+        let token = encode(
+            &Header::new(Algorithm::ES256),
+            &claims,
+            signer.encoding_key(),
+        )
+        .expect("sign");
         let mut validation = Validation::new(Algorithm::ES256);
         validation.validate_aud = false;
         let decoded = decode::<serde_json::Value>(&token, verifier.decoding_key(), &validation)
@@ -471,7 +477,11 @@ mod tests {
         let kp = JwtKeyPair::generate_es256().expect("key generation");
         assert_eq!(kp.algorithm(), Algorithm::ES256);
         assert!(kp.public_key_pem().is_some());
-        assert_eq!(kp.kid().len(), 43, "base64url SHA-256 thumbprint without padding");
+        assert_eq!(
+            kp.kid().len(),
+            43,
+            "base64url SHA-256 thumbprint without padding"
+        );
         assert_signs_and_verifies(&kp, &kp);
     }
 
@@ -544,7 +554,13 @@ mod tests {
     fn file_names(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .expect("read dir")
-            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect()
     }
 
@@ -572,7 +588,10 @@ mod tests {
                         })
                     })
                     .collect();
-                workers.into_iter().map(|w| w.join().expect("worker")).collect()
+                workers
+                    .into_iter()
+                    .map(|w| w.join().expect("worker"))
+                    .collect()
             });
 
             let published = JwtKeyPair::load_or_generate(&path).expect("reload");
@@ -623,7 +642,10 @@ mod tests {
         assert_eq!(result.algorithm(), Algorithm::ES256);
         assert_eq!(result.kid(), kp.kid());
         assert_signs_and_verifies(&result, &kp);
-        assert!(!unused_file.exists(), "the ignored key file must not be generated");
+        assert!(
+            !unused_file.exists(),
+            "the ignored key file must not be generated"
+        );
     }
 
     #[test]
@@ -666,7 +688,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("env-key.pem");
         let env_key = JwtKeyPair::load_or_generate(&path).expect("generate");
-        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", format!("  {}  ", path.display()));
+        std::env::set_var(
+            "PLEXSPACES_JWT_PRIVATE_KEY_FILE",
+            format!("  {}  ", path.display()),
+        );
 
         let resolved = JwtKeyPair::from_config(" ", "", false);
         clear_key_env();
@@ -684,7 +709,10 @@ mod tests {
         clear_key_env();
 
         resolved.expect("ephemeral key");
-        assert!(!Path::new("   ").exists(), "a blank path must not name a file");
+        assert!(
+            !Path::new("   ").exists(),
+            "a blank path must not name a file"
+        );
     }
 
     #[test]
@@ -768,12 +796,14 @@ mod tests {
 
     const SEC1_FIXTURE: &str = include_str!("../tests/fixtures/ec-sec1-test.pem");
     /// A syntactically valid PEM block that is not a private key.
-    const CERT_BLOCK: &str =
-        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    const CERT_BLOCK: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
     fn sec1_fixture_as_pkcs8() -> String {
         let secret = SecretKey::from_sec1_pem(SEC1_FIXTURE).expect("fixture parses");
-        secret.to_pkcs8_pem(LineEnding::LF).expect("encode").to_string()
+        secret
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("encode")
+            .to_string()
     }
 
     #[test]
@@ -837,11 +867,22 @@ mod tests {
 
     #[test]
     fn a_pem_without_a_private_key_block_is_no_private_key() {
-        let public_only = JwtKeyPair::generate_es256().unwrap().public_key_pem().unwrap().to_string();
-        let skipped_labels = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n\
+        let public_only = JwtKeyPair::generate_es256()
+            .unwrap()
+            .public_key_pem()
+            .unwrap()
+            .to_string();
+        let skipped_labels =
+            "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n\
                               -----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n\
                               -----END ENCRYPTED PRIVATE KEY-----\n";
-        for text in ["", "garbage", CERT_BLOCK, public_only.as_str(), skipped_labels] {
+        for text in [
+            "",
+            "garbage",
+            CERT_BLOCK,
+            public_only.as_str(),
+            skipped_labels,
+        ] {
             let err = JwtKeyPair::from_ec_pem(text).unwrap_err();
             assert!(matches!(err, JwtKeyError::NoPrivateKey), "{text:?}: {err}");
         }
@@ -863,7 +904,9 @@ mod tests {
     #[test]
     fn pkcs8_keys_of_other_algorithms_and_curves_are_rejected() {
         for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P384_SHA384] {
-            let pem = rcgen::KeyPair::generate_for(alg).expect("gen").serialize_pem();
+            let pem = rcgen::KeyPair::generate_for(alg)
+                .expect("gen")
+                .serialize_pem();
             let err = JwtKeyPair::from_ec_pem(&pem).unwrap_err();
             assert!(matches!(err, JwtKeyError::InvalidKey(_)), "{err}");
         }
@@ -883,14 +926,21 @@ mod tests {
         let path = dir.path().join("chain.pem");
         std::fs::write(&path, format!("{CERT_BLOCK}{SEC1_FIXTURE}")).expect("write");
         let kp = JwtKeyPair::load_or_generate(&path).expect("loads");
-        assert_eq!(kp.kid(), JwtKeyPair::from_ec_pem(SEC1_FIXTURE).unwrap().kid());
+        assert_eq!(
+            kp.kid(),
+            JwtKeyPair::from_ec_pem(SEC1_FIXTURE).unwrap().kid()
+        );
     }
 
     #[test]
     fn a_key_file_with_no_private_key_is_an_error_and_is_not_overwritten() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("public.pem");
-        let public = JwtKeyPair::generate_es256().unwrap().public_key_pem().unwrap().to_string();
+        let public = JwtKeyPair::generate_es256()
+            .unwrap()
+            .public_key_pem()
+            .unwrap()
+            .to_string();
         std::fs::write(&path, &public).expect("write");
         let err = JwtKeyPair::load_or_generate(&path).unwrap_err();
         assert!(matches!(err, JwtKeyError::NoPrivateKey), "{err}");

@@ -161,7 +161,10 @@ mod tests {
         let hints = resource_hints(Some(8), 12.5, 3 * 1024 * 1024 * 1024 + 1023);
         assert_eq!(hints.available_cores, 8);
         assert_eq!(hints.cpu_percent, 12.5);
-        assert_eq!(hints.memory_available_mb, 3072, "megabytes are rounded down");
+        assert_eq!(
+            hints.memory_available_mb, 3072,
+            "megabytes are rounded down"
+        );
     }
 
     #[test]
@@ -197,11 +200,19 @@ mod tests {
         });
         let reply = service().ping_rpc(request).await.unwrap().into_inner();
         assert_eq!(
-            (reply.node_id.as_str(), reply.request_id.as_str(), reply.sequence_number),
+            (
+                reply.node_id.as_str(),
+                reply.request_id.as_str(),
+                reply.sequence_number
+            ),
             ("swim-node", "r1", 7)
         );
         assert!(reply.resources.is_some());
-        assert_eq!((reply.incarnation, reply.updates.len()), (0, 0), "not yet tracked");
+        assert_eq!(
+            (reply.incarnation, reply.updates.len()),
+            (0, 0),
+            "not yet tracked"
+        );
     }
 
     #[test]

@@ -25,15 +25,23 @@ async fn test_init_called_even_if_actor_stopped_immediately() {
     let actor_impl = ComprehensiveLifecycleActor::new();
     let init_called = actor_impl.init_called.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -54,20 +62,31 @@ async fn test_terminate_not_called_if_init_fails() {
     let actor_impl = ComprehensiveLifecycleActor::new().with_init_error("init failed".to_string());
     let terminate_called = actor_impl.terminate_called.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let result = actor.start().await;
     let error = result.expect_err("Actor start should fail");
-    assert!(matches!(&error, ActorError::InvalidState(m) if m == "init failed"), "{error:?}");
+    assert!(
+        matches!(&error, ActorError::InvalidState(m) if m == "init failed"),
+        "{error:?}"
+    );
 
     // terminate() should NOT be called if init() fails
     assert!(
@@ -78,10 +97,9 @@ async fn test_terminate_not_called_if_init_fails() {
 
 #[tokio::test]
 async fn test_multiple_exit_messages_handled_correctly() {
-
     // Note: Since we can't modify context.trap_exit directly (it's private),
     // we test handle_exit() directly by calling it multiple times
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(
@@ -117,9 +135,8 @@ async fn test_multiple_exit_messages_handled_correctly() {
 
 #[tokio::test]
 async fn test_exit_message_with_linked_reason() {
-
     // Test handle_exit() with Linked reason directly (no need to create actor)
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(

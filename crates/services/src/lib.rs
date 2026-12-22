@@ -16,31 +16,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Services Crate
+//! The node's service layer: `ServiceLocatorImpl` and every gRPC service implementation.
 //!
-//! ## Purpose
-//! Centralized service infrastructure and implementations for PlexSpaces.
-//! This crate consolidates all service-related code including:
-//! - ServiceLocator (service registration and retrieval)
-//! - ApplicationManager (application lifecycle management)
-//! - All gRPC service implementations
-//!
-//! ## Architecture
-//! ```text
-//! plexspaces-actor → plexspaces-services ← plexspaces-application
-//!                      ↑
-//!                      └── All service implementations
-//! ```
-//!
-//! ## Design Notes
-//! - All gRPC services consolidated here for easier management
+//! `plexspaces-actor` defines the `ServiceLocator` trait and the service traits; this crate
+//! implements them and `plexspaces-node` wires them together. Keeping all gRPC services in one
+//! crate keeps auth, tenant scoping and error mapping uniform.
 
 // Why: handlers return tonic::Status, which is large and is the error type tonic's service trait requires.
 #![allow(clippy::result_large_err)]
 
 pub mod release_runtime_registration;
-pub mod service_locator;
 mod service_initialization;
+pub mod service_locator;
 
 // Re-export ServiceLocatorImpl and related types
 /// Single source of truth: RequestContext from gRPC metadata (tenant/namespace propagation).
@@ -48,9 +35,9 @@ pub use plexspaces_actor::{
     apply_request_context_to_grpc_metadata, request_context_from_grpc_call,
     request_context_from_grpc_request,
 };
-pub use service_locator::ServiceLocatorImpl;
 /// The background task service and its dependencies, built by the node from `runtime.tasks`.
 pub use plexspaces_elastic_pool::{TaskService, TaskServiceDeps};
+pub use service_locator::ServiceLocatorImpl;
 // ActorFactory is now in core crate - use ServiceLocator methods directly:
 // Example: service_locator.get_actor_factory().await
 // Re-export Service trait from core
@@ -59,6 +46,7 @@ pub use plexspaces_actor::Service;
 pub use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
 
 // Type alias for convenience (ServiceLocatorImpl implements ServiceLocator trait)
+/// The concrete service locator; the trait is [`ServiceLocatorTrait`].
 pub type ServiceLocator = ServiceLocatorImpl;
 
 // Service implementations
@@ -76,15 +64,15 @@ pub mod node_registry;
 pub mod node_service;
 pub mod object_registry_service;
 pub mod pool_service;
-pub mod task_service;
 pub mod process_group_service;
 pub mod service_link_service;
 pub mod system_service;
+pub mod task_service;
+pub mod tracing_control_service;
 pub mod tuple_service;
 pub mod user_service;
 pub mod wasm_file_saver;
 pub mod workflow_service;
-pub mod tracing_control_service;
 
 // Re-export ProcessGroupServiceImpl for convenience
 pub use process_group_service::ProcessGroupServiceImpl;

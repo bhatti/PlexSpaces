@@ -60,7 +60,11 @@ impl Facet for ScriptedFacet {
         self
     }
 
-    async fn on_attach(&mut self, _actor_id: &str, _config: serde_json::Value) -> Result<(), FacetError> {
+    async fn on_attach(
+        &mut self,
+        _actor_id: &str,
+        _config: serde_json::Value,
+    ) -> Result<(), FacetError> {
         Ok(())
     }
 
@@ -74,7 +78,11 @@ impl Facet for ScriptedFacet {
         args: &[u8],
         _headers: &std::collections::HashMap<String, String>,
     ) -> Result<InterceptResult, FacetError> {
-        let _ = self.events.send(("before", method.to_string(), String::from_utf8_lossy(args).into_owned()));
+        let _ = self.events.send((
+            "before",
+            method.to_string(),
+            String::from_utf8_lossy(args).into_owned(),
+        ));
         match method {
             "short" => Ok(InterceptResult::ShortCircuit(b"cached".to_vec())),
             "rewrite" => Ok(InterceptResult::ReplaceArgs(b"rewritten".to_vec())),
@@ -95,12 +103,18 @@ impl Facet for ScriptedFacet {
         _result: &[u8],
         _headers: &std::collections::HashMap<String, String>,
     ) -> Result<InterceptResult, FacetError> {
-        let _ = self.events.send(("after", method.to_string(), String::from_utf8_lossy(args).into_owned()));
+        let _ = self.events.send((
+            "after",
+            method.to_string(),
+            String::from_utf8_lossy(args).into_owned(),
+        ));
         Ok(InterceptResult::Continue)
     }
 
     async fn on_error(&self, method: &str, error: &str) -> Result<ErrorHandling, FacetError> {
-        let _ = self.events.send(("error", method.to_string(), error.to_string()));
+        let _ = self
+            .events
+            .send(("error", method.to_string(), error.to_string()));
         Ok(ErrorHandling::Propagate)
     }
 }
@@ -114,10 +128,23 @@ struct Harness {
 async fn started_with_facet() -> Harness {
     let (handled_tx, handled) = mpsc::unbounded_channel();
     let (events_tx, facet_events) = mpsc::unbounded_channel();
-    let mut actor = new_actor("piped", Box::new(RecordingBehavior { handled: handled_tx })).await;
-    actor.attach_facet(Box::new(ScriptedFacet { events: events_tx })).await.unwrap();
+    let mut actor = new_actor(
+        "piped",
+        Box::new(RecordingBehavior {
+            handled: handled_tx,
+        }),
+    )
+    .await;
+    actor
+        .attach_facet(Box::new(ScriptedFacet { events: events_tx }))
+        .await
+        .unwrap();
     actor.start().await.unwrap();
-    Harness { actor, handled, facet_events }
+    Harness {
+        actor,
+        handled,
+        facet_events,
+    }
 }
 
 #[tokio::test]
@@ -139,7 +166,10 @@ async fn a_short_circuited_message_skips_the_handler_and_closes_through_the_erro
     assert!(seen.iter().any(|(hook, method, reason)| {
         *hook == "error" && method == "short" && reason.contains("short-circuited")
     }));
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_short_circuited_total", &[]), 1);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_messages_short_circuited_total", &[]),
+        1
+    );
     assert_eq!(
         recorder.counter_sum(
             "plexspaces_actor_messages_processed_total",
@@ -155,7 +185,10 @@ async fn a_short_circuited_message_skips_the_handler_and_closes_through_the_erro
 async fn a_replaced_payload_reaches_the_handler_and_the_after_hook() {
     let mut h = started_with_facet().await;
 
-    h.actor.send(typed_message("rewrite", b"original")).await.unwrap();
+    h.actor
+        .send(typed_message("rewrite", b"original"))
+        .await
+        .unwrap();
 
     assert_eq!(next_event(&mut h.handled).await.payload, b"rewritten");
     loop {
@@ -172,12 +205,18 @@ async fn a_replaced_payload_reaches_the_handler_and_the_after_hook() {
 async fn a_failing_handler_goes_through_the_facet_error_path() {
     let mut h = started_with_facet().await;
 
-    h.actor.send(typed_message("work", FAIL_PAYLOAD)).await.unwrap();
+    h.actor
+        .send(typed_message("work", FAIL_PAYLOAD))
+        .await
+        .unwrap();
 
     next_event(&mut h.handled).await;
     loop {
         let (hook, method, detail) = next_event(&mut h.facet_events).await;
-        assert_ne!(hook, "after", "a failed handler must not run the after hook");
+        assert_ne!(
+            hook, "after",
+            "a failed handler must not run the after hook"
+        );
         if hook == "error" {
             assert_eq!(method, "work");
             assert!(detail.contains("Intentional failure"), "{detail}");
@@ -197,11 +236,20 @@ async fn a_rejecting_before_hook_never_reaches_the_handler_and_is_counted_as_a_f
     h.actor.send(typed_message("plain", b"next")).await.unwrap();
 
     assert_eq!(next_event(&mut h.handled).await.message_type, "plain");
-    assert_eq!(recorder.counter_sum("plexspaces_actor_facet_intercept_errors_total", &[]), 1);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_facet_intercept_errors_total", &[]),
+        1
+    );
     // Every received message is processed, as success or error.
     let received = recorder.counter_sum("plexspaces_actor_messages_received_total", &[]);
-    let succeeded = recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "success")]);
-    let failed = recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "error")]);
+    let succeeded = recorder.counter_sum(
+        "plexspaces_actor_messages_processed_total",
+        &[("outcome", "success")],
+    );
+    let failed = recorder.counter_sum(
+        "plexspaces_actor_messages_processed_total",
+        &[("outcome", "error")],
+    );
     assert_eq!((received, succeeded, failed), (2, 1, 1));
     assert_eq!(
         recorder.counter_sum(
@@ -226,7 +274,10 @@ async fn a_rejected_ask_gets_a_coded_error_reply_and_is_counted_as_rejected_not_
     assert_eq!(body["error"], "schema says no");
     assert_eq!(body["code"], "invalid_argument");
     assert_eq!(body["success"], false);
-    assert_eq!(handled.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
+    assert_eq!(
+        handled.try_recv().unwrap_err(),
+        mpsc::error::TryRecvError::Empty
+    );
     // The facet that saw the message open gets the error-path close.
     loop {
         let (hook, method, reason) = next_event(&mut facet_events).await;
@@ -237,10 +288,28 @@ async fn a_rejected_ask_gets_a_coded_error_reply_and_is_counted_as_rejected_not_
         }
     }
     let rejected = &[("facet", "scripted"), ("code", "invalid_argument")];
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_rejected_total", rejected), 1);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "rejected")]), 1);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "success")]), 0);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_short_circuited_total", &[]), 0);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_messages_rejected_total", rejected),
+        1
+    );
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_messages_processed_total",
+            &[("outcome", "rejected")]
+        ),
+        1
+    );
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_messages_processed_total",
+            &[("outcome", "success")]
+        ),
+        0
+    );
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_messages_short_circuited_total", &[]),
+        0
+    );
     r.actor.stop().await.unwrap();
     r.handle.await.unwrap();
 }
@@ -257,9 +326,24 @@ async fn a_rejected_cast_is_counted_and_the_actor_keeps_processing() {
     // Mailbox order: the handler sees `plain` only, so the loop survived the rejection.
     assert_eq!(next_event(&mut h.handled).await.message_type, "plain");
     let rejected = &[("facet", "scripted"), ("code", "invalid_argument")];
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_rejected_total", rejected), 1);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "success")]), 1);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "error")]), 0);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_messages_rejected_total", rejected),
+        1
+    );
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_messages_processed_total",
+            &[("outcome", "success")]
+        ),
+        1
+    );
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_messages_processed_total",
+            &[("outcome", "error")]
+        ),
+        0
+    );
     h.actor.stop().await.unwrap();
 }
 
@@ -284,13 +368,31 @@ async fn a_facet_returning_replace_result_before_the_handler_is_a_counted_facet_
 }
 
 /// Registered actor with a scripted facet: the facet reports every hook it sees.
-async fn registered_with_facet() -> (Registered, mpsc::UnboundedReceiver<Message>, mpsc::UnboundedReceiver<FacetEvent>) {
+async fn registered_with_facet() -> (
+    Registered,
+    mpsc::UnboundedReceiver<Message>,
+    mpsc::UnboundedReceiver<FacetEvent>,
+) {
     let registry = test_registry().await;
     let (handled_tx, handled) = mpsc::unbounded_channel();
     let (events_tx, facet_events) = mpsc::unbounded_channel();
-    let actor = registered_actor("barrier", Box::new(RecordingBehavior { handled: handled_tx }), &registry).await;
-    actor.attach_facet(Box::new(ScriptedFacet { events: events_tx })).await.unwrap();
-    (start_registered(actor, registry).await, handled, facet_events)
+    let actor = registered_actor(
+        "barrier",
+        Box::new(RecordingBehavior {
+            handled: handled_tx,
+        }),
+        &registry,
+    )
+    .await;
+    actor
+        .attach_facet(Box::new(ScriptedFacet { events: events_tx }))
+        .await
+        .unwrap();
+    (
+        start_registered(actor, registry).await,
+        handled,
+        facet_events,
+    )
 }
 
 #[tokio::test]
@@ -301,7 +403,10 @@ async fn a_barrier_ask_is_acked_by_the_runtime_without_facets_or_handler() {
     let ack = r.ask(request.clone()).await;
 
     assert_eq!(ack.message_type, "barrier_reply");
-    assert_eq!(ack.payload, request.payload, "the ack echoes barrier id and round");
+    assert_eq!(
+        ack.payload, request.payload,
+        "the ack echoes barrier id and round"
+    );
     assert_eq!(ack.sender_id, r.actor.id().to_string());
     assert!(!ack.correlation_id.is_empty());
     assert_eq!(
@@ -340,11 +445,20 @@ async fn a_barrier_ack_that_cannot_be_delivered_is_counted_as_a_failed_message()
     request.correlation_id = "round-1".to_string();
 
     r.actor.send(request).await.unwrap();
-    r.actor.send(typed_message("plain", b"after")).await.unwrap();
+    r.actor
+        .send(typed_message("plain", b"after"))
+        .await
+        .unwrap();
 
     // Mailbox order: the loop survived the failed ack.
     assert_eq!(next_event(&mut handled).await.payload, b"after");
-    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "error")]), 1);
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_messages_processed_total",
+            &[("outcome", "error")]
+        ),
+        1
+    );
     r.actor.stop().await.unwrap();
     r.handle.await.unwrap();
 }
@@ -352,13 +466,28 @@ async fn a_barrier_ack_that_cannot_be_delivered_is_counted_as_a_failed_message()
 #[tokio::test]
 async fn an_actor_without_facets_runs_no_hooks() {
     let (handled_tx, mut handled_rx) = mpsc::unbounded_channel();
-    let mut actor = new_actor("bare", Box::new(RecordingBehavior { handled: handled_tx })).await;
+    let mut actor = new_actor(
+        "bare",
+        Box::new(RecordingBehavior {
+            handled: handled_tx,
+        }),
+    )
+    .await;
     actor.start().await.unwrap();
 
-    actor.send(typed_message("plain", b"payload")).await.unwrap();
+    actor
+        .send(typed_message("plain", b"payload"))
+        .await
+        .unwrap();
 
     let delivered = next_event(&mut handled_rx).await;
-    assert_eq!((delivered.message_type.as_str(), delivered.payload.as_slice()), ("plain", &b"payload"[..]));
+    assert_eq!(
+        (
+            delivered.message_type.as_str(),
+            delivered.payload.as_slice()
+        ),
+        ("plain", &b"payload"[..])
+    );
     actor.stop().await.unwrap();
 }
 
@@ -366,7 +495,13 @@ async fn an_actor_without_facets_runs_no_hooks() {
 fn behavior_kinds_have_stable_log_labels() {
     assert_eq!(behavior_kind_label(&BehaviorType::GenServer), "GenServer");
     assert_eq!(behavior_kind_label(&BehaviorType::GenEvent), "EventHandler");
-    assert_eq!(behavior_kind_label(&BehaviorType::GenStateMachine), "GenStateMachine");
+    assert_eq!(
+        behavior_kind_label(&BehaviorType::GenStateMachine),
+        "GenStateMachine"
+    );
     assert_eq!(behavior_kind_label(&BehaviorType::Workflow), "Workflow");
-    assert_eq!(behavior_kind_label(&BehaviorType::Custom("Wasm".to_string())), "Wasm");
+    assert_eq!(
+        behavior_kind_label(&BehaviorType::Custom("Wasm".to_string())),
+        "Wasm"
+    );
 }

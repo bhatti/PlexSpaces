@@ -23,16 +23,15 @@ use super::*;
 impl WorkflowExecutor {
     /// Execute wait step - delays execution for a specified duration or until a timestamp
     ///
-    /// ## Implementation
     /// - Supports duration in milliseconds (duration_ms) or seconds (duration_secs)
     /// - Supports waiting until a specific timestamp (until)
     /// - Past timestamps or zero duration complete immediately
     /// - Input passes through unchanged (no transformation)
     ///
-    /// ## Returns
+    /// # Returns
     /// Input value unchanged (passthrough)
     ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if step config is invalid; the step is recorded as failed
     pub(super) async fn execute_wait_step(
         &self,
@@ -44,11 +43,13 @@ impl WorkflowExecutor {
     ) -> Result<Value, WorkflowError> {
         // A wait that was RUNNING at the crash restarts its full duration: the executor keeps
         // no record of how much of it had passed. A COMPLETED wait is skipped.
-        let step_exec_id =
-            match self.begin_step(ctx, execution_id, step, &input, log).await? {
-                Begun::Reused(output) => return Ok(output),
-                Begun::Started(id) => id,
-            };
+        let step_exec_id = match self
+            .begin_step(ctx, execution_id, step, &input, log)
+            .await?
+        {
+            Begun::Reused(output) => return Ok(output),
+            Begun::Started(id) => id,
+        };
 
         let wait = match Self::wait_duration(&step_config_value(step), chrono::Utc::now()) {
             Ok(wait) => wait,
@@ -114,16 +115,15 @@ impl WorkflowExecutor {
 
     /// Execute signal step - waits for external signal (Awakeable pattern)
     ///
-    /// ## Implementation
     /// - Waits for the signal by name (config.signal_name): woken by the storage's bell, and polling with a backoff capped at one second (thirty with a bell) for signals stored elsewhere
     /// - Optional timeout (config.timeout_ms); without one the step waits until cancelled
     /// - Merges input with signal payload when received
     /// - Fails if timeout expires without signal
     ///
-    /// ## Returns
+    /// # Returns
     /// Merged input + signal payload
     ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if timeout expires or config is invalid; the step is recorded as failed
     pub(super) async fn execute_signal_step(
         &self,
@@ -137,11 +137,13 @@ impl WorkflowExecutor {
         // it consumed) feeds the next step. A signal consumed by a step that was RUNNING at
         // the crash is lost: the signal is gone from the storage, so the re-run waits for a
         // new one (the storage keeps no history of consumed signals to re-read).
-        let step_exec_id =
-            match self.begin_step(ctx, execution_id, step, &input, log).await? {
-                Begun::Reused(output) => return Ok(output),
-                Begun::Started(id) => id,
-            };
+        let step_exec_id = match self
+            .begin_step(ctx, execution_id, step, &input, log)
+            .await?
+        {
+            Begun::Reused(output) => return Ok(output),
+            Begun::Started(id) => id,
+        };
 
         let config = step_config_value(step);
         let (signal_name, timeout) = match Self::signal_config(&config) {
@@ -242,7 +244,11 @@ impl WorkflowExecutor {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut checks = 0u32;
         let bell = self.storage.signal_bell();
-        let cap = if bell.is_some() { SIGNAL_POLL_MAX_WITH_BELL } else { SIGNAL_POLL_MAX };
+        let cap = if bell.is_some() {
+            SIGNAL_POLL_MAX_WITH_BELL
+        } else {
+            SIGNAL_POLL_MAX
+        };
         loop {
             // Registered BEFORE the check: a signal stored between the check and the wait
             // below still wakes this wait (`notify_waiters` leaves no permit behind).
@@ -280,5 +286,4 @@ impl WorkflowExecutor {
             }
         }
     }
-
 }

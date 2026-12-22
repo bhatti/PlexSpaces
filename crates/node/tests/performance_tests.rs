@@ -9,12 +9,12 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     ActorBuilder, ActorContext, ActorId, BehaviorError, BehaviorType, Message, RequestContext,
     RequestContextExt,
 };
 use plexspaces_node::NodeBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -77,7 +77,10 @@ async fn spawn_echo_actor(node: &plexspaces_node::Node, name: &str) -> plexspace
 
     let actor = ActorBuilder::new(Box::new(EchoActor))
         .with_name(name)
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .expect("ActorBuilder failed");
 

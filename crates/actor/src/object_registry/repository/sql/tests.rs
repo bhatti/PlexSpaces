@@ -19,9 +19,11 @@
 //! SQLite repository behavior: CRUD, discovery filters, tenant scoping and health columns.
 
 use super::postgres;
-use crate::object_registry::repository::conformance;
 use super::sqlite::{self, SqliteObjectRegistryRepository};
-use crate::object_registry::repository::{DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository};
+use crate::object_registry::repository::conformance;
+use crate::object_registry::repository::{
+    DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository,
+};
 use plexspaces_common::{RequestContext, RequestContextExt, SystemClock};
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
 use std::sync::Arc;
@@ -48,15 +50,16 @@ async fn test_sqlite_put_and_get() {
     let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
         .await
         .unwrap();
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let reg = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     repo.put(&ctx, &reg).await.unwrap();
 
-    let found = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap();
+    let found = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap();
     assert!(found.is_some());
     assert_eq!(found.unwrap().object_id, "actor-1");
 }
@@ -66,17 +69,20 @@ async fn test_sqlite_delete() {
     let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
         .await
         .unwrap();
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let reg = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     repo.put(&ctx, &reg).await.unwrap();
 
-    repo.delete(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap();
+    repo.delete(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap();
 
-    let found = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap();
+    let found = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap();
     assert!(found.is_none());
 }
 
@@ -85,10 +91,8 @@ async fn test_sqlite_discover_by_type() {
     let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
         .await
         .unwrap();
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let actor = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     let service = create_test_registration("service-1", ObjectType::ObjectTypeService);
@@ -113,8 +117,7 @@ async fn test_sqlite_discover_admin_without_namespace_returns_cross_namespace_re
         .unwrap();
     let ctx_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string());
     let ctx_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns-b".to_string());
-    let admin_ctx =
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    let admin_ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
 
     repo.put(
         &ctx_a,
@@ -150,10 +153,8 @@ async fn test_sqlite_record_heartbeat_restores_health_in_one_write() {
     let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
         .await
         .unwrap();
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let reg = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     repo.put(&ctx, &reg).await.unwrap();
@@ -174,10 +175,17 @@ async fn test_sqlite_record_heartbeat_restores_health_in_one_write() {
         .await
         .unwrap();
 
-    let found = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap().unwrap();
+    let found = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(found.last_heartbeat.unwrap().seconds, new_timestamp);
     assert_eq!(found.heartbeat_failure_count, 0);
-    assert_eq!(found.health_status, HealthStatus::HealthStatusHealthy as i32);
+    assert_eq!(
+        found.health_status,
+        HealthStatus::HealthStatusHealthy as i32
+    );
 }
 
 #[tokio::test]
@@ -185,10 +193,8 @@ async fn test_sqlite_upsert() {
     let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
         .await
         .unwrap();
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let mut reg = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     repo.put(&ctx, &reg).await.unwrap();
@@ -197,7 +203,11 @@ async fn test_sqlite_upsert() {
     reg.version = "2.0.0".to_string();
     repo.put(&ctx, &reg).await.unwrap();
 
-    let found = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap().unwrap();
+    let found = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(found.version, "2.0.0");
 
     // Should still be only one entry
@@ -212,8 +222,7 @@ async fn test_sqlite_count_admin_without_namespace_counts_cross_namespace_result
         .unwrap();
     let ctx_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string());
     let ctx_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns-b".to_string());
-    let admin_ctx =
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    let admin_ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
 
     repo.put(
         &ctx_a,
@@ -293,17 +302,31 @@ async fn test_sqlite_record_heartbeat_failure_degrades_then_kills_and_a_heartbea
             .await
             .unwrap();
         assert_eq!(outcome, HeartbeatFailure { failures, status });
-        let stored = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap().unwrap();
-        assert_eq!(stored.health_status, outcome.status as i32, "the transition is stored with the count");
+        let stored = repo
+            .get(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.health_status, outcome.status as i32,
+            "the transition is stored with the count"
+        );
     }
 
     repo.record_heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-1", 1)
         .await
         .unwrap();
 
-    let found = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap().unwrap();
+    let found = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(found.heartbeat_failure_count, 0);
-    assert_eq!(found.health_status, HealthStatus::HealthStatusHealthy as i32);
+    assert_eq!(
+        found.health_status,
+        HealthStatus::HealthStatusHealthy as i32
+    );
 }
 
 #[tokio::test]
@@ -328,11 +351,19 @@ async fn test_sqlite_mark_dead_by_node_id_scoped_to_tenant() {
     assert_eq!(affected, 1);
 
     // tenant-a actor is DEAD
-    let a = repo.get(&ctx_a, ObjectType::ObjectTypeActor, "actor-a").await.unwrap().unwrap();
+    let a = repo
+        .get(&ctx_a, ObjectType::ObjectTypeActor, "actor-a")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(a.health_status, HealthStatus::HealthStatusDead as i32);
 
     // tenant-b actor is still HEALTHY
-    let b = repo.get(&ctx_b, ObjectType::ObjectTypeActor, "actor-b").await.unwrap().unwrap();
+    let b = repo
+        .get(&ctx_b, ObjectType::ObjectTypeActor, "actor-b")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(b.health_status, HealthStatus::HealthStatusHealthy as i32);
 }
 
@@ -353,17 +384,33 @@ async fn test_sqlite_find_stale_heartbeats_tenant_scoped() {
     repo.put(&ctx_other, &reg2).await.unwrap();
 
     // threshold=0 means cutoff=now → any actor without a recent heartbeat qualifies
-    let stale = repo.find_stale_heartbeats(&ctx, 0, None, 100).await.unwrap();
+    let stale = repo
+        .find_stale_heartbeats(&ctx, 0, None, 100)
+        .await
+        .unwrap();
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].object_id, "actor-1");
 }
 
 #[tokio::test]
 async fn sqlite_stale_scan_covers_every_namespace_of_the_tenant_unless_one_is_named() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
-    let in_ns = |namespace: &str| RequestContext::new_without_auth("t1".to_string(), namespace.to_string());
-    repo.put(&in_ns("ns-a"), &create_test_registration("a", ObjectType::ObjectTypeActor)).await.unwrap();
-    repo.put(&in_ns("ns-b"), &create_test_registration("b", ObjectType::ObjectTypeActor)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
+    let in_ns =
+        |namespace: &str| RequestContext::new_without_auth("t1".to_string(), namespace.to_string());
+    repo.put(
+        &in_ns("ns-a"),
+        &create_test_registration("a", ObjectType::ObjectTypeActor),
+    )
+    .await
+    .unwrap();
+    repo.put(
+        &in_ns("ns-b"),
+        &create_test_registration("b", ObjectType::ObjectTypeActor),
+    )
+    .await
+    .unwrap();
 
     let ids = |stale: Vec<ObjectRegistration>| {
         let mut ids: Vec<String> = stale.into_iter().map(|r| r.object_id).collect();
@@ -371,15 +418,30 @@ async fn sqlite_stale_scan_covers_every_namespace_of_the_tenant_unless_one_is_na
         ids
     };
     // The rule of discover, Postgres and DynamoDB: an empty namespace is not a namespace.
-    assert_eq!(ids(repo.find_stale_heartbeats(&in_ns(""), 0, None, 100).await.unwrap()), ["a", "b"]);
-    assert_eq!(ids(repo.find_stale_heartbeats(&in_ns("ns-a"), 0, None, 100).await.unwrap()), ["a"]);
+    assert_eq!(
+        ids(repo
+            .find_stale_heartbeats(&in_ns(""), 0, None, 100)
+            .await
+            .unwrap()),
+        ["a", "b"]
+    );
+    assert_eq!(
+        ids(repo
+            .find_stale_heartbeats(&in_ns("ns-a"), 0, None, 100)
+            .await
+            .unwrap()),
+        ["a"]
+    );
 }
 
 #[tokio::test]
 async fn sqlite_stale_entries_of_other_types_cannot_crowd_out_the_type_asked_for() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let admin = RequestContext::system_admin();
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
     // More stale actors than the limit, stored before the one stale node.
     for n in 0..5 {
         let actor = create_test_registration(&format!("actor-{n}"), ObjectType::ObjectTypeActor);
@@ -391,21 +453,33 @@ async fn sqlite_stale_entries_of_other_types_cannot_crowd_out_the_type_asked_for
 
     // Without the filter the limit is spent on actors; with it the node is found, in the
     // system scope and in the tenant's own scope.
-    let crowded = repo.find_stale_heartbeats(&admin, 0, None, 3).await.unwrap();
+    let crowded = repo
+        .find_stale_heartbeats(&admin, 0, None, 3)
+        .await
+        .unwrap();
     assert_eq!(crowded.len(), 3);
     for scope in [&admin, &ctx] {
         let nodes = repo
             .find_stale_heartbeats(scope, 0, Some(ObjectType::ObjectTypeNode), 3)
             .await
             .unwrap();
-        assert_eq!(nodes.iter().map(|r| r.object_id.as_str()).collect::<Vec<_>>(), ["node-1"]);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|r| r.object_id.as_str())
+                .collect::<Vec<_>>(),
+            ["node-1"]
+        );
     }
 }
 
 #[tokio::test]
 async fn sqlite_node_filter_combines_with_health_filter_and_cursor() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
     for (id, node, health) in [
         ("a1", "node-a", HealthStatus::HealthStatusHealthy),
         ("a2", "node-a", HealthStatus::HealthStatusDead),
@@ -420,18 +494,33 @@ async fn sqlite_node_filter_combines_with_health_filter_and_cursor() {
 
     let owned_live = DiscoverFilter {
         node_id: Some("node-a".to_string()),
-        health_statuses: vec![HealthStatus::HealthStatusHealthy, HealthStatus::HealthStatusDegraded],
+        health_statuses: vec![
+            HealthStatus::HealthStatusHealthy,
+            HealthStatus::HealthStatusDegraded,
+        ],
         cursor: Some(plexspaces_service_traits::DiscoverCursor::First),
         ..Default::default()
     };
     let first = repo.discover(&ctx, &owned_live, 0, 1).await.unwrap();
-    assert_eq!(first.iter().map(|r| r.object_id.as_str()).collect::<Vec<_>>(), ["a1"]);
+    assert_eq!(
+        first
+            .iter()
+            .map(|r| r.object_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a1"]
+    );
     let next = DiscoverFilter {
         cursor: Some(plexspaces_service_traits::DiscoverCursor::after(&first[0])),
         ..owned_live
     };
     let second = repo.discover(&ctx, &next, 0, 5).await.unwrap();
-    assert_eq!(second.iter().map(|r| r.object_id.as_str()).collect::<Vec<_>>(), ["a3"]);
+    assert_eq!(
+        second
+            .iter()
+            .map(|r| r.object_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a3"]
+    );
 }
 
 #[tokio::test]
@@ -449,7 +538,10 @@ async fn test_sqlite_find_stale_cross_tenant_with_admin_ctx() {
     repo.put(&ctx_b, &reg_b).await.unwrap();
 
     // Admin with empty tenant sees all stale entries
-    let stale = repo.find_stale_heartbeats(&admin, 0, None, 100).await.unwrap();
+    let stale = repo
+        .find_stale_heartbeats(&admin, 0, None, 100)
+        .await
+        .unwrap();
     assert_eq!(stale.len(), 2);
 }
 
@@ -460,10 +552,16 @@ async fn file_store_uses_the_shared_sqlite_pool_settings() {
         dir.path().join("registry.db").to_str().unwrap(),
         Arc::new(SystemClock),
     )
+    .await
+    .unwrap();
+    let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+        .fetch_one(&repo.pool)
         .await
         .unwrap();
-    let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&repo.pool).await.unwrap();
-    let checkpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint").fetch_one(&repo.pool).await.unwrap();
+    let checkpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
     assert_eq!(busy, plexspaces_db::SQLITE_BUSY_TIMEOUT.as_millis() as i64);
     assert_eq!(checkpoint, 1000);
 }
@@ -493,11 +591,18 @@ fn postgres_filter_clause_crosses_tenants_for_the_system_scope_only() {
         ..Default::default()
     };
     let system = RequestContext::system_admin();
-    assert_eq!(postgres::filter_clause(&system, &filter), ("object_type = $1".to_string(), 1));
-    assert_eq!(postgres::filter_clause(&system, &DiscoverFilter::default()), ("TRUE".to_string(), 0));
+    assert_eq!(
+        postgres::filter_clause(&system, &filter),
+        ("object_type = $1".to_string(), 1)
+    );
+    assert_eq!(
+        postgres::filter_clause(&system, &DiscoverFilter::default()),
+        ("TRUE".to_string(), 0)
+    );
 
     // An admin flag on a tenant-bound context does not widen the scope.
-    let tenant_admin = RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
+    let tenant_admin =
+        RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
     assert_eq!(
         postgres::filter_clause(&tenant_admin, &filter),
         ("tenant_id = $1 AND object_type = $2".to_string(), 2)
@@ -509,7 +614,10 @@ fn postgres_tenant_listing_clause_only_numbers_the_filters_it_applies() {
     let tenant_scoped = RequestContext::new_without_auth("t1".to_string(), "ns1".to_string());
     assert_eq!(
         postgres::tenant_listing_clause(&tenant_scoped),
-        ("object_type = $1 AND tenant_id = $2 AND namespace = $3".to_string(), 3)
+        (
+            "object_type = $1 AND tenant_id = $2 AND namespace = $3".to_string(),
+            3
+        )
     );
 
     let admin = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
@@ -518,7 +626,8 @@ fn postgres_tenant_listing_clause_only_numbers_the_filters_it_applies() {
         ("object_type = $1".to_string(), 1)
     );
 
-    let tenant_admin = RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
+    let tenant_admin =
+        RequestContext::new_without_auth("t1".to_string(), String::new()).with_admin(true);
     assert_eq!(
         postgres::tenant_listing_clause(&tenant_admin),
         ("object_type = $1 AND tenant_id = $2".to_string(), 2),
@@ -538,9 +647,13 @@ fn sqlite_filter_clause_scopes_non_admin_callers_to_their_tenant() {
     assert_eq!(clause, "1 = 1");
     assert!(bindings.is_empty());
 
-    let tenant_admin = RequestContext::new_without_auth("t1".to_string(), "ns1".to_string()).with_admin(true);
+    let tenant_admin =
+        RequestContext::new_without_auth("t1".to_string(), "ns1".to_string()).with_admin(true);
     let (clause, bindings) = sqlite::filter_clause(&tenant_admin, &DiscoverFilter::default());
-    assert_eq!(clause, "tenant_id = ? AND namespace = ?", "an admin flag does not cross tenants");
+    assert_eq!(
+        clause, "tenant_id = ? AND namespace = ?",
+        "an admin flag does not cross tenants"
+    );
     assert_eq!(bindings, ["t1", "ns1"]);
 }
 
@@ -581,7 +694,9 @@ fn the_sql_clauses_restrict_to_the_namespace_set_and_fail_closed_on_the_empty_on
 
 #[tokio::test]
 async fn sqlite_tenant_listing_for_authenticated_non_admin_is_the_own_tenant() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let mut ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
     ctx.auth_enabled = true;
 
@@ -600,25 +715,45 @@ async fn sqlite_tenant_listing_for_authenticated_non_admin_is_the_own_tenant() {
 
 #[tokio::test]
 async fn sqlite_exists_is_scoped_to_tenant_and_namespace() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
-    let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-    let other = RequestContext::new_without_auth("t2".to_string(), "ns".to_string());
-    repo.put(&ctx, &create_test_registration("actor-1", ObjectType::ObjectTypeActor))
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
         .await
         .unwrap();
+    let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
+    let other = RequestContext::new_without_auth("t2".to_string(), "ns".to_string());
+    repo.put(
+        &ctx,
+        &create_test_registration("actor-1", ObjectType::ObjectTypeActor),
+    )
+    .await
+    .unwrap();
 
-    assert!(repo.exists(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap());
-    assert!(!repo.exists(&other, ObjectType::ObjectTypeActor, "actor-1").await.unwrap());
-    assert!(!repo.exists(&ctx, ObjectType::ObjectTypeNode, "actor-1").await.unwrap(), "ids are per object type");
+    assert!(repo
+        .exists(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap());
+    assert!(!repo
+        .exists(&other, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap());
+    assert!(
+        !repo
+            .exists(&ctx, ObjectType::ObjectTypeNode, "actor-1")
+            .await
+            .unwrap(),
+        "ids are per object type"
+    );
 }
 
 #[tokio::test]
 async fn sqlite_health_updates_report_not_found_for_missing_objects() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
 
     assert!(matches!(
-        repo.record_heartbeat(&ctx, ObjectType::ObjectTypeActor, "missing", 1).await,
+        repo.record_heartbeat(&ctx, ObjectType::ObjectTypeActor, "missing", 1)
+            .await,
         Err(crate::object_registry::repository::RepositoryError::NotFound(_))
     ));
     assert!(matches!(
@@ -634,7 +769,9 @@ async fn sqlite_health_updates_report_not_found_for_missing_objects() {
 
 #[tokio::test]
 async fn sqlite_objects_of_different_types_with_the_same_id_are_different_objects() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
     let mut node = create_test_registration("shared-id", ObjectType::ObjectTypeNode);
     node.version = "node".to_string();
@@ -643,18 +780,41 @@ async fn sqlite_objects_of_different_types_with_the_same_id_are_different_object
     repo.put(&ctx, &node).await.unwrap();
     repo.put(&ctx, &actor).await.unwrap();
 
-    let found_node = repo.get(&ctx, ObjectType::ObjectTypeNode, "shared-id").await.unwrap().unwrap();
-    let found_actor = repo.get(&ctx, ObjectType::ObjectTypeActor, "shared-id").await.unwrap().unwrap();
-    assert_eq!((found_node.version.as_str(), found_actor.version.as_str()), ("node", "actor"));
+    let found_node = repo
+        .get(&ctx, ObjectType::ObjectTypeNode, "shared-id")
+        .await
+        .unwrap()
+        .unwrap();
+    let found_actor = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "shared-id")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (found_node.version.as_str(), found_actor.version.as_str()),
+        ("node", "actor")
+    );
 
-    repo.delete(&ctx, ObjectType::ObjectTypeActor, "shared-id").await.unwrap();
-    assert!(repo.get(&ctx, ObjectType::ObjectTypeNode, "shared-id").await.unwrap().is_some());
-    assert!(repo.get(&ctx, ObjectType::ObjectTypeActor, "shared-id").await.unwrap().is_none());
+    repo.delete(&ctx, ObjectType::ObjectTypeActor, "shared-id")
+        .await
+        .unwrap();
+    assert!(repo
+        .get(&ctx, ObjectType::ObjectTypeNode, "shared-id")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "shared-id")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
 async fn sqlite_mark_dead_cascades_across_tenants_for_the_system_scope_only() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let ctx_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string());
     let ctx_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns-b".to_string());
     for (ctx, id) in [(&ctx_a, "actor-a"), (&ctx_b, "actor-b")] {
@@ -664,42 +824,101 @@ async fn sqlite_mark_dead_cascades_across_tenants_for_the_system_scope_only() {
     }
 
     // A tenant admin marks its own objects only.
-    let tenant_admin = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string()).with_admin(true);
-    assert_eq!(repo.mark_dead_by_node_id(&tenant_admin, "node-1").await.unwrap(), 1);
-    let b = repo.get(&ctx_b, ObjectType::ObjectTypeActor, "actor-b").await.unwrap().unwrap();
+    let tenant_admin = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string())
+        .with_admin(true);
+    assert_eq!(
+        repo.mark_dead_by_node_id(&tenant_admin, "node-1")
+            .await
+            .unwrap(),
+        1
+    );
+    let b = repo
+        .get(&ctx_b, ObjectType::ObjectTypeActor, "actor-b")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(b.health_status, HealthStatus::HealthStatusHealthy as i32);
 
     // The system scope reaches the remaining tenant, whatever its namespace.
-    assert_eq!(repo.mark_dead_by_node_id(&RequestContext::system_admin(), "node-1").await.unwrap(), 1);
-    let b = repo.get(&ctx_b, ObjectType::ObjectTypeActor, "actor-b").await.unwrap().unwrap();
+    assert_eq!(
+        repo.mark_dead_by_node_id(&RequestContext::system_admin(), "node-1")
+            .await
+            .unwrap(),
+        1
+    );
+    let b = repo
+        .get(&ctx_b, ObjectType::ObjectTypeActor, "actor-b")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(b.health_status, HealthStatus::HealthStatusDead as i32);
     // Already dead: nothing more to mark.
-    assert_eq!(repo.mark_dead_by_node_id(&RequestContext::system_admin(), "node-1").await.unwrap(), 0);
+    assert_eq!(
+        repo.mark_dead_by_node_id(&RequestContext::system_admin(), "node-1")
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
 async fn sqlite_discover_and_stale_scan_do_not_cross_tenants_for_a_tenant_admin() {
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let ctx_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
     let ctx_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns".to_string());
-    repo.put(&ctx_a, &create_test_registration("actor-a", ObjectType::ObjectTypeActor)).await.unwrap();
-    repo.put(&ctx_b, &create_test_registration("actor-b", ObjectType::ObjectTypeActor)).await.unwrap();
+    repo.put(
+        &ctx_a,
+        &create_test_registration("actor-a", ObjectType::ObjectTypeActor),
+    )
+    .await
+    .unwrap();
+    repo.put(
+        &ctx_b,
+        &create_test_registration("actor-b", ObjectType::ObjectTypeActor),
+    )
+    .await
+    .unwrap();
 
     let tenant_admin = ctx_a.clone().with_admin(true);
-    let found = repo.discover(&tenant_admin, &DiscoverFilter::default(), 0, 100).await.unwrap();
-    assert_eq!(found.iter().map(|r| r.object_id.as_str()).collect::<Vec<_>>(), ["actor-a"]);
-    assert_eq!(repo.count(&tenant_admin, &DiscoverFilter::default()).await.unwrap(), 1);
-    let stale = repo.find_stale_heartbeats(&tenant_admin, 0, None, 100).await.unwrap();
+    let found = repo
+        .discover(&tenant_admin, &DiscoverFilter::default(), 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|r| r.object_id.as_str())
+            .collect::<Vec<_>>(),
+        ["actor-a"]
+    );
+    assert_eq!(
+        repo.count(&tenant_admin, &DiscoverFilter::default())
+            .await
+            .unwrap(),
+        1
+    );
+    let stale = repo
+        .find_stale_heartbeats(&tenant_admin, 0, None, 100)
+        .await
+        .unwrap();
     assert_eq!(stale.len(), 1);
     // An empty tenant without the admin flag is not the system scope either.
     let nobody = RequestContext::new_without_auth(String::new(), String::new());
-    assert!(repo.find_stale_heartbeats(&nobody, 0, None, 100).await.unwrap().is_empty());
+    assert!(repo
+        .find_stale_heartbeats(&nobody, 0, None, 100)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn sqlite_an_alias_has_one_holder_per_scope_and_is_released_with_it() {
     use crate::object_registry::repository::RepositoryError;
-    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap();
+    let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap();
     let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
     let other_tenant = RequestContext::new_without_auth("t2".to_string(), "ns".to_string());
     let mut first = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
@@ -708,18 +927,32 @@ async fn sqlite_an_alias_has_one_holder_per_scope_and_is_released_with_it() {
     second.alias = "worker:a".to_string();
 
     repo.put(&ctx, &first).await.unwrap();
-    assert!(matches!(repo.put(&ctx, &second).await, Err(RepositoryError::AlreadyExists(_))));
+    assert!(matches!(
+        repo.put(&ctx, &second).await,
+        Err(RepositoryError::AlreadyExists(_))
+    ));
     // Re-registering the holder is an update, and another tenant may use the same alias.
     repo.put(&ctx, &first).await.unwrap();
     repo.put(&other_tenant, &second).await.unwrap();
 
-    repo.delete(&ctx, ObjectType::ObjectTypeActor, "actor-1").await.unwrap();
+    repo.delete(&ctx, ObjectType::ObjectTypeActor, "actor-1")
+        .await
+        .unwrap();
     repo.put(&ctx, &second).await.unwrap();
-    assert_eq!(repo.get_by_alias(&ctx, "worker:a").await.unwrap().unwrap().object_id, "actor-2");
+    assert_eq!(
+        repo.get_by_alias(&ctx, "worker:a")
+            .await
+            .unwrap()
+            .unwrap()
+            .object_id,
+        "actor-2"
+    );
 }
 
 async fn sqlite_repo() -> SqliteObjectRegistryRepository {
-    SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap()
+    SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -734,8 +967,11 @@ async fn sqlite_cursor_paging_is_stable_while_health_changes() {
 
 #[tokio::test]
 async fn sqlite_stale_failures_are_recorded_once_per_heartbeat_and_slot() {
-    conformance::stale_failures_are_recorded_once_per_heartbeat_and_slot(&sqlite_repo().await, "t-stale")
-        .await;
+    conformance::stale_failures_are_recorded_once_per_heartbeat_and_slot(
+        &sqlite_repo().await,
+        "t-stale",
+    )
+    .await;
 }
 
 /// Recorders racing for one observation: exactly one writes, whatever the interleaving.
@@ -749,17 +985,28 @@ async fn sqlite_concurrent_recorders_of_one_slot_count_one_failure() {
     let mut stored = create_test_registration("node-0", ObjectType::ObjectTypeNode);
     stored.tenant_id = "t-race".to_string();
     stored.namespace = "ns".to_string();
-    stored.last_heartbeat = Some(prost_types::Timestamp { seconds: HEARTBEAT, nanos: 0 });
+    stored.last_heartbeat = Some(prost_types::Timestamp {
+        seconds: HEARTBEAT,
+        nanos: 0,
+    });
     repo.put(&ctx, &stored).await.unwrap();
-    let observed = StaleObservation { last_heartbeat_secs: Some(HEARTBEAT), slot: 3 };
+    let observed = StaleObservation {
+        last_heartbeat_secs: Some(HEARTBEAT),
+        slot: 3,
+    };
 
     let tasks: Vec<_> = (0..RECORDERS)
         .map(|_| {
             let (repo, ctx) = (repo.clone(), ctx.clone());
             tokio::spawn(async move {
-                repo.record_stale_heartbeat_failure(&ctx, ObjectType::ObjectTypeNode, "node-0", observed)
-                    .await
-                    .unwrap()
+                repo.record_stale_heartbeat_failure(
+                    &ctx,
+                    ObjectType::ObjectTypeNode,
+                    "node-0",
+                    observed,
+                )
+                .await
+                .unwrap()
             })
         })
         .collect();
@@ -771,7 +1018,11 @@ async fn sqlite_concurrent_recorders_of_one_slot_count_one_failure() {
     }
 
     assert_eq!(recorded, 1);
-    let found = repo.get(&ctx, ObjectType::ObjectTypeNode, "node-0").await.unwrap().unwrap();
+    let found = repo
+        .get(&ctx, ObjectType::ObjectTypeNode, "node-0")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(found.heartbeat_failure_count, 1);
 }
 
@@ -802,7 +1053,8 @@ async fn sqlite_owner_node_id_round_trips() {
 
 #[tokio::test]
 async fn sqlite_only_live_objects_take_heartbeat_failures() {
-    conformance::only_live_objects_take_heartbeat_failures(&sqlite_repo().await, "t-failures").await;
+    conformance::only_live_objects_take_heartbeat_failures(&sqlite_repo().await, "t-failures")
+        .await;
 }
 
 #[tokio::test]
@@ -812,7 +1064,12 @@ async fn sqlite_cursors_are_tenant_scoped() {
 
 #[tokio::test]
 async fn sqlite_namespace_restriction_keeps_pages_exact() {
-    conformance::namespace_restriction_keeps_pages_exact(&sqlite_repo().await, "t-ns", "t-ns-other").await;
+    conformance::namespace_restriction_keeps_pages_exact(
+        &sqlite_repo().await,
+        "t-ns",
+        "t-ns-other",
+    )
+    .await;
 }
 
 #[test]
@@ -824,19 +1081,37 @@ fn sql_filter_clauses_number_the_namespace_restriction() {
         ..Default::default()
     };
     let (clause, bindings) = sqlite::filter_clause(&ctx, &filter);
-    assert_eq!(clause, "namespace IN (?, ?) AND tenant_id = ? AND object_type = ?");
+    assert_eq!(
+        clause,
+        "namespace IN (?, ?) AND tenant_id = ? AND object_type = ?"
+    );
     let actor = (ObjectType::ObjectTypeActor as i32).to_string();
     assert_eq!(bindings, ["a", "b", "t1", actor.as_str()]);
     // One array placeholder, numbered between the tenant and the type.
     assert_eq!(
         postgres::filter_clause(&ctx, &filter),
-        ("tenant_id = $1 AND namespace = ANY($2) AND object_type = $3".to_string(), 3)
+        (
+            "tenant_id = $1 AND namespace = ANY($2) AND object_type = $3".to_string(),
+            3
+        )
     );
 
     // The empty restriction never drops out of the clause: no row satisfies it.
-    let nothing = DiscoverFilter { namespaces: Some(Vec::new()), ..Default::default() };
-    assert_eq!(sqlite::filter_clause(&ctx, &nothing), ("1 = 0 AND tenant_id = ?".to_string(), vec!["t1".to_string()]));
-    assert_eq!(postgres::filter_clause(&ctx, &nothing), ("tenant_id = $1 AND namespace = ANY($2)".to_string(), 2));
+    let nothing = DiscoverFilter {
+        namespaces: Some(Vec::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        sqlite::filter_clause(&ctx, &nothing),
+        (
+            "1 = 0 AND tenant_id = ?".to_string(),
+            vec!["t1".to_string()]
+        )
+    );
+    assert_eq!(
+        postgres::filter_clause(&ctx, &nothing),
+        ("tenant_id = $1 AND namespace = ANY($2)".to_string(), 2)
+    );
 }
 
 /// PostgreSQL conformance; needs a server with the unified migrations' table or an empty
@@ -848,11 +1123,15 @@ async fn postgres_cursor_conformance() {
     let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
         .expect("PLEXSPACES_TEST_POSTGRES_URL must point at a test database");
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::raw_sql(include_str!("../../../../../../db/migrations/postgres/002_object_registrations.up.sql"))
-        .execute(&pool)
+    sqlx::raw_sql(include_str!(
+        "../../../../../../db/migrations/postgres/002_object_registrations.up.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repo = postgres::PostgresObjectRegistryRepository::new(&url, Arc::new(SystemClock))
         .await
         .unwrap();
-    let repo = postgres::PostgresObjectRegistryRepository::new(&url, Arc::new(SystemClock)).await.unwrap();
     // Unique tenants keep the runs independent of earlier data.
     let run = ulid::Ulid::new().to_string();
     conformance::pages_cover_every_entry_once(&repo, &format!("cover-{run}")).await;
@@ -863,8 +1142,11 @@ async fn postgres_cursor_conformance() {
     conformance::owner_node_id_round_trips(&repo, &format!("owner-{run}")).await;
     conformance::address_key_filter_finds_one_address(&repo, &format!("address-{run}")).await;
     conformance::only_live_objects_take_heartbeat_failures(&repo, &format!("failures-{run}")).await;
-    conformance::stale_failures_are_recorded_once_per_heartbeat_and_slot(&repo, &format!("stale-{run}"))
-        .await;
+    conformance::stale_failures_are_recorded_once_per_heartbeat_and_slot(
+        &repo,
+        &format!("stale-{run}"),
+    )
+    .await;
     conformance::cursors_are_tenant_scoped(&repo, &format!("a-{run}"), &format!("b-{run}")).await;
     conformance::namespace_restriction_keeps_pages_exact(
         &repo,

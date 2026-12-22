@@ -36,7 +36,13 @@ struct ProbeBehavior {
 
 impl ProbeBehavior {
     async fn report(&self, hook: &'static str) {
-        let state = self.state.get().expect("state cell set before start").read().await.clone();
+        let state = self
+            .state
+            .get()
+            .expect("state cell set before start")
+            .read()
+            .await
+            .clone();
         let _ = self.hooks.send((hook, state));
     }
 }
@@ -53,17 +59,29 @@ impl crate::Actor for ProbeBehavior {
         Ok(())
     }
 
-    async fn handle_message(&mut self, _ctx: &ActorContext, _message: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        _message: Message,
+    ) -> Result<(), BehaviorError> {
         self.report("handle_message").await;
         Ok(())
     }
 
-    async fn on_facets_detaching(&mut self, _ctx: &ActorContext, _reason: &crate::ExitReason) -> Result<(), ActorError> {
+    async fn on_facets_detaching(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &crate::ExitReason,
+    ) -> Result<(), ActorError> {
         self.report("on_facets_detaching").await;
         Ok(())
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, _reason: &crate::ExitReason) -> Result<(), ActorError> {
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &crate::ExitReason,
+    ) -> Result<(), ActorError> {
         self.report("terminate").await;
         Ok(())
     }
@@ -79,10 +97,16 @@ struct FailingInit;
 #[async_trait]
 impl crate::Actor for FailingInit {
     async fn init(&mut self, _ctx: &ActorContext) -> Result<(), ActorError> {
-        Err(ActorError::BehaviorError("database unreachable".to_string()))
+        Err(ActorError::BehaviorError(
+            "database unreachable".to_string(),
+        ))
     }
 
-    async fn handle_message(&mut self, _ctx: &ActorContext, _message: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        _message: Message,
+    ) -> Result<(), BehaviorError> {
         Ok(())
     }
 
@@ -107,7 +131,11 @@ impl crate::Actor for GatedInit {
         Ok(())
     }
 
-    async fn handle_message(&mut self, _ctx: &ActorContext, _message: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        _message: Message,
+    ) -> Result<(), BehaviorError> {
         Ok(())
     }
 
@@ -120,13 +148,19 @@ impl crate::Actor for GatedInit {
 async fn each_hook_runs_in_its_documented_state() {
     let (hooks_tx, mut hooks) = mpsc::unbounded_channel();
     let state_cell = Arc::new(OnceLock::new());
-    let behavior = ProbeBehavior { state: Arc::clone(&state_cell), hooks: hooks_tx };
+    let behavior = ProbeBehavior {
+        state: Arc::clone(&state_cell),
+        hooks: hooks_tx,
+    };
     let mut actor = new_actor("probed", Box::new(behavior)).await;
     assert!(state_cell.set(Arc::clone(&actor.state)).is_ok());
     assert_eq!(actor.state().await, ActorState::ActorStateCreating);
 
     actor.start().await.unwrap();
-    actor.send(create_test_message(b"work".to_vec())).await.unwrap();
+    actor
+        .send(create_test_message(b"work".to_vec()))
+        .await
+        .unwrap();
     // Mailbox order: the message is handled before the shutdown signal can win.
     let mut seen = Vec::new();
     for _ in 0..3 {
@@ -188,8 +222,17 @@ async fn a_failing_init_leaves_the_actor_failed_with_the_cause() {
         ("Activating".to_string(), "Failed".to_string()),
     ];
     assert_eq!(recorder.transitions(), expected);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_init_total", &[("outcome", "failure")]), 1);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_init_errors_total", &[("reason", "BehaviorError")]), 1);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_init_total", &[("outcome", "failure")]),
+        1
+    );
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_init_errors_total",
+            &[("reason", "BehaviorError")]
+        ),
+        1
+    );
     // A failed actor has nothing to stop.
     actor.stop().await.unwrap();
     assert_eq!(actor.state().await, ActorState::ActorStateFailed);
@@ -199,7 +242,10 @@ async fn a_failing_init_leaves_the_actor_failed_with_the_cause() {
 async fn a_stop_that_arrives_while_the_actor_is_starting_does_nothing() {
     let (entered_tx, mut entered) = mpsc::unbounded_channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let behavior = GatedInit { entered: entered_tx, release: Some(release_rx) };
+    let behavior = GatedInit {
+        entered: entered_tx,
+        release: Some(release_rx),
+    };
     let mut actor = new_actor("starting", Box::new(behavior)).await;
     let early_stop = actor.runtime_handle();
     let starting = tokio::spawn(async move {
@@ -212,7 +258,11 @@ async fn a_stop_that_arrives_while_the_actor_is_starting_does_nothing() {
     release_tx.send(()).unwrap();
     let actor = starting.await.unwrap();
 
-    assert_eq!(actor.state().await, ActorState::ActorStateActive, "the skipped stop left the start alone");
+    assert_eq!(
+        actor.state().await,
+        ActorState::ActorStateActive,
+        "the skipped stop left the start alone"
+    );
     CoreActorStateHandle::stop_actor(&actor).await.unwrap();
     assert_eq!(actor.state().await, ActorState::ActorStateTerminated);
 }
@@ -220,7 +270,13 @@ async fn a_stop_that_arrives_while_the_actor_is_starting_does_nothing() {
 #[tokio::test]
 async fn test_actor_handle_stop_actor_runs_terminate() {
     let terminated = Arc::new(AtomicBool::new(false));
-    let mut actor = new_actor("test-stop-handle", Box::new(TerminateTrackingBehavior { terminated: terminated.clone() })).await;
+    let mut actor = new_actor(
+        "test-stop-handle",
+        Box::new(TerminateTrackingBehavior {
+            terminated: terminated.clone(),
+        }),
+    )
+    .await;
     actor.start().await.unwrap();
 
     CoreActorStateHandle::stop_actor(&actor).await.unwrap();
@@ -237,21 +293,37 @@ async fn test_start_already_active_error() {
     let result = actor.start().await;
 
     assert!(matches!(result, Err(ActorError::InvalidState(_))));
-    assert_eq!(actor.state().await, ActorState::ActorStateActive, "the refused start changed nothing");
+    assert_eq!(
+        actor.state().await,
+        ActorState::ActorStateActive,
+        "the refused start changed nothing"
+    );
 }
 
 #[tokio::test]
 async fn test_stop_already_stopped() {
     let terminated = Arc::new(AtomicBool::new(false));
-    let mut actor = new_actor("stopped-twice", Box::new(TerminateTrackingBehavior { terminated: terminated.clone() })).await;
+    let mut actor = new_actor(
+        "stopped-twice",
+        Box::new(TerminateTrackingBehavior {
+            terminated: terminated.clone(),
+        }),
+    )
+    .await;
     actor.start().await.unwrap();
     actor.stop().await.unwrap();
     terminated.store(false, Ordering::SeqCst);
 
     actor.stop().await.unwrap();
 
-    assert!(!terminated.load(Ordering::SeqCst), "the second stop ran no hook");
-    assert_eq!(actor.runtime_handle().shutdown().await, ShutdownOutcome::Skipped);
+    assert!(
+        !terminated.load(Ordering::SeqCst),
+        "the second stop ran no hook"
+    );
+    assert_eq!(
+        actor.runtime_handle().shutdown().await,
+        ShutdownOutcome::Skipped
+    );
     assert_eq!(actor.state().await, ActorState::ActorStateTerminated);
 }
 
@@ -259,7 +331,10 @@ async fn test_stop_already_stopped() {
 async fn test_send_message() {
     let actor = new_actor("test-actor", Box::new(MockBehavior::new())).await;
 
-    actor.send(create_test_message(b"test message".to_vec())).await.unwrap();
+    actor
+        .send(create_test_message(b"test message".to_vec()))
+        .await
+        .unwrap();
 
     assert_eq!(actor.mailbox().size(), 1);
 }
@@ -273,27 +348,50 @@ async fn test_actor_id_getter() {
 
 #[tokio::test]
 async fn a_started_actor_the_registry_refuses_over_the_actor_cap_is_stopped() {
-    let limits = crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
-        default_max_actors: 1,
-        tenant_overrides: Default::default(),
-    }))
-    .unwrap();
+    let limits =
+        crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
+            default_max_actors: 1,
+            tenant_overrides: Default::default(),
+        }))
+        .unwrap();
     let registry = Arc::new(
-        crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes))
-            .with_actor_quota(limits),
+        crate::ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        )
+        .with_actor_quota(limits),
     );
     let (handled, _rx) = mpsc::unbounded_channel();
-    let first = registered_actor("first", Box::new(RecordingBehavior { handled: handled.clone() }), &registry).await;
+    let first = registered_actor(
+        "first",
+        Box::new(RecordingBehavior {
+            handled: handled.clone(),
+        }),
+        &registry,
+    )
+    .await;
     let _first = start_registered(first, registry.clone()).await;
-    let mut second = registered_actor("second", Box::new(RecordingBehavior { handled }), &registry).await;
+    let mut second =
+        registered_actor("second", Box::new(RecordingBehavior { handled }), &registry).await;
     second.start().await.expect("start");
 
     let refusal = second
-        .register_started(&registry, plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic)
+        .register_started(
+            &registry,
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
+        )
         .await;
 
-    assert!(matches!(refusal, Err(crate::ActorRegistryError::LimitReached(_))), "{refusal:?}");
-    assert_eq!(second.state().await, ActorState::ActorStateTerminated, "the refused actor does not keep running");
+    assert!(
+        matches!(refusal, Err(crate::ActorRegistryError::LimitReached(_))),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        second.state().await,
+        ActorState::ActorStateTerminated,
+        "the refused actor does not keep running"
+    );
     assert!(!registry.registered_actor_ids().await.contains(second.id()));
 }
 
@@ -301,21 +399,37 @@ async fn a_started_actor_the_registry_refuses_over_the_actor_cap_is_stopped() {
 async fn a_stopped_virtual_actor_keeps_its_slot_until_its_namespace_is_removed() {
     use plexspaces_common::ManualClock;
 
-    let limits = crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
-        default_max_actors: 1,
-        tenant_overrides: Default::default(),
-    }))
-    .unwrap();
+    let limits =
+        crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
+            default_max_actors: 1,
+            tenant_overrides: Default::default(),
+        }))
+        .unwrap();
     let registry = Arc::new(
-        crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes))
-            .with_actor_quota(limits),
+        crate::ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        )
+        .with_actor_quota(limits),
     );
-    let manager = Arc::new(crate::VirtualActorManager::new(registry.clone(), Arc::new(ManualClock::new())));
+    let manager = Arc::new(crate::VirtualActorManager::new(
+        registry.clone(),
+        Arc::new(ManualClock::new()),
+    ));
     registry.set_virtual_actor_manager(manager.clone()).await;
     let id = runtime_actor_id("virt");
     register_virtual(&manager, &id).await;
     let (handled, _rx) = mpsc::unbounded_channel();
-    let actor = registered_actor_with_manager("virt", Box::new(RecordingBehavior { handled: handled.clone() }), &registry, Some(manager.clone())).await;
+    let actor = registered_actor_with_manager(
+        "virt",
+        Box::new(RecordingBehavior {
+            handled: handled.clone(),
+        }),
+        &registry,
+        Some(manager.clone()),
+    )
+    .await;
     let mut started = start_registered(actor, registry.clone()).await;
 
     started.actor.stop().await.expect("stop (passivation)");
@@ -325,18 +439,40 @@ async fn a_stopped_virtual_actor_keeps_its_slot_until_its_namespace_is_removed()
         TEST_NAMESPACE.to_string(),
     );
     registry.unregister_with_cleanup(&scope, &id).await.unwrap();
-    assert!(registry.registered_actor_ids().await.contains(&id), "the passivated actor stays in the inventory");
-    let mut other = registered_actor("other", Box::new(RecordingBehavior { handled: handled.clone() }), &registry).await;
+    assert!(
+        registry.registered_actor_ids().await.contains(&id),
+        "the passivated actor stays in the inventory"
+    );
+    let mut other = registered_actor(
+        "other",
+        Box::new(RecordingBehavior {
+            handled: handled.clone(),
+        }),
+        &registry,
+    )
+    .await;
     other.start().await.expect("start");
     let visibility = plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic;
     assert!(
-        matches!(other.register_started(&registry, visibility.clone()).await, Err(crate::ActorRegistryError::LimitReached(_))),
+        matches!(
+            other.register_started(&registry, visibility.clone()).await,
+            Err(crate::ActorRegistryError::LimitReached(_))
+        ),
         "the passivated actor still holds the only slot"
     );
 
-    manager.unregister_namespace(TEST_TENANT, TEST_NAMESPACE).await;
-    assert!(!registry.registered_actor_ids().await.contains(&id), "its metadata is gone, so is its entry");
-    let mut again = registered_actor("again", Box::new(RecordingBehavior { handled }), &registry).await;
+    manager
+        .unregister_namespace(TEST_TENANT, TEST_NAMESPACE)
+        .await;
+    assert!(
+        !registry.registered_actor_ids().await.contains(&id),
+        "its metadata is gone, so is its entry"
+    );
+    let mut again =
+        registered_actor("again", Box::new(RecordingBehavior { handled }), &registry).await;
     again.start().await.expect("start");
-    assert!(again.register_started(&registry, visibility).await.is_ok(), "the slot is free again");
+    assert!(
+        again.register_started(&registry, visibility).await.is_ok(),
+        "the slot is free again"
+    );
 }

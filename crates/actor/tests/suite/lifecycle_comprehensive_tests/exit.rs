@@ -22,9 +22,8 @@ use super::*;
 
 #[tokio::test]
 async fn test_handle_exit_called_when_trap_exit_true() {
-
     // Create context with trap_exit=true
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(
@@ -53,9 +52,8 @@ async fn test_handle_exit_called_when_trap_exit_true() {
 
 #[tokio::test]
 async fn test_handle_exit_propagate_action_terminates_actor() {
-
     // Create context with trap_exit=true
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(
@@ -85,9 +83,8 @@ async fn test_handle_exit_propagate_action_terminates_actor() {
 
 #[tokio::test]
 async fn test_handle_exit_handle_action_continues_actor() {
-
     // Create context with trap_exit=true
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(
@@ -123,9 +120,8 @@ async fn test_handle_exit_handle_action_continues_actor() {
 
 #[tokio::test]
 async fn test_handle_exit_receives_correct_parameters() {
-
     // Create context with trap_exit=true
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(
@@ -162,15 +158,23 @@ async fn test_handle_exit_receives_correct_parameters() {
 async fn test_exit_message_terminates_actor_when_not_trapping() {
     let actor_impl = ComprehensiveLifecycleActor::new();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     // Set trap_exit=false (default) - context is private, so we can't modify it directly
@@ -239,17 +243,26 @@ async fn test_exit_message_terminates_actor_when_not_trapping() {
 
 #[tokio::test]
 async fn test_exit_message_calls_handle_exit_when_trapping() {
-    let actor_impl = ComprehensiveLifecycleActor::new().with_handle_exit_action(ExitAction::ExitActionHandle);
+    let actor_impl =
+        ComprehensiveLifecycleActor::new().with_handle_exit_action(ExitAction::ExitActionHandle);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     // Set trap_exit=true - context is private, so we can't modify it directly
@@ -262,7 +275,7 @@ async fn test_exit_message_calls_handle_exit_when_trapping() {
     // The EXIT message handling is tested in integration tests where we can set trap_exit
 
     // Test handle_exit() directly
-    
+
     let service_locator =
         plexspaces_node::create_default_service_locator(Some("test-node".to_string()), None).await;
     let mut ctx = ActorContext::new(

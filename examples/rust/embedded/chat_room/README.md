@@ -229,7 +229,7 @@ For pub/sub workloads, coordination overhead is expected to be higher than compu
 
 ## Design Principles
 
-- **Core Functionality**: `ProcessGroupRegistry` lives in main crates (`crates/process-groups`)
+- **Core Functionality**: `ProcessGroupRegistry` lives in main crates (`crates/actor/src/process_groups`)
 - **No Hacks**: Proper trait usage, no cyclic dependencies
 - **Observability**: `CoordinationComputeTracker` for metrics
 - **Tenant Isolation**: Explicit `RequestContext` with tenant/namespace (no `internal()`)

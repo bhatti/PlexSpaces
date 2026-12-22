@@ -51,7 +51,10 @@ pub async fn status(node_addr: &str) -> Result<()> {
         .context("Failed to get node status")?
         .into_inner();
 
-    println!("   Overall Status: {}", response.overall_status().as_str_name());
+    println!(
+        "   Overall Status: {}",
+        response.overall_status().as_str_name()
+    );
     println!("   Health Checks: {}", response.checks.len());
 
     Ok(())
@@ -215,7 +218,9 @@ async fn load_release_spec_file(
                 "FATAL: Failed to load release config from '{}': {}",
                 release_config_path, e
             );
-            eprintln!("       Release config loading is mandatory when --release-config is specified.");
+            eprintln!(
+                "       Release config loading is mandatory when --release-config is specified."
+            );
             eprintln!(
                 "       Fix the configuration file or remove --release-config to use defaults."
             );
@@ -312,7 +317,9 @@ async fn stop_node<Shutdown: Future<Output = ()>>(
         Ok(joined) => Ok(joined),
         Err(_) => {
             node_task.abort();
-            Err(NodeExit::Forced(format!("Node did not shut down within {bound:?}")))
+            Err(NodeExit::Forced(format!(
+                "Node did not shut down within {bound:?}"
+            )))
         }
     }
 }
@@ -410,7 +417,10 @@ mod tests {
 
     /// A node that is still starting: it has no handlers of its own, so it ends only when the
     /// process shuts it down. Returns the task and the `Notify` that `shut_down` signals.
-    fn node_stopped_only_by_shutdown() -> (tokio::task::JoinHandle<Result<(), NodeError>>, Arc<tokio::sync::Notify>) {
+    fn node_stopped_only_by_shutdown() -> (
+        tokio::task::JoinHandle<Result<(), NodeError>>,
+        Arc<tokio::sync::Notify>,
+    ) {
         let shutdown_called = Arc::new(tokio::sync::Notify::new());
         let task = tokio::spawn({
             let shutdown_called = shutdown_called.clone();
@@ -438,7 +448,11 @@ mod tests {
         .await;
 
         assert_eq!(exit, NodeExit::Clean);
-        assert_eq!(started.elapsed(), secs(1), "the process did not wait out the bound");
+        assert_eq!(
+            started.elapsed(),
+            secs(1),
+            "the process did not wait out the bound"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -457,7 +471,10 @@ mod tests {
         .await;
 
         assert_eq!(started.elapsed(), BOUND);
-        assert!(matches!(&exit, NodeExit::Forced(reason) if reason.contains("did not shut down within")), "{exit:?}");
+        assert!(
+            matches!(&exit, NodeExit::Forced(reason) if reason.contains("did not shut down within")),
+            "{exit:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -467,13 +484,16 @@ mod tests {
         let (exit, elapsed) = supervised(task, Some(secs(1)), Some(Ok(()))).await;
 
         assert_eq!(exit, NodeExit::Clean);
-        assert_eq!(elapsed, secs(12), "the process waited for the node, not for the signal");
+        assert_eq!(
+            elapsed,
+            secs(12),
+            "the process waited for the node, not for the signal"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_node_that_ends_by_itself_cleanly_is_a_clean_exit() {
-        let (exit, elapsed) =
-            supervised(node_ending(secs(3), Ok(())), None, Some(Ok(()))).await;
+        let (exit, elapsed) = supervised(node_ending(secs(3), Ok(())), None, Some(Ok(()))).await;
 
         assert_eq!((exit, elapsed), (NodeExit::Clean, secs(3)));
     }
@@ -486,7 +506,9 @@ mod tests {
 
         assert_eq!(elapsed, secs(5) + BOUND);
         match exit {
-            NodeExit::Forced(reason) => assert!(reason.contains("did not shut down within"), "{reason}"),
+            NodeExit::Forced(reason) => {
+                assert!(reason.contains("did not shut down within"), "{reason}")
+            }
             NodeExit::Clean => panic!("a hung node is not a clean exit"),
         }
     }
@@ -495,28 +517,45 @@ mod tests {
     async fn a_shutdown_that_failed_or_was_forced_is_a_forced_exit_with_its_reason() {
         let task = node_ending(secs(2), Ok(()));
 
-        let (exit, _) = supervised(task, Some(secs(1)), Some(Err("hung: not stopped".to_string()))).await;
+        let (exit, _) = supervised(
+            task,
+            Some(secs(1)),
+            Some(Err("hung: not stopped".to_string())),
+        )
+        .await;
 
-        assert_eq!(exit, NodeExit::Forced("Node shutdown failed: hung: not stopped".to_string()));
+        assert_eq!(
+            exit,
+            NodeExit::Forced("Node shutdown failed: hung: not stopped".to_string())
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_node_that_stopped_without_any_shutdown_is_a_forced_exit() {
         let (exit, _) = supervised(node_ending(secs(1), Ok(())), None, None).await;
 
-        assert_eq!(exit, NodeExit::Forced("Node stopped without a shutdown".to_string()));
+        assert_eq!(
+            exit,
+            NodeExit::Forced("Node stopped without a shutdown".to_string())
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_node_error_or_panic_is_a_forced_exit() {
         let failing = node_ending(secs(1), Err(NodeError::ConfigError("bad".to_string())));
         let (exit, _) = supervised(failing, None, None).await;
-        assert!(matches!(&exit, NodeExit::Forced(reason) if reason.starts_with("Node failed to start: ")), "{exit:?}");
+        assert!(
+            matches!(&exit, NodeExit::Forced(reason) if reason.starts_with("Node failed to start: ")),
+            "{exit:?}"
+        );
 
         let panicking: tokio::task::JoinHandle<Result<(), NodeError>> =
             tokio::spawn(async { panic!("boom") });
         let (exit, _) = supervised(panicking, None, None).await;
-        assert!(matches!(&exit, NodeExit::Forced(reason) if reason.starts_with("Node task failed")), "{exit:?}");
+        assert!(
+            matches!(&exit, NodeExit::Forced(reason) if reason.starts_with("Node task failed")),
+            "{exit:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -542,8 +581,15 @@ mod tests {
         .await;
 
         assert_eq!(exit, NodeExit::Clean);
-        assert!(announced.load(std::sync::atomic::Ordering::SeqCst), "announced when the node was ready");
-        assert_eq!(started.elapsed(), secs(3), "supervision went on until the node ended");
+        assert!(
+            announced.load(std::sync::atomic::Ordering::SeqCst),
+            "announced when the node was ready"
+        );
+        assert_eq!(
+            started.elapsed(),
+            secs(3),
+            "supervision went on until the node ended"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -558,9 +604,20 @@ mod tests {
         };
         let failing = node_ending(secs(1), Err(NodeError::ConfigError("bad".to_string())));
 
-        let exit = supervise_node(failing, announce, std::future::pending(), || async {}, || None, BOUND).await;
+        let exit = supervise_node(
+            failing,
+            announce,
+            std::future::pending(),
+            || async {},
+            || None,
+            BOUND,
+        )
+        .await;
 
-        assert!(matches!(&exit, NodeExit::Forced(reason) if reason.starts_with("Node failed to start: ")), "{exit:?}");
+        assert!(
+            matches!(&exit, NodeExit::Forced(reason) if reason.starts_with("Node failed to start: ")),
+            "{exit:?}"
+        );
         assert!(!announced.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -617,7 +674,9 @@ mod signal_tests {
 
             send_to_self(signal);
 
-            let received = tokio::time::timeout(HANG_GUARD, stop_signals.recv()).await.unwrap();
+            let received = tokio::time::timeout(HANG_GUARD, stop_signals.recv())
+                .await
+                .unwrap();
             assert_eq!(received, name);
         }
     }
@@ -633,8 +692,16 @@ mod signal_tests {
 
         send_to_self("TERM");
 
-        tokio::time::timeout(HANG_GUARD, node_handler.recv()).await.unwrap().unwrap();
-        assert_eq!(tokio::time::timeout(HANG_GUARD, stop_signals.recv()).await.unwrap(), "SIGTERM");
+        tokio::time::timeout(HANG_GUARD, node_handler.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(HANG_GUARD, stop_signals.recv())
+                .await
+                .unwrap(),
+            "SIGTERM"
+        );
     }
 }
 
@@ -813,7 +880,10 @@ pub async fn disconnect_nodes(
     }
     // Like `connect`: exit non-zero when nothing was disconnected.
     if inner.disconnected.is_empty() && !inner.failed.is_empty() {
-        anyhow::bail!("Could not disconnect any of the {} node(s)", inner.failed.len());
+        anyhow::bail!(
+            "Could not disconnect any of the {} node(s)",
+            inner.failed.len()
+        );
     }
     Ok(())
 }

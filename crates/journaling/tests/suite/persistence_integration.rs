@@ -6,8 +6,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -195,7 +195,10 @@ mod sqlite_tests {
         let storage2 = storage1.clone();
 
         // Read using second storage instance
-        let entries = storage2.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
+        let entries = storage2
+            .replay_from(&test_ctx(), actor_id, 0)
+            .await
+            .unwrap();
         assert_eq!(
             entries.len(),
             1,
@@ -424,11 +427,17 @@ mod sqlite_tests {
             state_schema_version: 1,
         };
 
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Read back checkpoint
-        let retrieved = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let retrieved = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(retrieved.sequence, 10);
         assert_eq!(retrieved.actor_id, actor_id);
         assert_eq!(retrieved.state_data, b"state data");
@@ -537,10 +546,16 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify isolation
-        let actor1_entries = storage.replay_from(&test_ctx(), actor1_id, 0).await.unwrap();
+        let actor1_entries = storage
+            .replay_from(&test_ctx(), actor1_id, 0)
+            .await
+            .unwrap();
         assert_eq!(actor1_entries.len(), 3, "Actor 1 should have 3 entries");
 
-        let actor2_entries = storage.replay_from(&test_ctx(), actor2_id, 0).await.unwrap();
+        let actor2_entries = storage
+            .replay_from(&test_ctx(), actor2_id, 0)
+            .await
+            .unwrap();
         assert_eq!(actor2_entries.len(), 2, "Actor 2 should have 2 entries");
     }
 }

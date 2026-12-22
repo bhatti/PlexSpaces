@@ -16,14 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Request Context type alias and error definitions.
+//! `RequestContext` (the proto type from `plexspaces_proto::common::v1`) and its error type.
+//! Accessors, builders and constructors live in [`crate::RequestContextExt`].
 //!
-//! ## Design
-//! `RequestContext` is now the prost-generated type from `plexspaces_proto::common::v1`.
-//! All ergonomic methods (accessors, builders, smart constructors) live in
-//! [`crate::RequestContextExt`].
-//!
-//! ## Usage
 //! ```rust
 //! use plexspaces_common::{RequestContext, RequestContextExt};
 //!

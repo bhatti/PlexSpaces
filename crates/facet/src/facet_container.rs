@@ -16,21 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Per-actor container of attached facets
+//! [`FacetContainer`]: the facets attached to one actor, kept in priority order (higher first),
+//! plus lifecycle hooks and message interception. The actor holds it behind a lock.
+//! `attach_with_tenant_context` injects the actor's `_tenant_id` / `_namespace` into each facet's
+//! attach config so capability facets scope their backend calls.
 //!
-//! ## Purpose
-//! [`FacetContainer`] owns the facets attached to one actor, keeps them ordered by priority
-//! (higher first), drives their lifecycle hooks and runs message interception through them.
-//!
-//! ## Architecture Context
-//! The actor holds a container behind a lock; `attach_with_tenant_context` injects the actor's
-//! `_tenant_id` / `_namespace` into each facet's attach config so capability facets can scope
-//! their backend calls.
-//!
-//! ## Metrics
-//! Low-cardinality counters only (see the crate README):
-//! `plexspaces_facet_attach_total`, `plexspaces_facet_detach_total`,
-//! `plexspaces_facet_active_total` (gauge) and `plexspaces_facet_intercept_total`.
+//! Metrics are low-cardinality counters (`plexspaces_facet_{attach,detach,intercept}_total`,
+//! gauge `plexspaces_facet_active_total`); see the crate README.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -142,8 +134,8 @@ impl FacetContainer {
             .await
     }
 
-    /// Attach a facet with tenant_id/namespace from API request
-    /// This allows facets (like RegistryFacet) to use API-provided tenant_id/namespace
+    /// Attach a facet and inject `tenant_id` / `namespace` into its config (capability facets
+    /// refuse to attach without them).
     pub async fn attach_with_tenant_context(
         &mut self,
         facet: Box<dyn Facet>,
@@ -212,8 +204,7 @@ impl FacetContainer {
             .iter()
             .position(|existing| self.metadata[existing].priority < priority)
             .unwrap_or(self.facets.len());
-        self.facets
-            .insert(insert_pos, Arc::new(RwLock::new(facet)));
+        self.facets.insert(insert_pos, Arc::new(RwLock::new(facet)));
         self.facet_types.insert(insert_pos, facet_type.to_string());
         self.metadata.insert(
             facet_type.to_string(),
@@ -266,16 +257,9 @@ impl FacetContainer {
         .increment(1);
     }
 
-    /// Execute before interceptors
-    ///
-    /// ## Returns
-    /// `BeforeInterceptOutcome` enum that clearly indicates what the caller should do:
-    /// - `CallActor`: call the actor with the original args (nothing was copied)
-    /// - `CallActorWithArgs(args)`: call the actor with args a facet replaced
-    /// - `ShortCircuit(result)`: don't call the actor, return this result directly
-    /// - `Reject { facet, rejection }`: don't call the actor; the named facet refused
-    ///
-    /// A facet returning `ReplaceResult` here is an `InterceptionFailed` error.
+    /// Runs `before_method` on each facet, highest priority first, and stops at the first
+    /// `ShortCircuit` or `Reject`. A facet returning `ReplaceResult` here is an
+    /// `InterceptionFailed` error.
     #[instrument(level = "trace", name = "facet.intercept_before", skip_all, fields(method = %method))]
     pub async fn intercept_before(
         &self,
@@ -316,7 +300,11 @@ impl FacetContainer {
                     });
                 }
                 Ok(InterceptResult::ReplaceResult(_)) => {
-                    return Err(misused_result(InterceptPhase::Before, facet.facet_type(), method));
+                    return Err(misused_result(
+                        InterceptPhase::Before,
+                        facet.facet_type(),
+                        method,
+                    ));
                 }
             }
         }
@@ -365,7 +353,11 @@ impl FacetContainer {
                     | InterceptResult::ShortCircuit(_)
                     | InterceptResult::Reject(_),
                 ) => {
-                    return Err(misused_result(InterceptPhase::After, facet.facet_type(), method));
+                    return Err(misused_result(
+                        InterceptPhase::After,
+                        facet.facet_type(),
+                        method,
+                    ));
                 }
             }
         }
@@ -452,7 +444,12 @@ impl FacetContainer {
     ) -> Vec<FacetError> {
         let mut errors = Vec::new();
         for facet_arc in &self.facets {
-            if let Err(e) = facet_arc.write().await.on_exit(actor_id, from, reason).await {
+            if let Err(e) = facet_arc
+                .write()
+                .await
+                .on_exit(actor_id, from, reason)
+                .await
+            {
                 errors.push(e);
             }
         }

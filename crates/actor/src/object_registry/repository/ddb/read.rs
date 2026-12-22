@@ -19,6 +19,7 @@
 //! Reads of the DynamoDB object registry: discover by scan or index, the paged scans and
 //! queries behind it, tenant listing, and marking an item DEAD.
 
+use super::super::{fill_keyset_page, DiscoverFilter, KeysetBatch, RepositoryResult};
 use super::discover::{
     discover_route, fetch_limit, page_registrations, plan_node_discover, plan_query, plan_scan,
     DiscoverRoute, QueryPlan, LIVE_ON_NODE_CONDITION,
@@ -30,7 +31,6 @@ use super::item::{
 use super::paging::{collect_pages, get_all, Page, BATCH_GET_LIMIT};
 use super::write::CONDITION_FAILED;
 use super::{storage, DynamoDBObjectRegistryRepository};
-use super::super::{fill_keyset_page, DiscoverFilter, KeysetBatch, RepositoryResult};
 use aws_sdk_dynamodb::{
     error::ProvideErrorMetadata,
     types::{AttributeValue, KeysAndAttributes},
@@ -73,9 +73,14 @@ impl DynamoDBObjectRegistryRepository {
         offset: usize,
         limit: usize,
     ) -> RepositoryResult<Vec<ObjectRegistration>> {
-        let plan = plan_query(make_tenant_namespace(ctx.tenant_id(), ctx.namespace()), filter);
+        let plan = plan_query(
+            make_tenant_namespace(ctx.tenant_id(), ctx.namespace()),
+            filter,
+        );
         let page_size = fetch_limit(offset, limit)?;
-        let items = self.query_pages(&plan, offset + limit, Some(page_size), None).await?;
+        let items = self
+            .query_pages(&plan, offset + limit, Some(page_size), None)
+            .await?;
         page_registrations(&items, filter, offset, limit)
     }
 
@@ -129,7 +134,10 @@ impl DynamoDBObjectRegistryRepository {
 
     /// The table items of index entries, in the order of the entries. An entry whose item was
     /// deleted since the index was read, or that carries no table key, yields nothing.
-    pub(super) async fn get_registration_items(&self, entries: &[Item]) -> RepositoryResult<Vec<Item>> {
+    pub(super) async fn get_registration_items(
+        &self,
+        entries: &[Item],
+    ) -> RepositoryResult<Vec<Item>> {
         let mut by_pk: HashMap<String, Item> = HashMap::with_capacity(entries.len());
         for chunk in entries.chunks(BATCH_GET_LIMIT) {
             let keys: Vec<Item> = chunk.iter().filter_map(table_key).collect();
@@ -189,9 +197,10 @@ impl DynamoDBObjectRegistryRepository {
     ) -> RepositoryResult<Vec<ObjectRegistration>> {
         let route = discover_route(ctx, filter);
         let query_plan = match route {
-            DiscoverRoute::TypeIndex => {
-                Some(plan_query(make_tenant_namespace(ctx.tenant_id(), ctx.namespace()), filter))
-            }
+            DiscoverRoute::TypeIndex => Some(plan_query(
+                make_tenant_namespace(ctx.tenant_id(), ctx.namespace()),
+                filter,
+            )),
             DiscoverRoute::NodeIndex(node_id) => Some(plan_node_discover(ctx, node_id, filter)),
             DiscoverRoute::Table => None,
         };
@@ -206,7 +215,10 @@ impl DynamoDBObjectRegistryRepository {
             };
             let start_key = after.as_ref().map(|key| keyset_start_key(key, source));
             let items = match (query_plan, scan_plan) {
-                (Some(plan), _) => self.query_pages(plan, size, Some(page_size), start_key).await?,
+                (Some(plan), _) => {
+                    self.query_pages(plan, size, Some(page_size), start_key)
+                        .await?
+                }
                 (None, Some(plan)) => {
                     self.scan_pages(
                         size,
@@ -238,7 +250,11 @@ impl DynamoDBObjectRegistryRepository {
                 // A partial write of an older layout has no blob and is not a registration.
                 registrations.extend(parse_merged_registration(item)?);
             }
-            Ok(KeysetBatch { registrations, last_key, fetched })
+            Ok(KeysetBatch {
+                registrations,
+                last_key,
+                fetched,
+            })
         })
         .await
     }
@@ -285,7 +301,10 @@ impl DynamoDBObjectRegistryRepository {
         page_size: Option<i32>,
         start_key: Option<Item>,
     ) -> RepositoryResult<Vec<Item>> {
-        collect_pages(wanted, start_key, |start_key| self.query_page(plan, page_size, start_key)).await
+        collect_pages(wanted, start_key, |start_key| {
+            self.query_page(plan, page_size, start_key)
+        })
+        .await
     }
 
     /// Reads one page of a GSI query and the key to continue from (`None` on the last page).
@@ -314,7 +333,11 @@ impl DynamoDBObjectRegistryRepository {
 
     /// Sets the given items DEAD, [`CASCADE_CONCURRENCY`](super::CASCADE_CONCURRENCY) at a time,
     /// and returns how many were still there to update.
-    pub(super) async fn mark_items_dead(&self, items: Vec<Item>, node_id: &str) -> RepositoryResult<u64> {
+    pub(super) async fn mark_items_dead(
+        &self,
+        items: Vec<Item>,
+        node_id: &str,
+    ) -> RepositoryResult<u64> {
         let mut updated = 0;
         for chunk in items.chunks(super::CASCADE_CONCURRENCY) {
             let mut updates = tokio::task::JoinSet::new();
@@ -335,8 +358,13 @@ impl DynamoDBObjectRegistryRepository {
     /// qualifies: the condition re-checks what the index query selected it by (still on
     /// `node_id`, still live), so an object that moved to another node or was stopped since
     /// the read is not declared dead by a stale index entry.
-    pub(super) async fn mark_item_dead(&self, item: &Item, node_id: &str) -> RepositoryResult<bool> {
-        let (Some(pk), Some(sk)) = (string_attribute(item, "pk"), string_attribute(item, "sk")) else {
+    pub(super) async fn mark_item_dead(
+        &self,
+        item: &Item,
+        node_id: &str,
+    ) -> RepositoryResult<bool> {
+        let (Some(pk), Some(sk)) = (string_attribute(item, "pk"), string_attribute(item, "sk"))
+        else {
             return Ok(false);
         };
         let result = self

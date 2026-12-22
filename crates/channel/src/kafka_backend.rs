@@ -16,14 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Kafka backend for high-throughput distributed channels
 //!
-//! ## Purpose
 //! Durable, partitioned, replicated queue on Apache Kafka with explicit acknowledgement,
 //! bounded redelivery and dead-lettering.
 //!
-//! ## Architecture Context
 //! - Topic: `tenant.namespace.name` in Kafka's topic alphabet ([`ChannelScope::restricted_name`]);
 //!   the dead-letter topic is derived the same way from `dead_letter_queue`. Topics are created
 //!   at construction with the configured partitions and replication factor.
@@ -198,8 +195,9 @@ fn encode(message: &Message) -> Vec<u8> {
 }
 
 fn decode(payload: Option<&[u8]>) -> ChannelResult<Message> {
-    let payload = payload
-        .ok_or_else(|| ChannelError::SerializationError("Kafka record without payload".to_string()))?;
+    let payload = payload.ok_or_else(|| {
+        ChannelError::SerializationError("Kafka record without payload".to_string())
+    })?;
     Message::decode(payload)
         .map_err(|e| ChannelError::SerializationError(format!("Failed to decode message: {e}")))
 }
@@ -221,11 +219,15 @@ fn topic_name(scope: &ChannelScope, name: &str) -> ChannelResult<String> {
 
 fn kafka_settings(config: &ChannelConfig) -> ChannelResult<KafkaConfig> {
     match &config.backend_config {
-        Some(channel_config::BackendConfig::Kafka(cfg)) if !cfg.brokers.is_empty() => Ok(cfg.clone()),
+        Some(channel_config::BackendConfig::Kafka(cfg)) if !cfg.brokers.is_empty() => {
+            Ok(cfg.clone())
+        }
         Some(channel_config::BackendConfig::Kafka(_)) => Err(ChannelError::InvalidConfiguration(
             "Kafka configuration needs at least one broker".to_string(),
         )),
-        _ => Err(ChannelError::InvalidConfiguration("Missing Kafka configuration".to_string())),
+        _ => Err(ChannelError::InvalidConfiguration(
+            "Missing Kafka configuration".to_string(),
+        )),
     }
 }
 
@@ -284,7 +286,11 @@ impl KafkaChannel {
         scope.validate()?;
         let kafka = kafka_settings(&config)?;
         let brokers = kafka.brokers.join(",");
-        let base = if kafka.topic.is_empty() { &config.name } else { &kafka.topic };
+        let base = if kafka.topic.is_empty() {
+            &config.name
+        } else {
+            &kafka.topic
+        };
         let topic = topic_name(scope, base)?;
         let dlq_topic = (config.dlq_enabled && !config.dead_letter_queue.is_empty())
             .then(|| topic_name(scope, &config.dead_letter_queue))
@@ -298,7 +304,11 @@ impl KafkaChannel {
             scope.key(&kafka.consumer_group)
         };
         let channel = Self {
-            telemetry: Arc::new(ChannelTelemetry::new(config.provider(), scope, &config.name)),
+            telemetry: Arc::new(ChannelTelemetry::new(
+                config.provider(),
+                scope,
+                &config.name,
+            )),
             scope_key: scope.key(""),
             group_id: group,
             config,
@@ -337,7 +347,12 @@ impl KafkaChannel {
         for result in results {
             match result {
                 Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-                Err((topic, code)) => return Err(backend_error(&format!("Failed to create topic {topic}"), code)),
+                Err((topic, code)) => {
+                    return Err(backend_error(
+                        &format!("Failed to create topic {topic}"),
+                        code,
+                    ))
+                }
             }
         }
         Ok(())
@@ -362,7 +377,12 @@ impl KafkaChannel {
     }
 
     /// Produces `message` to `topic` with the given headers and waits for the delivery report.
-    async fn produce(&self, topic: &str, message: &Message, headers: OwnedHeaders) -> ChannelResult<()> {
+    async fn produce(
+        &self,
+        topic: &str,
+        message: &Message,
+        headers: OwnedHeaders,
+    ) -> ChannelResult<()> {
         let payload = encode(message);
         let record = FutureRecord::to(topic)
             .payload(&payload)
@@ -388,8 +408,14 @@ impl KafkaChannel {
                     delivery_count: message.delivery_count,
                 };
                 let mut unsettled = self.in_flight.lock().expect("in_flight lock");
-                unsettled.offsets.deliver(delivery.partition, delivery.offset);
-                unsettled.by_id.entry(message.id.clone()).or_default().push_back(delivery);
+                unsettled
+                    .offsets
+                    .deliver(delivery.partition, delivery.offset);
+                unsettled
+                    .by_id
+                    .entry(message.id.clone())
+                    .or_default()
+                    .push_back(delivery);
                 drop(unsettled);
                 out.push(message);
             }
@@ -407,7 +433,13 @@ impl KafkaChannel {
         tokio::pin!(closed);
         closed.as_mut().enable();
         self.ensure_open()?;
-        let room = MAX_IN_FLIGHT.saturating_sub(self.in_flight.lock().expect("in_flight lock").offsets.unsettled_total);
+        let room = MAX_IN_FLIGHT.saturating_sub(
+            self.in_flight
+                .lock()
+                .expect("in_flight lock")
+                .offsets
+                .unsettled_total,
+        );
         if room == 0 {
             return Err(ChannelError::ChannelFull(format!(
                 "{}: {MAX_IN_FLIGHT} records are unsettled; ack or nack before receiving more",
@@ -466,7 +498,9 @@ impl KafkaChannel {
             }
             unsettled.offsets.settle(entry.partition, entry.offset)
         };
-        let Some(position) = position else { return Ok(()) };
+        let Some(position) = position else {
+            return Ok(());
+        };
         let mut offsets = TopicPartitionList::new();
         offsets
             .add_partition_offset(&self.topic, entry.partition, Offset::Offset(position))
@@ -475,7 +509,11 @@ impl KafkaChannel {
         blocking(move || consumer.commit(&offsets, CommitMode::Sync))
             .await?
             .map_err(|e| backend_error("Failed to commit offset", e))?;
-        self.in_flight.lock().expect("in_flight lock").offsets.committed(entry.partition, position);
+        self.in_flight
+            .lock()
+            .expect("in_flight lock")
+            .offsets
+            .committed(entry.partition, position);
         Ok(())
     }
 
@@ -487,7 +525,9 @@ impl KafkaChannel {
         assignment
             .add_partition_offset(&self.topic, entry.partition, Offset::Offset(entry.offset))
             .map_err(|e| backend_error("Failed to build assignment", e))?;
-        consumer.assign(&assignment).map_err(|e| backend_error("Failed to assign partition", e))?;
+        consumer
+            .assign(&assignment)
+            .map_err(|e| backend_error("Failed to assign partition", e))?;
         let record = tokio::time::timeout(BROKER_TIMEOUT, consumer.recv())
             .await
             .map_err(|_| backend_error("Failed to re-read record", "timed out"))?
@@ -507,10 +547,22 @@ impl KafkaChannel {
         let partition = entry.partition.to_string();
         let offset = entry.offset.to_string();
         OwnedHeaders::new()
-            .insert(Header { key: "x-original-topic", value: Some(self.topic.as_str()) })
-            .insert(Header { key: "x-original-partition", value: Some(partition.as_str()) })
-            .insert(Header { key: "x-original-offset", value: Some(offset.as_str()) })
-            .insert(Header { key: "x-dead-letter-reason", value: Some(reason) })
+            .insert(Header {
+                key: "x-original-topic",
+                value: Some(self.topic.as_str()),
+            })
+            .insert(Header {
+                key: "x-original-partition",
+                value: Some(partition.as_str()),
+            })
+            .insert(Header {
+                key: "x-original-offset",
+                value: Some(offset.as_str()),
+            })
+            .insert(Header {
+                key: "x-dead-letter-reason",
+                value: Some(reason),
+            })
     }
 }
 
@@ -522,7 +574,11 @@ enum Start {
     End,
 }
 
-fn build_consumer(brokers: &str, group_id: &str, auto_commit: bool) -> ChannelResult<StreamConsumer> {
+fn build_consumer(
+    brokers: &str,
+    group_id: &str,
+    auto_commit: bool,
+) -> ChannelResult<StreamConsumer> {
     client_config(brokers)
         .set("group.id", group_id)
         .set("enable.auto.commit", auto_commit.to_string())
@@ -533,7 +589,11 @@ fn build_consumer(brokers: &str, group_id: &str, auto_commit: bool) -> ChannelRe
 
 /// Assigns every partition of `topic` to `consumer` at the requested start position, off the
 /// async worker threads (metadata and offset lookups block).
-async fn assign_partitions(consumer: Arc<StreamConsumer>, topic: &str, start: Start) -> ChannelResult<()> {
+async fn assign_partitions(
+    consumer: Arc<StreamConsumer>,
+    topic: &str,
+    start: Start,
+) -> ChannelResult<()> {
     let topic = topic.to_string();
     blocking(move || assign_blocking(&consumer, &topic, start)).await?
 }
@@ -565,7 +625,9 @@ fn assign_blocking(consumer: &StreamConsumer, topic: &str, start: Start) -> Chan
             .add_partition_offset(topic, e.partition(), offset)
             .map_err(|e| backend_error("Failed to build assignment", e))?;
     }
-    consumer.assign(&assignment).map_err(|e| backend_error("Failed to assign partitions", e))
+    consumer
+        .assign(&assignment)
+        .map_err(|e| backend_error("Failed to assign partitions", e))
 }
 
 fn end_offsets(
@@ -589,7 +651,10 @@ impl Channel for KafkaChannel {
     async fn send(&self, message: Message) -> ChannelResult<String> {
         self.ensure_open()?;
         let start = Instant::now();
-        match self.produce(&self.topic, &message, OwnedHeaders::new()).await {
+        match self
+            .produce(&self.topic, &message, OwnedHeaders::new())
+            .await
+        {
             Ok(()) => {
                 self.telemetry.sent(ChannelOperation::Send, start);
                 Ok(message.id)
@@ -620,7 +685,11 @@ impl Channel for KafkaChannel {
         self.ensure_open()?;
         let (group, start, auto_commit) = match consumer_group {
             Some(g) => (format!("{}{}", self.scope_key, g), Start::Committed, true),
-            None => (format!("{}sub/{}", self.scope_key, ulid::Ulid::new()), Start::End, false),
+            None => (
+                format!("{}sub/{}", self.scope_key, ulid::Ulid::new()),
+                Start::End,
+                false,
+            ),
         };
         let consumer = Arc::new(build_consumer(&self.brokers, &group, auto_commit)?);
         assign_partitions(consumer.clone(), &self.topic, start).await?;
@@ -660,22 +729,36 @@ impl Channel for KafkaChannel {
         Ok(())
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        message_id: &str,
+        requeue: bool,
+        _delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         let entry = self.peek_in_flight(message_id)?;
         let consumer = self.consumer().await?;
         let delivered = entry.delivery_count;
         if requeue && delivered < max_retries_from_config(&self.config) {
             let mut copy = self.reread(&entry).await?;
             copy.delivery_count = delivered + 1;
-            self.produce(&self.topic, &copy, OwnedHeaders::new()).await?;
-            self.telemetry.nacked(message_id, ChannelOutcome::Requeued, copy.delivery_count);
+            self.produce(&self.topic, &copy, OwnedHeaders::new())
+                .await?;
+            self.telemetry
+                .nacked(message_id, ChannelOutcome::Requeued, copy.delivery_count);
         } else if let Some(dlq) = &self.dlq_topic {
-            let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
+            let reason = if requeue {
+                "max_retries_exceeded"
+            } else {
+                "rejected"
+            };
             let message = self.reread(&entry).await?;
-            self.produce(dlq, &message, self.origin_headers(&entry, reason)).await?;
-            self.telemetry.dead_lettered(message_id, delivered + 1, reason);
+            self.produce(dlq, &message, self.origin_headers(&entry, reason))
+                .await?;
+            self.telemetry
+                .dead_lettered(message_id, delivered + 1, reason);
         } else {
-            self.telemetry.nacked(message_id, ChannelOutcome::Dropped, delivered + 1);
+            self.telemetry
+                .nacked(message_id, ChannelOutcome::Dropped, delivered + 1);
         }
         self.settle(consumer, message_id, entry).await
     }
@@ -686,7 +769,12 @@ impl Channel for KafkaChannel {
     }
 
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
-        let in_flight = self.in_flight.lock().expect("in_flight lock").offsets.unsettled_total;
+        let in_flight = self
+            .in_flight
+            .lock()
+            .expect("in_flight lock")
+            .offsets
+            .unsettled_total;
         Ok(self.telemetry.snapshot(in_flight as u64))
     }
 
@@ -716,7 +804,11 @@ mod tests {
             name: "orders".to_string(),
             provider: ChannelProvider::ChannelProviderKafka as i32,
             backend_config: Some(channel_config::BackendConfig::Kafka(KafkaConfig {
-                brokers: brokers.split(',').filter(|b| !b.is_empty()).map(str::to_string).collect(),
+                brokers: brokers
+                    .split(',')
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_string)
+                    .collect(),
                 acks: ProducerAcks::ProducerAcksAll as i32,
                 ..Default::default()
             })),
@@ -748,7 +840,11 @@ mod tests {
         t.deliver(1, 0);
         t.deliver(1, 1);
         assert_eq!(t.settle(1, 1), None);
-        assert_eq!(t.settle(0, 0), Some(1), "partition 0 is independent of partition 1");
+        assert_eq!(
+            t.settle(0, 0),
+            Some(1),
+            "partition 0 is independent of partition 1"
+        );
         t.committed(0, 1);
         assert_eq!(t.settle(1, 0), Some(2));
         t.committed(1, 2);
@@ -772,10 +868,16 @@ mod tests {
 
     #[test]
     fn missing_or_empty_broker_config_is_rejected() {
-        assert!(matches!(kafka_settings(&config("")), Err(ChannelError::InvalidConfiguration(_))));
+        assert!(matches!(
+            kafka_settings(&config("")),
+            Err(ChannelError::InvalidConfiguration(_))
+        ));
         let mut cfg = config("b:9092");
         cfg.backend_config = None;
-        assert!(matches!(kafka_settings(&cfg), Err(ChannelError::InvalidConfiguration(_))));
+        assert!(matches!(
+            kafka_settings(&cfg),
+            Err(ChannelError::InvalidConfiguration(_))
+        ));
         assert!(kafka_settings(&config("b:9092")).is_ok());
     }
 
@@ -828,7 +930,8 @@ mod tests {
     }
 
     fn brokers() -> String {
-        std::env::var("PLEXSPACES_TEST_KAFKA_BROKERS").unwrap_or_else(|_| "127.0.0.1:59092".to_string())
+        std::env::var("PLEXSPACES_TEST_KAFKA_BROKERS")
+            .unwrap_or_else(|_| "127.0.0.1:59092".to_string())
     }
 
     struct KafkaFixture;
@@ -839,7 +942,12 @@ mod tests {
             ChannelProvider::ChannelProviderKafka
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            options: &Options,
+        ) -> Arc<dyn Channel> {
             let mut cfg = config(&brokers());
             cfg.name = name.to_string();
             if let Some(dlq) = &options.dead_letter_queue {
@@ -853,18 +961,30 @@ mod tests {
                     ..Default::default()
                 });
             }
-            Arc::new(KafkaChannel::new(scope, cfg).await.expect("connect to Kafka"))
+            Arc::new(
+                KafkaChannel::new(scope, cfg)
+                    .await
+                    .expect("connect to Kafka"),
+            )
         }
 
-        async fn dead_lettered(&self, scope: &ChannelScope, name: &str, channel: &dyn Channel) -> usize {
+        async fn dead_lettered(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            channel: &dyn Channel,
+        ) -> usize {
             let dlq = topic_name(scope, &channel.get_config().dead_letter_queue).unwrap();
             let _ = name;
-            let consumer = build_consumer(&brokers(), &format!("probe-{}", ulid::Ulid::new()), false).unwrap();
+            let consumer =
+                build_consumer(&brokers(), &format!("probe-{}", ulid::Ulid::new()), false).unwrap();
             let meta = consumer.fetch_metadata(Some(&dlq), BROKER_TIMEOUT).unwrap();
             let mut count = 0;
             for t in meta.topics().iter().filter(|t| t.name() == dlq) {
                 for p in t.partitions() {
-                    let (low, high) = consumer.fetch_watermarks(&dlq, p.id(), BROKER_TIMEOUT).unwrap();
+                    let (low, high) = consumer
+                        .fetch_watermarks(&dlq, p.id(), BROKER_TIMEOUT)
+                        .unwrap();
                     count += (high - low) as usize;
                 }
             }
@@ -882,9 +1002,16 @@ mod tests {
     #[ignore = "needs a Kafka broker (PLEXSPACES_TEST_KAFKA_BROKERS, default 127.0.0.1:59092)"]
     async fn ack_of_an_unknown_message_is_not_found() {
         let channel = KafkaFixture
-            .open(&ChannelScope::new("t", "ns"), "unknown-ack", &Options::default())
+            .open(
+                &ChannelScope::new("t", "ns"),
+                "unknown-ack",
+                &Options::default(),
+            )
             .await;
-        assert!(matches!(channel.ack("nope").await, Err(ChannelError::MessageNotFound(_))));
+        assert!(matches!(
+            channel.ack("nope").await,
+            Err(ChannelError::MessageNotFound(_))
+        ));
     }
 
     async fn collect(channel: &dyn Channel, count: usize) -> Vec<Message> {
@@ -898,10 +1025,20 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a Kafka broker (PLEXSPACES_TEST_KAFKA_BROKERS, default 127.0.0.1:59092)"]
     async fn ack_commits_and_unacked_records_return_when_the_channel_is_reopened() {
-        let (scope, name) = (ChannelScope::new("t", "ns"), format!("restart-{}", ulid::Ulid::new()));
+        let (scope, name) = (
+            ChannelScope::new("t", "ns"),
+            format!("restart-{}", ulid::Ulid::new()),
+        );
         let first = KafkaFixture.open(&scope, &name, &Options::default()).await;
         for payload in ["m1", "m2"] {
-            first.send(Message { id: payload.into(), payload: payload.into(), ..Default::default() }).await.unwrap();
+            first
+                .send(Message {
+                    id: payload.into(),
+                    payload: payload.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
         }
         let received = collect(first.as_ref(), 2).await;
         assert_eq!(received[0].payload, b"m1");
@@ -910,7 +1047,10 @@ mod tests {
 
         let restarted = KafkaFixture.open(&scope, &name, &Options::default()).await;
         let redelivered = collect(restarted.as_ref(), 1).await;
-        assert_eq!(redelivered[0].payload, b"m2", "the acked record is gone, the unacked one is back");
+        assert_eq!(
+            redelivered[0].payload, b"m2",
+            "the acked record is gone, the unacked one is back"
+        );
         restarted.ack(&redelivered[0].id).await.unwrap();
     }
 }

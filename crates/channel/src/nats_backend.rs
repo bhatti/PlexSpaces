@@ -16,13 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! NATS backend for lightweight distributed fan-out channels
 //!
-//! ## Purpose
 //! Core NATS pub/sub for low-latency, at-most-once messaging between nodes.
 //!
-//! ## Architecture Context
 //! - Subject: `tenant.namespace.name` ([`ChannelScope::subject`]), so scopes never share a subject.
 //! - Live fan-out: a message reaches only subscriptions that exist when it is published
 //!   (`capabilities().queued == false`). The channel opens one long-lived subscription when it is
@@ -121,13 +118,21 @@ impl NatsChannel {
             .await
             .map_err(|e| ChannelError::BackendError(format!("Failed to connect to NATS: {e}")))?;
 
-        let base = if settings.subject.is_empty() { &config.name } else { &settings.subject };
+        let base = if settings.subject.is_empty() {
+            &config.name
+        } else {
+            &settings.subject
+        };
         let subject = scope.subject(base);
         let queue_group = (!settings.queue_group.is_empty()).then(|| settings.queue_group.clone());
         let subscription = subscribe_to(&client, &subject, queue_group.clone()).await?;
 
         Ok(Self {
-            telemetry: Arc::new(ChannelTelemetry::new(config.provider(), scope, &config.name)),
+            telemetry: Arc::new(ChannelTelemetry::new(
+                config.provider(),
+                scope,
+                &config.name,
+            )),
             config,
             client,
             subject,
@@ -204,7 +209,9 @@ impl Channel for NatsChannel {
         };
         if let Err(e) = published.await {
             self.telemetry.failed(ChannelOperation::Send);
-            return Err(ChannelError::BackendError(format!("Failed to publish message: {e}")));
+            return Err(ChannelError::BackendError(format!(
+                "Failed to publish message: {e}"
+            )));
         }
         self.telemetry.sent(ChannelOperation::Send, start);
         Ok(message.id)
@@ -257,7 +264,12 @@ impl Channel for NatsChannel {
         ))
     }
 
-    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        _message_id: &str,
+        _requeue: bool,
+        _delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         Err(ChannelError::NotSupported(
             "core NATS has no redelivery or dead-lettering".to_string(),
         ))
@@ -304,8 +316,11 @@ mod tests {
 
     #[test]
     fn jetstream_is_rejected() {
-        let err = nats_settings(&config(NatsConfig { jetstream_enabled: true, ..Default::default() }))
-            .unwrap_err();
+        let err = nats_settings(&config(NatsConfig {
+            jetstream_enabled: true,
+            ..Default::default()
+        }))
+        .unwrap_err();
         assert!(matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("JetStream")));
     }
 
@@ -313,7 +328,10 @@ mod tests {
     fn missing_nats_config_is_rejected() {
         let mut cfg = config(NatsConfig::default());
         cfg.backend_config = None;
-        assert!(matches!(nats_settings(&cfg), Err(ChannelError::InvalidConfiguration(_))));
+        assert!(matches!(
+            nats_settings(&cfg),
+            Err(ChannelError::InvalidConfiguration(_))
+        ));
     }
 
     #[test]
@@ -327,7 +345,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(decode(&encode(&message)).unwrap(), message);
-        assert!(matches!(decode(&[0xff, 0xff]), Err(ChannelError::SerializationError(_))));
+        assert!(matches!(
+            decode(&[0xff, 0xff]),
+            Err(ChannelError::SerializationError(_))
+        ));
     }
 
     #[test]
@@ -346,10 +367,18 @@ mod tests {
             ChannelProvider::ChannelProviderNats
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, _options: &Options) -> Arc<dyn Channel> {
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            _options: &Options,
+        ) -> Arc<dyn Channel> {
             let servers = std::env::var("PLEXSPACES_TEST_NATS_URL")
                 .unwrap_or_else(|_| "nats://127.0.0.1:54223".to_string());
-            let mut cfg = config(NatsConfig { servers, ..Default::default() });
+            let mut cfg = config(NatsConfig {
+                servers,
+                ..Default::default()
+            });
             cfg.name = name.to_string();
             Arc::new(NatsChannel::new(scope, cfg).await.expect("connect to NATS"))
         }
@@ -369,9 +398,20 @@ mod tests {
     #[ignore = "needs a NATS server (PLEXSPACES_TEST_NATS_URL, default nats://127.0.0.1:54223)"]
     async fn receive_sees_messages_published_after_construction() {
         let scope = ChannelScope::new("t", "ns");
-        let channel = NatsFixture.open(&scope, "buffered", &Options::default()).await;
-        let sender = NatsFixture.open(&scope, "buffered", &Options::default()).await;
-        sender.send(Message { id: "1".into(), payload: b"x".to_vec(), ..Default::default() }).await.unwrap();
+        let channel = NatsFixture
+            .open(&scope, "buffered", &Options::default())
+            .await;
+        let sender = NatsFixture
+            .open(&scope, "buffered", &Options::default())
+            .await;
+        sender
+            .send(Message {
+                id: "1".into(),
+                payload: b"x".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let got = channel.receive(5).await.unwrap();
         assert_eq!(got.len(), 1);
     }

@@ -360,16 +360,15 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
 
     const leaderNodeId = actorNodeId(this.state.actor_id);
 
-    // Generate spans
-    const spans = generateSpans(spanCount, host.nowMs() % 100000);
-
-    // Partition spans by traceId hash → shard
-    const shardBatches: Span[][] = Array.from({ length: workerCount }, () => []);
-    for (const span of spans) {
-      const hash = simpleHash(span.trace_id);
-      const shardIdx = hash % workerCount;
-      shardBatches[shardIdx]!.push(span);
-    }
+    // scatterGather broadcasts one query to every shard; it does not split a payload. Sending
+    // spans in the query would hand every shard every span (each trace assembled once per shard)
+    // and push large JSON across the WASM boundary. Each worker instead generates its own share
+    // of whole traces from a small query, so a trace's spans always live on one shard (what tail
+    // sampling needs) and the total work is fixed, divided across shards.
+    const spansPerWorker = Math.max(1, Math.floor(spanCount / workerCount));
+    // Spans actually processed: spanCount rounded down to a whole share per worker.
+    const processedSpans = spansPerWorker * shardActorIds.length;
+    const baseSeed = host.nowMs() % 100000;
 
     let totalComputeMs = 0;
     let totalCoordMs = coordCreate;
@@ -384,52 +383,49 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
     let errorCount = 0;
     const allEdges: ServiceEdge[] = [];
 
-    // Send batches to workers via scatter/gather
-    for (let shardIdx = 0; shardIdx < workerCount; shardIdx++) {
-      const shardSpans = shardBatches[shardIdx]!;
-      if (shardSpans.length === 0) continue;
+    for (let b = 0, offset = 0; offset < spansPerWorker; b++, offset += batchSize) {
+      const batchSpans = Math.min(batchSize, spansPerWorker - offset);
+      const sgStart = host.nowMs();
+      const sgResult = host.scatterGather({
+        groupId,
+        query: {
+          op: "process_spans",
+          span_count: batchSpans,
+          seed: (baseSeed + b) % 100000,
+          latency_threshold_ms: latencyThreshold,
+          random_sample_rate: randomSampleRate,
+          num_passes: numPasses,
+        },
+        timeoutMs: 30000,
+      });
+      const sgElapsed = host.nowMs() - sgStart;
+      totalCoordMs += sgElapsed;
 
-      for (let i = 0; i < shardSpans.length; i += batchSize) {
-        const batch = shardSpans.slice(i, i + batchSize);
-        const sgStart = host.nowMs();
-        const sgResult = host.scatterGather({
-          groupId,
-          query: {
-            op: "process_spans",
-            spans: batch,
-            latency_threshold_ms: latencyThreshold,
-            random_sample_rate: randomSampleRate,
-            num_passes: numPasses,
-          },
-          timeoutMs: 30000,
-        });
-        const sgElapsed = host.nowMs() - sgStart;
-        totalCoordMs += sgElapsed;
+      // Shards run in parallel, so a batch costs as much compute as its slowest shard.
+      let batchComputeMs = 0;
+      for (const resp of sgResult.shardResponses) {
+        const result = recordValue(resp.payload ?? resp);
+        if (result.error) { errorCount++; continue; }
 
-        for (const resp of sgResult.shardResponses) {
-          const result = recordValue(resp.payload ?? resp);
-          if (result.error) { errorCount++; continue; }
+        batchComputeMs = Math.max(batchComputeMs, intValue(result.compute_ms, 0));
+        totalTraces += intValue(result.traces_assembled, 0);
 
-          totalComputeMs += intValue(result.compute_ms, 0);
-          totalTraces += intValue(result.traces_assembled, 0);
+        const sampling = recordValue(result.sampling);
+        totalSampled += intValue(sampling.sampled_traces, 0);
+        totalErrorSampled += intValue(sampling.error_sampled, 0);
+        totalLatencySampled += intValue(sampling.latency_sampled, 0);
+        totalRandomSampled += intValue(sampling.random_sampled, 0);
 
-          const sampling = recordValue(result.sampling);
-          totalSampled += intValue(sampling.sampled_traces, 0);
-          totalErrorSampled += intValue(sampling.error_sampled, 0);
-          totalLatencySampled += intValue(sampling.latency_sampled, 0);
-          totalRandomSampled += intValue(sampling.random_sampled, 0);
-
-          const edges = anyArray(result.service_edges);
-          for (const edge of edges) {
-            allEdges.push(recordValue(edge) as unknown as ServiceEdge);
-          }
-
-          const latency = intValue(result.compute_ms, 0);
-          totalWorkerLatency += latency;
-          if (latency > maxWorkerLatency) maxWorkerLatency = latency;
-          workerCalls++;
+        for (const edge of anyArray(result.service_edges)) {
+          allEdges.push(edgeFromWire(recordValue(edge)));
         }
+
+        const latency = intValue(result.compute_ms, 0);
+        totalWorkerLatency += latency;
+        if (latency > maxWorkerLatency) maxWorkerLatency = latency;
+        workerCalls++;
       }
+      totalComputeMs += batchComputeMs;
     }
 
     // Merge service edges
@@ -438,7 +434,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
     const wallTime = totalComputeMs + totalCoordMs;
     const total = totalComputeMs + totalCoordMs || 1;
     const granularity = totalCoordMs > 0 ? Math.round((totalComputeMs / totalCoordMs) * 10) / 10 : 0;
-    const spansPerSec = wallTime > 0 ? Math.round((spanCount / wallTime) * 1000) : 0;
+    const spansPerSec = wallTime > 0 ? Math.round((processedSpans / wallTime) * 1000) : 0;
 
     const nodeActorCounts = computeActorCounts(leaderNodeId, shardActorIds);
 
@@ -446,7 +442,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
 
     return {
       status: "ok",
-      span_count: spanCount,
+      span_count: processedSpans,
       worker_count: workerCount,
       wall_time_ms: wallTime,
       compute_time_ms: totalComputeMs,
@@ -459,13 +455,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       latency_sampled: totalLatencySampled,
       random_sampled: totalRandomSampled,
       sample_rate: totalTraces > 0 ? Math.round((totalSampled / totalTraces) * 1000) / 1000 : 0,
-      service_edges: mergedEdges.map(e => ({
-        from: e.from_service,
-        to: e.to_service,
-        calls: e.call_count,
-        avg_latency_ms: e.call_count > 0 ? Math.round(e.total_latency_ms / e.call_count) : 0,
-        error_count: e.error_count,
-      })),
+      service_edges: mergedEdges.map(edgeToWire),
       service_edge_count: mergedEdges.length,
       avg_worker_latency_ms: workerCalls > 0 ? Math.round(totalWorkerLatency / workerCalls) : 0,
       max_worker_latency_ms: maxWorkerLatency,
@@ -503,10 +493,9 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       let nodeCount = 0;
       let errorCount = 0;
 
-      const runSpans = Math.min(spanCount, batchSize * 2);
       for (let r = 0; r < benchmarkRounds; r++) {
         const result = this.onRun({
-          span_count: runSpans,
+          span_count: spanCount,
           worker_count: shardCount,
           batch_size: batchSize,
         });
@@ -553,7 +542,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
     const benchmarkRounds = intValue(payload.benchmark_rounds, 1);
 
     const results: Record<string, unknown>[] = [];
-    let baselineSpansPerSec = 0;
+    let baselineWall = 0;
     const leaderNodeId = actorNodeId(this.state.actor_id);
 
     for (const shardCount of shardCounts) {
@@ -595,11 +584,12 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
         const sgElapsed = host.nowMs() - sgStart;
         totalCoord += sgElapsed;
 
+        // Shards run in parallel: the round costs as much compute as its slowest shard.
         let roundCompute = 0;
         for (const resp of sgResult.shardResponses) {
           const result = recordValue(resp.payload ?? resp);
           if (result.error) { errorCount++; continue; }
-          roundCompute += intValue(result.compute_ms, 0);
+          roundCompute = Math.max(roundCompute, intValue(result.compute_ms, 0));
           totalSpansAgg += intValue(result.spans_processed, 0);
         }
         totalCompute += roundCompute;
@@ -613,8 +603,9 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
 
       const nodeActorCounts = computeActorCounts(leaderNodeId, group.shardActorIds);
 
-      if (baselineSpansPerSec === 0) baselineSpansPerSec = spansPerSec;
-      const efficiency = baselineSpansPerSec > 0 ? (spansPerSec / baselineSpansPerSec) * 100 : 100;
+      // Weak scaling: work per shard is fixed, so ideal wall time stays constant as shards grow.
+      if (baselineWall === 0) baselineWall = avgWall;
+      const efficiency = avgWall > 0 ? (baselineWall / avgWall) * 100 : 100;
 
       results.push({
         shards: shardCount,
@@ -652,25 +643,13 @@ class WorkerActor extends PlexSpacesActor<WorkerState> {
 
   onProcess_spans(payload: Record<string, unknown>): Record<string, unknown> {
     const compStart = host.nowMs();
-    const rawSpans = anyArray(payload.spans);
     const latencyThreshold = intValue(payload.latency_threshold_ms, 500);
     const randomSampleRate = floatValue(payload.random_sample_rate, 0.01);
     const numPasses = intValue(payload.num_passes, 1);
 
-    const spans: Span[] = rawSpans.map((raw) => {
-      const r = recordValue(raw);
-      return {
-        trace_id: stringValue(r.trace_id),
-        span_id: stringValue(r.span_id),
-        parent_span_id: stringValue(r.parent_span_id),
-        service_name: stringValue(r.service_name),
-        operation_name: stringValue(r.operation_name),
-        status_code: intValue(r.status_code, 0),
-        duration_ms: intValue(r.duration_ms, 0),
-        start_time_ms: intValue(r.start_time_ms, 0),
-        tags: recordValue(r.tags) as Record<string, string>,
-      };
-    });
+    // The leader sends parameters, not spans (see LeaderActor.onRun): generate this shard's
+    // batch of whole traces.
+    const spans = generateSpans(intValue(payload.span_count, 0), intValue(payload.seed, 0));
 
     // Assemble traces from spans — repeat num_passes times to increase compute/coordination ratio
     let traces = assembleTraces(spans);
@@ -704,13 +683,7 @@ class WorkerActor extends PlexSpacesActor<WorkerState> {
         random_sampled: stats.random_sampled,
         sample_rate: Math.round(stats.sample_rate * 1000) / 1000,
       },
-      service_edges: edges.map(e => ({
-        from: e.from_service,
-        to: e.to_service,
-        calls: e.call_count,
-        avg_latency_ms: e.call_count > 0 ? Math.round(e.total_latency_ms / e.call_count) : 0,
-        error_count: e.error_count,
-      })),
+      service_edges: edges.map(edgeToWire),
     };
   }
 
@@ -752,12 +725,27 @@ class WorkerActor extends PlexSpacesActor<WorkerState> {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function simpleHash(s: string): number {
-  let hash = 0;
-  for (let i = 0; i < s.length; i++) {
-    hash = ((hash * 31) + s.charCodeAt(i)) & 0x7fffffff;
-  }
-  return hash;
+// Wire shape of a service edge between worker and leader, and in the leader's reply. The total
+// latency travels with the average so the leader can merge edges from several workers exactly.
+function edgeToWire(e: ServiceEdge): Record<string, unknown> {
+  return {
+    from: e.from_service,
+    to: e.to_service,
+    calls: e.call_count,
+    total_latency_ms: e.total_latency_ms,
+    avg_latency_ms: e.call_count > 0 ? Math.round(e.total_latency_ms / e.call_count) : 0,
+    error_count: e.error_count,
+  };
+}
+
+function edgeFromWire(w: Record<string, unknown>): ServiceEdge {
+  return {
+    from_service: stringValue(w.from),
+    to_service: stringValue(w.to),
+    call_count: intValue(w.calls, 0),
+    total_latency_ms: intValue(w.total_latency_ms, 0),
+    error_count: intValue(w.error_count, 0),
+  };
 }
 
 function mergeServiceEdges(edges: ServiceEdge[]): ServiceEdge[] {

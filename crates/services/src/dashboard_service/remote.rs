@@ -142,7 +142,10 @@ impl DashboardServiceImpl {
     /// [`Self::node_not_found`] for a peer that is in the node table but cannot be connected to;
     /// the cause goes to the log only.
     pub(super) fn peer_unreachable(&self, node_id: &str, error: &dyn std::fmt::Display) -> Status {
-        if self.peer_health.record_failure(node_id, tonic::Code::NotFound) {
+        if self
+            .peer_health
+            .record_failure(node_id, tonic::Code::NotFound)
+        {
             tracing::warn!(%error, node_id, "cannot reach the peer node");
         } else {
             tracing::debug!(%error, node_id, "still cannot reach the peer node");
@@ -184,7 +187,9 @@ impl DashboardServiceImpl {
     /// Decision: a thin node serves no gRPC, so it is never resolved for a peer call
     /// (docs/services.md, "Peer calls, node table and scan caps").
     pub(super) async fn registered_nodes(&self) -> Result<Vec<NodeRegistration>, Status> {
-        let mut nodes = self.read_node_table(&Self::node_topology_context(), None).await?;
+        let mut nodes = self
+            .read_node_table(&Self::node_topology_context(), None)
+            .await?;
         nodes.retain(|node| !plexspaces_common::is_thin_node_id(&node.node_id));
         Ok(nodes)
     }
@@ -214,7 +219,9 @@ impl DashboardServiceImpl {
         let nodes = plexspaces_actor::list_all_nodes(node_registry.as_ref(), ctx, cluster)
             .await
             .map_err(|e| Self::local_failure("Node list", &e))?;
-        let full_nodes = nodes.iter().filter(|node| !plexspaces_common::is_thin_node_id(&node.node_id));
+        let full_nodes = nodes
+            .iter()
+            .filter(|node| !plexspaces_common::is_thin_node_id(&node.node_id));
         if full_nodes.count() > MAX_PAGE_SIZE {
             return Err(Status::resource_exhausted(NODE_TABLE_TOO_LARGE_MESSAGE));
         }

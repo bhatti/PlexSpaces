@@ -30,7 +30,6 @@ use std::sync::Arc;
 impl Node {
     /// Initialize services using create_default_service_locator
     ///
-    /// ## Purpose
     /// Initializes all services in the ServiceLocator. This is called automatically by
     /// NodeBuilder::build() and Node::start(), so you typically don't need to call this manually.
     ///
@@ -157,9 +156,13 @@ impl Node {
         if let Some(runtime) = stored.as_ref() {
             return Ok(runtime.clone());
         }
-        let runtime = Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.map_err(|e| {
-            NodeError::ConfigError(format!("Failed to create WASM runtime: {}", e))
-        })?);
+        let runtime = Arc::new(
+            plexspaces_wasm_runtime::WasmRuntime::new()
+                .await
+                .map_err(|e| {
+                    NodeError::ConfigError(format!("Failed to create WASM runtime: {}", e))
+                })?,
+        );
         self.service_locator
             .register_wasm_runtime(runtime.clone())
             .await;

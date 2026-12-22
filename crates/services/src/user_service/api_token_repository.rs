@@ -28,6 +28,7 @@ use ulid::Ulid;
 /// than anything shown in a token list. Rejected: writing on every request (a write per RPC).
 pub const LAST_USED_RESOLUTION_SECS: i64 = 60;
 
+/// Storage of API-token tracking records (the JWT itself is not stored).
 #[async_trait]
 pub trait ApiTokenRepository: Send + Sync + 'static {
     /// Record a newly created API token's metadata and return the stored record.
@@ -70,16 +71,21 @@ pub trait ApiTokenRepository: Send + Sync + 'static {
     ) -> Result<(Vec<ApiToken>, i32), ApiTokenRepositoryError>;
 }
 
+/// Failure of an [`ApiTokenRepository`] call.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiTokenRepositoryError {
+    /// The database failed.
     #[error("Database error: {0}")]
     Database(String),
+    /// No token with that id in the caller's tenant.
     #[error("Not found: {0}")]
     NotFound(String),
+    /// The caller is neither the token's owner nor an admin of its tenant.
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 }
 
+/// SQLite-backed [`ApiTokenRepository`].
 pub struct SqlApiTokenRepository {
     pool: SqlitePool,
     clock: Arc<dyn Clock>,
@@ -231,13 +237,12 @@ impl ApiTokenRepository for SqlApiTokenRepository {
         ctx: &RequestContext,
         token_id: &str,
     ) -> Result<(), ApiTokenRepositoryError> {
-        let row = sqlx::query(
-            "SELECT user_id, tenant_id, revoked_at FROM api_tokens WHERE token_id = ?",
-        )
-        .bind(token_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ApiTokenRepositoryError::Database(e.to_string()))?;
+        let row =
+            sqlx::query("SELECT user_id, tenant_id, revoked_at FROM api_tokens WHERE token_id = ?")
+                .bind(token_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| ApiTokenRepositoryError::Database(e.to_string()))?;
 
         // A token of another tenant is reported as absent so its id cannot be probed.
         let row = row
@@ -392,7 +397,10 @@ mod tests {
     async fn prefix_is_read_back_by_create_and_list() {
         let repo = SqlApiTokenRepository::new(setup().await);
 
-        let created = repo.create(&new_token("01ARZ3NDEKTSV4RRFFQ69G5FAV", "p", &[])).await.unwrap();
+        let created = repo
+            .create(&new_token("01ARZ3NDEKTSV4RRFFQ69G5FAV", "p", &[]))
+            .await
+            .unwrap();
         let (listed, _) = repo.list_for_user("u1", 0, 10).await.unwrap();
 
         assert_eq!(created.prefix, "01ARZ3ND");
@@ -423,11 +431,19 @@ mod tests {
 
         clock.advance(Duration::from_secs(59));
         repo.record_use("tok").await.unwrap();
-        assert_eq!(last_used_secs(&repo).await, Some(first), "within 60 s: unchanged");
+        assert_eq!(
+            last_used_secs(&repo).await,
+            Some(first),
+            "within 60 s: unchanged"
+        );
 
         clock.advance(Duration::from_secs(2));
         repo.record_use("tok").await.unwrap();
-        assert_eq!(last_used_secs(&repo).await, Some(first + 61), "after 60 s: moved");
+        assert_eq!(
+            last_used_secs(&repo).await,
+            Some(first + 61),
+            "after 60 s: moved"
+        );
     }
 
     #[tokio::test]
@@ -444,11 +460,15 @@ mod tests {
     async fn corrupt_stored_namespaces_read_as_none() {
         let pool = setup().await;
         let repo = SqlApiTokenRepository::new(pool.clone());
-        repo.create(&new_token("tok-corrupt", "t", &["a"])).await.unwrap();
-        sqlx::query("UPDATE api_tokens SET namespaces_json = 'not json' WHERE token_id = 'tok-corrupt'")
-            .execute(&pool)
+        repo.create(&new_token("tok-corrupt", "t", &["a"]))
             .await
             .unwrap();
+        sqlx::query(
+            "UPDATE api_tokens SET namespaces_json = 'not json' WHERE token_id = 'tok-corrupt'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let (listed, _) = repo.list_for_user("u1", 0, 10).await.unwrap();
 

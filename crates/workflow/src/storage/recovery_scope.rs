@@ -24,12 +24,10 @@ use plexspaces_actor::{RequestContext, RequestContextExt};
 /// Proof that the caller runs in the node's system scope and may scan the executions of every
 /// tenant, which recovery after a node death has to do.
 ///
-/// # Purpose
 /// The one storage call that is not tenant-scoped, `list_stale_executions`, takes this value
 /// instead of inspecting a `RequestContext` itself, so a cross-tenant scan is visible at the
 /// call site and cannot happen by passing an ordinary request context.
 ///
-/// # Architecture Context
 /// A documented call-site proof, derived from [`RequestContext::system_admin`]: the value has
 /// no public fields and one named constructor. It is not positive proof inserted by the
 /// authentication layer, as `AuthenticatedNodeCall` is.

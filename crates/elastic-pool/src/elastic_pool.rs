@@ -16,9 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ElasticPool - Auto-scaling actor pool
-//!
-//! Core implementation of dynamic actor pool with automatic scaling based on load.
+//! The pool itself: worker bookkeeping, checkout queue and the auto-scaler loop.
 //!
 //! ## Ownership
 //! [`ElasticPool`] is a cheap, clonable handle. All clones share one `PoolOwner`; the
@@ -164,7 +162,7 @@ impl Drop for PoolOwner {
     }
 }
 
-/// ElasticPool - Auto-scaling actor pool
+/// Auto-scaling pool of worker actors.
 ///
 /// Cloning is cheap and yields another handle to the same pool. The auto-scaler stops when
 /// the last handle is dropped or [`ElasticPool::delete`] is called.
@@ -174,33 +172,10 @@ pub struct ElasticPool {
 }
 
 impl ElasticPool {
-    /// Create a new elastic pool with given configuration
+    /// Creates a pool and spawns `initial_size` workers.
     ///
-    /// ## Arguments
-    /// * `config` - Pool configuration (min/max size, scaling policy, etc.)
-    ///
-    /// ## Returns
-    /// A new `ElasticPool` instance ready for use
-    ///
-    /// ## Errors
-    /// - [`PoolServiceError::InvalidConfig`]: If sizes are inconsistent or a duration is negative
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_elastic_pool::*;
-    /// # use plexspaces_proto::pool::v1::{PoolConfig, ScalingPolicy};
-    /// # async fn example(host: WorkerHost) -> Result<(), PoolServiceError> {
-    /// let config = PoolConfig {
-    ///     name: "test-pool".to_string(),
-    ///     min_size: 2,
-    ///     max_size: 10,
-    ///     initial_size: 5,
-    ///     ..Default::default()
-    /// };
-    /// let pool = ElasticPool::new(config, host).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Errors with [`PoolServiceError::InvalidConfig`] if sizes are inconsistent or a duration
+    /// is negative.
     pub async fn new(mut config: PoolConfig, host: WorkerHost) -> Result<Self, PoolServiceError> {
         // 0 is the proto default, not a threshold: a pool that scaled up at any load above 0
         // and never scaled down would follow from taking it literally.
@@ -225,7 +200,11 @@ impl ElasticPool {
             Some(d) => convert_duration("scaling_check_interval", d)?.max(MIN_SCALING_INTERVAL),
             None => DEFAULT_SCALING_INTERVAL,
         };
-        let cooldown = match config.scaling_policy.as_ref().and_then(|p| p.cooldown.as_ref()) {
+        let cooldown = match config
+            .scaling_policy
+            .as_ref()
+            .and_then(|p| p.cooldown.as_ref())
+        {
             Some(d) => convert_duration("scaling_policy.cooldown", d)?,
             None => DEFAULT_COOLDOWN,
         };
@@ -275,51 +254,18 @@ impl ElasticPool {
         }
     }
 
-    /// Checkout a worker from pool
+    /// Takes a worker, queueing FIFO for up to `timeout` when all are busy.
     ///
-    /// ## Arguments
-    /// * `timeout` - Maximum time to wait for available worker
-    ///
-    /// ## Returns
-    /// `ActorHandle` for the checked-out worker
-    ///
-    /// ## Errors
-    /// - [`PoolServiceError::CheckoutTimeout`]: If no worker available within timeout
-    /// - [`PoolServiceError::PoolDraining`]: If pool is draining
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_elastic_pool::*;
-    /// # async fn example(pool: &ElasticPool) -> Result<(), PoolServiceError> {
-    /// let handle = pool.checkout(std::time::Duration::from_secs(5)).await?;
-    /// // Use worker...
-    /// pool.checkin(handle, true).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Errors: [`PoolServiceError::CheckoutTimeout`] when none frees up in time,
+    /// [`PoolServiceError::PoolDraining`] once the pool is draining.
     pub async fn checkout(&self, timeout: Duration) -> Result<ActorHandle, PoolServiceError> {
         self.inner.shared.checkout(timeout).await
     }
 
-    /// Checkin an actor to pool
+    /// Returns a worker; `healthy = false` stops and replaces it.
     ///
-    /// ## Arguments
-    /// * `handle` - Handle returned from checkout()
-    ///
-    /// ## Errors
-    /// - [`PoolServiceError::InvalidCheckout`]: The handle's checkout is not an open one of this
-    ///   pool (unknown, already returned, or another worker's)
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_elastic_pool::*;
-    /// # async fn example(pool: &ElasticPool) -> Result<(), PoolServiceError> {
-    /// let handle = pool.checkout(std::time::Duration::from_secs(5)).await?;
-    /// // Use worker...
-    /// pool.checkin(handle, true).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Errors with [`PoolServiceError::InvalidCheckout`] when the handle's checkout is not an
+    /// open one of this pool (unknown, already returned, or another worker's).
     pub async fn checkin(
         &self,
         handle: ActorHandle,
@@ -406,8 +352,10 @@ impl ElasticPool {
             // The refusal and the draining flag are one step under the workers lock: a checkout
             // cannot start between them, and a refused delete leaves the pool untouched.
             let workers = shared.workers.write().await;
-            let checked_out =
-                workers.values().filter(|worker| worker.state == WorkerState::Busy).count();
+            let checked_out = workers
+                .values()
+                .filter(|worker| worker.state == WorkerState::Busy)
+                .count();
             if checked_out > 0 && !force {
                 return Err(PoolServiceError::PoolBusy(format!(
                     "pool {} has {checked_out} workers checked out; drain it first or delete \
@@ -428,7 +376,13 @@ impl ElasticPool {
         *shared.scaling_state.write().await = ScalingState::ScalingStatePaused;
         let count = shared.workers.read().await.len();
         shared.remove_workers(count).await;
-        let busy: Vec<String> = shared.workers.write().await.drain().map(|(id, _)| id).collect();
+        let busy: Vec<String> = shared
+            .workers
+            .write()
+            .await
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
         for worker_id in &busy {
             shared.stop_worker(worker_id).await;
         }
@@ -500,7 +454,10 @@ impl Shared {
         }
         let taken = {
             let mut available = self.available_workers.lock().await;
-            available.iter().position(|id| id == worker_id).and_then(|at| available.remove(at))
+            available
+                .iter()
+                .position(|id| id == worker_id)
+                .and_then(|at| available.remove(at))
         };
         drop(queue);
         if let Some(worker_id) = taken {
@@ -545,7 +502,10 @@ impl Shared {
     async fn stop_worker(&self, worker_id: &str) {
         let stopped = match ActorId::from_canonical(worker_id) {
             Ok(actor_id) => {
-                self.host.factory.stop_actor(&self.host.scope_ctx(), &actor_id).await
+                self.host
+                    .factory
+                    .stop_actor(&self.host.scope_ctx(), &actor_id)
+                    .await
             }
             Err(error) => Err(error.to_string().into()),
         };
@@ -581,7 +541,9 @@ impl Shared {
         if self.draining.load(Ordering::SeqCst) {
             return Err(PoolServiceError::PoolDraining);
         }
-        let timeout = self.max_checkout_wait.map_or(timeout, |max| timeout.min(max));
+        let timeout = self
+            .max_checkout_wait
+            .map_or(timeout, |max| timeout.min(max));
 
         // Hold the queue lock while looking at `available_workers` so a concurrent release
         // cannot slip a worker in between "none available" and "enqueued".
@@ -940,7 +902,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_create_pool() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let metrics = pool.get_metrics().await.unwrap();
         assert_eq!(metrics.total_actors, 5);
         assert_eq!(metrics.available_actors, 5);
@@ -948,7 +912,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_checkout_checkin() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let handle = pool.checkout(Duration::from_secs(1)).await.unwrap();
         assert!(!handle.actor_id.is_empty());
 
@@ -964,12 +930,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_double_checkin_rejected() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let handle = pool.checkout(Duration::from_secs(1)).await.unwrap();
         pool.checkin(handle.clone(), true).await.unwrap();
         let id = handle.actor_id.clone();
         let err = pool.checkin(handle, true).await.unwrap_err();
-        assert!(matches!(&err, PoolServiceError::InvalidCheckout(m) if m.contains(&id)), "{err:?}");
+        assert!(
+            matches!(&err, PoolServiceError::InvalidCheckout(m) if m.contains(&id)),
+            "{err:?}"
+        );
         assert_eq!(pool.get_metrics().await.unwrap().available_actors, 5);
     }
 
@@ -1013,7 +984,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_scale_to_and_by_respect_limits() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         pool.scale_to(8).await.unwrap();
         assert_eq!(size(&pool).await, 8);
         pool.scale_to(3).await.unwrap();
@@ -1026,11 +999,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn scale_to_never_goes_beyond_the_configured_size() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         pool.scale_to(1000).await.unwrap();
-        assert_eq!(size(&pool).await, 10, "max_size bounds every way of growing the pool");
+        assert_eq!(
+            size(&pool).await,
+            10,
+            "max_size bounds every way of growing the pool"
+        );
         pool.scale_to(0).await.unwrap();
-        assert_eq!(size(&pool).await, 2, "and min_size every way of shrinking it");
+        assert_eq!(
+            size(&pool).await,
+            2,
+            "and min_size every way of shrinking it"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1040,13 +1023,19 @@ mod tests {
         config.scale_down_threshold = 0.0;
         let pool = ElasticPool::new(config, test_host()).await.unwrap();
         let config = &pool.inner.shared.config;
-        assert_eq!((config.scaling_threshold, config.scale_down_threshold), (0.8, 0.3));
+        assert_eq!(
+            (config.scaling_threshold, config.scale_down_threshold),
+            (0.8, 0.3)
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_checkout_waits_at_most_the_pools_checkout_timeout() {
         let mut config = manual_config();
-        config.checkout_timeout = Some(ProtoDuration { seconds: 0, nanos: 100_000_000 });
+        config.checkout_timeout = Some(ProtoDuration {
+            seconds: 0,
+            nanos: 100_000_000,
+        });
         let pool = ElasticPool::new(config, test_host()).await.unwrap();
         for _ in 0..5 {
             pool.checkout(Duration::from_secs(1)).await.unwrap();
@@ -1062,20 +1051,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timed_out_waiters_do_not_pile_up_in_a_saturated_pool() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         for _ in 0..5 {
             pool.checkout(Duration::from_secs(1)).await.unwrap();
         }
         for _ in 0..200 {
             let err = pool.checkout(Duration::from_millis(1)).await.unwrap_err();
-            assert!(matches!(err, PoolServiceError::CheckoutTimeout(_)), "{err:?}");
+            assert!(
+                matches!(err, PoolServiceError::CheckoutTimeout(_)),
+                "{err:?}"
+            );
         }
         assert!(pool.inner.shared.checkout_queue.lock().await.len() <= 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_worker_added_for_a_waiting_checkout_serves_it() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         for _ in 0..5 {
             pool.checkout(Duration::from_secs(1)).await.unwrap();
         }
@@ -1108,7 +1104,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_pause_resume_scaling() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         pool.pause_scaling().await.unwrap();
         let state = pool.get_metrics().await.unwrap().scaling_state;
         assert_eq!(state, ScalingState::ScalingStatePaused as i32);
@@ -1257,7 +1255,9 @@ mod tests {
         };
         let config = config_with(negative.clone(), Strategy::StrategyIncremental, 5);
         let err = ElasticPool::new(config, test_host()).await.err().unwrap();
-        assert!(matches!(err, PoolServiceError::InvalidConfig(m) if m.contains("scaling_check_interval")));
+        assert!(
+            matches!(err, PoolServiceError::InvalidConfig(m) if m.contains("scaling_check_interval"))
+        );
 
         let mut config = manual_config();
         config.scaling_policy.as_mut().unwrap().cooldown = Some(negative);
@@ -1303,7 +1303,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_dropping_last_handle_stops_scaler() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let weak = Arc::downgrade(shared(&pool));
         let clone = pool.clone();
         drop(pool);
@@ -1312,7 +1314,10 @@ mod tests {
 
         // Yield so the aborted scaler task is dropped by the runtime.
         tokio::task::yield_now().await;
-        assert!(weak.upgrade().is_none(), "scaler must release the pool state");
+        assert!(
+            weak.upgrade().is_none(),
+            "scaler must release the pool state"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1323,12 +1328,22 @@ mod tests {
 
         let err = pool.delete(false).await.unwrap_err();
         assert!(matches!(err, PoolServiceError::PoolBusy(_)), "{err:?}");
-        assert!(factory.stopped.lock().unwrap().is_empty(), "nothing was stopped");
-        assert!(pool.inner.scaler.lock().await.is_some(), "the scaler still runs");
+        assert!(
+            factory.stopped.lock().unwrap().is_empty(),
+            "nothing was stopped"
+        );
+        assert!(
+            pool.inner.scaler.lock().await.is_some(),
+            "the scaler still runs"
+        );
 
         pool.checkin(held, true).await.unwrap();
         pool.delete(false).await.unwrap();
-        assert_eq!(factory.stopped.lock().unwrap().len(), 5, "every worker actor is stopped");
+        assert_eq!(
+            factory.stopped.lock().unwrap().len(),
+            5,
+            "every worker actor is stopped"
+        );
         assert_eq!(size(&pool).await, 0);
         assert!(pool.inner.scaler.lock().await.is_none());
         assert!(matches!(
@@ -1348,23 +1363,34 @@ mod tests {
         assert_eq!(factory.stopped.lock().unwrap().len(), 5);
         assert!(factory.stopped.lock().unwrap().contains(&held.actor_id));
         let err = pool.checkin(held, true).await.unwrap_err();
-        assert!(matches!(err, PoolServiceError::InvalidCheckout(_)), "{err:?}");
+        assert!(
+            matches!(err, PoolServiceError::InvalidCheckout(_)),
+            "{err:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_checkin_must_name_its_own_checkout() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let first = pool.checkout(Duration::from_secs(1)).await.unwrap();
         let second = pool.checkout(Duration::from_secs(1)).await.unwrap();
 
         let mut forged = first.clone();
         forged.checkout_id = second.checkout_id.clone();
         let err = pool.checkin(forged, true).await.unwrap_err();
-        assert!(matches!(err, PoolServiceError::InvalidCheckout(_)), "{err:?}");
+        assert!(
+            matches!(err, PoolServiceError::InvalidCheckout(_)),
+            "{err:?}"
+        );
         let mut unknown = first.clone();
         unknown.actor_id = "nobody".to_string();
         let err = pool.checkin(unknown, true).await.unwrap_err();
-        assert!(matches!(err, PoolServiceError::InvalidCheckout(_)), "{err:?}");
+        assert!(
+            matches!(err, PoolServiceError::InvalidCheckout(_)),
+            "{err:?}"
+        );
 
         // The real handles still work: nothing was released by the refused calls.
         pool.checkin(first, true).await.unwrap();
@@ -1379,7 +1405,10 @@ mod tests {
 
         pool.checkin(held.clone(), false).await.unwrap();
 
-        assert_eq!(*factory.stopped.lock().unwrap(), vec![held.actor_id.clone()]);
+        assert_eq!(
+            *factory.stopped.lock().unwrap(),
+            vec![held.actor_id.clone()]
+        );
         assert_eq!(size(&pool).await, 5, "a replacement was spawned");
         let metrics = pool.get_metrics().await.unwrap();
         assert_eq!((metrics.busy_actors, metrics.available_actors), (0, 5));
@@ -1390,7 +1419,8 @@ mod tests {
         let (host, factory) = test_host_with_factory();
         factory.fail_spawn.store(true, Ordering::SeqCst);
         let err = ElasticPool::new(manual_config(), host).await.err().unwrap();
-        let refused = matches!(&err, PoolServiceError::ActorError(m) if m.contains("spawn refused"));
+        let refused =
+            matches!(&err, PoolServiceError::ActorError(m) if m.contains("spawn refused"));
         assert!(refused, "{err:?}");
         assert_eq!(factory.next.load(Ordering::SeqCst), 0);
 
@@ -1401,12 +1431,18 @@ mod tests {
             namespace: "ns1".to_string(),
         };
         let _pool = ElasticPool::new(manual_config(), host).await.unwrap();
-        assert_eq!(factory.next.load(Ordering::SeqCst), 5, "one actor per worker");
+        assert_eq!(
+            factory.next.load(Ordering::SeqCst),
+            5,
+            "one actor per worker"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_drain_waits_for_checkin() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let held = pool.checkout(Duration::from_secs(1)).await.unwrap();
 
         let drain_pool = pool.clone();
@@ -1422,7 +1458,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_drain_times_out_with_busy_workers() {
-        let pool = ElasticPool::new(manual_config(), test_host()).await.unwrap();
+        let pool = ElasticPool::new(manual_config(), test_host())
+            .await
+            .unwrap();
         let _held = pool.checkout(Duration::from_secs(1)).await.unwrap();
         let err = pool.drain(Duration::from_secs(5)).await.unwrap_err();
         assert!(matches!(err, PoolServiceError::CheckoutTimeout(_)));

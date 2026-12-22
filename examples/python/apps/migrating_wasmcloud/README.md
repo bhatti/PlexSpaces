@@ -19,7 +19,7 @@ Demonstrates **wasmCloud's capability-based security model** for distributed ses
 │  SessionStore Actor              │
 │  ┌───────────────────────────┐ │
 │  │ Session CRUD               │ │ ← KeyValue capability
-│  │   - create()               │ │   (host.kv_get/put/delete)
+│  │   - create()               │ │   (host.kv.get/put/delete)
 │  │   - get()                  │ │
 │  │   - refresh()              │ │
 │  │   - delete()               │ │
@@ -62,7 +62,7 @@ cd examples/python/apps/migrating_wasmcloud
 | `state()` | Persistent state (stats, config, timer ID) |
 | `@handler()` | Routes `create`, `get`, `refresh`, `delete`, `cleanup_expired`, `stats` |
 | `@init_handler` | Initialize from framework config (child_spec args) |
-| `host.kv_get()` / `host.kv_put()` / `host.kv_delete()` / `host.kv_list()` | **KeyValue capability** (wasmCloud-style) |
+| `host.kv.get()` / `host.kv.put()` / `host.kv.delete()` / `host.kv.list()` | **KeyValue capability** (wasmCloud-style) |
 | `KeyValue` helper class | Convenient KV operations with auto JSON encoding/decoding |
 | `host.ask()` | **Inter-actor communication** (simulates HTTP capability) |
 | `host.send_after()` | **Timer capability** (periodic cleanup) |
@@ -85,10 +85,10 @@ session_data = {
     "ttl_sec": ttl,
     "metadata": {}
 }
-host.kv_put(session_key, json.dumps(session_data))
+host.kv.put(session_key, json.dumps(session_data))
 
 # Retrieve session
-session_json = host.kv_get(session_key)
+session_json = host.kv.get(session_key)
 session_data = json.loads(session_json)
 ```
 
@@ -139,7 +139,7 @@ valid = response.get("valid", False)
 | Feature | wasmCloud | PlexSpaces |
 |---------|-----------|------------|
 | **Capability Model** | Explicit capability providers (HTTP, KeyValue, Timer) | Host functions (host.kv_*, host.send_after, host.ask) |
-| **KeyValue** | KeyValue capability provider | `host.kv_get()` / `host.kv_put()` / `host.kv_delete()` |
+| **KeyValue** | KeyValue capability provider | `host.kv.get()` / `host.kv.put()` / `host.kv.delete()` |
 | **HTTP Client** | HTTP capability provider | `host.ask()` to other actors (simulates HTTP) |
 | **Timers** | Timer capability provider | `host.send_after()` for periodic tasks |
 | **Security** | Capability-based (explicit grants) | Capability-based (host functions) |

@@ -16,28 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Elastic Actor Pool API
+// Elastic pool API: auto-scaling pools of worker actors with checkout/checkin, like a connection pool.
 //
-// ## Purpose
-// Provides auto-scaling actor pools for microservices, inspired by Erlang poolboy
-// and database connection pools. Combines actors with dynamic scaling based on load.
-//
-// ## Architecture Context
-// ElasticPool is built on PlexSpaces Supervisor + Channel:
-// - **Supervisor**: Manages actor pools with restart policies
-// - **Channel**: Work queue for distributing requests
-// - **Auto-scaler**: Monitors load and adjusts pool size
-//
-// ## Use Cases
-// - **Database Connection Pools**: Manage expensive DB connections
-// - **HTTP Client Pools**: Reuse HTTP/2 connections with connection pooling
-// - **gRPC Client Pools**: Maintain open gRPC channels
-// - **Actor Pools**: Any resource that benefits from pooling and reuse
-//
-// ## Design Decisions
-// - **Why Erlang/OTP supervisor-based**: Proven fault-tolerance patterns
-// - **Why elastic**: Adapt to varying load without manual intervention
-// - **Why metrics-driven**: Auto-scaling decisions based on observable data
+// The pool grows when load is above scaling_threshold and shrinks when below scale_down_threshold,
+// within min_size..max_size. Load is a 0.0..1.0 ratio. See crates/elastic-pool/README.md.
 
 syntax = "proto3";
 
@@ -469,4 +451,3 @@ message StreamMetricsRequest {
   // ends with the pool.
   google.protobuf.Duration interval = 3;
 }
-

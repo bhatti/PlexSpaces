@@ -212,7 +212,8 @@ impl ActorRegistry {
         let registry = Arc::clone(self);
         let (exit_tx, exit_rx) = oneshot::channel();
         let watcher = async move {
-            let result = join_handle.await;            let requested = slot.stop_reason.get().cloned();
+            let result = join_handle.await;
+            let requested = slot.stop_reason.get().cloned();
             let stored = exit_reason.read().await.clone();
             let outcome = classify_termination(scope.tenant_id(), &actor_id, result, stored);
             let reason = requested.clone().unwrap_or(outcome.exit_reason);
@@ -227,7 +228,8 @@ impl ActorRegistry {
             }
             // Boxed: teardown runs once, but inline it would size the watcher future that every
             // live actor holds until it dies.
-            Box::pin(registry.teardown_actor(&scope, &actor_id, instance.as_ref(), reason.clone())).await;
+            Box::pin(registry.teardown_actor(&scope, &actor_id, instance.as_ref(), reason.clone()))
+                .await;
             registry.disarm_watcher(&key, &slot);
             // The requester of a stop announces its own lifecycle events.
             if requested.is_none() {
@@ -305,20 +307,30 @@ impl ActorRegistry {
             .get(&key)
             .cloned();
         if let Some(slot) = slot {
-            let _ = tokio::time::timeout(MAX_GRACEFUL_STOP, StopTicket(slot).teardown_finished()).await;
+            let _ =
+                tokio::time::timeout(MAX_GRACEFUL_STOP, StopTicket(slot).teardown_finished()).await;
         }
     }
 
     /// The sender currently registered under `key`.
-    async fn registered_sender(&self, key: &ScopedActorKey) -> Option<Arc<dyn crate::MessageSender>> {
+    async fn registered_sender(
+        &self,
+        key: &ScopedActorKey,
+    ) -> Option<Arc<dyn crate::MessageSender>> {
         self.actors.read().await.get(key).cloned()
     }
 
     /// Removes the watcher entry of `key` if it is still the one that owns `slot`, and wakes
     /// whoever waits for the teardown.
     fn disarm_watcher(&self, key: &ScopedActorKey, slot: &Arc<WatchSlot>) {
-        let mut watchers = self.watchers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if watchers.get(key).is_some_and(|armed| Arc::ptr_eq(armed, slot)) {
+        let mut watchers = self
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if watchers
+            .get(key)
+            .is_some_and(|armed| Arc::ptr_eq(armed, slot))
+        {
             watchers.remove(key);
         }
         drop(watchers);
@@ -328,6 +340,9 @@ impl ActorRegistry {
     /// Number of armed watchers (live actors the registry watches).
     #[cfg(test)]
     pub(crate) fn armed_watchers(&self) -> usize {
-        self.watchers.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
+        self.watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 }

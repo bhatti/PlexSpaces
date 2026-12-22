@@ -2,6 +2,8 @@
 
 E-commerce order fulfillment workflow using **Workflow behavior** (run / signal / query) with virtual actor and durability. Same use case as the TypeScript and Python variants.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Purpose
 
 - **WorkflowActor**: `Run(payload)`, `Signal(name, data)`, `Query(name, params)` for saga execution, cancel signal, and status query.
@@ -38,3 +40,7 @@ cd examples/go/apps/migrating_temporal
 ## References
 
 - [Temporal TypeScript SDK](https://docs.temporal.io/dev-guide/typescript)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md) · [Durability and workflows](../../../../docs/durability.md)

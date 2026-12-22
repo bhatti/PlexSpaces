@@ -35,7 +35,9 @@ use tokio::time::{Duration, Instant};
 use super::checks::{dependency_health, overall_status};
 use super::evaluation::{evaluation_interval, next_delay};
 use super::{InFlightGuard, PlexSpacesHealthReporter};
-use crate::health_checker::{HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker};
+use crate::health_checker::{
+    HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
+};
 use crate::test_metrics::{counter_sum, counter_totals};
 
 #[tokio::test]
@@ -442,10 +444,14 @@ async fn publishes_and_read_through_refreshes_count_nothing() {
         ..Default::default()
     });
     let dependency = TestChecker::new("db", true, Behavior::Healthy);
-    reporter.register_readiness_checker(dependency.clone()).await;
+    reporter
+        .register_readiness_checker(dependency.clone())
+        .await;
 
     reporter.mark_startup_complete(None).await;
-    reporter.set_service_status("svc", ServingStatus::ServingStatusNotServing).await;
+    reporter
+        .set_service_status("svc", ServingStatus::ServingStatusNotServing)
+        .await;
     let requests = begin_requests(&reporter, 11);
     assert!(!reporter.is_ready().await);
     drop(requests);
@@ -571,7 +577,9 @@ async fn concurrent_probes_share_one_run_of_the_checkers() {
     let (reporter, _service) = PlexSpacesHealthReporter::new();
     let reporter = Arc::new(reporter);
     let dependency = TestChecker::new("db", true, Behavior::Healthy);
-    reporter.register_readiness_checker(dependency.clone()).await;
+    reporter
+        .register_readiness_checker(dependency.clone())
+        .await;
 
     let probes: Vec<_> = (0..8)
         .map(|_| {
@@ -590,7 +598,9 @@ async fn concurrent_probes_share_one_run_of_the_checkers() {
 async fn probes_reuse_a_fresh_cache_and_refresh_it_at_twice_the_interval() {
     let (reporter, _service) = PlexSpacesHealthReporter::with_config(config_with_interval(5));
     let dependency = TestChecker::new("db", true, Behavior::Healthy);
-    reporter.register_readiness_checker(dependency.clone()).await;
+    reporter
+        .register_readiness_checker(dependency.clone())
+        .await;
 
     reporter.check_readiness().await;
     assert_eq!(dependency.calls(), 1, "an empty cache evaluates on demand");
@@ -602,7 +612,11 @@ async fn probes_reuse_a_fresh_cache_and_refresh_it_at_twice_the_interval() {
 
     tokio::time::advance(Duration::from_millis(9_999)).await;
     reporter.check_readiness().await;
-    assert_eq!(dependency.calls(), 1, "just under twice the interval is still fresh");
+    assert_eq!(
+        dependency.calls(),
+        1,
+        "just under twice the interval is still fresh"
+    );
 
     tokio::time::advance(Duration::from_millis(1)).await;
     reporter.check_readiness().await;
@@ -658,14 +672,24 @@ async fn a_non_critical_failure_stays_serving_and_degraded() {
     );
 
     let detailed = reporter.get_detailed_health(true).await;
-    assert_eq!(detailed.overall_status, HealthStatus::HealthStatusDegraded as i32);
+    assert_eq!(
+        detailed.overall_status,
+        HealthStatus::HealthStatusDegraded as i32
+    );
     assert_eq!(detailed.dependency_checks.len(), 2);
-    assert!(detailed.dependency_checks.iter().all(|c| c.checked_at.is_some()));
+    assert!(detailed
+        .dependency_checks
+        .iter()
+        .all(|c| c.checked_at.is_some()));
     let critical_only = reporter.get_detailed_health(false).await;
     assert_eq!(critical_only.dependency_checks.len(), 1);
     assert_eq!(critical_only.dependency_checks[0].name, "db");
 
-    assert_eq!((critical.calls(), optional.calls()), (1, 1), "all served from one run");
+    assert_eq!(
+        (critical.calls(), optional.calls()),
+        (1, 1),
+        "all served from one run"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -705,7 +729,10 @@ async fn a_panicking_checker_is_contained_and_the_next_run_recovers() {
             "Critical dependency 'flaky' unhealthy: dependency evaluation failed".to_string()
         )
     );
-    assert_eq!(status.borrow().overall, ServingStatus::ServingStatusNotServing);
+    assert_eq!(
+        status.borrow().overall,
+        ServingStatus::ServingStatusNotServing
+    );
 
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(reporter.check_readiness().await, (true, String::new()));
@@ -739,7 +766,10 @@ async fn registering_a_checker_drops_the_cache_and_hides_serving_until_it_is_see
 async fn lifecycle_events_move_the_subscription_without_an_evaluator() {
     let (reporter, _service) = PlexSpacesHealthReporter::new();
     let mut status = reporter.subscribe();
-    assert_eq!(status.borrow().overall, ServingStatus::ServingStatusNotServing);
+    assert_eq!(
+        status.borrow().overall,
+        ServingStatus::ServingStatusNotServing
+    );
     assert!(!status.has_changed().unwrap());
 
     reporter.mark_startup_complete(None).await;
@@ -782,7 +812,10 @@ async fn crossing_the_queue_depth_threshold_reaches_watchers_at_the_next_publish
     assert!(!status.has_changed().unwrap(), "below the threshold");
 
     requests.extend(begin_requests(&reporter, 10));
-    assert!(!status.has_changed().unwrap(), "counting a request publishes nothing");
+    assert!(
+        !status.has_changed().unwrap(),
+        "counting a request publishes nothing"
+    );
     reporter.publish().await;
     assert!(status.has_changed().unwrap());
     assert_eq!(
@@ -822,7 +855,10 @@ async fn setting_a_service_status_publishes_that_entry_once() {
     reporter
         .set_service_status("svc.A", ServingStatus::ServingStatusNotServing)
         .await;
-    assert!(!status.has_changed().unwrap(), "the same status again changes nothing");
+    assert!(
+        !status.has_changed().unwrap(),
+        "the same status again changes nothing"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -848,10 +884,18 @@ fn the_evaluation_interval_defaults_and_is_clamped() {
         monitoring_interval: Some(prost_types::Duration { seconds, nanos }),
         ..Default::default()
     };
-    assert_eq!(interval(HealthProbeConfig::default()), Duration::from_secs(5), "unset");
+    assert_eq!(
+        interval(HealthProbeConfig::default()),
+        Duration::from_secs(5),
+        "unset"
+    );
     assert_eq!(interval(with(0, 0)), Duration::from_secs(5), "zero");
     assert_eq!(interval(with(-3, 0)), Duration::from_secs(5), "negative");
-    assert_eq!(interval(with(0, 100_000_000)), Duration::from_secs(1), "100 ms");
+    assert_eq!(
+        interval(with(0, 100_000_000)),
+        Duration::from_secs(1),
+        "100 ms"
+    );
     assert_eq!(interval(with(7, 0)), Duration::from_secs(7));
     assert_eq!(interval(with(3600, 0)), Duration::from_secs(60), "one hour");
 }
@@ -877,7 +921,9 @@ async fn the_evaluator_runs_at_once_and_then_at_the_jittered_interval() {
     let (reporter, _service) = PlexSpacesHealthReporter::with_config(config_with_interval(5));
     let reporter = Arc::new(reporter);
     let dependency = TestChecker::new("db", true, Behavior::Healthy);
-    reporter.register_readiness_checker(dependency.clone()).await;
+    reporter
+        .register_readiness_checker(dependency.clone())
+        .await;
     let started = Instant::now();
     let evaluator = {
         let reporter = Arc::clone(&reporter);
@@ -885,7 +931,11 @@ async fn the_evaluator_runs_at_once_and_then_at_the_jittered_interval() {
     };
 
     dependency.next_call().await;
-    assert_eq!(started.elapsed(), Duration::ZERO, "the first run is immediate");
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "the first run is immediate"
+    );
     let mut previous = started.elapsed();
     for _ in 0..20 {
         dependency.next_call().await;
@@ -919,7 +969,11 @@ async fn registering_a_checker_does_not_wake_the_evaluator() {
     reporter.register_readiness_checker(second.clone()).await;
     // The next run is at least 54 s away (60 s -10%): nothing runs the new checker before.
     tokio::time::advance(Duration::from_secs(30)).await;
-    assert_eq!(second.calls(), 0, "registration must not trigger an evaluation");
+    assert_eq!(
+        second.calls(),
+        0,
+        "registration must not trigger an evaluation"
+    );
 
     tokio::time::advance(Duration::from_secs(31)).await;
     second.next_call().await;
@@ -943,7 +997,11 @@ async fn registering_a_checker_does_not_wait_for_a_hung_refresh() {
     let late = TestChecker::new("late", true, Behavior::Healthy);
     reporter.register_readiness_checker(late.clone()).await;
 
-    assert_eq!(before.elapsed(), Duration::ZERO, "registration waited for the hung checker");
+    assert_eq!(
+        before.elapsed(),
+        Duration::ZERO,
+        "registration waited for the hung checker"
+    );
     probe.abort();
 }
 
@@ -956,7 +1014,9 @@ async fn a_cancelled_probe_still_fills_the_cache_and_publishes() {
     let gate = Arc::new(Semaphore::new(1));
     let healthy = Arc::new(AtomicBool::new(true));
     let dependency = TestChecker::new("db", true, Behavior::Gated(gate.clone(), healthy.clone()));
-    reporter.register_readiness_checker(dependency.clone()).await;
+    reporter
+        .register_readiness_checker(dependency.clone())
+        .await;
     reporter.mark_startup_complete(None).await;
     let mut status = reporter.subscribe();
     status.mark_unchanged();
@@ -979,8 +1039,15 @@ async fn a_cancelled_probe_still_fills_the_cache_and_publishes() {
         .await
         .expect("the run was discarded: nothing was published")
         .unwrap();
-    assert_eq!(status.borrow().overall, ServingStatus::ServingStatusNotServing);
-    assert_eq!(dependency.calls(), 2, "one run for the cancelled probe, not a second one");
+    assert_eq!(
+        status.borrow().overall,
+        ServingStatus::ServingStatusNotServing
+    );
+    assert_eq!(
+        dependency.calls(),
+        2,
+        "one run for the cancelled probe, not a second one"
+    );
     assert!(!reporter.check_readiness().await.0);
     assert_eq!(dependency.calls(), 2, "the cancelled run filled the cache");
 }
@@ -1088,7 +1155,9 @@ async fn a_refresh_finishing_after_shutdown_publishes_not_serving() {
         true,
         Behavior::Gated(gate.clone(), Arc::new(AtomicBool::new(true))),
     );
-    reporter.register_readiness_checker(dependency.clone()).await;
+    reporter
+        .register_readiness_checker(dependency.clone())
+        .await;
     reporter.mark_startup_complete(None).await;
 
     tokio::time::advance(Duration::from_secs(10)).await;
@@ -1128,7 +1197,11 @@ async fn shutdown_runs_the_hook_once_however_often_it_is_begun() {
     reporter.begin_shutdown(Some(Duration::ZERO)).await;
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(reporter.get_state().await.state_entered_at, entered, "the first call set the state");
+    assert_eq!(
+        reporter.get_state().await.state_entered_at,
+        entered,
+        "the first call set the state"
+    );
 }
 
 /// A startup dependency that hangs holds neither the state lock nor the checker list.
@@ -1145,12 +1218,18 @@ async fn a_hung_startup_checker_blocks_neither_state_updates_nor_registration() 
     hung.next_call().await;
     let before = Instant::now();
 
-    reporter.register_startup_checker(TestChecker::new("other", true, Behavior::Healthy)).await;
+    reporter
+        .register_startup_checker(TestChecker::new("other", true, Behavior::Healthy))
+        .await;
     let _request = begin_requests(&reporter, 1);
     assert!(!reporter.get_state().await.startup_complete);
     reporter.mark_startup_complete(None).await;
 
-    assert_eq!(before.elapsed(), Duration::ZERO, "something waited for the hung checker");
+    assert_eq!(
+        before.elapsed(),
+        Duration::ZERO,
+        "something waited for the hung checker"
+    );
     let (complete, reason) = startup_check.await.unwrap();
     assert!(!complete);
     assert!(
@@ -1224,11 +1303,17 @@ async fn the_snapshot_reports_the_same_statuses_as_a_check() {
         let snapshot = status.borrow().clone();
         ["", "liveness", "readiness", "startup", "svc"].map(|name| snapshot.status_of(name))
     };
-    assert_eq!(snapshot_statuses(), [NOT_SERVING, SERVING, NOT_SERVING, NOT_SERVING, UNKNOWN]);
+    assert_eq!(
+        snapshot_statuses(),
+        [NOT_SERVING, SERVING, NOT_SERVING, NOT_SERVING, UNKNOWN]
+    );
 
     reporter.set_service_status("svc", NOT_SERVING).await;
     reporter.mark_startup_complete(None).await;
-    assert_eq!(snapshot_statuses(), [SERVING, SERVING, SERVING, SERVING, NOT_SERVING]);
+    assert_eq!(
+        snapshot_statuses(),
+        [SERVING, SERVING, SERVING, SERVING, NOT_SERVING]
+    );
 }
 
 #[tokio::test]
@@ -1244,7 +1329,11 @@ async fn a_check_counts_the_probe_it_asks_for() {
     assert_eq!(probe_counts(&snapshotter, "probe"), (1, 1));
     reporter.serving_status_of("startup").await;
     reporter.serving_status_of("some.Service").await;
-    assert_eq!(probe_counts(&snapshotter, "probe"), (1, 1), "nothing counts these");
+    assert_eq!(
+        probe_counts(&snapshotter, "probe"),
+        (1, 1),
+        "nothing counts these"
+    );
     reporter.serving_status_of("").await;
     assert_eq!(probe_counts(&snapshotter, "probe"), (2, 2));
     assert_eq!(probe_counts(&snapshotter, "background"), (0, 0));
@@ -1273,7 +1362,11 @@ async fn entering_shutdown_flips_the_status_without_waiting_for_requests() {
     reporter.enter_shutdown().await;
     reporter.enter_shutdown().await;
 
-    assert_eq!(started.elapsed(), Duration::ZERO, "no drain wait, however many calls");
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "no drain wait, however many calls"
+    );
     assert!(reporter.is_shutting_down().await);
     assert_eq!(
         reporter.overall_serving_status().await,
@@ -1297,7 +1390,11 @@ async fn the_drain_waits_for_counted_requests_and_ends_when_the_last_one_does() 
     let (remaining, waited, completed) = reporter.drain_requests(Duration::from_secs(60)).await;
 
     assert_eq!((remaining, completed), (0, true));
-    assert_eq!(waited, Duration::from_secs(5), "returned when the last request finished");
+    assert_eq!(
+        waited,
+        Duration::from_secs(5),
+        "returned when the last request finished"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1307,7 +1404,10 @@ async fn a_request_that_never_ends_holds_the_drain_to_its_timeout() {
 
     let (remaining, waited, completed) = reporter.drain_requests(Duration::from_secs(7)).await;
 
-    assert_eq!((remaining, waited, completed), (1, Duration::from_secs(7), false));
+    assert_eq!(
+        (remaining, waited, completed),
+        (1, Duration::from_secs(7), false)
+    );
 }
 
 #[tokio::test]
@@ -1321,12 +1421,18 @@ async fn counted_requests_feed_the_queue_depth_readiness_input() {
 
     let held: Vec<_> = (0..3).map(|_| requests.begin()).collect();
     let readiness = reporter.get_readiness().await;
-    assert_eq!((readiness.total_queue_depth, readiness.queue_depth_ok), (3, false));
+    assert_eq!(
+        (readiness.total_queue_depth, readiness.queue_depth_ok),
+        (3, false)
+    );
     assert_eq!(reporter.get_state().await.in_flight_requests, 3);
     assert!(!reporter.is_ready().await, "over the threshold");
 
     drop(held);
     let readiness = reporter.get_readiness().await;
-    assert_eq!((readiness.total_queue_depth, readiness.queue_depth_ok), (0, true));
+    assert_eq!(
+        (readiness.total_queue_depth, readiness.queue_depth_ok),
+        (0, true)
+    );
     assert!(reporter.is_ready().await);
 }

@@ -113,19 +113,34 @@ impl SwimStats {
 /// Snapshot of SWIM stats (non-atomic, for reporting)
 #[derive(Debug, Clone, Default)]
 pub struct SwimStatsSnapshot {
+    /// Direct pings sent.
     pub direct_pings: u64,
+    /// Direct pings answered.
     pub direct_ping_success: u64,
+    /// Direct pings that failed or timed out.
     pub direct_ping_failed: u64,
+    /// Indirect pings (via other members) sent.
     pub indirect_pings: u64,
+    /// Indirect pings answered.
     pub indirect_ping_success: u64,
+    /// Indirect pings that failed or timed out.
     pub indirect_ping_failed: u64,
+    /// Suspicions raised.
     pub suspicions: u64,
+    /// Members declared dead.
     pub deaths: u64,
+    /// Members that joined.
     pub joins: u64,
+    /// Members that left.
     pub leaves: u64,
+    /// Dead members removed from membership.
     pub reaps: u64,
+    /// Suspicions this node refuted by raising its incarnation.
     pub refutations: u64,
+    /// Membership updates broadcast.
     pub updates_broadcast: u64,
+    /// Membership updates received.
     pub updates_received: u64,
+    /// Protocol rounds completed.
     pub rounds_completed: u64,
 }

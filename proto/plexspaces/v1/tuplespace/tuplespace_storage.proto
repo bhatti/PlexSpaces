@@ -16,33 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces TupleSpace Storage Configuration
-//
-// ## Purpose
-// Defines storage provider configurations for TupleSpace backends.
-// Enables pluggable persistence: in-memory, Redis, PostgreSQL, SQLite.
-//
-// ## Architecture Context
-// Part of **Pillar 1 (TupleSpace)**. Storage abstraction enables:
-// - Development: In-memory (fast, no setup)
-// - Production: Redis/PostgreSQL (durable, distributed)
-// - Edge: SQLite (embedded, low-resource)
-//
-// ## Design Decisions
-//
-// **Why Multiple Storage Providers?**
-// - Different environments have different needs
-// - Proto-defined config = type-safe + documented
-// - Implementation flexibility (TupleSpace, HashMap, SQL, etc.)
-//
-// **Storage Selection Guide**:
-//
-// | Provider   | Latency | Durability | Distribution | Use Case |
-// |------------|---------|------------|--------------|----------|
-// | Memory     | < 1μs   | None       | Single-node  | Dev/Test |
-// | Redis      | < 1ms   | Optional   | Multi-node   | Prod     |
-// | PostgreSQL | < 5ms   | Strong     | Single-node  | ACID     |
-// | SQLite     | < 2ms   | Strong     | Single-node  | Embedded |
+// Storage provider config for TupleSpace backends: in-memory (development and tests),
+// Redis (multi-node), PostgreSQL and SQLite (durable, single-node; SQLite suits edge).
 
 syntax = "proto3";
 
@@ -54,9 +29,8 @@ option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/tuplespac
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.tuplespace.v1";
 
-// NOTE: Storage provider configurations removed - tuplespace now uses shared database
-// from RuntimeConfig.db. Storage backends are selected via factory methods in Rust code
-// (see crates/tuplespace/src/factory.rs create_tuplespace_factory_from_runtime()).
+// Storage backends use the shared database from RuntimeConfig.db and are chosen by factory
+// methods in Rust (crates/tuplespace/src/factory.rs, create_tuplespace_factory_from_runtime()).
 
 // Storage statistics
 message StorageStats {

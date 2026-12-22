@@ -171,9 +171,9 @@ fn scope_prefix(base: &str, ctx: &RequestContext) -> String {
 fn increment_error(error: RedisError) -> KeyValueStoreError {
     match error.code() {
         Some(CODE_OVERFLOW) => counter_overflow(),
-        Some(CODE_NOT_A_COUNTER) => KeyValueStoreError::SerializationError(
-            "value is not an 8-byte counter".to_string(),
-        ),
+        Some(CODE_NOT_A_COUNTER) => {
+            KeyValueStoreError::SerializationError("value is not an 8-byte counter".to_string())
+        }
         _ => storage_error("redis increment script")(error),
     }
 }
@@ -197,7 +197,11 @@ impl RedisKVStore {
             .get_connection_manager()
             .await
             .map_err(storage_error("redis connect"))?;
-        tracing::info!(backend = "Redis", key_prefix, "KeyValue storage initialized");
+        tracing::info!(
+            backend = "Redis",
+            key_prefix,
+            "KeyValue storage initialized"
+        );
         Ok(Self {
             conn,
             base: format!("kv:{}:", key_segment(key_prefix)),
@@ -236,7 +240,9 @@ impl RedisKVStore {
             .query_async(&mut conn)
             .await
             .map_err(storage_error("redis SRANDMEMBER"))?;
-        self.live_members(ctx, members_with_prefix(sample, "")).await.map(|_| ())
+        self.live_members(ctx, members_with_prefix(sample, ""))
+            .await
+            .map(|_| ())
     }
 
     /// The members of `candidates` (decoded key, index member) whose key still exists; stale
@@ -393,7 +399,10 @@ impl KeyValueStore for RedisKVStore {
                 .query_async(&mut conn)
                 .await
                 .map_err(storage_error("redis SSCAN"))?;
-            keys.extend(self.live_members(ctx, members_with_prefix(page, prefix)).await?);
+            keys.extend(
+                self.live_members(ctx, members_with_prefix(page, prefix))
+                    .await?,
+            );
             if next == 0 {
                 return Ok(keys.into_iter().collect());
             }
@@ -486,9 +495,7 @@ impl KeyValueStore for RedisKVStore {
         }
         let stored: Vec<String> = keys.iter().map(|key| self.data_key(ctx, key)).collect();
         let mut conn = self.conn.clone();
-        conn.mget(stored)
-            .await
-            .map_err(storage_error("redis MGET"))
+        conn.mget(stored).await.map_err(storage_error("redis MGET"))
     }
 
     #[tracing::instrument(skip(self, ctx, pairs), fields(
@@ -544,7 +551,9 @@ mod tests {
     async fn index_follows_writes_and_prunes_lapsed_keys() {
         let url = std::env::var("PLEXSPACES_TEST_REDIS_URL")
             .expect("PLEXSPACES_TEST_REDIS_URL must be set");
-        let store = RedisKVStore::new(&url, &ulid::Ulid::new().to_string()).await.unwrap();
+        let store = RedisKVStore::new(&url, &ulid::Ulid::new().to_string())
+            .await
+            .unwrap();
         let ctx = ctx("t", "ns");
         let mut conn = store.conn.clone();
         let index_size = |mut conn: ConnectionManager, index: String| async move {
@@ -553,12 +562,25 @@ mod tests {
         let index = store.index_key(&ctx);
 
         store.put(&ctx, "a", b"1".to_vec()).await.unwrap();
-        store.put_with_ttl(&ctx, "b", b"1".to_vec(), Duration::from_secs(60)).await.unwrap();
-        store.put_with_ttl(&ctx, "zero", b"1".to_vec(), Duration::ZERO).await.unwrap();
+        store
+            .put_with_ttl(&ctx, "b", b"1".to_vec(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        store
+            .put_with_ttl(&ctx, "zero", b"1".to_vec(), Duration::ZERO)
+            .await
+            .unwrap();
         store.cas(&ctx, "c", None, b"1".to_vec()).await.unwrap();
         store.increment(&ctx, "d", 1).await.unwrap();
-        store.multi_put(&ctx, &[("e", b"1".to_vec())]).await.unwrap();
-        assert_eq!(index_size(conn.clone(), index.clone()).await, 5, "zero ttl leaves no member");
+        store
+            .multi_put(&ctx, &[("e", b"1".to_vec())])
+            .await
+            .unwrap();
+        assert_eq!(
+            index_size(conn.clone(), index.clone()).await,
+            5,
+            "zero ttl leaves no member"
+        );
 
         store.delete(&ctx, "a").await.unwrap();
         assert_eq!(index_size(conn.clone(), index.clone()).await, 4);
@@ -568,11 +590,17 @@ mod tests {
         let mut keys = store.list_keys(&ctx, "").await.unwrap();
         keys.sort();
         assert_eq!(keys, ["c", "d", "e"]);
-        assert_eq!(index_size(conn.clone(), index.clone()).await, 3, "stale member pruned");
+        assert_eq!(
+            index_size(conn.clone(), index.clone()).await,
+            3,
+            "stale member pruned"
+        );
 
         // More members than one SSCAN page.
-        let pairs: Vec<(String, Vec<u8>)> = (0..1200).map(|i| (format!("bulk{i}"), vec![0])).collect();
-        let refs: Vec<(&str, Vec<u8>)> = pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let pairs: Vec<(String, Vec<u8>)> =
+            (0..1200).map(|i| (format!("bulk{i}"), vec![0])).collect();
+        let refs: Vec<(&str, Vec<u8>)> =
+            pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         store.multi_put(&ctx, &refs).await.unwrap();
         assert_eq!(store.list_keys(&ctx, "bulk").await.unwrap().len(), 1200);
     }
@@ -583,21 +611,34 @@ mod tests {
     async fn ttl_writes_prune_the_index_of_lapsed_keys_without_listing() {
         let url = std::env::var("PLEXSPACES_TEST_REDIS_URL")
             .expect("PLEXSPACES_TEST_REDIS_URL must be set");
-        let store = RedisKVStore::new(&url, &ulid::Ulid::new().to_string()).await.unwrap();
+        let store = RedisKVStore::new(&url, &ulid::Ulid::new().to_string())
+            .await
+            .unwrap();
         let ctx = ctx("t", "ns");
         let mut conn = store.conn.clone();
 
         // 40 keys lapse (simulated by deleting their data keys); 23 more TTL writes later the
         // 64th triggers the prune, which samples the whole (small) index.
         for i in 0..40 {
-            store.put_with_ttl(&ctx, &format!("old{i}"), vec![0], Duration::from_secs(60)).await.unwrap();
-            conn.del::<_, ()>(store.data_key(&ctx, &format!("old{i}"))).await.unwrap();
+            store
+                .put_with_ttl(&ctx, &format!("old{i}"), vec![0], Duration::from_secs(60))
+                .await
+                .unwrap();
+            conn.del::<_, ()>(store.data_key(&ctx, &format!("old{i}")))
+                .await
+                .unwrap();
         }
         for i in 0..24 {
-            store.put_with_ttl(&ctx, &format!("new{i}"), vec![0], Duration::from_secs(60)).await.unwrap();
+            store
+                .put_with_ttl(&ctx, &format!("new{i}"), vec![0], Duration::from_secs(60))
+                .await
+                .unwrap();
         }
         let members: usize = conn.scard(store.index_key(&ctx)).await.unwrap();
-        assert_eq!(members, 24, "lapsed members were pruned by TTL writes alone");
+        assert_eq!(
+            members, 24,
+            "lapsed members were pruned by TTL writes alone"
+        );
     }
 
     #[test]

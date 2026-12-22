@@ -2,6 +2,8 @@
 
 Idempotent payment processing with retries using **Workflow behavior** (run / signal / query), virtual actor, and durability. Cadence-style: retry policies and idempotency keys.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Purpose
 
 - **WorkflowActor**: `Run(payload)`, `Signal(name, data)`, `Query(name, params)` for payment steps, refund/cancel, and status.
@@ -44,3 +46,7 @@ In Cadence, the same payment flow is implemented by starting a **Workflow** and 
 ## References
 
 - [Cadence](https://github.com/uber/cadence) / [Temporal vs Cadence](https://temporal.io/temporal-versus/cadence)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

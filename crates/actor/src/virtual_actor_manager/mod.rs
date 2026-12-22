@@ -16,43 +16,33 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Virtual Actor Manager for Orleans-inspired virtual actor lifecycle
+//! Bookkeeping for virtual actors: actors that always have an address and are started on demand.
 //!
-//! ## Purpose
-//! Manages virtual actors (actors that are always addressable but activated on-demand).
-//! Virtual actors are registered by type and can be messaged without explicit creation.
+//! Terms:
+//! - **Virtual actor**: you can message it by id without creating it first.
+//! - **Activation**: starting the real instance when the first message arrives.
+//! - **Passivation**: stopping an idle instance to free memory. Its id stays valid and the next
+//!   message activates it again.
 //!
-//! ## Architecture Context
-//! VirtualActorManager is the source of truth for virtual actor metadata. It tracks:
-//! - Virtual actor types (for type-based registration - WASM and Rust applications)
-//! - Individual virtual actor instances (for activation tracking)
-//! - Pending activations (messages queued during activation)
+//! `VirtualActorManager` stores only metadata (specs, lifecycle facet, queued messages, LRU
+//! stamps). `ActorRegistry` still tracks the running instances. Callers are the actor factory,
+//! the message loop and the node's idle monitor.
 //!
-//! ActorRegistry tracks active instances and MessageSenders, but VirtualActorManager
-//! tracks the virtual actor lifecycle metadata.
+//! Invariants:
+//! - Every map is keyed by tenant and every call takes the caller's `RequestContext`, so one
+//!   tenant never sees or activates another tenant's virtual actors.
+//! - At most one activation of an instance runs at a time (see `activation_guard`).
 //!
-//! ## Tenant isolation
-//! Every map is keyed by tenant (instances and pending messages by tenant and actor id, types
-//! and definitions by tenant, namespace and type), and every operation takes the caller's
-//! `RequestContext`. A tenant therefore only ever finds its own registrations, so it can
-//! neither message nor activate another tenant's virtual actor, and the same type name in two
-//! tenants yields two independent specs.
-//!
-//! ## Proto-First Design
-//! - `ActorSpawnSpec` is the canonical data shape for all metadata
-//! - Uses actor_id factory methods for consistent ID parsing/construction
-//! - All metadata follows proto definitions
-//!
-//! ## Module map
+//! Modules:
 //! - `types`: metadata, tenant-scoped keys, active-instance tracking, errors.
 //! - `registry`: the tenant-keyed metadata store.
 //! - `manager`: [`VirtualActorManager`].
-//! - `activation_guard`: the single-flight activation guard and its wait handle.
+//! - `activation_guard`: single-flight activation guard and its wait handle.
 //! - `registration`: registering instances, types and definitions; metadata queries.
 //! - `activation`: facets, queued messages, active tracking.
 //! - `passivation`: LRU eviction and last-access tracking.
-//! - `successor`: hand-over of mail refused by a draining incarnation to the next one.
-//! - `namespace`: removal of everything a tenant owns in a namespace.
+//! - `successor`: hands mail refused by a draining incarnation to the next one.
+//! - `namespace`: removes everything a tenant owns in a namespace.
 //! - `wasm_payload`: the WASM init payload computed on every activation.
 
 mod activation;

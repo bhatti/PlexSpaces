@@ -21,12 +21,14 @@
 //! filters to the applications the caller's grant reaches.
 
 use super::{ApplicationDeployServiceImpl, ApplicationServiceImpl};
+use crate::ServiceLocatorImpl;
+use async_trait::async_trait;
 use plexspaces_actor::namespace_test_callers::{
     assert_outcome, denied_message, request, request_in, Case, CALLERS, OTHER, OWN, TENANT,
 };
-use crate::ServiceLocatorImpl;
-use async_trait::async_trait;
-use plexspaces_application::{Application, ApplicationError, ApplicationManagerImpl, ApplicationNode};
+use plexspaces_application::{
+    Application, ApplicationError, ApplicationManagerImpl, ApplicationNode,
+};
 use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployService;
 use plexspaces_proto::application::v1::application_service_server::ApplicationService;
 use plexspaces_proto::application::v1::{
@@ -113,18 +115,34 @@ async fn fixture() -> Fixture {
     manager.set_node_context(Arc::new(NoopNode)).await;
     locator.register_application_manager(manager.clone()).await;
     for name in [OWN, OTHER] {
-        manager.register(&tenant_ctx(name), Box::new(Plain(name, Vec::new()))).await.unwrap();
+        manager
+            .register(&tenant_ctx(name), Box::new(Plain(name, Vec::new())))
+            .await
+            .unwrap();
         manager.start(&tenant_ctx(name), name).await.unwrap();
         write_app_dir(apps.path(), name);
     }
-    Fixture { service: ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)).with_application_manager(manager.clone()), manager, apps }
+    Fixture {
+        service: ApplicationServiceImpl::new(
+            locator,
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        )
+        .with_application_manager(manager.clone()),
+        manager,
+        apps,
+    }
 }
 
 /// The application ids of the status tests with the shared table case each one stands for. The
 /// id names the namespace, so the caller's header (empty throughout these tests) does not
 /// matter; an id that is not deployed is outside the restricted grant, like `OTHER`.
-const STATUS_IDS: [(&str, Case); 3] =
-    [(OWN, Case::Own), (OTHER, Case::Other), ("ns-missing", Case::Other)];
+const STATUS_IDS: [(&str, Case); 3] = [
+    (OWN, Case::Own),
+    (OTHER, Case::Other),
+    ("ns-missing", Case::Other),
+];
 
 async fn is_registered(fx: &Fixture, id: &str) -> bool {
     plexspaces_actor::ApplicationManager::get_state(fx.manager.as_ref(), &tenant_ctx(id), id)
@@ -141,8 +159,16 @@ async fn status_authorizes_the_application_id_as_a_namespace() {
                 application_id: id.to_string(),
                 ..Default::default()
             };
-            let result = fx.service.get_application_status(request(caller, Case::Empty, message)).await;
-            assert_outcome(&format!("{} / {id}", caller.name), result, caller.is_denied(case), &[Code::Ok]);
+            let result = fx
+                .service
+                .get_application_status(request(caller, Case::Empty, message))
+                .await;
+            assert_outcome(
+                &format!("{} / {id}", caller.name),
+                result,
+                caller.is_denied(case),
+                &[Code::Ok],
+            );
         }
     }
 }
@@ -158,10 +184,18 @@ async fn the_header_namespace_is_authorized_as_well_as_the_application_id() {
                     application_id: id.to_string(),
                     ..Default::default()
                 };
-                let result = fx.service.get_application_status(request_in(caller, header, message)).await;
+                let result = fx
+                    .service
+                    .get_application_status(request_in(caller, header, message))
+                    .await;
                 // Either name outside the grant refuses the call.
                 let denied = caller.is_denied(id_case) || caller.is_denied(header_case);
-                assert_outcome(&format!("{} / header {header} / {id}", caller.name), result, denied, &[Code::Ok]);
+                assert_outcome(
+                    &format!("{} / header {header} / {id}", caller.name),
+                    result,
+                    denied,
+                    &[Code::Ok],
+                );
             }
         }
     }
@@ -173,7 +207,10 @@ async fn a_refused_status_answers_the_same_for_an_existing_and_a_missing_applica
     let restricted = &CALLERS[0];
     let mut answers = Vec::new();
     for id in [OTHER, "ns-missing-too"] {
-        let message = GetApplicationStatusRequest { application_id: id.to_string(), ..Default::default() };
+        let message = GetApplicationStatusRequest {
+            application_id: id.to_string(),
+            ..Default::default()
+        };
         let status = fx
             .service
             .get_application_status(request(restricted, Case::Empty, message))
@@ -192,11 +229,19 @@ async fn list_shows_only_the_applications_the_grant_reaches() {
     for caller in CALLERS.iter() {
         let response = fx
             .service
-            .list_applications(request(caller, Case::Empty, ListApplicationsRequest::default()))
+            .list_applications(request(
+                caller,
+                Case::Empty,
+                ListApplicationsRequest::default(),
+            ))
             .await
             .unwrap()
             .into_inner();
-        let listed: Vec<_> = response.applications.iter().map(|a| a.name.as_str()).collect();
+        let listed: Vec<_> = response
+            .applications
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
         assert_eq!(listed, caller.visible(&[OWN, OTHER]), "{}", caller.name);
     }
 }
@@ -205,13 +250,28 @@ async fn list_shows_only_the_applications_the_grant_reaches() {
 async fn a_refused_undeploy_touches_nothing() {
     let fx = fixture().await;
     let restricted = &CALLERS[0];
-    let message = UndeployApplicationRequest { application_id: OTHER.to_string(), ..Default::default() };
+    let message = UndeployApplicationRequest {
+        application_id: OTHER.to_string(),
+        ..Default::default()
+    };
 
-    let result = fx.service.undeploy_application(request(restricted, Case::Empty, message)).await;
+    let result = fx
+        .service
+        .undeploy_application(request(restricted, Case::Empty, message))
+        .await;
 
     assert_outcome("undeploy other", result, true, &[]);
-    assert!(is_registered(&fx, OTHER).await, "the application keeps running");
-    assert!(fx.apps.path().join(TENANT).join(OTHER).join("app.wasm").exists());
+    assert!(
+        is_registered(&fx, OTHER).await,
+        "the application keeps running"
+    );
+    assert!(fx
+        .apps
+        .path()
+        .join(TENANT)
+        .join(OTHER)
+        .join("app.wasm")
+        .exists());
 }
 
 #[tokio::test]
@@ -221,13 +281,25 @@ async fn undeploy_refuses_the_whole_cascade_when_a_running_dependent_is_outside_
     // `ns-dependent` (outside the restricted grant) runs on top of OWN, which the caller holds.
     let dependent = "ns-dependent";
     fx.manager
-        .register(&tenant_ctx(dependent), Box::new(Plain(dependent, vec![OWN.to_string()])))
+        .register(
+            &tenant_ctx(dependent),
+            Box::new(Plain(dependent, vec![OWN.to_string()])),
+        )
         .await
         .unwrap();
-    fx.manager.start(&tenant_ctx(dependent), dependent).await.unwrap();
-    let message = UndeployApplicationRequest { application_id: OWN.to_string(), ..Default::default() };
+    fx.manager
+        .start(&tenant_ctx(dependent), dependent)
+        .await
+        .unwrap();
+    let message = UndeployApplicationRequest {
+        application_id: OWN.to_string(),
+        ..Default::default()
+    };
 
-    let result = fx.service.undeploy_application(request(restricted, Case::Empty, message)).await;
+    let result = fx
+        .service
+        .undeploy_application(request(restricted, Case::Empty, message))
+        .await;
 
     assert_outcome("undeploy with foreign dependent", result, true, &[]);
     assert!(is_registered(&fx, OWN).await);
@@ -235,7 +307,8 @@ async fn undeploy_refuses_the_whole_cascade_when_a_running_dependent_is_outside_
     let state = |id: &'static str| {
         let manager = fx.manager.clone();
         async move {
-            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &tenant_ctx(id), id).await
+            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &tenant_ctx(id), id)
+                .await
         }
     };
     assert_eq!(
@@ -243,22 +316,40 @@ async fn undeploy_refuses_the_whole_cascade_when_a_running_dependent_is_outside_
         Some(plexspaces_proto::v1::application::ApplicationState::ApplicationStateRunning),
         "nothing was stopped"
     );
-    assert!(fx.apps.path().join(TENANT).join(OWN).join("app.wasm").exists());
+    assert!(fx
+        .apps
+        .path()
+        .join(TENANT)
+        .join(OWN)
+        .join("app.wasm")
+        .exists());
 }
 
 #[tokio::test]
 async fn a_permitted_undeploy_removes_only_its_own_namespace() {
     let fx = fixture().await;
     let restricted = &CALLERS[0];
-    let message = UndeployApplicationRequest { application_id: OWN.to_string(), ..Default::default() };
+    let message = UndeployApplicationRequest {
+        application_id: OWN.to_string(),
+        ..Default::default()
+    };
 
-    let result = fx.service.undeploy_application(request(restricted, Case::Empty, message)).await;
+    let result = fx
+        .service
+        .undeploy_application(request(restricted, Case::Empty, message))
+        .await;
 
     assert!(result.unwrap().into_inner().success);
     assert!(!is_registered(&fx, OWN).await);
     assert!(!fx.apps.path().join(TENANT).join(OWN).exists());
     assert!(is_registered(&fx, OTHER).await);
-    assert!(fx.apps.path().join(TENANT).join(OTHER).join("app.wasm").exists());
+    assert!(fx
+        .apps
+        .path()
+        .join(TENANT)
+        .join(OTHER)
+        .join("app.wasm")
+        .exists());
 }
 
 #[tokio::test]

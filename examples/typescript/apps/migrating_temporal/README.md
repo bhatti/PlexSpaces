@@ -20,7 +20,7 @@ E-commerce order fulfillment workflow demonstrating **Workflow behavior** (run /
 
 ## PlexSpaces Abstractions
 
-- **Workflow behavior** – run / signal / query (aligned with `crates/behavior` Workflow trait).
+- **Workflow behavior** – run / signal / query (aligned with `crates/actor/src/behavior` Workflow trait).
 - **DurabilityFacet** – state checkpointing (app-config.toml).
 - **TypeScript SDK** – `WorkflowActor<TState>` with `run()`, `signal()`, `query()`; routing by `msgType`: `workflow_run`, `workflow_signal:name`, `workflow_query:name`.
 
@@ -90,3 +90,7 @@ cd examples/typescript/apps/migrating_temporal
 - [Temporal TypeScript SDK](https://docs.temporal.io/dev-guide/typescript)
 - [Native reference: temporal_order_workflow.ts](native/temporal_order_workflow.ts)
 - [PlexSpaces behavior: Workflow trait](../../../../crates/actor/src/behavior/mod.rs)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md) · [Durability and workflows](../../../../docs/durability.md)

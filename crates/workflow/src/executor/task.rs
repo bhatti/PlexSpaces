@@ -21,19 +21,8 @@
 use super::*;
 
 impl WorkflowExecutor {
-    /// Merge two JSON objects (for Signal step output)
-    ///
-    /// ## Purpose
-    /// Combines workflow input with signal payload.
-    /// Signal payload values override input values for same keys.
-    ///
-    /// ## Arguments
-    /// * `base` - Base JSON object (workflow input)
-    /// * `overlay` - Overlay JSON object (signal payload)
-    ///
-    /// ## Returns
-    /// Merged JSON object; `base` unchanged for a null overlay, which is a signal without a
-    /// payload
+    /// Merges a signal payload (`overlay`) into the workflow input (`base`); overlay values win
+    /// on the same key. A null overlay (a signal without payload) leaves `base` unchanged.
     pub(super) fn merge_json_objects(base: &Value, overlay: &Value) -> Value {
         match (base, overlay) {
             (_, Value::Null) => base.clone(),
@@ -51,14 +40,10 @@ impl WorkflowExecutor {
 
     /// Execute a task step with retry logic (also the unit a parallel branch or map item runs)
     ///
-    /// ## Implementation
-    /// - Records one step execution per attempt
-    /// - Retries after the policy's backoff while attempts remain
+    /// Records one step execution per attempt and retries after the policy's backoff while
+    /// attempts remain. Returns the step output on success.
     ///
-    /// ## Returns
-    /// The step output on success
-    ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if the step fails after all attempts
     pub(super) async fn execute_task_step(
         &self,

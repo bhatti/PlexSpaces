@@ -91,8 +91,16 @@ mod tests {
     #[test]
     fn only_a_guest_trap_poisons_an_instance() {
         assert!(WasmError::GuestTrapped("all fuel consumed".to_string()).poisons_instance());
-        for text in ["bootstrap failed", "trapezoid out of range", "wasm trap: unreachable", ""] {
-            assert!(!WasmError::ActorFunctionError(text.to_string()).poisons_instance(), "{text}");
+        for text in [
+            "bootstrap failed",
+            "trapezoid out of range",
+            "wasm trap: unreachable",
+            "",
+        ] {
+            assert!(
+                !WasmError::ActorFunctionError(text.to_string()).poisons_instance(),
+                "{text}"
+            );
         }
     }
 

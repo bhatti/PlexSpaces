@@ -16,73 +16,79 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! The `ServiceLocator` trait
+//! The `ServiceLocator` trait: how actor code reaches node-wide services.
 //!
-//! ## Design
-//! - `ServiceLocator` — readonly accessor trait (get_*, is_*, etc.)
-//! - Registration is inherent on the concrete `ServiceLocatorImpl`, which Node owns; runtime
-//!   code takes `Arc<dyn ServiceLocator>` and never registers.
+//! Actors need many services (registry, key-value store, channels, tuple spaces, ...) that
+//! are built by higher crates that depend on this one. To avoid a dependency cycle, this crate
+//! only defines the trait. `plexspaces-services` implements it (`ServiceLocatorImpl`); the node
+//! creates it, registers services at startup, and hands out `Arc<dyn ServiceLocator>`.
+//! Runtime code only reads from the trait and never registers anything.
+//!
+//! The same file holds the small traits (`NodeRegistryTrait`, `WsRegistryTrait`, ...) that
+//! follow the same rule: trait here, implementation in a higher crate.
 
 use crate::ApplicationNode;
 use async_trait::async_trait;
 use std::sync::Arc;
 
 use crate::actor_context::{ActorService, ChannelService, ObjectRegistry};
-use plexspaces_tuplespace::TupleSpaceFactory;
 use crate::behavior_factory::BehaviorRegistry;
 use crate::facet_service_wrapper::{FacetManagerServiceWrapper, FacetRegistryServiceWrapper};
 use crate::grpc_connection_manager::GrpcConnectionManager;
 use crate::process_groups::ProcessGroupRegistry;
 use crate::ActorFactory;
-use plexspaces_service_traits::ScopedPurge;
-use plexspaces_common::KeyValueStore;
 use crate::RequestContext;
 use crate::{ActorRegistry, VirtualActorManager};
+use plexspaces_common::KeyValueStore;
+use plexspaces_service_traits::ScopedPurge;
+use plexspaces_tuplespace::TupleSpaceFactory;
 
-/// Readonly service locator — runtime code depends only on this trait.
+/// Read-only access to node services.
 ///
-/// Every optional service getter defaults to `None` ("not provisioned"), so a locator only
-/// overrides what it actually serves.
+/// Optional getters default to `None`, meaning "this service is not set up on this node", so an
+/// implementation only overrides what it provides. Callers must handle `None`.
 ///
-/// All `get_*`, `is_*`, `request_context_*`, and helper methods live here.
-/// Registration is done on the concrete `ServiceLocatorImpl` during node startup via
-/// `Node::initialize_services()`.
+/// # Examples
 ///
-/// ## Object Safety
-/// Fully object-safe.
+/// ```ignore
+/// // `locator: Arc<dyn ServiceLocator>` comes from the node or from `ActorContext`.
+/// if let Some(registry) = locator.actor_registry().await {
+///     // use the registry
+/// }
+/// ```
 #[async_trait]
 pub trait ServiceLocator: Send + Sync {
-    /// Get the actor messaging service.
+    /// Actor messaging service (local and remote delivery).
     async fn get_actor_service(&self) -> Option<Arc<dyn ActorService>> {
         None
     }
 
-    /// Get the scoped-purge part of the journal, for cleanup that needs nothing else.
+    /// The scoped-purge part of the journal, for cleanup that needs nothing else.
     async fn get_scoped_purge(&self) -> Option<Arc<dyn ScopedPurge>> {
         None
     }
 
-    /// Get key-value store.
+    /// Key-value store.
     async fn get_keyvalue_store(&self) -> Option<Arc<dyn KeyValueStore>> {
         None
     }
 
-    /// Get distributed lock manager.
+    /// Distributed lock manager.
     async fn get_lock_manager(
         &self,
     ) -> Option<Arc<dyn plexspaces_keyvalue::locks::LockManager + Send + Sync>> {
         None
     }
 
-    /// Get actor factory for spawning and activating actors.
+    /// Factory for spawning and activating actors.
     async fn get_actor_factory(&self) -> Option<Arc<dyn ActorFactory>> {
         None
     }
 
-    /// Returns `true` if a node-level shutdown has been requested.
+    /// True once a node-level shutdown has been requested.
     fn is_shutdown_requested(&self) -> bool;
 
-    /// Build a `RequestContext` for system-initiated operations (node heartbeat, etc.).
+    /// `RequestContext` for system-started work such as node heartbeats.
     ///
     /// The context is the cross-tenant admin system scope
     /// ([`RequestContextExt::system_admin`](plexspaces_common::RequestContextExt::system_admin)).
@@ -95,17 +101,17 @@ pub trait ServiceLocator: Send + Sync {
         namespace: String,
     ) -> RequestContext;
 
-    /// Get ActorRegistry
+    /// Registry that finds actors by id.
     async fn actor_registry(&self) -> Option<Arc<ActorRegistry>> {
         None
     }
 
-    /// Get VirtualActorManager
+    /// Manager for virtual actors (activated on demand).
     async fn virtual_actor_manager(&self) -> Option<Arc<VirtualActorManager>> {
         None
     }
 
-    /// Get ChannelService
+    /// Channel (queue / pub-sub) service.
     async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>> {
         None
     }
@@ -113,69 +119,69 @@ pub trait ServiceLocator: Send + Sync {
     /// The node's typed event bus (one per node, over its `ChannelService`). Always present.
     fn event_bus(&self) -> Arc<plexspaces_common::event_bus::EventBus>;
 
-    /// Get the factory that hands out tuple spaces per tenant and namespace
+    /// Factory that hands out tuple spaces per tenant and namespace.
     async fn get_tuplespace_factory(&self) -> Option<Arc<TupleSpaceFactory>> {
         None
     }
 
-    /// Get ObjectRegistry
+    /// Registry of named objects (services, actors) for discovery.
     async fn get_object_registry(&self) -> Option<Arc<dyn ObjectRegistry>> {
         None
     }
 
-    /// Get FacetManager
+    /// Facet manager service.
     async fn get_facet_manager(&self) -> Option<Arc<FacetManagerServiceWrapper>> {
         None
     }
 
-    /// Get FacetRegistry
+    /// Facet registry service.
     async fn get_facet_registry(&self) -> Option<Arc<FacetRegistryServiceWrapper>> {
         None
     }
 
-    /// Initialize default services in this ServiceLocator
+    /// Creates the default services, using `release_config` when given.
     async fn initialize_services(
         &self,
         release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
     );
 
-    /// Get node config
+    /// This node's configuration.
     async fn get_node_config(&self) -> Option<plexspaces_proto::node::v1::NodeConfig> {
         None
     }
 
-    /// Get RuntimeConfig
+    /// Runtime configuration (outbox, tasks, secrets, ...).
     async fn get_runtime_config(&self) -> Option<plexspaces_proto::node::v1::RuntimeConfig> {
         None
     }
 
-    /// Check if authentication is disabled
+    /// True when authentication is turned off for this node.
     async fn is_auth_disabled(&self) -> bool;
 
-    /// Request shutdown
+    /// Asks the node to shut down.
     fn request_shutdown(&self);
 
-    /// Get ApplicationManager
+    /// Manager for deployed applications.
     async fn application_manager(&self) -> Option<Arc<dyn ApplicationManager>> {
         None
     }
 
-    /// Get BehaviorRegistry
+    /// Registry of behavior factories by actor type.
     async fn get_behavior_registry(&self) -> Option<Arc<BehaviorRegistry>> {
         None
     }
 
-    /// Get GrpcConnectionManager
+    /// Shared gRPC channels to other nodes.
     async fn get_grpc_connection_manager(&self) -> Option<Arc<GrpcConnectionManager>> {
         None
     }
 
-    /// Get the node's outbound clients (peer gRPC channels, transport clients, HTTP client).
+    /// The node's outbound clients (peer gRPC channels, transport clients, HTTP client).
     async fn get_clients_manager(&self) -> Option<Arc<crate::ClientsManager>> {
         None
     }
 
-    /// Get WASM runtime
+    /// WASM runtime.
     async fn get_wasm_runtime(&self) -> Option<std::sync::Arc<dyn WasmRuntimeTrait>> {
         None
     }
@@ -194,19 +200,20 @@ pub trait ServiceLocator: Send + Sync {
         None
     }
 
-    /// Get ElasticPoolService
+    /// Elastic pool service.
     async fn get_elastic_pool_service(
         &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>> {
+    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>
+    {
         None
     }
 
-    /// Get BlobService
+    /// Blob storage service.
     async fn get_blob_service(&self) -> Option<std::sync::Arc<dyn BlobServiceTrait>> {
         None
     }
 
-    /// Get the node's secrets provider (already behind the allow-list), if `runtime.secrets` is
+    /// The node's secrets provider (already behind the allow-list), if `runtime.secrets` is
     /// configured.
     async fn get_secrets_provider(
         &self,
@@ -214,42 +221,37 @@ pub trait ServiceLocator: Send + Sync {
         None
     }
 
-    /// Get ServiceLinkAccess for live service link catalog
+    /// Live catalog of service links.
     async fn get_service_link_service(
         &self,
     ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::ServiceLinkAccess>> {
         None
     }
 
-    /// Get NodeRegistry
+    /// Cluster node registry.
     async fn get_node_registry(&self) -> Option<std::sync::Arc<dyn NodeRegistryTrait>> {
         None
     }
 
-    /// Get the WebSocket session registry (populated by Node::start()).
+    /// WebSocket session registry (filled in by `Node::start()`).
     async fn get_ws_registry(&self) -> Option<std::sync::Arc<dyn WsRegistryTrait>> {
         None
     }
 
-    /// Get the ProcessGroupRegistry backing pg join/leave/broadcast host functions.
+    /// Process group registry behind the join / leave / broadcast host functions.
     async fn get_process_group_registry(&self) -> Option<Arc<ProcessGroupRegistry>> {
         None
     }
 
-    /// Runtime tracing gate — decides whether spans should be created for a given actor.
+    /// Runtime switch deciding whether spans are created for a given actor.
     ///
-    /// Returns `None` (default) when no `TracingControlServiceImpl` is registered,
-    /// meaning all actor tracing is disabled (zero overhead, no panics).
-    async fn get_tracing_gate(
-        &self,
-    ) -> Option<std::sync::Arc<dyn crate::TracingGate>> {
+    /// `None` (default) means no tracing control is registered, so actor tracing stays off.
+    async fn get_tracing_gate(&self) -> Option<std::sync::Arc<dyn crate::TracingGate>> {
         None
     }
 }
 
-/// Trait for WASM Runtime (defined in wasm-runtime crate)
-///
-/// ## Purpose
+/// WASM runtime trait, defined in the service-traits crate.
 pub use plexspaces_service_traits::wasm_runtime::WasmRuntimeTrait;
 
 /// Lifecycle and introspection interface for deployed WASM applications.
@@ -360,15 +362,23 @@ pub trait NodeRegistryTrait: Send + Sync {
 /// dashboard, application) already reaches. A single page of [`plexspaces_common::MAX_PAGE_SIZE`]
 /// would drop the rest of a large cluster without a sign. Rejected: a copy per crate.
 ///
-/// A registry whose next token does not advance, or that returns more than [`MAX_NODE_PAGES`]
+/// A registry whose next token does not advance, or that returns more than `MAX_NODE_PAGES`
 /// pages, is an error: a broken registry must not hold the caller in an endless read.
 pub async fn list_all_nodes(
     registry: &dyn NodeRegistryTrait,
     ctx: &RequestContext,
     cluster: Option<&str>,
-) -> Result<Vec<plexspaces_proto::node::v1::NodeRegistration>, Box<dyn std::error::Error + Send + Sync>>
-{
-    list_all_nodes_paged(registry, ctx, cluster, plexspaces_common::MAX_PAGE_SIZE as u32).await
+) -> Result<
+    Vec<plexspaces_proto::node::v1::NodeRegistration>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    list_all_nodes_paged(
+        registry,
+        ctx,
+        cluster,
+        plexspaces_common::MAX_PAGE_SIZE as u32,
+    )
+    .await
 }
 
 /// [`list_all_nodes`] with the caller's page size (for callers that expose it, like the SDKs).
@@ -377,19 +387,24 @@ pub async fn list_all_nodes_paged(
     ctx: &RequestContext,
     cluster: Option<&str>,
     page_size: u32,
-) -> Result<Vec<plexspaces_proto::node::v1::NodeRegistration>, Box<dyn std::error::Error + Send + Sync>>
-{
+) -> Result<
+    Vec<plexspaces_proto::node::v1::NodeRegistration>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let mut all = Vec::new();
     let mut page_token = String::new();
     for _ in 0..MAX_NODE_PAGES {
-        let (page, next_page_token) =
-            registry.list_nodes(ctx, cluster, page_size, &page_token).await?;
+        let (page, next_page_token) = registry
+            .list_nodes(ctx, cluster, page_size, &page_token)
+            .await?;
         all.extend(page);
         if next_page_token.is_empty() {
             return Ok(all);
         }
         if next_page_token == page_token {
-            return Err(format!("node listing did not advance past page token '{page_token}'").into());
+            return Err(
+                format!("node listing did not advance past page token '{page_token}'").into(),
+            );
         }
         page_token = next_page_token;
     }
@@ -424,24 +439,17 @@ pub fn matching_node_registration<'a>(
     })
 }
 
-/// Interface for the WebSocket session registry.
-///
-/// Abstracts over `WsRegistry` (defined in `crates/node`) so that `ServiceLocator`
-/// and consumers in other crates can access WS session state without depending on
-/// the node crate (which would create a circular dependency).
-///
-/// # Design
-/// Same pattern as `NodeRegistryTrait`: thin trait in `crates/actor`, concrete impl
-/// in `crates/node`, registered via `ServiceLocatorImpl::register_ws_registry`.
+/// Read access to WebSocket sessions. The implementation (`WsRegistry`) lives in the node crate;
+/// the trait is here so other crates can use it without a dependency cycle.
 #[async_trait]
 pub trait WsRegistryTrait: Send + Sync {
-    /// Return the node IDs of all active thin-node sessions.
+    /// Node ids of active thin-node sessions.
     async fn list_thin_nodes(&self) -> Vec<String>;
-    /// Return the node IDs of all active sessions regardless of role.
+    /// Node ids of all active sessions, whatever their role.
     async fn list_all_nodes(&self) -> Vec<String>;
-    /// Return true if a session for `node_id` is currently open.
+    /// True if a session for `node_id` is open.
     async fn is_connected(&self, node_id: &str) -> bool;
-    /// Return the number of active sessions.
+    /// Number of active sessions.
     async fn session_count(&self) -> usize;
 }
 
@@ -463,7 +471,11 @@ mod tests {
 
     impl ScriptedRegistry {
         fn new(pages: Vec<(usize, String)>) -> Self {
-            Self { pages, calls: Mutex::new(0), page_sizes: Mutex::new(Vec::new()) }
+            Self {
+                pages,
+                calls: Mutex::new(0),
+                page_sizes: Mutex::new(Vec::new()),
+            }
         }
 
         fn page_sizes(&self) -> Vec<u32> {
@@ -477,10 +489,18 @@ mod tests {
 
     #[async_trait]
     impl NodeRegistryTrait for ScriptedRegistry {
-        async fn lookup_node(&self, _: &RequestContext, _: &str) -> Result<Option<NodeRegistration>, Failure> {
+        async fn lookup_node(
+            &self,
+            _: &RequestContext,
+            _: &str,
+        ) -> Result<Option<NodeRegistration>, Failure> {
             Ok(None)
         }
-        async fn register_node(&self, _: &RequestContext, _: NodeRegistration) -> Result<(), Failure> {
+        async fn register_node(
+            &self,
+            _: &RequestContext,
+            _: NodeRegistration,
+        ) -> Result<(), Failure> {
             Ok(())
         }
         async fn unregister_node(&self, _: &RequestContext, _: &str) -> Result<(), Failure> {
@@ -499,7 +519,12 @@ mod tests {
             *calls += 1;
             Ok((vec![NodeRegistration::default(); rows], next))
         }
-        async fn send_heartbeat(&self, _: &RequestContext, _: &str, _: Option<NodeCapacity>) -> Result<(), Failure> {
+        async fn send_heartbeat(
+            &self,
+            _: &RequestContext,
+            _: &str,
+            _: Option<NodeCapacity>,
+        ) -> Result<(), Failure> {
             Ok(())
         }
         async fn kickoff_seed_reconcile_ping(&self, _: String, _: String) -> Result<(), Failure> {
@@ -523,7 +548,9 @@ mod tests {
     async fn the_callers_page_size_is_asked_for_on_every_page() {
         let registry = ScriptedRegistry::new(vec![(2, "p2".into()), (1, String::new())]);
 
-        let all = list_all_nodes_paged(&registry, &ctx(), None, 7).await.unwrap();
+        let all = list_all_nodes_paged(&registry, &ctx(), None, 7)
+            .await
+            .unwrap();
 
         assert_eq!(all.len(), 3);
         assert_eq!(registry.page_sizes(), [7, 7]);
@@ -531,7 +558,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_page_is_read_to_the_end() {
-        let registry = ScriptedRegistry::new(vec![(2, "p2".into()), (3, "p3".into()), (1, String::new())]);
+        let registry =
+            ScriptedRegistry::new(vec![(2, "p2".into()), (3, "p3".into()), (1, String::new())]);
         let all = list_all_nodes(&registry, &ctx(), None).await.unwrap();
         assert_eq!(all.len(), 6);
         assert_eq!(registry.calls(), 3);

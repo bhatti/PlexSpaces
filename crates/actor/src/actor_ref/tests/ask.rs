@@ -22,7 +22,9 @@ use std::time::Duration;
 
 use plexspaces_proto::actor::v1::ActorVisibility;
 
-use super::common::{create_test_mailbox, create_test_message, create_test_registry, test_actor_id};
+use super::common::{
+    create_test_mailbox, create_test_message, create_test_registry, test_actor_id,
+};
 use crate::actor_ref::ActorRef;
 use crate::{ActorRefError, RequestContextExt};
 
@@ -79,7 +81,8 @@ async fn register(registry: &std::sync::Arc<crate::ActorRegistry>, actor_ref: &A
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 }
 
 /// A grant refusal of an ask is counted under the closed reason `namespace_not_allowed`.
@@ -100,12 +103,24 @@ fn an_ask_outside_the_grant_is_counted_with_the_namespace_not_allowed_reason() {
         );
         let guest = RequestContext::deployed_code("t1".to_string(), "other".to_string(), &[]);
         let result = actor_ref
-            .ask(&guest, create_test_message(b"q".to_vec()), Duration::from_secs(1))
+            .ask(
+                &guest,
+                create_test_message(b"q".to_vec()),
+                Duration::from_secs(1),
+            )
             .await;
-        assert!(matches!(result, Err(ActorRefError::NamespaceNotAllowed)), "{result:?}");
+        assert!(
+            matches!(result, Err(ActorRefError::NamespaceNotAllowed)),
+            "{result:?}"
+        );
     });
     assert_eq!(
-        counter_sum(&totals, "plexspaces_actor_ref_ask_errors_total", "reason", "namespace_not_allowed"),
+        counter_sum(
+            &totals,
+            "plexspaces_actor_ref_ask_errors_total",
+            "reason",
+            "namespace_not_allowed"
+        ),
         1
     );
 }
@@ -152,10 +167,15 @@ async fn an_ask_to_a_malformed_receiver_is_refused_with_the_id_named() {
     );
     let mut request = create_test_message(b"q".to_vec());
     request.receiver_id = "not-canonical".to_string();
-    let result = actor_ref.ask(&ask_test_ctx(), request, Duration::from_secs(1)).await;
+    let result = actor_ref
+        .ask(&ask_test_ctx(), request, Duration::from_secs(1))
+        .await;
     match result {
         Err(ActorRefError::SendFailed(text)) => {
-            assert!(text.starts_with("Invalid canonical ActorId 'not-canonical': "), "{text}")
+            assert!(
+                text.starts_with("Invalid canonical ActorId 'not-canonical': "),
+                "{text}"
+            )
         }
         other => panic!("expected SendFailed, got {other:?}"),
     }
@@ -178,12 +198,16 @@ async fn an_actor_asking_itself_is_refused() {
     let mut request = create_test_message(b"q".to_vec());
     request.sender_id = id.to_string();
     let message_id = request.id.clone();
-    let result = actor_ref.ask(&ask_test_ctx(), request, Duration::from_secs(1)).await;
+    let result = actor_ref
+        .ask(&ask_test_ctx(), request, Duration::from_secs(1))
+        .await;
     match result {
         Err(ActorRefError::SendFailed(text)) => assert_eq!(
             text,
             // `ask` stamps the request id (`req-` prefix) before it checks the addressing.
-            format!("Self-ask detected: actor {id} cannot ask itself (message_id=req-{message_id})")
+            format!(
+                "Self-ask detected: actor {id} cannot ask itself (message_id=req-{message_id})"
+            )
         ),
         other => panic!("expected SendFailed, got {other:?}"),
     }
@@ -212,12 +236,21 @@ fn an_unanswered_ask_times_out_and_is_counted_with_the_timeout_reason() {
         register(&registry, &actor_ref).await;
         // The 10 ms timeout elapses on the paused clock.
         let result = actor_ref
-            .ask(&ask_test_ctx(), create_test_message(b"request".to_vec()), Duration::from_millis(10))
+            .ask(
+                &ask_test_ctx(),
+                create_test_message(b"request".to_vec()),
+                Duration::from_millis(10),
+            )
             .await;
         assert!(matches!(result, Err(ActorRefError::Timeout)), "{result:?}");
     });
     assert_eq!(
-        counter_sum(&totals, "plexspaces_actor_ref_ask_errors_total", "reason", "timeout"),
+        counter_sum(
+            &totals,
+            "plexspaces_actor_ref_ask_errors_total",
+            "reason",
+            "timeout"
+        ),
         1
     );
 }

@@ -36,7 +36,8 @@ pub const TENANT_PAGE_POLICY: &str = "sandbox allow-scripts; frame-ancestors 'no
 
 /// The node's own dashboard pages: no framing, base-URI change or plugin content. The script
 /// source policy is a separate step, since the pages carry inline scripts.
-pub const DASHBOARD_PAGE_POLICY: &str = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+pub const DASHBOARD_PAGE_POLICY: &str =
+    "frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
 
 /// Sets `nosniff` and `Referrer-Policy: no-referrer` (replacing earlier values) and the
 /// `Content-Security-Policy` `policy` (one of this module's constants) unless the response
@@ -72,7 +73,10 @@ mod tests {
     #[test]
     fn a_policy_the_handler_set_is_not_replaced() {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(DOWNLOAD_POLICY));
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(DOWNLOAD_POLICY),
+        );
         insert_hardening_headers(&mut headers, DASHBOARD_PAGE_POLICY);
         assert_eq!(headers[CONTENT_SECURITY_POLICY], DOWNLOAD_POLICY);
         assert_eq!(headers.get_all(CONTENT_SECURITY_POLICY).iter().count(), 1);

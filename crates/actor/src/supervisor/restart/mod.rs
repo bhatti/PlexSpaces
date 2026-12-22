@@ -49,6 +49,6 @@ mod supervisor_restart;
 #[cfg(test)]
 mod tests;
 
-pub use policy::RestartPolicy;
 #[cfg(test)]
 pub(in crate::supervisor) use child_restart::RETIRE_PHASE_TIMEOUT;
+pub use policy::RestartPolicy;

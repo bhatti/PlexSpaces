@@ -131,9 +131,21 @@ impl DurabilityMetrics {
                 "plexspaces_journaling_replay_duration_seconds",
                 "tenant_id" => tenant_id.clone(), "namespace" => namespace.clone()
             ),
-            checkpoint_interval: CheckpointMetrics::new(&tenant_id, &namespace, CheckpointTrigger::Interval),
-            checkpoint_stop: CheckpointMetrics::new(&tenant_id, &namespace, CheckpointTrigger::Stop),
-            checkpoint_exit: CheckpointMetrics::new(&tenant_id, &namespace, CheckpointTrigger::Exit),
+            checkpoint_interval: CheckpointMetrics::new(
+                &tenant_id,
+                &namespace,
+                CheckpointTrigger::Interval,
+            ),
+            checkpoint_stop: CheckpointMetrics::new(
+                &tenant_id,
+                &namespace,
+                CheckpointTrigger::Stop,
+            ),
+            checkpoint_exit: CheckpointMetrics::new(
+                &tenant_id,
+                &namespace,
+                CheckpointTrigger::Exit,
+            ),
         }
     }
 }

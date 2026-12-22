@@ -33,8 +33,8 @@
 use plexspaces_actor::RequestContext;
 use plexspaces_common::paging::Page;
 use plexspaces_workflow::{
-    ExecutionStatus, CursorPageRequest, RecoveryScope, StepExecution, WorkflowDefinition, WorkflowError,
-    WorkflowExecution, WorkflowStorage,
+    CursorPageRequest, ExecutionStatus, RecoveryScope, StepExecution, WorkflowDefinition,
+    WorkflowError, WorkflowExecution, WorkflowStorage,
 };
 use std::future::Future;
 
@@ -74,7 +74,10 @@ where
         let page = fetch(request).await?;
         all.extend(page.items);
         if page.next.is_some() {
-            assert_ne!(page.next, last_token, "a page token repeated: the sweep is stuck");
+            assert_ne!(
+                page.next, last_token,
+                "a page token repeated: the sweep is stuck"
+            );
         }
         last_token = page.next.clone();
         match CursorPageRequest::following(limit, page.next) {
@@ -114,7 +117,10 @@ pub async fn full_history(
     ctx: &RequestContext,
     execution_id: &str,
 ) -> Result<Vec<StepExecution>, WorkflowError> {
-    collect(TEST_PAGE, |page| storage.get_step_execution_history(ctx, execution_id, page)).await
+    collect(TEST_PAGE, |page| {
+        storage.get_step_execution_history(ctx, execution_id, page)
+    })
+    .await
 }
 
 /// Every definition of the scope (optionally of a name prefix), by id then version.
@@ -123,7 +129,10 @@ pub async fn all_definitions(
     ctx: &RequestContext,
     name_prefix: Option<&str>,
 ) -> Result<Vec<WorkflowDefinition>, WorkflowError> {
-    collect(TEST_PAGE, |page| storage.list_definitions(ctx, name_prefix, page)).await
+    collect(TEST_PAGE, |page| {
+        storage.list_definitions(ctx, name_prefix, page)
+    })
+    .await
 }
 
 /// Every version of definition `id`.
@@ -132,7 +141,10 @@ pub async fn all_versions(
     ctx: &RequestContext,
     id: &str,
 ) -> Result<Vec<String>, WorkflowError> {
-    collect(TEST_PAGE, |page| storage.list_definition_versions(ctx, id, page)).await
+    collect(TEST_PAGE, |page| {
+        storage.list_definition_versions(ctx, id, page)
+    })
+    .await
 }
 
 /// Every execution of the scope in `statuses` (optionally of one node).

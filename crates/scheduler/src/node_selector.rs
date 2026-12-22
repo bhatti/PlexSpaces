@@ -18,17 +18,12 @@
 
 //! Node selector for resource-aware scheduling.
 //!
-//! ## Purpose
-//! Selects the best matching node for an actor based on:
-//! - Resource requirements (CPU, memory, disk, GPU)
-//! - Node labels (Kubernetes-inspired label selectors)
-//! - Placement preferences (preferred node, affinity/anti-affinity)
+//! Picks the node for an actor from resource requirements, node labels and placement
+//! preferences (preferred node, affinity/anti-affinity).
 //!
-//! ## Design
-//! - **Scoring Algorithm**: Bin-packing with resource utilization scoring
-//! - **Label Matching**: All required labels must match
-//! - **Resource Matching**: Available resources must meet requirements
-//! - **Placement Preferences**: Preferred nodes get higher scores, avoided nodes are excluded
+//! All required labels must match and free resources must cover the requirement. Survivors are
+//! scored by bin-packing utilization; preferred nodes score higher and avoided nodes are
+//! excluded.
 
 use plexspaces_proto::{
     common::v1::ResourceSpec,
@@ -85,15 +80,7 @@ pub type NodeSelectionResult<T> = Result<T, NodeSelectionError>;
 pub struct NodeSelector;
 
 impl NodeSelector {
-    /// Select the best matching node from available node capacities
-    ///
-    /// ## Arguments
-    /// * `requirements` - Actor resource requirements
-    /// * `node_capacities` - Map of node_id -> NodeCapacity
-    ///
-    /// ## Returns
-    /// `Ok((node_id, score))` - Selected node ID and its score
-    /// `Err(NodeSelectionError)` - If no matching node found
+    /// Best node id and its score, or `NodeSelectionError` when none matches.
     ///
     /// ## Algorithm
     /// 1. Filter nodes by label matching (all required labels must match)

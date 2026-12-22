@@ -18,7 +18,6 @@
 
 //! Extension trait for ApplicationManager with node-specific functionality
 //!
-//! ## Purpose
 //! Provides node-specific extensions to ApplicationManager that require
 //! knowledge of node-specific application types (SpecApplication, WasmApplication).
 
@@ -35,18 +34,22 @@ use std::sync::Arc;
 pub trait ApplicationManagerExt {
     /// Get ApplicationSpec from application (if available)
     ///
-    /// ## Purpose
     /// Attempts to extract ApplicationSpec from the application instance.
     /// Works for both SpecApplication and WasmApplication.
-    ///
-    /// ## Returns
-    /// ApplicationSpec if available, None otherwise
-    async fn get_application_spec(&self, ctx: &RequestContext, name: &str) -> Option<ApplicationSpec>;
+    async fn get_application_spec(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> Option<ApplicationSpec>;
 }
 
 impl ApplicationManagerExt for Arc<ApplicationManager> {
-    async fn get_application_spec(&self, ctx: &RequestContext, name: &str) -> Option<ApplicationSpec> {
+    async fn get_application_spec(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> Option<ApplicationSpec> {
         self.with_application(ctx, name, |app| app.declared_spec().cloned())
-                    .await
+            .await
     }
 }

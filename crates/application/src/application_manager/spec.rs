@@ -70,7 +70,11 @@ impl ApplicationManagerImpl {
             )));
         }
         let limit = std::time::Duration::from_secs(declared.seconds as u64);
-        Ok(if limit.is_zero() { DEFAULT_START_TIMEOUT } else { limit })
+        Ok(if limit.is_zero() {
+            DEFAULT_START_TIMEOUT
+        } else {
+            limit
+        })
     }
 
     pub(super) fn tracked_supervisor_count_for_app(app: &dyn Application) -> u32 {
@@ -81,12 +85,8 @@ impl ApplicationManagerImpl {
 
     /// Get ApplicationSpec from application (if available)
     ///
-    /// ## Purpose
     /// Attempts to extract ApplicationSpec from the application instance.
     /// This is a convenience method that works with node-specific application types.
-    ///
-    /// ## Returns
-    /// ApplicationSpec if available, None otherwise
     ///
     /// ## Note
     /// This method requires node-specific types (SpecApplication, WasmApplication).

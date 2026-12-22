@@ -43,10 +43,11 @@ pub(super) const GAUGE_NAMES: [&str; 5] = [
 /// (saturating), capped at `u32::MAX` for the manager's tracked count. A wrapped sum or a
 /// truncating cast would make a huge report look like an idle application.
 fn actor_total(actor_counts: &std::collections::HashMap<String, u64>) -> u32 {
-    let total = actor_counts
-        .get("total")
-        .copied()
-        .unwrap_or_else(|| actor_counts.values().fold(0u64, |a, b| a.saturating_add(*b)));
+    let total = actor_counts.get("total").copied().unwrap_or_else(|| {
+        actor_counts
+            .values()
+            .fold(0u64, |a, b| a.saturating_add(*b))
+    });
     u32::try_from(total).unwrap_or(u32::MAX)
 }
 
@@ -104,7 +105,9 @@ impl ApplicationManagerImpl {
         target: &mut plexspaces_proto::application::v1::ApplicationMetrics,
         delta: &plexspaces_proto::application::v1::ApplicationMetrics,
     ) {
-        Self::merge_u64_maps(&mut target.actor_counts, &delta.actor_counts, |a, b| a.saturating_add(b));
+        Self::merge_u64_maps(&mut target.actor_counts, &delta.actor_counts, |a, b| {
+            a.saturating_add(b)
+        });
         target.supervisor_count = target.supervisor_count.max(delta.supervisor_count);
         target.uptime_seconds = target.uptime_seconds.max(delta.uptime_seconds);
         target.message_count = target.message_count.saturating_add(delta.message_count);
@@ -163,7 +166,12 @@ impl ApplicationManagerImpl {
             .actor_counts
             .get("total")
             .copied()
-            .unwrap_or_else(|| metrics.actor_counts.values().fold(0u64, |a, b| a.saturating_add(*b)));
+            .unwrap_or_else(|| {
+                metrics
+                    .actor_counts
+                    .values()
+                    .fold(0u64, |a, b| a.saturating_add(*b))
+            });
         let current = [
             actor_count as f64,
             metrics.supervisor_count as f64,
@@ -175,7 +183,9 @@ impl ApplicationManagerImpl {
             .published_gauges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = published.insert(key.clone(), current).unwrap_or([0.0; GAUGE_NAMES.len()]);
+        let previous = published
+            .insert(key.clone(), current)
+            .unwrap_or([0.0; GAUGE_NAMES.len()]);
         self.add_gauge_deltas(key, |i| current[i] - previous[i]);
     }
 
@@ -219,14 +229,7 @@ impl ApplicationManagerImpl {
 
     /// Update application metrics
     ///
-    /// ## Purpose
     /// Update metrics for a running application.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    /// * `metrics` - Updated metrics
-    ///
     pub async fn update_metrics(
         &self,
         ctx: &RequestContext,
@@ -308,13 +311,7 @@ impl ApplicationManagerImpl {
 
     /// Update tracked actor count for an application
     ///
-    /// ## Purpose
     /// Updates the tracked actor count for metrics reporting.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    /// * `actor_count` - New actor count
     pub async fn update_actor_count(
         &self,
         ctx: &RequestContext,
@@ -364,13 +361,7 @@ impl ApplicationManagerImpl {
 
     /// Update tracked supervisor count for an application
     ///
-    /// ## Purpose
     /// Updates the tracked supervisor count for metrics reporting.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    /// * `supervisor_count` - New supervisor count
     pub async fn update_supervisor_count(
         &self,
         ctx: &RequestContext,
@@ -431,8 +422,15 @@ mod tests {
         };
         assert_eq!(actor_total(&counts(&[("total", 7), ("worker", 99)])), 7);
         assert_eq!(actor_total(&counts(&[("a", 2), ("b", 3)])), 5);
-        assert_eq!(actor_total(&counts(&[("a", u64::MAX), ("b", 1)])), u32::MAX, "sum saturates");
-        assert_eq!(actor_total(&counts(&[("total", u64::from(u32::MAX) + 1)])), u32::MAX);
+        assert_eq!(
+            actor_total(&counts(&[("a", u64::MAX), ("b", 1)])),
+            u32::MAX,
+            "sum saturates"
+        );
+        assert_eq!(
+            actor_total(&counts(&[("total", u64::from(u32::MAX) + 1)])),
+            u32::MAX
+        );
         assert_eq!(actor_total(&HashMap::new()), 0);
     }
 }

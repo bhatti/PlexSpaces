@@ -18,7 +18,6 @@
 
 //! # VM registry
 //!
-//! ## Purpose
 //! Finds the Firecracker VMs of this node and stops one by id, also when another process
 //! started it (the `plexspaces vm` CLI).
 //!
@@ -80,10 +79,6 @@ impl VmRegistry {
     }
 
     /// Discover the VMs in the runtime directory
-    ///
-    /// ## Returns
-    /// One entry per VM directory that holds a trusted API socket. A VM that does not answer
-    /// on its socket is listed as `Stopped`.
     pub async fn discover_vms(&self) -> FirecrackerResult<Vec<VmRegistryEntry>> {
         let mut vms = Vec::new();
         for vm_id in self.runtime.list_vm_ids()? {
@@ -124,12 +119,6 @@ impl VmRegistry {
 
     /// Find VM by ID
     ///
-    /// ## Arguments
-    /// * `vm_id` - VM identifier
-    ///
-    /// ## Returns
-    /// VM registry entry if found
-    ///
     /// ## Errors
     /// [`FirecrackerError::InvalidId`] for an id that is not `[A-Za-z0-9_-]{1,64}`.
     pub async fn find_vm(&self, vm_id: &str) -> FirecrackerResult<Option<VmRegistryEntry>> {
@@ -137,12 +126,6 @@ impl VmRegistry {
     }
 
     /// Get VM socket path from VM ID
-    ///
-    /// ## Arguments
-    /// * `vm_id` - VM identifier
-    ///
-    /// ## Returns
-    /// Socket path if VM is running
     pub async fn get_vm_socket_path(&self, vm_id: &str) -> FirecrackerResult<Option<String>> {
         Ok(self.find_vm(vm_id).await?.map(|entry| entry.socket_path))
     }
@@ -168,11 +151,14 @@ impl VmRegistry {
             .ok_or_else(|| FirecrackerError::VmNotFound(vm_id.to_string()))?;
 
         let client = FirecrackerApiClient::new(&socket);
-        if let Err(e) = timeout(grace, client.send_ctrl_alt_del()).await.unwrap_or_else(|_| {
-            Err(FirecrackerError::VmOperationFailed(
-                "Ctrl+Alt+Del timed out".to_string(),
-            ))
-        }) {
+        if let Err(e) = timeout(grace, client.send_ctrl_alt_del())
+            .await
+            .unwrap_or_else(|_| {
+                Err(FirecrackerError::VmOperationFailed(
+                    "Ctrl+Alt+Del timed out".to_string(),
+                ))
+            })
+        {
             tracing::warn!(vm_id = %vm_id, error = %e, "Graceful shutdown request failed; will kill");
         }
 
@@ -189,13 +175,18 @@ impl VmRegistry {
             ))
         })?;
         let raw = i32::try_from(pid).map_err(|_| {
-            FirecrackerError::VmOperationFailed(format!("Invalid pid {pid} recorded for VM {vm_id}"))
+            FirecrackerError::VmOperationFailed(format!(
+                "Invalid pid {pid} recorded for VM {vm_id}"
+            ))
         })?;
         tracing::warn!(vm_id = %vm_id, pid, "VM did not exit gracefully; sending SIGKILL");
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), nix::sys::signal::Signal::SIGKILL)
-            .map_err(|e| {
-                FirecrackerError::VmOperationFailed(format!("Failed to kill pid {pid}: {e}"))
-            })?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .map_err(|e| {
+            FirecrackerError::VmOperationFailed(format!("Failed to kill pid {pid}: {e}"))
+        })?;
         if wait_until_unreachable(socket, grace).await {
             Ok(())
         } else {
@@ -206,14 +197,6 @@ impl VmRegistry {
     }
 
     /// Register VM in ObjectRegistry
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext for tenant isolation (first parameter)
-    /// * `registry` - ObjectRegistry instance
-    /// * `vm_entry` - VM registry entry to register
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Design Notes
     /// Registers VM with ObjectTypeVm in the unified object registry.

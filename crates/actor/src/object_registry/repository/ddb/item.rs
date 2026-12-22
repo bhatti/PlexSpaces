@@ -57,14 +57,25 @@ pub(super) fn make_tenant_namespace(tenant_id: &str, namespace: &str) -> String 
 ///
 /// The scope key is self-delimiting and the object type is digits up to the next `/`, so the
 /// object id (the unparsed remainder) may contain any characters.
-pub(super) fn make_pk(tenant_id: &str, namespace: &str, object_type: i32, object_id: &str) -> String {
-    format!("{}/{object_type}/{object_id}", make_tenant_namespace(tenant_id, namespace))
+pub(super) fn make_pk(
+    tenant_id: &str,
+    namespace: &str,
+    object_type: i32,
+    object_id: &str,
+) -> String {
+    format!(
+        "{}/{object_type}/{object_id}",
+        make_tenant_namespace(tenant_id, namespace)
+    )
 }
 
 /// Partition key of the alias claim of `alias`: `ALIAS#{scope key}/{alias}`, so one alias per
 /// tenant and namespace. Registration keys start with a digit, so the two never collide.
 pub(super) fn make_alias_pk(tenant_id: &str, namespace: &str, alias: &str) -> String {
-    format!("ALIAS#{}/{alias}", make_tenant_namespace(tenant_id, namespace))
+    format!(
+        "ALIAS#{}/{alias}",
+        make_tenant_namespace(tenant_id, namespace)
+    )
 }
 
 /// GSI sort key `{object_type}#{object_id}`.
@@ -108,7 +119,12 @@ pub(super) fn keyset_start_key(key: &ObjectKey, source: PagedSource<'_>) -> Item
     let mut start = Item::from([
         (
             "pk".to_string(),
-            string(make_pk(&key.tenant_id, &key.namespace, key.object_type, &key.object_id)),
+            string(make_pk(
+                &key.tenant_id,
+                &key.namespace,
+                key.object_type,
+                &key.object_id,
+            )),
         ),
         ("sk".to_string(), string(SORT_KEY)),
     ]);
@@ -216,7 +232,10 @@ fn key_attributes(ctx: &RequestContext, registration: &ObjectRegistration) -> It
         ),
         (
             "object_type_id".to_string(),
-            string(make_type_id(registration.object_type, &registration.object_id)),
+            string(make_type_id(
+                registration.object_type,
+                &registration.object_id,
+            )),
         ),
         ("tenant_id".to_string(), string(ctx.tenant_id())),
         ("namespace".to_string(), string(ctx.namespace())),
@@ -232,9 +251,18 @@ fn state_attributes(registration: &ObjectRegistration, now: i64) -> Item {
         .as_ref()
         .map_or(now, |t| t.seconds);
     Item::from([
-        ("grpc_address".to_string(), string(&registration.grpc_address)),
-        ("grpc_address_key".to_string(), string(&grpc_address_key(registration))),
-        ("health_status".to_string(), number(registration.health_status)),
+        (
+            "grpc_address".to_string(),
+            string(&registration.grpc_address),
+        ),
+        (
+            "grpc_address_key".to_string(),
+            string(&grpc_address_key(registration)),
+        ),
+        (
+            "health_status".to_string(),
+            number(registration.health_status),
+        ),
         ("last_heartbeat".to_string(), number(last_heartbeat)),
         (
             "max_heartbeat_failures".to_string(),
@@ -262,11 +290,7 @@ fn optional_attributes(registration: &ObjectRegistration) -> [(&'static str, &St
 }
 
 /// The alias claim item that makes `owner_pk` the holder of `alias`.
-pub(super) fn alias_claim_item(
-    ctx: &RequestContext,
-    alias: &str,
-    owner_pk: &str,
-) -> Item {
+pub(super) fn alias_claim_item(ctx: &RequestContext, alias: &str, owner_pk: &str) -> Item {
     Item::from([
         (
             "pk".to_string(),
@@ -279,7 +303,9 @@ pub(super) fn alias_claim_item(
 
 /// The string attribute `name` of `item`.
 pub(super) fn string_attribute<'a>(item: &'a Item, name: &str) -> Option<&'a str> {
-    item.get(name).and_then(|v| v.as_s().ok()).map(String::as_str)
+    item.get(name)
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
 }
 
 /// Decodes the registration blob of `item`.

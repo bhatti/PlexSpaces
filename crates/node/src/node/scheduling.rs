@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Resource-aware scheduling of a node (Phase 4) and task routing to shard groups (Phase 5).
+//! Resource-aware scheduling of a node and task routing to shard groups.
 //!
 //! Startup builds the scheduler state store, the scheduling request channel, the claim-based
 //! background scheduler and the task router, stores the handles on the node (shutdown stops

@@ -48,7 +48,10 @@ impl ActorFactoryImpl {
         info: SpawnInfo,
     ) -> Result<ActorRef, FactoryError> {
         // Before any metadata is bound, so a refused spawn leaves nothing in the manager.
-        services.registry.ensure_actor_capacity_for(&info.scope, std::slice::from_ref(&info.id)).await?;
+        services
+            .registry
+            .ensure_actor_capacity_for(&info.scope, std::slice::from_ref(&info.id))
+            .await?;
         let (strategy, facet_config) = virtual_facet_settings(&actor).await?;
         let starts_eagerly = matches!(
             strategy,
@@ -116,7 +119,10 @@ async fn virtual_facet_settings(
         .as_any()
         .downcast_ref::<VirtualActorFacet>()
         .ok_or("Failed to downcast to VirtualActorFacet")?;
-    Ok((virtual_facet.get_activation_strategy().await, virtual_facet.get_config()))
+    Ok((
+        virtual_facet.get_activation_strategy().await,
+        virtual_facet.get_config(),
+    ))
 }
 
 /// Records the actor in the virtual actor manager.
@@ -134,11 +140,10 @@ async fn bind_virtual_metadata(
 ) -> Result<(), FactoryError> {
     // The manager's idle check reads the timeout from this facet, so it must carry the one the
     // actor was configured with, not a default.
-    let lifecycle_facet = virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(
-        facet_config,
-        VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
-    )
-    .map_err(|e| FactoryError::Other(e.to_string()))?);
+    let lifecycle_facet = virtual_actor_facet_to_lifecycle_facet(
+        VirtualActorFacet::new(facet_config, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY)
+            .map_err(|e| FactoryError::Other(e.to_string()))?,
+    );
     let facet = Arc::new(RwLock::new(lifecycle_facet));
 
     let instance_metadata = manager.get_metadata(&info.scope, &info.id).await;

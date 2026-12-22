@@ -1,57 +1,46 @@
-# gRPC Middleware - Authentication Building Blocks and Server Builder
+# plexspaces-grpc-middleware
 
-**Purpose**: The authentication primitives shared by the node's HTTP and gRPC surfaces, and the single-port gRPC + HTTP server builder.
+Authentication building blocks shared by the node's HTTP and gRPC surfaces, plus the single-port gRPC + HTTP server builder. It is **not** an interceptor chain: the node's gRPC stack is tower/axum layers in `plexspaces-node` (see [below](#what-lives-in-the-node-not-here)).
 
-## Overview
+```mermaid
+flowchart LR
+  JWT["jwt + jwt_keys<br/>user tokens (ES256)"] --> STAMP["stamp_identity_headers<br/>x-tenant-id, x-user-id, ..."]
+  NT["node_token<br/>node-to-node JWT"] --> NODE
+  SLA["service_locator_auth<br/>auth on? which key?"] --> NODE
+  STAMP --> NODE["plexspaces-node<br/>grpc_auth + HTTP middleware"]
+  SRV["http_server<br/>GrpcHttpServerBuilder"] --> NODE
+  ST["http_status<br/>gRPC code to HTTP"] --> NODE
+```
 
-- `jwt` / `jwt_keys`: user-token signing and validation (ES256 only) and `JwtClaims::stamp_identity_headers`, the one implementation that replaces the identity headers (`x-tenant-id`, `x-user-id`, `x-admin`, `x-user-roles`, `x-user-groups`, `x-node-caller`, `x-allowed-namespaces`) of a request with verified claims. The HTTP gateway and the node's gRPC auth layer both use it. `JwtClaims` is the proto message `plexspaces.security.v1.JwtClaims` (the token payload is its JSON form; serde comes from the generated code and `aud` reads a string or an array); its authorization rules (`allows_namespace`, `reaches_named_namespace`, the identity-header stamping, the request-context conversion) are the `JwtClaimsExt` extension trait, so import it where they are called.
-- `JwtClaims::namespaces` (`#[serde(default)]`, absent = none) is the token's namespace grant: names or `"*"`. `JwtClaims::allows_namespace(request_tenant, ns)` holds the matching rules once (a token reaches only its own tenant; the system scope, an admin with an empty tenant, reaches every tenant; within the tenant a `"*"` entry matches every name and the empty namespace, an admin matches everything, an empty `ns` is matched only by an admin or a `"*"` holder); `JwtClaims::reaches_named_namespace(ns)` is the tier-1 rule shared by the gRPC layer and the HTTP middleware (an unnamed namespace passes, a named one must be allowed), and `cap_requested_namespaces(minter, request_tenant, target, requested)` is the pure minter cap used when a token is issued or a user's grants are set (every requested entry must be allowed by the minter and, for another user's token, by that user's grant; the error `NamespaceGrantDenied` names the first entry refused). The rule itself is `plexspaces_common::namespace_grant_covers`, shared with `RequestContext::authorize_namespace`. `stamp_identity_headers` writes the grant as `x-allowed-namespaces` (exactly `*` for an admin or a `"*"` holder, else the comma-joined entries, nothing for none); `JwtClaims::identity_headers()` returns the stamped headers as a standalone map and `jwt::forward_identity(headers, metadata)` copies the tenant, user id, admin flag, grant and the request's valid `x-namespace` into the metadata of an in-process gRPC request (the one validating helper both HTTP-to-gRPC bridges use). Grant entries that are not valid namespace names are dropped when claims are stamped. The node's gRPC layer and HTTP middleware enforce the claim for header and path namespaces. `JwtKeyPair::sign_api_token(&ApiToken, ttl_secs)` signs a `JwtClaims` from the stored token record, so API and session tokens share one claim struct (an empty `aud` is not serialized). See [Security](../../docs/security.md#jwt-claims-http-and-grpc).
-- `node_token`: `NodeTokenMinter` mints the short-lived (120 s) JWT a node presents to its peers (`iss=plexspaces-node`, `aud=plexspaces-node-mesh`, `sub=node:<id>`, `node:` key id), cached and refreshed at half its life, implementing `plexspaces_actor::NodeTokenSource`. The minter takes an `Arc<dyn plexspaces_common::Clock>` (tests use `ManualClock`; because `jsonwebtoken` judges `exp`/`nbf` of a received token on the system clock, a test that validates what it mints starts its `ManualClock` at the system time, and one that needs an expired or premature token starts it in the past or future). `nbf` is backdated by `NODE_TOKEN_NBF_SKEW_SECS` (5 s) to absorb receiver clock skew; `exp` is exact. `validate_node_token` verifies it with zero leeway; the user-token validators reject node tokens, so neither is accepted for the other.
-- `jwt_keys::JwtKeyPair::from_config` resolves the key source with `plexspaces_common::resolve_jwt_key_source`, the one rule shared with config loading and startup validation: a non-blank `private_key_pem` or `private_key_file` in the config means the environment is ignored; otherwise `PLEXSPACES_JWT_PRIVATE_KEY` / `PLEXSPACES_JWT_PRIVATE_KEY_FILE` are read; blank values are unset; a PEM wins over a file when both remain. `load_or_generate` publishes a newly generated key by writing a private `0600` temp file (pid + ULID in its name) and hard-linking it to the target, then re-reading the target, so nodes starting together on a shared path all end with the same key (a `rename` would let each overwrite the last). The parent directory must support hard links. Only a node without seed nodes may generate a missing key file: `resolve_auth_snapshot` refuses it when `cluster_seed_nodes` is set, naming the path, because every node would otherwise hold a different key. `load` warns about a key file only when the group can write it or others can access it (`mode & 0o027`; a Secret mounted `0440` is fine). A crash between the temp write and its removal leaves a harmless `<name>.<pid>.<ulid>.tmp` file, and the temp name adds about 40 characters to the key file name (NAME_MAX).
-- `jwt_keys` parses and encodes keys with the RustCrypto `p256` crate (no hand-written DER or PEM): SEC1 and PKCS#8 ES256 keys load, the first private-key block of a multi-block file is used, a file with none is `JwtKeyError::NoPrivateKey`, and a key of another algorithm or curve is `InvalidKey`. The `kid` is the RFC 7638 thumbprint of the public key. `JwtKeyPair::jwks_json` is infallible because the JWK is built at construction. See [Security: key handling](../../docs/security.md#key-management).
-- Credential rejections (`JwtRejection`) carry only a stable client reason (`missing credential`, `invalid credential`, `expired credential`, from `RejectionKind::client_message`); the detail is a debug log. User tokens are validated with `exp` and `nbf` and a 60 s leeway (`USER_TOKEN_LEEWAY_SECS`). `sign_jwt_with_keypair` and `sign_api_token` return `JwtSignError`; `NodeTokenMinter` returns `plexspaces_actor::NodeTokenError`.
-- `service_locator_auth::resolve_auth_snapshot`: resolves, once, whether auth is enabled and the JWT key (a `ResolvedAuth`). With auth on the key must be persistent (never an ephemeral one, whatever `auto_generate_key` says, because a generated key differs per node and per restart; no HS256) or it errors, and the node refuses to start. The key is required even when `jwt.enable_jwt` is false, since node-to-node tokens use it. With auth off a configured but unusable key does not stop the node: it is logged as a warning and returned in `ResolvedAuth::key_error`.
-- `http_server::GrpcHttpServerBuilder`: serves tonic services and axum routes on one port. `wrap_grpc_routes` wraps every gRPC service in a layer (the node applies `node::grpc_auth` this way) and `service_names` lists the registered services so the node can check each has an access policy. `cors_allowed_origins` sets the CORS policy of the whole merged app (HTTP routes and gRPC-Web): none by default (no CORS headers, same-origin only), a list of exact origins, or `"*"` for development; an unparseable origin fails `build()` with `ServerBuildError::InvalidCorsOrigin`. `tcp_backlog(n)` sets the listen backlog (0 = 1024, capped by the kernel); the old `PLEXSPACES_TCP_BACKLOG` variable is not read (a `warn` is logged when it is set). `origin_is_allowed(allowed, served_hosts, loopback_bind, origin, host)` judges a WebSocket `Origin`: it must be in `allowed`, or equal the `Host` while that host is in `served_hosts` or is a loopback host on a loopback bind (DNS rebinding makes a bare `Origin == Host` rule unsafe). The listener sets `SO_REUSEADDR` but not `SO_REUSEPORT`, so another process cannot share the port.
-- This crate registers no HTTP route of its own (`http_routes` only merges the routes of other crates), so it has no route table; a test scans its production sources for every registration kind (`route`, `nest`, `nest_service`, `merge`, `fallback`, `fallback_service`, ...) and fails, naming the file, for any outside the allowlist (`http_server.rs`: `merge` and `fallback_service`). See [Security: Route tables](../../docs/security.md#route-tables).
-- `cert_gen`: development certificate generation (private keys are written with mode 0600 through a temp file and rename). `http_server::TlsServerConfig` loads the node's server certificate (and, for mutual TLS, the client CA) and builds the rustls configuration (ALPN `h2`, `http/1.1`) that the node's accept loop terminates TLS with.
-- `tests/node_transport_auth_test.rs`: real TLS handshake tests (CA and server certificate from `cert_gen`) of how the node token travels over `GrpcConnectionManager` channels: attached over TLS, withheld from plaintext peers, never sent by a TLS-configured manager to a plaintext peer, and sent over plaintext only to trusted seeds under the insecure opt-in.
+## Modules
 
-## gRPC stack of the node (not in this crate)
+| Module | What it gives you |
+|---|---|
+| `jwt`, `jwt_keys` | ES256 only. `JwtKeyPair` (load, generate, JWKS, `kid` = RFC 7638 thumbprint), sign/validate user tokens, `JwtClaimsExt` rules, `stamp_identity_headers`, `forward_identity`, `cap_requested_namespaces` |
+| `node_token` | `NodeTokenMinter`: 120 s JWT a node shows its peers (`iss=plexspaces-node`, `aud=plexspaces-node-mesh`, `sub=node:<id>`); `validate_node_token` |
+| `service_locator_auth` | `resolve_auth_snapshot`: decides once whether auth is on and loads the JWT key |
+| `http_server` | `GrpcHttpServerBuilder` (tonic + axum on one port, CORS, TCP backlog, `wrap_grpc_routes`), `TlsServerConfig`, `origin_is_allowed` for WebSocket `Origin` |
+| `http_status` | `http_status_of_code`: the one gRPC-code to HTTP-status table ([security](../../docs/security.md#http-status-of-a-failed-grpc-call)) |
+| `cert_gen` | Development CA and server certificates (private keys written 0600) |
 
-Authentication, metrics, tracing, the per-tenant rate limit, the failed-auth limit and compression are tower/axum layers and transport settings of `plexspaces_node`, configured under `runtime.grpc` in release.yaml; this crate keeps no interceptor chain. Decision: one implementation per concern, as layers over the node's final router (an interceptor chain only sees request metadata, cannot hold a body wrapper that learns the call's end, and would be a second pipeline next to the layers). See [Installation: gRPC server layers](../../docs/installation.md#grpc-server-layers).
+## Rules worth knowing
 
-## gRPC compression (transport setting)
+- **One stamping function.** `JwtClaims::stamp_identity_headers` replaces `x-tenant-id`, `x-user-id`, `x-admin`, `x-user-roles`, `x-user-groups`, `x-node-caller` and `x-allowed-namespaces` with verified claims; the HTTP gateway and gRPC layer both use it, so a client cannot forge them. See [Security](../../docs/security.md#jwt-claims-http-and-grpc).
+- **Namespace grant.** `JwtClaims::namespaces` holds names or `"*"` (absent = none). `allows_namespace` is the single matching rule (a token reaches only its own tenant; an admin with an empty tenant reaches all). It is stamped as `x-allowed-namespaces`.
+- **Key source.** A non-blank `private_key_pem` / `private_key_file` in config wins and the environment is ignored; otherwise `PLEXSPACES_JWT_PRIVATE_KEY[_FILE]` is read. `load_or_generate` publishes a new key with a temp file plus hard link, so nodes starting together on a shared path end with the same key. Only a node with no seed nodes may generate a missing key file.
+- **Auth on needs a persistent key** (never a generated ephemeral one; no HS256), or the node refuses to start. The key is needed even with `jwt.enable_jwt: false` because node tokens use it.
+- **Token types are separate.** User validators use a 60 s leeway and reject node tokens; `validate_node_token` uses zero leeway and rejects user tokens. A captured node token is replayable until it expires; rotating the JWT key invalidates all of them.
+- **Rejections are vague on purpose.** `JwtRejection` shows clients only `missing`, `invalid` or `expired credential`; the detail goes to a debug log.
+- **No routes here.** This crate registers no HTTP route; a test fails if production code adds one outside `http_server.rs`.
 
-Compression is done by tonic's message codec, so it is configured on every generated server and client, not by an interceptor. `runtime.grpc.compression` in release.yaml (`mode`: `off` default, `accept_only`, `enabled`; `algorithm`: `gzip` default, `zstd`) becomes a `plexspaces_actor::GrpcCompression`:
+## What lives in the node, not here
 
-- Servers: the node builds each registered service with `plexspaces_actor::grpc_server!(XServer::new(svc), compression)`. A server accepts gzip and zstd requests whenever the mode is not `off` and compresses a response only when the caller advertised support in `grpc-accept-encoding`.
-- Clients: every `NodeChannel` from `GrpcConnectionManager` carries the settings; `plexspaces_actor::grpc_client!(XClient, channel)` builds the typed client. Requests are compressed only in `enabled` mode.
-- `tests/grpc_compression_test.rs` records the headers on the wire; `crates/node/tests/suite/grpc_compression_startup_tests.rs` checks that every service of a started node accepts compressed requests.
+Authentication policy (`plexspaces_node::grpc_auth`), metrics, tracing, the per-tenant rate limit, the failed-auth limit and compression are layers and transport settings of `plexspaces-node`, configured under `runtime.grpc` ([layers](../../docs/installation.md#grpc-server-layers), [compression](../../docs/installation.md#grpc-compression)). The node does not enforce inbound mTLS; outbound inter-node TLS is on only when `security.mtls.enable_mtls` is set. See [Security](../../docs/security.md).
 
-See [Installation: gRPC compression](../../docs/installation.md#grpc-compression).
+## Tests
 
-## What the node uses
+`tests/` has ES256 auth, gRPC compression (headers on the wire) and node-token-over-TLS integration tests. `cargo test -p plexspaces-grpc-middleware`.
 
-The node's gRPC authentication is `plexspaces_node::grpc_auth` (a method policy table plus user JWTs and node tokens), applied through `GrpcHttpServerBuilder::wrap_grpc_routes`. Inbound mTLS is NOT enforced by the node: it serves one plain listener and never verifies client certificates. See [Security](../../docs/security.md) for the trust model.
+## Dependencies and dependents
 
-## HTTP status of a gRPC failure
-
-`http_status::http_status_of_code` is the one mapping from a `tonic::Code` to an HTTP status
-(the grpc-gateway table, exhaustive over the codes). The node's actor gateway, every dashboard
-handler and the gRPC-Web rejection of the auth layer use it, so a failure has the same status on
-every surface. The table is in [Security](../../docs/security.md#http-status-of-a-failed-grpc-call).
-
-## Dependencies
-
-- `plexspaces_proto`, `plexspaces_common`, `plexspaces_actor` (for `NodeTokenSource` and the call-kind headers), `tonic`, `axum`, `jsonwebtoken`, `p256` (key parsing and encoding), `ring`, `rcgen` (certificate generation).
-
-## Dependents
-
-- `plexspaces_node`: applies the gRPC auth layer and starts the server.
-- `plexspaces_services` and `plexspaces_dashboard`: JWT key and claims types.
-- `plexspaces_cli`: token generation.
-
-## References
-
-- [Security](../../docs/security.md)
-- [Architecture](../../docs/architecture.md)
+Depends on `plexspaces-proto`, `-common`, `-actor` (`NodeTokenSource`), tonic, axum, `jsonwebtoken`, `p256`, `rcgen`, rustls. Used by `plexspaces-node`, `-services`, `-dashboard`, `-cli`.

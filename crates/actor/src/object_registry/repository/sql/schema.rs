@@ -54,9 +54,15 @@ const INDEXES: [&str; 11] = [
 
 /// Creates the table and indexes if they do not exist (idempotent).
 pub(super) async fn ensure_schema(pool: &Pool<Sqlite>) -> RepositoryResult<()> {
-    sqlx::query(TABLE).execute(pool).await.map_err(storage_err)?;
+    sqlx::query(TABLE)
+        .execute(pool)
+        .await
+        .map_err(storage_err)?;
     for index in INDEXES {
-        sqlx::query(sqlx::AssertSqlSafe(index)).execute(pool).await.map_err(storage_err)?;
+        sqlx::query(sqlx::AssertSqlSafe(index))
+            .execute(pool)
+            .await
+            .map_err(storage_err)?;
     }
     debug!("Object registry SQLite schema created");
     Ok(())
@@ -68,23 +74,37 @@ mod tests {
     use sqlx::Row;
 
     async fn plan(pool: &Pool<Sqlite>, filter: &str) -> String {
-        let sql = format!("EXPLAIN QUERY PLAN SELECT registration_blob FROM object_registrations WHERE {filter}");
-        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch_all(pool).await.unwrap();
-        rows.iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<_>>().join(";")
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT registration_blob FROM object_registrations WHERE {filter}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(";")
     }
 
     /// The address lookup must seek on the index for tenant scope AND system scope (no tenant
     /// predicate); a tenant-leading index would scan the node rows of every tenant.
     #[tokio::test]
     async fn address_lookup_uses_the_address_index_in_both_scopes() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().connect(":memory:").await.unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect(":memory:")
+            .await
+            .unwrap();
         ensure_schema(&pool).await.unwrap();
         for filter in [
             "object_type = 7 AND grpc_address_key = 'h:1'",
             "tenant_id = 't' AND namespace = 'n' AND object_type = 7 AND grpc_address_key = 'h:1'",
         ] {
             let plan = plan(&pool, filter).await;
-            assert!(plan.contains("idx_object_registrations_address_key"), "{filter}: {plan}");
+            assert!(
+                plan.contains("idx_object_registrations_address_key"),
+                "{filter}: {plan}"
+            );
         }
     }
 }

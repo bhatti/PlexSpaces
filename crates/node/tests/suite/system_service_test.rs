@@ -19,24 +19,24 @@
 //! Unit tests for SystemService implementation
 
 use plexspaces_node::{Node, NodeBuilder};
-use plexspaces_test_utils::test_db::TestDb;
+use plexspaces_proto::system::v1::system_service_client::SystemServiceClient;
 use plexspaces_proto::system::v1::system_service_server::SystemService;
+use plexspaces_proto::system::v1::ShutdownRequest;
 use plexspaces_proto::system::v1::{
     CreateBackupRequest, GetConfigRequest, GetDetailedHealthRequest, GetHealthRequest,
     GetLogsRequest, GetMetricsRequest, GetNodeReadinessRequest, GetShutdownStatusRequest,
     GetSystemInfoRequest, ListBackupsRequest, LivenessProbeRequest, ReadinessProbeRequest,
     StartupProbeRequest,
 };
-use plexspaces_proto::system::v1::system_service_client::SystemServiceClient;
-use plexspaces_proto::system::v1::ShutdownRequest;
 use plexspaces_service_traits::NodeShutdown;
 use plexspaces_services::host_metrics::HostMetricsSampler;
 use plexspaces_services::system_service::SystemServiceImpl;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 use tonic::Request;
 
-use plexspaces_test_utils::net::reserve_free_port;
 use super::test_helpers::{start_node_until_listening, HANG_GUARD};
+use plexspaces_test_utils::net::reserve_free_port;
 
 /// Helper to create a test node
 async fn create_test_node() -> (TestDb, Arc<Node>) {
@@ -127,15 +127,26 @@ async fn test_get_metrics() {
         interval: None,
     });
 
-    let inner = service.get_metrics(request).await.expect("get_metrics").into_inner();
+    let inner = service
+        .get_metrics(request)
+        .await
+        .expect("get_metrics")
+        .into_inner();
 
     ulid::Ulid::from_string(&inner.request_id).expect("request_id is a ULID");
     assert_eq!(inner.metrics.len(), 1, "one SystemMetrics for this machine");
     let metrics = &inner.metrics[0];
-    let memory = metrics.memory.as_ref().expect("host memory is always measurable");
+    let memory = metrics
+        .memory
+        .as_ref()
+        .expect("host memory is always measurable");
     assert!(memory.total_mb > 0);
     assert!(memory.used_mb <= memory.total_mb);
-    assert!((0.0..=100.0).contains(&memory.usage_percent), "{}", memory.usage_percent);
+    assert!(
+        (0.0..=100.0).contains(&memory.usage_percent),
+        "{}",
+        memory.usage_percent
+    );
     // This service has no view of actors, so it sets no component counters.
     assert!(metrics.components.is_none());
     assert!(metrics.timestamp.as_ref().expect("timestamp").seconds > 0);
@@ -358,21 +369,34 @@ async fn the_shutdown_rpc_is_accepted_and_the_started_node_shuts_down_once_in_th
             .build()
             .await,
     );
-    let _running = start_node_until_listening(node.clone()).await.expect("the node starts");
-    assert_eq!(node.shutdown_result(), None, "nothing has asked the node to stop");
+    let _running = start_node_until_listening(node.clone())
+        .await
+        .expect("the node starts");
+    assert_eq!(
+        node.shutdown_result(),
+        None,
+        "nothing has asked the node to stop"
+    );
     let mut client = SystemServiceClient::connect(format!("http://127.0.0.1:{port}"))
         .await
         .expect("the node accepts gRPC connections");
 
     let response = client
-        .shutdown(ShutdownRequest { request_id: "shutdown-1".to_string(), ..Default::default() })
+        .shutdown(ShutdownRequest {
+            request_id: "shutdown-1".to_string(),
+            ..Default::default()
+        })
         .await
         .expect("Shutdown is accepted")
         .into_inner();
 
     assert!(response.accepted);
     assert_eq!(response.request_id, "shutdown-1");
-    assert!(response.message.starts_with("Shutdown accepted; "), "{}", response.message);
+    assert!(
+        response.message.starts_with("Shutdown accepted; "),
+        "{}",
+        response.message
+    );
     // The call answered without waiting for the node; this joins the sequence it started.
     tokio::time::timeout(HANG_GUARD, node.shutdown(HANG_GUARD))
         .await
@@ -380,16 +404,28 @@ async fn the_shutdown_rpc_is_accepted_and_the_started_node_shuts_down_once_in_th
         .expect("the shutdown succeeded");
     assert_eq!(node.shutdown_result(), Some(Ok(())));
     let reporter = node.health_reporter().await.expect("health reporter");
-    assert!(reporter.is_shutting_down().await, "the node went NOT_SERVING");
+    assert!(
+        reporter.is_shutting_down().await,
+        "the node went NOT_SERVING"
+    );
 
     // A second call is accepted too and starts no second sequence.
-    let service = SystemServiceImpl::new(reporter, Arc::new(HostMetricsSampler::new()), node.clone());
+    let service =
+        SystemServiceImpl::new(reporter, Arc::new(HostMetricsSampler::new()), node.clone());
     let again = service
         .shutdown(Request::new(ShutdownRequest::default()))
         .await
         .expect("a repeated Shutdown is accepted")
         .into_inner();
     assert!(again.accepted);
-    assert!(again.message.contains("already in progress or finished"), "{}", again.message);
-    assert_eq!(node.shutdown_result(), Some(Ok(())), "the stored result is unchanged");
+    assert!(
+        again.message.contains("already in progress or finished"),
+        "{}",
+        again.message
+    );
+    assert_eq!(
+        node.shutdown_result(),
+        Some(Ok(())),
+        "the stored result is unchanged"
+    );
 }

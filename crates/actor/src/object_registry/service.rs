@@ -24,8 +24,8 @@
 use super::error::ObjectRegistryError;
 use super::registry::ObjectRegistryImpl;
 use crate::{
-    DiscoverOptions, HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry,
-    RegisterResult, Service, StaleObservation,
+    DiscoverOptions, HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry, RegisterResult,
+    Service, StaleObservation,
 };
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
@@ -55,7 +55,9 @@ impl ObjectRegistry for ObjectRegistryImpl {
         // Ids are unique per object type, so a lookup names its type; `None` is rejected as
         // an unspecified type.
         let object_type = object_type.unwrap_or(ObjectType::ObjectTypeUnspecified);
-        self.lookup(ctx, object_type, object_id).await.map_err(boxed)
+        self.lookup(ctx, object_type, object_id)
+            .await
+            .map_err(boxed)
     }
 
     async fn lookup_full(
@@ -64,7 +66,9 @@ impl ObjectRegistry for ObjectRegistryImpl {
         object_type: ObjectType,
         object_id: &str,
     ) -> Result<Option<ObjectRegistration>, BoxedError> {
-        self.lookup(ctx, object_type, object_id).await.map_err(boxed)
+        self.lookup(ctx, object_type, object_id)
+            .await
+            .map_err(boxed)
     }
 
     async fn register(

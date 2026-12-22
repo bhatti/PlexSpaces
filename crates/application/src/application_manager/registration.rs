@@ -49,25 +49,17 @@ pub(super) struct Prepared {
 impl ApplicationManagerImpl {
     /// Register an application
     ///
-    /// Records metrics and logs for observability.
-    /// ## Purpose
-    /// Add an application to the manager without starting it.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; tenant comes from auth and namespace is normalized to the application ID
-    /// * `app` - Application implementation
-    ///
-    /// ## Returns
-    /// * `Ok(())` - Application registered successfully
-    /// * `Err(ApplicationError)` - The tenant already has an application with the same name, the
-    ///   tenant is empty, or the application's settings (start timeout) are invalid
+    /// Add an application to the manager without starting it; the tenant comes from `ctx`.
+    /// Fails if the tenant already has an application of that name, the tenant is empty, or the
+    /// settings (start timeout) are invalid.
     pub async fn register(
         &self,
         ctx: &RequestContext,
         app: Box<dyn Application>,
     ) -> Result<(), ApplicationError> {
         let prepared = self.prepare_registration(ctx, app.as_ref()).await?;
-        self.register_in_object_registry(&prepared, app.name()).await?;
+        self.register_in_object_registry(&prepared, app.name())
+            .await?;
         self.insert_instance(prepared, app).await
     }
 
@@ -80,7 +72,8 @@ impl ApplicationManagerImpl {
     ) -> Option<Duration> {
         let key = Self::key(ctx, name);
         let apps = self.applications.read().await;
-        apps.get(&key).and_then(|instance| instance.shutdown_timeout)
+        apps.get(&key)
+            .and_then(|instance| instance.shutdown_timeout)
     }
 
     /// Validates the application and works out its key and settings. Touches no shared state
@@ -218,30 +211,20 @@ impl ApplicationManagerImpl {
 
     /// Unregister an application
     ///
-    /// ## Purpose
     /// Remove an application from the manager. The application must be stopped first.
     /// For WASM applications, returns the module hash so the caller can evict the
-    /// compiled module from cache (cleanup to avoid memory leaks).
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    ///
-    /// ## Returns
-    /// * `Ok(Some(hash))` - WASM app unregistered; caller should evict module with this hash
-    /// * `Ok(None)` - Non-WASM app unregistered
-    /// * `Err(ApplicationError)` - The tenant has no such application, or it is still running
+    /// compiled module from cache (`None` for non-WASM applications). Fails if the tenant has no
+    /// such application or it is still running.
     ///
     /// Design decision: the state check and the claim are one step under the table lock (the
     /// instance moves to `Stopping`, so a start or a second unregister is refused). The cleanup
     /// destroys everything the (tenant, application id) owns, so the entry stays in the table, and
     /// the key stays reserved against a concurrent deploy, until cleanup and the registry removal
     /// are done. A guard settles the state when the call fails or its future is dropped: one rule
-    /// for every step after the cleanup began (the cleanup itself or the registry removal): the
-    /// application is `Failed` (`CleanupFailed`, never startable, unregister allowed) until an
-    /// unregister completes. Rejected: restoring the previous state (a half-cleaned application
-    /// looks startable) and removing the entry first (a concurrent deploy of the id is wiped by
-    /// the cleanup).
+    /// for every step after the cleanup began: the application is `Failed` (`CleanupFailed`,
+    /// never startable, unregister allowed) until an unregister completes. Rejected: restoring
+    /// the previous state (a half-cleaned application looks startable) and removing the entry
+    /// first (a concurrent deploy of the id is wiped by the cleanup).
     pub async fn unregister(
         &self,
         ctx: &RequestContext,
@@ -286,11 +269,20 @@ impl ApplicationManagerImpl {
     pub(super) async fn claim_for_unregister(
         &self,
         key: &AppKey,
-    ) -> Result<(Arc<tokio::sync::Mutex<Box<dyn Application>>>, TransitionGuard), ApplicationError> {
+    ) -> Result<
+        (
+            Arc<tokio::sync::Mutex<Box<dyn Application>>>,
+            TransitionGuard,
+        ),
+        ApplicationError,
+    > {
         let mut apps = self.applications.write().await;
         let instance = apps.get_mut(key).ok_or_else(|| not_found(&key.name))?;
         Self::ensure_unregisterable(&key.name, instance.state.clone())?;
-        let previous = std::mem::replace(&mut instance.state, ApplicationState::ApplicationStateStopping);
+        let previous = std::mem::replace(
+            &mut instance.state,
+            ApplicationState::ApplicationStateStopping,
+        );
         let guard = TransitionGuard::new(self, key, previous);
         Ok((Arc::clone(&instance.app), guard))
     }
@@ -308,14 +300,19 @@ impl ApplicationManagerImpl {
         };
         // tenant-source: the registered key's tenant; the application is its own namespace.
         let ctx = RequestContext::new_without_auth(key.tenant_id.clone(), key.name.clone());
-        object_registrations::unregister_application(&object_registry, &ctx, &key.name, node_context.id())
-            .await
-            .map_err(|err| {
-                ApplicationError::Other(format!(
-                    "Failed to unregister application '{}' from object registry: {}",
-                    key.name, err
-                ))
-            })
+        object_registrations::unregister_application(
+            &object_registry,
+            &ctx,
+            &key.name,
+            node_context.id(),
+        )
+        .await
+        .map_err(|err| {
+            ApplicationError::Other(format!(
+                "Failed to unregister application '{}' from object registry: {}",
+                key.name, err
+            ))
+        })
     }
 
     /// Only an application that is not running and not in the middle of a start or stop may be

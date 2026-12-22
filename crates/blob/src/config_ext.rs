@@ -102,7 +102,8 @@ impl BlobConfigExt for BlobConfig {
     }
 
     fn expiry_sweep_jitter(&self) -> u32 {
-        self.expiry_sweep_jitter_percent.unwrap_or(DEFAULT_EXPIRY_SWEEP_JITTER_PERCENT)
+        self.expiry_sweep_jitter_percent
+            .unwrap_or(DEFAULT_EXPIRY_SWEEP_JITTER_PERCENT)
     }
 
     fn expiry_sweep_batch(&self) -> i64 {

@@ -25,9 +25,8 @@ use super::common::{
 use super::schema::ensure_schema;
 use crate::object_registry::repository::scope::own_tenant_only;
 use crate::object_registry::repository::{
-    grpc_address_key,
-    fill_keyset_page, keyset_cursor, KeysetBatch, max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository,
-    RepositoryError, RepositoryResult,
+    fill_keyset_page, grpc_address_key, keyset_cursor, max_heartbeat_failures, DiscoverFilter,
+    HeartbeatFailure, KeysetBatch, ObjectRegistryRepository, RepositoryError, RepositoryResult,
 };
 use async_trait::async_trait;
 use plexspaces_common::{Clock, RequestContext, RequestContextExt};
@@ -43,8 +42,11 @@ use tracing::instrument;
 
 /// The `health_status` column of `row` as a status.
 fn status_of(row: &SqliteRow) -> RepositoryResult<HealthStatus> {
-    Ok(HealthStatus::try_from(row.try_get::<i64, _>("health_status").map_err(storage_err)? as i32)
-        .unwrap_or(HealthStatus::HealthStatusUnknown))
+    Ok(HealthStatus::try_from(
+        row.try_get::<i64, _>("health_status")
+            .map_err(storage_err)? as i32,
+    )
+    .unwrap_or(HealthStatus::HealthStatusUnknown))
 }
 
 const UPSERT: &str = r#"
@@ -72,11 +74,7 @@ const UPSERT: &str = r#"
         registration_blob = excluded.registration_blob
 "#;
 
-/// SQLite Object Registry Repository.
-///
-/// ## Purpose
-/// Persistent storage in the `object_registrations` table for embedded deployments.
-/// Queries are scoped by the tenant and namespace of the caller's `RequestContext`.
+/// SQLite object registry repository (table `object_registrations`), for embedded deployments.
 #[derive(Clone)]
 pub struct SqliteObjectRegistryRepository {
     pub(super) pool: Pool<Sqlite>,
@@ -135,7 +133,12 @@ impl SqliteObjectRegistryRepository {
             .unwrap_or_else(|_| default_health.unwrap_or(registration.health_status));
         let failure_count = row.try_get("heartbeat_failure_count").unwrap_or(0);
         let max_failures = row.try_get("max_heartbeat_failures").unwrap_or(3);
-        merge_indexed_columns(&mut registration, health_status, failure_count, max_failures);
+        merge_indexed_columns(
+            &mut registration,
+            health_status,
+            failure_count,
+            max_failures,
+        );
         if let Ok(Some(secs)) = row.try_get::<Option<i64>, _>("last_heartbeat") {
             merge_heartbeat_seconds(&mut registration, secs);
         }
@@ -155,7 +158,8 @@ impl SqliteObjectRegistryRepository {
     ) -> RepositoryResult<Vec<ObjectRegistration>> {
         const COLUMNS: &str = "tenant_id, namespace, object_type, object_id, registration_blob, \
             last_heartbeat, health_status, heartbeat_failure_count, max_heartbeat_failures";
-        const ORDER: &str = "ORDER BY tenant_id ASC, namespace ASC, object_type ASC, object_id ASC LIMIT ?";
+        const ORDER: &str =
+            "ORDER BY tenant_id ASC, namespace ASC, object_type ASC, object_id ASC LIMIT ?";
         let (where_clause, bindings) = filter_clause(ctx, filter);
         let first_sql =
             format!("SELECT {COLUMNS} FROM object_registrations WHERE {where_clause} {ORDER}");
@@ -167,12 +171,18 @@ impl SqliteObjectRegistryRepository {
         let (first_sql, next_sql) = (&first_sql, &next_sql);
         fill_keyset_page(filter, limit, after, |after, size| async move {
             let rows = match &after {
-                None => bind_all(sqlx::query(sqlx::AssertSqlSafe(first_sql.as_str())), bindings),
-                Some(key) => bind_all(sqlx::query(sqlx::AssertSqlSafe(next_sql.as_str())), bindings)
-                    .bind(&key.tenant_id)
-                    .bind(&key.namespace)
-                    .bind(key.object_type)
-                    .bind(&key.object_id),
+                None => bind_all(
+                    sqlx::query(sqlx::AssertSqlSafe(first_sql.as_str())),
+                    bindings,
+                ),
+                Some(key) => bind_all(
+                    sqlx::query(sqlx::AssertSqlSafe(next_sql.as_str())),
+                    bindings,
+                )
+                .bind(&key.tenant_id)
+                .bind(&key.namespace)
+                .bind(key.object_type)
+                .bind(&key.object_id),
             }
             .bind(size as i64)
             .fetch_all(pool)
@@ -192,14 +202,21 @@ impl SqliteObjectRegistryRepository {
                     object_id: row.try_get("object_id").map_err(storage_err)?,
                 }),
             };
-            Ok(KeysetBatch { registrations, last_key, fetched: rows.len() })
+            Ok(KeysetBatch {
+                registrations,
+                last_key,
+                fetched: rows.len(),
+            })
         })
         .await
     }
 }
 
 /// WHERE conditions and string bindings for a discover/count query.
-pub(super) fn filter_clause(ctx: &RequestContext, filter: &DiscoverFilter) -> (String, Vec<String>) {
+pub(super) fn filter_clause(
+    ctx: &RequestContext,
+    filter: &DiscoverFilter,
+) -> (String, Vec<String>) {
     let mut conditions = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
     // Condition and bindings are pushed together, so their order cannot drift apart.
@@ -246,7 +263,10 @@ pub(super) fn filter_clause(ctx: &RequestContext, filter: &DiscoverFilter) -> (S
         add("grpc_address_key = ?", key.clone());
     }
     if let Some(before) = filter.last_heartbeat_before {
-        add("(last_heartbeat IS NULL OR last_heartbeat < ?)", before.to_string());
+        add(
+            "(last_heartbeat IS NULL OR last_heartbeat < ?)",
+            before.to_string(),
+        );
     }
     if let Some(after) = filter.last_heartbeat_after {
         add("last_heartbeat > ?", after.to_string());
@@ -261,7 +281,10 @@ pub(super) fn filter_clause(ctx: &RequestContext, filter: &DiscoverFilter) -> (S
 }
 
 /// WHERE conditions and string bindings for the distinct-tenant queries.
-pub(super) fn tenant_listing_clause(ctx: &RequestContext, object_type: ObjectType) -> (String, Vec<String>) {
+pub(super) fn tenant_listing_clause(
+    ctx: &RequestContext,
+    object_type: ObjectType,
+) -> (String, Vec<String>) {
     let mut conditions = vec!["object_type = ?".to_string()];
     let mut bindings = vec![(object_type as i32).to_string()];
     // Admin sees all tenants, so their own tenant_id is not a filter.
@@ -398,7 +421,9 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             return Ok(Vec::new());
         }
         if let Some(cursor) = cursor {
-            return self.discover_keyset(ctx, filter, cursor.key().cloned(), limit).await;
+            return self
+                .discover_keyset(ctx, filter, cursor.key().cloned(), limit)
+                .await;
         }
         let (where_clause, bindings) = filter_clause(ctx, filter);
         let sql = format!(
@@ -601,7 +626,8 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
         .await
         .map_err(storage_err)?;
 
-        row.map(|row| Self::decode_indexed_row(&row, Some(0))).transpose()
+        row.map(|row| Self::decode_indexed_row(&row, Some(0)))
+            .transpose()
     }
 
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), object_id = %object_id))]
@@ -654,9 +680,12 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             .ok_or_else(|| RepositoryError::NotFound(object_id.to_string()))?,
         };
         Ok(HeartbeatFailure {
-            failures: row.try_get::<i64, _>("heartbeat_failure_count").map_err(storage_err)? as u32,
+            failures: row
+                .try_get::<i64, _>("heartbeat_failure_count")
+                .map_err(storage_err)? as u32,
             status: HealthStatus::try_from(
-                row.try_get::<i64, _>("health_status").map_err(storage_err)? as i32,
+                row.try_get::<i64, _>("health_status")
+                    .map_err(storage_err)? as i32,
             )
             .unwrap_or(HealthStatus::HealthStatusUnknown),
         })
@@ -748,10 +777,13 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
             "UPDATE object_registrations SET health_status = 3, updated_at = ? WHERE {}",
             conditions.join(" AND ")
         );
-        let result = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.now_unix()), &bindings)
-            .execute(&self.pool)
-            .await
-            .map_err(storage_err)?;
+        let result = bind_all(
+            sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.now_unix()),
+            &bindings,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
         Ok(result.rows_affected())
     }
 
@@ -772,7 +804,10 @@ impl ObjectRegistryRepository for SqliteObjectRegistryRepository {
         // before LIMIT), so stale entries of other types cannot crowd out the ones asked for.
         let filter = DiscoverFilter {
             object_type,
-            health_statuses: vec![HealthStatus::HealthStatusHealthy, HealthStatus::HealthStatusDegraded],
+            health_statuses: vec![
+                HealthStatus::HealthStatusHealthy,
+                HealthStatus::HealthStatusDegraded,
+            ],
             last_heartbeat_before: Some(self.now_unix() - threshold_seconds),
             ..Default::default()
         };

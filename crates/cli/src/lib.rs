@@ -18,6 +18,6 @@
 
 //! PlexSpaces CLI Library
 //!
-//! This module exposes CLI functionality for testing and programmatic use.
+//! Exposes the `security` helpers (certificates, release config, JWT) so tests can call them.
 
 pub mod security;

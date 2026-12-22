@@ -16,19 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! SQLite / PostgreSQL connection pool shared by the stores that write each statement once.
+//! One SQLite/PostgreSQL pool for the stores that write each statement once (key-value, locks,
+//! channel, tuple space).
 //!
-//! ## Purpose
-//! The key-value store, the lock manager and the channel each need the same thing: run one
-//! statement text, written with `?` placeholders, on whichever database the node uses. This
-//! module owns that plumbing so it exists exactly once: the pool enum, the [`on_pool!`] macro
-//! that runs a body against the active pool, placeholder numbering for PostgreSQL, and the few
-//! column-type fragments that differ between the two databases.
-//!
-//! ## Architecture Context
-//! Schema comes from the unified migrations in `db/migrations`; [`SqlPool::from_sqlite`] and
-//! [`SqlPool::from_postgres`] apply them (idempotent), while [`SqlPool::connect_postgres`]
-//! connects to a database the node has already migrated.
+//! Statements are written with `?` placeholders; [`on_pool!`] runs a body against whichever pool is
+//! active, and a few helpers cover the column types that differ (timestamps, booleans, row
+//! claiming). [`SqlPool::from_sqlite`] and [`SqlPool::from_postgres`] apply the unified migrations
+//! (idempotent); [`SqlPool::connect_postgres`] assumes the node already migrated.
 
 use crate::{migrate_postgres, migrate_sqlite};
 use plexspaces_common::numbered_placeholders;
@@ -137,8 +131,7 @@ pub fn is_in_memory(options: &SqliteConnectOptions) -> bool {
     // the flag is read from the derived `Debug` output; the `is_in_memory_*` tests fail loudly if
     // an upgrade changes it. A bare `SqliteConnectOptions::new()` names the file `:memory:`
     // without the flag, and also dies with its connection.
-    format!("{options:?}").contains("in_memory: true")
-        || is_memory_filename(options.get_filename())
+    format!("{options:?}").contains("in_memory: true") || is_memory_filename(options.get_filename())
 }
 
 /// Second signal, independent of sqlx's `Debug` format: the names sqlx gives an in-memory
@@ -162,7 +155,11 @@ pub async fn connect_sqlite_pool(
     // committing connection: it never waits for readers or writers, but it is what keeps the
     // WAL from growing for as long as the process lives (disabling it left the file growing
     // until the next restart, and `journal_size_limit` only truncates after a checkpoint).
-    let max_connections = if is_in_memory(&options) { 1 } else { max_connections.max(1) };
+    let max_connections = if is_in_memory(&options) {
+        1
+    } else {
+        max_connections.max(1)
+    };
     let options = options
         .create_if_missing(true)
         .pragma("journal_mode", "WAL")
@@ -207,7 +204,9 @@ impl SqlPool {
         options: SqliteConnectOptions,
         max_connections: u32,
     ) -> Result<Self, PoolError> {
-        open_sqlite_pool_with(options, max_connections).await.map(Self::Sqlite)
+        open_sqlite_pool_with(options, max_connections)
+            .await
+            .map(Self::Sqlite)
     }
 
     /// Like [`SqlPool::open_sqlite`] for any `sqlx` SQLite URL, e.g. `sqlite::memory:` or
@@ -216,7 +215,9 @@ impl SqlPool {
         // sqlx treats any string without a `sqlite:` prefix as a file name, so a PostgreSQL URL
         // passed by mistake would silently create a file called `postgres:`; refuse other schemes.
         if database_url.contains("://") && !database_url.starts_with("sqlite:") {
-            return Err(PoolError("invalid SQLite URL: unsupported scheme".to_string()));
+            return Err(PoolError(
+                "invalid SQLite URL: unsupported scheme".to_string(),
+            ));
         }
         // The URL may hold credentials, so neither it nor the parser's message is echoed.
         let options = SqliteConnectOptions::from_str(database_url)
@@ -242,7 +243,10 @@ impl SqlPool {
     }
 
     /// Connects to PostgreSQL without migrating: the node has already applied the schema.
-    pub async fn connect_postgres(connection_string: &str, pool_size: u32) -> Result<Self, PoolError> {
+    pub async fn connect_postgres(
+        connection_string: &str,
+        pool_size: u32,
+    ) -> Result<Self, PoolError> {
         let pool = PgPoolOptions::new()
             .max_connections(pool_size.max(1))
             .connect(connection_string)
@@ -309,18 +313,25 @@ mod tests {
     #[test]
     fn is_in_memory_is_true_for_every_way_of_naming_a_memory_database() {
         use std::str::FromStr;
-        for memory in ["sqlite::memory:", "sqlite://shared?mode=memory&cache=shared"] {
+        for memory in [
+            "sqlite::memory:",
+            "sqlite://shared?mode=memory&cache=shared",
+        ] {
             let options = SqliteConnectOptions::from_str(memory).unwrap();
             assert!(is_in_memory(&options), "{memory}");
         }
         assert!(is_in_memory(&SqliteConnectOptions::new().in_memory(true)));
-        assert!(is_in_memory(&SqliteConnectOptions::new().filename(":memory:")));
+        assert!(is_in_memory(
+            &SqliteConnectOptions::new().filename(":memory:")
+        ));
     }
 
     #[test]
     fn the_generated_memory_name_alone_is_enough_to_be_in_memory() {
         // The name is the second signal: it holds even if the `Debug` text changes.
-        assert!(is_memory_filename(std::path::Path::new("file:sqlx-in-memory-7")));
+        assert!(is_memory_filename(std::path::Path::new(
+            "file:sqlx-in-memory-7"
+        )));
         assert!(!is_memory_filename(std::path::Path::new("data.db")));
     }
 
@@ -329,7 +340,9 @@ mod tests {
         use std::str::FromStr;
         let options = SqliteConnectOptions::from_str("sqlite:///tmp/plexspaces-test.db").unwrap();
         assert!(!is_in_memory(&options));
-        assert!(!is_in_memory(&SqliteConnectOptions::new().filename("data.db")));
+        assert!(!is_in_memory(
+            &SqliteConnectOptions::new().filename("data.db")
+        ));
     }
 
     #[test]
@@ -345,11 +358,17 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_sqlite_urls_are_rejected() {
-        let err = SqlPool::open_sqlite_url("postgres://nope").await.err().unwrap();
+        let err = SqlPool::open_sqlite_url("postgres://nope")
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("invalid SQLite URL"), "{err}");
 
         // The error never carries the URL: it may hold credentials.
-        let err = SqlPool::open_sqlite_url("postgres://admin:hunter2@db/x").await.err().unwrap();
+        let err = SqlPool::open_sqlite_url("postgres://admin:hunter2@db/x")
+            .await
+            .err()
+            .unwrap();
         assert!(!err.to_string().contains("hunter2"), "{err}");
     }
 
@@ -370,12 +389,21 @@ mod tests {
         assert_eq!(sqlite.skip_locked(), "");
         assert_eq!((sqlite.bool_lit(true), sqlite.bool_lit(false)), ("1", "0"));
 
-        let postgres = SqlPool::Postgres(PgPoolOptions::new().connect_lazy("postgres://u@localhost/d").unwrap());
+        let postgres = SqlPool::Postgres(
+            PgPoolOptions::new()
+                .connect_lazy("postgres://u@localhost/d")
+                .unwrap(),
+        );
         assert_eq!(postgres.sql("a = ? AND b = ?"), "a = $1 AND b = $2");
         assert!(postgres.ms_in().starts_with("TO_TIMESTAMP"));
-        assert!(postgres.ms_out("timestamp").contains("EXTRACT(EPOCH FROM timestamp)"));
+        assert!(postgres
+            .ms_out("timestamp")
+            .contains("EXTRACT(EPOCH FROM timestamp)"));
         assert_eq!(postgres.skip_locked(), " FOR UPDATE SKIP LOCKED");
-        assert_eq!((postgres.bool_lit(true), postgres.bool_lit(false)), ("TRUE", "FALSE"));
+        assert_eq!(
+            (postgres.bool_lit(true), postgres.bool_lit(false)),
+            ("TRUE", "FALSE")
+        );
     }
 
     #[tokio::test]
@@ -387,9 +415,18 @@ mod tests {
 
     /// Reads the three PRAGMAs that must hold on every pooled connection.
     async fn pragmas(conn: &mut sqlx::SqliteConnection) -> (String, i64, i64) {
-        let mode = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&mut *conn).await.unwrap();
-        let busy = sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&mut *conn).await.unwrap();
-        let checkpoint = sqlx::query_scalar("PRAGMA wal_autocheckpoint").fetch_one(&mut *conn).await.unwrap();
+        let mode = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let busy = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let checkpoint = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
         (mode, busy, checkpoint)
     }
 
@@ -403,7 +440,11 @@ mod tests {
         for _ in 0..4 {
             conns.push(pool.acquire().await.unwrap());
         }
-        let expected = ("wal".to_string(), SQLITE_BUSY_TIMEOUT.as_millis() as i64, 1000);
+        let expected = (
+            "wal".to_string(),
+            SQLITE_BUSY_TIMEOUT.as_millis() as i64,
+            1000,
+        );
         for conn in &mut conns {
             assert_eq!(pragmas(conn).await, expected);
         }
@@ -420,7 +461,10 @@ mod tests {
         first.close().await.unwrap();
         second.close().await.unwrap();
         let mut fresh = pool.acquire().await.unwrap();
-        assert_eq!(pragmas(&mut fresh).await.1, SQLITE_BUSY_TIMEOUT.as_millis() as i64);
+        assert_eq!(
+            pragmas(&mut fresh).await.1,
+            SQLITE_BUSY_TIMEOUT.as_millis() as i64
+        );
     }
 
     #[tokio::test]
@@ -429,7 +473,10 @@ mod tests {
         let pool = open_sqlite_pool_with(options, 8).await.unwrap();
         assert_eq!(pool.options().get_max_connections(), 1);
         // One connection means the migrated schema is visible to every later statement.
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_messages").fetch_one(&pool).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 0);
     }
 
@@ -437,10 +484,11 @@ mod tests {
     async fn connect_without_migrating_leaves_the_schema_alone() {
         let options = SqliteConnectOptions::from_str("sqlite::memory:").unwrap();
         let pool = connect_sqlite_pool(options, 1).await.unwrap();
-        let tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let tables: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(tables, 0);
     }
 

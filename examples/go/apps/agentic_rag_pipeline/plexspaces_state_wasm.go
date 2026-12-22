@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots GeneratorActor after each message.
+// MarshalStateWASM snapshots GeneratorActor for a checkpoint.
 func (a *GeneratorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"generation_count":     int64(a.GenerationCount),
@@ -32,7 +32,7 @@ func (a *GeneratorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots IndexerActor after each message.
+// MarshalStateWASM snapshots IndexerActor for a checkpoint.
 func (a *IndexerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"document_count":  int64(a.DocumentCount),
@@ -53,7 +53,7 @@ func (a *IndexerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots PipelineEventActor after each message.
+// MarshalStateWASM snapshots PipelineEventActor for a checkpoint.
 func (a *PipelineEventActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"events_received": int64(a.EventsReceived),
@@ -72,7 +72,7 @@ func (a *PipelineEventActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots RAGPipelineFSM after each message.
+// MarshalStateWASM snapshots RAGPipelineFSM for a checkpoint.
 func (a *RAGPipelineFSM) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"fsm_state":        a.FSMState,
@@ -95,7 +95,7 @@ func (a *RAGPipelineFSM) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots RAGWorkflow after each message.
+// MarshalStateWASM snapshots RAGWorkflow for a checkpoint.
 func (a *RAGWorkflow) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"self_actor_id": a.SelfActorID,
@@ -126,7 +126,7 @@ func (a *RAGWorkflow) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots RetrieverActor after each message.
+// MarshalStateWASM snapshots RetrieverActor for a checkpoint.
 func (a *RetrieverActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"query_count":          int64(a.QueryCount),
@@ -145,7 +145,7 @@ func (a *RetrieverActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ValidatorActor after each message.
+// MarshalStateWASM snapshots ValidatorActor for a checkpoint.
 func (a *ValidatorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"validations_run": int64(a.ValidationsRun),

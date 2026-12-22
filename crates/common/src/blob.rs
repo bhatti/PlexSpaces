@@ -50,7 +50,10 @@ pub struct BlobServiceError {
 impl BlobServiceError {
     /// An error of `code` with a caller-safe `message`.
     pub fn new(code: BlobErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
     /// Whether the blob (or name) does not exist in the caller's scope.

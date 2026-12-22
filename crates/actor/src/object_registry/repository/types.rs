@@ -18,9 +18,9 @@
 
 //! Error, result and filter types shared by every object-registry storage backend.
 
+use plexspaces_common::PageTokenError;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
-use plexspaces_common::PageTokenError;
 use plexspaces_service_traits::{DiscoverCursor, ObjectKey};
 use std::future::Future;
 
@@ -38,7 +38,7 @@ pub fn max_heartbeat_failures(registration: &ObjectRegistration) -> u32 {
 /// Result of recording a missed heartbeat: the new failure count and the health status the
 /// repository moved the object to in the same write.
 ///
-/// Only HEALTHY and DEGRADED objects take failures (see [`counts_heartbeat_failures`]); for any
+/// Only HEALTHY and DEGRADED objects take failures (see `counts_heartbeat_failures`); for any
 /// other status the object is left untouched and its current count and status are reported, so
 /// a late failure can neither revive a DEAD object as DEGRADED nor push a STARTING or STOPPING
 /// one through the failure budget.
@@ -87,30 +87,30 @@ impl HeartbeatFailure {
     }
 }
 
-/// Error type for repository operations.
+/// Failure of a repository operation; `ObjectRegistryError` wraps each variant one to one.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryError {
-    /// Object not found
+    /// The object does not exist.
     #[error("Object not found: {0}")]
     NotFound(String),
 
-    /// Object already exists
+    /// Another object holds the unique alias.
     #[error("Object already exists: {0}")]
     AlreadyExists(String),
 
-    /// Storage error
+    /// The database or table operation failed.
     #[error("Storage error: {0}")]
     Storage(String),
 
-    /// Serialization error
+    /// A stored blob or page token could not be encoded or decoded.
     #[error("Serialization error: {0}")]
     Serialization(String),
 
-    /// Invalid input
+    /// The arguments were invalid (for example a cursor from another scope).
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
-    /// Connection error
+    /// The backend could not be reached; the registry reports it as a storage error.
     #[error("Connection error: {0}")]
     Connection(String),
 }
@@ -128,17 +128,17 @@ pub(crate) fn grpc_address_key(registration: &ObjectRegistration) -> String {
     plexspaces_common::canonical_node_address_key(&registration.grpc_address)
 }
 
-/// Result type for repository operations.
+/// Result of a repository operation.
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
 
 /// Filter criteria for discover queries.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoverFilter {
-    /// Filter by object type
+    /// Only this object type.
     pub object_type: Option<ObjectType>,
-    /// Filter by object category
+    /// Only this category (for actors, the actor type).
     pub object_category: Option<String>,
-    /// Filter by node ID
+    /// Only objects hosted on this node.
     pub node_id: Option<String>,
     /// Filter by canonical gRPC address key (see `DiscoverOptions::grpc_address_key`)
     pub grpc_address_key: Option<String>,
@@ -147,19 +147,18 @@ pub struct DiscoverFilter {
     /// and every backend answers `discover` and `count` with nothing, without querying
     /// (`matches_no_namespace`), while its clause builders keep a fail-closed condition.
     pub namespaces: Option<Vec<String>>,
-    /// Filter by health status; shorthand for a one-element `health_statuses`
+    /// One health status; shorthand for a one-element `health_statuses`.
     pub health_status: Option<HealthStatus>,
-    /// Filter by any of these health statuses, together with `health_status`
+    /// Any of these health statuses, together with `health_status`.
     pub health_statuses: Vec<HealthStatus>,
-    /// Filter objects with last_heartbeat before this timestamp (Unix seconds).
-    /// Used to find stale registrations.
+    /// Only objects whose last heartbeat is before this time (Unix seconds), or never heartbeated.
+    /// Finds stale registrations.
     pub last_heartbeat_before: Option<i64>,
-    /// Filter objects with last_heartbeat after this timestamp (Unix seconds).
-    /// Used to find recently active registrations.
+    /// Only objects whose last heartbeat is after this time (Unix seconds).
     pub last_heartbeat_after: Option<i64>,
-    /// Filter by labels (all must match)
+    /// Labels that must all match.
     pub labels: Option<Vec<String>>,
-    /// Filter by capabilities (all must match)
+    /// Capabilities that must all match.
     pub capabilities: Option<Vec<String>>,
     /// Keyset position. When set, `discover` orders by registry key and starts strictly after
     /// the cursor; the `offset` argument must then be 0. Ignored by `count`.
@@ -201,7 +200,9 @@ impl DiscoverFilter {
             .as_ref()
             .is_none_or(|required| required.iter().all(|l| registration.labels.contains(l)));
         let caps_ok = self.capabilities.as_ref().is_none_or(|required| {
-            required.iter().all(|c| registration.capabilities.contains(c))
+            required
+                .iter()
+                .all(|c| registration.capabilities.contains(c))
         });
         labels_ok && caps_ok
     }
@@ -280,7 +281,11 @@ mod keyset_tests {
     fn registration(id: &str, label: bool) -> ObjectRegistration {
         ObjectRegistration {
             object_id: id.to_string(),
-            labels: if label { vec!["x".to_string()] } else { Vec::new() },
+            labels: if label {
+                vec!["x".to_string()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         }
     }
@@ -302,15 +307,30 @@ mod keyset_tests {
         };
         let calls = Cell::new(0);
         // Rows a..f, only c and f match; batches of 2.
-        let rows = [("a", false), ("b", false), ("c", true), ("d", false), ("e", false), ("f", true)];
+        let rows = [
+            ("a", false),
+            ("b", false),
+            ("c", true),
+            ("d", false),
+            ("e", false),
+            ("f", true),
+        ];
         let page = fill_keyset_page(&filter, 2, None, |after, size| {
             calls.set(calls.get() + 1);
-            let start = after.map_or(0, |k| rows.iter().position(|r| r.0 == k.object_id).unwrap() + 1);
+            let start = after.map_or(0, |k| {
+                rows.iter().position(|r| r.0 == k.object_id).unwrap() + 1
+            });
             let batch: Vec<_> = rows.iter().skip(start).take(size).collect();
             let registrations = batch.iter().map(|(id, l)| registration(id, *l)).collect();
             let last_key = batch.last().map(|(id, _)| key(id));
             let fetched = batch.len();
-            async move { Ok(KeysetBatch { registrations, last_key, fetched }) }
+            async move {
+                Ok(KeysetBatch {
+                    registrations,
+                    last_key,
+                    fetched,
+                })
+            }
         })
         .await
         .unwrap();
@@ -321,10 +341,16 @@ mod keyset_tests {
 
     #[test]
     fn only_the_empty_namespace_set_matches_no_namespace() {
-        let with = |namespaces| DiscoverFilter { namespaces, ..Default::default() };
+        let with = |namespaces| DiscoverFilter {
+            namespaces,
+            ..Default::default()
+        };
         assert!(with(Some(Vec::new())).matches_no_namespace());
         assert!(!with(Some(vec!["ns".to_string()])).matches_no_namespace());
-        assert!(!with(None).matches_no_namespace(), "no restriction is not the empty one");
+        assert!(
+            !with(None).matches_no_namespace(),
+            "no restriction is not the empty one"
+        );
     }
 
     #[test]
@@ -333,7 +359,10 @@ mod keyset_tests {
         let mut filter = DiscoverFilter::default();
         assert_eq!(keyset_cursor(&ctx, &filter, 5).unwrap(), None);
         filter.cursor = Some(DiscoverCursor::First);
-        assert_eq!(keyset_cursor(&ctx, &filter, 0).unwrap(), Some(&DiscoverCursor::First));
+        assert_eq!(
+            keyset_cursor(&ctx, &filter, 0).unwrap(),
+            Some(&DiscoverCursor::First)
+        );
         assert!(matches!(
             keyset_cursor(&ctx, &filter, 1),
             Err(RepositoryError::InvalidInput(m)) if m == "offset and cursor are mutually exclusive"
@@ -344,6 +373,9 @@ mod keyset_tests {
             object_type: 1,
             object_id: "a".into(),
         }));
-        assert!(matches!(keyset_cursor(&ctx, &filter, 0), Err(RepositoryError::InvalidInput(_))));
+        assert!(matches!(
+            keyset_cursor(&ctx, &filter, 0),
+            Err(RepositoryError::InvalidInput(_))
+        ));
     }
 }

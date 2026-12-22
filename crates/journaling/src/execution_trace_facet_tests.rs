@@ -58,7 +58,8 @@ impl TraceExporter for SpyExporter {
 /// Attaches an `ExecutionTraceFacet` with `config` to a container, the way a node does.
 async fn attached(config: Value) -> (FacetContainer, Arc<Mutex<Vec<ExecutionTrace>>>) {
     let (exports, spy) = SpyExporter::new();
-    let facet = ExecutionTraceFacet::with_exporter(config, EXECUTION_TRACE_FACET_DEFAULT_PRIORITY, spy);
+    let facet =
+        ExecutionTraceFacet::with_exporter(config, EXECUTION_TRACE_FACET_DEFAULT_PRIORITY, spy);
     let mut container = FacetContainer::new();
     container
         .attach_with_tenant_context(
@@ -78,7 +79,12 @@ async fn with_facet<R>(
 ) -> R {
     let facet = container.get_facet("execution_trace").unwrap();
     let guard = facet.read().await;
-    read(guard.as_any().downcast_ref::<ExecutionTraceFacet>().unwrap())
+    read(
+        guard
+            .as_any()
+            .downcast_ref::<ExecutionTraceFacet>()
+            .unwrap(),
+    )
 }
 
 async fn steps(container: &FacetContainer) -> Vec<TraceStep> {
@@ -93,7 +99,10 @@ async fn call(
     output: &[u8],
     headers: &HashMap<String, String>,
 ) {
-    container.intercept_before(method, input, headers).await.unwrap();
+    container
+        .intercept_before(method, input, headers)
+        .await
+        .unwrap();
     container
         .intercept_after(method, input, output, headers)
         .await
@@ -105,7 +114,10 @@ fn labelled(label: &str) -> HashMap<String, String> {
 }
 
 async fn terminate(container: &mut FacetContainer, reason: &ExitReason) {
-    assert!(container.call_on_terminate_start("a1", reason).await.is_empty());
+    assert!(container
+        .call_on_terminate_start("a1", reason)
+        .await
+        .is_empty());
 }
 
 // ── Construction ─────────────────────────────────────────────────────────
@@ -121,7 +133,10 @@ async fn test_priority_and_type() {
 #[test]
 fn test_config_defaults_are_safe() {
     let cfg = Config::from_value(&json!({}));
-    assert!(!cfg.include_payloads, "payloads may hold secrets, so they are opt-in");
+    assert!(
+        !cfg.include_payloads,
+        "payloads may hold secrets, so they are opt-in"
+    );
     assert_eq!(cfg.max_payload_bytes, 4096);
     assert_eq!(cfg.max_steps, 1000);
     assert_eq!(cfg.max_retained_traces, 10);
@@ -152,9 +167,16 @@ async fn test_detach_clears_actor_and_pending() {
     let handle = container.get_facet("execution_trace").unwrap();
     let state = || {
         let guard = handle.try_read().expect("no writer");
-        let facet = guard.as_any().downcast_ref::<ExecutionTraceFacet>().unwrap();
+        let facet = guard
+            .as_any()
+            .downcast_ref::<ExecutionTraceFacet>()
+            .unwrap();
         let inner = facet.inner.lock().unwrap();
-        (inner.actor_id.is_some(), inner.trace_id.is_some(), inner.pending.is_some())
+        (
+            inner.actor_id.is_some(),
+            inner.trace_id.is_some(),
+            inner.pending.is_some(),
+        )
     };
     assert_eq!(state(), (true, true, true), "the call left state to clear");
 
@@ -206,8 +228,14 @@ async fn test_before_and_after_correlate_without_correlation_header() {
     call(&container, "m", b"request", b"", &labelled("observe")).await;
 
     let steps = steps(&container).await;
-    assert_eq!(steps[0].label, "observe", "label comes from the before_method capture");
-    assert_eq!(steps[0].input, b"request", "input comes from the before_method capture");
+    assert_eq!(
+        steps[0].label, "observe",
+        "label comes from the before_method capture"
+    );
+    assert_eq!(
+        steps[0].input, b"request",
+        "input comes from the before_method capture"
+    );
     assert_eq!(
         with_facet(&container, |facet| facet.inner().pending.is_none()).await,
         true,
@@ -225,7 +253,10 @@ async fn test_x_trace_headers_become_step_metadata() {
     call(&container, "m", b"", b"", &headers).await;
 
     let metadata = &steps(&container).await[0].metadata;
-    assert_eq!(metadata.get("x-trace-model").map(String::as_str), Some("m1"));
+    assert_eq!(
+        metadata.get("x-trace-model").map(String::as_str),
+        Some("m1")
+    );
     assert!(!metadata.contains_key("other"));
 }
 
@@ -234,7 +265,10 @@ async fn test_step_metadata_is_bounded_in_count_and_size() {
     let (container, _) = attached(json!({})).await;
     let mut headers = HashMap::new();
     for i in 0..MAX_METADATA_ENTRIES * 2 {
-        headers.insert(format!("x-trace-k{i:03}"), "v".repeat(MAX_METADATA_BYTES * 4));
+        headers.insert(
+            format!("x-trace-k{i:03}"),
+            "v".repeat(MAX_METADATA_BYTES * 4),
+        );
     }
 
     call(&container, "m", b"", b"", &headers).await;
@@ -244,8 +278,13 @@ async fn test_step_metadata_is_bounded_in_count_and_size() {
     assert!(metadata.values().all(|v| v.len() == MAX_METADATA_BYTES));
     let mut kept: Vec<_> = metadata.keys().cloned().collect();
     kept.sort();
-    let expected: Vec<_> = (0..MAX_METADATA_ENTRIES).map(|i| format!("x-trace-k{i:03}")).collect();
-    assert_eq!(kept, expected, "the kept entries do not depend on hash order");
+    let expected: Vec<_> = (0..MAX_METADATA_ENTRIES)
+        .map(|i| format!("x-trace-k{i:03}"))
+        .collect();
+    assert_eq!(
+        kept, expected,
+        "the kept entries do not depend on hash order"
+    );
 }
 
 #[tokio::test]
@@ -278,7 +317,11 @@ async fn test_sequential_calls_each_keep_their_own_label() {
         call(&container, "m", b"", b"", &labelled(label)).await;
     }
 
-    let labels: Vec<String> = steps(&container).await.into_iter().map(|s| s.label).collect();
+    let labels: Vec<String> = steps(&container)
+        .await
+        .into_iter()
+        .map(|s| s.label)
+        .collect();
     assert_eq!(labels, ["first", "second", "third"]);
 }
 
@@ -314,7 +357,10 @@ async fn test_after_for_other_method_ignores_stale_pending() {
 
     let steps = steps(&container).await;
     assert_eq!(steps[0].method, "other");
-    assert_eq!(steps[0].label, "other", "must not inherit the stale call's label");
+    assert_eq!(
+        steps[0].label, "other",
+        "must not inherit the stale call's label"
+    );
 }
 
 #[tokio::test]
@@ -362,7 +408,14 @@ async fn test_on_error_without_matching_pending_uses_method_name() {
 async fn test_payloads_are_omitted_by_default() {
     let (container, _) = attached(json!({})).await;
 
-    call(&container, "m", b"secret-payload", b"secret-response", &HashMap::new()).await;
+    call(
+        &container,
+        "m",
+        b"secret-payload",
+        b"secret-response",
+        &HashMap::new(),
+    )
+    .await;
 
     let steps = steps(&container).await;
     assert!(steps[0].input.is_empty());
@@ -371,9 +424,17 @@ async fn test_payloads_are_omitted_by_default() {
 
 #[tokio::test]
 async fn test_payloads_are_capped_per_step() {
-    let (container, _) = attached(json!({ "include_payloads": true, "max_payload_bytes": 4 })).await;
+    let (container, _) =
+        attached(json!({ "include_payloads": true, "max_payload_bytes": 4 })).await;
 
-    call(&container, "m", b"0123456789", b"abcdefghij", &HashMap::new()).await;
+    call(
+        &container,
+        "m",
+        b"0123456789",
+        b"abcdefghij",
+        &HashMap::new(),
+    )
+    .await;
 
     let steps = steps(&container).await;
     assert_eq!(steps[0].input, b"0123");
@@ -390,7 +451,11 @@ async fn test_max_steps_cap() {
         call(&container, "m", b"", b"", &HashMap::new()).await;
     }
 
-    assert_eq!(steps(&container).await.len(), 3, "must not exceed max_steps");
+    assert_eq!(
+        steps(&container).await.len(),
+        3,
+        "must not exceed max_steps"
+    );
 }
 
 // ── on_terminate_start / export ───────────────────────────────────────────
@@ -476,8 +541,15 @@ async fn test_max_retained_traces_eviction() {
     }
 
     let completed = with_facet(&container, ExecutionTraceFacet::completed_traces).await;
-    assert_eq!(completed.len(), 3, "should retain at most max_retained_traces");
-    assert_eq!(completed[0].steps[0].method, "m2", "oldest traces are evicted first");
+    assert_eq!(
+        completed.len(),
+        3,
+        "should retain at most max_retained_traces"
+    );
+    assert_eq!(
+        completed[0].steps[0].method, "m2",
+        "oldest traces are evicted first"
+    );
 }
 
 // ── Snapshot ──────────────────────────────────────────────────────────────
@@ -500,13 +572,22 @@ async fn test_current_trace_snapshot() {
 
 #[test]
 fn test_exit_reason_mapping() {
-    assert_eq!(ExecutionTraceFacet::map_exit_reason(&ExitReason::Normal).0, "completed");
-    assert_eq!(ExecutionTraceFacet::map_exit_reason(&ExitReason::Shutdown).0, "completed");
+    assert_eq!(
+        ExecutionTraceFacet::map_exit_reason(&ExitReason::Normal).0,
+        "completed"
+    );
+    assert_eq!(
+        ExecutionTraceFacet::map_exit_reason(&ExitReason::Shutdown).0,
+        "completed"
+    );
     assert_eq!(
         ExecutionTraceFacet::map_exit_reason(&ExitReason::Error("e".into())).0,
         "error"
     );
-    assert_eq!(ExecutionTraceFacet::map_exit_reason(&ExitReason::Killed).0, "killed");
+    assert_eq!(
+        ExecutionTraceFacet::map_exit_reason(&ExitReason::Killed).0,
+        "killed"
+    );
     assert_eq!(
         ExecutionTraceFacet::map_exit_reason(&ExitReason::Linked {
             actor_id: "x".into(),
@@ -590,7 +671,15 @@ async fn test_retained_method_and_error_text_are_bounded() {
     let steps = steps(&container).await;
     assert_eq!(steps.len(), 2);
     for step in &steps {
-        assert!(step.method.len() <= MAX_METADATA_BYTES, "{}", step.method.len());
-        assert!(step.error.len() <= MAX_METADATA_BYTES, "{}", step.error.len());
+        assert!(
+            step.method.len() <= MAX_METADATA_BYTES,
+            "{}",
+            step.method.len()
+        );
+        assert!(
+            step.error.len() <= MAX_METADATA_BYTES,
+            "{}",
+            step.error.len()
+        );
     }
 }

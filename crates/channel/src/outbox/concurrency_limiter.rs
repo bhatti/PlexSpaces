@@ -18,11 +18,9 @@
 
 //! AIMD (Additive Increase Multiplicative Decrease) concurrency limiter.
 //!
-//! ## Purpose
 //! Controls how many messages the outbox relay sends concurrently.
 //! On success the limit grows linearly; on rejection it halves (TCP-style).
 //!
-//! ## Architecture Context
 //! Used by `OutboxRelay` to adaptively pace message delivery.
 //! Pure logic — no async, no I/O, independently testable.
 //!
@@ -405,7 +403,10 @@ mod tests {
 
     #[test]
     fn test_released_permit_can_be_reacquired_at_capacity() {
-        let config = ConcurrencyConfig { initial_limit: 1, ..default_config() };
+        let config = ConcurrencyConfig {
+            initial_limit: 1,
+            ..default_config()
+        };
         let limiter = new_limiter(&config);
         let held = limiter.try_acquire().unwrap();
         assert!(limiter.try_acquire().is_none());
@@ -415,14 +416,21 @@ mod tests {
 
     #[test]
     fn test_empty_tenant_is_rejected() {
-        let err = ConcurrencyLimiter::new(&ctx("", "ns"), &default_config()).err().unwrap();
-        assert!(matches!(err, crate::ChannelError::InvalidConfiguration(m) if m.contains("tenant_id")));
+        let err = ConcurrencyLimiter::new(&ctx("", "ns"), &default_config())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, crate::ChannelError::InvalidConfiguration(m) if m.contains("tenant_id"))
+        );
     }
 
     #[test]
     fn test_scope_is_copied_from_the_context() {
         let l = ConcurrencyLimiter::new(&ctx("acme", "prod"), &default_config()).unwrap();
-        assert_eq!((l.scope().tenant_id.as_str(), l.scope().namespace.as_str()), ("acme", "prod"));
+        assert_eq!(
+            (l.scope().tenant_id.as_str(), l.scope().namespace.as_str()),
+            ("acme", "prod")
+        );
     }
 
     #[test]
@@ -432,7 +440,11 @@ mod tests {
         let p = a.try_acquire().unwrap();
         a.on_rejection(p);
         assert_eq!(a.current_limit(), 5);
-        assert_eq!(b.current_limit(), 10, "a rejection in scope a must not shrink scope b");
+        assert_eq!(
+            b.current_limit(),
+            10,
+            "a rejection in scope a must not shrink scope b"
+        );
         let _held = a.try_acquire().unwrap();
         assert_eq!((a.in_flight(), b.in_flight()), (1, 0));
     }
@@ -455,14 +467,24 @@ mod tests {
         let mut successes = std::collections::BTreeMap::new();
         let mut rejections = std::collections::BTreeMap::new();
         for (key, _, _, value) in snapshotter.snapshot().into_vec() {
-            let labels: Vec<_> =
-                key.key().labels().map(|l| (l.key().to_string(), l.value().to_string())).collect();
+            let labels: Vec<_> = key
+                .key()
+                .labels()
+                .map(|l| (l.key().to_string(), l.value().to_string()))
+                .collect();
             assert!(
-                labels.iter().all(|(k, _)| k == "tenant_id" || k == "namespace"),
+                labels
+                    .iter()
+                    .all(|(k, _)| k == "tenant_id" || k == "namespace"),
                 "unbounded label on {}: {labels:?}",
                 key.key().name()
             );
-            let tenant = labels.iter().find(|(k, _)| k == "tenant_id").unwrap().1.clone();
+            let tenant = labels
+                .iter()
+                .find(|(k, _)| k == "tenant_id")
+                .unwrap()
+                .1
+                .clone();
             if let (MetricKind::Counter, DebugValue::Counter(n)) = (key.kind(), value) {
                 match key.key().name() {
                     "plexspaces_outbox_limiter_success_total" => successes.insert(tenant, n),

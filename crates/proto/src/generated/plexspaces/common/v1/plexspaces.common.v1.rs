@@ -121,18 +121,12 @@ impl ConflictResolutionPolicy {
         }
     }
 }
-// NOTE: Actor IDs are represented as plain strings throughout PlexSpaces.
-// Format: "{namespace}/{actor_name}" or "{node_id}/{actor_name}"
-// - Simplifies API (no wrapper message needed)
-// - Human-readable for debugging
-// - Max length 255 chars, no whitespace
-// - Case-sensitive, supports full UTF-8
+// Actor id strings use the canonical form `name//actor_type::namespace@node_id` (built by the
+// Rust `ActorId`); the HTTP gateway addresses actors as `{namespace}/{name}:{actor_type}`.
+// Names and types are at most 128 characters.
 
-/// Empty message (replacement for plexspaces.common.v1.Empty)
-///
-/// Used for RPC methods that don't return a meaningful value.
-/// We define our own instead of using plexspaces.common.v1.Empty because
-/// prost_types doesn't include it.
+/// Empty request/response for RPCs with nothing to say (defined here because prost_types
+/// has no `Empty`).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Empty {
 }
@@ -283,7 +277,7 @@ pub struct PageResponse {
 /// Philosophy: Facets augment core functionality without replacing it
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Facet {
-    /// Facet type identifier (e.g., "virtual_actor", "otp_genserver", "durable_execution")
+    /// Facet type name as registered on the node, e.g. "virtual_actor", "durability", "metrics"
     #[prost(string, tag="1")]
     pub r#type: ::prost::alloc::string::String,
     /// Configuration as key-value pairs (all values are strings for simplicity)
@@ -336,36 +330,12 @@ pub struct ConfigOption {
     #[prost(string, tag="5")]
     pub value_type: ::prost::alloc::string::String,
 }
-// ============================================================================
-// MULTI-TENANCY AND ISOLATION
-// ============================================================================
-//
-// ## Purpose
-// Provides tenant isolation and security boundaries for multi-tenant deployments.
-// Enables hosting multiple customers/organizations on shared infrastructure while
-// maintaining strict separation of resources, state, and access control.
-//
-// ## Design Philosophy
-// - **Tenant-id**: Source of truth = auth (JWT/mTLS). Without auth, can be empty.
-// - **Namespace**: Source of truth = application (when deploying) or actor (when created).
-//    If actor is part of an app, namespace must match app namespace (error if mismatch).
-// - **RequestContext**: Carries tenant_id + namespace through the stack. Tenant from HTTP/gRPC
-//    request (auth); namespace from application/actor or passed with request for services like
-//    keyvalue/tuplespace.
-//
-// ## Enforcement Points
-// All PlexSpaces components enforce isolation at these levels:
-// 1. **ActorRegistry**: Actors only visible within same tenant_id + namespace
-// 2. **Messaging**: Messages cannot cross tenant boundaries (unless explicit policy)
-// 3. **TupleSpace**: Tuples isolated per tenant + namespace
-// 4. **Journal**: Events stored with tenant_id for GDPR compliance
-// 5. **Supervision**: Supervisors scoped to tenant + namespace
-//
-// ## Note
-// TenantId and IsolationContext messages have been removed.
-// - Use `string tenant_id` and `string namespace` directly where needed.
-// - Tenant-id comes from auth (JWT/mTLS) in gRPC metadata, not from request body.
-// - Namespace comes from application/actor or is passed in request where appropriate.
+// ===== Multi-tenancy =====
+// The tenant id comes from authentication (JWT or mTLS) in request metadata, never from the
+// request body; without auth it may be empty. The namespace comes from the application or
+// actor, or is passed with the request for services such as keyvalue and tuplespace.
+// `RequestContext` carries both through the call chain. Registry, messaging, tuplespace,
+// journal and supervision all scope their data to tenant + namespace.
 
 /// Security policy for tenant isolation
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -398,28 +368,11 @@ pub struct SecurityPolicy {
     #[prost(map="string, string", tag="7")]
     pub custom_rules: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
-// NOTE: IsolationContext message has been removed.
-// Tenant-id comes from auth (JWT/mTLS); namespace from application/actor or request.
-// Use RequestContext to carry tenant_id + namespace through the call chain.
+// Tenant id comes from auth (JWT/mTLS) and namespace from the application, actor or request;
+// RequestContext carries both through the call chain.
 
-// ============================================================================
-// RESOURCE SPECIFICATION
-// ============================================================================
-//
-// ## Purpose
-// Resource specification (CPU, memory, disk, GPU) shared by nodes, actors,
-// and scheduling components. Enables resource-aware scheduling and capacity
-// management.
-//
-// ## Usage
-// - **Nodes**: Total and available capacity
-// - **Actors**: Resource requirements for scheduling
-// - **Scheduling**: Matching actors to nodes based on resources
-//
-// ## Design Decisions
-// - **CPU as double**: Allows fractional cores (e.g., 0.5 = half core)
-// - **Memory/Disk as uint64**: Bytes for precision, supports large values
-// - **GPU as separate fields**: Count and type for heterogeneous clusters
+// ===== Resource specification =====
+// CPU, memory, disk and GPU, shared by node capacity and actor requirements.
 
 /// Resource specification (CPU, memory, disk, GPU)
 /// Shared by nodes, actors, and scheduling components
@@ -446,28 +399,9 @@ pub struct ResourceSpec {
     #[prost(string, tag="5")]
     pub gpu_type: ::prost::alloc::string::String,
 }
-/// Request Context (Go-style context.Context)
-///
-/// ## Purpose
-/// Provides request-scoped context similar to Go's context.Context.
-/// Carries tenant isolation, tracing, and request metadata through the call chain.
-///
-/// ## Design Philosophy
-/// - **Tenant Isolation**: tenant_id is REQUIRED for all operations
-/// - **Tracing**: request_id and correlation_id for distributed tracing
-/// - **Extensible**: metadata map for additional context
-/// - **Immutable**: Context should be passed by reference, not mutated
-///
-/// ## Usage Pattern
-/// ```rust
-/// // Create context from request
-/// let ctx = RequestContext::new("tenant-123".to_string())
-///      .with_namespace("production".to_string())
-///      .with_user_id("user-456".to_string());
-///
-/// // Pass to repository/service
-/// let result = repository.get(&ctx, "resource-id").await?;
-/// ```
+/// Request-scoped context (like Go's context.Context): tenant isolation, tracing ids and
+/// request metadata carried through the call chain. `tenant_id` is required for every
+/// tenant-scoped operation.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RequestContext {
     /// Tenant ID (REQUIRED for all operations)
@@ -562,41 +496,11 @@ pub struct RequestContext {
     #[prost(string, repeated, tag="12")]
     pub allowed_namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-// ============================================================================
-// UNIFIED MESSAGE TYPE
-// ============================================================================
-//
-// ## Purpose
-// Universal message envelope used across all PlexSpaces communication:
-// - Actor-to-actor messaging (Erlang/OTP patterns)
-// - Channel/queue messaging (Kafka/NATS patterns)
-// - Process group pub/sub
-// - Request/reply RPC patterns
-//
-// ## Design Philosophy
-// - **Single message type**: One message format for all use cases
-// - **Extensible**: Headers for custom metadata, forward-compatible
-// - **Wire-efficient**: Flat structure, no nested messages for common fields
-// - **Self-describing**: Contains routing, delivery, and tracing information
-//
-// ## Field Mapping
-// | Field          | Actor Message | Channel Message | Purpose                           |
-// |----------------|---------------|-----------------|-----------------------------------|
-// | id             | ✓             | ✓               | Unique message identifier (ULID)  |
-// | sender_id      | ✓             | ✓               | Origin actor/producer             |
-// | receiver_id    | ✓             | -               | Target actor/consumer             |
-// | channel        | -             | ✓               | Topic/channel name                |
-// | message_type   | ✓             | -               | call/cast/info/signal/...         |
-// | payload        | ✓             | ✓               | Message body (opaque bytes)       |
-// | timestamp      | ✓             | ✓               | Creation timestamp                |
-// | headers        | ✓             | ✓               | Custom key-value metadata         |
-// | priority       | ✓             | -               | Message priority (0-100)          |
-// | ttl            | ✓             | -               | Time-to-live for expiration       |
-// | idempotency_key| ✓             | -               | Deduplication key                 |
-// | correlation_id | -             | ✓               | Request/reply correlation         |
-// | reply_to       | -             | ✓               | Reply channel/actor               |
-// | partition_key  | -             | ✓               | Kafka/Redis partition routing     |
-// | delivery_count | -             | ✓               | Retry attempt tracking            |
+// ===== Unified message envelope =====
+// One message format for actor-to-actor messages, channel/queue messages, process-group
+// pub/sub and request/reply. Actor messages use `receiver_id`, `message_type`, `priority`,
+// `ttl` and `idempotency_key`; channel messages use `channel`, `correlation_id`, `reply_to`,
+// `partition_key` and `delivery_count`. `id` is a ULID and `payload` is opaque bytes.
 
 /// Unified message envelope for all PlexSpaces communication
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -744,10 +648,8 @@ pub struct OutboundHttpResponse {
     #[prost(bytes="vec", tag="4")]
     pub body: ::prost::alloc::vec::Vec<u8>,
 }
-/// Activation strategy for virtual actors (single definition used by actor_runtime and node.release).
-///
-/// Used by VirtualActorConfig (actor_runtime), DefaultVirtualActorConfig (release), and Rust
-/// VirtualActorFacet. Define here so it is not duplicated across protos or crates.
+/// How a virtual actor is activated. One definition shared by actor_runtime, node.release
+/// and the Rust VirtualActorFacet.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ActivationStrategy {

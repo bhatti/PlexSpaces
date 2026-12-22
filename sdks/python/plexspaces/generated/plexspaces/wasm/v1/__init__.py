@@ -29,139 +29,79 @@ if TYPE_CHECKING:
 
 class WasmErrorCode(betterproto.Enum):
     """
-    WASM runtime error codes
-
-     ## Purpose
-     Defines error categories for WASM operations. Used for gRPC status codes
-     and error reporting across language boundaries.
-
-     ## Why This Exists
-     - **Proto-First**: Errors are part of the API contract (not Rust-only)
-     - **Multi-Language**: Error types available in all supported languages (TypeScript, Python SDKs)
-     - **gRPC Compatibility**: Maps to gRPC status codes for proper error handling
-     - **Structured Errors**: Clients can handle specific error types programmatically
-
-     ## Design Notes
-     - Error codes are stable (don't reorder or change values)
-     - New error codes can be added at the end
-     - OK = 0 for consistency with gRPC conventions
+    Error categories for WASM operations, available to every SDK so clients can branch on them.
+     Numbers are stable; add new codes at the end. OK = 0 follows gRPC convention.
     """
 
     OK = 0
-    """Success (not an error)"""
+    """Success, not an error."""
 
     COMPILATION_FAILED = 1
-    """
-    Module compilation failed
-    
-     Causes: Invalid WASM bytecode, unsupported features, syntax errors
-     Recovery: Fix WASM module, use compatible toolchain
-    """
+    """Compilation failed: invalid bytecode or an unsupported feature."""
 
     INSTANTIATION_FAILED = 2
     """
-    Module instantiation failed
-    
-     Causes: Import resolution errors, initialization errors, memory allocation failure
-     Recovery: Check module dependencies, ensure host functions available
+    Instantiation failed: an unresolved import, init error or memory allocation failure.
     """
 
     RESOURCE_LIMIT_EXCEEDED = 3
     """
-    Resource limit exceeded (memory, fuel, CPU time)
-    
-     Causes: Actor exceeded memory/fuel/time quota
-     Recovery: Increase limits or optimize actor code
+    A resource limit (memory, fuel, time) was exceeded; raise the limit or optimize the actor.
     """
 
     CAPABILITY_DENIED = 4
-    """
-    Capability denied (missing permission)
-    
-     Causes: Actor attempted unauthorized operation (filesystem, network, spawn)
-     Recovery: Grant capability or remove unauthorized code
-    """
+    """The guest tried an operation the host does not allow."""
 
     HOST_FUNCTION_ERROR = 5
     """
-    Host function call failed
-    
-     Causes: Host function error (send_message failed, tuplespace_write failed)
-     Recovery: Check host function arguments, retry
+    A host function failed (e.g. send or tuplespace write); check its arguments and retry.
     """
 
     ACTOR_FUNCTION_ERROR = 6
     """
-    Actor function call failed
-    
-     Causes: Actor's exported function (init, handle_message) threw error or trapped
-     Recovery: Fix actor code, check logs
+    An exported guest function (init, handle) returned an error or trapped.
     """
 
     CACHE_ERROR = 7
-    """
-    Module cache error
-    
-     Causes: Cache lookup failed, eviction error, storage backend error
-     Recovery: Retry, check cache backend health
-    """
+    """Module cache lookup, eviction or storage error; retry."""
 
     HASH_MISMATCH = 8
     """
-    Module hash mismatch (integrity check failed)
-    
-     Causes: Module bytes corrupted during transfer, malicious modification
-     Recovery: Re-deploy module, check network integrity
+    Computed hash differs from the supplied one: bytes were corrupted or altered in transit; re-deploy.
     """
 
     MODULE_NOT_FOUND = 9
-    """
-    Module not found
-    
-     Causes: Module not deployed, evicted from cache, wrong name/version
-     Recovery: Deploy module first, check name/version
-    """
+    """Module not deployed, evicted from the cache, or wrong name/version."""
 
     SERIALIZATION_ERROR = 10
-    """
-    Serialization/deserialization error
-    
-     Causes: Invalid protobuf, incompatible schema version
-     Recovery: Check message format, ensure compatible versions
-    """
+    """Invalid protobuf or incompatible schema version."""
 
     WASMTIME_ERROR = 11
-    """
-    Internal wasmtime runtime error
-    
-     Causes: wasmtime internal error, runtime bug
-     Recovery: Check logs, report bug, try different wasmtime version
-    """
+    """Internal wasmtime error; check logs."""
 
     GUEST_TRAPPED = 12
     """
-    A guest call trapped (out of fuel or memory, unreachable, ...)
-    
-     Causes: the guest hit a limit or a fatal condition; its instance cannot run again
-     Recovery: the actor is restarted with a fresh instance by its supervisor
+    A guest call trapped (out of fuel or memory, unreachable); that instance cannot run again and its supervisor restarts the actor with a fresh one.
     """
 
 
 class DeployWasmModuleRequestPreWarmStrategy(betterproto.Enum):
-    """Pre-warm strategy"""
+    """
+    How a module would be spread to other nodes (not yet acted on; see the message comment).
+    """
 
     PRE_WARM_STRATEGY_UNSPECIFIED = 0
     NONE = 1
-    """No pre-warming - nodes fetch on-demand (lazy)"""
+    """Nodes fetch on demand."""
 
     ANNOUNCE = 2
-    """Announce to all nodes - they decide whether to pre-fetch"""
+    """Announce to all nodes; each decides whether to pre-fetch."""
 
     PUSH_ALL = 3
-    """Push to all nodes immediately (eager)"""
+    """Push to all nodes immediately."""
 
     PUSH_TAGGED = 4
-    """Push to subset of nodes (e.g., based on tags)"""
+    """Push to the nodes matching pre_warm_tags."""
 
 
 @dataclass(eq=False, repr=False)
@@ -205,94 +145,46 @@ class HttpFetchResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class WasmModule(betterproto.Message):
     """
-    WebAssembly module definition
-
-     ## Purpose
-     Represents a compiled WebAssembly module that can be deployed to nodes
-     and instantiated as actors. Modules are immutable and content-addressed
-     for caching and deduplication.
-
-     ## Why This Exists
-     - Enables dynamic code deployment (like Java classloader)
-     - Content-addressed hash allows efficient caching across nodes
-     - Metadata enables version management and dependency tracking
-     - Separation of code (module) and state (actor instance) enables fast migration
-
-     ## Design Notes
-     - `module_bytes` is the compiled WASM binary (Component Model format)
-     - `module_hash` is SHA-256 for cache lookup and verification
-     - `wit_interface` is optional WIT definition for tooling/debugging
-     - Modules are immutable - updates create new versions with different hashes
+    A compiled WebAssembly Component Model module that can be deployed to nodes and instantiated as actors.
+     Modules are immutable and content-addressed (SHA-256), so nodes cache and deduplicate by hash and an
+     update is a new module with a new hash. Code is separate from actor state, which makes migration cheap.
     """
 
     name: str = betterproto.string_field(1)
     """
-    Module name (e.g., "counter-actor", "chat-room-actor")
-    
-     Used for human-readable identification and registry lookups.
+    Module name (e.g., "counter-actor"); for humans and registry lookups.
     """
 
     version: str = betterproto.string_field(2)
-    """
-    Module version (semantic versioning: "1.2.3")
-    
-     Enables gradual rollout and rollback of actor code.
-    """
+    """Semantic version ("1.2.3"); lets you roll code out and back."""
 
     module_bytes: bytes = betterproto.bytes_field(3)
     """
-    Compiled WebAssembly Component Model bytes
-    
-     This is the actual WASM binary that will be loaded and instantiated.
-     Must be a valid WASM Component Model module (not legacy WASM).
+    Compiled WASM bytes. Must be a Component Model component, not a core WASM module.
     """
 
     module_hash: str = betterproto.string_field(4)
     """
-    SHA-256 hash of module_bytes (for content-addressable caching)
-    
-     Format: hex-encoded 64-character string
-     Example: "a1b2c3d4e5f6..."
-    
-     Why content-addressed:
-     - Deduplication: Same module hash = same module, cache once
-     - Verification: Ensure module integrity during distribution
-     - Efficient lookup: Nodes can check cache before downloading
+    SHA-256 of module_bytes as 64 hex characters. The cache key and integrity check: the same hash is
+     cached once, and nodes check their cache by hash before downloading.
     """
 
     wit_interface: str = betterproto.string_field(5)
     """
-    WIT (WebAssembly Interface Types) interface definition (optional)
-    
-     Human-readable interface for tooling, debugging, and documentation.
-     Not required for runtime (Component Model is self-describing).
+    Optional WIT (WebAssembly Interface Types) text for tooling; the runtime does not need it.
     """
 
     source_languages: List[str] = betterproto.string_field(6)
-    """
-    Supported languages (e.g., "rust", "javascript", "go")
-    
-     Indicates source language for debugging and tooling.
-    """
+    """Source languages (e.g., "rust", "go"), informational."""
 
     metadata: "__common_v1__.Metadata" = betterproto.message_field(7)
-    """
-    Module metadata (tags, labels, annotations)
-    
-     Examples:
-     - tags: ["production", "stateless", "compute-intensive"]
-     - labels: {"team": "backend", "service": "payment"}
-    """
+    """Tags, labels and annotations."""
 
     created_at: datetime = betterproto.message_field(8)
-    """Upload timestamp (when module was first deployed to registry)"""
+    """When the module was first deployed."""
 
     size_bytes: int = betterproto.uint64_field(9)
-    """
-    Module size in bytes (uncompressed)
-    
-     Used for bandwidth estimation and pre-warming decisions.
-    """
+    """Module size in bytes, used for the module cache's byte budget."""
 
     version_number: int = betterproto.uint32_field(10)
     """Schema version for forward compatibility"""
@@ -301,135 +193,69 @@ class WasmModule(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ResourceLimits(betterproto.Message):
     """
-    Resource limits for WASM actor instances
-
-     ## Purpose
-     Defines resource constraints for WASM actors to prevent resource exhaustion
-     and ensure fair scheduling. Enforced by wasmtime runtime.
-
-     ## Why This Exists
-     - Memory limits prevent OOM crashes (multi-tenant safety)
-     - Fuel metering prevents infinite loops (gas-style execution limits)
-     - Time limits prevent hung actors
-     - Stack limits prevent stack overflow
-
-     ## Design Notes
-     - Limits are per-instance (each actor has own quota)
-     - Fuel is like Ethereum gas - metered during execution
-     - Defaults chosen for balanced workloads (can override per-actor)
+    Per-instance limits enforced by wasmtime, so one guest cannot exhaust a shared node. Each actor has
+     its own quota. Defaults are those of WasmConfig::default() in crates/wasm-runtime/src/lib.rs.
     """
 
     max_memory_bytes: int = betterproto.uint64_field(1)
     """
-    Maximum linear memory size in bytes (default: 16MB)
-    
-     WASM linear memory is contiguous, growable.
-     16MB default balances:
-     - Enough for most actors (2MB-8MB typical)
-     - 64 actors per GB of RAM
-     - 32x more efficient than JavaNow (64MB per actor)
+    Maximum linear memory in bytes (default: 64 MB; Python guests need the headroom).
     """
 
     max_stack_bytes: int = betterproto.uint64_field(2)
-    """
-    Maximum stack size in bytes (default: 512KB)
-    
-     Stack overflow protection. Most actors use < 100KB.
-    """
+    """Maximum stack in bytes (default: 8 MB; Python guests need it)."""
 
     max_fuel: int = betterproto.uint64_field(3)
     """
-    Maximum fuel units (gas-style execution limit)
-    
-     Fuel is consumed during execution (ops, memory access, calls).
-     Default: 10 billion units = ~1 second CPU time
-     Zero = unlimited (not recommended for untrusted code)
+    Fuel budget, a gas-style instruction limit; exhausting it fails the call (default: 10 billion).
     """
 
     max_execution_time: timedelta = betterproto.message_field(4)
     """
-    Maximum execution time per message (optional)
-    
-     If set, each guest call (init, handle, state hooks) must complete within this duration,
-     host calls it waits on included; fuel only bounds instructions the guest executes. On expiry
-     the call fails and the instance is poisoned, so the supervisor restarts the actor.
-     Default: None (rely on fuel metering instead)
+    Optional wall-clock limit per guest call (init, handle, state hooks), including host calls the
+     guest waits on; fuel bounds only guest instructions. On expiry the call fails and the instance is
+     poisoned, so the supervisor restarts the actor. Default: none (fuel only).
     """
 
     max_table_elements: int = betterproto.uint32_field(5)
     """
-    Maximum table elements (for indirect calls)
-    
-     Default: 10,000 (enough for most actors)
+    Maximum table elements, which bound indirect calls (default: 10,000).
     """
 
 
 @dataclass(eq=False, repr=False)
 class WasmConfig(betterproto.Message):
     """
-    WASM actor configuration
-
-     ## Purpose
-     Combines resource limits and runtime switches into a complete configuration
-     for instantiating a WASM actor. Can be templated per actor type.
-
-     ## Why This Exists
-     - **Reusable Profiles**: Define once, apply to many actors
-     - **Resource Management**: Prevent resource exhaustion
-
-     ## Design Notes
-     - Immutable after instantiation
-     - There is no capability allow-list: what a guest can call is the set of host
-       interfaces the host links, and HTTP links are limited to the ones the
-       application declares in required_service_links
+    Resource limits plus runtime switches for instantiating one WASM actor. Immutable after instantiation.
+     There is no capability allow-list: a guest can call the host interfaces the host links, and HTTP only
+     through the links the application declares in required_service_links.
     """
 
     limits: "ResourceLimits" = betterproto.message_field(1)
-    """Resource limits for this actor"""
-
     profile_name: str = betterproto.string_field(2)
     """
-    Configuration name (e.g., "default", "untrusted", "compute-intensive")
-    
-     Allows reusing configurations across actors.
+    Profile name (e.g., "default", "untrusted") so a configuration can be reused across actors.
     """
 
     durability_enabled: bool = betterproto.bool_field(3)
     """
-    Enable checkpoint/restore durability (load on init, save on terminate).
-    
-     Off by default for performance. When true, actor state is loaded from
-     journal on init and saved on terminate (Cloudflare Durable Objects pattern).
+    Load state from the journal on init and save it on terminate. Off by default for speed.
     """
 
     max_concurrent_instantiations: int = betterproto.uint32_field(4)
     """
-    Maximum concurrent Wasmtime instantiations (actor start and restart) per runtime.
-    
-     Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
-     exhausting CPU and memory.
-     When 0, the code default (7) applies.
+    Maximum concurrent wasmtime instantiations (start and restart) per runtime. Extra ones wait for a
+     permit instead of exhausting CPU and memory during spawn bursts. 0 means the default (7).
     """
 
 
 @dataclass(eq=False, repr=False)
 class DeployWasmModuleRequest(betterproto.Message):
     """
-    Deploy WASM module request
-
-     ## Purpose
-     Uploads a WASM module to the cluster registry and optionally pre-warms
-     nodes by pushing the module to their caches.
-
-     ## Why This Exists
-     - **Hybrid Distribution**: Push announces availability, nodes can pull
-     - **Pre-warming**: Reduce cold start latency by pre-fetching modules
-     - **Version Management**: Deploy new versions without disrupting running actors
-
-     ## Design Notes
-     - Module stored in cluster registry (e.g., S3, Redis, etcd)
-     - Nodes notified of new module (can pre-fetch if heuristics match)
-     - Idempotent: Re-deploying same module (same hash) is no-op
+    Uploads a module to the node that receives the request, which compiles and caches it by hash.
+     Re-deploying the same bytes (same hash) is a no-op, and running actors keep their old module.
+     pre_warm and pre_warm_tags are accepted but the runtime does not act on them yet: only the receiving
+     node is warmed (nodes_pre_warmed is 1 on success).
     """
 
     request_id: str = betterproto.string_field(1)
@@ -437,12 +263,8 @@ class DeployWasmModuleRequest(betterproto.Message):
 
     module: "WasmModule" = betterproto.message_field(2)
     pre_warm: "DeployWasmModuleRequestPreWarmStrategy" = betterproto.enum_field(3)
-    """How to distribute module to nodes"""
-
     target_node_tags: List[str] = betterproto.string_field(4)
-    """
-    Node tags for PUSH_TAGGED strategy (e.g., ["us-east-1", "production"])
-    """
+    """Node tags for PUSH_TAGGED (e.g., ["us-east-1"])."""
 
 
 @dataclass(eq=False, repr=False)
@@ -450,91 +272,42 @@ class DeployWasmModuleResponse(betterproto.Message):
     """Deploy WASM module response"""
 
     request_id: str = betterproto.string_field(1)
-    """Was deployment successful?"""
+    """True if the module was compiled and cached."""
 
     success: bool = betterproto.bool_field(2)
     module_hash: str = betterproto.string_field(3)
-    """Module hash (for cache lookup)"""
+    """Hex SHA-256 of the module bytes; the cache key."""
 
     nodes_pre_warmed: int = betterproto.uint32_field(4)
-    """Number of nodes that received the module (for pre-warming)"""
+    """Nodes that now hold the module (1 today: the receiving node)."""
 
     error: "WasmError" = betterproto.message_field(5)
-    """
-    Error details if deployment failed (replaces error_message)
-    
-     If deployment succeeded, this field is not set (code = OK).
-     If deployment failed, code indicates failure reason.
-    """
+    """Set only when deployment failed; code says why."""
 
 
 @dataclass(eq=False, repr=False)
 class WasmError(betterproto.Message):
     """
-    WASM error details
-
-     ## Purpose
-     Provides structured error information for debugging and error handling.
-     Replaces simple string error messages with typed, actionable error data.
-
-     ## Why This Exists
-     - **Debugging**: Details map provides context (module name, actor ID, stack trace)
-     - **Client Handling**: Clients can programmatically handle specific error codes
-     - **Observability**: Error metrics can be tracked by code
-     - **Hash Mismatch**: Special fields for integrity check failures
-
-     ## Design Notes
-     - Compatible with gRPC Status (code + message + details)
-     - Details map is extensible (add any key-value metadata)
-     - expected_hash/actual_hash only populated for HASH_MISMATCH errors
-
-     ## Examples
-     ```
-     WasmError {
-       code: RESOURCE_LIMIT_EXCEEDED,
-       message: "Memory limit exceeded: 18MB > 16MB",
-       details: {
-         "actor_id": "calc-001@node2",
-         "limit": "16777216",
-         "actual": "18874368",
-         "resource": "memory"
-       }
-     }
-     ```
+    Structured WASM error: a code, a message and free-form context, shaped like a gRPC Status.
+     expected_hash and actual_hash are set only for HASH_MISMATCH.
     """
 
     code: "WasmErrorCode" = betterproto.enum_field(1)
-    """Error code category"""
-
     message: str = betterproto.string_field(2)
-    """
-    Human-readable error message
-    
-     Format: Brief description suitable for logging and user display
-     Example: "Module compilation failed: invalid opcode at offset 0x1234"
-    """
+    """Short human-readable description for logs and display."""
 
     details: Dict[str, str] = betterproto.map_field(
         3, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """
-    Additional context for debugging
-    
-     Common keys:
-     - "actor_id": Actor that failed
-     - "module_name": Module that failed
-     - "module_hash": Module hash for integrity errors
-     - "stack_trace": Stack trace if available
-     - "resource": Resource type (memory, fuel, cpu_time)
-     - "limit": Resource limit value
-     - "actual": Actual resource usage
+    Free-form context. Common keys: actor_id, module_name, module_hash, stack_trace, resource, limit, actual.
     """
 
     expected_hash: str = betterproto.string_field(4)
-    """For HASH_MISMATCH: expected hash (SHA-256 hex)"""
+    """HASH_MISMATCH only: the expected hash (SHA-256 hex)."""
 
     actual_hash: str = betterproto.string_field(5)
-    """For HASH_MISMATCH: actual hash (SHA-256 hex)"""
+    """HASH_MISMATCH only: the computed hash (SHA-256 hex)."""
 
 
 class WasmRuntimeServiceStub(betterproto.ServiceStub):

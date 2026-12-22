@@ -47,8 +47,8 @@ use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     error::ProvideErrorMetadata,
     types::{
-        AttributeDefinition, AttributeValue, BillingMode, DeleteRequest, KeySchemaElement,
-        KeyType, ReturnValue, ScalarAttributeType, TimeToLiveSpecification, WriteRequest,
+        AttributeDefinition, AttributeValue, BillingMode, DeleteRequest, KeySchemaElement, KeyType,
+        ReturnValue, ScalarAttributeType, TimeToLiveSpecification, WriteRequest,
     },
     Client as DynamoDbClient,
 };
@@ -335,7 +335,10 @@ impl DynamoDBStorage {
             AttributeValue::Bool(lease.is_some_and(|l| l.is_renewable())),
         );
         if let Some(lease) = lease {
-            item.insert("expires_at".to_string(), n(lease.expires_at().timestamp_millis()));
+            item.insert(
+                "expires_at".to_string(),
+                n(lease.expires_at().timestamp_millis()),
+            );
             item.insert("ttl".to_string(), n(lease.expires_at().timestamp()));
         }
         Ok((id, item))
@@ -347,7 +350,9 @@ impl DynamoDBStorage {
         let text = |name: &str| -> Result<&String, TupleSpaceError> {
             match item.get(name) {
                 Some(AttributeValue::S(v)) => Ok(v),
-                _ => Err(TupleSpaceError::BackendError(format!("Item missing {name}"))),
+                _ => Err(TupleSpaceError::BackendError(format!(
+                    "Item missing {name}"
+                ))),
             }
         };
         let tuple: Tuple = serde_json::from_str(text("tuple_json")?).map_err(|e| {
@@ -564,7 +569,9 @@ impl TupleSpaceStorage for DynamoDBStorage {
             .find(|e| e.id == tuple_id)
             .ok_or(TupleSpaceError::NotFound)?;
         if !entry.renewable {
-            return Err(TupleSpaceError::LeaseError("Lease is not renewable".to_string()));
+            return Err(TupleSpaceError::LeaseError(
+                "Lease is not renewable".to_string(),
+            ));
         }
         let extension = match (new_ttl, entry.tuple.lease()) {
             (Some(ttl), _) => chrono::Duration::milliseconds(ttl.as_millis() as i64),
@@ -722,7 +729,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let renewed = space.renew_lease(&id, Some(Duration::from_secs(3600))).await.unwrap();
+        let renewed = space
+            .renew_lease(&id, Some(Duration::from_secs(3600)))
+            .await
+            .unwrap();
         assert!(renewed > Utc::now() + chrono::Duration::seconds(3000));
         assert!(matches!(
             space.renew_lease("missing", None).await,
@@ -735,7 +745,12 @@ mod tests {
     async fn dynamodb_lists_every_tuple_beyond_one_page() {
         let space = ddb_root().await.scoped("t", "n");
         let tuples: Vec<_> = (0..300)
-            .map(|i| Tuple::new(vec![TupleField::Integer(i), TupleField::String("x".repeat(4000))]))
+            .map(|i| {
+                Tuple::new(vec![
+                    TupleField::Integer(i),
+                    TupleField::String("x".repeat(4000)),
+                ])
+            })
             .collect();
         space.write_batch(tuples).await.unwrap();
 

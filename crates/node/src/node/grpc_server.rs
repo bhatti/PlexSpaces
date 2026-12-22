@@ -92,7 +92,9 @@ impl Node {
         let builder = GrpcHttpServerBuilder::new(addr).tcp_backlog(self.tcp_backlog().await);
         let builder = Self::register_core_services(builder, services);
         let builder = Self::register_blob_service(builder, blob_service, &compression);
-        let builder = self.register_service_link_service(builder, &compression).await;
+        let builder = self
+            .register_service_link_service(builder, &compression)
+            .await;
         self.register_object_registry_service(builder, &compression)
             .await
     }
@@ -102,11 +104,8 @@ impl Node {
         builder: GrpcHttpServerBuilder,
         services: GrpcServices,
     ) -> GrpcHttpServerBuilder {
-        let builder = Self::register_workload_services(
-            builder,
-            services.workload,
-            &services.compression,
-        );
+        let builder =
+            Self::register_workload_services(builder, services.workload, &services.compression);
         Self::register_platform_services(builder, services.platform, &services.compression)
     }
 
@@ -118,25 +117,37 @@ impl Node {
     ) -> GrpcHttpServerBuilder {
         use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployServiceServer;
         use plexspaces_proto::application::v1::application_service_server::ApplicationServiceServer;
-        use plexspaces_services::application_service::ApplicationDeployServiceImpl;
         use plexspaces_proto::keyvalue::v1::key_value_service_server::KeyValueServiceServer;
         use plexspaces_proto::pool::v1::pool_service_server::PoolServiceServer;
-        use plexspaces_proto::tasks::v1::task_service_server::TaskServiceServer;
         use plexspaces_proto::scheduling::v1::scheduling_service_server::SchedulingServiceServer;
+        use plexspaces_proto::tasks::v1::task_service_server::TaskServiceServer;
         use plexspaces_proto::wasm::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
         use plexspaces_services::actor_service::ActorServiceWrapper;
+        use plexspaces_services::application_service::ApplicationDeployServiceImpl;
 
         let builder = add_service!(
             builder,
             c,
             ActorServiceServer::new(ActorServiceWrapper::from(workload.actor))
         );
-        let builder = add_service!(builder, c, TupleSpaceServiceServer::new(workload.tuplespace));
+        let builder = add_service!(
+            builder,
+            c,
+            TupleSpaceServiceServer::new(workload.tuplespace)
+        );
         let builder = add_service!(builder, c, KeyValueServiceServer::new(workload.keyvalue));
         let builder = add_service!(builder, c, PoolServiceServer::new(workload.pools));
         let builder = add_service!(builder, c, TaskServiceServer::new(workload.tasks));
-        let builder = add_service!(builder, c, SchedulingServiceServer::new(workload.scheduling));
-        let builder = add_service!(builder, c, WasmRuntimeServiceServer::new(workload.wasm_runtime));
+        let builder = add_service!(
+            builder,
+            c,
+            SchedulingServiceServer::new(workload.scheduling)
+        );
+        let builder = add_service!(
+            builder,
+            c,
+            WasmRuntimeServiceServer::new(workload.wasm_runtime)
+        );
         let builder = add_service!(
             builder,
             c,
@@ -164,10 +175,8 @@ impl Node {
         use tonic_health::pb::health_server::HealthServer;
 
         // The standard health service is registered without the message size limits.
-        let standard_health_service = plexspaces_actor::grpc_server!(
-            HealthServer::new(platform.standard_health),
-            c
-        );
+        let standard_health_service =
+            plexspaces_actor::grpc_server!(HealthServer::new(platform.standard_health), c);
         let builder = builder.grpc_service(grpc_web(standard_health_service));
         let builder = add_service!(builder, c, SystemServiceServer::new(platform.system));
         let builder = add_service!(builder, c, MetricsServiceServer::from_arc(platform.metrics));
@@ -202,7 +211,11 @@ impl Node {
     ) -> GrpcHttpServerBuilder {
         use plexspaces_proto::dashboard::v1::dashboard_service_server::DashboardServiceServer;
         if let Some(dashboard_svc) = dashboard_service {
-            add_service!(builder, compression, DashboardServiceServer::new(dashboard_svc))
+            add_service!(
+                builder,
+                compression,
+                DashboardServiceServer::new(dashboard_svc)
+            )
         } else {
             builder
         }
@@ -333,7 +346,8 @@ impl Node {
             self.service_locator.clock(),
             DEFAULT_REVOCATION_CACHE_TTL,
             DEFAULT_REVOCATION_CACHE_CAPACITY,
-        )) as Arc<dyn plexspaces_services::user_service::ApiTokenRepository>;
+        ))
+            as Arc<dyn plexspaces_services::user_service::ApiTokenRepository>;
 
         let user_service = UserServiceImpl::new(
             user_repo.clone(),
@@ -563,9 +577,16 @@ mod tests {
         };
 
         let module = crate::grpc_auth::MODULE_MAX_REQUEST_BYTES;
-        assert_eq!(limit_of_type::<ApplicationDeployServiceServer<ApplicationDeployServiceImpl>>(), module);
         assert_eq!(
-            limit_of_type::<WasmRuntimeServiceServer<plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl>>(),
+            limit_of_type::<ApplicationDeployServiceServer<ApplicationDeployServiceImpl>>(),
+            module
+        );
+        assert_eq!(
+            limit_of_type::<
+                WasmRuntimeServiceServer<
+                    plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl,
+                >,
+            >(),
             module
         );
         assert_eq!(
@@ -575,7 +596,10 @@ mod tests {
     }
 
     async fn has_tenants_table(pool: &sqlx::SqlitePool) -> bool {
-        sqlx::query("SELECT 1 FROM tenants LIMIT 1").fetch_optional(pool).await.is_ok()
+        sqlx::query("SELECT 1 FROM tenants LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .is_ok()
     }
 
     fn file_url(dir: &tempfile::TempDir) -> String {
@@ -604,7 +628,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_string_that_is_not_sqlite_is_an_error() {
-        let error = open_user_pool("postgres://localhost/db", true).await.unwrap_err();
+        let error = open_user_pool("postgres://localhost/db", true)
+            .await
+            .unwrap_err();
         assert!(matches!(error, UserPoolError::NotSqlite), "{error:?}");
     }
 
@@ -620,17 +646,24 @@ mod tests {
         use tower::ServiceExt;
 
         let (_reporter, health) = tonic_health::server::health_reporter();
-        let builder = GrpcHttpServerBuilder::new("127.0.0.1:0".parse().unwrap()).grpc_service(health);
+        let builder =
+            GrpcHttpServerBuilder::new("127.0.0.1:0".parse().unwrap()).grpc_service(health);
         let state = crate::grpc_auth::GrpcAuthState {
             auth_disabled: false,
             jwt_key_pair: Some(key.clone()),
             token_repo: None,
             clock: Arc::new(plexspaces_common::SystemClock),
         };
-        let (_listener, router) =
-            Node::seal_grpc_http_server(builder, axum::Router::new(), state, Vec::new(), None, None)
-                .await
-                .unwrap();
+        let (_listener, router) = Node::seal_grpc_http_server(
+            builder,
+            axum::Router::new(),
+            state,
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let mut request = request("GET", path, authorization, None);
         if grpc {
             request.headers_mut().insert(
@@ -659,7 +692,11 @@ mod tests {
         let valid = bearer(&key, false);
         for authorization in [None, Some("Bearer not-a-token"), Some(valid.as_str())] {
             let plain = sealed_answer(&key, "/no/such/route", authorization, false).await;
-            assert_eq!(plain, (StatusCode::NOT_FOUND, "-".to_string()), "{authorization:?}");
+            assert_eq!(
+                plain,
+                (StatusCode::NOT_FOUND, "-".to_string()),
+                "{authorization:?}"
+            );
             // A gRPC refusal is HTTP 200 with the status in `grpc-status` (7: permission denied),
             // the same with no token, a bad one and a valid one: no credential oracle.
             let grpc = sealed_answer(&key, "/no/such/route", authorization, true).await;
@@ -684,7 +721,10 @@ mod tests {
 
         let usable = user_schema_usable(&pool, true).await;
 
-        assert!(matches!(usable, Err(NodeError::ConfigError(_))), "{usable:?}");
+        assert!(
+            matches!(usable, Err(NodeError::ConfigError(_))),
+            "{usable:?}"
+        );
     }
 
     #[tokio::test]
@@ -720,7 +760,10 @@ mod tests {
         let with_auth = user_schema_usable(&pool, true).await;
 
         assert!(matches!(without_auth, Ok(false)), "{without_auth:?}");
-        assert!(matches!(with_auth, Err(NodeError::ConfigError(_))), "{with_auth:?}");
+        assert!(
+            matches!(with_auth, Err(NodeError::ConfigError(_))),
+            "{with_auth:?}"
+        );
     }
 
     #[tokio::test]
@@ -736,7 +779,10 @@ mod tests {
 
         let usable = user_schema_usable(&pool, false).await;
 
-        assert!(matches!(usable, Err(NodeError::ConfigError(_))), "{usable:?}");
+        assert!(
+            matches!(usable, Err(NodeError::ConfigError(_))),
+            "{usable:?}"
+        );
     }
 
     #[test]

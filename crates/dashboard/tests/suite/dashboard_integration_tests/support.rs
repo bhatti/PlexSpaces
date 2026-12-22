@@ -71,7 +71,11 @@ pub(super) async fn register_noop_behaviors(
     types: &[&str],
 ) {
     use plexspaces_actor::ServiceLocator;
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     for scope in scopes {
         for actor_type in types {
             registry
@@ -109,7 +113,6 @@ impl Application for MockApplication {
     async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         Ok(())
     }
-
 }
 
 /// Helper to create a test node
@@ -229,7 +232,8 @@ pub(super) async fn create_dashboard_service(node: Arc<Node>) -> DashboardServic
         host_metrics,
         process_sampler,
         workflow_storage,
-        tokio::time::Instant::now() - DASHBOARD_NODE_UPTIME, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+        tokio::time::Instant::now() - DASHBOARD_NODE_UPTIME,
+        std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 

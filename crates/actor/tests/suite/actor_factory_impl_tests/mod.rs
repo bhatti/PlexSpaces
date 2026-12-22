@@ -32,8 +32,7 @@ use plexspaces_actor::{
 };
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, ActorRegistrationParams, ActorRegistry,
-    BehaviorError, BehaviorType, RequestContext, RequestContextExt,
-    VirtualActorManager,
+    BehaviorError, BehaviorType, RequestContext, RequestContextExt, VirtualActorManager,
 };
 use plexspaces_journaling::VirtualActorFacet;
 use std::collections::HashMap;
@@ -130,9 +129,9 @@ pub(super) async fn create_test_service_locator() -> Arc<dyn plexspaces_actor::S
         for class in ["test-type", "test", "gen_server"] {
             registry
                 .register(&scope, "test", class, |_scope, _args| {
-                    Box::pin(async move {
-                        Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait2>)
-                    })
+                    Box::pin(
+                        async move { Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait2>) },
+                    )
                 })
                 .await
                 .unwrap();
@@ -145,8 +144,22 @@ pub(super) async fn create_test_service_locator() -> Arc<dyn plexspaces_actor::S
 /// by scope, so each fixture class is registered in every one of them.
 pub(super) fn fixture_scopes() -> Vec<RequestContext> {
     let mut scopes = Vec::new();
-    for tenant in ["internal", "tenant-a", "tenant-b", "acme", "default", "test-tenant"] {
-        for namespace in ["system", "default", "caller-ns", "actor-ns", "test-namespace", "ns"] {
+    for tenant in [
+        "internal",
+        "tenant-a",
+        "tenant-b",
+        "acme",
+        "default",
+        "test-tenant",
+    ] {
+        for namespace in [
+            "system",
+            "default",
+            "caller-ns",
+            "actor-ns",
+            "test-namespace",
+            "ns",
+        ] {
             scopes.push(RequestContext::new_without_auth(
                 tenant.to_string(),
                 namespace.to_string(),

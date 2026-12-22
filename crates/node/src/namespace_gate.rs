@@ -5,7 +5,6 @@
 //! (`grpc_auth::classified_paths`) declares where its namespace comes from, and the declaration
 //! is checked against the source and against the proto schema.
 //!
-//! ## Purpose
 //! The auth layer authorizes only the namespace of the `x-namespace` header. A namespace taken
 //! from a body field, an embedded `ActorId` or an `application_id` is the service's to
 //! authorize, and a new method that forgets it is a cross-namespace bypass. This table makes the
@@ -69,8 +68,11 @@ const SHARED_FUNCTIONS: [&str; 9] = [
 ];
 
 /// The shared namespace rules called as methods of `RequestContext`.
-const SHARED_METHODS: [&str; 3] =
-    ["authorize_namespace", "derive_in_namespace", "can_see_namespace"];
+const SHARED_METHODS: [&str; 3] = [
+    "authorize_namespace",
+    "derive_in_namespace",
+    "can_see_namespace",
+];
 
 /// A service's one fallible helper that builds an authorized context.
 struct Chokepoint {
@@ -212,18 +214,39 @@ const ACTORS: Rows = &[
     ("CheckActorExists", Stub(ACTOR_GRPC)),
     ("GetActorStates", A(ACTOR_STATES, "get_actor_states_rpc")),
     ("AskReply", A(ACTOR_MESSAGING, "ask_reply_rpc")),
-    ("CreateShardGroup", A(ACTOR_SHARDS, "create_shard_group_rpc")),
-    ("DeleteShardGroup", A(ACTOR_SHARDS, "delete_shard_group_rpc")),
+    (
+        "CreateShardGroup",
+        A(ACTOR_SHARDS, "create_shard_group_rpc"),
+    ),
+    (
+        "DeleteShardGroup",
+        A(ACTOR_SHARDS, "delete_shard_group_rpc"),
+    ),
     ("GetShardGroup", A(ACTOR_SHARDS, "get_shard_group_rpc")),
     ("ListShardGroups", A(ACTOR_SHARDS, "list_shard_groups_rpc")),
     ("ScaleShardGroup", A(ACTOR_SHARDS, "scale_shard_group_rpc")),
     ("SendToShard", A(ACTOR_SHARDS, "send_to_shard_rpc")),
-    ("BroadcastShardGroup", A(ACTOR_SHARDS, "broadcast_shard_group_rpc")),
-    ("ReduceShardGroup", A(ACTOR_SHARDS, "reduce_shard_group_rpc")),
-    ("AllReduceShardGroup", A(ACTOR_SHARDS, "all_reduce_shard_group_rpc")),
-    ("BarrierShardGroup", A(ACTOR_SHARDS, "barrier_shard_group_rpc")),
+    (
+        "BroadcastShardGroup",
+        A(ACTOR_SHARDS, "broadcast_shard_group_rpc"),
+    ),
+    (
+        "ReduceShardGroup",
+        A(ACTOR_SHARDS, "reduce_shard_group_rpc"),
+    ),
+    (
+        "AllReduceShardGroup",
+        A(ACTOR_SHARDS, "all_reduce_shard_group_rpc"),
+    ),
+    (
+        "BarrierShardGroup",
+        A(ACTOR_SHARDS, "barrier_shard_group_rpc"),
+    ),
     ("ScatterGather", A(ACTOR_SHARDS, "scatter_gather_rpc")),
-    ("BulkUpdateShardGroup", A(ACTOR_SHARDS, "bulk_update_shard_group_rpc")),
+    (
+        "BulkUpdateShardGroup",
+        A(ACTOR_SHARDS, "bulk_update_shard_group_rpc"),
+    ),
     ("MapShardGroup", A(ACTOR_SHARDS, "map_shard_group_rpc")),
 ];
 
@@ -295,16 +318,27 @@ const WASM_RUNTIME: Rows = &[(
     E("node-wide content-addressed code; inert without an application grant (TenantAdmin only)"),
 )];
 
-const APPLICATION_DEPLOY: Rows =
-    &[("DeployApplication", A("services/src/application_service/deploy.rs", "deploy_with"))];
+const APPLICATION_DEPLOY: Rows = &[(
+    "DeployApplication",
+    A("services/src/application_service/deploy.rs", "deploy_with"),
+)];
 
 const APPLICATIONS: Rows = &[
-    ("UndeployApplication", A("services/src/application_service/undeploy.rs", "undeploy")),
+    (
+        "UndeployApplication",
+        A("services/src/application_service/undeploy.rs", "undeploy"),
+    ),
     (
         "ListApplications",
-        A("application/src/application_manager/introspection.rs", "list_application_infos"),
+        A(
+            "application/src/application_manager/introspection.rs",
+            "list_application_infos",
+        ),
     ),
-    ("GetApplicationStatus", A("services/src/application_service/status.rs", "status")),
+    (
+        "GetApplicationStatus",
+        A("services/src/application_service/status.rs", "status"),
+    ),
 ];
 
 const SYSTEM: Rows = &[
@@ -329,10 +363,16 @@ const SYSTEM: Rows = &[
 ];
 
 const METRICS: Rows = &[
-    ("ListMetricDefinitions", E("static catalogue of series definitions, no tenant data")),
+    (
+        "ListMetricDefinitions",
+        E("static catalogue of series definitions, no tenant data"),
+    ),
     ("GetMetrics", ROW_FILTER),
     ("ExportPrometheus", SYSTEM_ONLY),
-    ("RecordMetric", E("tenant-wide by design: series carry the tenant label only")),
+    (
+        "RecordMetric",
+        E("tenant-wide by design: series carry the tenant label only"),
+    ),
     ("RecordActorActivation", SYSTEM_ONLY),
     ("RecordChannelMetrics", SYSTEM_ONLY),
     ("RecordMessageRouting", SYSTEM_ONLY),
@@ -397,14 +437,26 @@ const DASHBOARD: Rows = &[
     ("GetNodeDashboard", ROW_FILTER),
     ("GetApplications", ROW_FILTER),
     ("GetActors", ROW_FILTER),
-    ("GetWorkflows", A("services/src/dashboard_service/workflows.rs", "get_workflows_impl")),
+    (
+        "GetWorkflows",
+        A(
+            "services/src/dashboard_service/workflows.rs",
+            "get_workflows_impl",
+        ),
+    ),
     ("GetObjects", ROW_FILTER),
     ("GetKeyValues", A(DASHBOARD_KV, "get_key_values_impl")),
     ("GetTupleSpaces", A(DASHBOARD_KV, "get_tuple_spaces_impl")),
     ("GetBlobs", ROW_FILTER),
     ("GetBlobPresignedUrl", ROW_FILTER),
-    ("GetServiceLinks", E("tenant-admin only; a link belongs to no namespace")),
-    ("GetDependencyHealth", E("node dependency health, no tenant data")),
+    (
+        "GetServiceLinks",
+        E("tenant-admin only; a link belongs to no namespace"),
+    ),
+    (
+        "GetDependencyHealth",
+        E("node dependency health, no tenant data"),
+    ),
     ("GetDashboardMetrics", ROW_FILTER),
     ("GetMetricsTable", ROW_FILTER),
 ];
@@ -419,7 +471,10 @@ const BLOBS: Rows = &[
     ("DeleteBlob", A(BLOB_GRPC, "delete_blob")),
     ("GetBlobMetadata", A(BLOB_GRPC, "get_blob_metadata")),
     ("ListBlobs", A(BLOB_GRPC, "list_blobs")),
-    ("GeneratePresignedUrl", A(BLOB_GRPC, "generate_presigned_url")),
+    (
+        "GeneratePresignedUrl",
+        A(BLOB_GRPC, "generate_presigned_url"),
+    ),
 ];
 
 const OBJECT_REGISTRY: Rows = &[
@@ -453,18 +508,30 @@ const SERVICES: [(&str, Rows); 21] = [
     ("plexspaces.tasks.v1.TaskService", TASK),
     ("plexspaces.scheduling.v1.SchedulingService", SCHEDULING),
     ("plexspaces.wasm.v1.WasmRuntimeService", WASM_RUNTIME),
-    ("plexspaces.application.v1.ApplicationDeployService", APPLICATION_DEPLOY),
+    (
+        "plexspaces.application.v1.ApplicationDeployService",
+        APPLICATION_DEPLOY,
+    ),
     ("plexspaces.application.v1.ApplicationService", APPLICATIONS),
     ("plexspaces.system.v1.SystemService", SYSTEM),
     ("plexspaces.metrics.v1.MetricsService", METRICS),
-    ("plexspaces.processgroups.v1.ProcessGroupService", PROCESS_GROUPS),
+    (
+        "plexspaces.processgroups.v1.ProcessGroupService",
+        PROCESS_GROUPS,
+    ),
     ("plexspaces.node.v1.NodeService", NODE),
     ("plexspaces.node.v1.ServiceLinkService", SERVICE_LINKS),
     ("plexspaces.admin.v1.TracingControlService", TRACING),
-    ("plexspaces.firecracker.v1.FirecrackerVmService", FIRECRACKER),
+    (
+        "plexspaces.firecracker.v1.FirecrackerVmService",
+        FIRECRACKER,
+    ),
     ("plexspaces.dashboard.v1.DashboardService", DASHBOARD),
     ("plexspaces.storage.v1.BlobService", BLOBS),
-    ("plexspaces.object_registry.v1.ObjectRegistry", OBJECT_REGISTRY),
+    (
+        "plexspaces.object_registry.v1.ObjectRegistry",
+        OBJECT_REGISTRY,
+    ),
     ("plexspaces.security.v1.UserService", USERS),
 ];
 
@@ -474,7 +541,8 @@ pub(crate) fn namespace_sources() -> Vec<(String, NsSource)> {
     SERVICES
         .iter()
         .flat_map(|(service, rows)| {
-            rows.iter().map(move |(method, source)| (format!("/{service}/{method}"), *source))
+            rows.iter()
+                .map(move |(method, source)| (format!("/{service}/{method}"), *source))
         })
         .collect()
 }
@@ -540,10 +608,10 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use plexspaces_proto::prost_types::{field_descriptor_proto::Type, DescriptorProto};
     use plexspaces_test_utils::source_scan::{
         crates_dir, is_test_only, parse_source as parse, rust_files_under,
     };
-    use plexspaces_proto::prost_types::{field_descriptor_proto::Type, DescriptorProto};
     use prost::Message;
     use syn::visit::{self, Visit};
 
@@ -626,7 +694,10 @@ mod tests {
 
         /// A set of free-function rules only.
         fn functions(names: &[&'static str]) -> Self {
-            Rules { functions: names.to_vec(), methods: Vec::new() }
+            Rules {
+                functions: names.to_vec(),
+                methods: Vec::new(),
+            }
         }
 
         fn calls_function(&self, name: &str) -> bool {
@@ -736,14 +807,24 @@ mod tests {
     /// Why `function` of `file` does not use the result of a call to one of `rules`, or `None`
     /// when it does.
     fn authorization_defect(file: &syn::File, function: &str, rules: &Rules) -> Option<String> {
-        let mut finder = FnFinder { name: function, bodies: Vec::new() };
+        let mut finder = FnFinder {
+            name: function,
+            bodies: Vec::new(),
+        };
         finder.visit_file(file);
         let [body] = finder.bodies.as_slice() else {
             let found = finder.bodies.len();
-            return Some(format!("{found} function items named {function}, need exactly 1"));
+            return Some(format!(
+                "{found} function items named {function}, need exactly 1"
+            ));
         };
-        let mut uses =
-            Uses { rules, calls: 0, dropped: 0, bound: Vec::new(), reads: HashMap::new() };
+        let mut uses = Uses {
+            rules,
+            calls: 0,
+            dropped: 0,
+            bound: Vec::new(),
+            reads: HashMap::new(),
+        };
         uses.visit_block(body);
         let unread = uses
             .bound
@@ -762,7 +843,10 @@ mod tests {
     /// method rule is `authorize_namespace`.
     fn defect_of_source(source: &str, function: &str) -> Option<String> {
         let file = syn::parse_file(source).expect("the test source parses");
-        let rules = Rules { functions: vec!["authorize"], methods: vec!["authorize_namespace"] };
+        let rules = Rules {
+            functions: vec!["authorize"],
+            methods: vec!["authorize_namespace"],
+        };
         authorization_defect(&file, function, &rules)
     }
 
@@ -795,7 +879,10 @@ mod tests {
             assert!(defect_of_source(body, "h").is_some(), "{body}");
         }
         let two = "fn h() -> R { authorize(c, a)?; Ok(()) } impl S { fn h() -> R { Ok(()) } }";
-        assert!(defect_of_source(two, "h").is_some(), "two items named h are ambiguous");
+        assert!(
+            defect_of_source(two, "h").is_some(),
+            "two items named h are ambiguous"
+        );
     }
 
     #[test]
@@ -827,7 +914,10 @@ mod tests {
     // --- The tables against the policy table and the sources ----------------------------------
 
     fn path_set() -> BTreeSet<String> {
-        namespace_sources().into_iter().map(|(path, _)| path).collect()
+        namespace_sources()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
     }
 
     #[test]
@@ -844,14 +934,20 @@ mod tests {
             Vec::<&String>::new(),
             "policy-table methods without a namespace-source row"
         );
-        assert_eq!(declared.len(), namespace_sources().len(), "a method has two rows");
+        assert_eq!(
+            declared.len(),
+            namespace_sources().len(),
+            "a method has two rows"
+        );
     }
 
     #[test]
     fn an_authorized_handler_uses_the_result_of_a_shared_rule_or_its_chokepoint() {
         let mut failures = Vec::new();
         for (path, source) in namespace_sources() {
-            let NsSource::Authorized(file, function) = source else { continue };
+            let NsSource::Authorized(file, function) = source else {
+                continue;
+            };
             let rules = Rules::for_handlers_of(file);
             if let Some(defect) = authorization_defect(&parse(file), function, &rules) {
                 failures.push(format!("{path}: {file}::{function}: {defect}"));
@@ -896,7 +992,11 @@ mod tests {
     #[test]
     fn the_unauthorized_and_row_filtered_methods_are_the_pinned_lists() {
         let paths_of = |wanted: fn(&NsSource) -> bool| -> BTreeSet<String> {
-            namespace_sources().into_iter().filter(|(_, s)| wanted(s)).map(|(p, _)| p).collect()
+            namespace_sources()
+                .into_iter()
+                .filter(|(_, s)| wanted(s))
+                .map(|(p, _)| p)
+                .collect()
         };
         let pinned = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
         assert_eq!(
@@ -925,28 +1025,61 @@ mod tests {
     /// Server type (as written at the mount) and the service it mounts.
     const MOUNTED: [(&str, &str); 20] = [
         ("ActorServiceServer", "plexspaces.actor.v1.ActorService"),
-        ("TupleSpaceServiceServer", "plexspaces.tuplespace.v1.TupleSpaceService"),
-        ("KeyValueServiceServer", "plexspaces.keyvalue.v1.KeyValueService"),
+        (
+            "TupleSpaceServiceServer",
+            "plexspaces.tuplespace.v1.TupleSpaceService",
+        ),
+        (
+            "KeyValueServiceServer",
+            "plexspaces.keyvalue.v1.KeyValueService",
+        ),
         ("PoolServiceServer", "plexspaces.pool.v1.PoolService"),
         ("TaskServiceServer", "plexspaces.tasks.v1.TaskService"),
-        ("SchedulingServiceServer", "plexspaces.scheduling.v1.SchedulingService"),
-        ("WasmRuntimeServiceServer", "plexspaces.wasm.v1.WasmRuntimeService"),
+        (
+            "SchedulingServiceServer",
+            "plexspaces.scheduling.v1.SchedulingService",
+        ),
+        (
+            "WasmRuntimeServiceServer",
+            "plexspaces.wasm.v1.WasmRuntimeService",
+        ),
         // Split so `policy_gate`'s scan for users of the application service skips this file.
-        (concat!("Application", "ServiceServer"), "plexspaces.application.v1.ApplicationService"),
+        (
+            concat!("Application", "ServiceServer"),
+            "plexspaces.application.v1.ApplicationService",
+        ),
         (
             concat!("ApplicationDeploy", "ServiceServer"),
             "plexspaces.application.v1.ApplicationDeployService",
         ),
         ("HealthServer", "grpc.health.v1.Health"),
         ("SystemServiceServer", "plexspaces.system.v1.SystemService"),
-        ("MetricsServiceServer", "plexspaces.metrics.v1.MetricsService"),
-        ("ProcessGroupServiceServer", "plexspaces.processgroups.v1.ProcessGroupService"),
+        (
+            "MetricsServiceServer",
+            "plexspaces.metrics.v1.MetricsService",
+        ),
+        (
+            "ProcessGroupServiceServer",
+            "plexspaces.processgroups.v1.ProcessGroupService",
+        ),
         ("NodeServiceServer", "plexspaces.node.v1.NodeService"),
-        ("TracingControlServiceServer", "plexspaces.admin.v1.TracingControlService"),
-        ("DashboardServiceServer", "plexspaces.dashboard.v1.DashboardService"),
+        (
+            "TracingControlServiceServer",
+            "plexspaces.admin.v1.TracingControlService",
+        ),
+        (
+            "DashboardServiceServer",
+            "plexspaces.dashboard.v1.DashboardService",
+        ),
         ("BlobServiceServer", "plexspaces.storage.v1.BlobService"),
-        ("ServiceLinkServiceServer", "plexspaces.node.v1.ServiceLinkService"),
-        ("ObjectRegistryServer", "plexspaces.object_registry.v1.ObjectRegistry"),
+        (
+            "ServiceLinkServiceServer",
+            "plexspaces.node.v1.ServiceLinkService",
+        ),
+        (
+            "ObjectRegistryServer",
+            "plexspaces.object_registry.v1.ObjectRegistry",
+        ),
         ("UserServiceServer", "plexspaces.security.v1.UserService"),
     ];
 
@@ -982,8 +1115,12 @@ mod tests {
 
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
             if let syn::Expr::Path(path) = &*call.func {
-                let segments: Vec<String> =
-                    path.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
                 if let [.., server, constructor] = segments.as_slice() {
                     let constructs = SERVER_CONSTRUCTORS.contains(&constructor.as_str());
                     if server.ends_with("Server") && constructs {
@@ -995,7 +1132,12 @@ mod tests {
         }
 
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            let name = mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+            let name = mac
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default();
             if name == "add_service" || name == "grpc_server" {
                 type Args = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
                 match mac.parse_body_with(Args::parse_terminated) {
@@ -1004,8 +1146,9 @@ mod tests {
                 }
             } else if name != "macro_rules" {
                 let tokens = mac.tokens.to_string();
-                let constructs =
-                    SERVER_CONSTRUCTORS.iter().any(|c| tokens.contains(&format!(":: {c}")));
+                let constructs = SERVER_CONSTRUCTORS
+                    .iter()
+                    .any(|c| tokens.contains(&format!(":: {c}")));
                 if tokens.contains("Server") && constructs {
                     self.unreadable.push(format!("{name}!: {tokens}"));
                 }
@@ -1041,10 +1184,14 @@ mod tests {
 
     #[test]
     fn the_mounted_services_are_exactly_the_classified_ones_and_have_rows() {
-        let expected: BTreeSet<String> =
-            MOUNTED.iter().map(|(server, _)| server.to_string()).collect();
-        let constructed: BTreeSet<String> =
-            constructed_servers_by_file().into_values().flatten().collect();
+        let expected: BTreeSet<String> = MOUNTED
+            .iter()
+            .map(|(server, _)| server.to_string())
+            .collect();
+        let constructed: BTreeSet<String> = constructed_servers_by_file()
+            .into_values()
+            .flatten()
+            .collect();
         assert_eq!(
             constructed, expected,
             "a service was mounted or unmounted in the node crate: update MOUNTED and the rows"
@@ -1052,7 +1199,10 @@ mod tests {
         let declared = path_set();
         for (server, service) in MOUNTED {
             let prefix = format!("/{service}/");
-            assert!(declared.iter().any(|p| p.starts_with(&prefix)), "{server} has no rows");
+            assert!(
+                declared.iter().any(|p| p.starts_with(&prefix)),
+                "{server} has no rows"
+            );
         }
     }
 
@@ -1066,8 +1216,11 @@ mod tests {
                 continue;
             }
             let prefix = format!("/{service}/");
-            let methods: BTreeSet<&String> =
-                schema.requests.keys().filter(|path| path.starts_with(&prefix)).collect();
+            let methods: BTreeSet<&String> = schema
+                .requests
+                .keys()
+                .filter(|path| path.starts_with(&prefix))
+                .collect();
             if methods.is_empty() {
                 problems.push(format!("{server}: {service} is not in the descriptor set"));
             }
@@ -1111,7 +1264,10 @@ mod tests {
     fn names_a_scope(field: &str) -> bool {
         field.contains("namespace")
             || field.starts_with("tenant_id")
-            || matches!(field, "application_id" | "labels" | "receiver_id" | "target")
+            || matches!(
+                field,
+                "application_id" | "labels" | "receiver_id" | "target"
+            )
             || field.contains("actor_id")
     }
 
@@ -1175,20 +1331,29 @@ mod tests {
             only_returns_unimplemented(&function.block)
         };
         assert!(body("fn h() -> R { Err(Status::unimplemented(\"x\")) }"));
-        assert!(!body("fn h() -> R { work(); Err(Status::unimplemented(\"x\")) }"));
+        assert!(!body(
+            "fn h() -> R { work(); Err(Status::unimplemented(\"x\")) }"
+        ));
         assert!(!body("fn h() -> R { Err(Status::internal(\"x\")) }"));
         assert!(!body("fn h() -> R { Ok(Response::new(())) }"));
-        assert!(!body("fn h() -> R { Err(Status::unimplemented(\"x\"))?; Ok(()) }"));
+        assert!(!body(
+            "fn h() -> R { Err(Status::unimplemented(\"x\"))?; Ok(()) }"
+        ));
     }
 
     #[test]
     fn a_stub_row_names_a_handler_that_only_returns_unimplemented() {
         let mut failures = Vec::new();
         for (path, source) in namespace_sources() {
-            let NsSource::Stub(file) = source else { continue };
+            let NsSource::Stub(file) = source else {
+                continue;
+            };
             let function = handler_name(path.rsplit('/').next().expect("a method path"));
             let parsed = parse(file);
-            let mut finder = FnFinder { name: &function, bodies: Vec::new() };
+            let mut finder = FnFinder {
+                name: &function,
+                bodies: Vec::new(),
+            };
             finder.visit_file(&parsed);
             match finder.bodies.as_slice() {
                 [body] if only_returns_unimplemented(body) => {}
@@ -1199,7 +1364,11 @@ mod tests {
                 )),
             }
         }
-        assert!(failures.is_empty(), "stub rows that are not stubs:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "stub rows that are not stubs:\n{}",
+            failures.join("\n")
+        );
     }
 
     /// Every message of the descriptor set by its fully qualified name (`.pkg.Outer.Inner`), and
@@ -1252,7 +1421,9 @@ mod tests {
             if !visited.insert(message.clone()) {
                 continue;
             }
-            let Some(descriptor) = schema.messages.get(&message) else { continue };
+            let Some(descriptor) = schema.messages.get(&message) else {
+                continue;
+            };
             for field in &descriptor.field {
                 let path = format!("{prefix}{}", field.name());
                 if names_a_scope(field.name()) {
@@ -1273,7 +1444,9 @@ mod tests {
         let mut failures = Vec::new();
         for (path, source) in namespace_sources() {
             let no_user_caller = [SYSTEM_ONLY, UNMOUNTED].contains(&source);
-            let external = EXTERNAL_SERVICES.iter().any(|s| path.starts_with(&format!("/{s}/")));
+            let external = EXTERNAL_SERVICES
+                .iter()
+                .any(|s| path.starts_with(&format!("/{s}/")));
             if !matches!(source, NsSource::Exempt(_) | NsSource::None) || no_user_caller || external
             {
                 continue;
@@ -1283,7 +1456,9 @@ mod tests {
                 continue;
             };
             let fields = scope_fields(&schema, request);
-            let listed = SCOPE_FIELD_EXEMPTIONS.iter().any(|(method, _)| *method == path);
+            let listed = SCOPE_FIELD_EXEMPTIONS
+                .iter()
+                .any(|(method, _)| *method == path);
             if !fields.is_empty() && !listed {
                 failures.push(format!("{path}: {request} has {fields:?}"));
             }
@@ -1301,13 +1476,18 @@ mod tests {
         let rows = namespace_sources();
         for (method, reason) in SCOPE_FIELD_EXEMPTIONS {
             assert!(!reason.is_empty(), "{method}");
-            let row = rows.iter().find(|(path, _)| path == method).map(|(_, source)| *source);
+            let row = rows
+                .iter()
+                .find(|(path, _)| path == method)
+                .map(|(_, source)| *source);
             assert!(
                 matches!(row, Some(NsSource::Exempt(_) | NsSource::None)),
                 "{method} is not an exempt row"
             );
-            let request =
-                schema.requests.get(method).unwrap_or_else(|| panic!("{method}: no request"));
+            let request = schema
+                .requests
+                .get(method)
+                .unwrap_or_else(|| panic!("{method}: no request"));
             assert!(
                 !scope_fields(&schema, request).is_empty(),
                 "{method} has no scope field: drop the exemption"
@@ -1319,6 +1499,9 @@ mod tests {
     fn a_scope_field_is_found_through_nested_messages() {
         let schema = schema();
         let request = &schema.requests["/plexspaces.actor.v1.ActorService/SendMessage"];
-        assert!(!scope_fields(&schema, request).is_empty(), "{request} carries a scope");
+        assert!(
+            !scope_fields(&schema, request).is_empty(),
+            "{request} carries a scope"
+        );
     }
 }

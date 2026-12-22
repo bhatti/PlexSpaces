@@ -146,7 +146,10 @@ pub struct EventBus {
 impl EventBus {
     /// A bus over `channel`.
     pub fn new(channel: Arc<dyn ChannelService>) -> Self {
-        Self { channel, undecodable: Arc::new(AtomicU64::new(0)) }
+        Self {
+            channel,
+            undecodable: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Payloads received by this bus's subscriptions that failed to decode (and were skipped).
@@ -155,7 +158,11 @@ impl EventBus {
     }
 
     /// Publish a tenant event in `ctx`'s `(tenant, namespace)`. Succeeds with no subscribers.
-    pub async fn publish<E: BusEvent>(&self, ctx: &RequestContext, event: &E) -> Result<(), EventBusError> {
+    pub async fn publish<E: BusEvent>(
+        &self,
+        ctx: &RequestContext,
+        event: &E,
+    ) -> Result<(), EventBusError> {
         if E::TOPIC.starts_with(SYS_TOPIC_PREFIX) {
             return Err(EventBusError::ReservedTopic(E::TOPIC));
         }
@@ -164,7 +171,10 @@ impl EventBus {
 
     /// Subscribe to a tenant event type in `ctx`'s `(tenant, namespace)`. A payload that fails to
     /// decode is skipped and counted, so one bad publisher cannot end the stream.
-    pub async fn subscribe<E: BusEvent>(&self, ctx: &RequestContext) -> Result<BoxStream<'static, E>, EventBusError> {
+    pub async fn subscribe<E: BusEvent>(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<BoxStream<'static, E>, EventBusError> {
         if E::TOPIC.starts_with(SYS_TOPIC_PREFIX) {
             return Err(EventBusError::ReservedTopic(E::TOPIC));
         }
@@ -180,14 +190,20 @@ impl EventBus {
     }
 
     /// Subscribe to a framework event type (a `sys/` topic).
-    pub async fn subscribe_system<E: BusEvent>(&self) -> Result<BoxStream<'static, E>, EventBusError> {
+    pub async fn subscribe_system<E: BusEvent>(
+        &self,
+    ) -> Result<BoxStream<'static, E>, EventBusError> {
         if !E::TOPIC.starts_with(SYS_TOPIC_PREFIX) {
             return Err(EventBusError::NotSystemTopic(E::TOPIC));
         }
         self.receive(&system_context()).await
     }
 
-    async fn send<E: BusEvent>(&self, ctx: &RequestContext, event: &E) -> Result<(), EventBusError> {
+    async fn send<E: BusEvent>(
+        &self,
+        ctx: &RequestContext,
+        event: &E,
+    ) -> Result<(), EventBusError> {
         let message = Message {
             id: ulid::Ulid::new().to_string(),
             message_type: E::TOPIC.to_string(),
@@ -202,7 +218,10 @@ impl EventBus {
             .map_err(EventBusError::from_channel)
     }
 
-    async fn receive<E: BusEvent>(&self, ctx: &RequestContext) -> Result<BoxStream<'static, E>, EventBusError> {
+    async fn receive<E: BusEvent>(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<BoxStream<'static, E>, EventBusError> {
         let stream = self
             .channel
             .subscribe_to_topic(ctx, E::TOPIC)
@@ -226,7 +245,10 @@ impl EventBus {
 fn system_context() -> RequestContext {
     // Not `system_admin()`: that scope has an empty tenant, which ChannelService rejects. The
     // tenant name is reserved, so no request can ever address these topics.
-    RequestContext::new_without_auth(SYSTEM_EVENT_TENANT.to_string(), SYSTEM_EVENT_NAMESPACE.to_string())
+    RequestContext::new_without_auth(
+        SYSTEM_EVENT_TENANT.to_string(),
+        SYSTEM_EVENT_NAMESPACE.to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -245,24 +267,56 @@ mod tests {
 
     impl Topics {
         fn sender(&self, ctx: &RequestContext, name: &str) -> broadcast::Sender<Message> {
-            let key = (ctx.tenant_id().to_string(), ctx.namespace().to_string(), name.to_string());
-            self.0.lock().unwrap().entry(key).or_insert_with(|| broadcast::channel(16).0).clone()
+            let key = (
+                ctx.tenant_id().to_string(),
+                ctx.namespace().to_string(),
+                name.to_string(),
+            );
+            self.0
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert_with(|| broadcast::channel(16).0)
+                .clone()
         }
     }
 
     #[async_trait]
     impl ChannelService for Topics {
-        async fn send_to_queue(&self, _: &RequestContext, _: &str, _: Message) -> Result<String, ChannelServiceError> {
+        async fn send_to_queue(
+            &self,
+            _: &RequestContext,
+            _: &str,
+            _: Message,
+        ) -> Result<String, ChannelServiceError> {
             unreachable!("the bus only uses topics")
         }
-        async fn publish_to_topic(&self, ctx: &RequestContext, topic: &str, message: Message) -> Result<String, ChannelServiceError> {
-            Ok(self.sender(ctx, topic).send(message).unwrap_or(0).to_string())
+        async fn publish_to_topic(
+            &self,
+            ctx: &RequestContext,
+            topic: &str,
+            message: Message,
+        ) -> Result<String, ChannelServiceError> {
+            Ok(self
+                .sender(ctx, topic)
+                .send(message)
+                .unwrap_or(0)
+                .to_string())
         }
-        async fn subscribe_to_topic(&self, ctx: &RequestContext, topic: &str) -> Result<MessageStream, ChannelServiceError> {
+        async fn subscribe_to_topic(
+            &self,
+            ctx: &RequestContext,
+            topic: &str,
+        ) -> Result<MessageStream, ChannelServiceError> {
             let rx = self.sender(ctx, topic).subscribe();
             Ok(tokio_stream_from(rx))
         }
-        async fn receive_from_queue(&self, _: &RequestContext, _: &str, _: Option<std::time::Duration>) -> Result<Option<Message>, ChannelServiceError> {
+        async fn receive_from_queue(
+            &self,
+            _: &RequestContext,
+            _: &str,
+            _: Option<std::time::Duration>,
+        ) -> Result<Option<Message>, ChannelServiceError> {
             unreachable!("the bus only uses topics")
         }
         async fn shutdown(&self) {}
@@ -306,8 +360,16 @@ mod tests {
     async fn a_subscriber_of_one_type_never_sees_another() {
         let (bus, _) = bus();
         let mut reach = bus.subscribe_system::<NodeReachableEvent>().await.unwrap();
-        let mut unreach = bus.subscribe_system::<NodeUnreachableEvent>().await.unwrap();
-        bus.publish_system(&NodeUnreachableEvent { node_id: "gone".into(), observed_at: None }).await.unwrap();
+        let mut unreach = bus
+            .subscribe_system::<NodeUnreachableEvent>()
+            .await
+            .unwrap();
+        bus.publish_system(&NodeUnreachableEvent {
+            node_id: "gone".into(),
+            observed_at: None,
+        })
+        .await
+        .unwrap();
         bus.publish_system(&reachable("back")).await.unwrap();
         assert_eq!(unreach.next().await.unwrap().node_id, "gone");
         assert_eq!(reach.next().await.unwrap().node_id, "back");
@@ -347,19 +409,33 @@ mod tests {
         let b = RequestContext::new_without_auth("b".into(), "ns".into());
         let mut seen_by_b = bus.subscribe::<TenantEvent>(&b).await.unwrap();
         let mut seen_by_a = bus.subscribe::<TenantEvent>(&a).await.unwrap();
-        bus.publish(&a, &TenantEvent { note: "x".into() }).await.unwrap();
+        bus.publish(&a, &TenantEvent { note: "x".into() })
+            .await
+            .unwrap();
         assert_eq!(seen_by_a.next().await.unwrap().note, "x");
         // b's first event is its own: a's event was never delivered to it.
-        bus.publish(&b, &TenantEvent { note: "y".into() }).await.unwrap();
-        assert_eq!(seen_by_b.next().await.unwrap().note, "y", "tenant b must not see tenant a's event");
+        bus.publish(&b, &TenantEvent { note: "y".into() })
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_by_b.next().await.unwrap().note,
+            "y",
+            "tenant b must not see tenant a's event"
+        );
     }
 
     #[tokio::test]
     async fn an_undecodable_payload_is_skipped_counted_and_the_stream_survives() {
         let (bus, topics) = bus();
         let mut stream = bus.subscribe_system::<NodeReachableEvent>().await.unwrap();
-        let garbage = Message { payload: vec![0xff, 0xff, 0xff], ..Default::default() };
-        topics.sender(&system_context(), NodeReachableEvent::TOPIC).send(garbage).unwrap();
+        let garbage = Message {
+            payload: vec![0xff, 0xff, 0xff],
+            ..Default::default()
+        };
+        topics
+            .sender(&system_context(), NodeReachableEvent::TOPIC)
+            .send(garbage)
+            .unwrap();
         bus.publish_system(&reachable("after")).await.unwrap();
         assert_eq!(stream.next().await.unwrap().node_id, "after");
         assert_eq!(bus.undecodable_count(), 1);

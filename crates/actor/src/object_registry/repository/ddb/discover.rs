@@ -69,7 +69,10 @@ pub(super) enum DiscoverRoute<'a> {
 
 /// Picks the cheapest read that serves `filter` for `ctx`. A scan applies DynamoDB's `Limit`
 /// before its filter, so the system scope asking about one node must not scan.
-pub(super) fn discover_route<'a>(ctx: &RequestContext, filter: &'a DiscoverFilter) -> DiscoverRoute<'a> {
+pub(super) fn discover_route<'a>(
+    ctx: &RequestContext,
+    filter: &'a DiscoverFilter,
+) -> DiscoverRoute<'a> {
     if is_index_query(ctx, filter) {
         DiscoverRoute::TypeIndex
     } else if let Some(node_id) = &filter.node_id {
@@ -104,13 +107,22 @@ fn health_condition(
         return None;
     }
     let (names, condition) = if codes.len() == 1 {
-        (vec![prefix.to_string()], format!("health_status = {prefix}"))
+        (
+            vec![prefix.to_string()],
+            format!("health_status = {prefix}"),
+        )
     } else {
         let names: Vec<String> = (0..codes.len()).map(|i| format!("{prefix}{i}")).collect();
         let condition = format!("health_status IN ({})", names.join(", "));
         (names, condition)
     };
-    Some((condition, names.into_iter().zip(codes.into_iter().map(number)).collect()))
+    Some((
+        condition,
+        names
+            .into_iter()
+            .zip(codes.into_iter().map(number))
+            .collect(),
+    ))
 }
 
 /// Adds the `filter.namespaces` restriction to a plan: `#ns IN (:nsf0, ...)` with the `#ns`
@@ -154,14 +166,22 @@ pub(super) fn plan_scan(ctx: &RequestContext, filter: &DiscoverFilter) -> ScanPl
     };
 
     if !ctx.is_system_admin() {
-        add("tenant_id = :tenant_id", ":tenant_id", string(ctx.tenant_id()));
+        add(
+            "tenant_id = :tenant_id",
+            ":tenant_id",
+            string(ctx.tenant_id()),
+        );
     }
     if !ctx.namespace().is_empty() {
         add("#ns = :namespace", ":namespace", string(ctx.namespace()));
         names = namespace_names();
     }
     if let Some(object_type) = &filter.object_type {
-        add("object_type = :object_type", ":object_type", number(object_type.clone() as i32));
+        add(
+            "object_type = :object_type",
+            ":object_type",
+            number(object_type.clone() as i32),
+        );
     }
     if let Some(category) = &filter.object_category {
         add("object_category = :category", ":category", string(category));
@@ -203,13 +223,22 @@ pub(super) fn plan_stale(
     ];
     let mut values = HashMap::from([
         (":sk".to_string(), string(SORT_KEY)),
-        (":h1".to_string(), number(HealthStatus::HealthStatusHealthy as i32)),
-        (":h2".to_string(), number(HealthStatus::HealthStatusDegraded as i32)),
+        (
+            ":h1".to_string(),
+            number(HealthStatus::HealthStatusHealthy as i32),
+        ),
+        (
+            ":h2".to_string(),
+            number(HealthStatus::HealthStatusDegraded as i32),
+        ),
         (":cutoff".to_string(), number(cutoff)),
     ]);
     if let Some(object_type) = object_type {
         parts.push("object_type = :object_type".to_string());
-        values.insert(":object_type".to_string(), number(object_type.clone() as i32));
+        values.insert(
+            ":object_type".to_string(),
+            number(object_type.clone() as i32),
+        );
     }
     let mut names = HashMap::new();
     if !ctx.is_system_admin() {
@@ -245,7 +274,10 @@ pub(super) fn plan_query(tenant_namespace: String, filter: &DiscoverFilter) -> Q
     let mut key_condition = "tenant_namespace = :tn".to_string();
     if let Some(object_type) = &filter.object_type {
         key_condition.push_str(" AND begins_with(object_type_id, :tp)");
-        values.insert(":tp".to_string(), string(format!("{}#", object_type.clone() as i32)));
+        values.insert(
+            ":tp".to_string(),
+            string(format!("{}#", object_type.clone() as i32)),
+        );
     }
 
     let mut parts: Vec<String> = Vec::new();
@@ -305,7 +337,10 @@ pub(super) fn plan_node_discover(
         );
         "node_id = :nid AND tenant_namespace = :tn"
     } else {
-        values.insert(":tp".to_string(), string(tenant_scope_prefix(ctx.tenant_id())));
+        values.insert(
+            ":tp".to_string(),
+            string(tenant_scope_prefix(ctx.tenant_id())),
+        );
         "node_id = :nid AND begins_with(tenant_namespace, :tp)"
     };
 
@@ -346,9 +381,18 @@ pub(super) const LIVE_ON_NODE_CONDITION: &str =
 pub(super) fn plan_node_cascade(ctx: &RequestContext, node_id: &str) -> QueryPlan {
     let mut values = HashMap::from([
         (":nid".to_string(), string(node_id)),
-        (":h1".to_string(), number(HealthStatus::HealthStatusHealthy as i32)),
-        (":h2".to_string(), number(HealthStatus::HealthStatusDegraded as i32)),
-        (":h4".to_string(), number(HealthStatus::HealthStatusStarting as i32)),
+        (
+            ":h1".to_string(),
+            number(HealthStatus::HealthStatusHealthy as i32),
+        ),
+        (
+            ":h2".to_string(),
+            number(HealthStatus::HealthStatusDegraded as i32),
+        ),
+        (
+            ":h4".to_string(),
+            number(HealthStatus::HealthStatusStarting as i32),
+        ),
     ]);
     let mut filter = "health_status IN (:h1, :h2, :h4)".to_string();
     let mut names = HashMap::new();

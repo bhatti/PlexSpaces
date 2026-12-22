@@ -308,7 +308,13 @@ impl SchedulingService for SchedulingServiceImpl {
 fn page_capacities(
     mut entries: Vec<NodeCapacityEntry>,
     page: Option<plexspaces_proto::common::v1::PageRequest>,
-) -> Result<(Vec<NodeCapacityEntry>, plexspaces_proto::common::v1::PageResponse), Status> {
+) -> Result<
+    (
+        Vec<NodeCapacityEntry>,
+        plexspaces_proto::common::v1::PageResponse,
+    ),
+    Status,
+> {
     let page = page.unwrap_or_default();
     let (offset, limit) = plexspaces_common::paging::page_window(page.offset, page.limit)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -334,7 +340,10 @@ mod paging_tests {
         // Unsorted on purpose: a page must not depend on the map order of the tracker.
         (0..count)
             .rev()
-            .map(|i| NodeCapacityEntry { node_id: format!("node-{i:03}"), capacity: None })
+            .map(|i| NodeCapacityEntry {
+                node_id: format!("node-{i:03}"),
+                capacity: None,
+            })
             .collect()
     }
 
@@ -399,9 +408,9 @@ mod tests {
     use super::*;
     use crate::capacity_tracker::CapacityTracker;
     use crate::state_store::sql::SqliteSchedulingStateStore;
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_actor::{AuthLayerApplied, ObjectRegistry};
     use plexspaces_channel::InMemoryChannel;
-    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_proto::{
         actor::v1::ActorResourceRequirements, channel::v1::ChannelConfig, common::v1::ResourceSpec,
     };
@@ -418,9 +427,12 @@ mod tests {
                 .unwrap(),
         );
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo));
         let capacity_tracker = Arc::new(CapacityTracker::new(registry));
@@ -436,14 +448,13 @@ mod tests {
                 as i32,
             ..Default::default()
         };
-        let channel =
-            Arc::new(
-                futures::executor::block_on(InMemoryChannel::new(
-                    &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
-                    channel_config,
-                ))
-                .unwrap(),
-            );
+        let channel = Arc::new(
+            futures::executor::block_on(InMemoryChannel::new(
+                &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
+                channel_config,
+            ))
+            .unwrap(),
+        );
 
         let service =
             SchedulingServiceImpl::new(state_store.clone(), channel.clone(), capacity_tracker);
@@ -535,9 +546,14 @@ mod tests {
     #[tokio::test]
     async fn a_refused_caller_is_denied_before_the_body_is_validated() {
         let (service, _, _) = create_test_service().await;
-        let req = ScheduleActorRequest { requirements: None, request_id: String::new() };
+        let req = ScheduleActorRequest {
+            requirements: None,
+            request_id: String::new(),
+        };
 
-        let result = service.schedule_actor(sent_by(&CALLERS[0], OTHER, req)).await;
+        let result = service
+            .schedule_actor(sent_by(&CALLERS[0], OTHER, req))
+            .await;
 
         assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
     }
@@ -577,7 +593,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_scheduling_status() {        let (service, state_store, _) = create_test_service().await;
+    async fn test_get_scheduling_status() {
+        let (service, state_store, _) = create_test_service().await;
 
         let request_id = "test-request-1".to_string();
         let ctx =
@@ -651,12 +668,14 @@ mod tests {
     async fn tenants_cannot_read_node_capacities() {
         let (service, _, _) = create_test_service().await;
         let mut list = Request::new(ListNodeCapacitiesRequest::default());
-        list.metadata_mut().insert("x-tenant-id", "acme".parse().unwrap());
+        list.metadata_mut()
+            .insert("x-tenant-id", "acme".parse().unwrap());
         let denied = service.list_node_capacities(list).await.unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
 
         let mut get = capacity_get("node-1");
-        get.metadata_mut().insert("x-tenant-id", "acme".parse().unwrap());
+        get.metadata_mut()
+            .insert("x-tenant-id", "acme".parse().unwrap());
         let denied = service.get_node_capacity(get).await.unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
     }
@@ -669,12 +688,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-        let denied = service.get_node_capacity(capacity_get("node-1")).await.unwrap_err();
+        let denied = service
+            .get_node_capacity(capacity_get("node-1"))
+            .await
+            .unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
 
         // Headers that look like a node call prove nothing; only the layer's extension does.
         let mut forged = Request::new(ListNodeCapacitiesRequest::default());
-        forged.metadata_mut().insert("x-admin", "true".parse().unwrap());
+        forged
+            .metadata_mut()
+            .insert("x-admin", "true".parse().unwrap());
         forged
             .metadata_mut()
             .insert("x-plexspaces-call-kind", "internal".parse().unwrap());
@@ -746,7 +770,8 @@ mod tests {
                     .schedule_actor(sent_by(caller, namespace, schedule_with_id(&id)))
                     .await;
 
-                let ctx = RequestContext::new_without_auth(TENANT.to_string(), namespace.to_string());
+                let ctx =
+                    RequestContext::new_without_auth(TENANT.to_string(), namespace.to_string());
                 let stored = state_store.get_request(&ctx, &id).await.unwrap();
                 let label = format!("{} / {namespace:?}", caller.name);
                 if caller.is_denied(case) {
@@ -756,7 +781,10 @@ mod tests {
                     assert!(stored.is_none(), "{label}: a refused request was stored");
                 } else {
                     result.unwrap_or_else(|e| panic!("{label}: {e}"));
-                    assert!(stored.is_some(), "{label}: a permitted request was not stored");
+                    assert!(
+                        stored.is_some(),
+                        "{label}: a permitted request was not stored"
+                    );
                 }
             }
         }
@@ -783,7 +811,13 @@ mod tests {
 
         let mut answers = Vec::new();
         for id in ["exists", "missing"] {
-            let request = sent_by(restricted, OTHER, GetSchedulingStatusRequest { request_id: id.to_string() });
+            let request = sent_by(
+                restricted,
+                OTHER,
+                GetSchedulingStatusRequest {
+                    request_id: id.to_string(),
+                },
+            );
             let status = service.get_scheduling_status(request).await.unwrap_err();
             answers.push((status.code(), status.message().to_string()));
         }
@@ -798,7 +832,8 @@ mod tests {
             for case in Case::ALL {
                 let namespace = case.body();
                 let (service, state_store, _) = create_test_service().await;
-                let ctx = RequestContext::new_without_auth(TENANT.to_string(), namespace.to_string());
+                let ctx =
+                    RequestContext::new_without_auth(TENANT.to_string(), namespace.to_string());
                 state_store
                     .store_request(
                         &ctx,
@@ -817,7 +852,9 @@ mod tests {
                     .get_scheduling_status(sent_by(
                         caller,
                         namespace,
-                        GetSchedulingStatusRequest { request_id: "r".to_string() },
+                        GetSchedulingStatusRequest {
+                            request_id: "r".to_string(),
+                        },
                     ))
                     .await;
 
@@ -827,7 +864,9 @@ mod tests {
                     assert_eq!(status.code(), tonic::Code::PermissionDenied, "{label}");
                     assert_eq!(status.message(), denied(), "{label}");
                 } else {
-                    let found = result.unwrap_or_else(|e| panic!("{label}: {e}")).into_inner();
+                    let found = result
+                        .unwrap_or_else(|e| panic!("{label}: {e}"))
+                        .into_inner();
                     assert!(found.request.is_some(), "{label}");
                 }
             }
@@ -841,7 +880,9 @@ mod tests {
         id: &str,
     ) -> Result<Response<ScheduleActorResponse>, Status> {
         let mut request = sent_by(&CALLERS[1], OWN, schedule_with_id(id));
-        request.metadata_mut().insert("x-tenant-id", tenant.parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", tenant.parse().unwrap());
         service.schedule_actor(request).await
     }
 
@@ -849,12 +890,18 @@ mod tests {
     async fn two_tenants_may_schedule_the_same_request_id() {
         let (service, state_store, _) = create_test_service().await;
 
-        schedule_as_tenant(&service, TENANT, "same-id").await.unwrap();
+        schedule_as_tenant(&service, TENANT, "same-id")
+            .await
+            .unwrap();
         schedule_as_tenant(&service, "t2", "same-id").await.unwrap();
 
         for tenant in [TENANT, "t2"] {
             let ctx = RequestContext::new_without_auth(tenant.to_string(), OWN.to_string());
-            let stored = state_store.get_request(&ctx, "same-id").await.unwrap().unwrap();
+            let stored = state_store
+                .get_request(&ctx, "same-id")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(stored.tenant_id, tenant);
         }
     }
@@ -864,7 +911,9 @@ mod tests {
         let (service, _, _) = create_test_service().await;
         schedule_as_tenant(&service, TENANT, "dup").await.unwrap();
 
-        let status = schedule_as_tenant(&service, TENANT, "dup").await.unwrap_err();
+        let status = schedule_as_tenant(&service, TENANT, "dup")
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::AlreadyExists);
         assert_eq!(status.message(), "Request dup already exists");
@@ -880,9 +929,19 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
 
         let ctx = RequestContext::new_without_auth(TENANT.to_string(), OWN.to_string());
-        assert!(state_store.get_request(&ctx, "bypass").await.unwrap().is_none());
+        assert!(state_store
+            .get_request(&ctx, "bypass")
+            .await
+            .unwrap()
+            .is_none());
 
-        let mut read = sent_by(&CALLERS[1], OWN, GetSchedulingStatusRequest { request_id: "bypass".into() });
+        let mut read = sent_by(
+            &CALLERS[1],
+            OWN,
+            GetSchedulingStatusRequest {
+                request_id: "bypass".into(),
+            },
+        );
         read.extensions_mut().remove::<AuthLayerApplied>();
         let status = service.get_scheduling_status(read).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
@@ -893,7 +952,9 @@ mod tests {
         let (service, state_store, _) = create_test_service().await;
         // The layer of an authentication-off node stamps the marker and no identity at all.
         let mut request = Request::new(schedule_with_id("anonymous"));
-        request.extensions_mut().insert(AuthLayerApplied::new(false));
+        request
+            .extensions_mut()
+            .insert(AuthLayerApplied::new(false));
 
         service.schedule_actor(request).await.unwrap();
 
@@ -901,7 +962,11 @@ mod tests {
             plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
             String::new(),
         );
-        assert!(state_store.get_request(&ctx, "anonymous").await.unwrap().is_some());
+        assert!(state_store
+            .get_request(&ctx, "anonymous")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! The registration side of [`ServiceLocatorImpl`] for services that have no logic of their
 //! own: each method stores the service in its typed slot. Node startup and test setup call
 //! these on the concrete locator; runtime code reads through the `ServiceLocator` trait.
@@ -51,7 +50,10 @@ impl ServiceLocatorImpl {
     }
 
     /// Registers the WASM runtime.
-    pub async fn register_wasm_runtime(&self, runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait>) {
+    pub async fn register_wasm_runtime(
+        &self,
+        runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait>,
+    ) {
         *self.wasm_runtime.write().await = Some(runtime);
     }
 
@@ -64,7 +66,10 @@ impl ServiceLocatorImpl {
     }
 
     /// Registers the blob service.
-    pub async fn register_blob_service(&self, service: Arc<dyn plexspaces_actor::BlobServiceTrait>) {
+    pub async fn register_blob_service(
+        &self,
+        service: Arc<dyn plexspaces_actor::BlobServiceTrait>,
+    ) {
         *self.blob_service.write().await = Some(service);
     }
 
@@ -85,7 +90,10 @@ impl ServiceLocatorImpl {
     }
 
     /// Registers the node registry.
-    pub async fn register_node_registry(&self, registry: Arc<dyn plexspaces_actor::NodeRegistryTrait>) {
+    pub async fn register_node_registry(
+        &self,
+        registry: Arc<dyn plexspaces_actor::NodeRegistryTrait>,
+    ) {
         *self.node_registry.write().await = Some(registry);
     }
 

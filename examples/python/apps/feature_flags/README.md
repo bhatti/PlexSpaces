@@ -21,9 +21,6 @@ class FeatureFlagsService:
         return {"status": "ok"}
 ```
 
-**Before SDK**: 135 lines with manual WIT interface  
-**After SDK**: 95 lines with decorators
-
 ## Quick Start
 
 ```bash

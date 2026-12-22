@@ -16,49 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Facet extraction helpers for proto configurations
-//!
-//! ## Purpose
-//! Provides helper functions to extract facet configurations from proto Facet messages.
-//! Used by WASM applications, Rust applications, and actor factories to consistently
-//! extract facet configs and check for specific facet types.
-//!
-//! ## Design Principles
-//! - **Proto-First**: Works with proto Facet messages directly
-//! - **Consistent**: Same extraction logic for all facets (virtual_actor, durability, timer, etc.)
-//! - **Production-Grade**: Handles errors gracefully, supports all facet types
+//! Helpers that read facet config out of proto `Facet` messages (app specs, `ChildSpec`, WASM
+//! `app-config.toml`) and build facets from keyed JSON, so every entry point parses facet config
+//! the same way.
 
 use crate::{Facet, FacetContainer, FacetError, FacetRegistry};
 use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Extract facet config from proto facets by type
-///
-/// ## Purpose
-/// Searches through proto facets to find a facet of the specified type and returns its config.
-/// Used to extract facet configurations (e.g., virtual_actor config, durability config) from ChildSpec.
-///
-/// ## Arguments
-/// * `facets` - Vector of proto Facet configurations
-/// * `facet_type` - Facet type to search for (e.g., "virtual_actor", "durability", "timer")
-///
-/// ## Returns
-/// `Some(Value)` if facet type found, `None` otherwise
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_facet::facet_helpers::extract_facet_config;
-///
-/// let facets = vec![
-///     ProtoFacet {
-///         r#type: "virtual_actor".to_string(),
-///         config: HashMap::new(),
-///         ..
-///     },
-/// ];
-/// let config = extract_facet_config(&facets, "virtual_actor");
-/// ```
+/// Config of the first proto facet of `facet_type`, or `None`.
 pub fn extract_facet_config(facets: &[ProtoFacet], facet_type: &str) -> Option<Value> {
     for facet in facets {
         if facet.r#type == facet_type {
@@ -68,34 +35,12 @@ pub fn extract_facet_config(facets: &[ProtoFacet], facet_type: &str) -> Option<V
     None
 }
 
-/// Check if a facet type is present in proto facets
-///
-/// ## Purpose
-/// Checks if a specific facet type exists in the proto facets list.
-/// Used to determine if an actor has a particular facet (e.g., virtual_actor, durability).
-///
-/// ## Arguments
-/// * `facets` - Vector of proto Facet configurations
-/// * `facet_type` - Facet type to check for
-///
-/// ## Returns
-/// `true` if facet type is present, `false` otherwise
+/// Whether `facets` contains `facet_type`.
 pub fn has_facet_type(facets: &[ProtoFacet], facet_type: &str) -> bool {
     facets.iter().any(|f| f.r#type == facet_type)
 }
 
-/// Extract all facet configs by type
-///
-/// ## Purpose
-/// Extracts configs for all facets matching the specified type.
-/// Returns a vector since some facet types may appear multiple times (though rare).
-///
-/// ## Arguments
-/// * `facets` - Vector of proto Facet configurations
-/// * `facet_type` - Facet type to extract
-///
-/// ## Returns
-/// Vector of facet configs (Value) for the specified facet type
+/// Configs of every proto facet of `facet_type` (a type may repeat, though rarely).
 pub fn extract_all_facet_configs(facets: &[ProtoFacet], facet_type: &str) -> Vec<Value> {
     facets
         .iter()
@@ -104,32 +49,8 @@ pub fn extract_all_facet_configs(facets: &[ProtoFacet], facet_type: &str) -> Vec
         .collect()
 }
 
-/// Create facet from JSON config (for VirtualActorMetadata and other JSON-based configs)
-///
-/// ## Purpose
-/// Creates a facet instance from JSON config using FacetRegistry.
-/// Used when facet config comes from JSON (e.g., VirtualActorMetadata.facet_config)
-/// rather than proto Facet message.
-///
-/// ## Arguments
-/// * `facet_type` - Facet type (e.g., "virtual_actor", "durability", "timer", "reminder")
-/// * `config` - JSON config value
-/// * `facet_registry` - FacetRegistry to create facet instances
-///
-/// ## Returns
-/// `Ok(Box<dyn Facet>)` if facet was created successfully
-/// `Err(FacetError)` if facet type not found or creation failed
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_facet::facet_helpers::create_facet_from_json;
-///
-/// let config = serde_json::json!({
-///     "idle_timeout": "5m",
-///     "activation_strategy": "lazy"
-/// });
-/// let facet = create_facet_from_json("virtual_actor", config, &facet_registry).await?;
-/// ```
+/// Builds one facet from JSON config through the registry (for configs that are JSON, such as
+/// `VirtualActorMetadata.facet_config`, rather than proto).
 pub async fn create_facet_from_json(
     facet_type: &str,
     config: Value,
@@ -140,24 +61,12 @@ pub async fn create_facet_from_json(
     Ok(facet)
 }
 
-/// Create facets from facet config JSON (for virtual actor type activation)
+/// Builds facets from keyed JSON, `{"<facet_type>": {...}}`, in key order.
 ///
-/// ## Purpose
-/// Creates facets from the keyed `facet_config` JSON stored for a virtual actor type or
-/// declared in an application spec, e.g. `{"virtual_actor": {...}, "durability": {...}}`.
-///
-/// ## Arguments
-/// * `facet_config` - JSON object: each key is a facet type registered in `facet_registry`,
-///   each value that facet's config. Anything that is not an object yields no facets.
-/// * `facet_registry` - FacetRegistry to create facet instances
-///
-/// ## Returns
-/// The facets that could be created, in the object's key order. A facet that cannot be created
-/// (unknown type, invalid config, missing dependency such as a journal storage) is logged at
-/// error level and skipped, so one bad entry does not prevent the others.
-///
-/// There is no flat/legacy format: a bare `{"idle_timeout": ...}` object is read as facet types
-/// named `idle_timeout`, which are unknown and skipped.
+/// A facet that cannot be built (unknown type, bad config, missing dependency such as a journal
+/// storage) is logged at error level and skipped so one bad entry does not block the rest. A
+/// non-object yields none. There is no flat format: `{"idle_timeout": ...}` reads as an unknown
+/// facet type `idle_timeout`.
 pub async fn create_facets_from_config(
     facet_config: &Value,
     facet_registry: &FacetRegistry,
@@ -183,26 +92,7 @@ pub async fn create_facets_from_config(
     facets
 }
 
-/// Check if a facet type is attached to an actor
-///
-/// ## Purpose
-/// Checks if a specific facet type is attached to an actor by examining its FacetContainer.
-/// Used to verify facet attachment after actor creation (e.g., virtual_actor, durability, timer).
-///
-/// ## Arguments
-/// * `facet_container` - Actor's facet container (from `actor.facets()`)
-/// * `facet_type` - Facet type to check for (e.g., "virtual_actor", "durability", "timer")
-///
-/// ## Returns
-/// `true` if facet type is attached, `false` otherwise
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_facet::facet_helpers::has_facet_attached;
-///
-/// let facets_container = actor.facets();
-/// let has_virtual = has_facet_attached(&facets_container, "virtual_actor").await;
-/// ```
+/// Whether the actor's container has a facet of `facet_type` attached.
 pub async fn has_facet_attached(
     facet_container: &std::sync::Arc<tokio::sync::RwLock<FacetContainer>>,
     facet_type: &str,
@@ -211,25 +101,9 @@ pub async fn has_facet_attached(
     facets_guard.list_facets().contains(&facet_type.to_string())
 }
 
-/// Extract facet_config from facets for virtual actor type registration
-///
-/// ## Purpose
-/// Extracts facet configurations from facets (either Vec<Box<dyn Facet>> or proto facets)
-/// and builds a keyed JSON object suitable for virtual actor registration.
-/// This ensures consistent facet_config format across SDK, WASM applications, and app-config.toml.
-///
-/// ## Arguments
-/// * `facets` - Optional vector of facet trait objects (from SDK spawn_with_facets)
-/// * `proto_facets` - Optional vector of proto facets (from WASM app-config.toml)
-///
-/// ## Returns
-/// JSON object with facet configs keyed by facet type (e.g., `{"virtual_actor": {...}, "durability": {...}}`)
-///
-/// ## Design
-/// - Extracts config from all facets (virtual_actor, durability, timer, etc.)
-/// - Uses the keyed format virtual actor registration requires
-/// - Falls back to defaults for virtual_actor if not present
-/// - Consistent across SDK annotations and app-config.toml
+/// Keyed facet config for virtual-actor type registration, from SDK facet objects and/or proto
+/// facets. Trait-object facets win over proto facets of the same type. With neither, it returns
+/// the default `virtual_actor` config so a registered type is always activatable.
 pub fn extract_facet_config_for_registration(
     facets: Option<&[Box<dyn Facet>]>,
     proto_facets: Option<&[ProtoFacet]>,
@@ -242,30 +116,22 @@ pub fn extract_facet_config_for_registration(
 
     let mut facet_configs = serde_json::Map::new();
 
-    // Extract from proto facets (WASM app-config.toml)
     if let Some(proto_facets) = proto_facets {
-        let mut extracted_types = Vec::new();
         for facet in proto_facets {
             let facet_type = &facet.r#type;
             let config = proto_config_to_value(&facet.config);
             facet_configs.insert(facet_type.clone(), config);
-            extracted_types.push(facet_type.clone());
         }
     }
 
-    // Extract from facet trait objects (SDK annotations)
     if let Some(facets) = facets {
         for facet in facets {
             let facet_type = facet.facet_type();
-            // Get config from facet (if it exposes it)
-            // For VirtualActorFacet, we can extract config
-            // Get config from facet (get_config() returns Value directly)
             let config = facet.get_config();
             facet_configs.insert(facet_type.to_string(), config);
         }
     }
 
-    // If no facets found, provide default virtual_actor config
     if facet_configs.is_empty() {
         facet_configs.insert(
             "virtual_actor".to_string(),
@@ -279,27 +145,16 @@ pub fn extract_facet_config_for_registration(
     serde_json::Value::Object(facet_configs)
 }
 
-/// Convert proto config map to serde_json::Value
-///
-/// ## Purpose
-/// Converts proto's `map<string, string>` to `serde_json::Value` for facet configuration.
-/// This is a simple, straightforward conversion that preserves all key-value pairs.
-///
-/// ## Arguments
-/// * `config_map` - Proto config map (string -> string)
-///
-/// ## Returns
-/// `serde_json::Value::Object` with all config key-value pairs
+/// Proto `map<string,string>` to a JSON object; values that parse as JSON keep their type, the
+/// rest stay strings.
 fn proto_config_to_value(config_map: &HashMap<String, String>) -> Value {
     let mut map = serde_json::Map::new();
     for (key, value) in config_map {
-        // Try to parse value as JSON, fallback to string if not valid JSON
         match serde_json::from_str::<Value>(value) {
             Ok(json_value) => {
                 map.insert(key.clone(), json_value);
             }
             Err(_) => {
-                // Not valid JSON, treat as string
                 map.insert(key.clone(), Value::String(value.clone()));
             }
         }
@@ -331,15 +186,27 @@ mod tests {
 
     #[test]
     fn priority_from_config_defaults_and_validates() {
-        assert_eq!(priority_from_config(&serde_json::json!({}), 50).unwrap(), 50);
-        assert_eq!(priority_from_config(&serde_json::json!({"priority": 75}), 50).unwrap(), 75);
-        assert_eq!(priority_from_config(&serde_json::json!({"priority": -5}), 50).unwrap(), -5);
+        assert_eq!(
+            priority_from_config(&serde_json::json!({}), 50).unwrap(),
+            50
+        );
+        assert_eq!(
+            priority_from_config(&serde_json::json!({"priority": 75}), 50).unwrap(),
+            75
+        );
+        assert_eq!(
+            priority_from_config(&serde_json::json!({"priority": -5}), 50).unwrap(),
+            -5
+        );
         for bad in [
             serde_json::json!({"priority": 4294967296i64}),
             serde_json::json!({"priority": "high"}),
             serde_json::json!({"priority": 1.5}),
         ] {
-            assert!(matches!(priority_from_config(&bad, 50), Err(FacetError::InvalidConfig(_))));
+            assert!(matches!(
+                priority_from_config(&bad, 50),
+                Err(FacetError::InvalidConfig(_))
+            ));
         }
     }
 
@@ -478,7 +345,10 @@ mod tests {
 
     fn registry_with_logging() -> FacetRegistry {
         let mut registry = FacetRegistry::new();
-        registry.register("logging".to_string(), std::sync::Arc::new(NamedFacetFactory("logging")));
+        registry.register(
+            "logging".to_string(),
+            std::sync::Arc::new(NamedFacetFactory("logging")),
+        );
         registry
     }
 
@@ -486,7 +356,8 @@ mod tests {
     async fn keyed_config_creates_each_registered_facet() {
         let registry = registry_with_logging();
 
-        let facets = create_facets_from_config(&serde_json::json!({"logging": {}}), &registry).await;
+        let facets =
+            create_facets_from_config(&serde_json::json!({"logging": {}}), &registry).await;
 
         assert_eq!(facets.len(), 1);
         assert_eq!(facets[0].facet_type(), "logging");
@@ -499,7 +370,9 @@ mod tests {
             "unregistered": {},
             "logging": {"fail": true},
         });
-        assert!(create_facets_from_config(&config, &registry).await.is_empty());
+        assert!(create_facets_from_config(&config, &registry)
+            .await
+            .is_empty());
 
         // No flat/legacy format: bare keys are facet types, and none of these is registered.
         let flat = serde_json::json!({"idle_timeout": "5m", "activation_strategy": "lazy"});
@@ -513,8 +386,14 @@ mod tests {
     async fn non_object_and_empty_config_create_nothing() {
         let registry = registry_with_logging();
 
-        for config in [Value::Null, serde_json::json!({}), serde_json::json!("logging")] {
-            assert!(create_facets_from_config(&config, &registry).await.is_empty());
+        for config in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!("logging"),
+        ] {
+            assert!(create_facets_from_config(&config, &registry)
+                .await
+                .is_empty());
         }
     }
 

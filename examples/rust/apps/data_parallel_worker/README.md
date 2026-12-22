@@ -73,3 +73,7 @@ Prerequisite: PlexSpaces nodes running (e.g. `./scripts/server.sh` from repo roo
 | `src/worker.rs` | `init`, `process_shard_work` |
 | `build.sh` | `cargo` → `wasm-tools component embed` → component |
 | `test.sh` | Deploy + leader `run` + metrics validation |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

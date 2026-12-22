@@ -10,9 +10,6 @@
   var log = () => void 0;
   var nowMs = () => void 0;
 
-  // ../../../../sdks/typescript/dist/decorators.js
-  var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
-
   // ../../../../sdks/typescript/dist/wit-payload.js
   function decodeWitPayloadUtf8(input) {
     if (typeof input === "string") {
@@ -4072,18 +4069,15 @@
     div.className = `log-entry ${cls}`;
     div.textContent = `${(/* @__PURE__ */ new Date()).toLocaleTimeString()} ${text3}`;
     logDiv.insertBefore(div, logDiv.firstChild);
-    while (logDiv.children.length > 150)
-      logDiv.removeChild(logDiv.lastChild);
+    while (logDiv.children.length > 150) logDiv.removeChild(logDiv.lastChild);
   }
   function shortId(actorId) {
     const idx = actorId.indexOf("//");
     return idx >= 0 ? actorId.slice(0, idx) : actorId.slice(0, 12);
   }
   function fmtDuration(ms) {
-    if (ms < 1e3)
-      return `${ms}ms`;
-    if (ms < 6e4)
-      return `${(ms / 1e3).toFixed(1)}s`;
+    if (ms < 1e3) return `${ms}ms`;
+    if (ms < 6e4) return `${(ms / 1e3).toFixed(1)}s`;
     return `${Math.floor(ms / 6e4)}m${Math.floor(ms % 6e4 / 1e3)}s`;
   }
   function setButtonState(connected, running) {
@@ -4093,8 +4087,7 @@
     startRunBtn.textContent = running ? "Running\u2026" : "Start New Run";
   }
   function startElapsedTimer() {
-    if (elapsedTimer)
-      clearInterval(elapsedTimer);
+    if (elapsedTimer) clearInterval(elapsedTimer);
     elapsedTimer = setInterval(() => {
       if (startedAt > 0 && isRunning) {
         const s = Math.floor((Date.now() - startedAt) / 1e3);
@@ -4181,8 +4174,7 @@
       mSpeedup.textContent = "\u2014";
     }
     progDetail.textContent = `${completed} done \xB7 ${assigned} active \xB7 ${pending} pending`;
-    if (status.started_at && status.started_at > 0)
-      startedAt = status.started_at;
+    if (status.started_at && status.started_at > 0) startedAt = status.started_at;
     const runComplete = total > 0 && completed >= total && assigned === 0;
     if (runComplete && isRunning) {
       isRunning = false;
@@ -4194,8 +4186,7 @@
       setButtonState(true, false);
       log2(`Done! Found ${found.length} primes in ${fmtDuration(status.elapsed_ms ?? 0)}.`, "prime");
     }
-    if (status.candidates_detail)
-      renderCandidates(status.candidates_detail, total);
+    if (status.candidates_detail) renderCandidates(status.candidates_detail, total);
     renderWorkers(workers, status.workers_active ?? workers.length);
   }
   function spawnWorker(code) {
@@ -4226,8 +4217,7 @@
       coordinatorId = new ActorID("mersenne", "CoordinatorActor", APP_NS, leaderNodeId).toString();
       const codeServerId = new ActorID("compute-js", "CodeServerActor", APP_NS, leaderNodeId).toString();
       const codeResp = await client.ask(codeServerId, "get_worker_js", {}, 1e4);
-      if (!codeResp?.code)
-        throw new Error("CodeServerActor returned empty worker JS");
+      if (!codeResp?.code) throw new Error("CodeServerActor returned empty worker JS");
       log2("Lucas-Lehmer worker JS received");
       worker = spawnWorker(codeResp.code);
       worker.onmessage = (e) => {
@@ -4268,8 +4258,7 @@
     }
   });
   startRunBtn.addEventListener("click", async () => {
-    if (!client)
-      return;
+    if (!client) return;
     const count = Math.min(parseInt(candidateCountInput.value) || 20, CANDIDATES.length);
     setButtonState(true, true);
     isRunning = true;
@@ -4284,11 +4273,9 @@
       setButtonState(true, false);
       return;
     }
-    if (pollTimer)
-      clearInterval(pollTimer);
+    if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
-      if (!client)
-        return;
+      if (!client) return;
       try {
         const status = await client.ask(coordinatorId, "status", {}, 5e3);
         applyStatus(status);

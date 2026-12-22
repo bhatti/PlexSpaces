@@ -53,7 +53,8 @@ impl ParallelClient {
         namespace: impl Into<String>,
     ) -> Result<Self> {
         let shard_client =
-            UnifiedShardGroupClient::from_service_locator(service_locator, tenant, namespace).await?;
+            UnifiedShardGroupClient::from_service_locator(service_locator, tenant, namespace)
+                .await?;
         Ok(Self { shard_client })
     }
 
@@ -97,11 +98,7 @@ impl ParallelClient {
     /// - Uses ShardGroup.map() for parallel execution
     /// - Aligns with ElasticPool checkout pattern (workers process tasks)
     /// - Returns individual worker results (like ElasticPool checkout/checkin)
-    pub async fn parallel_map(
-        &mut self,
-        pool_id: &str,
-        task: Value,
-    ) -> Result<Vec<Value>> {
+    pub async fn parallel_map(&mut self, pool_id: &str, task: Value) -> Result<Vec<Value>> {
         let map_resp = self.shard_client.map(pool_id.to_string(), task).await?;
 
         let mut results = Vec::new();
@@ -116,16 +113,25 @@ impl ParallelClient {
                         Ok(payload) => results.push(payload),
                         Err(e) => {
                             failed_count += 1;
-                            error_details.push(format!("Shard {}: JSON parse error: {}", shard_resp.shard_id, e));
+                            error_details.push(format!(
+                                "Shard {}: JSON parse error: {}",
+                                shard_resp.shard_id, e
+                            ));
                         }
                     }
                 } else {
                     failed_count += 1;
-                    error_details.push(format!("Shard {}: No response payload", shard_resp.shard_id));
+                    error_details.push(format!(
+                        "Shard {}: No response payload",
+                        shard_resp.shard_id
+                    ));
                 }
             } else {
                 failed_count += 1;
-                error_details.push(format!("Shard {} ({}): {}", shard_resp.shard_id, shard_resp.shard_actor_id, shard_resp.error));
+                error_details.push(format!(
+                    "Shard {} ({}): {}",
+                    shard_resp.shard_id, shard_resp.shard_actor_id, shard_resp.error
+                ));
             }
         }
 
@@ -200,7 +206,11 @@ impl ParallelClient {
                             payload_preview = %payload_str.chars().take(200).collect::<String>(),
                             "Failed to parse scatter_gather result as single JSON or concatenated JSON objects"
                         );
-                        Err(anyhow::anyhow!("Failed to parse scatter_gather result: {}. Payload preview: {}", e, payload_str.chars().take(200).collect::<String>()))
+                        Err(anyhow::anyhow!(
+                            "Failed to parse scatter_gather result: {}. Payload preview: {}",
+                            e,
+                            payload_str.chars().take(200).collect::<String>()
+                        ))
                     } else if results.len() == 1 {
                         // Single result, return it directly
                         Ok(results.into_iter().next().unwrap())
@@ -230,7 +240,12 @@ impl ParallelClient {
     ) -> Result<HashMap<String, u32>> {
         let bulk_resp = self
             .shard_client
-            .bulk_update(pool_id.to_string(), updates, consistency, wait_for_responses)
+            .bulk_update(
+                pool_id.to_string(),
+                updates,
+                consistency,
+                wait_for_responses,
+            )
             .await?;
 
         let mut stats = HashMap::new();
@@ -260,7 +275,8 @@ impl ParallelClient {
     ) -> Result<Value> {
         // One scatter-gather runs the task once per shard and aggregates on the shards' side;
         // calling `parallel_map` first would run the task twice.
-        self.parallel_reduce(pool_id, map_task, reduce_aggregation, min_responses).await
+        self.parallel_reduce(pool_id, map_task, reduce_aggregation, min_responses)
+            .await
     }
 }
 
@@ -279,7 +295,10 @@ mod tests {
 
         let placement = placement_from_labels(labels.clone()).unwrap();
 
-        assert_eq!(placement.strategy, NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32);
+        assert_eq!(
+            placement.strategy,
+            NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32
+        );
         assert_eq!(placement.required_labels, labels);
     }
 }

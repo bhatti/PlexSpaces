@@ -60,14 +60,21 @@ async fn service_in_a_cluster() -> ActorServiceImpl {
         node_in_cluster("node2", "heat"),
         node_in_cluster("node3", "other"),
     ];
-    service.service_locator.register_node_registry(Arc::new(MockNodeRegistry { nodes })).await;
+    service
+        .service_locator
+        .register_node_registry(Arc::new(MockNodeRegistry { nodes }))
+        .await;
     assign_cluster(&service, "heat").await;
     service
 }
 
 fn placed_on(node_ids: &[&str]) -> CreateShardGroupRequest {
     let mut req = unplaceable("g");
-    let placement = req.config.as_mut().and_then(|config| config.placement.as_mut()).unwrap();
+    let placement = req
+        .config
+        .as_mut()
+        .and_then(|config| config.placement.as_mut())
+        .unwrap();
     placement.node_ids = node_ids.iter().map(|id| id.to_string()).collect();
     req
 }
@@ -86,11 +93,15 @@ async fn create_as_restricted(
 async fn an_explicit_placement_outside_the_cluster_is_refused_without_naming_the_node() {
     let service = service_in_a_cluster().await;
     for node in ["node3", "ghost-node"] {
-        let refused = create_as_restricted(&service, placed_on(&[node])).await.unwrap_err();
+        let refused = create_as_restricted(&service, placed_on(&[node]))
+            .await
+            .unwrap_err();
         assert!(!refused.message().contains(node), "{}", refused.message());
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert!(
-            refused.message().ends_with(crate::actor_service::partition::create::PLACEMENT_NODE_NOT_IN_CLUSTER),
+            refused
+                .message()
+                .ends_with(crate::actor_service::partition::create::PLACEMENT_NODE_NOT_IN_CLUSTER),
             "{}",
             refused.message()
         );
@@ -101,9 +112,15 @@ async fn an_explicit_placement_outside_the_cluster_is_refused_without_naming_the
 #[tokio::test]
 async fn a_failed_remote_spawn_tells_a_restricted_caller_nothing_about_the_node() {
     let service = service_in_a_cluster().await;
-    let failed = create_as_restricted(&service, placed_on(&["node2"])).await.unwrap_err();
+    let failed = create_as_restricted(&service, placed_on(&["node2"]))
+        .await
+        .unwrap_err();
     assert!(!failed.message().contains("node2"), "{}", failed.message());
-    assert!(failed.message().ends_with("remote node is unavailable"), "{}", failed.message());
+    assert!(
+        failed.message().ends_with("remote node is unavailable"),
+        "{}",
+        failed.message()
+    );
 }
 
 #[tokio::test]
@@ -124,23 +141,40 @@ async fn a_create_is_refused_while_another_create_holds_the_group_key() {
     let held = service.reserve_group_key(&ctx(), "g").await.unwrap();
 
     // The refusal is the claim's, not the spawn failure this request would otherwise end with.
-    let refused = service.create_shard_group_internal(&ctx(), unplaceable("g")).await.unwrap_err();
+    let refused = service
+        .create_shard_group_internal(&ctx(), unplaceable("g"))
+        .await
+        .unwrap_err();
     assert_eq!(
         boxed_code(refused),
-        (tonic::Code::Aborted, "ShardGroup g is already being created".into())
+        (
+            tonic::Code::Aborted,
+            "ShardGroup g is already being created".into()
+        )
     );
 
     let other_scope = RequestContext::new_without_auth("tenant".to_string(), "other".to_string());
-    drop(service.reserve_group_key(&other_scope, "g").await.expect("another scope is not blocked"));
+    drop(
+        service
+            .reserve_group_key(&other_scope, "g")
+            .await
+            .expect("another scope is not blocked"),
+    );
     drop(held);
-    service.reserve_group_key(&ctx(), "g").await.expect("the claim ends with its holder");
+    service
+        .reserve_group_key(&ctx(), "g")
+        .await
+        .expect("the claim ends with its holder");
 }
 
 #[tokio::test]
 async fn a_failed_create_releases_its_claim_and_leaves_no_group() {
     let service = service().await;
 
-    let failed = service.create_shard_group_internal(&ctx(), unplaceable("g")).await.unwrap_err();
+    let failed = service
+        .create_shard_group_internal(&ctx(), unplaceable("g"))
+        .await
+        .unwrap_err();
     assert_eq!(
         boxed_code(failed),
         (
@@ -150,13 +184,18 @@ async fn a_failed_create_releases_its_claim_and_leaves_no_group() {
     );
 
     assert!(service.shard_groups.read().await.is_empty());
-    service.reserve_group_key(&ctx(), "g").await.expect("a failed create releases the key");
+    service
+        .reserve_group_key(&ctx(), "g")
+        .await
+        .expect("a failed create releases the key");
 }
 
 #[tokio::test]
 async fn listing_groups_follows_the_shared_page_window() {
     use plexspaces_common::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
-    use plexspaces_proto::actor::v1::{actor_service_server::ActorService as _, ListShardGroupsRequest};
+    use plexspaces_proto::actor::v1::{
+        actor_service_server::ActorService as _, ListShardGroupsRequest,
+    };
     use plexspaces_proto::common::v1::PageRequest;
 
     let service = service().await;
@@ -172,12 +211,21 @@ async fn listing_groups_follows_the_shared_page_window() {
         let service = &service;
         let scope = &scope;
         async move {
-            let mut request = tonic::Request::new(ListShardGroupsRequest { page, ..Default::default() });
+            let mut request = tonic::Request::new(ListShardGroupsRequest {
+                page,
+                ..Default::default()
+            });
             plexspaces_actor::apply_request_context_to_grpc_metadata(scope, request.metadata_mut());
             service.list_shard_groups(request).await
         }
     };
-    let page = |offset, limit| Some(PageRequest { offset, limit, ..Default::default() });
+    let page = |offset, limit| {
+        Some(PageRequest {
+            offset,
+            limit,
+            ..Default::default()
+        })
+    };
 
     // No page, or a zero limit, is the default page and not an empty one.
     for response in [list(None).await, list(page(0, 0)).await] {
@@ -188,8 +236,14 @@ async fn listing_groups_follows_the_shared_page_window() {
     let capped = list(page(0, i32::MAX)).await.unwrap().into_inner();
     assert_eq!(capped.groups.len(), total);
     assert_eq!(capped.page.unwrap().limit as usize, MAX_PAGE_SIZE);
-    assert_eq!(list(page(-1, 10)).await.unwrap_err().code(), tonic::Code::InvalidArgument);
-    assert_eq!(list(page(0, -1)).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        list(page(-1, 10)).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        list(page(0, -1)).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
 }
 
 #[tokio::test]
@@ -200,14 +254,15 @@ async fn a_group_records_a_bounded_number_of_barrier_ids() {
     let service = service().await;
     let scope = ctx();
     let group = plexspaces_proto::actor::v1::ShardGroup {
-        barrier_rounds: (0..MAX_BARRIERS_PER_GROUP).map(|i| (format!("b{i}"), 1)).collect(),
+        barrier_rounds: (0..MAX_BARRIERS_PER_GROUP)
+            .map(|i| (format!("b{i}"), 1))
+            .collect(),
         ..Default::default()
     };
-    service
-        .shard_groups
-        .write()
-        .await
-        .insert(crate::actor_service::partition::ShardGroupKey::new(&scope, "g"), group);
+    service.shard_groups.write().await.insert(
+        crate::actor_service::partition::ShardGroupKey::new(&scope, "g"),
+        group,
+    );
     let barrier = |barrier_id: &str| BarrierShardGroupRequest {
         group_id: "g".to_string(),
         barrier_id: barrier_id.to_string(),
@@ -218,9 +273,15 @@ async fn a_group_records_a_bounded_number_of_barrier_ids() {
     };
 
     // A known barrier passes the bound (and meets the group's lack of shards); a new one is refused.
-    let known = service.barrier_shard_group_internal(&scope, barrier("b0")).await.unwrap_err();
+    let known = service
+        .barrier_shard_group_internal(&scope, barrier("b0"))
+        .await
+        .unwrap_err();
     assert_eq!(status(known), tonic::Code::FailedPrecondition);
-    let new = service.barrier_shard_group_internal(&scope, barrier("one-too-many")).await.unwrap_err();
+    let new = service
+        .barrier_shard_group_internal(&scope, barrier("one-too-many"))
+        .await
+        .unwrap_err();
     assert_eq!(status(new), tonic::Code::ResourceExhausted);
 }
 
@@ -243,7 +304,11 @@ async fn a_barrier_id_longer_than_the_bound_is_refused_before_the_group_is_read(
         .barrier_shard_group_internal(&ctx(), barrier("b".repeat(MAX_BARRIER_ID_BYTES)))
         .await
         .unwrap_err();
-    assert_eq!(status(at_the_bound), tonic::Code::NotFound, "the id passes, the group is missing");
+    assert_eq!(
+        status(at_the_bound),
+        tonic::Code::NotFound,
+        "the id passes, the group is missing"
+    );
     let beyond = service
         .barrier_shard_group_internal(&ctx(), barrier("b".repeat(MAX_BARRIER_ID_BYTES + 1)))
         .await
@@ -259,7 +324,10 @@ fn scoped<T>(message: T) -> tonic::Request<T> {
 
 /// A shard id on this node that nothing runs under.
 fn gone_shard(service: &ActorServiceImpl, name: &str) -> String {
-    service.build_canonical_actor_id(name, "worker", "ns", "node1").unwrap().to_string()
+    service
+        .build_canonical_actor_id(name, "worker", "ns", "node1")
+        .unwrap()
+        .to_string()
 }
 
 async fn insert_group(
@@ -278,11 +346,10 @@ async fn insert_group(
         shard_actor_ids,
         ..Default::default()
     };
-    service
-        .shard_groups
-        .write()
-        .await
-        .insert(crate::actor_service::partition::ShardGroupKey::new(&ctx(), group_id), group);
+    service.shard_groups.write().await.insert(
+        crate::actor_service::partition::ShardGroupKey::new(&ctx(), group_id),
+        group,
+    );
 }
 
 fn boxed_code(error: Box<dyn std::error::Error + Send + Sync>) -> (tonic::Code, String) {
@@ -298,19 +365,33 @@ async fn a_shard_that_is_already_gone_counts_as_stopped() {
 
     let not_stopped = service.stop_spawned_shards(&ctx(), &factory, &ids).await;
 
-    assert!(not_stopped.is_empty(), "an actor that is not registered is already stopped: {not_stopped:?}");
+    assert!(
+        not_stopped.is_empty(),
+        "an actor that is not registered is already stopped: {not_stopped:?}"
+    );
 }
 
 #[tokio::test]
 async fn deleting_a_group_whose_shards_are_already_gone_removes_it() {
-    use plexspaces_proto::actor::v1::{actor_service_server::ActorService as _, DeleteShardGroupRequest, ShardGroupState};
+    use plexspaces_proto::actor::v1::{
+        actor_service_server::ActorService as _, DeleteShardGroupRequest, ShardGroupState,
+    };
 
     let service = service().await;
-    insert_group(&service, "g", ShardGroupState::ShardGroupStateStopping, vec![gone_shard(&service, "s0")]).await;
+    insert_group(
+        &service,
+        "g",
+        ShardGroupState::ShardGroupStateStopping,
+        vec![gone_shard(&service, "s0")],
+    )
+    .await;
 
     for _ in 0..2 {
         service
-            .delete_shard_group(scoped(DeleteShardGroupRequest { group_id: "g".to_string(), ..Default::default() }))
+            .delete_shard_group(scoped(DeleteShardGroupRequest {
+                group_id: "g".to_string(),
+                ..Default::default()
+            }))
             .await
             .expect("a delete, and a second one, finish");
     }
@@ -394,10 +475,15 @@ async fn a_local_stop_that_outlasts_its_bound_is_reported_but_not_cancelled() {
     let not_stopped = tokio::time::timeout(std::time::Duration::from_secs(1), stop)
         .await
         .expect("the stop outlasted its bound");
-    assert_eq!(not_stopped, ids, "a stop past its bound is reported as not stopped");
+    assert_eq!(
+        not_stopped, ids,
+        "a stop past its bound is reported as not stopped"
+    );
 
     release.send(()).unwrap();
-    finished.await.expect("the stop was cancelled instead of left to finish");
+    finished
+        .await
+        .expect("the stop was cancelled instead of left to finish");
 }
 
 /// A factory whose first stop never ends; every later stop succeeds.
@@ -442,19 +528,39 @@ impl plexspaces_actor::ActorFactory for FirstStopHangsFactory {
 #[tokio::test]
 async fn a_hung_local_stop_skips_the_rest_of_the_local_shards_and_a_repeat_stop_is_safe() {
     let service = service().await;
-    let hanging = Arc::new(FirstStopHangsFactory { calls: std::sync::atomic::AtomicUsize::new(0) });
+    let hanging = Arc::new(FirstStopHangsFactory {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
     let factory: Arc<dyn plexspaces_actor::ActorFactory> = hanging.clone();
-    let ids = vec![gone_shard(&service, "s0"), gone_shard(&service, "s1"), gone_shard(&service, "s2")];
+    let ids = vec![
+        gone_shard(&service, "s0"),
+        gone_shard(&service, "s1"),
+        gone_shard(&service, "s2"),
+    ];
 
     tokio::time::pause();
     let not_stopped = service.stop_spawned_shards(&ctx(), &factory, &ids).await;
-    assert_eq!(not_stopped, ids, "one hung stop leaves the node's other shards untried");
-    assert_eq!(hanging.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the other shards were not tried");
+    assert_eq!(
+        not_stopped, ids,
+        "one hung stop leaves the node's other shards untried"
+    );
+    assert_eq!(
+        hanging.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the other shards were not tried"
+    );
 
     // The hung stop is still the actor's stop in flight: the retry reports on it.
     let retried = service.stop_spawned_shards(&ctx(), &factory, &ids).await;
-    assert_eq!(retried, ids, "a retry reports on the stop that is still running");
-    assert_eq!(hanging.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the retry started no second stop");
+    assert_eq!(
+        retried, ids,
+        "a retry reports on the stop that is still running"
+    );
+    assert_eq!(
+        hanging.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the retry started no second stop"
+    );
 }
 
 /// A factory whose first stop waits to be released; every later stop succeeds at once.
@@ -510,43 +616,79 @@ async fn retries_against_one_hung_local_stop_share_it_and_the_entry_ends_with_th
 
     tokio::time::pause();
     for _ in 0..3 {
-        assert_eq!(service.stop_spawned_shards(&ctx(), &factory, &ids).await, ids);
+        assert_eq!(
+            service.stop_spawned_shards(&ctx(), &factory, &ids).await,
+            ids
+        );
     }
-    assert_eq!(calls(), 1, "three attempts against one hung stop started one stop");
-    let in_flight: Vec<_> = service.local_stops.lock().unwrap().values().cloned().collect();
+    assert_eq!(
+        calls(),
+        1,
+        "three attempts against one hung stop started one stop"
+    );
+    let in_flight: Vec<_> = service
+        .local_stops
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
     assert_eq!(in_flight.len(), 1);
 
     waiting.release.notify_one();
     for stop in in_flight {
         stop.await.expect("the released stop ends well");
     }
-    assert!(service.local_stops.lock().unwrap().is_empty(), "the entry ends with the stop");
+    assert!(
+        service.local_stops.lock().unwrap().is_empty(),
+        "the entry ends with the stop"
+    );
 
-    assert!(service.stop_spawned_shards(&ctx(), &factory, &ids).await.is_empty());
+    assert!(service
+        .stop_spawned_shards(&ctx(), &factory, &ids)
+        .await
+        .is_empty());
     assert_eq!(calls(), 2, "a retry after the stop ended stops again");
 }
 
 #[tokio::test]
 async fn every_delete_attempt_takes_the_group_out_of_the_task_router() {
     use plexspaces_proto::actor::v1::{
-        actor_service_server::ActorService as _, DeleteShardGroupRequest, ShardGroup, ShardGroupState,
+        actor_service_server::ActorService as _, DeleteShardGroupRequest, ShardGroup,
+        ShardGroupState,
     };
 
     let service = service().await;
-    let router = Arc::new(plexspaces_scheduler::TaskRouter::new(|_, _| async { Err("no channels".to_string()) }));
-    service.service_locator.register_task_router(router.clone()).await;
+    let router = Arc::new(plexspaces_scheduler::TaskRouter::new(|_, _| async {
+        Err("no channels".to_string())
+    }));
+    service
+        .service_locator
+        .register_task_router(router.clone())
+        .await;
     // A retry: the group is already STOPPING and a first attempt left it routable (its
     // unregistration failed or its future was dropped). The unparsable shard keeps the delete failing.
     let routed = ShardGroup {
-        config: Some(DataParallelConfig { group_id: "g".to_string(), ..Default::default() }),
+        config: Some(DataParallelConfig {
+            group_id: "g".to_string(),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     router.register_group(&ctx(), routed).await.unwrap();
-    insert_group(&service, "g", ShardGroupState::ShardGroupStateStopping, vec!["not-a-canonical-id".to_string()])
-        .await;
+    insert_group(
+        &service,
+        "g",
+        ShardGroupState::ShardGroupStateStopping,
+        vec!["not-a-canonical-id".to_string()],
+    )
+    .await;
 
     let refused = service
-        .delete_shard_group(scoped(DeleteShardGroupRequest { group_id: "g".to_string(), ..Default::default() }))
+        .delete_shard_group(scoped(DeleteShardGroupRequest {
+            group_id: "g".to_string(),
+            ..Default::default()
+        }))
         .await
         .unwrap_err();
 
@@ -562,33 +704,58 @@ async fn every_delete_attempt_takes_the_group_out_of_the_task_router() {
 async fn a_failed_delete_keeps_the_whole_shard_list_and_every_operation_but_delete_is_refused() {
     const STOPPING_REFUSAL: &str = "The ShardGroup is being stopped; delete it again to finish";
     use plexspaces_proto::actor::v1::{
-        actor_service_server::ActorService as _, BarrierShardGroupRequest, BroadcastShardGroupRequest,
-        DeleteShardGroupRequest, GetShardGroupRequest, ReduceShardGroupRequest, SendToShardRequest,
-        ShardGroupState,
+        actor_service_server::ActorService as _, BarrierShardGroupRequest,
+        BroadcastShardGroupRequest, DeleteShardGroupRequest, GetShardGroupRequest,
+        ReduceShardGroupRequest, SendToShardRequest, ShardGroupState,
     };
 
     let service = service().await;
     // The unparsable id can never be stopped; the first one is gone and must keep its index.
     let ids = vec![gone_shard(&service, "s0"), "not-a-canonical-id".to_string()];
-    insert_group(&service, "g", ShardGroupState::ShardGroupStateActive, ids.clone()).await;
+    insert_group(
+        &service,
+        "g",
+        ShardGroupState::ShardGroupStateActive,
+        ids.clone(),
+    )
+    .await;
 
     let refused = service
-        .delete_shard_group(scoped(DeleteShardGroupRequest { group_id: "g".to_string(), ..Default::default() }))
+        .delete_shard_group(scoped(DeleteShardGroupRequest {
+            group_id: "g".to_string(),
+            ..Default::default()
+        }))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unavailable);
 
-    let kept = service.shard_groups.read().await.values().next().cloned().unwrap();
-    assert_eq!(kept.shard_actor_ids, ids, "the list is never shrunk, so no index shifts");
+    let kept = service
+        .shard_groups
+        .read()
+        .await
+        .values()
+        .next()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        kept.shard_actor_ids, ids,
+        "the list is never shrunk, so no index shifts"
+    );
     assert_eq!(kept.state, ShardGroupState::ShardGroupStateStopping as i32);
 
     let group_id = "g".to_string();
-    let expected = (tonic::Code::FailedPrecondition, STOPPING_REFUSAL.to_string());
+    let expected = (
+        tonic::Code::FailedPrecondition,
+        STOPPING_REFUSAL.to_string(),
+    );
     let status = |status: tonic::Status| (status.code(), status.message().to_string());
     assert_eq!(
         status(
             service
-                .get_shard_group(scoped(GetShardGroupRequest { group_id: group_id.clone(), ..Default::default() }))
+                .get_shard_group(scoped(GetShardGroupRequest {
+                    group_id: group_id.clone(),
+                    ..Default::default()
+                }))
                 .await
                 .unwrap_err()
         ),
@@ -608,24 +775,43 @@ async fn a_failed_delete_keeps_the_whole_shard_list_and_every_operation_but_dele
         expected
     );
     let broadcast = service
-        .broadcast_shard_group_internal(&ctx(), BroadcastShardGroupRequest { group_id: group_id.clone(), ..Default::default() })
+        .broadcast_shard_group_internal(
+            &ctx(),
+            BroadcastShardGroupRequest {
+                group_id: group_id.clone(),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(boxed_code(broadcast), expected);
     let reduce = service
-        .reduce_shard_group_internal(&ctx(), ReduceShardGroupRequest { group_id: group_id.clone(), ..Default::default() })
+        .reduce_shard_group_internal(
+            &ctx(),
+            ReduceShardGroupRequest {
+                group_id: group_id.clone(),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(boxed_code(reduce), expected);
     let barrier = service
         .barrier_shard_group_internal(
             &ctx(),
-            BarrierShardGroupRequest { group_id: group_id.clone(), barrier_id: "b".to_string(), ..Default::default() },
+            BarrierShardGroupRequest {
+                group_id: group_id.clone(),
+                barrier_id: "b".to_string(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
     assert_eq!(boxed_code(barrier), expected);
-    let recreate = service.create_shard_group_internal(&ctx(), unplaceable("g")).await.unwrap_err();
+    let recreate = service
+        .create_shard_group_internal(&ctx(), unplaceable("g"))
+        .await
+        .unwrap_err();
     assert_eq!(boxed_code(recreate), expected);
 }
 
@@ -643,7 +829,10 @@ async fn purging_a_namespace_removes_its_groups_even_when_a_shard_cannot_be_stop
     )
     .await;
 
-    let purged = service.purge_shard_groups_for_namespace(&ctx(), "ns").await.unwrap();
+    let purged = service
+        .purge_shard_groups_for_namespace(&ctx(), "ns")
+        .await
+        .unwrap();
 
     assert_eq!(purged, 1);
     assert!(service.shard_groups.read().await.is_empty());
@@ -651,31 +840,52 @@ async fn purging_a_namespace_removes_its_groups_even_when_a_shard_cannot_be_stop
 
 #[tokio::test]
 async fn a_listing_shows_a_stopping_group_without_its_shards() {
-    use plexspaces_proto::actor::v1::{actor_service_server::ActorService as _, ListShardGroupsRequest, ShardGroupState};
+    use plexspaces_proto::actor::v1::{
+        actor_service_server::ActorService as _, ListShardGroupsRequest, ShardGroupState,
+    };
 
     let service = service().await;
-    insert_group(&service, "g", ShardGroupState::ShardGroupStateStopping, vec![gone_shard(&service, "s0")]).await;
+    insert_group(
+        &service,
+        "g",
+        ShardGroupState::ShardGroupStateStopping,
+        vec![gone_shard(&service, "s0")],
+    )
+    .await;
 
-    let listed = service.list_shard_groups(scoped(ListShardGroupsRequest::default())).await.unwrap().into_inner();
+    let listed = service
+        .list_shard_groups(scoped(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
 
     assert_eq!(listed.groups.len(), 1);
-    assert_eq!(listed.groups[0].state, ShardGroupState::ShardGroupStateStopping as i32);
+    assert_eq!(
+        listed.groups[0].state,
+        ShardGroupState::ShardGroupStateStopping as i32
+    );
     assert!(listed.groups[0].shard_actor_ids.is_empty());
 }
 
 #[tokio::test]
 async fn reserving_an_existing_group_is_refused_and_leaves_no_claim() {
     let service = service().await;
-    service
-        .shard_groups
-        .write()
-        .await
-        .insert(crate::actor_service::partition::ShardGroupKey::new(&ctx(), "g"), Default::default());
+    service.shard_groups.write().await.insert(
+        crate::actor_service::partition::ShardGroupKey::new(&ctx(), "g"),
+        Default::default(),
+    );
 
-    let refused = service.reserve_group_key(&ctx(), "g").await.err().expect("the group exists");
+    let refused = service
+        .reserve_group_key(&ctx(), "g")
+        .await
+        .err()
+        .expect("the group exists");
     assert_eq!(
         boxed_code(refused),
-        (tonic::Code::AlreadyExists, crate::actor_service::partition::create::group_exists_message("g"))
+        (
+            tonic::Code::AlreadyExists,
+            crate::actor_service::partition::create::group_exists_message("g")
+        )
     );
     assert!(service.groups_being_created.lock().unwrap().is_empty());
 }
@@ -686,11 +896,21 @@ async fn the_grpc_handler_answers_a_refused_create_with_the_refusals_own_code() 
     let service = service().await;
     let mut empty_id = unplaceable("g");
     empty_id.config.as_mut().unwrap().group_id.clear();
-    let invalid = service.create_shard_group(scoped(empty_id)).await.unwrap_err();
+    let invalid = service
+        .create_shard_group(scoped(empty_id))
+        .await
+        .unwrap_err();
     assert_eq!(invalid.code(), tonic::Code::InvalidArgument, "{invalid:?}");
 
     let active = plexspaces_proto::actor::v1::ShardGroupState::ShardGroupStateActive;
     insert_group(&service, "g", active, vec![]).await;
-    let duplicate = service.create_shard_group(scoped(unplaceable("g"))).await.unwrap_err();
-    assert_eq!(duplicate.code(), tonic::Code::AlreadyExists, "{duplicate:?}");
+    let duplicate = service
+        .create_shard_group(scoped(unplaceable("g")))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        duplicate.code(),
+        tonic::Code::AlreadyExists,
+        "{duplicate:?}"
+    );
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots PaymentWorkflow after each message.
+// MarshalStateWASM snapshots PaymentWorkflow for a checkpoint.
 func (a *PaymentWorkflow) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"payment_id":       a.PaymentID,

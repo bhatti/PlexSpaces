@@ -194,8 +194,12 @@ pub fn decode_token(token: &str, max_len: usize) -> Result<Option<Vec<u8>>, Page
     }
     let mut key = Vec::with_capacity(digits.len() / 2);
     for pair in digits.chunks_exact(2) {
-        let high = (pair[0] as char).to_digit(16).ok_or(PageTokenError::Malformed)?;
-        let low = (pair[1] as char).to_digit(16).ok_or(PageTokenError::Malformed)?;
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or(PageTokenError::Malformed)?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or(PageTokenError::Malformed)?;
         key.push((high * 16 + low) as u8);
     }
     Ok(Some(key))
@@ -243,7 +247,11 @@ pub fn split_key_field_groups(key: &[u8], size: usize) -> Result<Vec<Vec<&str>>,
 /// Every query is scoped by the context regardless, so a foreign token could never widen the
 /// result; rejecting it surfaces a token handed to the wrong caller. The system scope accepts
 /// any tenant; a context with a namespace accepts only that namespace.
-pub fn check_scope(ctx: &RequestContext, tenant: &str, namespace: &str) -> Result<(), PageTokenError> {
+pub fn check_scope(
+    ctx: &RequestContext,
+    tenant: &str,
+    namespace: &str,
+) -> Result<(), PageTokenError> {
     if !ctx.is_system_admin() && tenant != ctx.tenant_id() {
         return Err(PageTokenError::WrongTenant);
     }
@@ -266,14 +274,21 @@ impl<T> Page<T> {
     /// Builds the page from `fetched`, read with [`overfetch_limit`]`(limit)`: keeps `limit`
     /// items and, when one more was read, sets `next` to the token of `key_of(last kept item)`.
     /// `limit` must be at least 1 (see [`validate_storage_limit`]).
-    pub fn from_overfetch(mut fetched: Vec<T>, limit: usize, key_of: impl Fn(&T) -> Vec<u8>) -> Self {
+    pub fn from_overfetch(
+        mut fetched: Vec<T>,
+        limit: usize,
+        key_of: impl Fn(&T) -> Vec<u8>,
+    ) -> Self {
         let has_more = fetched.len() > limit;
         fetched.truncate(limit);
         let next = match fetched.last() {
             Some(last) if has_more => Some(encode_token(&key_of(last))),
             _ => None,
         };
-        Self { items: fetched, next }
+        Self {
+            items: fetched,
+            next,
+        }
     }
 }
 
@@ -300,7 +315,10 @@ mod tests {
         let single = join_key_fields(&["only"]);
         assert_eq!(split_key_fields(&round_trip(&single), 1).unwrap(), ["only"]);
         let tuple = join_key_fields(&["1700000000", "t", "ns", "exec-1"]);
-        assert_eq!(split_key_fields(&round_trip(&tuple), 4).unwrap()[3], "exec-1");
+        assert_eq!(
+            split_key_fields(&round_trip(&tuple), 4).unwrap()[3],
+            "exec-1"
+        );
         assert_eq!(round_trip(&[]), Vec::<u8>::new());
         assert_eq!(encode_token(&[]), "v1.");
     }
@@ -322,17 +340,28 @@ mod tests {
     #[test]
     fn bad_version_and_bad_hex_are_rejected() {
         for token in ["garbage", "v2.00", "V1.00"] {
-            assert_eq!(decode_token(token, MAX), Err(PageTokenError::UnknownVersion), "{token}");
+            assert_eq!(
+                decode_token(token, MAX),
+                Err(PageTokenError::UnknownVersion),
+                "{token}"
+            );
         }
         for token in ["v1.zz", "v1.0", "v1.0g", "v1.\u{e9}\u{e9}"] {
-            assert_eq!(decode_token(token, MAX), Err(PageTokenError::Malformed), "{token}");
+            assert_eq!(
+                decode_token(token, MAX),
+                Err(PageTokenError::Malformed),
+                "{token}"
+            );
         }
     }
 
     #[test]
     fn key_with_wrong_shape_is_malformed() {
         assert_eq!(split_key_fields(b"a\0b", 3), Err(PageTokenError::Malformed));
-        assert_eq!(split_key_fields(&[0xff, 0xfe], 1), Err(PageTokenError::Malformed));
+        assert_eq!(
+            split_key_fields(&[0xff, 0xfe], 1),
+            Err(PageTokenError::Malformed)
+        );
     }
 
     #[test]
@@ -342,13 +371,28 @@ mod tests {
             split_key_field_groups(&key, 2).unwrap(),
             vec![vec!["a", "b"], vec!["c", "d"]]
         );
-        assert_eq!(split_key_field_groups(&key, 4).unwrap(), vec![vec!["a", "b", "c", "d"]]);
-        assert_eq!(split_key_field_groups(&key, 3), Err(PageTokenError::Malformed));
-        assert_eq!(split_key_field_groups(&key, 0), Err(PageTokenError::Malformed));
-        assert_eq!(split_key_field_groups(&[0xff, 0xfe], 1), Err(PageTokenError::Malformed));
+        assert_eq!(
+            split_key_field_groups(&key, 4).unwrap(),
+            vec![vec!["a", "b", "c", "d"]]
+        );
+        assert_eq!(
+            split_key_field_groups(&key, 3),
+            Err(PageTokenError::Malformed)
+        );
+        assert_eq!(
+            split_key_field_groups(&key, 0),
+            Err(PageTokenError::Malformed)
+        );
+        assert_eq!(
+            split_key_field_groups(&[0xff, 0xfe], 1),
+            Err(PageTokenError::Malformed)
+        );
         // The empty key is one empty field: a whole group only of size 1
         assert_eq!(split_key_field_groups(b"", 1).unwrap(), vec![vec![""]]);
-        assert_eq!(split_key_field_groups(b"", 2), Err(PageTokenError::Malformed));
+        assert_eq!(
+            split_key_field_groups(b"", 2),
+            Err(PageTokenError::Malformed)
+        );
     }
 
     #[test]
@@ -364,9 +408,18 @@ mod tests {
         let any_ns = RequestContext::new_without_auth("tenant-a".into(), String::new());
         assert_eq!(check_scope(&own, "tenant-a", "ns"), Ok(()));
         assert_eq!(check_scope(&any_ns, "tenant-a", "ns"), Ok(()));
-        assert_eq!(check_scope(&other_tenant, "tenant-a", "ns"), Err(PageTokenError::WrongTenant));
-        assert_eq!(check_scope(&other_ns, "tenant-a", "ns"), Err(PageTokenError::WrongNamespace));
-        assert_eq!(check_scope(&RequestContext::system_admin(), "tenant-a", "ns"), Ok(()));
+        assert_eq!(
+            check_scope(&other_tenant, "tenant-a", "ns"),
+            Err(PageTokenError::WrongTenant)
+        );
+        assert_eq!(
+            check_scope(&other_ns, "tenant-a", "ns"),
+            Err(PageTokenError::WrongNamespace)
+        );
+        assert_eq!(
+            check_scope(&RequestContext::system_admin(), "tenant-a", "ns"),
+            Ok(())
+        );
     }
 
     #[test]
@@ -384,14 +437,19 @@ mod tests {
         for (requested, expected) in cases {
             assert_eq!(clamp_page_size(requested), expected, "{requested}");
         }
-        assert!(PageSizeError::Negative(-1).to_string().contains("page size must not be negative"));
+        assert!(PageSizeError::Negative(-1)
+            .to_string()
+            .contains("page size must not be negative"));
     }
 
     #[test]
     fn page_window_follows_the_clamp_and_refuses_a_negative_offset_or_limit() {
         assert_eq!(page_window(0, 0), Ok((0, DEFAULT_PAGE_SIZE)));
         assert_eq!(page_window(5, 7), Ok((5, 7)));
-        assert_eq!(page_window(0, MAX_PAGE_SIZE as i32 + 1), Ok((0, MAX_PAGE_SIZE)));
+        assert_eq!(
+            page_window(0, MAX_PAGE_SIZE as i32 + 1),
+            Ok((0, MAX_PAGE_SIZE))
+        );
         assert_eq!(page_window(-3, 0), Err(PageSizeError::NegativeOffset(-3)));
         assert_eq!(page_window(0, -1), Err(PageSizeError::Negative(-1)));
     }
@@ -401,8 +459,14 @@ mod tests {
         assert_eq!(requested_page_size(None), Ok(DEFAULT_PAGE_SIZE));
         assert_eq!(requested_page_size(Some(0)), Ok(DEFAULT_PAGE_SIZE));
         assert_eq!(requested_page_size(Some(7)), Ok(7));
-        assert_eq!(requested_page_size(Some(MAX_PAGE_SIZE as i32 + 1)), Ok(MAX_PAGE_SIZE));
-        assert_eq!(requested_page_size(Some(-3)), Err(PageSizeError::Negative(-3)));
+        assert_eq!(
+            requested_page_size(Some(MAX_PAGE_SIZE as i32 + 1)),
+            Ok(MAX_PAGE_SIZE)
+        );
+        assert_eq!(
+            requested_page_size(Some(-3)),
+            Err(PageSizeError::Negative(-3))
+        );
     }
 
     #[test]
@@ -437,7 +501,13 @@ mod tests {
 
     #[test]
     fn empty_and_short_pages_have_no_next() {
-        assert_eq!(page_of(vec![], 2), Page { items: vec![], next: None });
+        assert_eq!(
+            page_of(vec![], 2),
+            Page {
+                items: vec![],
+                next: None
+            }
+        );
         assert_eq!(page_of(vec!["a"], 2).next, None);
         assert_eq!(overfetch_limit(2), 3);
         assert_eq!(overfetch_limit(usize::MAX), usize::MAX);

@@ -26,9 +26,6 @@ class NBodyActor:
         return {"status": "ok"}
 ```
 
-**Before SDK**: 210 lines with manual WIT interface  
-**After SDK**: 130 lines with decorators
-
 ## Quick Start
 
 ```bash

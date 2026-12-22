@@ -167,7 +167,12 @@ mod idle {
         })
             as Box<dyn crate::VirtualActorLifecycleFacet>));
         manager
-            .register(&ctx, actor_id.clone(), facet, test_spec("gen_server", "namespace", tenant))
+            .register(
+                &ctx,
+                actor_id.clone(),
+                facet,
+                test_spec("gen_server", "namespace", tenant),
+            )
             .await
             .unwrap();
         manager.mark_activated(&ctx, &actor_id).await.unwrap();
@@ -181,8 +186,14 @@ mod idle {
     }
 
     async fn lazy(manager: &VirtualActorManager, name: &str) -> (RequestContext, ActorId) {
-        activate(manager, TEST_TENANT, name, ActivationStrategy::ActivationStrategyLazy, TIMEOUT)
-            .await
+        activate(
+            manager,
+            TEST_TENANT,
+            name,
+            ActivationStrategy::ActivationStrategyLazy,
+            TIMEOUT,
+        )
+        .await
     }
 
     async fn idle_ids(manager: &VirtualActorManager) -> HashSet<String> {
@@ -210,7 +221,10 @@ mod idle {
         assert!(idle_ids(&manager).await.is_empty());
 
         clock.advance(Duration::from_millis(1));
-        assert_eq!(idle_ids(&manager).await, HashSet::from(["boundary".to_string()]));
+        assert_eq!(
+            idle_ids(&manager).await,
+            HashSet::from(["boundary".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -243,11 +257,28 @@ mod idle {
     async fn each_actor_uses_its_own_idle_timeout() {
         let (manager, clock) = create_test_manager_with_clock().await;
         let lazy_strategy = ActivationStrategy::ActivationStrategyLazy;
-        activate(&manager, TEST_TENANT, "short", lazy_strategy.clone(), Duration::from_secs(10)).await;
-        activate(&manager, TEST_TENANT, "long", lazy_strategy, Duration::from_secs(600)).await;
+        activate(
+            &manager,
+            TEST_TENANT,
+            "short",
+            lazy_strategy.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        activate(
+            &manager,
+            TEST_TENANT,
+            "long",
+            lazy_strategy,
+            Duration::from_secs(600),
+        )
+        .await;
 
         clock.advance(Duration::from_secs(30));
-        assert_eq!(idle_ids(&manager).await, HashSet::from(["short".to_string()]));
+        assert_eq!(
+            idle_ids(&manager).await,
+            HashSet::from(["short".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -264,7 +295,11 @@ mod idle {
         clock.advance(TIMEOUT);
         assert_eq!(
             idle_ids(&manager).await,
-            HashSet::from(["eager".to_string(), "prewarm".to_string(), "lazy".to_string()])
+            HashSet::from([
+                "eager".to_string(),
+                "prewarm".to_string(),
+                "lazy".to_string()
+            ])
         );
     }
 
@@ -290,8 +325,16 @@ mod idle {
         assert_eq!(
             scopes,
             vec![
-                ("tenant-a".to_string(), "namespace".to_string(), "shared".to_string()),
-                ("tenant-b".to_string(), "namespace".to_string(), "shared".to_string()),
+                (
+                    "tenant-a".to_string(),
+                    "namespace".to_string(),
+                    "shared".to_string()
+                ),
+                (
+                    "tenant-b".to_string(),
+                    "namespace".to_string(),
+                    "shared".to_string()
+                ),
             ]
         );
     }
@@ -307,7 +350,10 @@ mod idle {
         let manager = Arc::new(manager);
         let factory = Arc::new(StopRecorder::default());
         let passivated = pass(&manager, &factory).await;
-        assert_eq!(passivated.iter().map(|id| id.name()).collect::<Vec<_>>(), vec!["idle"]);
+        assert_eq!(
+            passivated.iter().map(|id| id.name()).collect::<Vec<_>>(),
+            vec!["idle"]
+        );
 
         // The passivated actor is no longer tracked, so the next pass has nothing to stop
         // for it; the busy one is idle by now.
@@ -342,7 +388,8 @@ mod idle {
         // The idle scan reads the access stamps; a stamp can outlive the type bucket that
         // tracked its actor (the actor was tracked under another type than the one now computed
         // from its metadata, or the bucket went with its namespace).
-        crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type).clear();
+        crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type)
+            .clear();
         clock.advance(TIMEOUT);
 
         let manager = Arc::new(manager);
@@ -363,23 +410,35 @@ mod idle {
         let (ctx, actor_id) = lazy(&manager, "misfiled").await;
         {
             // Filed under a type other than the one its metadata names.
-            let mut by_type = crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type);
+            let mut by_type = crate::virtual_actor_manager::activation::lock(
+                &manager.registry.active_instances_by_type,
+            );
             let (key, instances) = by_type.drain().next().unwrap();
-            let other = crate::virtual_actor_manager::types::TypeKey::new(&key.tenant_id, &key.namespace, "SomeOtherType");
+            let other = crate::virtual_actor_manager::types::TypeKey::new(
+                &key.tenant_id,
+                &key.namespace,
+                "SomeOtherType",
+            );
             by_type.insert(other, instances);
         }
 
         manager.remove_from_active_tracking(&ctx, &actor_id).await;
 
         assert!(manager.access_stamp(&ctx, &actor_id).is_none());
-        assert!(crate::virtual_actor_manager::activation::lock(&manager.registry.active_instances_by_type).is_empty());
+        assert!(crate::virtual_actor_manager::activation::lock(
+            &manager.registry.active_instances_by_type
+        )
+        .is_empty());
     }
 
     #[tokio::test]
     async fn an_actor_that_ends_on_its_own_is_untracked_by_the_teardown() {
         let (manager, clock) = create_test_manager_with_clock().await;
         let manager = Arc::new(manager);
-        manager.actor_registry.set_virtual_actor_manager(Arc::clone(&manager)).await;
+        manager
+            .actor_registry
+            .set_virtual_actor_manager(Arc::clone(&manager))
+            .await;
         let (ctx, actor_id) = lazy(&manager, "ended").await;
         let (_, other) = lazy(&manager, "alive").await;
         assert!(manager.access_stamp(&ctx, &actor_id).is_some());
@@ -396,7 +455,11 @@ mod idle {
         clock.advance(TIMEOUT);
         let factory = Arc::new(StopRecorder::default());
         pass(&manager, &factory).await;
-        let stopped: Vec<_> = factory.stopped().into_iter().map(|s| s.2.name().to_string()).collect();
+        let stopped: Vec<_> = factory
+            .stopped()
+            .into_iter()
+            .map(|s| s.2.name().to_string())
+            .collect();
         assert_eq!(stopped, vec!["alive".to_string()]);
     }
 
@@ -485,7 +548,10 @@ mod idle {
         release.notify_one();
         passing.await.unwrap();
 
-        assert!(manager.access_stamp(&ctx, &actor_id).is_some(), "the new incarnation is tracked");
+        assert!(
+            manager.access_stamp(&ctx, &actor_id).is_some(),
+            "the new incarnation is tracked"
+        );
     }
 
     #[tokio::test]
@@ -584,7 +650,10 @@ mod idle {
         let manager = Arc::new(manager);
         let factory = Arc::new(HeldStops::new());
         let pass = {
-            let (manager, factory) = (Arc::clone(&manager), Arc::clone(&factory) as Arc<dyn ActorFactory>);
+            let (manager, factory) = (
+                Arc::clone(&manager),
+                Arc::clone(&factory) as Arc<dyn ActorFactory>,
+            );
             tokio::spawn(async move { manager.run_passivation_pass(&factory).await })
         };
 
@@ -606,7 +675,10 @@ mod idle {
         let manager = Arc::new(manager);
         let factory = Arc::new(HeldStops::new());
         let pass = {
-            let (manager, factory) = (Arc::clone(&manager), Arc::clone(&factory) as Arc<dyn ActorFactory>);
+            let (manager, factory) = (
+                Arc::clone(&manager),
+                Arc::clone(&factory) as Arc<dyn ActorFactory>,
+            );
             tokio::spawn(async move { manager.run_passivation_pass(&factory).await })
         };
         factory.started.acquire().await.unwrap().forget();
@@ -651,9 +723,15 @@ mod idle {
         let facet = Arc::new(tokio::sync::RwLock::new(Box::new(TimedLifecycleFacet {
             strategy: ActivationStrategy::ActivationStrategyLazy,
             idle_timeout: TIMEOUT,
-        }) as Box<dyn crate::VirtualActorLifecycleFacet>));
+        })
+            as Box<dyn crate::VirtualActorLifecycleFacet>));
         manager
-            .register(&ctx, actor_id.clone(), facet, test_spec("gen_server", "namespace", TEST_TENANT))
+            .register(
+                &ctx,
+                actor_id.clone(),
+                facet,
+                test_spec("gen_server", "namespace", TEST_TENANT),
+            )
             .await
             .unwrap();
         manager.mark_activated(&ctx, &actor_id).await.unwrap();
@@ -671,9 +749,15 @@ mod idle {
         let facet = Arc::new(tokio::sync::RwLock::new(Box::new(TimedLifecycleFacet {
             strategy: ActivationStrategy::ActivationStrategyLazy,
             idle_timeout: TIMEOUT,
-        }) as Box<dyn crate::VirtualActorLifecycleFacet>));
+        })
+            as Box<dyn crate::VirtualActorLifecycleFacet>));
         manager
-            .register(&ctx, actor_id, facet, test_spec("gen_server", "namespace", TEST_TENANT))
+            .register(
+                &ctx,
+                actor_id,
+                facet,
+                test_spec("gen_server", "namespace", TEST_TENANT),
+            )
             .await
             .unwrap();
 

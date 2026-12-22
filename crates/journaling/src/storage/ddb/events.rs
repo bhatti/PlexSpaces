@@ -70,12 +70,19 @@ fn event_of(item: &Item) -> JournalResult<ActorEvent> {
 
 impl DynamoDBJournalStorage {
     fn events_from(&self, key: &ActorKey<'_>, from_sequence: u64) -> QueryFluentBuilder {
-        self.sequence_range(&self.tables.events, key, EVENT_PREFIX, from_sequence, u64::MAX)
+        self.sequence_range(
+            &self.tables.events,
+            key,
+            EVENT_PREFIX,
+            from_sequence,
+            u64::MAX,
+        )
     }
 
     /// Sequence of the newest event row, 0 when there is none.
     pub(super) async fn last_event_sequence_of(&self, key: &ActorKey<'_>) -> JournalResult<u64> {
-        self.last_sequence::<ActorEvent>(&self.tables.events, key).await
+        self.last_sequence::<ActorEvent>(&self.tables.events, key)
+            .await
     }
 
     /// Delete events with sequence <= `sequence`; returns the number deleted.
@@ -87,11 +94,16 @@ impl DynamoDBJournalStorage {
         let query = self
             .sequence_range(&self.tables.events, key, EVENT_PREFIX, 0, sequence)
             .projection_expression("sk");
-        self.delete_matching(&self.tables.events, &key.pk, query).await
+        self.delete_matching(&self.tables.events, &key.pk, query)
+            .await
     }
 
     /// Store one event and return its sequence.
-    pub(super) async fn put_event(&self, scope: Scope<'_>, event: &ActorEvent) -> JournalResult<u64> {
+    pub(super) async fn put_event(
+        &self,
+        scope: Scope<'_>,
+        event: &ActorEvent,
+    ) -> JournalResult<u64> {
         let sequences = self
             .append_rows(&self.tables.events, scope, std::slice::from_ref(event))
             .await?;
@@ -134,7 +146,10 @@ impl DynamoDBJournalStorage {
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)> {
         let window = PageWindow::from_request(page_request)?;
         let query = self.events_from(key, from_sequence);
-        let events = match self.key_after_skipping(&query, key, window.skip as usize).await? {
+        let events = match self
+            .key_after_skipping(&query, key, window.skip as usize)
+            .await?
+        {
             Skipped::Exhausted => Vec::new(),
             Skipped::Nothing => decode_page(query, &window, None).await?,
             Skipped::After(key) => decode_page(query, &window, Some(key)).await?,

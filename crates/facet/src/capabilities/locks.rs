@@ -16,38 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Distributed Lock Capability Facet
+//! Distributed lock facet: an actor sends a lock message and the facet answers it without
+//! calling the actor, so Rust and WASM actors use locks the same way.
 //!
-//! ## Purpose
-//! Provides distributed lock coordination capabilities to actors as a runtime-attachable facet.
-//! This follows the same pattern as KeyValueFacet - actors send messages with specific message types,
-//! and the facet intercepts and handles them using the real LockManager backend.
+//! The facet short-circuits these message types onto a [`LockManager`] (memory, SQL, Redis or
+//! DynamoDB backend): `acquire_lock` (with lease), `release_lock` (needs the version from
+//! acquire), `renew_lock` (heartbeat), `try_acquire_lock` (non-blocking) and `get_lock`.
 //!
-//! ## Design Pattern
-//! - **Message Interception**: Facet intercepts messages with types like `"acquire_lock"`, `"release_lock"`, etc.
-//! - **Short-Circuit Handling**: Facet handles the operation and returns result without calling the actor
-//! - **Works for Rust and WASM**: Both Rust and WASM actors send messages, facet handles them uniformly
-//! - **Uses Real Backend**: Wraps any `LockManager` (memory, SQL, Redis, DynamoDB)
-//!
-//! ## Message Types
-//! - `"acquire_lock"`: Acquire a lock with lease duration
-//! - `"release_lock"`: Release a lock (requires version)
-//! - `"renew_lock"`: Renew a lock lease (heartbeat)
-//! - `"try_acquire_lock"`: Non-blocking lock attempt
-//! - `"get_lock"`: Get current lock state
-//!
-//! ## Usage Example
 //! ```rust,ignore
-//! // Attach LockFacet to actor
-//! let lock_facet = LockFacet::new(lock_manager, json!({}), 50);
-//! actor.attach_facet(Box::new(lock_facet)).await?;
-//!
-//! // Actor sends message to acquire lock
-//! let msg = Message::json(&json!({
-//!     "lock_key": "resource-1",
-//!     "holder_id": "actor-1",
-//!     "lease_duration_secs": 30
-//! }))?.with_message_type("acquire_lock");
+//! let msg = Message::json(&json!({"lock_key": "resource-1", "holder_id": "actor-1",
+//!     "lease_duration_secs": 30}))?.with_message_type("acquire_lock");
 //! actor_ref.tell(&ctx, msg).await?;
 //! ```
 
@@ -804,7 +782,10 @@ mod tests {
     #[tokio::test]
     async fn attach_without_scope_is_rejected() {
         let mut facet = LockFacet::new(Arc::new(MemoryLockManager::new()), Value::Null, 50);
-        let err = facet.on_attach("a", serde_json::json!({})).await.unwrap_err();
+        let err = facet
+            .on_attach("a", serde_json::json!({}))
+            .await
+            .unwrap_err();
         assert!(matches!(err, FacetError::InvalidConfig(_)), "{err}");
         let unattached = acquire_as(&facet, "a").await;
         assert!(
@@ -832,7 +813,10 @@ mod tests {
                 panic!("expected short circuit");
             };
             let reply: Value = serde_json::from_slice(&data).unwrap();
-            assert_eq!(reply["holder_id"], holder, "same key, different tenant, no contention");
+            assert_eq!(
+                reply["holder_id"], holder,
+                "same key, different tenant, no contention"
+            );
         }
     }
 }

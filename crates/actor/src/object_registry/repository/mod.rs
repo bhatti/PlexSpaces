@@ -16,13 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # Object Registry Repository
+//! Storage layer of the object registry. Indexed columns serve queries and the full registration
+//! is kept as a protobuf blob. `ObjectRegistryImpl` talks to the
+//! `ObjectRegistryRepository` trait only; each backend must give the same results (the shared
+//! conformance tests check this).
 //!
-//! ## Purpose
-//! Storage abstraction for object registrations, with indexed columns for fast queries
-//! while the full registration is preserved as a protobuf blob.
-//!
-//! ## Architecture Context
 //! ```text
 //! ObjectRegistryImpl  ->  ObjectRegistryRepository (trait)
 //!                              |-- SQLite / PostgreSQL   (feature `sql-backend`)
@@ -30,14 +28,14 @@
 //! ```
 //! Every operation is scoped by the tenant and namespace of the caller's `RequestContext`.
 
-#[cfg(feature = "ddb-backend")]
-pub mod ddb;
-#[cfg(feature = "sql-backend")]
-pub mod sql;
-#[cfg(any(feature = "sql-backend", feature = "ddb-backend"))]
-mod scope;
 #[cfg(test)]
 mod conformance;
+#[cfg(feature = "ddb-backend")]
+pub mod ddb;
+#[cfg(any(feature = "sql-backend", feature = "ddb-backend"))]
+mod scope;
+#[cfg(feature = "sql-backend")]
+pub mod sql;
 mod store;
 mod types;
 
@@ -46,10 +44,10 @@ pub use ddb::DynamoDBObjectRegistryRepository;
 #[cfg(feature = "sql-backend")]
 pub use sql::{PostgresObjectRegistryRepository, SqliteObjectRegistryRepository};
 pub use store::ObjectRegistryRepository;
-pub use types::{
-    max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, RepositoryError, RepositoryResult,
-};
 #[cfg(any(feature = "sql-backend", feature = "ddb-backend"))]
 pub(crate) use types::grpc_address_key;
 #[cfg(any(feature = "sql-backend", feature = "ddb-backend"))]
 use types::{fill_keyset_page, keyset_cursor, KeysetBatch};
+pub use types::{
+    max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, RepositoryError, RepositoryResult,
+};

@@ -35,8 +35,8 @@
 //! columns of every key and index are `(tenant_id, namespace, actor_id)`.
 
 use super::support::{
-    collect_stats, db_err, encode_err, retrying, AppendError, ReminderDialect, SqlReminders, StatsDialect,
-    ACTOR_TABLES,
+    collect_stats, db_err, encode_err, retrying, AppendError, ReminderDialect, SqlReminders,
+    StatsDialect, ACTOR_TABLES,
 };
 use crate::storage::support::{
     actor_history, entry_type_name, proto_timestamp_to_unix_ms, sequence_bounds,
@@ -47,7 +47,10 @@ use crate::{ActorEvent, ActorHistory, Checkpoint, JournalEntry, JournalStats};
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
-use plexspaces_service_traits::{JournalError, JournalResult, CheckpointStore, EventStore, JournalEntryStore, ReminderStore, ScopedPurge};
+use plexspaces_service_traits::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalError, JournalResult, ReminderStore,
+    ScopedPurge,
+};
 use prost::Message;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Executor, Pool, Row, Sqlite};
@@ -60,7 +63,10 @@ const STATS_DIALECT: StatsDialect = StatsDialect {
     params: ["?", "?", "?"],
 };
 
-const REMINDER_DIALECT: ReminderDialect = ReminderDialect { placeholder: '?', active: "1" };
+const REMINDER_DIALECT: ReminderDialect = ReminderDialect {
+    placeholder: '?',
+    active: "1",
+};
 
 const EVENT_COLUMNS: &str =
     "id, actor_id, sequence, event_type, event_data, timestamp, caused_by, metadata";
@@ -77,28 +83,18 @@ const INSERT_EVENT_SQL: &str = "INSERT INTO actor_events \
     SELECT ?1, ?2, ?3, ?4, CASE WHEN ?5 > 0 THEN ?5 ELSE COALESCE(MAX(sequence), 0) + 1 END, ?6, ?7, ?8, ?9, ?10 \
     FROM actor_events WHERE tenant_id = ?1 AND namespace = ?2 AND actor_id = ?4 RETURNING sequence";
 
-/// SQLite-based journal storage.
+/// SQLite journal storage for single-node, edge and test use.
 ///
-/// ## Purpose
-/// Persistent journal storage using SQLite, ideal for:
-/// - Single-node deployments
-/// - Edge computing
-/// - Unit/integration tests
-/// - Development environments
-///
-/// The store applies the unified SQLite migrations (`db/migrations/sqlite`) when it
-/// connects, so it works on an empty file.
+/// Applies the unified SQLite migrations (`db/migrations/sqlite`) when it connects, so it
+/// works on an empty file.
 ///
 /// ## Example
 /// ```rust,no_run
 /// use plexspaces_journaling::{JournalStorage, sql::SqliteJournalStorage};
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// // Persistent database
 /// let storage = SqliteJournalStorage::new("/tmp/journal.db").await?;
-///
-/// // In-memory database (for testing) - RECOMMENDED for tests
-/// let storage = SqliteJournalStorage::new(":memory:").await?;
+/// let in_memory = SqliteJournalStorage::new(":memory:").await?; // for tests
 /// # Ok(())
 /// # }
 /// ```
@@ -153,23 +149,8 @@ fn row_to_event(row: &SqliteRow) -> JournalResult<ActorEvent> {
 }
 
 impl SqliteJournalStorage {
-    /// Create a new SQLite journal storage, creating the file and schema when missing.
-    ///
-    /// ## Arguments
-    /// - `path`: Database file path, a `sqlite:` URL, or ":memory:" for an in-memory database
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_journaling::sql::SqliteJournalStorage;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// // Persistent database
-    /// let storage = SqliteJournalStorage::new("/tmp/journal.db").await?;
-    ///
-    /// // In-memory database (RECOMMENDED for tests)
-    /// let storage = SqliteJournalStorage::new(":memory:").await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Opens `path` (file path, `sqlite:` URL or `:memory:`), creating the file and schema
+    /// when missing.
     pub async fn new(path: &str) -> JournalResult<Self> {
         let pool = plexspaces_db::open_sqlite_pool(connect_options(path)?)
             .await
@@ -178,7 +159,10 @@ impl SqliteJournalStorage {
                 db_err(e)
             })?;
         tracing::info!(db_path = %path, "Journal storage connected");
-        Ok(Self { reminders: SqlReminders::new(pool.clone(), REMINDER_DIALECT), pool })
+        Ok(Self {
+            reminders: SqlReminders::new(pool.clone(), REMINDER_DIALECT),
+            pool,
+        })
     }
 
     /// Insert `entry`, returning the stored sequence.
@@ -264,7 +248,11 @@ impl SqliteJournalStorage {
         Ok(sequences)
     }
 
-    async fn history_bounds(&self, scope: Scope<'_>, actor_id: &str) -> JournalResult<HistoryBounds> {
+    async fn history_bounds(
+        &self,
+        scope: Scope<'_>,
+        actor_id: &str,
+    ) -> JournalResult<HistoryBounds> {
         let row = sqlx::query(
             "SELECT MAX(sequence) as max_seq, MIN(timestamp) as min_ts, MAX(timestamp) as max_ts \
              FROM actor_events WHERE tenant_id = ? AND namespace = ? AND actor_id = ?",
@@ -281,7 +269,6 @@ impl SqliteJournalStorage {
             row.try_get("max_ts").map_err(db_err)?,
         ))
     }
-
 }
 
 #[async_trait]
@@ -403,7 +390,9 @@ impl CheckpointStore for SqliteJournalStorage {
             state_data: row.try_get("state_data").map_err(db_err)?,
             compression: row.try_get("compression").map_err(db_err)?,
             metadata: parse_metadata(row.try_get("metadata").map_err(db_err)?)?,
-            state_schema_version: row.try_get::<i32, _>("state_schema_version").map_err(db_err)? as u32,
+            state_schema_version: row
+                .try_get::<i32, _>("state_schema_version")
+                .map_err(db_err)? as u32,
         })
     }
 
@@ -501,7 +490,11 @@ impl ScopedPurge for SqliteJournalStorage {
 
 #[async_trait]
 impl EventStore for SqliteJournalStorage {
-    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+    async fn last_event_sequence(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         let last: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence), 0) FROM actor_events \
@@ -601,7 +594,10 @@ impl EventStore for SqliteJournalStorage {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        let events = rows.iter().map(row_to_event).collect::<JournalResult<Vec<_>>>()?;
+        let events = rows
+            .iter()
+            .map(row_to_event)
+            .collect::<JournalResult<Vec<_>>>()?;
         Ok(window.finish(events))
     }
 
@@ -645,7 +641,9 @@ impl ReminderStore for SqliteJournalStorage {
         actor_id: &str,
         reminder_name: &str,
     ) -> JournalResult<()> {
-        self.reminders.unregister(ctx, actor_id, reminder_name).await
+        self.reminders
+            .unregister(ctx, actor_id, reminder_name)
+            .await
     }
 
     async fn unregister_reminder_if_matches(
@@ -685,7 +683,13 @@ impl ReminderStore for SqliteJournalStorage {
         new_next_fire_ms: u64,
     ) -> JournalResult<bool> {
         self.reminders
-            .claim(ctx, actor_id, reminder_name, expected_next_fire_ms, new_next_fire_ms)
+            .claim(
+                ctx,
+                actor_id,
+                reminder_name,
+                expected_next_fire_ms,
+                new_next_fire_ms,
+            )
             .await
     }
 

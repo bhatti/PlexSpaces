@@ -74,10 +74,10 @@ pub use dedup::idempotency_store_key;
 pub use error::MailboxError;
 pub use idempotency_config::create_idempotency_store;
 pub use in_memory_idempotency_store::InMemoryIdempotencyStore;
-pub use sender::Mailbox;
 pub use message::{get_ttl, is_exit, is_expired, new_message, try_parse_exit};
 pub use ordering::{priority_from_int, priority_to_int};
 pub use receiver::MailboxReceiver;
+pub use sender::Mailbox;
 #[cfg(feature = "mailbox-sqlite")]
 pub use sqlite_idempotency_store::SqliteIdempotencyStore;
 pub use stats::MailboxObservabilityStats;

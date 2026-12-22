@@ -16,39 +16,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ProcessGroupService - Erlang pg/pg2-Inspired Distributed Pub/Sub
+//! Distributed process groups with Erlang pg/pg2 semantics: named groups, an actor may join a group
+//! several times (`join_count`), actors subscribe to topics within a group, and queries are fast and
+//! local or cluster-wide.
 //!
-//! ## Design Principle
-//!
-//! This module provides two implementations:
-//! 1. **ProcessGroupServiceImpl** - Core trait implementation for ActorContext access
-//! 2. **ProcessGroupServiceGrpc** - gRPC service implementation for remote access
-//!
-//! ### Industry Standard (Erlang pg/pg2)
-//!
-//! Process groups follow Erlang pg/pg2 semantics:
-//! - **Named Groups**: Actors join named groups for coordination
-//! - **Multiple Joins**: Actor can join same group multiple times (join_count tracked)
-//! - **Local vs Global**: Fast local queries, distributed global queries
-//! - **Topic Filtering**: Actors subscribe to topics within groups
-//!
-//! ### State Management
-//!
-//! Uses ObjectRegistry with OBJECT_TYPE_PROCESS_GROUP:
-//! - Each node maintains local membership view
-//! - ObjectRegistry provides distributed coordination
-//! - Local operations are fast (no network)
-//! - Global operations use ObjectRegistry discovery
-//!
-//! ### Key Format in ObjectRegistry
-//!
-//! - Group metadata: `{tenant}:{namespace}:pg:{group_name}`
-//! - Membership: `{tenant}:{namespace}:pg:{group_name}:member:{actor_id}@{node_id}`
-//!
-//! ### Authentication & Multi-Tenancy
-//!
-//! For gRPC requests, tenant_id is extracted from auth token (x-tenant-id header)
-//! using `request_context_from_grpc_request` - consistent with ActorService pattern.
+//! State lives in the `ObjectRegistry` as `OBJECT_TYPE_PROCESS_GROUP`, with a per-node cache of local
+//! memberships. Keys: group `{tenant}:{namespace}:pg:{group_name}`, membership
+//! `{tenant}:{namespace}:pg:{group_name}:member:{actor_id}@{node_id}`. gRPC requests take the tenant
+//! from the verified request context, like `ActorService`.
 //!
 //! ## Layout
 //! - `state`: [`ProcessGroupServiceImpl`], the local membership cache and registry key formats.
@@ -67,7 +42,5 @@ mod tests;
 
 pub use grpc::ProcessGroupServiceGrpc;
 /// Re-export the server type for convenience
-pub use plexspaces_proto::processgroups::v1::process_group_service_server::{
-    ProcessGroupServiceServer as ProcessGroupServiceGrpcServer,
-};
+pub use plexspaces_proto::processgroups::v1::process_group_service_server::ProcessGroupServiceServer as ProcessGroupServiceGrpcServer;
 pub use state::ProcessGroupServiceImpl;

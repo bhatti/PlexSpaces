@@ -33,29 +33,27 @@ use plexspaces_proto::actor::v1::ShardGroup;
 
 /// Credentials a caller presents to authenticate a request. They must never reach actor code,
 /// which can log, store or echo what it receives.
-pub(super) const CREDENTIAL_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
+pub(super) const CREDENTIAL_HEADERS: [&str; 4] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+];
 
 /// True for a request header an actor message must not carry: a credential, an identity header
 /// the gateway stamps from verified claims, or the node-call-kind marker.
 pub(super) fn is_withheld_from_actors(name: &str) -> bool {
     let matches = |withheld: &&str| name.eq_ignore_ascii_case(withheld);
     CREDENTIAL_HEADERS.iter().any(matches)
-        || plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS.iter().any(matches)
+        || plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS
+            .iter()
+            .any(matches)
         || name.eq_ignore_ascii_case(plexspaces_actor::NODE_CALL_KIND_HEADER)
 }
 
-/// ActorService implementation - gRPC gateway for actor messaging
-///
-/// ## Responsibilities
-/// - Route messages to local or remote actors based on canonical actor IDs
-/// - Lookup actors/nodes in ObjectRegistry
-/// - Deliver messages to local actors via ActorRef
-/// - Forward messages to remote nodes via gRPC
-/// - Emit metrics for all operations
+/// gRPC gateway for actor messaging: routes by canonical actor id to the local registry or a remote node.
 pub struct ActorServiceImpl {
-    /// ServiceLocator for service access and gRPC client caching
-    /// Stored as ServiceLocatorImpl (concrete type) to access ActorFactory inherent methods
-    /// ServiceLocatorImpl is the only production implementation, so this is safe and production-grade
+    /// Concrete `ServiceLocatorImpl` (the only production impl): spawning needs the factory's inherent methods.
     pub(super) service_locator: Arc<ServiceLocatorImpl>,
 
     /// Local node ID (for routing decisions)
@@ -76,20 +74,9 @@ pub struct ActorServiceImpl {
 }
 
 impl ActorServiceImpl {
-    /// Create new ActorService
-    ///
-    /// # Arguments
-    /// * `service_locator` - ServiceLocatorImpl for service access and gRPC client caching
-    /// * `local_node_id` - ID of this node
-    ///
-    /// # Note
-    /// Services (ActorRegistry with PendingAsks) should already be registered in ServiceLocator
-    /// before creating ActorServiceImpl. They will be retrieved synchronously if runtime is available,
-    /// otherwise on first async access.
-    ///
-    /// # Design
-    /// Uses `ServiceLocatorImpl` directly (not trait) to access ActorFactory inherent methods.
-    /// This is production-grade because ServiceLocatorImpl is the only production implementation.
+    /// Creates the service. `ActorRegistry` (with `PendingAsks`) should already be registered in
+    /// `service_locator`; otherwise it is fetched on first async access, which avoids starting a
+    /// runtime inside a runtime. Takes the concrete locator because spawning needs its inherent methods.
     pub fn new(service_locator: Arc<ServiceLocatorImpl>, local_node_id: String) -> Self {
         // Services will be retrieved from ServiceLocator on first use
         // This avoids "Cannot start a runtime from within a runtime" errors
@@ -297,14 +284,7 @@ impl ActorServiceImpl {
         }
     }
 
-    /// Check if service should accept requests (not shutting down)
-    ///
-    /// ## Purpose
-    /// Verifies that the node is not shutting down before processing requests.
-    /// This ensures graceful shutdown: stop accepting new requests but complete in-progress ones.
-    ///
-    /// ## Returns
-    /// `Ok(())` if service is accepting requests, `Err(Status::unavailable)` if shutting down
+    /// `UNAVAILABLE` while the node shuts down: in-flight requests finish, new ones are refused.
     pub(super) async fn check_accepting_requests(&self) -> Result<(), Status> {
         if self.service_locator.is_shutdown_requested() {
             return Err(Status::unavailable(
@@ -334,18 +314,27 @@ mod request_value_tests {
     fn a_request_duration_that_is_negative_or_malformed_falls_back_and_a_long_one_is_clamped() {
         let parse = ActorServiceImpl::duration_from_proto;
         assert_eq!(parse(None), None);
-        assert_eq!(parse(secs(2, 500_000_000)), Some(Duration::new(2, 500_000_000)));
-        // `-1 s + 1e9 ns` used to wrap to `u64::MAX` seconds and panic on the addition.
+        assert_eq!(
+            parse(secs(2, 500_000_000)),
+            Some(Duration::new(2, 500_000_000))
+        );
+        // A negative second with a large nanosecond part must not wrap to u64::MAX seconds.
         assert_eq!(parse(secs(-1, 1_000_000_000)), None);
         assert_eq!(parse(secs(-1, 0)), None);
         assert_eq!(parse(secs(1, -1)), None);
         assert_eq!(parse(secs(1, 1_000_000_000)), None);
-        assert_eq!(parse(secs(i64::MAX, 0)), Some(ActorServiceImpl::MAX_ASK_TIMEOUT));
+        assert_eq!(
+            parse(secs(i64::MAX, 0)),
+            Some(ActorServiceImpl::MAX_ASK_TIMEOUT)
+        );
     }
 
     #[test]
     fn anonymous_actor_names_are_unique_ulids() {
-        let (a, b) = (ActorServiceImpl::anonymous_actor_name(), ActorServiceImpl::anonymous_actor_name());
+        let (a, b) = (
+            ActorServiceImpl::anonymous_actor_name(),
+            ActorServiceImpl::anonymous_actor_name(),
+        );
         assert_ne!(a, b);
         let ulid = a.strip_prefix("actor-").expect("prefix");
         assert!(ulid.parse::<ulid::Ulid>().is_ok(), "{a}");

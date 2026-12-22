@@ -32,7 +32,7 @@ pub async fn check_within_timeout(
     }
 }
 
-/// Ping check (always passes).
+/// Always passes; not critical. Useful as a placeholder or to test the wiring.
 pub struct PingChecker;
 
 #[async_trait::async_trait]
@@ -50,13 +50,13 @@ impl HealthChecker for PingChecker {
     }
 }
 
-/// Shutdown check (fails if shutdown in progress).
+/// Fails once the watched shutdown flag turns true; critical, so readiness drops during shutdown.
 pub struct ShutdownChecker {
     shutdown_tx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl ShutdownChecker {
-    /// Creates a new ShutdownChecker from a watch channel receiver.
+    /// Watches `shutdown_rx`; `true` means shutdown has begun.
     pub fn new(shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
         Self {
             shutdown_tx: shutdown_rx,
@@ -150,7 +150,10 @@ mod tests {
 
         let result = check_within_timeout(&HungChecker, &ctx).await;
 
-        assert!(matches!(result, Err(HealthCheckError::Timeout(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(HealthCheckError::Timeout(_))),
+            "{result:?}"
+        );
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
     }
 
@@ -161,7 +164,10 @@ mod tests {
 
         let (tx, rx) = tokio::sync::watch::channel(true);
         let failing = check_within_timeout(&ShutdownChecker::new(rx), &ctx).await;
-        assert!(matches!(failing, Err(HealthCheckError::CheckFailed(_))), "{failing:?}");
+        assert!(
+            matches!(failing, Err(HealthCheckError::CheckFailed(_))),
+            "{failing:?}"
+        );
         drop(tx);
 
         let unlimited = HealthCheckContext { timeout: None };

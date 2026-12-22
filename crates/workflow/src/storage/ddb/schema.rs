@@ -45,7 +45,10 @@ impl DynamoDBWorkflowStorage {
     /// ([`require_scope`]) refuses an empty tenant or namespace and one with the key
     /// delimiter, which is what keeps `{tenant}#{namespace}#` identifying exactly one scope;
     /// every key is built through it. The same rule applies to the SQL backend.
-    pub(super) fn composite_key(ctx: &RequestContext, entity_id: &str) -> Result<String, WorkflowError> {
+    pub(super) fn composite_key(
+        ctx: &RequestContext,
+        entity_id: &str,
+    ) -> Result<String, WorkflowError> {
         let (tenant_id, namespace) = require_scope(ctx)?;
         Ok(format!("{tenant_id}#{namespace}#{entity_id}"))
     }
@@ -57,7 +60,10 @@ impl DynamoDBWorkflowStorage {
     }
 
     /// Partition key of a definition: all its versions live in this partition.
-    pub(super) fn definition_partition(ctx: &RequestContext, id: &str) -> Result<String, WorkflowError> {
+    pub(super) fn definition_partition(
+        ctx: &RequestContext,
+        id: &str,
+    ) -> Result<String, WorkflowError> {
         require_scope(ctx)?;
         Self::composite_key(ctx, require_definition_part("id", id)?)
     }
@@ -129,7 +135,6 @@ impl DynamoDBWorkflowStorage {
         )
     }
 
-
     /// Creates `table_name` (keys `pk`/`sk`, on-demand billing) with the given global
     /// secondary indexes if it does not exist yet. An existing table is left as it is, but
     /// must have the indexes with the expected keys and projection, and it is waited for while
@@ -167,7 +172,10 @@ impl DynamoDBWorkflowStorage {
                 if e.as_service_error()
                     .is_some_and(|s| s.is_resource_in_use_exception()) => {}
             Err(e) => {
-                return Err(super::super::transient::sdk_error("Failed to create DynamoDB table", &e));
+                return Err(super::super::transient::sdk_error(
+                    "Failed to create DynamoDB table",
+                    &e,
+                ));
             }
         }
         Self::wait_for_table_active(client, table_name).await
@@ -243,7 +251,11 @@ impl DynamoDBWorkflowStorage {
                 .map(|p| p.non_key_attributes().iter().map(String::as_str).collect())
                 .unwrap_or_default();
             included.sort_unstable();
-            if keys != [(spec.partition_key, &KeyType::Hash), (spec.sort_key, &KeyType::Range)]
+            if keys
+                != [
+                    (spec.partition_key, &KeyType::Hash),
+                    (spec.sort_key, &KeyType::Range),
+                ]
                 || projection != Some(&spec.projection)
                 || included != spec.included
             {
@@ -388,11 +400,7 @@ impl DynamoDBWorkflowStorage {
             .await
             .map(|_| ())
             .map_err(|e| {
-                WorkflowError::Storage(format!(
-                    "Table {} did not become active: {}",
-                    table_name, e
-                ))
+                WorkflowError::Storage(format!("Table {} did not become active: {}", table_name, e))
             })
     }
-
 }

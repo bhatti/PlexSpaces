@@ -16,15 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Registry of available facet implementations
-//!
-//! ## Purpose
-//! [`FacetRegistry`] maps a facet type name to a [`FacetFactory`] so facets can be created
-//! from declarative configuration (application specs, WASM actor config, ...).
-//!
-//! ## Architecture Context
-//! Factories that need node services (service locator, key-value stores) live in the actor
-//! crate, which can see both this crate and the services; the registry itself stays
+//! [`FacetRegistry`] maps a facet type name to a [`FacetFactory`], so facets can be created from
+//! declarative config (app specs, WASM actor config). Factories that need node services live in
+//! the actor crate, which sees both this crate and the services; the registry stays
 //! dependency-free.
 
 use async_trait::async_trait;
@@ -79,14 +73,17 @@ impl FacetRegistry {
         facet_type: &str,
         config: Value,
     ) -> Result<Box<dyn Facet>, FacetError> {
-        let factory = self.factories.get(facet_type).ok_or_else(|| {
-            match BuiltInFacetType::from_str_name(&facet_type.to_uppercase()) {
-                Some(roadmap) if ROADMAP_FACETS.contains(&roadmap) => {
-                    FacetError::NotImplemented(facet_type.to_string())
-                }
-                _ => FacetError::NotFound(facet_type.to_string()),
-            }
-        })?;
+        let factory =
+            self.factories
+                .get(facet_type)
+                .ok_or_else(|| {
+                    match BuiltInFacetType::from_str_name(&facet_type.to_uppercase()) {
+                        Some(roadmap) if ROADMAP_FACETS.contains(&roadmap) => {
+                            FacetError::NotImplemented(facet_type.to_string())
+                        }
+                        _ => FacetError::NotFound(facet_type.to_string()),
+                    }
+                })?;
 
         factory.create(config).await
     }
@@ -127,10 +124,21 @@ mod tests {
     async fn a_roadmap_facet_without_a_factory_is_not_implemented_and_a_typo_is_not_found() {
         let registry = FacetRegistry::new();
         for name in ["mobility"] {
-            let error = registry.create_facet(name, Value::Null).await.err().unwrap();
-            assert!(matches!(&error, FacetError::NotImplemented(n) if n == name), "{error:?}");
+            let error = registry
+                .create_facet(name, Value::Null)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&error, FacetError::NotImplemented(n) if n == name),
+                "{error:?}"
+            );
         }
-        let error = registry.create_facet("mobilty", Value::Null).await.err().unwrap();
+        let error = registry
+            .create_facet("mobilty", Value::Null)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(error, FacetError::NotFound(_)), "{error:?}");
     }
 

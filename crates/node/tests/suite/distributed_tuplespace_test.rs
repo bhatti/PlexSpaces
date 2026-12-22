@@ -22,7 +22,7 @@ use plexspaces_common::NO_AUTH_TENANT_ID;
 use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 
-use plexspaces_actor::{ServiceLocator};
+use plexspaces_actor::ServiceLocator;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::{tuplespace::v1::*, TupleSpaceServiceClient};
 use plexspaces_tuplespace::{Tuple as InternalTuple, TupleField as InternalTupleField};
@@ -43,7 +43,11 @@ async fn create_test_node(node_id: &str, port: u16) -> (TestDb, Arc<Node>) {
 async fn wait_for_grpc(addr: &str) -> TupleSpaceServiceClient<tonic::transport::Channel> {
     let host_port = addr.trim_start_matches("http://");
     assert!(
-        plexspaces_test_utils::net::wait_until_listening(host_port, super::test_helpers::HANG_GUARD).await,
+        plexspaces_test_utils::net::wait_until_listening(
+            host_port,
+            super::test_helpers::HANG_GUARD
+        )
+        .await,
         "gRPC server at {addr} never listened"
     );
     TupleSpaceServiceClient::connect(addr.to_string())
@@ -116,11 +120,12 @@ async fn test_distributed_tuplespace_write_read_across_nodes() {
 
     // Write to node1 locally, read back via gRPC
     {
-        let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node1.service_locator()
-        .get_tuplespace_factory()
-        .await
-        .expect("TupleSpaceProvider")
-        .space(NO_AUTH_TENANT_ID, "");
+        let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node1
+            .service_locator()
+            .get_tuplespace_factory()
+            .await
+            .expect("TupleSpaceProvider")
+            .space(NO_AUTH_TENANT_ID, "");
         let _: Result<(), _> = ts
             .write(InternalTuple::new(vec![
                 InternalTupleField::String("test".to_string()),
@@ -162,11 +167,12 @@ async fn test_distributed_tuplespace_write_read_across_nodes() {
             .expect("write");
         assert_eq!(resp.into_inner().tuple_ids.len(), 1);
 
-        let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node2.service_locator()
-        .get_tuplespace_factory()
-        .await
-        .expect("TupleSpaceProvider")
-        .space(NO_AUTH_TENANT_ID, "");
+        let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node2
+            .service_locator()
+            .get_tuplespace_factory()
+            .await
+            .expect("TupleSpaceProvider")
+            .space(NO_AUTH_TENANT_ID, "");
         let pat = plexspaces_tuplespace::Pattern::new(vec![
             plexspaces_tuplespace::PatternField::Wildcard,
             plexspaces_tuplespace::PatternField::Wildcard,
@@ -216,7 +222,8 @@ async fn test_distributed_tuplespace_count_and_exists() {
 
     let mut client = wait_for_grpc("http://127.0.0.1:8002").await;
 
-    let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node1.service_locator()
+    let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node1
+        .service_locator()
         .get_tuplespace_factory()
         .await
         .expect("TupleSpaceProvider")
@@ -297,7 +304,8 @@ async fn test_distributed_tuplespace_pattern_matching() {
 
     let mut client = wait_for_grpc("http://127.0.0.1:9005").await;
 
-    let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+    let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node
+        .service_locator()
         .get_tuplespace_factory()
         .await
         .expect("TupleSpaceProvider")

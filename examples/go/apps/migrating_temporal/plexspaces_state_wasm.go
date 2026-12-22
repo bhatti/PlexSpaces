@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots OrderFulfillment after each message.
+// MarshalStateWASM snapshots OrderFulfillment for a checkpoint.
 func (a *OrderFulfillment) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"order_id":         a.OrderID,

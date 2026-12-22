@@ -6,20 +6,20 @@
 
 ## Overview
 
-This example demonstrates durable actors with journaling and deterministic replay using a bank account use case. All operations (deposits, withdrawals) are journaled before execution, ensuring exactly-once semantics and providing a complete audit trail.
+This example demonstrates durable actors with journaling and deterministic replay using a bank account use case. All operations (deposits, withdrawals) are journaled before execution, so completed `ctx.run` steps replay with their journaled result, and providing a complete audit trail.
 
 ## Architecture
 
 ### Journaling Pattern
 
 1. **Journaling**: All operations persisted before execution
-   - Ensures exactly-once semantics: no duplicate operations
+   - Replay-safe: completed `ctx.run` steps return their journaled result; a message in flight at the crash is delivered again (see [durability](../../../../docs/durability.md))
    - Provides audit trail: complete transaction history
    - Enables deterministic replay: state recovered from journal on restart
 
 2. **Checkpointing**: Periodic state snapshots for fast recovery
    - Checkpoint every N operations (configurable)
-   - Recovery from checkpoint is 90%+ faster than full replay
+   - Recovery restores the latest checkpoint and replays only the entries after it
    - Checkpoints include full account state (balance, transaction log)
 
 3. **SDK Patterns**: Uses SDK annotations and helpers to minimize boilerplate
@@ -42,7 +42,7 @@ This example demonstrates durable actors with journaling and deterministic repla
 - **Journaling**: All operations persisted before execution
 - **Checkpointing**: Periodic state snapshots for fast recovery
 - **Deterministic Replay**: State recovered from journal on restart
-- **Exactly-Once Semantics**: No duplicate operations
+- **Replay-safe steps**: completed `ctx.run` steps are not re-executed on recovery
 
 ## Quick Start
 

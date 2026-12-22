@@ -18,17 +18,17 @@ mod actor_integration_tests {
         }
     }
 
+    #[cfg(feature = "sqlite-backend")]
+    use crate::suite::test_ctx;
     use async_trait::async_trait;
     use plexspaces_actor::ActorInstance as ActorStruct;
     use plexspaces_actor::Message;
     use plexspaces_actor::{
         Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
     };
-    #[cfg(feature = "sqlite-backend")]
-    use crate::suite::test_ctx;
+    use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
-    use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
     use serde_json::Value as JsonValue;
     use std::sync::Arc;
     use tokio::sync::RwLock;
@@ -87,7 +87,12 @@ mod actor_integration_tests {
             )
             .with_self_ref(self_ref),
         );
-        ActorStruct::new(id, behavior, mailbox_pair, std::sync::Arc::unwrap_or_clone(context))
+        ActorStruct::new(
+            id,
+            behavior,
+            mailbox_pair,
+            std::sync::Arc::unwrap_or_clone(context),
+        )
     }
 
     /// Test actor: Counter with state
@@ -153,9 +158,16 @@ mod actor_integration_tests {
         };
 
         let behavior = Box::new(CounterActor::new());
-        let mailbox_pair = Mailbox::new(mailbox_config_default(), "counter-actor".to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox_pair = Mailbox::new(
+            mailbox_config_default(),
+            "counter-actor".to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let actor_id = test_actor_id("counter-actor", "default");
 
         // Create actor
@@ -201,7 +213,10 @@ mod actor_integration_tests {
         storage.flush().await.unwrap();
 
         // Verify journal entries
-        let entries = storage.replay_from(&test_ctx(), &actor_id.to_string(), 0).await.unwrap();
+        let entries = storage
+            .replay_from(&test_ctx(), &actor_id.to_string(), 0)
+            .await
+            .unwrap();
         assert!(entries.len() >= 5, "Should have at least 5 journal entries");
 
         // Stop actor
@@ -209,9 +224,16 @@ mod actor_integration_tests {
 
         // Restart actor (simulate crash recovery)
         let behavior2 = Box::new(CounterActor::new());
-        let mailbox_pair2 = Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox_pair2 = Mailbox::new(
+            mailbox_config_default(),
+            actor_id.to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let mut actor2 = actor_with_service_locator(
             actor_id.clone(),
             behavior2,
@@ -238,7 +260,10 @@ mod actor_integration_tests {
         actor2.start().await.unwrap();
 
         // Verify entries still exist
-        let entries_after = storage.replay_from(&test_ctx(), &actor_id.to_string(), 0).await.unwrap();
+        let entries_after = storage
+            .replay_from(&test_ctx(), &actor_id.to_string(), 0)
+            .await
+            .unwrap();
         assert!(
             entries_after.len() >= 5,
             "Entries should persist after restart"
@@ -269,9 +294,16 @@ mod actor_integration_tests {
         };
 
         let behavior = Box::new(CounterActor::new());
-        let mailbox_pair = Mailbox::new(mailbox_config_default(), "counter-actor-2".to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox_pair = Mailbox::new(
+            mailbox_config_default(),
+            "counter-actor-2".to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let actor_id = test_actor_id("counter-actor-2", "default");
 
         let mut actor = actor_with_service_locator(
@@ -319,7 +351,10 @@ mod actor_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         // Process 5 more messages
         for i in 11..=15 {
@@ -336,9 +371,16 @@ mod actor_integration_tests {
 
         // Restart actor
         let behavior2 = Box::new(CounterActor::new());
-        let mailbox_pair2 = Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox_pair2 = Mailbox::new(
+            mailbox_config_default(),
+            actor_id.to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let mut actor2 = actor_with_service_locator(
             actor_id.clone(),
             behavior2,
@@ -399,9 +441,16 @@ mod actor_integration_tests {
         let behavior = Box::new(CounterActorWrapper {
             counter: Arc::clone(&counter),
         });
-        let mailbox_pair = Mailbox::new(mailbox_config_default(), "counter-actor-3".to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox_pair = Mailbox::new(
+            mailbox_config_default(),
+            "counter-actor-3".to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let actor_id = test_actor_id("counter-actor-3", "default");
 
         let mut actor = actor_with_service_locator(
@@ -456,7 +505,10 @@ mod actor_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         actor.stop().await.unwrap();
 
@@ -465,9 +517,16 @@ mod actor_integration_tests {
         let behavior2 = Box::new(CounterActorWrapper {
             counter: Arc::clone(&counter2),
         });
-        let mailbox_pair2 = Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox_pair2 = Mailbox::new(
+            mailbox_config_default(),
+            actor_id.to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let mut actor2 = actor_with_service_locator(
             actor_id.clone(),
             behavior2,

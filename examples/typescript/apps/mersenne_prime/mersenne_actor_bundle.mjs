@@ -2,7 +2,7 @@
 import { log as hostLog } from "plexspaces:actor/host-logging@0.1.0";
 
 // ../../../../sdks/typescript/dist/decorators.js
-var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
+var ACTOR_METADATA = /* @__PURE__ */ Symbol.for("plexspaces.actor.metadata");
 var explicitBehavior = /* @__PURE__ */ new WeakSet();
 var appliedStatics = /* @__PURE__ */ new WeakSet();
 function cloneMetadata(source) {
@@ -3708,8 +3708,7 @@ var CoordinatorActor = class extends PlexSpacesActor {
   // Join: register as a worker without touching the work queue.
   // Each browser tab calls this once on connect.
   onJoin(payload) {
-    if (!payload?.actor_id)
-      return { error: "actor_id required" };
+    if (!payload?.actor_id) return { error: "actor_id required" };
     const cpuCores = payload.cpu_cores ?? 1;
     const now = host.nowMs();
     const existing = this.state.workers[payload.actor_id];
@@ -3727,8 +3726,7 @@ var CoordinatorActor = class extends PlexSpacesActor {
   }
   // Leave: remove from worker registry (called on disconnect)
   onLeave(payload) {
-    if (payload?.actor_id)
-      delete this.state.workers[payload.actor_id];
+    if (payload?.actor_id) delete this.state.workers[payload.actor_id];
     return { ok: true };
   }
   // Start: reset work queue and immediately dispatch to all registered workers.
@@ -3743,8 +3741,7 @@ var CoordinatorActor = class extends PlexSpacesActor {
     let dispatched = 0;
     for (const [actorId, info] of Object.entries(this.state.workers)) {
       const next = this._nextPending(info.cpu_cores);
-      if (!next)
-        break;
+      if (!next) break;
       next.status = "assigned";
       next.worker = actorId;
       next.assigned_at = host.nowMs();
@@ -3790,8 +3787,7 @@ var CoordinatorActor = class extends PlexSpacesActor {
   }
   onResult(payload) {
     const item = this.state.work[String(payload?.p)];
-    if (!item)
-      return { ok: false, error: "unknown candidate" };
+    if (!item) return { ok: false, error: "unknown candidate" };
     const now = host.nowMs();
     item.status = "done";
     item.is_prime = Boolean(payload.is_prime);
@@ -3820,8 +3816,7 @@ var CoordinatorActor = class extends PlexSpacesActor {
         next.status = "assigned";
         next.worker = actorId;
         next.assigned_at = now;
-        if (this.state.workers[actorId])
-          this.state.workers[actorId].current_p = next.p;
+        if (this.state.workers[actorId]) this.state.workers[actorId].current_p = next.p;
         try {
           host.send(actorId, "assign_work", { p: next.p, done: false });
         } catch {
@@ -3830,8 +3825,7 @@ var CoordinatorActor = class extends PlexSpacesActor {
           delete this.state.workers[actorId];
         }
       } else {
-        if (this.state.workers[actorId])
-          this.state.workers[actorId].current_p = void 0;
+        if (this.state.workers[actorId]) this.state.workers[actorId].current_p = void 0;
         try {
           host.send(actorId, "assign_work", { p: null, done: true });
         } catch {

@@ -29,10 +29,10 @@ use async_trait::async_trait;
 use plexspaces_actor::{ActorRegistry, ServiceLocator as _};
 use plexspaces_common::task_service::TaskWorkerClient;
 use plexspaces_common::RequestContext;
-use plexspaces_services::{TaskService, TaskServiceDeps};
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::tasks::v1::TaskSpec;
 use plexspaces_service_traits::ActorId;
+use plexspaces_services::{TaskService, TaskServiceDeps};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,7 +50,8 @@ impl TaskWorkerClient for RegistryTaskWorker {
         spec: &TaskSpec,
         timeout: Duration,
     ) -> Result<Vec<u8>, String> {
-        let target = ActorId::from_canonical(actor_id).map_err(|e| format!("bad worker id: {e}"))?;
+        let target =
+            ActorId::from_canonical(actor_id).map_err(|e| format!("bad worker id: {e}"))?;
         let message = Message {
             id: ulid::Ulid::new().to_string(),
             payload: spec.payload.clone(),
@@ -81,7 +82,8 @@ impl Node {
         if runtime.tasks.is_empty() {
             return Ok(());
         }
-        let config_error = |what: &str| NodeError::ConfigError(format!("runtime.tasks needs {what}"));
+        let config_error =
+            |what: &str| NodeError::ConfigError(format!("runtime.tasks needs {what}"));
         let store = self
             .service_locator
             .get_keyvalue_store()

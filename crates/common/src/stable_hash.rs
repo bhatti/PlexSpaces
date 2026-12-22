@@ -91,8 +91,9 @@ mod tests {
 
     #[test]
     fn keys_spread_over_every_shard() {
-        let used: std::collections::HashSet<u64> =
-            (0..200).map(|n| stable_bucket(&format!("01EXEC{n:04}"), 8)).collect();
+        let used: std::collections::HashSet<u64> = (0..200)
+            .map(|n| stable_bucket(&format!("01EXEC{n:04}"), 8))
+            .collect();
         assert_eq!(used.len(), 8);
     }
 

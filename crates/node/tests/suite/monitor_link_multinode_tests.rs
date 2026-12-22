@@ -4,8 +4,8 @@
 // Multi-node monitor / demonitor: `Node::monitor` / `Node::demonitor` with a peer
 // registered in `NodeRegistry` (same path production uses for remote RPC).
 
-use std::sync::Arc;
 use plexspaces_test_utils::test_db::TestDb;
+use std::sync::Arc;
 
 use plexspaces_actor::{
     ActorRegistry, ExitReason, RequestContext, RequestContextExt, ServiceLocator,
@@ -71,17 +71,29 @@ async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
     let worker_id = test_runtime_actor_id("remote-w", "demonitor-node2");
     let sup_id = test_runtime_actor_id("remote-s", "demonitor-node1");
 
-    let (sup_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), sup_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (sup_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        sup_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let sup_mailbox = Arc::new(sup_mailbox_inner);
     register_actor_for_tenant(&node1, "default", &sup_id, sup_mailbox).await;
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_for_tenant(&node2, "default", &worker_id, worker_mailbox).await;
 
@@ -125,7 +137,10 @@ async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
         .expect("remote MonitorActor RPC");
 
     assert_eq!(
-        reg2.actor_monitor().get_monitors(&helper_ctx(&worker_id), &worker_id).await.len(),
+        reg2.actor_monitor()
+            .get_monitors(&helper_ctx(&worker_id), &worker_id)
+            .await
+            .len(),
         1,
         "monitor entry should exist on the node hosting the worker"
     );
@@ -168,15 +183,27 @@ async fn test_cross_node_link_registers_on_both_actor_registries() {
     let a_id = test_runtime_actor_id("link-a", "link-node1");
     let b_id = test_runtime_actor_id("link-b", "link-node2");
 
-    let (ma_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), a_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (ma_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        a_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let ma = Arc::new(ma_inner);
-    let (mb_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), b_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mb_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        b_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mb = Arc::new(mb_inner);
     register_actor_for_tenant(&node1, "default", &a_id, ma).await;
     register_actor_for_tenant(&node2, "default", &b_id, mb).await;
@@ -291,17 +318,35 @@ async fn test_remote_monitor_down_delivered_to_supervisor_mailbox() {
     let worker_id = test_runtime_actor_id("down-worker", "down-node2");
     let supervisor_id = test_runtime_actor_id("down-supervisor", "down-node1");
 
-    let (supervisor_mailbox_inner, mut supervisor_rx) =
-        Mailbox::new(MailboxConfig::default(), supervisor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (supervisor_mailbox_inner, mut supervisor_rx) = Mailbox::new(
+        MailboxConfig::default(),
+        supervisor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let supervisor_mailbox = Arc::new(supervisor_mailbox_inner);
-    register_actor_for_tenant(&node1, "default", &supervisor_id, supervisor_mailbox.clone()).await;
+    register_actor_for_tenant(
+        &node1,
+        "default",
+        &supervisor_id,
+        supervisor_mailbox.clone(),
+    )
+    .await;
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_for_tenant(&node2, "default", &worker_id, worker_mailbox.clone()).await;
 
@@ -363,7 +408,13 @@ async fn test_remote_monitor_down_delivered_to_supervisor_mailbox() {
         .expect("establish remote monitor on node2");
 
     let reg2: Arc<ActorRegistry> = node2.service_locator().actor_registry().await.unwrap();
-    assert_eq!(reg2.actor_monitor().get_monitors(&helper_ctx(&worker_id), &worker_id).await.len(), 1);
+    assert_eq!(
+        reg2.actor_monitor()
+            .get_monitors(&helper_ctx(&worker_id), &worker_id)
+            .await
+            .len(),
+        1
+    );
 
     reg2.handle_actor_termination(&helper_ctx(&worker_id), &worker_id, ExitReason::Normal)
         .await;

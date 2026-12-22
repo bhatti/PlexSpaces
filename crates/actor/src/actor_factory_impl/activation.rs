@@ -109,9 +109,7 @@ impl ActorFactoryImpl {
         manager: &VirtualActorManager,
         actor_id: &ActorId,
     ) -> Result<(), FactoryError> {
-        let evicted = manager
-            .evict_lru_if_needed(ctx, actor_id, Some(self))
-            .await;
+        let evicted = manager.evict_lru_if_needed(ctx, actor_id, Some(self)).await;
         if !evicted.is_empty() && tracing::enabled!(tracing::Level::INFO) {
             tracing::info!(
                 actor_type = %actor_id.actor_type(),
@@ -384,7 +382,13 @@ async fn eager_virtual_actor_facet(
         // Milliseconds, so a sub-second timeout is not rounded down to zero.
         (None, Some(bound)) => format!(
             "{}ms",
-            bound.read().await.get_lifecycle_state().await.idle_timeout.as_millis()
+            bound
+                .read()
+                .await
+                .get_lifecycle_state()
+                .await
+                .idle_timeout
+                .as_millis()
         ),
         (None, None) => format_duration(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS)),
     };
@@ -392,11 +396,10 @@ async fn eager_virtual_actor_facet(
         "idle_timeout": idle_timeout,
         "activation_strategy": plexspaces_journaling::to_config_str(&ActivationStrategy::ActivationStrategyEager),
     });
-    Ok(Box::new(VirtualActorFacet::new(
-        config,
-        VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
-    )
-    .map_err(|e| FactoryError::Other(e.to_string()))?))
+    Ok(Box::new(
+        VirtualActorFacet::new(config, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY)
+            .map_err(|e| FactoryError::Other(e.to_string()))?,
+    ))
 }
 
 /// Delivers the messages queued while the actor was passivated or activating.

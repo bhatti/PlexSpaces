@@ -19,12 +19,12 @@
 //! Writes of the DynamoDB object registry: the `put` plan (registration, alias claim and
 //! release of the previous alias), its transaction, and conditional updates of existing items.
 
+use super::super::{HeartbeatFailure, RepositoryError, RepositoryResult};
 use super::item::{
-    alias_claim_item, build_item, make_alias_pk, number, parse_merged_registration,
-    string, string_attribute, Item, ALIAS_SORT_KEY, SORT_KEY,
+    alias_claim_item, build_item, make_alias_pk, number, parse_merged_registration, string,
+    string_attribute, Item, ALIAS_SORT_KEY, SORT_KEY,
 };
 use super::{storage, DynamoDBObjectRegistryRepository};
-use super::super::{HeartbeatFailure, RepositoryError, RepositoryResult};
 use aws_sdk_dynamodb::{
     error::ProvideErrorMetadata,
     operation::transact_write_items::TransactWriteItemsError,
@@ -39,7 +39,9 @@ use std::time::Duration;
 /// to the update and the heartbeat and slot guards to the condition; the heartbeat guard is
 /// `attribute_not_exists` when the observed registration had no heartbeat.
 pub(super) fn failure_expressions(stale: Option<&StaleObservation>) -> (String, String) {
-    let mut update = "SET heartbeat_failure_count = :count, health_status = :status, updated_at = :ua".to_string();
+    let mut update =
+        "SET heartbeat_failure_count = :count, health_status = :status, updated_at = :ua"
+            .to_string();
     let mut condition = "attribute_exists(pk) AND heartbeat_failure_count = :observed \
                          AND health_status IN (:healthy, :degraded)"
         .to_string();
@@ -89,7 +91,9 @@ pub(super) fn plan_put(
     now: i64,
 ) -> PutPlan {
     let item = build_item(ctx, registration, now);
-    let owner_pk = string_attribute(&item, "pk").unwrap_or_default().to_string();
+    let owner_pk = string_attribute(&item, "pk")
+        .unwrap_or_default()
+        .to_string();
     let claim = (!registration.alias.is_empty())
         .then(|| alias_claim_item(ctx, &registration.alias, &owner_pk));
     let release = previous_alias
@@ -204,8 +208,14 @@ impl DynamoDBObjectRegistryRepository {
             .key("sk", string(SORT_KEY))
             .update_expression(update)
             .condition_expression(condition)
-            .expression_attribute_values(":healthy", number(HealthStatus::HealthStatusHealthy as i32))
-            .expression_attribute_values(":degraded", number(HealthStatus::HealthStatusDegraded as i32))
+            .expression_attribute_values(
+                ":healthy",
+                number(HealthStatus::HealthStatusHealthy as i32),
+            )
+            .expression_attribute_values(
+                ":degraded",
+                number(HealthStatus::HealthStatusDegraded as i32),
+            )
             .expression_attribute_values(":count", number(outcome.failures))
             .expression_attribute_values(":status", number(outcome.status.clone() as i32))
             .expression_attribute_values(":ua", number(self.now_unix()))
@@ -251,12 +261,18 @@ impl DynamoDBObjectRegistryRepository {
     /// that moment (`TransactionConflict`), which says nothing about the alias. That is retried
     /// a few times; the retry then meets the winner's claim and fails as `AlreadyExists`, which
     /// is what a lost alias race must report.
-    pub(super) async fn put_transaction(&self, plan: PutPlan, object_id: &str) -> RepositoryResult<()> {
+    pub(super) async fn put_transaction(
+        &self,
+        plan: PutPlan,
+        object_id: &str,
+    ) -> RepositoryResult<()> {
         let claims_alias = plan.claim.is_some();
         let mut writes = Vec::new();
         // The claim goes first: its failure is how a lost alias race is told apart.
         if let Some(claim) = plan.claim {
-            let owner = string_attribute(&claim, "owner_pk").unwrap_or_default().to_string();
+            let owner = string_attribute(&claim, "owner_pk")
+                .unwrap_or_default()
+                .to_string();
             let put = Put::builder()
                 .table_name(&self.table_name)
                 .set_item(Some(claim))
@@ -296,7 +312,9 @@ impl DynamoDBObjectRegistryRepository {
                 _ => &[],
             };
             match classify_cancellation(reasons, claims_alias) {
-                PutFailure::AliasHeld => return Err(RepositoryError::AlreadyExists(object_id.to_string())),
+                PutFailure::AliasHeld => {
+                    return Err(RepositoryError::AlreadyExists(object_id.to_string()))
+                }
                 PutFailure::Conflict if attempt < MAX_TRANSACTION_ATTEMPTS => {
                     tokio::time::sleep(TRANSACTION_RETRY_DELAY * attempt).await;
                 }
@@ -306,7 +324,11 @@ impl DynamoDBObjectRegistryRepository {
     }
 
     /// A transaction item deleting the claim `claim_pk` unless another object took it over.
-    pub(super) fn release_claim(&self, claim_pk: &str, owner_pk: &str) -> RepositoryResult<TransactWriteItem> {
+    pub(super) fn release_claim(
+        &self,
+        claim_pk: &str,
+        owner_pk: &str,
+    ) -> RepositoryResult<TransactWriteItem> {
         let delete = Delete::builder()
             .table_name(&self.table_name)
             .key("pk", string(claim_pk))
@@ -333,12 +355,18 @@ pub(super) enum PutFailure {
 /// Classifies the cancellation reasons of a `put` transaction, one per item in order. The
 /// claim is the first item when the put claims an alias, so only its reason can mean
 /// `AliasHeld`; a conflict on any item is retryable.
-pub(super) fn classify_cancellation(reasons: &[CancellationReason], claims_alias: bool) -> PutFailure {
+pub(super) fn classify_cancellation(
+    reasons: &[CancellationReason],
+    claims_alias: bool,
+) -> PutFailure {
     let code_of = |reason: &CancellationReason| reason.code().unwrap_or_default().to_string();
     if claims_alias && reasons.first().map(code_of).as_deref() == Some("ConditionalCheckFailed") {
         return PutFailure::AliasHeld;
     }
-    if reasons.iter().any(|reason| code_of(reason) == "TransactionConflict") {
+    if reasons
+        .iter()
+        .any(|reason| code_of(reason) == "TransactionConflict")
+    {
         return PutFailure::Conflict;
     }
     PutFailure::Other

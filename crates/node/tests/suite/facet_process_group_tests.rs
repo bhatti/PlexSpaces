@@ -114,10 +114,8 @@ async fn run_process_group_case(node: &Arc<Node>, case: ProcessGroupCase, run_id
     let process_group_facet =
         ProcessGroupFacet::new(Arc::new(TestProcessGroupRegistry::new()), json!({}), 50);
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
     let actor_name = format!("pg-tbl-{}", ulid::Ulid::new());
     let (actor_ref, actor_id) = spawn_facet_actor(
         node,

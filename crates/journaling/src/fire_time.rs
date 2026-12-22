@@ -18,7 +18,6 @@
 
 //! Validation of fire times and alarm deadlines.
 //!
-//! ## Why
 //! Fire times arrive as `google.protobuf.Timestamp` from facets, the WASM alarm host function
 //! and storage rows, and are compared as Unix milliseconds. Converting with unchecked
 //! arithmetic would wrap or panic on hostile values (`seconds * 1000` overflows `i64` for

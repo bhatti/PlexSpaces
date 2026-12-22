@@ -97,7 +97,9 @@ pub(super) fn ttl(ttl: Option<prost_types::Duration>) -> Result<Duration, Status
         .ok_or_else(|| Status::invalid_argument("ttl nanos must be in 0..1_000_000_000"))?;
     let ttl = Duration::new(secs, nanos);
     if !(MIN_TTL..=MAX_TTL).contains(&ttl) {
-        return Err(Status::invalid_argument("ttl must be between 1 second and 30 days"));
+        return Err(Status::invalid_argument(
+            "ttl must be between 1 second and 30 days",
+        ));
     }
     Ok(ttl)
 }
@@ -116,17 +118,29 @@ mod tests {
         assert!(key("k").is_ok());
         assert!(key(&"k".repeat(1024)).is_ok());
         assert_eq!(key("").unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(key(&"k".repeat(1025)).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            key(&"k".repeat(1025)).unwrap_err().code(),
+            Code::InvalidArgument
+        );
         // Bytes, not characters: 513 two-byte characters exceed the limit.
-        assert_eq!(key(&"é".repeat(513)).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            key(&"é".repeat(513)).unwrap_err().code(),
+            Code::InvalidArgument
+        );
         assert!(prefix("").is_ok());
-        assert_eq!(prefix(&"p".repeat(1025)).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            prefix(&"p".repeat(1025)).unwrap_err().code(),
+            Code::InvalidArgument
+        );
     }
 
     #[test]
     fn request_ids_are_at_most_40_characters() {
         assert!(request_id(&"i".repeat(40)).is_ok());
-        assert_eq!(request_id(&"i".repeat(41)).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            request_id(&"i".repeat(41)).unwrap_err().code(),
+            Code::InvalidArgument
+        );
     }
 
     #[test]
@@ -135,11 +149,20 @@ mod tests {
         assert!(keys(&many(1)).is_ok() && keys(&many(1000)).is_ok());
         assert_eq!(keys(&[]).unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(keys(&many(1001)).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(keys(&["".to_string()]).unwrap_err().code(), Code::InvalidArgument);
-        let pair = |k: &str| KeyValuePair { key: k.into(), value: vec![] };
+        assert_eq!(
+            keys(&["".to_string()]).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        let pair = |k: &str| KeyValuePair {
+            key: k.into(),
+            value: vec![],
+        };
         assert!(pairs(&[pair("a")]).is_ok());
         assert_eq!(pairs(&[]).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(pairs(&[pair("a"), pair("")]).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            pairs(&[pair("a"), pair("")]).unwrap_err().code(),
+            Code::InvalidArgument
+        );
         let too_many = many(1001).iter().map(|k| pair(k)).collect::<Vec<_>>();
         assert_eq!(pairs(&too_many).unwrap_err().code(), Code::InvalidArgument);
     }

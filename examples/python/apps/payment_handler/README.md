@@ -30,7 +30,7 @@ Demonstrates a **GenServer-style microservice** for payment processing with idem
 | API | Usage | Description |
 |-----|-------|-------------|
 | `@gen_server_actor` | Request-reply pattern | Synchronous call/response |
-| `host.kv_get/kv_put` | Idempotency | Prevent duplicate processing |
+| `host.kv.get/put` | Idempotency | Prevent duplicate processing |
 | `host.lock_acquire/lock_release` | Critical section | Prevent race conditions |
 | `state()` | Transaction log | Durable state persistence |
 
@@ -110,7 +110,7 @@ scale_threshold = 0.8
 | `@gen_server_actor(facets=["durability"])` | GenServer with durable state |
 | `state()` | transaction_count, total_processed, transactions |
 | `@handler()` | process_payment, refund, get_transaction |
-| `host.kv_get/kv_put` | Idempotency checks |
+| `host.kv.get/put` | Idempotency checks |
 | `host.lock_acquire/lock_release` | Refund race protection |
 
 ## Files

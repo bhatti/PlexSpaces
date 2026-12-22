@@ -45,9 +45,12 @@ mod tests {
     async fn a_shutdown_during_the_wait_ends_it_early() {
         let (tx, _rx) = watch::channel(false);
         let started = tokio::time::Instant::now();
-        let (elapsed, ()) = tokio::join!(sleep_unless_shut_down(&tx, Duration::from_secs(30)), async {
-            tx.send_replace(true);
-        });
+        let (elapsed, ()) = tokio::join!(
+            sleep_unless_shut_down(&tx, Duration::from_secs(30)),
+            async {
+                tx.send_replace(true);
+            }
+        );
         assert!(!elapsed);
         assert!(started.elapsed() < Duration::from_secs(30));
     }

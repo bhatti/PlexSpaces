@@ -5,17 +5,15 @@
 
 use super::yaml::{JwtConfigYaml, MtlsConfigYaml, *};
 use plexspaces_common::config_manager::{
-    config_then_env, ENV_MTLS_CA_CERT, ENV_MTLS_CERT_DIR, ENV_MTLS_SERVER_CERT,
-    ENV_MTLS_SERVER_KEY,
+    config_then_env, ENV_MTLS_CA_CERT, ENV_MTLS_CERT_DIR, ENV_MTLS_SERVER_CERT, ENV_MTLS_SERVER_KEY,
 };
 use plexspaces_common::release_config::{normalize_shutdown_config, MAX_SHUTDOWN_TIMEOUT_SECONDS};
 use plexspaces_proto::application::v1::{ApplicationServiceLinkRequirement, ApplicationSpec};
 use plexspaces_proto::channel::v1::ChannelProvider;
 use plexspaces_proto::node::v1::{
     GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
-    GrpcRateLimitConfig, GrpcTracingConfig, HealthConfig,
-    NodeConfig, OutboundTransport, ReleaseSpec,
-    RuntimeConfig, SecurityConfig, ServiceLinkConfig, ShutdownConfig,
+    GrpcRateLimitConfig, GrpcTracingConfig, HealthConfig, NodeConfig, OutboundTransport,
+    ReleaseSpec, RuntimeConfig, SecurityConfig, ServiceLinkConfig, ShutdownConfig,
 };
 use plexspaces_proto::security::v1::{
     InboundTlsMode, JwtConfig, MtlsConfig, NamespaceList, OidcConfig, ServiceIdentity,
@@ -110,10 +108,12 @@ fn convert_node_config(yaml: NodeConfigYaml) -> Result<NodeConfig, String> {
         blob_http_port: yaml.blob_http_port,
         max_thin_sessions_per_tenant: yaml.max_thin_sessions_per_tenant,
         max_thin_sessions: yaml.max_thin_sessions,
-        actor_quota: yaml.actor_quota.map(|quota| plexspaces_proto::node::v1::ActorQuota {
-            default_max_actors: quota.default_max_actors,
-            tenant_overrides: quota.tenant_overrides,
-        }),
+        actor_quota: yaml
+            .actor_quota
+            .map(|quota| plexspaces_proto::node::v1::ActorQuota {
+                default_max_actors: quota.default_max_actors,
+                tenant_overrides: quota.tenant_overrides,
+            }),
         supervision_limits,
         scheduling_limits,
     })
@@ -153,19 +153,23 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
             }
         }),
         pools: convert_pool_templates(yaml.pools)?,
-        pool_quota: yaml.pool_quota.map(|quota| plexspaces_proto::node::v1::PoolQuotaConfig {
-            max_pools: quota.max_pools,
-            max_workers: quota.max_workers,
-        }),
+        pool_quota: yaml
+            .pool_quota
+            .map(|quota| plexspaces_proto::node::v1::PoolQuotaConfig {
+                max_pools: quota.max_pools,
+                max_workers: quota.max_workers,
+            }),
         secrets: yaml.secrets.map(convert_secrets).transpose()?,
-        outbox: yaml.outbox.map(|outbox| plexspaces_proto::node::v1::OutboxRuntimeConfig {
-            enabled: outbox.enabled,
-            poll_interval_ms: outbox.poll_interval_ms,
-            idle_ceiling_ms: outbox.idle_ceiling_ms,
-            batch_size: outbox.batch_size,
-            max_destinations: outbox.max_destinations,
-            ..Default::default()
-        }),
+        outbox: yaml
+            .outbox
+            .map(|outbox| plexspaces_proto::node::v1::OutboxRuntimeConfig {
+                enabled: outbox.enabled,
+                poll_interval_ms: outbox.poll_interval_ms,
+                idle_ceiling_ms: outbox.idle_ceiling_ms,
+                batch_size: outbox.batch_size,
+                max_destinations: outbox.max_destinations,
+                ..Default::default()
+            }),
         tasks: yaml
             .tasks
             .into_iter()
@@ -182,16 +186,18 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
                 }),
             })
             .collect(),
-        task_quota: yaml.task_quota.map(|quota| plexspaces_proto::node::v1::TaskQuotaConfig {
-            max_queues: quota.max_queues,
-            max_pending: quota.max_pending,
-        }),
+        task_quota: yaml
+            .task_quota
+            .map(|quota| plexspaces_proto::node::v1::TaskQuotaConfig {
+                max_queues: quota.max_queues,
+                max_pending: quota.max_pending,
+            }),
         channel_provider: parse_channel_provider("channel_provider", &yaml.channel_provider)?,
         mailbox_provider: parse_channel_provider("mailbox_provider", &yaml.mailbox_provider)?,
-        framework_info: None,       // Set at runtime
-        base_dir: yaml.base_dir, // Set by config_manager::initialize if empty
+        framework_info: None,                          // Set at runtime
+        base_dir: yaml.base_dir,                       // Set by config_manager::initialize if empty
         wasm_apps_directory: yaml.wasm_apps_directory, // Set by config_manager::initialize if empty
-        save_wasm_apps: false, // Default: disabled (only for testing)
+        save_wasm_apps: false,                         // Default: disabled (only for testing)
         default_virtual_actor_config: None, // Defaults applied in code when None (5m, pool 100, lazy)
         service_links: yaml
             .service_links
@@ -240,9 +246,15 @@ fn convert_secrets(
                 grant.tenant_id
             ));
         }
-        grants.push(SecretGrant { tenant_id: grant.tenant_id, names: grant.names });
+        grants.push(SecretGrant {
+            tenant_id: grant.tenant_id,
+            names: grant.names,
+        });
     }
-    Ok(plexspaces_proto::node::v1::SecretsConfig { provider: Some(provider), grants })
+    Ok(plexspaces_proto::node::v1::SecretsConfig {
+        provider: Some(provider),
+        grants,
+    })
 }
 
 /// Converts `runtime.pools`, refusing what could never create a pool: a blank or repeated name,
@@ -255,10 +267,16 @@ fn convert_pool_templates(
         .into_iter()
         .map(|pool| {
             if pool.name.trim().is_empty() || !seen.insert(pool.name.clone()) {
-                return Err(format!("runtime.pools name {:?} is blank or repeated", pool.name));
+                return Err(format!(
+                    "runtime.pools name {:?} is blank or repeated",
+                    pool.name
+                ));
             }
             if pool.actor_type.trim().is_empty() {
-                return Err(format!("runtime.pools {}: actor_type is required", pool.name));
+                return Err(format!(
+                    "runtime.pools {}: actor_type is required",
+                    pool.name
+                ));
             }
             let initial = pool.initial_size.unwrap_or(pool.min_size);
             if pool.max_size == 0 || pool.min_size > initial || initial > pool.max_size {
@@ -341,9 +359,8 @@ fn convert_served_hosts(hosts: Vec<String>) -> Result<Vec<String>, String> {
     hosts
         .into_iter()
         .map(|host| {
-            let invalid = |why: &str| {
-                format!("runtime.grpc.served_hosts entry {host:?} is invalid: {why}")
-            };
+            let invalid =
+                |why: &str| format!("runtime.grpc.served_hosts entry {host:?} is invalid: {why}");
             if host.is_empty() {
                 Err(invalid("empty"))
             } else if host.contains(char::is_whitespace) {
@@ -492,9 +509,8 @@ fn convert_oidc_config(yaml: OidcConfigYaml) -> Result<OidcConfig, String> {
     mappings.sort_by(|a, b| a.0.cmp(&b.0));
     let mut group_namespaces = HashMap::new();
     for (group, namespaces) in mappings {
-        plexspaces_common::validate_namespace_entries(&namespaces).map_err(|e| {
-            format!("runtime.security.oidc.group_namespaces[{group:?}]: {e}")
-        })?;
+        plexspaces_common::validate_namespace_entries(&namespaces)
+            .map_err(|e| format!("runtime.security.oidc.group_namespaces[{group:?}]: {e}"))?;
         let namespaces = plexspaces_common::normalize_namespace_entries(&namespaces);
         group_namespaces.insert(group, NamespaceList { namespaces });
     }
@@ -615,9 +631,8 @@ fn convert_application_config(yaml: ApplicationSpecYaml) -> Result<ApplicationSp
 
     // system-scope: a release-file application is operator-owned, so any namespace of its tenant
     // may be named; only the syntax is checked here.
-    plexspaces_common::validate_explicit_namespaces(&yaml.allowed_namespaces).map_err(|e| {
-        format!("application '{}': allowed_namespaces: {e}", yaml.name)
-    })?;
+    plexspaces_common::validate_explicit_namespaces(&yaml.allowed_namespaces)
+        .map_err(|e| format!("application '{}': allowed_namespaces: {e}", yaml.name))?;
 
     // An unset (0) start timeout stays unset: the manager applies its default.
     let max_start = plexspaces_application::application_manager::MAX_START_TIMEOUT.as_secs();
@@ -659,7 +674,12 @@ fn convert_application_config(yaml: ApplicationSpecYaml) -> Result<ApplicationSp
         start_timeout,
         // Out-of-range seconds are refused where the manager registers the application.
         restart_policy: yaml.restart_policy.map(|policy| {
-            let seconds = |s: u64| Some(prost_types::Duration { seconds: s as i64, nanos: 0 });
+            let seconds = |s: u64| {
+                Some(prost_types::Duration {
+                    seconds: s as i64,
+                    nanos: 0,
+                })
+            };
             plexspaces_proto::application::v1::ApplicationRestartPolicy {
                 max_restarts: policy.max_restarts,
                 window: seconds(policy.window_seconds),
@@ -717,9 +737,18 @@ fn convert_storage_provider(
         .redis
         .map(|redis| convert_redis_config(redis).map(Config::Redis))
         .transpose()?
-        .or_else(|| yaml.postgres.map(|db| Config::Postgres(convert_shared_db_config(db))))
-        .or_else(|| yaml.sqlite.map(|db| Config::Sqlite(convert_sqlite_config(db))))
-        .or_else(|| yaml.dynamodb.map(|db| Config::Dynamodb(convert_dynamodb_config(db))));
+        .or_else(|| {
+            yaml.postgres
+                .map(|db| Config::Postgres(convert_shared_db_config(db)))
+        })
+        .or_else(|| {
+            yaml.sqlite
+                .map(|db| Config::Sqlite(convert_sqlite_config(db)))
+        })
+        .or_else(|| {
+            yaml.dynamodb
+                .map(|db| Config::Dynamodb(convert_dynamodb_config(db)))
+        });
 
     Ok(StorageProviderConfig {
         provider: provider as i32,
@@ -869,7 +898,10 @@ mod tests {
         };
 
         let release = convert_yaml_to_proto(release_yaml).expect("convert release");
-        assert_eq!(release.applications[0].allowed_namespaces, vec!["shared".to_string()]);
+        assert_eq!(
+            release.applications[0].allowed_namespaces,
+            vec!["shared".to_string()]
+        );
         let runtime = release.runtime.expect("runtime");
 
         assert_eq!(runtime.service_links.len(), 1);
@@ -883,7 +915,10 @@ mod tests {
             "https://api.open-meteo.com"
         );
         assert!(runtime.service_links[0].publish_to_registry);
-        assert_eq!(runtime.service_links[0].allowed_tenants, vec!["acme".to_string()]);
+        assert_eq!(
+            runtime.service_links[0].allowed_tenants,
+            vec!["acme".to_string()]
+        );
 
         assert_eq!(release.applications.len(), 1);
         assert_eq!(release.applications[0].required_service_links.len(), 1);
@@ -920,7 +955,10 @@ mod tests {
         ];
         for secret_bearing in secret_bearing_forms {
             let error = convert_service_link_config(link(secret_bearing)).unwrap_err();
-            assert!(error.starts_with("runtime.service_links[\"payments\"].base_url:"), "{error}");
+            assert!(
+                error.starts_with("runtime.service_links[\"payments\"].base_url:"),
+                "{error}"
+            );
         }
     }
 
@@ -937,19 +975,27 @@ mod tests {
             "  metrics:\n    quantiles: [0.5, 0.99]\n",
         ))
         .unwrap();
-        assert_eq!(spec.runtime.unwrap().metrics.unwrap().quantiles, vec![0.5, 0.99]);
+        assert_eq!(
+            spec.runtime.unwrap().metrics.unwrap().quantiles,
+            vec![0.5, 0.99]
+        );
     }
 
     #[test]
     fn actor_quota_yaml_maps_the_default_and_the_overrides_and_is_absent_by_default() {
         let release = |quota: &str| {
             let yaml = format!("name: q\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\n{quota}runtime:\n  grpc:\n    enabled: true\n");
-            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml")).unwrap().node.unwrap()
+            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml"))
+                .unwrap()
+                .node
+                .unwrap()
         };
 
-        let quota = release("  actor_quota:\n    default_max_actors: 50\n    tenant_overrides:\n      big: 500\n")
-            .actor_quota
-            .expect("a quota");
+        let quota = release(
+            "  actor_quota:\n    default_max_actors: 50\n    tenant_overrides:\n      big: 500\n",
+        )
+        .actor_quota
+        .expect("a quota");
 
         assert_eq!(quota.default_max_actors, 50);
         assert_eq!(quota.tenant_overrides.get("big"), Some(&500));
@@ -960,12 +1006,16 @@ mod tests {
     fn supervision_limits_yaml_maps_both_bounds_and_is_absent_by_default() {
         let release = |limits: &str| {
             let yaml = format!("name: q\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\n{limits}runtime:\n  grpc:\n    enabled: true\n");
-            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml")).unwrap().node.unwrap()
+            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml"))
+                .unwrap()
+                .node
+                .unwrap()
         };
 
-        let limits = release("  supervision_limits:\n    max_tree_depth: 3\n    max_tree_children: 40\n")
-            .supervision_limits
-            .expect("limits");
+        let limits =
+            release("  supervision_limits:\n    max_tree_depth: 3\n    max_tree_children: 40\n")
+                .supervision_limits
+                .expect("limits");
 
         assert_eq!((limits.max_tree_depth, limits.max_tree_children), (3, 40));
         assert!(release("").supervision_limits.is_none());
@@ -987,7 +1037,10 @@ mod tests {
             assert!(release(&at_max).is_ok(), "{key} = {max} is the maximum");
             let above = format!("  {block}:\n    {key}: {}\n", max + 1);
             let message = release(&above).expect_err("above the maximum must be refused");
-            assert!(message.contains(&format!("node.{block}.{key}")), "{message}");
+            assert!(
+                message.contains(&format!("node.{block}.{key}")),
+                "{message}"
+            );
             assert!(message.contains(&format!("maximum {max}")), "{message}");
         }
     }
@@ -1007,7 +1060,10 @@ mod tests {
         };
 
         assert!(!release("").allow_unauthenticated_public_bind);
-        assert!(release("    allow_unauthenticated_public_bind: true\n").allow_unauthenticated_public_bind);
+        assert!(
+            release("    allow_unauthenticated_public_bind: true\n")
+                .allow_unauthenticated_public_bind
+        );
     }
 
     #[test]
@@ -1020,7 +1076,9 @@ mod tests {
 
     #[test]
     fn security_yaml_maps_the_seed_node_allowlist_and_defaults_it_empty() {
-        assert!(security_of("    disable_auth: true\n").application_seed_node_allowlist.is_empty());
+        assert!(security_of("    disable_auth: true\n")
+            .application_seed_node_allowlist
+            .is_empty());
         let some = security_of("    application_seed_node_allowlist: ['localhost:8091']\n");
         assert_eq!(some.application_seed_node_allowlist, vec!["localhost:8091"]);
     }
@@ -1056,13 +1114,11 @@ mod tests {
         let direct_file = jwt_of("    jwt:\n      private_key_file: /keys/a.pem\n");
         assert_eq!(direct_file.private_key_file, "/keys/a.pem");
 
-        let nested_pem = jwt_of(
-            "    authn_config:\n      jwt_config:\n        private_key_pem: inline-pem\n",
-        );
+        let nested_pem =
+            jwt_of("    authn_config:\n      jwt_config:\n        private_key_pem: inline-pem\n");
         assert_eq!(nested_pem.private_key_pem, "inline-pem");
-        let nested_file = jwt_of(
-            "    authn_config:\n      jwt_config:\n        private_key_file: /keys/a.pem\n",
-        );
+        let nested_file =
+            jwt_of("    authn_config:\n      jwt_config:\n        private_key_file: /keys/a.pem\n");
         assert_eq!(nested_file.private_key_file, "/keys/a.pem");
     }
 
@@ -1093,7 +1149,10 @@ mod tests {
 
         assert_eq!(direct, via_authn);
         assert!(via_authn.auto_generate_key);
-        assert_eq!(via_authn.allowed_audiences, vec!["plexspaces-api".to_string()]);
+        assert_eq!(
+            via_authn.allowed_audiences,
+            vec!["plexspaces-api".to_string()]
+        );
     }
 
     #[test]
@@ -1148,7 +1207,9 @@ mod tests {
         ))
         .mtls
         .unwrap();
-        let blank_yaml = security_of(&nested("mtls", "enable_mtls: true\n", 4)).mtls.unwrap();
+        let blank_yaml = security_of(&nested("mtls", "enable_mtls: true\n", 4))
+            .mtls
+            .unwrap();
 
         assert_eq!(from_yaml.ca_certificate_path, "/yaml/ca.crt");
         assert_eq!(from_yaml.server_certificate_path, "/yaml/server.crt");
@@ -1165,7 +1226,9 @@ mod tests {
     fn mtls_cert_dir_defaults_when_neither_yaml_nor_environment_names_one() {
         let _env = clean_security_env();
 
-        let mtls = security_of(&nested("mtls", "enable_mtls: true\n", 4)).mtls.unwrap();
+        let mtls = security_of(&nested("mtls", "enable_mtls: true\n", 4))
+            .mtls
+            .unwrap();
 
         assert_eq!(mtls.cert_dir, "/app/certs");
         assert_eq!(mtls.ca_certificate_path, "");
@@ -1212,7 +1275,10 @@ mod tests {
 
         assert!(oidc.enabled);
         assert_eq!(oidc.discovery_url, "https://idp.example.com");
-        assert_eq!((oidc.client_id.as_str(), oidc.client_secret.as_str()), ("id", "shh"));
+        assert_eq!(
+            (oidc.client_id.as_str(), oidc.client_secret.as_str()),
+            ("id", "shh")
+        );
         assert_eq!(oidc.redirect_uri, "/api/v1/auth/oidc/callback");
         assert_eq!(oidc.scopes, vec!["openid".to_string()]);
         assert_eq!(oidc.tenant_claim, "org");
@@ -1246,24 +1312,40 @@ mod tests {
     #[serial]
     fn oidc_group_namespaces_are_mapped() {
         let _env = clean_security_env();
-        let oidc = security_of(&format!("{OIDC_HEAD}        devs: [a, b]\n        ops: ['*']\n"))
-            .oidc
-            .unwrap();
+        let oidc = security_of(&format!(
+            "{OIDC_HEAD}        devs: [a, b]\n        ops: ['*']\n"
+        ))
+        .oidc
+        .unwrap();
 
-        assert_eq!(oidc.group_namespaces["devs"].namespaces, vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(oidc.group_namespaces["ops"].namespaces, vec!["*".to_string()]);
+        assert_eq!(
+            oidc.group_namespaces["devs"].namespaces,
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            oidc.group_namespaces["ops"].namespaces,
+            vec!["*".to_string()]
+        );
     }
 
     #[test]
     #[serial]
     fn oidc_group_namespaces_are_stored_normalized() {
         let _env = clean_security_env();
-        let oidc = security_of(&format!("{OIDC_HEAD}        devs: [b, a, b]\n        ops: [x, '*']\n"))
-            .oidc
-            .unwrap();
+        let oidc = security_of(&format!(
+            "{OIDC_HEAD}        devs: [b, a, b]\n        ops: [x, '*']\n"
+        ))
+        .oidc
+        .unwrap();
 
-        assert_eq!(oidc.group_namespaces["devs"].namespaces, vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(oidc.group_namespaces["ops"].namespaces, vec!["*".to_string()]);
+        assert_eq!(
+            oidc.group_namespaces["devs"].namespaces,
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            oidc.group_namespaces["ops"].namespaces,
+            vec!["*".to_string()]
+        );
     }
 
     #[test]
@@ -1308,11 +1390,17 @@ mod tests {
 
     #[test]
     fn jwt_yaml_rejects_unknown_keys() {
-        for key in ["secret: s3cret", "algorithm: ES256", "disable_auth_for_testing: true"] {
+        for key in [
+            "secret: s3cret",
+            "algorithm: ES256",
+            "disable_auth_for_testing: true",
+        ] {
             let yaml = format!(
                 "name: s\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime:\n  security:\n    jwt:\n      {key}\n"
             );
-            let err = serde_yaml::from_str::<ReleaseYaml>(&yaml).unwrap_err().to_string();
+            let err = serde_yaml::from_str::<ReleaseYaml>(&yaml)
+                .unwrap_err()
+                .to_string();
             let name = key.split(':').next().unwrap();
             assert!(err.contains("unknown field") && err.contains(name), "{err}");
         }
@@ -1333,7 +1421,9 @@ mod tests {
             let yaml = format!(
                 "name: s\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime:\n  security:\n    {block}\n"
             );
-            let err = serde_yaml::from_str::<ReleaseYaml>(&yaml).unwrap_err().to_string();
+            let err = serde_yaml::from_str::<ReleaseYaml>(&yaml)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("unknown field") && err.contains(name), "{err}");
         }
     }
@@ -1373,7 +1463,10 @@ mod tests {
     fn convert_yaml_to_proto_rejects_unknown_storage_provider_type() {
         let yaml = "  tuplespace_provider:\n    provider_type: sqlte\n";
         let err = convert_yaml_to_proto(release_yaml_with_metrics(yaml)).unwrap_err();
-        assert!(err.contains("unknown storage provider type 'SQLTE'"), "{err}");
+        assert!(
+            err.contains("unknown storage provider type 'SQLTE'"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1496,10 +1589,17 @@ mod tests {
         assert_eq!(runner.heartbeat_interval_seconds, 20);
         assert_eq!(runner.max_concurrent_resumes, 4);
         assert_eq!(
-            (runner.max_resume_attempts, runner.resume_backoff_initial_seconds, runner.resume_backoff_max_seconds),
+            (
+                runner.max_resume_attempts,
+                runner.resume_backoff_initial_seconds,
+                runner.resume_backoff_max_seconds
+            ),
             (3, 30, 600)
         );
-        assert_eq!((runner.max_map_items, runner.max_parallel_branches), (50, 8));
+        assert_eq!(
+            (runner.max_map_items, runner.max_parallel_branches),
+            (50, 8)
+        );
         // A key left out stays 0 = "use the default"
         assert_eq!(runner.max_map_concurrency, 0);
         assert_eq!(runner.scan_interval_seconds, 0);
@@ -1517,22 +1617,41 @@ mod tests {
     #[test]
     fn convert_yaml_to_proto_maps_grpc_compression() {
         assert_eq!(grpc_compression_of("").unwrap(), None);
-        let config = grpc_compression_of("    compression:\n      mode: enabled\n      algorithm: ZSTD\n")
-            .unwrap()
-            .unwrap();
-        assert_eq!(config.mode(), GrpcCompressionMode::GrpcCompressionModeEnabled);
-        assert_eq!(config.algorithm(), GrpcCompressionAlgorithm::GrpcCompressionAlgorithmZstd);
+        let config =
+            grpc_compression_of("    compression:\n      mode: enabled\n      algorithm: ZSTD\n")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            config.mode(),
+            GrpcCompressionMode::GrpcCompressionModeEnabled
+        );
+        assert_eq!(
+            config.algorithm(),
+            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmZstd
+        );
         let config = grpc_compression_of("    compression:\n      mode: accept_only\n")
             .unwrap()
             .unwrap();
-        assert_eq!(config.mode(), GrpcCompressionMode::GrpcCompressionModeAcceptOnly);
-        assert_eq!(config.algorithm(), GrpcCompressionAlgorithm::GrpcCompressionAlgorithmGzip);
-        let config = grpc_compression_of("    compression: {}\n").unwrap().unwrap();
+        assert_eq!(
+            config.mode(),
+            GrpcCompressionMode::GrpcCompressionModeAcceptOnly
+        );
+        assert_eq!(
+            config.algorithm(),
+            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmGzip
+        );
+        let config = grpc_compression_of("    compression: {}\n")
+            .unwrap()
+            .unwrap();
         assert_eq!(config.mode(), GrpcCompressionMode::GrpcCompressionModeOff);
     }
 
     fn grpc_of(block: &str) -> Result<GrpcConfig, String> {
-        Ok(convert_yaml_to_proto(release_yaml_with_metrics(block))?.runtime.unwrap().grpc.unwrap())
+        Ok(convert_yaml_to_proto(release_yaml_with_metrics(block))?
+            .runtime
+            .unwrap()
+            .grpc
+            .unwrap())
     }
 
     #[test]
@@ -1545,10 +1664,16 @@ mod tests {
         )
         .unwrap();
         let limit = grpc.rate_limit.unwrap();
-        assert_eq!((limit.requests_per_second, limit.burst, limit.max_tenants), (50.5, 100, 7));
+        assert_eq!(
+            (limit.requests_per_second, limit.burst, limit.max_tenants),
+            (50.5, 100, 7)
+        );
         let tracing = grpc.tracing.unwrap();
         assert_eq!(tracing.otlp_endpoint, "http://otel:4317");
-        assert_eq!((tracing.service_name.as_str(), tracing.sampling_rate), ("", 0.25));
+        assert_eq!(
+            (tracing.service_name.as_str(), tracing.sampling_rate),
+            ("", 0.25)
+        );
     }
 
     #[test]
@@ -1557,7 +1682,10 @@ mod tests {
             ("    rate_limit:\n      burst: 5\n", "requests_per_second"),
             ("    rate_limit:\n      requests_per_second: 5\n", "burst"),
             ("    tracing:\n      sampling_rate: 0.5\n", "otlp_endpoint"),
-            ("    tracing:\n      otlp_endpoint: http://o:4317\n      sampling_rate: 1.5\n", "sampling_rate"),
+            (
+                "    tracing:\n      otlp_endpoint: http://o:4317\n      sampling_rate: 1.5\n",
+                "sampling_rate",
+            ),
         ] {
             let error = grpc_of(block).unwrap_err();
             assert!(error.contains(expected), "{block}: {error}");
@@ -1567,7 +1695,10 @@ mod tests {
     #[test]
     fn a_middleware_list_is_no_longer_accepted() {
         let error = serde_yaml::from_str::<GrpcConfigYaml>("middleware: []").unwrap_err();
-        assert!(error.to_string().contains("unknown field `middleware`"), "{error}");
+        assert!(
+            error.to_string().contains("unknown field `middleware`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1581,7 +1712,10 @@ mod tests {
             convert_yaml_to_proto(serde_yaml::from_str(&yaml(provider)).expect("valid yaml"))
         };
         let error = convert("kafkaa").unwrap_err();
-        assert!(error.contains("runtime.channel_provider 'KAFKAA'"), "{error}");
+        assert!(
+            error.contains("runtime.channel_provider 'KAFKAA'"),
+            "{error}"
+        );
         assert!(convert("kafka").is_ok());
         assert!(convert("memory").is_ok());
     }
@@ -1614,7 +1748,10 @@ mod tests {
              \x20   tcp_backlog: 4096\n",
         )
         .unwrap();
-        assert_eq!(grpc.served_hosts, vec!["node1.example.com:8000", "[::1]:8000"]);
+        assert_eq!(
+            grpc.served_hosts,
+            vec!["node1.example.com:8000", "[::1]:8000"]
+        );
         assert_eq!(grpc.tcp_backlog, 4096);
     }
 
@@ -1640,7 +1777,13 @@ mod tests {
         let mode_of = |value: &str| {
             let block = format!("  security:\n    mtls:\n      inbound_tls: {value}\n");
             let spec = convert_yaml_to_proto(release_yaml_with_metrics(&block)).unwrap();
-            spec.runtime.unwrap().security.unwrap().mtls.unwrap().inbound_tls_mode
+            spec.runtime
+                .unwrap()
+                .security
+                .unwrap()
+                .mtls
+                .unwrap()
+                .inbound_tls_mode
         };
         assert_eq!(mode_of("off"), InboundTlsMode::InboundTlsModeOff as i32);
         assert_eq!(mode_of("tls"), InboundTlsMode::InboundTlsModeTls as i32);
@@ -1652,13 +1795,21 @@ mod tests {
     #[test]
     fn convert_yaml_to_proto_maps_the_connection_limits_with_their_defaults() {
         let unset = grpc_of("").unwrap();
-        assert_eq!((unset.max_connections, unset.keepalive_interval_seconds), (10_000, 30));
+        assert_eq!(
+            (unset.max_connections, unset.keepalive_interval_seconds),
+            (10_000, 30)
+        );
         let set = grpc_of("    max_connections: 7\n    keepalive_interval_seconds: 5\n").unwrap();
-        assert_eq!((set.max_connections, set.keepalive_interval_seconds), (7, 5));
+        assert_eq!(
+            (set.max_connections, set.keepalive_interval_seconds),
+            (7, 5)
+        );
     }
 
     fn runtime_of(block: &str) -> Result<plexspaces_proto::node::v1::RuntimeConfig, String> {
-        Ok(convert_yaml_to_proto(release_yaml_with_metrics(block))?.runtime.unwrap())
+        Ok(convert_yaml_to_proto(release_yaml_with_metrics(block))?
+            .runtime
+            .unwrap())
     }
 
     #[test]
@@ -1672,11 +1823,17 @@ mod tests {
         .secrets
         .unwrap();
         assert!(matches!(ok.provider, Some(Provider::Env(ref e)) if e.prefix == "APP_"));
-        assert_eq!((ok.grants[0].tenant_id.as_str(), ok.grants[0].names.len()), ("acme", 2));
+        assert_eq!(
+            (ok.grants[0].tenant_id.as_str(), ok.grants[0].names.len()),
+            ("acme", 2)
+        );
         assert!(runtime_of("").unwrap().secrets.is_none());
 
         let dir = runtime_of("  secrets:\n    directory:\n      path: /etc/secrets\n").unwrap();
-        assert!(matches!(dir.secrets.unwrap().provider, Some(Provider::Directory(_))));
+        assert!(matches!(
+            dir.secrets.unwrap().provider,
+            Some(Provider::Directory(_))
+        ));
 
         for (block, wanted) in [
             ("  secrets:\n    grants: []\n", "exactly one"),
@@ -1705,7 +1862,15 @@ mod tests {
         )
         .unwrap();
         let pool = runtime.pools[0].pool.as_ref().unwrap();
-        assert_eq!((pool.name.as_str(), pool.min_size, pool.initial_size, pool.max_size), ("workers", 1, 1, 4));
+        assert_eq!(
+            (
+                pool.name.as_str(),
+                pool.min_size,
+                pool.initial_size,
+                pool.max_size
+            ),
+            ("workers", 1, 1, 4)
+        );
         assert_eq!(pool.actor_config.as_ref().unwrap().actor_type, "Worker");
         assert_eq!(pool.checkout_timeout.as_ref().unwrap().seconds, 5);
         assert_eq!(runtime.pool_quota.unwrap().max_pools, 3);
@@ -1722,9 +1887,19 @@ mod tests {
         )
         .unwrap();
         let outbox = runtime.outbox.unwrap();
-        assert_eq!((outbox.enabled, outbox.max_destinations, outbox.poll_interval_ms), (true, 7, 250));
+        assert_eq!(
+            (
+                outbox.enabled,
+                outbox.max_destinations,
+                outbox.poll_interval_ms
+            ),
+            (true, 7, 250)
+        );
         let queue = &runtime.tasks[0];
-        assert_eq!((queue.name.as_str(), queue.pool_name.as_str(), queue.durable), ("jobs", "workers", true));
+        assert_eq!(
+            (queue.name.as_str(), queue.pool_name.as_str(), queue.durable),
+            ("jobs", "workers", true)
+        );
         assert_eq!(queue.retry_policy.as_ref().unwrap().max_attempts, 4);
         assert_eq!(queue.visibility_timeout_seconds, 120);
         assert_eq!(runtime.task_quota.unwrap().max_pending, 50);
@@ -1758,7 +1933,10 @@ mod tests {
             "node.example?x=1",
         ] {
             let error = grpc_of(&format!("    served_hosts:\n      - {bad}\n")).unwrap_err();
-            assert!(error.contains("runtime.grpc.served_hosts"), "{bad}: {error}");
+            assert!(
+                error.contains("runtime.grpc.served_hosts"),
+                "{bad}: {error}"
+            );
         }
     }
 
@@ -1803,9 +1981,14 @@ mod tests {
 
     #[test]
     fn a_missing_shutdown_block_or_key_yields_the_defaults() {
-        assert_eq!(shutdown_limits(&release_with_tail("").unwrap()), (30, 25, 10));
         assert_eq!(
-            shutdown_limits(&release_with_tail("shutdown:\n  global_timeout_seconds: 40\n").unwrap()),
+            shutdown_limits(&release_with_tail("").unwrap()),
+            (30, 25, 10)
+        );
+        assert_eq!(
+            shutdown_limits(
+                &release_with_tail("shutdown:\n  global_timeout_seconds: 40\n").unwrap()
+            ),
             (40, 25, 10)
         );
         assert_eq!(
@@ -1817,23 +2000,37 @@ mod tests {
     #[test]
     fn explicit_and_zero_shutdown_values_are_converted() {
         let block = "shutdown:\n  global_timeout_seconds: 60\n  grace_period_seconds: 45\n  grpc_drain_timeout_seconds: 5\n";
-        assert_eq!(shutdown_limits(&release_with_tail(block).unwrap()), (60, 45, 5));
+        assert_eq!(
+            shutdown_limits(&release_with_tail(block).unwrap()),
+            (60, 45, 5)
+        );
         let zeros = "shutdown:\n  global_timeout_seconds: 0\n  grace_period_seconds: 0\n  grpc_drain_timeout_seconds: 0\n";
-        assert_eq!(shutdown_limits(&release_with_tail(zeros).unwrap()), (30, 25, 10));
+        assert_eq!(
+            shutdown_limits(&release_with_tail(zeros).unwrap()),
+            (30, 25, 10)
+        );
     }
 
     #[test]
     fn invalid_shutdown_values_are_rejected_naming_the_keys() {
-        let inverted =
-            release_with_tail("shutdown:\n  global_timeout_seconds: 20\n  grace_period_seconds: 21\n")
-                .unwrap_err();
-        assert!(inverted.contains("grace_period_seconds") && inverted.contains("global_timeout_seconds"), "{inverted}");
+        let inverted = release_with_tail(
+            "shutdown:\n  global_timeout_seconds: 20\n  grace_period_seconds: 21\n",
+        )
+        .unwrap_err();
+        assert!(
+            inverted.contains("grace_period_seconds")
+                && inverted.contains("global_timeout_seconds"),
+            "{inverted}"
+        );
         let drain =
             release_with_tail("shutdown:\n  global_timeout_seconds: 20\n  grace_period_seconds: 5\n  grpc_drain_timeout_seconds: 30\n")
                 .unwrap_err();
         assert!(drain.contains("grpc_drain_timeout_seconds"), "{drain}");
         let huge = release_with_tail("shutdown:\n  global_timeout_seconds: 7200\n").unwrap_err();
-        assert!(huge.contains("global_timeout_seconds") && huge.contains("3600"), "{huge}");
+        assert!(
+            huge.contains("global_timeout_seconds") && huge.contains("3600"),
+            "{huge}"
+        );
     }
 
     #[test]
@@ -1852,7 +2049,10 @@ mod tests {
     fn an_application_shutdown_timeout_above_the_maximum_is_rejected() {
         let apps = "applications:\n  - name: slow\n    version: 1.0.0\n    shutdown_timeout_seconds: 3601\n";
         let error = release_with_tail(apps).unwrap_err();
-        assert!(error.contains("slow") && error.contains("shutdown_timeout_seconds"), "{error}");
+        assert!(
+            error.contains("slow") && error.contains("shutdown_timeout_seconds"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1874,17 +2074,28 @@ mod tests {
         let set = release_with_tail(apps).unwrap();
 
         assert!(set.applications[0].restart_policy.is_none());
-        let policy = set.applications[1].restart_policy.as_ref().expect("declared");
+        let policy = set.applications[1]
+            .restart_policy
+            .as_ref()
+            .expect("declared");
         assert_eq!(
-            (policy.max_restarts, policy.window.as_ref().map(|d| d.seconds), policy.backoff.as_ref().map(|d| d.seconds)),
+            (
+                policy.max_restarts,
+                policy.window.as_ref().map(|d| d.seconds),
+                policy.backoff.as_ref().map(|d| d.seconds)
+            ),
             (3, Some(120), Some(2))
         );
     }
 
     #[test]
     fn an_application_start_timeout_above_the_maximum_is_rejected() {
-        let apps = "applications:\n  - name: slow\n    version: 1.0.0\n    start_timeout_seconds: 3601\n";
+        let apps =
+            "applications:\n  - name: slow\n    version: 1.0.0\n    start_timeout_seconds: 3601\n";
         let error = release_with_tail(apps).unwrap_err();
-        assert!(error.contains("slow") && error.contains("start_timeout_seconds"), "{error}");
+        assert!(
+            error.contains("slow") && error.contains("start_timeout_seconds"),
+            "{error}"
+        );
     }
 }

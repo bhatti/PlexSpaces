@@ -16,28 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Channel/Queue API
-//
-// ## Purpose
-// Provides extensible channel/queue abstraction for both in-process and inter-process communication.
-// Inspired by Go channels for simplicity and Kafka/Redis for distributed messaging.
-//
-// ## Architecture Context
-// Channels are the primary communication mechanism for microservices in PlexSpaces:
-// - **In-Process**: Go-like MPSC channels for fast actor-to-actor messaging
-// - **Inter-Process**: Redis Streams or Kafka for cross-node messaging
-// - **Extensible**: Plugin architecture for custom transports
-//
-// ## Use Cases
-// - **Worker Queues**: Distribute work across elastic worker pools
-// - **Pub/Sub**: Event notification (GenEvent pattern)
-// - **Request/Reply**: RPC-style communication (GenServer pattern)
-// - **Streaming**: Data pipelines with backpressure
-//
-// ## Design Decisions
-// - **Why multiple backends**: In-process for performance, distributed for scale
-// - **Why proto-defined**: Type-safe, language-agnostic, evolvable
-// - **Why extensible**: Custom transports without framework changes
+// Channel/queue API for in-process and cross-node messaging (Go-channel simplicity, Kafka/Redis
+// semantics). Backends are pluggable: in-memory channels for speed, SQL, Redis Streams, Kafka,
+// SQS and others for durability and scale. Typical uses: worker queues, pub/sub events,
+// request/reply and streaming pipelines with backpressure.
 
 syntax = "proto3";
 
@@ -557,17 +539,9 @@ message DeleteChannelResponse {
   bool deleted = 2;
 }
 
-// ChannelService — public gRPC service for channel operations.
-//
-// ## Purpose
-// Exposes channel operations (queue and pub/sub) over gRPC so external
-// clients (and other PlexSpaces nodes) can interact with channels without
-// in-process coupling.  In-process Rust actors use the ChannelService Rust
-// trait directly; remote callers use this gRPC service.
-//
-// ## Architecture Context
-// - In-process: crates/core/src/actor_context.rs ChannelService trait
-// - Remote / public: this gRPC service definition
+// ChannelService: public gRPC service for queue and pub/sub operations, so external clients and
+// other nodes can use channels. In-process Rust code uses the `ChannelService` trait
+// (defined in plexspaces-common) directly.
 service ChannelService {
   // Create a new channel with the given config.
   rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse) {

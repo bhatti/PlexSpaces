@@ -88,7 +88,6 @@ struct ServingParts {
 impl Node {
     /// Start the node with gRPC server for both ActorService and TupleSpaceService
     ///
-    /// ## Purpose
     /// Starts all node services:
     /// - gRPC server for ActorService (remote actor messaging)
     /// - gRPC server for TupleSpaceService (distributed TupleSpace)
@@ -126,8 +125,7 @@ impl Node {
     /// old behaviour, a node that keeps initializing until it serves, then stops), and a
     /// rollback for every startup step (a second teardown path next to the shutdown stages).
     ///
-    /// ## Returns
-    /// Never returns normally - runs until shutdown signal received
+    /// Runs until a shutdown signal arrives, so it returns only after shutdown or a startup failure.
     pub async fn start(self: Arc<Self>) -> Result<(), NodeError> {
         let _ends_startup = self.startup_guard();
         let prepared = tokio::select! {
@@ -190,7 +188,9 @@ impl Node {
         // covers them all and registration never has to wake the evaluator.
         // `mark_startup_complete` (inside) already awaited a refresh of its own.
         self.start_health_evaluator(health_reporter.clone());
-        let server = self.assemble_server(&startup, services, &shared, &control).await?;
+        let server = self
+            .assemble_server(&startup, services, &shared, &control)
+            .await?;
         // After assembly: a startup that failed above must not leave a reload task behind.
         if let Some((reloader, _)) = reloader {
             tokio::spawn(reloader.run(control.stop.clone()));
@@ -292,8 +292,11 @@ impl Node {
         if let Some(service) = &blob_service {
             self.start_blob_reaper(service.clone());
         }
-        let failed_auth =
-            if auth_disabled { None } else { Some(self.failed_auth_guard().await?) };
+        let failed_auth = if auth_disabled {
+            None
+        } else {
+            Some(self.failed_auth_guard().await?)
+        };
         Ok(StartupContext {
             auth_disabled,
             jwt_key_pair,
@@ -521,12 +524,10 @@ impl Node {
     /// Waits for SIGTERM or SIGINT.
     #[cfg(unix)]
     async fn wait_for_signal(node_id: &str) {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("Failed to register SIGTERM handler");
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .expect("Failed to register SIGINT handler");
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("Failed to register SIGTERM handler");
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .expect("Failed to register SIGINT handler");
 
         tokio::select! {
             _ = sigterm.recv() => {
@@ -635,15 +636,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (stop_listener, stop_rx) = oneshot::channel::<()>();
         let (end_sequence, end_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(Node::serve(
-            listener,
-            app,
-            control(stop_rx),
-            async move {
-                let _ = end_rx.await;
-            },
-        ));
-        Harness { addr, started, release, stop_listener, end_sequence, server }
+        let server = tokio::spawn(Node::serve(listener, app, control(stop_rx), async move {
+            let _ = end_rx.await;
+        }));
+        Harness {
+            addr,
+            started,
+            release,
+            stop_listener,
+            end_sequence,
+            server,
+        }
     }
 
     /// Sends a request whose handler has started when this returns; the connection is returned
@@ -678,7 +681,10 @@ mod tests {
 
         harness.stop_listener.send(()).unwrap();
         wait_until_refused(harness.addr).await;
-        assert!(!harness.server.is_finished(), "the request in flight keeps the server up");
+        assert!(
+            !harness.server.is_finished(),
+            "the request in flight keeps the server up"
+        );
 
         harness.release.notify_one();
         let mut response = String::new();
@@ -686,11 +692,17 @@ mod tests {
             .await
             .expect("the response must arrive")
             .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("done"), "{response}");
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("done"),
+            "{response}"
+        );
 
         // Connections are closed; only the end of the sequence is awaited.
         harness.end_sequence.send(()).unwrap();
-        tokio::time::timeout(HANG_GUARD, harness.server).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_GUARD, harness.server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -701,7 +713,10 @@ mod tests {
         wait_until_refused(harness.addr).await;
         harness.end_sequence.send(()).unwrap();
 
-        tokio::time::timeout(HANG_GUARD, harness.server).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_GUARD, harness.server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     async fn request_in_flight_harness() -> (Harness, TcpStream) {
@@ -721,7 +736,9 @@ mod tests {
             axum::routing::get(|| async {
                 let mut response = axum::response::Response::new(axum::body::Body::empty());
                 *response.status_mut() = axum::http::StatusCode::UNAUTHORIZED;
-                response.extensions_mut().insert(plexspaces_common::CountedAuthFailure);
+                response
+                    .extensions_mut()
+                    .insert(plexspaces_common::CountedAuthFailure);
                 response
             }),
         );
@@ -740,17 +757,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (stop, stop_rx) = oneshot::channel::<()>();
         let (end, end_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(Node::serve(
-            listener,
-            app,
-            control(stop_rx),
-            async move {
-                let _ = end_rx.await;
-            },
-        ));
+        let server = tokio::spawn(Node::serve(listener, app, control(stop_rx), async move {
+            let _ = end_rx.await;
+        }));
 
         let client = reqwest::Client::new();
-        let get = ||client.get(format!("http://{addr}/")).header("x-forwarded-for", "203.0.113.9");
+        let get = || {
+            client
+                .get(format!("http://{addr}/"))
+                .header("x-forwarded-for", "203.0.113.9")
+        };
         for _ in 0..crate::failed_auth_limiter::FAILED_AUTH_MAX {
             assert_eq!(get().send().await.unwrap().status(), 401);
         }
@@ -758,6 +774,9 @@ mod tests {
 
         stop.send(()).unwrap();
         end.send(()).unwrap();
-        tokio::time::timeout(HANG_GUARD, server).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_GUARD, server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

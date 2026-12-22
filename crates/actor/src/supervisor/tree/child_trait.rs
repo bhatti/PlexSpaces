@@ -23,49 +23,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use plexspaces_proto::supervision::v1::SupervisionError as ProtoError;
 
-/// Supervised child trait - unified interface for actors and supervisors
-///
-/// ## Erlang/OTP Equivalent
-/// In Erlang, both workers and supervisors implement behaviors (gen_server, supervisor)
-/// that provide common lifecycle functions:
-/// - `start_link/1` - Start the process
-/// - `init/1` - Initialize state
-/// - `terminate/2` - Cleanup on shutdown
-///
-/// ## PlexSpaces Design
-/// This trait provides the same unified interface so supervisors can manage
-/// both actors and other supervisors uniformly, enabling hierarchical supervision trees.
-///
-/// ## Implementation
-/// - `Actor` implements this trait (workers)
-/// - `Supervisor` implements this trait (supervisors supervising supervisors)
+/// Lifecycle shared by workers and supervisors, so a supervisor can manage both the same way
+/// (as in Erlang/OTP, where both are started and stopped through one child spec).
 #[async_trait]
 pub trait SupervisedChild: Send + Sync {
-    /// Start the child
-    ///
-    /// ## Behavior
-    /// - For actors: Spawns the actor's message processing loop
-    /// - For supervisors: Starts all children and begins monitoring
-    ///
-    /// ## Returns
-    /// JoinHandle for monitoring child termination
+    /// Starts the child and returns a handle that finishes when it terminates.
+    /// An actor starts its message loop; a supervisor starts its own children.
     async fn start(&mut self) -> Result<tokio::task::JoinHandle<()>, ProtoError>;
 
-    /// Stop the child gracefully with timeout
-    ///
-    /// ## Arguments
-    /// * `timeout` - Maximum time to wait for graceful shutdown
-    ///   - None = infinity (wait indefinitely, for supervisors)
-    ///   - Some(Duration::ZERO) = brutal_kill (immediate abort)
-    ///   - Some(duration) = graceful with timeout
-    ///
-    /// ## Erlang/OTP Equivalent
-    /// Maps to shutdown spec in child_spec (brutal_kill | Timeout | infinity)
+    /// Stops the child. `timeout` is the OTP shutdown spec: `None` waits without limit,
+    /// `Some(Duration::ZERO)` aborts at once, any other value waits that long for a clean stop.
     async fn stop(&mut self, timeout: Option<Duration>) -> Result<(), ProtoError>;
 
-    /// Check if child is alive
+    /// Whether the child is still running.
     fn is_alive(&self) -> bool;
 
-    /// Get child identifier
+    /// The child's id.
     fn id(&self) -> &str;
 }

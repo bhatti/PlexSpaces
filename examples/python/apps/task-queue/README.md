@@ -22,9 +22,6 @@ class TaskQueueCoordinator:
         return {"status": "ok", "job_id": job_id}
 ```
 
-**Before SDK**: 183 lines with manual WIT interface  
-**After SDK**: 110 lines with decorators
-
 ## How LockFacet Works
 
 1. **LockFacet is attached** to the actor via `app-config.toml`

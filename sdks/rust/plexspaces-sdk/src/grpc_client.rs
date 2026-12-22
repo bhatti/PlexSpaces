@@ -3,7 +3,6 @@
 //
 // Shared gRPC channel builder of the SDK clients.
 
-//! # Purpose
 //! One place that decides how an SDK gRPC client dials a node: TLS/mTLS and the bearer token.
 //! [`NodeClient`](crate::node_client::NodeClient) and
 //! [`ShardGroupClientGrpc`](crate::shard_group::ShardGroupClientGrpc) take a
@@ -43,7 +42,6 @@ struct TlsMaterial {
 
 /// How an SDK gRPC client reaches a node.
 ///
-/// # Examples
 /// ```no_run
 /// # async fn run() -> anyhow::Result<()> {
 /// use plexspaces_sdk::GrpcClientConfig;
@@ -116,10 +114,9 @@ impl GrpcClientConfig {
                  (with_tls_files) or opt in with allow_insecure_transport for local development"
             );
         }
-        let mut endpoint =
-            Endpoint::from_shared(plexspaces_common::dial_endpoint(address, tls))
-                .with_context(|| format!("invalid node address {address}"))?
-                .connect_timeout(CONNECT_TIMEOUT);
+        let mut endpoint = Endpoint::from_shared(plexspaces_common::dial_endpoint(address, tls))
+            .with_context(|| format!("invalid node address {address}"))?
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(material) = &self.tls {
             let mut config =
                 ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&material.ca_pem));
@@ -162,7 +159,9 @@ impl tonic::service::Interceptor for BearerInterceptor {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         if let Some(header) = &self.header {
             if !request.metadata().contains_key("authorization") {
-                request.metadata_mut().insert("authorization", header.clone());
+                request
+                    .metadata_mut()
+                    .insert("authorization", header.clone());
             }
         }
         Ok(request)
@@ -176,25 +175,45 @@ mod tests {
 
     #[test]
     fn the_interceptor_adds_the_token_unless_the_call_has_its_own() {
-        let mut interceptor = GrpcClientConfig::new().with_bearer_token("abc").interceptor().unwrap();
+        let mut interceptor = GrpcClientConfig::new()
+            .with_bearer_token("abc")
+            .interceptor()
+            .unwrap();
 
         let plain = interceptor.call(Request::new(())).unwrap();
         assert_eq!(plain.metadata().get("authorization").unwrap(), "Bearer abc");
 
         let mut own = Request::new(());
-        own.metadata_mut().insert("authorization", "Bearer other".parse().unwrap());
-        assert_eq!(interceptor.call(own).unwrap().metadata().get("authorization").unwrap(), "Bearer other");
+        own.metadata_mut()
+            .insert("authorization", "Bearer other".parse().unwrap());
+        assert_eq!(
+            interceptor
+                .call(own)
+                .unwrap()
+                .metadata()
+                .get("authorization")
+                .unwrap(),
+            "Bearer other"
+        );
     }
 
     #[test]
     fn without_a_token_the_interceptor_adds_nothing() {
         let mut interceptor = GrpcClientConfig::new().interceptor().unwrap();
-        assert!(interceptor.call(Request::new(())).unwrap().metadata().get("authorization").is_none());
+        assert!(interceptor
+            .call(Request::new(()))
+            .unwrap()
+            .metadata()
+            .get("authorization")
+            .is_none());
     }
 
     #[test]
     fn a_token_that_is_not_a_header_value_is_refused() {
-        assert!(GrpcClientConfig::new().with_bearer_token("a\nb").interceptor().is_err());
+        assert!(GrpcClientConfig::new()
+            .with_bearer_token("a\nb")
+            .interceptor()
+            .is_err());
     }
 
     #[tokio::test]
@@ -206,7 +225,10 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("refusing to send a bearer token over plaintext"), "{error}");
+        assert!(
+            error.contains("refusing to send a bearer token over plaintext"),
+            "{error}"
+        );
 
         // Opted in: it gets as far as dialing, which fails because nothing listens.
         let error = GrpcClientConfig::new()
@@ -222,7 +244,10 @@ mod tests {
 
     #[test]
     fn a_missing_tls_file_names_the_path() {
-        let error = GrpcClientConfig::new().with_tls_files("/no/such/ca.pem", None).err().unwrap();
+        let error = GrpcClientConfig::new()
+            .with_tls_files("/no/such/ca.pem", None)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("/no/such/ca.pem"));
     }
 }

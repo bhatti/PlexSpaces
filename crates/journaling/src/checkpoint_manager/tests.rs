@@ -71,13 +71,33 @@ async fn entry_interval_is_measured_from_the_last_checkpoint() {
     let (manager, storage) = manager(config(10)).await;
 
     assert_eq!(manager.maybe_checkpoint(5, vec![1]).await.unwrap(), None);
-    assert_eq!(manager.maybe_checkpoint(15, vec![1, 2, 3, 4]).await.unwrap(), Some(15));
-    assert_eq!(manager.maybe_checkpoint(24, vec![1]).await.unwrap(), None, "only 9 entries since 15");
-    assert_eq!(manager.maybe_checkpoint(25, vec![1]).await.unwrap(), Some(25));
+    assert_eq!(
+        manager
+            .maybe_checkpoint(15, vec![1, 2, 3, 4])
+            .await
+            .unwrap(),
+        Some(15)
+    );
+    assert_eq!(
+        manager.maybe_checkpoint(24, vec![1]).await.unwrap(),
+        None,
+        "only 9 entries since 15"
+    );
+    assert_eq!(
+        manager.maybe_checkpoint(25, vec![1]).await.unwrap(),
+        Some(25)
+    );
 
     assert_eq!(manager.stats().checkpoints_created, 2);
     assert_eq!(manager.last_checkpoint_sequence(), 25);
-    assert_eq!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap().sequence, 25);
+    assert_eq!(
+        storage
+            .get_latest_checkpoint(&ctx(), "actor-1")
+            .await
+            .unwrap()
+            .sequence,
+        25
+    );
 }
 
 #[tokio::test]
@@ -97,12 +117,18 @@ async fn disabled_manager_never_checkpoints() {
 #[tokio::test]
 async fn time_interval_triggers_without_an_entry_interval() {
     let mut zero_elapsed = config(0);
-    zero_elapsed.time_interval = Some(prost_types::Duration { seconds: 0, nanos: 0 });
+    zero_elapsed.time_interval = Some(prost_types::Duration {
+        seconds: 0,
+        nanos: 0,
+    });
     let (due, _) = manager(zero_elapsed).await;
     assert!(due.is_due(1));
 
     let mut far = config(0);
-    far.time_interval = Some(prost_types::Duration { seconds: 3_600, nanos: 0 });
+    far.time_interval = Some(prost_types::Duration {
+        seconds: 3_600,
+        nanos: 0,
+    });
     let (not_due, _) = manager(far).await;
     assert!(!not_due.is_due(1_000_000));
 }
@@ -122,12 +148,29 @@ async fn seeding_measures_the_next_interval_from_the_restored_checkpoint() {
 async fn save_checkpoint_now_ignores_the_interval_but_not_duplicates() {
     let (manager, storage) = manager(config(1_000)).await;
 
-    assert_eq!(manager.save_checkpoint_now(3, vec![9]).await.unwrap(), Some(3));
-    assert_eq!(manager.save_checkpoint_now(3, vec![9]).await.unwrap(), None, "already checkpointed");
-    assert_eq!(manager.save_checkpoint_now(4, vec![9, 9]).await.unwrap(), Some(4));
+    assert_eq!(
+        manager.save_checkpoint_now(3, vec![9]).await.unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        manager.save_checkpoint_now(3, vec![9]).await.unwrap(),
+        None,
+        "already checkpointed"
+    );
+    assert_eq!(
+        manager.save_checkpoint_now(4, vec![9, 9]).await.unwrap(),
+        Some(4)
+    );
 
     assert_eq!(manager.stats().checkpoints_created, 2);
-    assert_eq!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap().state_data, vec![9, 9]);
+    assert_eq!(
+        storage
+            .get_latest_checkpoint(&ctx(), "actor-1")
+            .await
+            .unwrap()
+            .state_data,
+        vec![9, 9]
+    );
 }
 
 #[tokio::test]
@@ -137,10 +180,20 @@ async fn retention_prunes_older_checkpoints() {
     let (manager, storage) = manager(retained).await;
 
     for sequence in 1..=5 {
-        manager.save_checkpoint_now(sequence, vec![sequence as u8]).await.unwrap();
+        manager
+            .save_checkpoint_now(sequence, vec![sequence as u8])
+            .await
+            .unwrap();
     }
 
-    assert_eq!(storage.get_stats(&ctx(), Some("actor-1")).await.unwrap().total_checkpoints, 2);
+    assert_eq!(
+        storage
+            .get_stats(&ctx(), Some("actor-1"))
+            .await
+            .unwrap()
+            .total_checkpoints,
+        2
+    );
 }
 
 #[tokio::test]
@@ -148,10 +201,20 @@ async fn zero_retention_keeps_every_checkpoint() {
     let (manager, storage) = manager(config(1)).await;
 
     for sequence in 1..=3 {
-        manager.save_checkpoint_now(sequence, vec![1]).await.unwrap();
+        manager
+            .save_checkpoint_now(sequence, vec![1])
+            .await
+            .unwrap();
     }
 
-    assert_eq!(storage.get_stats(&ctx(), Some("actor-1")).await.unwrap().total_checkpoints, 3);
+    assert_eq!(
+        storage
+            .get_stats(&ctx(), Some("actor-1"))
+            .await
+            .unwrap()
+            .total_checkpoints,
+        3
+    );
 }
 
 #[tokio::test]
@@ -161,14 +224,17 @@ async fn auto_truncate_removes_entries_up_to_the_checkpoint() {
     let (manager, storage) = manager(truncating).await;
     for sequence in 1..=6 {
         storage
-            .append_entry(&ctx(), &JournalEntry {
-                id: ulid::Ulid::new().to_string(),
-                actor_id: "actor-1".to_string(),
-                sequence,
-                timestamp: None,
-                correlation_id: String::new(),
-                entry: Some(Entry::MessageProcessed(Default::default())),
-            })
+            .append_entry(
+                &ctx(),
+                &JournalEntry {
+                    id: ulid::Ulid::new().to_string(),
+                    actor_id: "actor-1".to_string(),
+                    sequence,
+                    timestamp: None,
+                    correlation_id: String::new(),
+                    entry: Some(Entry::MessageProcessed(Default::default())),
+                },
+            )
             .await
             .unwrap();
     }
@@ -176,7 +242,10 @@ async fn auto_truncate_removes_entries_up_to_the_checkpoint() {
     manager.save_checkpoint_now(4, vec![1]).await.unwrap();
 
     let remaining = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
-    assert_eq!(remaining.iter().map(|e| e.sequence).collect::<Vec<_>>(), [5, 6]);
+    assert_eq!(
+        remaining.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        [5, 6]
+    );
     assert_eq!(manager.stats().entries_truncated, 4);
 }
 
@@ -200,10 +269,20 @@ async fn uncompressed_round_trip_and_schema_version_stamp() {
 
     manager.save_checkpoint_now(1, vec![1, 2, 3]).await.unwrap();
 
-    let stored = storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap();
+    let stored = storage
+        .get_latest_checkpoint(&ctx(), "actor-1")
+        .await
+        .unwrap();
     assert_eq!(stored.state_data, vec![1, 2, 3]);
     assert_eq!(stored.state_schema_version, 1);
-    assert_eq!(manager.load_validated_checkpoint().await.unwrap().state_data, vec![1, 2, 3]);
+    assert_eq!(
+        manager
+            .load_validated_checkpoint()
+            .await
+            .unwrap()
+            .state_data,
+        vec![1, 2, 3]
+    );
 }
 
 #[cfg(any(feature = "compression-zstd", feature = "compression-snappy"))]
@@ -216,20 +295,39 @@ async fn assert_compression_round_trip(compression: CompressionType) {
 
     manager.save_checkpoint_now(1, state.clone()).await.unwrap();
 
-    let stored = storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap();
+    let stored = storage
+        .get_latest_checkpoint(&ctx(), "actor-1")
+        .await
+        .unwrap();
     assert_eq!(stored.compression, code);
-    assert!(stored.state_data.len() < state.len(), "the stored state is smaller");
+    assert!(
+        stored.state_data.len() < state.len(),
+        "the stored state is smaller"
+    );
     let loaded = manager.load_validated_checkpoint().await.unwrap();
     assert_eq!(loaded.state_data, state);
-    assert_eq!(loaded.compression, CompressionType::CompressionTypeNone as i32);
+    assert_eq!(
+        loaded.compression,
+        CompressionType::CompressionTypeNone as i32
+    );
 
     // Loading follows the compression the checkpoint was written with, not the current setting.
     let uncompressed = CheckpointManager::new(Arc::clone(&storage), ctx(), "actor-1", config(1), 1);
-    assert_eq!(uncompressed.load_validated_checkpoint().await.unwrap().state_data, state);
+    assert_eq!(
+        uncompressed
+            .load_validated_checkpoint()
+            .await
+            .unwrap()
+            .state_data,
+        state
+    );
 
     let mut corrupt = stored;
     corrupt.state_data = vec![0xFF; 16];
-    assert!(matches!(manager.decode_checkpoint(corrupt), Err(JournalError::Decompression(_))));
+    assert!(matches!(
+        manager.decode_checkpoint(corrupt),
+        Err(JournalError::Decompression(_))
+    ));
 }
 
 #[cfg(feature = "compression-zstd")]
@@ -287,7 +385,9 @@ async fn schema_version_rules() {
     let manager = CheckpointManager::new(storage, ctx(), "actor-1", config(1), 3);
 
     for accepted in [1, 2, 3] {
-        manager.validate_checkpoint_version(&checkpoint_with_version(accepted)).unwrap();
+        manager
+            .validate_checkpoint_version(&checkpoint_with_version(accepted))
+            .unwrap();
     }
     for rejected in [0, 4] {
         assert!(matches!(
@@ -306,7 +406,10 @@ async fn load_validated_checkpoint_reports_missing_and_incompatible() {
         Err(JournalError::CheckpointNotFound(_))
     ));
 
-    storage.save_checkpoint(&ctx(), &checkpoint_with_version(2)).await.unwrap();
+    storage
+        .save_checkpoint(&ctx(), &checkpoint_with_version(2))
+        .await
+        .unwrap();
     assert!(matches!(
         manager.load_validated_checkpoint().await,
         Err(JournalError::IncompatibleSchemaVersion { .. })

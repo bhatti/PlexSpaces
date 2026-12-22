@@ -166,7 +166,10 @@ impl OutboxRelayService {
             stop: watch::Sender::new(false),
         });
         let task = tokio::spawn(Self::supervise(inner.clone(), pending, reachable));
-        Ok(Arc::new(Self { inner, supervisor: Mutex::new(Some(task)) }))
+        Ok(Arc::new(Self {
+            inner,
+            supervisor: Mutex::new(Some(task)),
+        }))
     }
 
     async fn supervise(
@@ -209,7 +212,10 @@ const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 async fn resubscribe<E: plexspaces_common::event_bus::BusEvent>(
     bus: &EventBus,
 ) -> futures::stream::BoxStream<'static, E> {
-    tracing::warn!(topic = E::TOPIC, "outbox: event stream ended, resubscribing");
+    tracing::warn!(
+        topic = E::TOPIC,
+        "outbox: event stream ended, resubscribing"
+    );
     tokio::time::sleep(RESUBSCRIBE_DELAY).await;
     match bus.subscribe_system::<E>().await {
         Ok(stream) => stream,
@@ -223,7 +229,11 @@ async fn resubscribe<E: plexspaces_common::event_bus::BusEvent>(
 impl Inner {
     /// The relay for `key`, started if absent and below the cap. `None` at the cap: the sweep
     /// delivers that destination's messages once a slot frees up.
-    async fn ensure_relay(&self, ctx: &RequestContext, destination: &str) -> Option<Arc<OutboxRelay>> {
+    async fn ensure_relay(
+        &self,
+        ctx: &RequestContext,
+        destination: &str,
+    ) -> Option<Arc<OutboxRelay>> {
         let key = RelayKey {
             tenant: ctx.tenant_id().to_string(),
             namespace: ctx.namespace().to_string(),
@@ -235,7 +245,11 @@ impl Inner {
         if self.relays.lock().expect("relay map poisoned").len() >= self.max_destinations {
             return None;
         }
-        let channel = match self.repository.get_or_create(ctx, &channel_name(destination)).await {
+        let channel = match self
+            .repository
+            .get_or_create(ctx, &channel_name(destination))
+            .await
+        {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, destination, "outbox: cannot open channel");
@@ -278,7 +292,15 @@ impl Inner {
             let relay = relay.clone();
             async move { relay.run().await }
         });
-        relays.insert(key, Entry { relay: relay.clone(), channel, task, empty_ticks: 0 });
+        relays.insert(
+            key,
+            Entry {
+                relay: relay.clone(),
+                channel,
+                task,
+                empty_ticks: 0,
+            },
+        );
         Some(relay)
     }
 
@@ -296,7 +318,10 @@ impl Inner {
         {
             let mut last = self.last_expedite_ms.lock().expect("debounce map poisoned");
             let min = EXPEDITE_MIN_INTERVAL.as_millis() as i64;
-            if last.get(node_id).is_some_and(|&t| now.saturating_sub(t) < min) {
+            if last
+                .get(node_id)
+                .is_some_and(|&t| now.saturating_sub(t) < min)
+            {
                 return;
             }
             last.insert(node_id.to_string(), now);
@@ -327,7 +352,11 @@ impl Inner {
     /// Seed relays from the database, then retire relays whose channel stayed empty.
     async fn sweep(&self) {
         let limit = self.max_destinations.min(u32::MAX as usize) as u32;
-        match self.repository.pending_channels(OUTBOX_CHANNEL_PREFIX, limit).await {
+        match self
+            .repository
+            .pending_channels(OUTBOX_CHANNEL_PREFIX, limit)
+            .await
+        {
             Ok(due) => {
                 let due_keys: std::collections::HashSet<RelayKey> = due
                     .iter()
@@ -342,7 +371,8 @@ impl Inner {
                     .collect();
                 for key in &due_keys {
                     // tenant-source: the scope stored on the pending channel row.
-                    let ctx = RequestContext::new_without_auth(key.tenant.clone(), key.namespace.clone());
+                    let ctx =
+                        RequestContext::new_without_auth(key.tenant.clone(), key.namespace.clone());
                     let mut relay = self.ensure_relay(&ctx, &key.destination).await;
                     if relay.is_none() && self.evict_one_without_due_work(&due_keys) {
                         relay = self.ensure_relay(&ctx, &key.destination).await;
@@ -382,7 +412,9 @@ impl Inner {
         for (key, channel) in channels {
             let empty = matches!(channel.get_stats().await, Ok(s) if s.messages_pending == 0);
             let mut relays = self.relays.lock().expect("relay map poisoned");
-            let Some(entry) = relays.get_mut(&key) else { continue };
+            let Some(entry) = relays.get_mut(&key) else {
+                continue;
+            };
             entry.empty_ticks = if empty { entry.empty_ticks + 1 } else { 0 };
             if entry.empty_ticks >= RETIRE_AFTER_IDLE_TICKS {
                 if let Some(entry) = relays.remove(&key) {
@@ -406,7 +438,9 @@ impl OutboxService for OutboxRelayService {
         message: Message,
     ) -> Result<String, OutboxServiceError> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(OutboxServiceError::Backend("the outbox is shut down".to_string()));
+            return Err(OutboxServiceError::Backend(
+                "the outbox is shut down".to_string(),
+            ));
         }
         if destination_node_id.is_empty() {
             return Err(OutboxServiceError::UnknownDestination(String::new()));
@@ -449,15 +483,16 @@ impl OutboxService for OutboxRelayService {
             let relays = self.inner.relays.lock().expect("relay map poisoned");
             let scoped: Vec<(Arc<dyn Channel>, u32)> = relays
                 .iter()
-                .filter(|(k, _)| {
-                    k.tenant == ctx.tenant_id() && k.namespace == ctx.namespace()
-                })
+                .filter(|(k, _)| k.tenant == ctx.tenant_id() && k.namespace == ctx.namespace())
                 .map(|(_, e)| (e.channel.clone(), e.relay.limiter().in_flight()))
                 .collect();
             let active = scoped.len() as u32;
             (scoped, active)
         };
-        let mut status = OutboxStatus { active_destinations: active, ..Default::default() };
+        let mut status = OutboxStatus {
+            active_destinations: active,
+            ..Default::default()
+        };
         for (channel, in_flight) in scoped {
             let stats = channel.get_stats().await.map_err(backend)?;
             status.pending_count += stats.messages_pending;
@@ -525,7 +560,9 @@ mod tests {
     #[async_trait]
     impl MessageDelivery for Recorder {
         async fn deliver(&self, message: &Message) -> Result<(), DeliveryError> {
-            self.attempts.send((self.destination.clone(), message.id.clone())).ok();
+            self.attempts
+                .send((self.destination.clone(), message.id.clone()))
+                .ok();
             let failed = self
                 .failures
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -551,11 +588,18 @@ mod tests {
     }
 
     fn message(id: &str) -> Message {
-        Message { id: id.to_string(), payload: b"x".to_vec(), ..Default::default() }
+        Message {
+            id: id.to_string(),
+            payload: b"x".to_vec(),
+            ..Default::default()
+        }
     }
 
     fn config(max_destinations: u32) -> OutboxRuntimeConfig {
-        let day = prost_types::Duration { seconds: DAY, nanos: 0 };
+        let day = prost_types::Duration {
+            seconds: DAY,
+            nanos: 0,
+        };
         OutboxRuntimeConfig {
             enabled: true,
             // The supervisor's own ticks are not under test: sweeps are driven by hand.
@@ -581,7 +625,10 @@ mod tests {
             .unwrap();
         let clock = Arc::new(ManualClock::new());
         let repository = Arc::new(
-            SqlChannelRepository::from_sqlite_pool(pool).await.unwrap().with_clock(clock.clone()),
+            SqlChannelRepository::from_sqlite_pool(pool)
+                .await
+                .unwrap()
+                .with_clock(clock.clone()),
         );
         let bus = Arc::new(EventBus::new(Arc::new(ChannelServiceImpl::new())));
         let (tx, attempts) = mpsc::unbounded_channel();
@@ -602,7 +649,13 @@ mod tests {
         )
         .await
         .unwrap();
-        Fixture { service, repository, bus, clock, attempts }
+        Fixture {
+            service,
+            repository,
+            bus,
+            clock,
+            attempts,
+        }
     }
 
     async fn next_attempt(f: &mut Fixture) -> (String, String) {
@@ -626,7 +679,11 @@ mod tests {
     #[tokio::test]
     async fn an_enqueued_message_is_delivered_and_its_idle_relay_retires() {
         let mut f = fixture(8, 0).await;
-        let id = f.service.enqueue(&ctx(), "node-b", message("m1")).await.unwrap();
+        let id = f
+            .service
+            .enqueue(&ctx(), "node-b", message("m1"))
+            .await
+            .unwrap();
         assert_eq!(next_attempt(&mut f).await, ("node-b".to_string(), id));
         assert_eq!(f.service.active_destinations(), 1);
         sweeps_until(&f, || f.service.active_destinations() == 0).await;
@@ -635,8 +692,15 @@ mod tests {
     #[tokio::test]
     async fn a_reachability_event_redelivers_a_backed_off_message() {
         let mut f = fixture(8, 1).await;
-        f.service.enqueue(&ctx(), "node-b", message("m1")).await.unwrap();
-        assert_eq!(next_attempt(&mut f).await.1, "m1", "first attempt fails and backs off a day");
+        f.service
+            .enqueue(&ctx(), "node-b", message("m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_attempt(&mut f).await.1,
+            "m1",
+            "first attempt fails and backs off a day"
+        );
 
         // Each round is a fresh event; the clock step lets it pass the debounce. The nack may not
         // have settled when a round runs (a claimed message is not expedited), so rounds repeat
@@ -662,11 +726,18 @@ mod tests {
     #[tokio::test]
     async fn expedite_skips_other_destinations_and_reports_how_many_moved() {
         let mut f = fixture(8, 2).await;
-        f.service.enqueue(&ctx(), "node-b", message("m1")).await.unwrap();
+        f.service
+            .enqueue(&ctx(), "node-b", message("m1"))
+            .await
+            .unwrap();
         next_attempt(&mut f).await;
         let mut moved = 0;
         for _ in 0..200 {
-            assert_eq!(f.service.expedite("node-c").await.unwrap(), 0, "no relay for node-c");
+            assert_eq!(
+                f.service.expedite("node-c").await.unwrap(),
+                0,
+                "no relay for node-c"
+            );
             moved = f.service.expedite("node-b").await.unwrap();
             if moved > 0 {
                 break;
@@ -679,9 +750,19 @@ mod tests {
     #[tokio::test]
     async fn the_destination_cap_bounds_relays_but_never_an_enqueue() {
         let mut f = fixture(1, 0).await;
-        f.service.enqueue(&ctx(), "node-a", message("a1")).await.unwrap();
-        f.service.enqueue(&ctx(), "node-b", message("b1")).await.unwrap();
-        assert_eq!(f.service.active_destinations(), 1, "second destination has no relay yet");
+        f.service
+            .enqueue(&ctx(), "node-a", message("a1"))
+            .await
+            .unwrap();
+        f.service
+            .enqueue(&ctx(), "node-b", message("b1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.service.active_destinations(),
+            1,
+            "second destination has no relay yet"
+        );
         let mut delivered = std::collections::BTreeSet::new();
         delivered.insert(next_attempt(&mut f).await.1);
         // The idle relay retires after a few sweeps and frees the slot for the overflow.
@@ -701,9 +782,20 @@ mod tests {
     #[tokio::test]
     async fn a_relay_with_nothing_due_gives_up_its_slot_to_a_destination_that_has_work() {
         let mut f = fixture(1, 1).await;
-        f.service.enqueue(&ctx(), "node-a", message("a1")).await.unwrap();
-        assert_eq!(next_attempt(&mut f).await.1, "a1", "node-a fails and backs off a day");
-        let channel = f.repository.get_or_create(&ctx(), "outbox/node-b").await.unwrap();
+        f.service
+            .enqueue(&ctx(), "node-a", message("a1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_attempt(&mut f).await.1,
+            "a1",
+            "node-a fails and backs off a day"
+        );
+        let channel = f
+            .repository
+            .get_or_create(&ctx(), "outbox/node-b")
+            .await
+            .unwrap();
         channel.send(message("b1")).await.unwrap();
         for _ in 0..200 {
             f.service.inner.sweep().await;
@@ -719,24 +811,41 @@ mod tests {
     #[tokio::test]
     async fn rows_found_in_the_database_are_delivered_without_any_enqueue() {
         let mut f = fixture(8, 0).await;
-        let channel = f.repository.get_or_create(&ctx(), "outbox/node-z").await.unwrap();
+        let channel = f
+            .repository
+            .get_or_create(&ctx(), "outbox/node-z")
+            .await
+            .unwrap();
         channel.send(message("left-over")).await.unwrap();
         f.service.inner.sweep().await;
-        assert_eq!(next_attempt(&mut f).await, ("node-z".to_string(), "left-over".to_string()));
+        assert_eq!(
+            next_attempt(&mut f).await,
+            ("node-z".to_string(), "left-over".to_string())
+        );
     }
 
     #[tokio::test]
     async fn status_reports_the_callers_scope_and_shutdown_refuses_enqueues() {
         let mut f = fixture(8, 0).await;
-        f.service.enqueue(&ctx(), "node-b", message("m1")).await.unwrap();
+        f.service
+            .enqueue(&ctx(), "node-b", message("m1"))
+            .await
+            .unwrap();
         next_attempt(&mut f).await;
         let other = RequestContext::new_without_auth("other".to_string(), "ns".to_string());
         assert_eq!(f.service.status(&other).await.unwrap().pending_count, 0);
-        assert_eq!(f.service.status(&ctx()).await.unwrap().active_destinations, 1);
+        assert_eq!(
+            f.service.status(&ctx()).await.unwrap().active_destinations,
+            1
+        );
 
         f.service.shutdown(Duration::from_secs(30)).await;
         assert_eq!(f.service.active_destinations(), 0);
-        let err = f.service.enqueue(&ctx(), "node-b", message("m2")).await.unwrap_err();
+        let err = f
+            .service
+            .enqueue(&ctx(), "node-b", message("m2"))
+            .await
+            .unwrap_err();
         assert!(matches!(err, OutboxServiceError::Backend(_)));
     }
 
@@ -749,7 +858,9 @@ mod tests {
             Err(OutboxServiceError::UnknownDestination(_))
         ));
         assert!(matches!(
-            f.service.enqueue(&empty_tenant, "node-b", message("m")).await,
+            f.service
+                .enqueue(&empty_tenant, "node-b", message("m"))
+                .await,
             Err(OutboxServiceError::ScopeInvalid(_))
         ));
     }

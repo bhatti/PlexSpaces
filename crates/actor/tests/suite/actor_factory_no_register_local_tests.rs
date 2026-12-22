@@ -25,11 +25,10 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::Message;
+use plexspaces_actor::{actor_factory_impl::ActorFactoryImpl, ActorFactory};
 use plexspaces_actor::{
-    actor_factory_impl::ActorFactoryImpl, ActorFactory,
-};
-use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType, RequestContextExt, ServiceLocator,
+    Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
+    RequestContextExt, ServiceLocator,
 };
 use plexspaces_test_utils::messages::create_test_message;
 use std::collections::HashMap;

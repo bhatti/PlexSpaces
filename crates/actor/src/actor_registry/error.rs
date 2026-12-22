@@ -132,17 +132,21 @@ impl ActorRegistryError {
         match self {
             Self::Timeout => ActorRefError::Timeout,
             Self::ActorStopped => ActorRefError::ActorTerminated,
-            Self::ActorNotFound(id) => {
-                ActorRefError::ActorNotFound(crate::ActorId::from_canonical(&id).unwrap_or_else(
-                    |_| {
-                        crate::ActorId::new(&id, "unknown", "default", "unknown")
-                            .unwrap_or_else(|_| target.clone())
-                    },
-                ))
-            }
-            Self::MailboxFull { depth, capacity, retry_after_ms } => {
-                ActorRefError::MailboxFull { depth, capacity, retry_after_ms }
-            }
+            Self::ActorNotFound(id) => ActorRefError::ActorNotFound(
+                crate::ActorId::from_canonical(&id).unwrap_or_else(|_| {
+                    crate::ActorId::new(&id, "unknown", "default", "unknown")
+                        .unwrap_or_else(|_| target.clone())
+                }),
+            ),
+            Self::MailboxFull {
+                depth,
+                capacity,
+                retry_after_ms,
+            } => ActorRefError::MailboxFull {
+                depth,
+                capacity,
+                retry_after_ms,
+            },
             Self::VisibilityDenied(message) => ActorRefError::VisibilityDenied(message),
             Self::NamespaceNotAllowed => ActorRefError::NamespaceNotAllowed,
             failed @ (Self::LookupFailed(_)
@@ -177,9 +181,10 @@ impl From<ActorRegistryError> for tonic::Status {
                 let mut status = tonic::Status::resource_exhausted(format!(
                     "Mailbox full; retry after {retry_after_ms}ms"
                 ));
-                status
-                    .metadata_mut()
-                    .insert("retry-after-ms", tonic::metadata::MetadataValue::from(retry_after_ms));
+                status.metadata_mut().insert(
+                    "retry-after-ms",
+                    tonic::metadata::MetadataValue::from(retry_after_ms),
+                );
                 status
             }
             ActorRegistryError::TooManyAsksInFlight => {
@@ -208,9 +213,11 @@ impl From<ActorRegistryError> for tonic::Status {
             ActorRegistryError::SendFailed(detail) => {
                 withhold_detail("Send failed", "send_failed", &detail)
             }
-            ActorRegistryError::DependencyUnavailable(detail) => {
-                withhold_detail("A required service is unavailable", "dependency_unavailable", &detail)
-            }
+            ActorRegistryError::DependencyUnavailable(detail) => withhold_detail(
+                "A required service is unavailable",
+                "dependency_unavailable",
+                &detail,
+            ),
         }
     }
 }
@@ -218,7 +225,11 @@ impl From<ActorRegistryError> for tonic::Status {
 /// An INTERNAL status with a fixed text: the detail names internal state (urls, node ids, store
 /// errors) that callers must not see, so it is only logged.
 fn withhold_detail(fixed: &'static str, kind: &'static str, detail: &str) -> tonic::Status {
-    tracing::debug!(kind, detail, "registry error detail withheld from the caller");
+    tracing::debug!(
+        kind,
+        detail,
+        "registry error detail withheld from the caller"
+    );
     tonic::Status::internal(fixed)
 }
 
@@ -242,7 +253,9 @@ impl From<ActorRefError> for ActorRegistryError {
             | ActorRefError::SendFailed(_)
             | ActorRefError::ActorTerminated
             | ActorRefError::ActorStopping(_)
-            | ActorRefError::RemoteNotImplemented(_)) => ActorRegistryError::SendFailed(failed.to_string()),
+            | ActorRefError::RemoteNotImplemented(_)) => {
+                ActorRegistryError::SendFailed(failed.to_string())
+            }
         }
     }
 }
@@ -271,17 +284,41 @@ mod tests {
 
     #[test]
     fn every_registry_error_maps_to_its_grpc_code() {
-        assert_eq!(code(ActorRegistryError::ActorNotFound("a".into())), Code::NotFound);
+        assert_eq!(
+            code(ActorRegistryError::ActorNotFound("a".into())),
+            Code::NotFound
+        );
         assert_eq!(code(ActorRegistryError::Timeout), Code::DeadlineExceeded);
-        assert_eq!(code(ActorRegistryError::TooManyAsksInFlight), Code::ResourceExhausted);
-        assert_eq!(code(ActorRegistryError::VisibilityDenied("x".into())), Code::PermissionDenied);
-        assert_eq!(code(ActorRegistryError::LinkMonitorDenied("x".into())), Code::PermissionDenied);
-        assert_eq!(code(ActorRegistryError::NamespaceNotAllowed), Code::PermissionDenied);
-        assert_eq!(code(ActorRegistryError::InvalidOperation("x")), Code::InvalidArgument);
-        assert_eq!(code(ActorRegistryError::LimitReached("x")), Code::ResourceExhausted);
+        assert_eq!(
+            code(ActorRegistryError::TooManyAsksInFlight),
+            Code::ResourceExhausted
+        );
+        assert_eq!(
+            code(ActorRegistryError::VisibilityDenied("x".into())),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            code(ActorRegistryError::LinkMonitorDenied("x".into())),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            code(ActorRegistryError::NamespaceNotAllowed),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            code(ActorRegistryError::InvalidOperation("x")),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            code(ActorRegistryError::LimitReached("x")),
+            Code::ResourceExhausted
+        );
         assert_eq!(code(ActorRegistryError::OperationInProgress), Code::Aborted);
         assert_eq!(code(ActorRegistryError::ActorStopped), Code::Unavailable);
-        assert_eq!(code(ActorRegistryError::RemoteNodeUnavailable), Code::Internal);
+        assert_eq!(
+            code(ActorRegistryError::RemoteNodeUnavailable),
+            Code::Internal
+        );
         for failure in [
             ActorRegistryError::LookupFailed("x".into()),
             ActorRegistryError::RegistrationFailed("x".into()),
@@ -304,7 +341,11 @@ mod tests {
             ActorRegistryError::DependencyUnavailable(secret.into()),
         ] {
             let status = tonic::Status::from(failure);
-            assert!(!status.message().contains("10.0.0.7"), "{}", status.message());
+            assert!(
+                !status.message().contains("10.0.0.7"),
+                "{}",
+                status.message()
+            );
             assert!(!status.message().is_empty());
         }
     }
@@ -331,6 +372,9 @@ mod tests {
     #[test]
     fn a_namespace_denial_carries_the_one_fixed_text() {
         let status = tonic::Status::from(ActorRegistryError::NamespaceNotAllowed);
-        assert_eq!(status.message(), plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE);
+        assert_eq!(
+            status.message(),
+            plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE
+        );
     }
 }

@@ -43,7 +43,7 @@
 //! A token is verified at upgrade, but a session can outlive it. The session therefore ends,
 //! with a WebSocket close frame (code 1008, policy violation), at the token's `exp` ("token
 //! expired") and, for a token that carries a `jti` (API tokens), when a recheck made every
-//! [`WS_REVOCATION_RECHECK`] finds it revoked ("token revoked"). A failed or impossible recheck
+//! `WS_REVOCATION_RECHECK` finds it revoked ("token revoked"). A failed or impossible recheck
 //! keeps the session (the upgrade already failed closed on the same lookup) and is counted in
 //! `plexspaces_ws_revocation_recheck_errors_total`. With authentication off there is no cutoff.
 //! The reason every session ends is counted in `plexspaces_ws_sessions_closed_total`.
@@ -83,8 +83,8 @@ use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt};
 use crate::http_gateway::{identity_of, scoped_grpc_request};
 use crate::http_jwt::{JwtClaims, JwtKeyPair};
 use crate::ws_registry::{
-    AdmissionRefusal, Registration, SessionEnd, SessionEntryGuard, SessionLifecycle,
-    SessionPermit, WsRegistry, WsSession,
+    AdmissionRefusal, Registration, SessionEnd, SessionEntryGuard, SessionLifecycle, SessionPermit,
+    WsRegistry, WsSession,
 };
 use crate::ws_transport_client::WsPendingAsks;
 
@@ -113,7 +113,9 @@ impl CachedSysinfo {
     pub fn new() -> Self {
         Self {
             hints: None,
-            refreshed_at: Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or(Instant::now()),
+            refreshed_at: Instant::now()
+                .checked_sub(Duration::from_secs(3600))
+                .unwrap_or(Instant::now()),
             ttl: Duration::from_secs(2),
         }
     }
@@ -142,9 +144,9 @@ pub struct WsRouteState {
     /// JWT key pair for verifying bearer tokens. None when auth is disabled.
     pub jwt_key_pair: Option<Arc<JwtKeyPair>>,
     /// Shared sysinfo cache for NodePing responses (2 s TTL).
-    /// Wrapped in Arc<RwLock> so all WS connections share one cache entry.
+    /// Wrapped in `Arc<RwLock<..>>` so all WS connections share one cache entry.
     pub sysinfo_cache: Arc<tokio::sync::RwLock<CachedSysinfo>>,
-    /// The node's revocation list, asked every [`WS_REVOCATION_RECHECK`] about the `jti` of a
+    /// The node's revocation list, asked every `WS_REVOCATION_RECHECK` about the `jti` of a
     /// session's token. `None` keeps such sessions open (and counts the missed recheck).
     pub token_repo: Option<Arc<dyn ApiTokenRepository>>,
     /// The node clock, read once per upgrade to turn the token's `exp` into a deadline.
@@ -211,7 +213,11 @@ impl SessionCutoff {
         now: tokio::time::Instant,
     ) -> Self {
         let Some(claims) = claims.filter(|_| !auth_disabled) else {
-            return Self { deadline: None, jti: None, ended: None };
+            return Self {
+                deadline: None,
+                jti: None,
+                ended: None,
+            };
         };
         let remaining_ms = claims.exp.saturating_mul(1000).saturating_sub(now_ms);
         let exp_in = Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(0));
@@ -270,7 +276,10 @@ impl CloseReason {
             Self::Replaced => "session replaced",
             Self::Client | Self::Error => return None,
         };
-        Some(CloseFrame { code: close_code::POLICY, reason: reason.into() })
+        Some(CloseFrame {
+            code: close_code::POLICY,
+            reason: reason.into(),
+        })
     }
 }
 
@@ -287,7 +296,10 @@ pub fn ws_router(state: WsRouteState) -> Router {
     };
     Router::new()
         .route(super::policy_gate::WS.path, get(ws_upgrade_handler))
-        .route_layer(axum::middleware::from_fn_with_state(policy, require_allowed_origin))
+        .route_layer(axum::middleware::from_fn_with_state(
+            policy,
+            require_allowed_origin,
+        ))
         .with_state(state)
 }
 
@@ -327,7 +339,11 @@ async fn require_allowed_origin(
         return next.run(request).await;
     }
     metrics::counter!("plexspaces_ws_upgrades_refused_total", "reason" => "origin").increment(1);
-    (StatusCode::FORBIDDEN, [(CONTENT_TYPE, "application/json")], ORIGIN_REFUSED_BODY)
+    (
+        StatusCode::FORBIDDEN,
+        [(CONTENT_TYPE, "application/json")],
+        ORIGIN_REFUSED_BODY,
+    )
         .into_response()
 }
 
@@ -378,10 +394,15 @@ async fn ws_upgrade_handler(
     // The read buffer is allocated eagerly per connection; 16 KiB keeps idle sessions cheap and
     // larger frames are simply read in chunks (numbers: docs/websocket.md).
     ws.read_buffer_size(16 * 1024)
-        .max_frame_size(256 * 1024)         // 256 KiB per frame
-        .max_message_size(1024 * 1024)    // 1 MiB per reassembled message
+        .max_frame_size(256 * 1024) // 256 KiB per frame
+        .max_message_size(1024 * 1024) // 1 MiB per reassembled message
         .on_upgrade(move |socket| {
-            let who = SessionOwner { tenant_id, user_id, identity, permit };
+            let who = SessionOwner {
+                tenant_id,
+                user_id,
+                identity,
+                permit,
+            };
             handle_ws_connection(socket, who, cutoff, state)
         })
         .into_response()
@@ -390,12 +411,14 @@ async fn ws_upgrade_handler(
 /// The refusal of an upgrade over a session cap: 429 for the tenant's cap, 503 for the node's.
 fn refuse_upgrade(refusal: AdmissionRefusal, tenant_id: &str) -> axum::response::Response {
     let (status, message) = match refusal {
-        AdmissionRefusal::TenantCap => {
-            (StatusCode::TOO_MANY_REQUESTS, "tenant session limit reached")
-        }
-        AdmissionRefusal::GlobalCap => {
-            (StatusCode::SERVICE_UNAVAILABLE, "node session limit reached")
-        }
+        AdmissionRefusal::TenantCap => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "tenant session limit reached",
+        ),
+        AdmissionRefusal::GlobalCap => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node session limit reached",
+        ),
     };
     count_cap_refusal(refusal, tenant_id);
     (status, message).into_response()
@@ -469,7 +492,10 @@ fn upgrade_tenant_id(
             // part of the node id, so it must obey the same rule as every other tenant name.
             if !tenant.is_empty() {
                 plexspaces_common::validate_tenant_name(&tenant, false).map_err(|error| {
-                    (StatusCode::BAD_REQUEST, format!("x-tenant-id is not a valid tenant: {error}"))
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("x-tenant-id is not a valid tenant: {error}"),
+                    )
                 })?;
             }
             Ok(tenant)
@@ -492,9 +518,8 @@ const NODE_REGISTRY_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MEMBERSHIP_END_TIMEOUT: Duration = Duration::from_secs(25);
 /// Longest a same-user reconnect waits for the old session to close and leave the registry:
 /// the worst close (flush plus membership end) and a 10 s margin, so a slow close is not a refusal.
-const REPLACE_WAIT: Duration = Duration::from_secs(
-    CLOSE_FLUSH_TIMEOUT.as_secs() + MEMBERSHIP_END_TIMEOUT.as_secs() + 10,
-);
+const REPLACE_WAIT: Duration =
+    Duration::from_secs(CLOSE_FLUSH_TIMEOUT.as_secs() + MEMBERSHIP_END_TIMEOUT.as_secs() + 10);
 
 async fn handle_ws_connection(
     socket: WebSocket,
@@ -502,7 +527,12 @@ async fn handle_ws_connection(
     mut cutoff: SessionCutoff,
     state: WsRouteState,
 ) {
-    let SessionOwner { tenant_id, user_id, identity, permit } = owner;
+    let SessionOwner {
+        tenant_id,
+        user_id,
+        identity,
+        permit,
+    } = owner;
     let (mut ws_sender, mut ws_receiver) = StreamExt::split(socket);
     let (tx, rx) = mpsc::channel::<Vec<u8>>(WS_CHANNEL_CAPACITY);
 
@@ -532,7 +562,9 @@ async fn handle_ws_connection(
     cutoff.ended = Some(session.lifecycle.subscribe());
     // The guard frees the id even if this task panics or is aborted; `close_session` removes it
     // in order.
-    let Some(_entry) = open_session(&mut ws_sender, &state.ws_registry, session, ack_request_id).await else {
+    let Some(_entry) =
+        open_session(&mut ws_sender, &state.ws_registry, session, ack_request_id).await
+    else {
         return;
     };
 
@@ -693,8 +725,13 @@ where
         Registration::DoesNotFitCaps(refusal) => {
             count_cap_refusal(refusal, &tenant_id);
             let message = "session limit reached".to_string();
-            send_registration_error(ws_sender, ack_request_id, WS_ERROR_RESOURCE_EXHAUSTED, message)
-                .await;
+            send_registration_error(
+                ws_sender,
+                ack_request_id,
+                WS_ERROR_RESOURCE_EXHAUSTED,
+                message,
+            )
+            .await;
             return None;
         }
     }
@@ -743,7 +780,9 @@ impl ThinMembership {
         if let Some(ended) = self.ended.take() {
             let _ = ended.send(());
         }
-        let Some(mut task) = self.task.take() else { return };
+        let Some(mut task) = self.task.take() else {
+            return;
+        };
         match tokio::time::timeout(MEMBERSHIP_END_TIMEOUT, &mut task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(error = %error, "thin node membership task failed"),
@@ -787,24 +826,28 @@ fn start_thin_membership(
     let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_waiting = waiting.clone();
     let task = tokio::spawn(async move {
-        let registered =
-            tokio::time::timeout(NODE_REGISTRY_CALL_TIMEOUT, nr.register_node(&ctx, registration));
+        let registered = tokio::time::timeout(
+            NODE_REGISTRY_CALL_TIMEOUT,
+            nr.register_node(&ctx, registration),
+        );
         match registered.await {
             Ok(Ok(_)) => {
                 metrics::counter!("plexspaces_ws_thin_node_registered_total").increment(1);
             }
             Ok(Err(e)) => {
                 warn!(node_id = %node_id, error = %e, "failed to register thin node in NodeRegistry");
-                metrics::counter!("plexspaces_ws_thin_node_registration_errors_total")
-                    .increment(1);
+                metrics::counter!("plexspaces_ws_thin_node_registration_errors_total").increment(1);
             }
             Err(_) => record_registry_timeout("register"),
         }
         task_waiting.store(true, std::sync::atomic::Ordering::SeqCst);
         // A dropped sender (the handler went away) also ends the membership.
         let _ = ended_rx.await;
-        match tokio::time::timeout(NODE_REGISTRY_CALL_TIMEOUT, nr.unregister_node(&ctx, &node_id))
-            .await
+        match tokio::time::timeout(
+            NODE_REGISTRY_CALL_TIMEOUT,
+            nr.unregister_node(&ctx, &node_id),
+        )
+        .await
         {
             Ok(Ok(_)) => {
                 metrics::counter!("plexspaces_ws_thin_node_unregistered_total").increment(1);
@@ -817,7 +860,11 @@ fn start_thin_membership(
             Err(_) => record_registry_timeout("unregister"),
         }
     });
-    Some(ThinMembership { ended: Some(ended), waiting, task: Some(task) })
+    Some(ThinMembership {
+        ended: Some(ended),
+        waiting,
+        task: Some(task),
+    })
 }
 
 /// Processes incoming frames until the socket closes or errors or the token's cutoff is reached;
@@ -1079,8 +1126,12 @@ async fn await_registration(
     };
     if let Err(error) = plexspaces_common::validate_node_client_id(&client_id) {
         warn!(tenant_id = %tenant_id, error = %error, "WS registration refused: invalid node_id");
-        refuse_registration(ws_sender, frame.request_id, &format!("invalid node_id: {error}"))
-            .await;
+        refuse_registration(
+            ws_sender,
+            frame.request_id,
+            &format!("invalid node_id: {error}"),
+        )
+        .await;
         return Err(());
     }
     let node_id = plexspaces_common::thin_node_id(tenant_id, &client_id);
@@ -1112,8 +1163,13 @@ async fn refuse_registration(
             error_message: error_message.to_string(),
         })),
     };
-    let _ = ws_sender.send(Message::Binary(ack.encode_to_vec().into())).await;
-    let frame = CloseFrame { code: close_code::POLICY, reason: "registration refused".into() };
+    let _ = ws_sender
+        .send(Message::Binary(ack.encode_to_vec().into()))
+        .await;
+    let frame = CloseFrame {
+        code: close_code::POLICY,
+        reason: "registration refused".into(),
+    };
     let _ = ws_sender.send(Message::Close(Some(frame))).await;
 }
 
@@ -1240,9 +1296,19 @@ fn try_send_logged(tx: &mpsc::Sender<Vec<u8>>, frame: WsFrame, what: &str, node_
 /// Acks a heartbeat and forwards it to the NodeRegistry so SWIM treats the thin node as alive
 /// while connected.
 async fn handle_heartbeat(request_id: String, session: &FrameSession<'_>, state: &WsRouteState) {
-    let FrameSession { node_id, session_id, tenant_id, tx, .. } = *session;
+    let FrameSession {
+        node_id,
+        session_id,
+        tenant_id,
+        tx,
+        ..
+    } = *session;
     // A session that no longer holds the id neither acks nor refreshes the successor's row.
-    if !state.ws_registry.update_heartbeat(node_id, session_id).await {
+    if !state
+        .ws_registry
+        .update_heartbeat(node_id, session_id)
+        .await
+    {
         return;
     }
     let ack = WsFrame {
@@ -1309,9 +1375,10 @@ async fn resource_hints(
             }
         }
     }
-    let fresh = tokio::task::spawn_blocking(plexspaces_services::node_service::local_resource_hints)
-        .await
-        .ok();
+    let fresh =
+        tokio::task::spawn_blocking(plexspaces_services::node_service::local_resource_hints)
+            .await
+            .ok();
     let mut guard = state.sysinfo_cache.write().await;
     guard.hints = fresh.clone();
     guard.refreshed_at = Instant::now();
@@ -1327,7 +1394,12 @@ async fn handle_tell(
 ) {
     use plexspaces_proto::actor::v1::actor_service_server::ActorService as ActorServiceTrait;
 
-    let FrameSession { tenant_id, tx, identity, .. } = *session;
+    let FrameSession {
+        tenant_id,
+        tx,
+        identity,
+        ..
+    } = *session;
     let namespace = req.namespace.clone();
     let actor_type = req.actor_type.clone();
     // A scope that is not a valid header value fails the tell (it is never sent unscoped).
@@ -1373,7 +1445,12 @@ async fn handle_ask(
 ) {
     use plexspaces_proto::actor::v1::actor_service_server::ActorService as ActorServiceTrait;
 
-    let FrameSession { tenant_id, tx, identity, .. } = *session;
+    let FrameSession {
+        tenant_id,
+        tx,
+        identity,
+        ..
+    } = *session;
     let namespace = req.namespace.clone();
     let actor_type = req.actor_type.clone();
 
@@ -1462,7 +1539,10 @@ mod tests {
     type LookupFn = fn(String) -> Lookup;
 
     /// A message stream the test feeds by hand; it stays open while the sender is alive.
-    fn feed() -> (mpsc::Sender<Result<Message, axum::Error>>, ReceiverStream<Result<Message, axum::Error>>) {
+    fn feed() -> (
+        mpsc::Sender<Result<Message, axum::Error>>,
+        ReceiverStream<Result<Message, axum::Error>>,
+    ) {
         let (sender, receiver) = mpsc::channel(8);
         (sender, ReceiverStream::new(receiver))
     }
@@ -1501,8 +1581,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_session_ends_at_exp_with_reason_expired() {
-        let (reason, elapsed) =
-            run(cutoff(Some(Duration::from_secs(30)), None), None::<LookupFn>).await;
+        let (reason, elapsed) = run(
+            cutoff(Some(Duration::from_secs(30)), None),
+            None::<LookupFn>,
+        )
+        .await;
 
         assert_eq!(reason, CloseReason::Expired);
         assert_eq!(elapsed, Duration::from_secs(30));
@@ -1511,7 +1594,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_already_expired_token_ends_the_session_at_once_without_handling_a_frame() {
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![1].into()))).await.unwrap();
+        sender
+            .send(Ok(Message::Binary(vec![1].into())))
+            .await
+            .unwrap();
         let handled = AtomicUsize::new(0);
         let start = Instant::now();
 
@@ -1519,7 +1605,9 @@ mod tests {
             &mut messages,
             cutoff(Some(Duration::ZERO), None),
             None::<LookupFn>,
-            |_| async { handled.fetch_add(1, Ordering::SeqCst); },
+            |_| async {
+                handled.fetch_add(1, Ordering::SeqCst);
+            },
         )
         .await;
 
@@ -1533,8 +1621,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let check = lookup(vec![Ok(false), Ok(true)], calls.clone());
 
-        let (reason, elapsed) =
-            run(cutoff(Some(Duration::from_secs(3600)), Some("jti-1")), Some(check)).await;
+        let (reason, elapsed) = run(
+            cutoff(Some(Duration::from_secs(3600)), Some("jti-1")),
+            Some(check),
+        )
+        .await;
 
         assert_eq!(reason, CloseReason::Revoked);
         assert_eq!(elapsed, 2 * WS_REVOCATION_RECHECK);
@@ -1546,10 +1637,16 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let check = lookup(vec![Ok(true)], calls.clone());
 
-        let (reason, elapsed) =
-            run(cutoff(Some(Duration::from_secs(3600)), Some("jti-1")), Some(check)).await;
+        let (reason, elapsed) = run(
+            cutoff(Some(Duration::from_secs(3600)), Some("jti-1")),
+            Some(check),
+        )
+        .await;
 
-        assert_eq!((reason, elapsed), (CloseReason::Revoked, WS_REVOCATION_RECHECK));
+        assert_eq!(
+            (reason, elapsed),
+            (CloseReason::Revoked, WS_REVOCATION_RECHECK)
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1559,8 +1656,11 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let check = lookup(vec![Err("db down")], calls.clone());
 
-            let (reason, elapsed) =
-                run(cutoff(Some(Duration::from_secs(150)), Some("jti-1")), Some(check)).await;
+            let (reason, elapsed) = run(
+                cutoff(Some(Duration::from_secs(150)), Some("jti-1")),
+                Some(check),
+            )
+            .await;
 
             // Ticks at 60 s and 120 s failed; the session lived until its exp.
             assert_eq!(reason, CloseReason::Expired);
@@ -1579,8 +1679,11 @@ mod tests {
     #[test]
     fn a_node_without_a_revocation_list_keeps_the_session_and_counts_each_missed_recheck() {
         let totals = plexspaces_actor::test_metrics::counter_totals_async_paused(async {
-            let (reason, elapsed) =
-                run(cutoff(Some(Duration::from_secs(150)), Some("jti-1")), None::<LookupFn>).await;
+            let (reason, elapsed) = run(
+                cutoff(Some(Duration::from_secs(150)), Some("jti-1")),
+                None::<LookupFn>,
+            )
+            .await;
 
             assert_eq!(reason, CloseReason::Expired);
             assert_eq!(elapsed, Duration::from_secs(150));
@@ -1602,7 +1705,10 @@ mod tests {
         let (reason, elapsed) =
             run(cutoff(Some(Duration::from_secs(300)), None), Some(check)).await;
 
-        assert_eq!((reason, elapsed), (CloseReason::Expired, Duration::from_secs(300)));
+        assert_eq!(
+            (reason, elapsed),
+            (CloseReason::Expired, Duration::from_secs(300))
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -1618,7 +1724,10 @@ mod tests {
 
         // A virtual day passes without the session ending.
         tokio::time::advance(Duration::from_secs(24 * 3600)).await;
-        assert!(futures::FutureExt::now_or_never(&mut session).is_none(), "the session ended");
+        assert!(
+            futures::FutureExt::now_or_never(&mut session).is_none(),
+            "the session ended"
+        );
         sender.send(Ok(Message::Close(None))).await.unwrap();
 
         assert_eq!(session.await, CloseReason::Client);
@@ -1627,9 +1736,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn binary_frames_reach_the_handler_and_a_client_close_ends_the_session() {
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![7].into()))).await.unwrap();
+        sender
+            .send(Ok(Message::Binary(vec![7].into())))
+            .await
+            .unwrap();
         sender.send(Ok(Message::Ping(vec![].into()))).await.unwrap();
-        sender.send(Ok(Message::Binary(vec![8, 9].into()))).await.unwrap();
+        sender
+            .send(Ok(Message::Binary(vec![8, 9].into())))
+            .await
+            .unwrap();
         sender.send(Ok(Message::Close(None))).await.unwrap();
         let mut seen = Vec::new();
 
@@ -1667,7 +1782,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_frame_handler_that_never_completes_is_cut_off_at_exp() {
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![1].into()))).await.unwrap();
+        sender
+            .send(Ok(Message::Binary(vec![1].into())))
+            .await
+            .unwrap();
         let start = Instant::now();
 
         let reason = serve_until_ended(
@@ -1684,12 +1802,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_revocation_lookup_that_never_completes_is_cut_off_at_exp() {
-        let never = |_jti: String| {
-            std::future::pending::<Result<bool, ApiTokenRepositoryError>>()
-        };
+        let never = |_jti: String| std::future::pending::<Result<bool, ApiTokenRepositoryError>>();
 
-        let (reason, elapsed) =
-            run(cutoff(Some(Duration::from_secs(90)), Some("jti-1")), Some(never)).await;
+        let (reason, elapsed) = run(
+            cutoff(Some(Duration::from_secs(90)), Some("jti-1")),
+            Some(never),
+        )
+        .await;
 
         // The lookup started at 60 s and was still pending at exp.
         assert_eq!(reason, CloseReason::Expired);
@@ -1719,7 +1838,12 @@ mod tests {
             )
         };
         assert_eq!(
-            [closed("expired"), closed("revoked"), closed("client"), closed("error")],
+            [
+                closed("expired"),
+                closed("revoked"),
+                closed("client"),
+                closed("error")
+            ],
             [2, 1, 1, 1]
         );
     }
@@ -1747,7 +1871,9 @@ mod tests {
     }
 
     fn expired_close() -> CloseFrame {
-        CloseReason::Expired.close_frame().expect("expired sends a close frame")
+        CloseReason::Expired
+            .close_frame()
+            .expect("expired sends a close frame")
     }
 
     #[tokio::test(start_paused = true)]
@@ -1763,7 +1889,10 @@ mod tests {
 
         assert_eq!(
             sent(received),
-            vec![Message::Binary(vec![1].into()), Message::Binary(vec![2].into())]
+            vec![
+                Message::Binary(vec![1].into()),
+                Message::Binary(vec![2].into())
+            ]
         );
     }
 
@@ -1834,7 +1963,11 @@ mod tests {
     }
 
     fn claims(exp: i64, jti: Option<&str>) -> JwtClaims {
-        JwtClaims { exp, jti: jti.map(str::to_string), ..Default::default() }
+        JwtClaims {
+            exp,
+            jti: jti.map(str::to_string),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1852,8 +1985,12 @@ mod tests {
     #[test]
     fn an_exp_in_the_past_gives_a_deadline_of_now() {
         let now = Instant::now();
-        let built =
-            SessionCutoff::of(false, Some(&claims(1_699_999_000, None)), 1_700_000_000_000, now);
+        let built = SessionCutoff::of(
+            false,
+            Some(&claims(1_699_999_000, None)),
+            1_700_000_000_000,
+            now,
+        );
 
         assert_eq!(built.deadline, Some(now));
     }
@@ -1869,7 +2006,12 @@ mod tests {
     #[test]
     fn with_authentication_off_there_is_no_cutoff_even_with_claims() {
         let now = Instant::now();
-        let built = SessionCutoff::of(true, Some(&claims(1, Some("jti-1"))), 1_700_000_000_000, now);
+        let built = SessionCutoff::of(
+            true,
+            Some(&claims(1, Some("jti-1"))),
+            1_700_000_000_000,
+            now,
+        );
         let without_claims = SessionCutoff::of(false, None, 1_700_000_000_000, now);
 
         assert_eq!((built.deadline, built.jti), (None, None));
@@ -1907,7 +2049,10 @@ mod tests {
             plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32
         );
         assert_eq!(registration.capabilities.len(), 1);
-        assert_eq!(registration.capabilities.get("lang").map(String::as_str), Some("go"));
+        assert_eq!(
+            registration.capabilities.get("lang").map(String::as_str),
+            Some("go")
+        );
     }
 
     #[test]
@@ -1940,7 +2085,10 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-tenant-id", "my-tenant".parse().unwrap());
 
-        assert_eq!(upgrade_tenant_id(true, None, &headers).unwrap(), "my-tenant");
+        assert_eq!(
+            upgrade_tenant_id(true, None, &headers).unwrap(),
+            "my-tenant"
+        );
     }
 
     #[test]
@@ -2038,7 +2186,9 @@ mod tests {
             last_heartbeat: std::time::Instant::now(),
         };
         assert_eq!(
-            ws_registry.register_or_replace(bridge, Duration::ZERO).await,
+            ws_registry
+                .register_or_replace(bridge, Duration::ZERO)
+                .await,
             Registration::Registered
         );
         let state = WsRouteState {
@@ -2073,7 +2223,10 @@ mod tests {
     /// as a session holding `claims`, and returns the frame it answered with.
     async fn answer_to(payload: ws_frame::Payload, claims: &JwtClaims) -> ws_frame::Payload {
         let (state, mut answers) = bridge_state().await;
-        let frame = WsFrame { request_id: "r-1".to_string(), payload: Some(payload) };
+        let frame = WsFrame {
+            request_id: "r-1".to_string(),
+            payload: Some(payload),
+        };
         let identity = identity_of(Some(claims));
 
         let (tx, _) = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap();
@@ -2088,7 +2241,10 @@ mod tests {
         dispatch_frame(frame, &session, &state).await;
 
         let bytes = answers.recv().await.expect("the session was answered");
-        WsFrame::decode(&bytes[..]).unwrap().payload.expect("a payload")
+        WsFrame::decode(&bytes[..])
+            .unwrap()
+            .payload
+            .expect("a payload")
     }
 
     fn tell(namespace: &str) -> ws_frame::Payload {
@@ -2127,10 +2283,18 @@ mod tests {
 
         for namespace in ["ns-b", ""] {
             let told = failure_of(answer_to(tell(namespace), &restricted).await);
-            assert_eq!(told, (denied_code, DENIED.to_string()), "tell in {namespace:?}");
+            assert_eq!(
+                told,
+                (denied_code, DENIED.to_string()),
+                "tell in {namespace:?}"
+            );
             // An ask answers with an unsuccessful reply carrying the status message.
             let asked = failure_of(answer_to(ask(namespace), &restricted).await);
-            assert_eq!(asked, (u32::MAX, DENIED.to_string()), "ask in {namespace:?}");
+            assert_eq!(
+                asked,
+                (u32::MAX, DENIED.to_string()),
+                "ask in {namespace:?}"
+            );
         }
         // A token without any grant reaches no named namespace.
         let none = holding(&[]);
@@ -2261,7 +2425,10 @@ mod tests {
         };
         fake.unregister_entered.notified().await;
 
-        assert!(state.ws_registry.is_connected(BRIDGE_NODE).await, "still connected");
+        assert!(
+            state.ws_registry.is_connected(BRIDGE_NODE).await,
+            "still connected"
+        );
         let (sender, _rx) = mpsc::channel(1);
         let contender = |session_id: &str, sender: mpsc::Sender<Vec<u8>>| WsSession {
             user_id: None,
@@ -2276,7 +2443,10 @@ mod tests {
         };
         let early = contender("early", sender.clone());
         assert_eq!(
-            state.ws_registry.register_or_replace(early, Duration::ZERO).await,
+            state
+                .ws_registry
+                .register_or_replace(early, Duration::ZERO)
+                .await,
             Registration::IdHeld
         );
 
@@ -2286,7 +2456,10 @@ mod tests {
         assert!(!state.ws_registry.is_connected(BRIDGE_NODE).await);
         let later = contender("later", sender);
         assert_eq!(
-            state.ws_registry.register_or_replace(later, Duration::ZERO).await,
+            state
+                .ws_registry
+                .register_or_replace(later, Duration::ZERO)
+                .await,
             Registration::Registered
         );
     }
@@ -2315,7 +2488,11 @@ mod tests {
         state.node_registry = Some(fake.clone());
         let membership = start_thin_membership(&state, thin_ctx(), BRIDGE_NODE, registration());
         fake.register_entered.notified().await;
-        assert_eq!(Arc::strong_count(&fake.held_while_registering), 2, "register is running");
+        assert_eq!(
+            Arc::strong_count(&fake.held_while_registering),
+            2,
+            "register is running"
+        );
 
         drop(membership);
 
@@ -2326,7 +2503,10 @@ mod tests {
 
     /// The value of the unlabelled counter `name`, 0 when it was never emitted.
     fn count_of(totals: &plexspaces_actor::test_metrics::CounterTotals, name: &str) -> u64 {
-        totals.get(&(name.to_string(), Vec::new())).copied().unwrap_or(0)
+        totals
+            .get(&(name.to_string(), Vec::new()))
+            .copied()
+            .unwrap_or(0)
     }
 
     #[test]
@@ -2344,10 +2524,25 @@ mod tests {
             membership.end().await;
         });
 
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registered_total"), 1);
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_unregistered_total"), 1);
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registration_errors_total"), 0);
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_unregistration_errors_total"), 0);
+        assert_eq!(
+            count_of(&totals, "plexspaces_ws_thin_node_registered_total"),
+            1
+        );
+        assert_eq!(
+            count_of(&totals, "plexspaces_ws_thin_node_unregistered_total"),
+            1
+        );
+        assert_eq!(
+            count_of(&totals, "plexspaces_ws_thin_node_registration_errors_total"),
+            0
+        );
+        assert_eq!(
+            count_of(
+                &totals,
+                "plexspaces_ws_thin_node_unregistration_errors_total"
+            ),
+            0
+        );
     }
 
     #[test]
@@ -2364,10 +2559,19 @@ mod tests {
             membership.end().await;
         });
 
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registration_errors_total"), 1);
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registered_total"), 0);
+        assert_eq!(
+            count_of(&totals, "plexspaces_ws_thin_node_registration_errors_total"),
+            1
+        );
+        assert_eq!(
+            count_of(&totals, "plexspaces_ws_thin_node_registered_total"),
+            0
+        );
         // The session still ends with an unregistration of the id.
-        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_unregistered_total"), 1);
+        assert_eq!(
+            count_of(&totals, "plexspaces_ws_thin_node_unregistered_total"),
+            1
+        );
     }
 
     #[test]
@@ -2382,7 +2586,10 @@ mod tests {
                     refuse_upgrade(AdmissionRefusal::GlobalCap, "t1").status(),
                 )
             });
-            (statuses, plexspaces_actor::test_metrics::counter_totals(&snapshotter))
+            (
+                statuses,
+                plexspaces_actor::test_metrics::counter_totals(&snapshotter),
+            )
         };
 
         assert_eq!(tenant_status, StatusCode::TOO_MANY_REQUESTS);
@@ -2396,28 +2603,47 @@ mod tests {
     fn the_node_side_end_reasons_close_with_policy_frames() {
         for (end, reason, text) in [
             (SessionEnd::Stale, CloseReason::Stale, "stale session"),
-            (SessionEnd::Replaced, CloseReason::Replaced, "session replaced"),
+            (
+                SessionEnd::Replaced,
+                CloseReason::Replaced,
+                "session replaced",
+            ),
         ] {
             assert_eq!(CloseReason::of_end(end), reason);
-            let frame = reason.close_frame().expect("a node-side end sends a close frame");
-            assert_eq!((frame.code, frame.reason.to_string()), (close_code::POLICY, text.into()));
+            let frame = reason
+                .close_frame()
+                .expect("a node-side end sends a close frame");
+            assert_eq!(
+                (frame.code, frame.reason.to_string()),
+                (close_code::POLICY, text.into())
+            );
         }
     }
 
     #[test]
     fn a_session_belongs_to_the_verified_subject_and_to_nobody_with_auth_off() {
         let claims = holding(&[]);
-        assert_eq!(session_user_id(false, Some(&claims)).as_deref(), Some("user-1"));
+        assert_eq!(
+            session_user_id(false, Some(&claims)).as_deref(),
+            Some("user-1")
+        );
         assert_eq!(session_user_id(true, Some(&claims)), None);
         assert_eq!(session_user_id(false, None), None);
-        let blank = JwtClaims { sub: String::new(), ..claims };
+        let blank = JwtClaims {
+            sub: String::new(),
+            ..claims
+        };
         assert_eq!(session_user_id(false, Some(&blank)), None);
     }
 
     #[tokio::test]
     async fn a_session_whose_end_is_signalled_stops_with_the_signalled_reason() {
         let lifecycle = SessionLifecycle::default();
-        let mut cutoff = SessionCutoff { deadline: None, jti: None, ended: None };
+        let mut cutoff = SessionCutoff {
+            deadline: None,
+            jti: None,
+            ended: None,
+        };
         cutoff.ended = Some(lifecycle.subscribe());
         let registry = WsRegistry::new();
         let (sender, _rx) = mpsc::channel(1);
@@ -2449,7 +2675,11 @@ mod tests {
     #[tokio::test]
     async fn a_frame_handler_blocked_on_a_full_channel_does_not_hold_an_ended_session() {
         let lifecycle = SessionLifecycle::default();
-        let cutoff = SessionCutoff { deadline: None, jti: None, ended: Some(lifecycle.subscribe()) };
+        let cutoff = SessionCutoff {
+            deadline: None,
+            jti: None,
+            ended: Some(lifecycle.subscribe()),
+        };
         let registry = Arc::new(WsRegistry::new());
         let (tx, _rx) = mpsc::channel(1);
         let mut session = WsSession {
@@ -2469,7 +2699,10 @@ mod tests {
             Registration::Registered
         );
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![1].into()))).await.unwrap();
+        sender
+            .send(Ok(Message::Binary(vec![1].into())))
+            .await
+            .unwrap();
         // The handler blocks as `handle_ask` does on a full channel; the node then ends the session.
         let started = Arc::new(tokio::sync::Notify::new());
         let signaller = {
@@ -2518,10 +2751,19 @@ mod tests {
         handle_heartbeat("r-1".to_string(), &stale, &state).await;
 
         let nothing = answers.try_recv();
-        assert!(matches!(nothing, Err(mpsc::error::TryRecvError::Empty)), "no ack: {nothing:?}");
-        let current = FrameSession { session_id: "bridge-session", ..stale };
+        assert!(
+            matches!(nothing, Err(mpsc::error::TryRecvError::Empty)),
+            "no ack: {nothing:?}"
+        );
+        let current = FrameSession {
+            session_id: "bridge-session",
+            ..stale
+        };
         handle_heartbeat("r-2".to_string(), &current, &state).await;
-        assert!(answers.try_recv().is_ok(), "the session that holds the id is acked");
+        assert!(
+            answers.try_recv().is_ok(),
+            "the session that holds the id is acked"
+        );
     }
 
     type NeverRevoked = fn(String) -> std::future::Ready<Result<bool, ApiTokenRepositoryError>>;
@@ -2558,24 +2800,55 @@ mod tests {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 1, global: 5 }));
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits {
+            per_tenant: 1,
+            global: 5,
+        }));
         let held_permit = registry.admit("t1", Some("user-1")).unwrap();
         let held = session_under(&held_permit, "node-held", "held");
-        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registration::Registered);
+        assert_eq!(
+            registry.register_or_replace(held, Duration::ZERO).await,
+            Registration::Registered
+        );
         // The same user gets a provisional slot at the cap; a new node id replaces nothing, so
         // the slot does not fit once the session is registered.
         let permit = registry.admit("t1", Some("user-1")).unwrap();
         let mut sent: Vec<Message> = Vec::new();
 
-        let entry = open_session(&mut sent, &registry, session_under(&permit, "node-new", "new"), "req-1".into()).await;
+        let entry = open_session(
+            &mut sent,
+            &registry,
+            session_under(&permit, "node-new", "new"),
+            "req-1".into(),
+        )
+        .await;
 
         assert!(entry.is_none());
-        let [Message::Binary(frame)] = sent.as_slice() else { panic!("one binary frame, got {sent:?}") };
+        let [Message::Binary(frame)] = sent.as_slice() else {
+            panic!("one binary frame, got {sent:?}")
+        };
         let answer = WsFrame::decode(frame.as_ref()).unwrap();
-        let Some(ws_frame::Payload::Error(error)) = answer.payload else { panic!("an error frame: {answer:?}") };
-        assert_eq!((answer.request_id.as_str(), error.code), ("req-1", WS_ERROR_RESOURCE_EXHAUSTED));
+        let Some(ws_frame::Payload::Error(error)) = answer.payload else {
+            panic!("an error frame: {answer:?}")
+        };
+        assert_eq!(
+            (answer.request_id.as_str(), error.code),
+            ("req-1", WS_ERROR_RESOURCE_EXHAUSTED)
+        );
         let totals = counter_totals(&snapshotter);
-        assert_eq!(counter_sum(&totals, "plexspaces_ws_upgrades_refused_total", "reason", "tenant_cap"), 1);
-        assert_eq!(registry.session_count().await, 1, "the refused session was not registered");
+        assert_eq!(
+            counter_sum(
+                &totals,
+                "plexspaces_ws_upgrades_refused_total",
+                "reason",
+                "tenant_cap"
+            ),
+            1
+        );
+        assert_eq!(
+            registry.session_count().await,
+            1,
+            "the refused session was not registered"
+        );
     }
 }

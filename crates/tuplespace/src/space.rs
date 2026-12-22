@@ -107,14 +107,7 @@ impl TupleSpaceStats {
 }
 
 impl TupleSpace {
-    /// Create a new in-memory tuple space with specific tenant and namespace
-    ///
-    /// ## Arguments
-    /// * `tenant` - Tenant identifier (required, no defaults)
-    /// * `namespace` - Namespace identifier (required, no defaults)
-    ///
-    /// ## Returns
-    /// New TupleSpace instance
+    /// In-memory space for one tenant and namespace; neither has a default.
     pub fn with_tenant_namespace(tenant: &str, namespace: &str) -> Self {
         let mut capabilities = HashMap::new();
         capabilities.insert("storage".to_string(), "memory".to_string());
@@ -140,11 +133,6 @@ impl TupleSpace {
     ///
     /// `storage` is the shared backend; the space asks it for its own scope
     /// ([`crate::storage::TupleSpaceStorage::scoped`]), so it can only reach its own tuples.
-    ///
-    /// ## Arguments
-    /// * `storage` - Shared storage backend
-    /// * `tenant` - Tenant identifier
-    /// * `namespace` - Namespace identifier
     pub fn with_storage(
         storage: Arc<dyn crate::storage::TupleSpaceStorage>,
         tenant: &str,
@@ -188,7 +176,8 @@ impl TupleSpace {
     /// Write a tuple to the space
     pub async fn write(&self, tuple: Tuple) -> Result<(), TupleSpaceError> {
         self.write_to_storage(&tuple).await?;
-        self.notify_watchers(&tuple, WatchEvent::Added, "Added").await;
+        self.notify_watchers(&tuple, WatchEvent::Added, "Added")
+            .await;
         Ok(())
     }
 
@@ -220,7 +209,8 @@ impl TupleSpace {
     pub async fn take(&self, pattern: Pattern) -> Result<Option<Tuple>, TupleSpaceError> {
         let tuple = self.take_from_storage(&pattern).await?;
         if let Some(ref t) = tuple {
-            self.notify_watchers(t, WatchEvent::Removed, "Removed").await;
+            self.notify_watchers(t, WatchEvent::Removed, "Removed")
+                .await;
         }
         Ok(tuple)
     }
@@ -251,7 +241,8 @@ impl TupleSpace {
     pub async fn take_all(&self, pattern: Pattern) -> Result<Vec<Tuple>, TupleSpaceError> {
         let taken = self.remove_matching(&pattern).await?;
         for tuple in &taken {
-            self.notify_watchers(tuple, WatchEvent::Removed, "Removed").await;
+            self.notify_watchers(tuple, WatchEvent::Removed, "Removed")
+                .await;
         }
         Ok(taken)
     }
@@ -343,9 +334,12 @@ impl TupleSpace {
                 storage.write_batch(tuples.clone()).await?;
             }
         }
-        self.counters.writes.fetch_add(tuples.len() as u64, Ordering::Relaxed);
+        self.counters
+            .writes
+            .fetch_add(tuples.len() as u64, Ordering::Relaxed);
         for tuple in &tuples {
-            self.notify_watchers(tuple, WatchEvent::Added, "Added").await;
+            self.notify_watchers(tuple, WatchEvent::Added, "Added")
+                .await;
         }
         Ok(())
     }
@@ -385,9 +379,12 @@ impl TupleSpace {
     /// Returns an error if an external backend cannot report its size.
     pub async fn stats(&self) -> Result<TupleSpaceStats, TupleSpaceError> {
         let current_size = match &self.storage {
-            TupleSpaceBackend::InMemory { tuples } => {
-                tuples.read().await.iter().filter(|t| !t.is_expired()).count()
-            }
+            TupleSpaceBackend::InMemory { tuples } => tuples
+                .read()
+                .await
+                .iter()
+                .filter(|t| !t.is_expired())
+                .count(),
             TupleSpaceBackend::External(storage) => storage.stats().await?.tuple_count as usize,
         };
         Ok(TupleSpaceStats {
@@ -403,7 +400,7 @@ impl TupleSpace {
         self.clear_internal().await
     }
 
-    /// Internal helper for clearing tuples (used by both public method and trait)
+    /// Shared by the inherent method and the provider trait impl.
     async fn clear_internal(&self) -> Result<(), TupleSpaceError> {
         match &self.storage {
             TupleSpaceBackend::InMemory { tuples } => {
@@ -423,7 +420,7 @@ impl TupleSpace {
         stored.extend(new);
     }
 
-    /// Internal helper for writing tuple to storage (used by both public method and trait)
+    /// Shared by the inherent method and the provider trait impl.
     async fn write_to_storage(&self, tuple: &Tuple) -> Result<(), TupleSpaceError> {
         match &self.storage {
             TupleSpaceBackend::InMemory { tuples } => {
@@ -437,7 +434,7 @@ impl TupleSpace {
         Ok(())
     }
 
-    /// Internal helper for taking tuple from storage (used by both public method and trait)
+    /// Shared by the inherent method and the provider trait impl.
     async fn take_from_storage(&self, pattern: &Pattern) -> Result<Option<Tuple>, TupleSpaceError> {
         let tuple = match &self.storage {
             TupleSpaceBackend::InMemory { tuples } => {
@@ -447,7 +444,9 @@ impl TupleSpace {
                 position.map(|pos| tuples_guard.remove(pos))
             }
             // Claim exactly one tuple; the storage removes only what it returns
-            TupleSpaceBackend::External(storage) => storage.take(pattern.clone(), 1, None).await?.pop(),
+            TupleSpaceBackend::External(storage) => {
+                storage.take(pattern.clone(), 1, None).await?.pop()
+            }
         };
         if tuple.is_some() {
             self.counters.takes.fetch_add(1, Ordering::Relaxed);
@@ -611,8 +610,8 @@ mod tests {
     use super::*;
     use crate::lease::Lease;
     use crate::pattern::{FieldType, PatternField};
-    use crate::tuple::TupleField;
     use crate::provider::TupleSpaceProvider;
+    use crate::tuple::TupleField;
     use chrono::Duration;
 
     #[cfg(feature = "sql-backend")]
@@ -640,7 +639,10 @@ mod tests {
 
         assert!(taken.is_some());
         assert_eq!(
-            TupleSpaceProvider::stats(&space).await.unwrap().current_size(),
+            TupleSpaceProvider::stats(&space)
+                .await
+                .unwrap()
+                .current_size(),
             2,
             "the other tuples must stay in storage"
         );
@@ -649,7 +651,9 @@ mod tests {
     #[tokio::test]
     async fn write_batch_stores_every_tuple_and_counts_them() {
         let space = TupleSpace::with_tenant_namespace("t", "ns");
-        let batch: Vec<Tuple> = (1..=3_i64).map(|v| Tuple::new(vec![TupleField::Integer(v)])).collect();
+        let batch: Vec<Tuple> = (1..=3_i64)
+            .map(|v| Tuple::new(vec![TupleField::Integer(v)]))
+            .collect();
 
         space.write_batch(batch).await.unwrap();
         space.write_batch(Vec::new()).await.unwrap();
@@ -664,7 +668,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::storage::TupleSpaceStorage for FailingBatchStorage {
-        fn scoped(&self, _tenant: &str, _namespace: &str) -> Arc<dyn crate::storage::TupleSpaceStorage> {
+        fn scoped(
+            &self,
+            _tenant: &str,
+            _namespace: &str,
+        ) -> Arc<dyn crate::storage::TupleSpaceStorage> {
             Arc::new(FailingBatchStorage)
         }
         async fn write(&self, _tuple: Tuple) -> Result<String, TupleSpaceError> {
@@ -673,10 +681,19 @@ mod tests {
         async fn write_batch(&self, _tuples: Vec<Tuple>) -> Result<Vec<String>, TupleSpaceError> {
             Err(TupleSpaceError::BackendError("commit failed".to_string()))
         }
-        async fn read(&self, _p: Pattern, _t: Option<std::time::Duration>) -> Result<Vec<Tuple>, TupleSpaceError> {
+        async fn read(
+            &self,
+            _p: Pattern,
+            _t: Option<std::time::Duration>,
+        ) -> Result<Vec<Tuple>, TupleSpaceError> {
             Ok(Vec::new())
         }
-        async fn take(&self, _p: Pattern, _l: usize, _t: Option<std::time::Duration>) -> Result<Vec<Tuple>, TupleSpaceError> {
+        async fn take(
+            &self,
+            _p: Pattern,
+            _l: usize,
+            _t: Option<std::time::Duration>,
+        ) -> Result<Vec<Tuple>, TupleSpaceError> {
             Ok(Vec::new())
         }
         async fn count(&self, _p: Pattern) -> Result<usize, TupleSpaceError> {
@@ -695,7 +712,9 @@ mod tests {
         async fn clear(&self) -> Result<(), TupleSpaceError> {
             Ok(())
         }
-        async fn stats(&self) -> Result<plexspaces_proto::tuplespace::v1::StorageStats, TupleSpaceError> {
+        async fn stats(
+            &self,
+        ) -> Result<plexspaces_proto::tuplespace::v1::StorageStats, TupleSpaceError> {
             Err(TupleSpaceError::NotSupported("unused".to_string()))
         }
     }
@@ -703,12 +722,22 @@ mod tests {
     #[tokio::test]
     async fn a_failed_external_batch_is_not_counted_and_the_error_reaches_the_caller() {
         let space = TupleSpace::with_storage(Arc::new(FailingBatchStorage), "tenant", "ns");
-        let batch = vec![Tuple::new(vec![TupleField::Integer(1)]), Tuple::new(vec![TupleField::Integer(2)])];
+        let batch = vec![
+            Tuple::new(vec![TupleField::Integer(1)]),
+            Tuple::new(vec![TupleField::Integer(2)]),
+        ];
 
         let result = space.write_batch(batch).await;
 
-        assert!(matches!(result, Err(TupleSpaceError::BackendError(ref m)) if m == "commit failed"), "{result:?}");
-        assert_eq!(space.counters.writes.load(Ordering::Relaxed), 0, "nothing was written, nothing is counted");
+        assert!(
+            matches!(result, Err(TupleSpaceError::BackendError(ref m)) if m == "commit failed"),
+            "{result:?}"
+        );
+        assert_eq!(
+            space.counters.writes.load(Ordering::Relaxed),
+            0,
+            "nothing was written, nothing is counted"
+        );
     }
 
     #[cfg(feature = "sql-backend")]
@@ -717,16 +746,26 @@ mod tests {
         use crate::storage::sql::{SqlStorage, SqliteConfig};
 
         let root = Arc::new(
-            SqlStorage::new_sqlite(SqliteConfig { database_path: ":memory:".to_string() })
-                .await
-                .unwrap(),
+            SqlStorage::new_sqlite(SqliteConfig {
+                database_path: ":memory:".to_string(),
+            })
+            .await
+            .unwrap(),
         );
         let space = TupleSpace::with_storage(root, "tenant", "ns");
-        let batch: Vec<Tuple> = (1..=4_i64).map(|v| Tuple::new(vec![TupleField::Integer(v)])).collect();
+        let batch: Vec<Tuple> = (1..=4_i64)
+            .map(|v| Tuple::new(vec![TupleField::Integer(v)]))
+            .collect();
 
         space.write_batch(batch).await.unwrap();
 
-        assert_eq!(TupleSpaceProvider::stats(&space).await.unwrap().current_size(), 4);
+        assert_eq!(
+            TupleSpaceProvider::stats(&space)
+                .await
+                .unwrap()
+                .current_size(),
+            4
+        );
     }
 
     #[tokio::test]
@@ -842,12 +881,17 @@ mod tests {
             Tuple::new(vec![TupleField::String(name.to_string())]).with_lease(lease)
         };
         let pattern = |name: &str| {
-            Pattern::new(vec![PatternField::Exact(TupleField::String(name.to_string()))])
+            Pattern::new(vec![PatternField::Exact(TupleField::String(
+                name.to_string(),
+            ))])
         };
 
         // A tuple whose lease has already lapsed is never visible; a live lease is.
         space
-            .write(tuple_with_lease("lapsed", Lease::new(Duration::milliseconds(-1))))
+            .write(tuple_with_lease(
+                "lapsed",
+                Lease::new(Duration::milliseconds(-1)),
+            ))
             .await
             .unwrap();
         space

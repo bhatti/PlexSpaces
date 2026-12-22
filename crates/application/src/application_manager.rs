@@ -18,11 +18,9 @@
 
 //! Application Manager for Node
 //!
-//! ## Purpose
 //! Manages application lifecycle within a node: registration, starting, stopping, health checks.
 //! Follows Erlang/OTP application controller pattern.
 //!
-//! ## Architecture
 //! ```text
 //! Node
 //!   └─ ApplicationManager

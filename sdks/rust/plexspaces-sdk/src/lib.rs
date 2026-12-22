@@ -72,13 +72,8 @@ pub use simple_actor::pg_first;
 /// Object Registry helpers — registration, discovery, and alias-based lookup.
 pub mod object_registry;
 
-/// Ergonomic outbound HTTP client for actors using named service links.
+/// Outbound HTTP for actors, through a named service link.
 ///
-/// ## Purpose
-/// Zero-boilerplate wrapper around `OutboundHttpClient` for common HTTP patterns
-/// (GET/POST/PUT/DELETE JSON) with automatic error handling.
-///
-/// ## Usage
 /// ```rust,ignore
 /// use plexspaces_sdk::http_client::ServiceHttpClient;
 /// let http = ServiceHttpClient::from_context(ctx, "payments-api").await?;
@@ -465,14 +460,8 @@ where
 ///     vec![Box::new(TimerFacet::new(json!({}), 50))],
 /// ).await?;
 /// ```
-/// Spawn an actor with explicit facets (low-level API).
-///
-/// Use this when you need full control over facet creation, or for actors
-/// that don't use the annotation macros.
-///
-/// ## Architecture
-/// Delegates to `ActorBuilder` which uses `ActorFactory` internally.
-/// Core functionality remains in main crates; SDK provides convenience wrapper.
+/// Spawns an actor with facets you built yourself, for full control or for actors that skip the
+/// annotation macros. Wraps `ActorBuilder`; the node does the spawning.
 ///
 /// ## Example
 /// ```ignore
@@ -500,8 +489,8 @@ where
 {
     let namespace_str = namespace.as_ref().to_string();
 
-    // Phase 2.1: Register virtual actor type if virtual_actor facet is present
-    // This enables automatic activation of any actor ID matching the type pattern
+    // A virtual_actor facet also registers the actor type so the runtime can re-create it after deactivation
+    // (any actor id matching the type pattern activates on demand).
     // Uses centralized helper for consistent behavior across SDK, WASM, and app-config.toml
     let has_virtual_actor_facet = facets.iter().any(|f| f.facet_type() == "virtual_actor");
     if has_virtual_actor_facet {
@@ -550,17 +539,10 @@ where
 
 /// Spawn an actor using a behavior type name from BehaviorRegistry.
 ///
-/// Use this for actors registered via `BehaviorRegistry` (custom behaviors).
-/// The behavior is created from `initial_state` bytes using the registered factory.
+/// The behavior is created from `initial_state` bytes by the registered factory.
 ///
-/// ## Architecture
-/// Delegates to `ActorFactory` via `ServiceLocator`. Core functionality remains
-/// in main crates; SDK provides a typed wrapper around the framework-owned spawn result.
-///
-/// ## Design Notes
-/// - **Core Functionality**: the framework-owned spawn path handles BehaviorRegistry lookup and actor creation
-/// - **SDK Role**: Converts the spawned `MessageSender` into the framework's canonical `ActorRef`
-/// - **Local Spawn Contract**: BehaviorRegistry-based spawns are local, so the returned sender must already be a local `ActorRef`
+/// BehaviorRegistry spawns are always local, so the sender the node returns must already be a
+/// local `ActorRef`; this wrapper only converts it.
 ///
 /// ## Example
 /// ```ignore
@@ -658,20 +640,15 @@ fn actor_type_from_behavior(behavior_type: &plexspaces_actor::BehaviorType) -> S
 /// This is a convenience function to create common facets by name,
 /// useful when facets are declared via `#[gen_server_actor(facets = ["timer", "durability"])]`.
 ///
-/// ## Supported facet names
-/// - `"timer"` - TimerFacet (requires plexspaces-journaling)
-/// - `"durability"` - DurabilityFacet (requires plexspaces-journaling + storage config)
-/// - `"logging"` - LoggingFacet
+/// Attached by name: `"timer"` (needs an `ActorService` in the locator) and `"virtual_actor"`.
+/// `"logging"` and `"durability"` are accepted but attach nothing here (durability needs a
+/// journal: use [`create_facets_with_storage`] or `spawn_with_storage`), and any other name is
+/// silently ignored, so a typo in `facets = [...]` does not fail.
 ///
 /// ## Example
 /// ```ignore
-/// let facets = create_facets(&["timer", "logging"], &json!({}))?;
-/// let actor_ref = spawn_actor(&ctx, service_locator, "counter", namespace, actor, facets).await?;
+/// let facets = create_facets(&["timer"], &json!({}), service_locator.clone()).await?;
 /// ```
-///
-/// ## Note
-/// For facets requiring complex configuration (e.g., DurabilityFacet with storage backend),
-/// create them manually instead of using this helper.
 #[cfg(feature = "native")]
 pub async fn create_facets(
     facet_names: &[&str],
@@ -685,10 +662,9 @@ pub async fn create_facets(
             "timer" => {
                 let timer_config =
                     plexspaces_actor::facet_config::facet_config_value(config, "timer");
-                let actor_service = service_locator
-                    .get_actor_service()
-                    .await
-                    .ok_or("timer facet requires an ActorService registered in the ServiceLocator")?;
+                let actor_service = service_locator.get_actor_service().await.ok_or(
+                    "timer facet requires an ActorService registered in the ServiceLocator",
+                )?;
                 let timer = plexspaces_journaling::TimerFacet::new(timer_config, 50, actor_service);
                 facets.push(Box::new(timer));
             }
@@ -722,18 +698,11 @@ pub async fn create_facets(
     Ok(facets)
 }
 
-/// Create facets from names with storage backend for durability
+/// Like [`create_facets`], plus the facets that need a journal backend.
 ///
-/// ## Purpose
-/// Creates facets including DurabilityFacet with the provided storage backend.
-/// Use this when you need durable actors with state persistence.
-///
-/// ## Supported Facets
-/// - `"timer"` - TimerFacet (in-memory timers)
-/// - `"virtual_actor"` - VirtualActorFacet (Orleans-style lifecycle)
-/// - `"durability"` - DurabilityFacet (state persistence via journaling)
-/// - `"reminder"` - ReminderFacet from the node's facet registry (durable reminders, delivered
-///   by the node-level reminder dispatcher)
+/// Attached by name: `"timer"`, `"virtual_actor"`, `"durability"` and `"reminder"` (the node's
+/// registry builds it; the node-level reminder dispatcher delivers it). Any other name is
+/// silently ignored.
 ///
 /// ## Example
 /// ```ignore
@@ -760,10 +729,9 @@ pub async fn create_facets_with_storage(
             "timer" => {
                 let timer_config =
                     plexspaces_actor::facet_config::facet_config_value(config, "timer");
-                let actor_service = service_locator
-                    .get_actor_service()
-                    .await
-                    .ok_or("timer facet requires an ActorService registered in the ServiceLocator")?;
+                let actor_service = service_locator.get_actor_service().await.ok_or(
+                    "timer facet requires an ActorService registered in the ServiceLocator",
+                )?;
                 let timer = plexspaces_journaling::TimerFacet::new(timer_config, 50, actor_service);
                 facets.push(Box::new(timer));
             }
@@ -864,7 +832,9 @@ pub use plexspaces_channel::outbox::{DeliveryError, MessageDelivery, OutboxRelay
 
 /// Dispatcher helpers for building outbox dispatch request/response protos.
 #[cfg(feature = "native")]
-pub use plexspaces_channel::outbox::{build_dispatch_response, build_dispatcher_status, parse_dispatch_request, validate_config};
+pub use plexspaces_channel::outbox::{
+    build_dispatch_response, build_dispatcher_status, parse_dispatch_request, validate_config,
+};
 
 /// Partitioned outbox relay: N independent partitions with hash routing for scale.
 #[cfg(feature = "native")]
@@ -895,12 +865,16 @@ pub fn outbox_limiter(
 pub fn default_outbox_limiter(
     ctx: &plexspaces_common::RequestContext,
 ) -> plexspaces_channel::ChannelResult<std::sync::Arc<ConcurrencyLimiter>> {
-    outbox_limiter(ctx, &plexspaces_proto::outbox::v1::ConcurrencyConfig {
-        initial_limit: 10,
-        min_limit: 1,
-        max_limit: 100,
-        strategy: plexspaces_proto::outbox::v1::ConcurrencyStrategy::ConcurrencyStrategyAimd as i32,
-    })
+    outbox_limiter(
+        ctx,
+        &plexspaces_proto::outbox::v1::ConcurrencyConfig {
+            initial_limit: 10,
+            min_limit: 1,
+            max_limit: 100,
+            strategy: plexspaces_proto::outbox::v1::ConcurrencyStrategy::ConcurrencyStrategyAimd
+                as i32,
+        },
+    )
 }
 
 /// Store-and-forward tell: delivers directly when possible, falls back to outbox.
@@ -963,14 +937,12 @@ pub mod leader_worker;
 #[cfg(feature = "grpc")]
 pub mod node_client;
 #[cfg(feature = "native")]
-pub mod shard_group;
-#[cfg(feature = "native")]
 pub mod parallel;
+#[cfg(feature = "native")]
+pub mod shard_group;
 
 #[cfg(feature = "native")]
 pub use elastic_pool_client::ElasticPoolClient;
-#[cfg(feature = "native")]
-pub use task_client::TaskClient;
 #[cfg(feature = "grpc")]
 pub use node_client::{HealthCheckConfig, NodeClient};
 /// Re-export pool service error for elastic pool client callers
@@ -981,6 +953,8 @@ pub use plexspaces_service_traits::elastic_pool::PoolServiceError;
 pub use shard_group::{ShardGroupClient, ShardGroupClientGrpc};
 #[cfg(feature = "native")]
 pub use shard_group::{ShardGroupClientLocal, ShardGroupClientTrait, UnifiedShardGroupClient};
+#[cfg(feature = "native")]
+pub use task_client::TaskClient;
 
 /// Re-export CoordinationComputeTracker for metrics tracking
 #[cfg(feature = "native")]
@@ -1169,7 +1143,11 @@ mod tests {
 
     #[tokio::test]
     async fn actor_ref_from_sender_returns_actor_ref() {
-        let registry = Arc::new(plexspaces_actor::ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+        let registry = Arc::new(plexspaces_actor::ActorRegistry::new(
+            "test-node".to_string(),
+            plexspaces_actor::in_memory_object_registry().await,
+            Arc::new(plexspaces_actor::NoMetricScopes),
+        ));
         let actor_ref = ActorRef::remote(
             "sdk-test//SdkTestActor::default@remote-node",
             "",

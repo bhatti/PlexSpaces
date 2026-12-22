@@ -17,12 +17,15 @@ use thiserror::Error;
 /// Error type for health checks.
 #[derive(Debug, Error)]
 pub enum HealthCheckError {
+    /// The dependency answered and is unhealthy.
     #[error("Health check failed: {0}")]
     CheckFailed(String),
 
+    /// The checker did not answer in time.
     #[error("Health check timeout: {0}")]
     Timeout(String),
 
+    /// Any other failure inside the checker.
     #[error("Health check error: {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
@@ -80,17 +83,42 @@ pub trait HealthChecker: Send + Sync {
 /// Trait for health reporting.
 #[async_trait]
 pub trait HealthReporter: Send + Sync {
+    /// Liveness probe: false only when the process should be restarted.
     async fn is_alive(&self) -> bool;
+
+    /// Readiness probe: whether traffic may be routed here, with the reason when it may not.
     async fn check_readiness(&self) -> (bool, Option<String>);
+
+    /// Startup probe: whether startup finished, with the reason while it has not.
     async fn check_startup(&self) -> (bool, Option<String>);
+
+    /// Readiness as a structured status (ready flag, reason and dependency checks).
     async fn get_readiness(&self) -> NodeReadinessStatus;
+
+    /// The node's current health state and why it entered it.
     async fn get_state(&self) -> NodeHealthState;
+
+    /// Result of every dependency check; `include_non_critical` adds the non-critical ones.
     async fn get_detailed_health(&self, include_non_critical: bool) -> DetailedHealthCheck;
+
+    /// Moves the node to SERVING once startup finished; returns how long startup took. A node
+    /// already shutting down stays NOT_SERVING.
     async fn mark_startup_complete(&self, message: Option<String>) -> Duration;
+
+    /// Sets NOT_SERVING, then waits for in-flight requests up to `drain_timeout` (the configured
+    /// default when `None`). Returns (requests still in flight, time waited, drain completed).
     async fn begin_shutdown(&self, drain_timeout: Option<Duration>) -> (u64, Duration, bool);
+
+    /// Publishes the serving status of one named gRPC service (standard gRPC health protocol).
     async fn set_service_status(&self, service_name: &str, status: ServingStatus);
+
+    /// Serving status of one named gRPC service.
     async fn get_service_status(&self, service_name: &str) -> ServingStatus;
+
+    /// Serving status of every registered gRPC service, by name.
     async fn get_all_service_statuses(&self) -> std::collections::HashMap<String, ServingStatus>;
+
+    /// True once shutdown has begun; new requests should be refused.
     async fn is_shutting_down(&self) -> bool;
 
     /// Check if node is ready (readiness probe).

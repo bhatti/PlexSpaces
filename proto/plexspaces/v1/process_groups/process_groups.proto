@@ -16,164 +16,23 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Process Groups API (Actor Groups - Pub/Sub Pattern)
+// Process groups: named groups of actors for pub/sub and broadcast across nodes.
 //
-// ## Purpose
-// Implements distributed pub/sub and broadcast messaging (Erlang pg/pg2 pattern) for actor
-// coordination across nodes. Enables named groups where actors can subscribe to topics and
-// receive broadcast messages.
+// Modeled on Erlang pg/pg2. "Process" in names is kept for that compatibility; in PlexSpaces a
+// process is an actor, so read these as actor groups.
 //
-// ## Terminology
-// **In PlexSpaces, we use "actor" terminology consistently:**
-// - Erlang's "process" = PlexSpaces "actor"
-// - Process Groups are named for historical reasons (Erlang pg/pg2 compatibility)
-// - Conceptually: Process Groups = Actor Groups (Pub/Sub pattern)
-// - Both are collections of actors, just different coordination patterns
-// - **Note**: This file uses "process" in names for Erlang compatibility, but conceptually these are "actor groups"
+// Not the same as shard groups (sharding, see actor_runtime.proto): a process group sends one
+// message to EVERY member (1-to-many), has no shared state and is for coordination such as event
+// fan-out or config updates. A shard group splits data across actors for horizontal scaling.
 //
-// ## CRITICAL: Process Groups vs Actor Groups (Sharding) - DIFFERENT CONCEPTS
+// Differences from pg2:
+// - Joining the same group several times is allowed; `join_count` keeps join and leave balanced.
+// - `get_members` is cluster-wide, `get_local_members` is this node only (no network hop).
+// - PublishToGroup broadcasts for you; pg2 leaves that to the user.
+// - Groups are scoped by tenant_id and namespace, so one tenant cannot see another's groups.
+// - There is no scatter-gather here. Use a shard group when you need to aggregate replies.
 //
-// PlexSpaces has TWO distinct group abstractions - they serve different purposes:
-//
-// ### 1. Process Groups (THIS FILE) - Actor Groups (Pub/Sub)
-// - **Purpose**: Pub/sub, broadcast, multi-actor coordination (Erlang pg/pg2)
-// - **Pattern**: Named group → all members receive message (1-to-many)
-// - **Use Cases**: Event broadcasting, topic subscriptions, cluster notifications
-// - **Communication**: Publish to group (all members receive)
-// - **State**: No shared state (each actor independent)
-// - **Example**: All actors subscribed to "config-updates" receive new config
-// - **When to Use**: Need broadcast/coordination, not horizontal scaling
-//
-// ### 2. Shard Groups (Sharding) - See actor_runtime.proto ShardGroup
-// - **Purpose**: Data-parallel horizontal scaling (NSDI'22 lattice actors)
-// - **Pattern**: Partition key → specific shard (1-to-one routing)
-// - **Use Cases**: Sharded counters, distributed cache, time-series indexes
-// - **Communication**: Scatter-gather (query all shards, merge results)
-// - **State**: Lattice-based (CRDT) for coordination-free merging
-// - **Example**: 100K user sessions sharded across 10 actor instances
-// - **When to Use**: Need horizontal scaling for high-throughput data
-//
-// **Key Difference**:
-// - **Process Groups (Pub/Sub)**: Coordination via broadcast (all members receive)
-// - **Actor Groups (Sharding)**: Horizontal scaling via sharding (partition-based routing)
-//
-// **See**: `docs/GROUPS_COMPARISON.md` for detailed comparison and decision guide
-//
-// ## Erlang pg/pg2 Compatibility
-//
-// This API is inspired by Erlang's pg2 module with PlexSpaces enhancements:
-//
-// | Feature | Erlang pg2 | PlexSpaces ProcessGroups |
-// |---------|-----------|-------------------------|
-// | Named groups | ✅ | ✅ |
-// | create/delete groups | ✅ | ✅ |
-// | join/leave groups | ✅ | ✅ |
-// | Multiple joins | ✅ (must leave equally) | ✅ (join_count tracking) |
-// | get_members | ✅ | ✅ (cluster-wide) |
-// | get_local_members | ✅ | ✅ (this node only) |
-// | which_groups | ✅ | ✅ (ListGroups) |
-// | Built-in broadcast | ❌ (user implements) | ✅ (PublishToGroup RPC) |
-// | Multi-tenancy | ❌ | ✅ (tenant_id + namespace) |
-// | Health monitoring | ✅ (auto-cleanup) | ✅ (via ActorRegistry) |
-// | Proto-defined | ❌ | ✅ (type-safe contract) |
-//
-// ## Architecture Context
-//
-// Process groups integrate with core PlexSpaces components:
-//
-// - **ActorRegistry**: Groups validate actor IDs via registry, use same KeyValueStore backend
-// - **Multi-Tenancy**: Groups scoped by tenant_id + namespace (prevents cross-tenant access)
-// - **Distributed Storage**: Group membership stored in KeyValueStore (Redis, PostgreSQL, etc.)
-// - **Messaging**: PublishToGroup broadcasts using existing Message type from actor_runtime.proto
-// - **Health Monitoring**: Dead actors automatically removed from groups via heartbeat tracking
-//
-// ## Integration with Other Services
-//
-// - **Used by**: Actors (pub/sub), Supervisors (cluster notifications), Workflows (event fanout)
-// - **Depends on**: ActorRegistry (actor lookup), KeyValueStore (distributed membership)
-// - **Provides**: Pub/sub abstraction for all PlexSpaces actors
-//
-// ## Use Cases
-//
-// ### 1. Configuration Updates (Broadcast Pattern)
-// ```rust
-// // All actors subscribe to "config-updates" group
-// group_service.join_group("config-updates", my_actor_id).await?;
-//
-// // Admin publishes new config
-// group_service.publish_to_group("config-updates", ConfigUpdateMsg).await?;
-//
-// // All subscribed actors receive the update
-// ```
-//
-// ### 2. Event Notification (Pub/Sub Pattern)
-// ```rust
-// // Actors interested in user events join group
-// group_service.join_group("user-events", actor_id).await?;
-//
-// // When user action occurs, publish to group
-// group_service.publish_to_group("user-events", UserLoggedInEvent).await?;
-// ```
-//
-// ### 3. Cluster-Wide Coordination (All-Nodes Pattern)
-// ```rust
-// // Node startup: join "cluster-nodes" group
-// group_service.join_group("cluster-nodes", node_supervisor_id).await?;
-//
-// // Cluster-wide operation (e.g., config reload)
-// let nodes = group_service.get_members("cluster-nodes").await?;
-// for node in nodes {
-//     node.tell(ReloadConfigMsg).await?;
-// }
-// ```
-//
-// ### 4. Local-Only Notification (Same-Node Pattern)
-// ```rust
-// // Get actors on this node only
-// let local_actors = group_service.get_local_members("metrics-reporters").await?;
-//
-// // Send metrics flush command to local actors only (no network overhead)
-// for actor in local_actors {
-//     actor.tell(FlushMetricsMsg).await?;
-// }
-// ```
-//
-// ## Design Decisions
-//
-// ### Why Separate ProcessGroupService (Not Extend ActorRegistry)?
-// - **Cohesion**: Group operations distinct from individual actor registration
-// - **Clarity**: Separates pub/sub concerns from actor discovery
-// - **Reusability**: Actors, supervisors, workflows can all use groups
-// - **Future**: Easier to add group-specific features (quotas, filtering, batching)
-//
-// ### Why Reuse ActorRegistry Types?
-// - **Consistency**: Same ActorId format, tenant_id, namespace across all services
-// - **Integration**: Groups can validate actor existence via ActorRegistry
-// - **Multi-Tenancy**: Reuses proven tenant isolation patterns
-// - **Documentation**: Leverages existing type documentation
-//
-// ### Why Built-in PublishToGroup (Unlike Erlang pg2)?
-// - **Convenience**: Framework handles broadcast routing and batching
-// - **Optimization**: Batch messages to same remote node (reduces gRPC overhead)
-// - **Observability**: Track broadcast metrics (latency, fan-out, failures)
-// - **Reliability**: Retry failed deliveries per message TTL
-//
-// ### Why get_local_members Separate from get_members?
-// - **Performance**: Local-only queries avoid network round-trips
-// - **Common Pattern**: Many use cases only need local members (metrics, logs)
-// - **Erlang Compatibility**: Matches pg2 API semantics
-// - **Optimization**: Local broadcast skips gRPC layer entirely
-//
-// ### Why Multiple Joins Allowed?
-// - **Erlang Compatibility**: pg2 allows multiple joins (must leave equally)
-// - **Use Case**: Actor can join same group with different roles/priorities
-// - **Tracking**: join_count field ensures balanced join/leave operations
-//
-// ### Why No Scatter-Gather?
-// - **Purpose Mismatch**: Scatter-gather belongs in ShardGroup (sharding) - see actor_runtime.proto
-// - **Process Groups**: Focus is pub/sub, not distributed aggregation
-// - **User Control**: Users implement custom aggregation if needed
-// - **Simplicity**: Keep process groups simple and focused
+// Membership is stored in a KeyValueStore, so every node on the same store sees the same groups.
 
 syntax = "proto3";
 
@@ -212,13 +71,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
 
 // Process group metadata
 //
-// ## Purpose
 // Represents a named group of actors for pub/sub coordination.
-//
-// ## Why This Exists
-// - Groups are the fundamental unit for broadcast messaging
-// - Enables discovery (what groups exist?)
-// - Tracks group metadata (creation time, member count)
 //
 // ## Storage
 // Stored in KeyValueStore with key format: `tenant:{tenant_id}:group:{group_name}`
@@ -232,21 +85,13 @@ message ProcessGroup {
     }
   };
 
-  // Unique group name (within tenant + namespace)
-  //
-  // Format: 1 to 255 printable characters: no control character (Unicode Cc), no format
-  // character (Unicode Cf: bidirectional overrides, zero-width characters), no other
-  // invisible or blank-looking character (whitespace other than a plain space, variation
-  // selectors, Hangul filler, braille blank, combining grapheme joiner, ...), and no `:member`
-  // segment (the substring `:member:`, or the name ending in `:member`). The pattern below is
-  // only a coarse first filter. The registry (`validate_group_name`) is the authority: it
-  // enforces the full rule for every operation and answers INVALID_GROUP_NAME. The `:member`
-  // rule cannot be written as a pattern, and a second copy of the invisible-character list
-  // in proto would drift. Storage keys
-  // are `tenant:{tenant_id}:group:{group_name}[:member:{actor_id}]`, and a name with a
-  // `:member` segment would address the member key of another group. A `:` anywhere else is
-  // allowed and is the usual way to namespace a group ("channel:general").
-  // Example: "config-updates", "user_events", "channel:general"
+  // Group name, unique within tenant + namespace. 1 to 255 printable characters: no control or
+  // format characters, no invisible or blank-looking characters, and no `:member` segment (the
+  // substring `:member:`, or a name ending in `:member`). The pattern below is only a coarse first
+  // filter; the registry's `validate_group_name` enforces the full rule and answers
+  // INVALID_GROUP_NAME. The `:member` rule exists because storage keys are
+  // `tenant:{tenant_id}:group:{group_name}[:member:{actor_id}]`, so such a name would address
+  // another group's member key. A `:` elsewhere is fine ("channel:general").
   string group_name = 1 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
@@ -304,13 +149,7 @@ message ProcessGroup {
 
 // Group membership entry (internal storage representation)
 //
-// ## Purpose
 // Tracks individual actor membership in a group with join_count for multiple joins.
-//
-// ## Why This Exists
-// - Erlang pg2 allows multiple joins (must leave equally)
-// - Tracks which node hosts each member (for routing optimization)
-// - Enables fast local vs remote member filtering
 //
 // ## Storage
 // Stored in KeyValueStore with key format:
@@ -345,22 +184,9 @@ message GroupMembership {
   // - Actor fully removed when join_count reaches 0
   int32 join_count = 5 [(buf.validate.field).int32.gte = 0];
 
-  // Topics this actor is subscribed to within the group (Erlang pg2 pub/sub pattern)
-  //
-  // ## Purpose
-  // Enables topic-based filtering within a group.
-  // Actor only receives messages published to topics they're subscribed to.
-  //
-  // ## Semantics
-  // - Empty list means actor receives all messages (no topic filtering)
-  // - Non-empty list means actor only receives messages for subscribed topics
-  // - Topics are hierarchical (e.g., "config.database", "events.user.login")
-  // - Actor can subscribe to multiple topics within same group
-  //
-  // ## Examples
-  // - ["config.database", "config.cache"] → receives database and cache config updates
-  // - ["events.user.*"] → receives all user events (wildcard support, future)
-  // - [] → receives all messages regardless of topic
+  // Topics this actor subscribes to within the group. Empty means it receives every message;
+  // otherwise only messages published to one of these exact topic strings (no wildcards or
+  // hierarchy; "config.database" is just a name). Joining again adds topics (union).
   repeated string topics = 8 [(buf.validate.field).repeated.items.string = {
     min_len: 1
     max_len: 255
@@ -447,22 +273,8 @@ message JoinGroupRequest {
   // Node hosting this actor (optional - can be looked up via ActorRegistry)
   string node_id = 5 [(buf.validate.field).string.max_len = 255];
 
-  // Topics to subscribe to within the group (optional - empty = all topics)
-  //
-  // ## Purpose
-  // Enables topic-based pub/sub filtering (Erlang pg2 pattern).
-  // Actor only receives messages published to subscribed topics.
-  //
-  // ## Semantics
-  // - Empty list: Actor receives all messages (no filtering)
-  // - Non-empty list: Actor only receives messages for specified topics
-  // - Topics are hierarchical (e.g., "config.database", "events.user.login")
-  // - Actor can subscribe to multiple topics in single join call
-  //
-  // ## Examples
-  // - ["config.database"] → only database config updates
-  // - ["events.user.login", "events.user.logout"] → only user login/logout events
-  // - [] → all messages (default)
+  // Topics to subscribe to in this group. Empty leaves existing subscriptions unchanged; a member
+  // with none receives all messages. Matching is exact string equality.
   repeated string topics = 6 [(buf.validate.field).repeated.items.string = {
     min_len: 1
     max_len: 255
@@ -577,22 +389,8 @@ message PublishToGroupRequest {
     }
   ];
 
-  // Topic within the group (optional - if not specified, publishes to all members)
-  //
-  // ## Purpose
-  // Enables topic-based pub/sub within a group (Erlang pg2 pattern).
-  // Actors can subscribe to specific topics within a group.
-  //
-  // ## Semantics
-  // - If topic is empty, message is broadcast to all group members
-  // - If topic is specified, only members subscribed to that topic receive the message
-  // - Topics are hierarchical (e.g., "config.database", "events.user.login")
-  // - Topic matching supports wildcards (future: "*", "config.*")
-  //
-  // ## Examples
-  // - group_name="config-updates", topic="database" → only database config subscribers
-  // - group_name="events", topic="user.login" → only user login event subscribers
-  // - group_name="events", topic="" → all event subscribers
+  // Optional topic. Empty broadcasts to every member; otherwise only members subscribed to exactly
+  // this topic receive the message (no wildcards).
   string topic = 5 [
     (buf.validate.field).string.max_len = 255,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -601,15 +399,8 @@ message PublishToGroupRequest {
     }
   ];
 
-  // Message to broadcast to all members
-  //
-  // Uses existing Message type from actor_runtime.proto:
-  // - sender_id: Actor publishing the message
-  // - receiver_id: Will be set to each member's actor_id
-  // - message_type: Type of broadcast (e.g., "config_update", "event")
-  // - payload: Message content
-  // - priority: Message priority (system=75, high=50, normal=25, low=0)
-  // - ttl: How long to retry failed deliveries
+  // Message to broadcast. `receiver_id` is set per member; `ttl` bounds retries of failed
+  // deliveries; `priority` follows the standard scale (system 75, high 50, normal 25, low 0).
   plexspaces.common.v1.Message message = 4 [(google.api.field_behavior) = REQUIRED];
 }
 
@@ -657,36 +448,11 @@ enum ProcessGroupErrorCode {
 // ============================================================================
 // gRPC service for distributed pub/sub and broadcast messaging.
 // Erlang pg/pg2-inspired with PlexSpaces enhancements (multi-tenancy, built-in broadcast).
-//
-// ## Usage
-// ```rust
-// // Create a group for config updates
-// client.create_group(CreateGroupRequest { group_name: "config-updates", ... }).await?;
-//
-// // Actors join the group
-// client.join_group(JoinGroupRequest { group_name: "config-updates", actor_id: "actor-1", ... }).await?;
-//
-// // Publish message to all members
-// client.publish_to_group(PublishToGroupRequest { group_name: "config-updates", message: msg, ... }).await?;
-// ```
 service ProcessGroupService {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_tag) = {description: "Erlang pg/pg2-inspired distributed pub/sub and broadcast messaging for actor coordination"};
 
-  // Create a new process group
-  //
-  // ## Purpose
-  // Creates a named group for pub/sub coordination. Groups must be created before
-  // actors can join them.
-  //
-  // ## Semantics
-  // - Group names must be unique within tenant + namespace
-  // - Empty groups are allowed (no members)
-  // - Returns error if group already exists
-  //
-  // ## Example
-  // ```
-  // CreateGroupRequest { group_name: "config-updates", tenant_id: "acme", namespace: "prod" }
-  // ```
+  // Create a named group. The name must be unique within the tenant and namespace; creating an
+  // existing group is an error. Groups must exist before actors can join, and may be empty.
   rpc CreateGroup(CreateGroupRequest) returns (CreateGroupResponse) {
     option (google.api.http) = {
       post: "/api/v1/process-groups"
@@ -696,7 +462,6 @@ service ProcessGroupService {
 
   // Delete a process group
   //
-  // ## Purpose
   // Removes a group and all its membership data. All members are automatically
   // removed from the group.
   //
@@ -712,30 +477,13 @@ service ProcessGroupService {
   // (`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be
   // read as the group `channel` and the verb `general`. Routes where the name is not the last
   // segment (`.../members`) accept a literal `:`.
-  //
-  // ## Example
-  // ```
-  // DeleteGroupRequest { group_name: "config-updates", tenant_id: "acme" }
-  // ```
   rpc DeleteGroup(DeleteGroupRequest) returns (plexspaces.common.v1.Empty) {
     option (google.api.http) = {delete: "/api/v1/process-groups/{group_name}"};
   }
 
-  // Join a process group
-  //
-  // ## Purpose
-  // Adds an actor to a group. The actor will receive messages published to the group.
-  //
-  // ## Semantics (Erlang pg2 compatible)
-  // - Actor can join same group multiple times (join_count tracked)
-  // - Must leave equal number of times to fully remove
-  // - Topics filter which messages actor receives (empty = all)
-  // - Returns error if group doesn't exist
-  //
-  // ## Example
-  // ```
-  // JoinGroupRequest { group_name: "events", actor_id: "handler-1", topics: ["user.login"] }
-  // ```
+  // Add an actor to a group (pg2-style): joining the same group again increments `join_count`,
+  // and the actor must leave as many times to be removed. `topics` filters what it receives (empty
+  // = all). Error if the group does not exist.
   rpc JoinGroup(JoinGroupRequest) returns (plexspaces.common.v1.Empty) {
     option (google.api.http) = {
       post: "/api/v1/process-groups/{group_name}/members"
@@ -743,65 +491,29 @@ service ProcessGroupService {
     };
   }
 
-  // Leave a process group
-  //
-  // ## Purpose
-  // Removes an actor from a group. Decrements join_count; actor fully removed when
-  // join_count reaches 0.
-  //
-  // ## Semantics (Erlang pg2 compatible)
-  // - Decrements join_count by 1
-  // - Actor removed when join_count reaches 0
-  // - Returns error if actor not in group
-  //
-  // ## Example
-  // ```
-  // LeaveGroupRequest { group_name: "events", actor_id: "handler-1" }
-  // ```
+  // Remove an actor from a group: decrements `join_count` and removes the actor at 0. Error if the
+  // actor is not in the group.
   rpc LeaveGroup(LeaveGroupRequest) returns (plexspaces.common.v1.Empty) {
     option (google.api.http) = {delete: "/api/v1/process-groups/{group_name}/members/{actor_id}"};
   }
 
   // Get all members of a group (cluster-wide)
   //
-  // ## Purpose
   // Returns all actor IDs in the group across all nodes in the cluster.
-  //
-  // ## Performance
-  // O(n) where n = total members across cluster. For large groups, use pagination.
-  //
-  // ## Example
-  // ```
-  // GetMembersRequest { group_name: "config-updates", tenant_id: "acme" }
-  // // Returns: ["actor-1", "actor-2", "actor-3"]
-  // ```
   rpc GetMembers(GetMembersRequest) returns (GetMembersResponse) {
     option (google.api.http) = {get: "/api/v1/process-groups/{group_name}/members"};
   }
 
   // Get local members of a group (this node only)
   //
-  // ## Purpose
   // Returns only actor IDs hosted on the local node. Faster than GetMembers for
   // local-only operations (no network round-trips).
-  //
-  // ## Use Cases
-  // - Local metrics collection
-  // - Node-local coordination
-  // - Optimized local broadcast
-  //
-  // ## Example
-  // ```
-  // GetLocalMembersRequest { group_name: "metrics-reporters", tenant_id: "acme" }
-  // // Returns only actors on this node
-  // ```
   rpc GetLocalMembers(GetLocalMembersRequest) returns (GetLocalMembersResponse) {
     option (google.api.http) = {get: "/api/v1/process-groups/{group_name}/local-members"};
   }
 
   // List all groups (Erlang pg2 which_groups)
   //
-  // ## Purpose
   // Returns all groups matching the filter criteria. Supports pagination for
   // large deployments.
   //
@@ -809,19 +521,12 @@ service ProcessGroupService {
   // - tenant_id: Required (prevents cross-tenant access)
   // - namespace: Optional (filter by namespace)
   // - name_pattern: Optional (glob pattern, e.g., "config-*")
-  //
-  // ## Example
-  // ```
-  // ListGroupsRequest { tenant_id: "acme", namespace: "prod" }
-  // // Returns: ["config-updates", "user-events", "cluster-nodes"]
-  // ```
   rpc ListGroups(ListGroupsRequest) returns (ListGroupsResponse) {
     option (google.api.http) = {get: "/api/v1/process-groups"};
   }
 
   // Publish a message to all group members
   //
-  // ## Purpose
   // Broadcasts a message to all actors in the group. Handles routing to both
   // local and remote actors automatically.
   //
@@ -831,26 +536,12 @@ service ProcessGroupService {
   // - Empty topic: All members receive message
   // - Returns count of recipients and failures
   //
-  // ## Performance
-  // - Messages batched per remote node for efficiency
-  // - Local delivery bypasses gRPC layer
-  //
   // ## REST
   // `POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST
   // literal `:` of the last path segment, so a group name containing `:` is unambiguous here
   // (`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the
   // percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
   // where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
-  //
-  // ## Example
-  // ```
-  // PublishToGroupRequest {
-  //   group_name: "config-updates",
-  //   topic: "database",
-  //   message: Message { payload: config_bytes, ... }
-  // }
-  // // Returns: { recipients_count: 5, failures_count: 0 }
-  // ```
   rpc PublishToGroup(PublishToGroupRequest) returns (PublishToGroupResponse) {
     option (google.api.http) = {
       post: "/api/v1/process-groups/{group_name}:publish"

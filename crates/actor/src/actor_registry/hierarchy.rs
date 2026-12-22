@@ -17,6 +17,8 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Parent-child (supervision hierarchy) bookkeeping.
+//!
+//! Invariant: a child has at most one parent, and both maps change under one pair of locks.
 
 use super::registry::ScopedActorKey;
 use super::ActorRegistry;
@@ -50,7 +52,10 @@ impl ActorRegistry {
                 }
             }
         }
-        parent_to_children.entry(parent_key).or_default().push(child_id.clone());
+        parent_to_children
+            .entry(parent_key)
+            .or_default()
+            .push(child_id.clone());
         drop(child_to_parent);
         drop(parent_to_children);
 
@@ -99,7 +104,11 @@ impl ActorRegistry {
     /// Returns the direct children of `parent_id` in the tenant of `ctx` (tests inspect the
     /// hierarchy through it).
     #[cfg(test)]
-    pub(crate) async fn get_children(&self, ctx: &RequestContext, parent_id: &ActorId) -> Vec<ActorId> {
+    pub(crate) async fn get_children(
+        &self,
+        ctx: &RequestContext,
+        parent_id: &ActorId,
+    ) -> Vec<ActorId> {
         let key = ScopedActorKey::new(ctx, parent_id);
         let map = self.parent_to_children.read().await;
         map.get(&key).cloned().unwrap_or_default()
@@ -108,7 +117,11 @@ impl ActorRegistry {
     /// Returns the parent of `child_id` in the tenant of `ctx`, if it has one (tests inspect the
     /// hierarchy through it).
     #[cfg(test)]
-    pub(crate) async fn get_parent(&self, ctx: &RequestContext, child_id: &ActorId) -> Option<ActorId> {
+    pub(crate) async fn get_parent(
+        &self,
+        ctx: &RequestContext,
+        child_id: &ActorId,
+    ) -> Option<ActorId> {
         let key = ScopedActorKey::new(ctx, child_id);
         self.child_to_parent.read().await.get(&key).cloned()
     }

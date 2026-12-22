@@ -25,8 +25,8 @@ use tonic::{Request, Response, Status};
 use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::dashboard::v1::{GetWorkflowsRequest, GetWorkflowsResponse, WorkflowInfo};
-use plexspaces_workflow::storage::{CursorPageRequest, WorkflowStorage};
 use plexspaces_workflow::create_workflow_storage_from_runtime;
+use plexspaces_workflow::storage::{CursorPageRequest, WorkflowStorage};
 use plexspaces_workflow::types::{
     ExecutionStatus, WorkflowDefinition, WorkflowError, WorkflowExecution,
 };
@@ -99,7 +99,8 @@ impl DashboardServiceImpl {
         // except when the storage's per-call read cap is hit (DynamoDB: the page is then short
         // but carries a cursor). The node filter lists the executions the node currently owns in
         // a non-final status only.
-        let definition_filter = (!req.definition_id.is_empty()).then_some(req.definition_id.as_str());
+        let definition_filter =
+            (!req.definition_id.is_empty()).then_some(req.definition_id.as_str());
         let page = storage
             .list_executions_by_status(&ctx, statuses, node_filter, definition_filter, page)
             .await
@@ -110,11 +111,7 @@ impl DashboardServiceImpl {
                 ),
                 // A bad page token; the message names the problem and nothing else
                 WorkflowError::InvalidDefinition(message) => Status::invalid_argument(message),
-                other => Self::internal_status(
-                    &ctx,
-                    "Failed to list workflow executions",
-                    &other,
-                ),
+                other => Self::internal_status(&ctx, "Failed to list workflow executions", &other),
             })?;
 
         let workflows = Self::with_definitions(storage, &ctx, page.items).await?;
@@ -211,10 +208,15 @@ mod tests {
             "read",
             &WorkflowError::StorageUnavailable("busy".into()),
         );
-        assert_eq!((transient.code(), transient.message()), (tonic::Code::Unavailable, "read"));
-        let permanent =
-            DashboardServiceImpl::internal_status(&ctx, "read", &WorkflowError::Storage("x".into()));
+        assert_eq!(
+            (transient.code(), transient.message()),
+            (tonic::Code::Unavailable, "read")
+        );
+        let permanent = DashboardServiceImpl::internal_status(
+            &ctx,
+            "read",
+            &WorkflowError::Storage("x".into()),
+        );
         assert_eq!(permanent.code(), tonic::Code::Internal);
     }
 }
-

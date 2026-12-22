@@ -29,52 +29,21 @@ use crate::{ActorId, RequestContextExt};
 use tracing::Instrument;
 
 impl ActorRef {
-    /// Send a message and wait for a reply (request-reply pattern)
+    /// Sends `message` and waits up to `timeout` for the reply (request-reply).
     ///
-    /// ## Purpose
-    /// Unified `ask()` pattern that supports both local and remote actors.
-    /// No ActorContext required - ActorRef is self-contained.
+    /// Goes through `ActorRegistry::ask`, which registers a pending ask under a fresh ULID
+    /// correlation id (see `pending_asks`); the target answers with `ctx.send_reply()`. `ctx`
+    /// is the caller's [`crate::RequestContext`], checked as in [`Self::tell`]. An actor cannot
+    /// ask itself (the reply could never be processed): that fails with `SendFailed`.
     ///
-    /// ## Arguments
-    /// * `message` - Request message to send
-    /// * `timeout` - Maximum time to wait for reply
+    /// # Errors
+    /// `Timeout` if no reply arrives in time; `SendFailed` if the request cannot be delivered;
+    /// other [`ActorRefError`] variants when the actor is gone or access is refused.
     ///
-    /// ## Returns
-    /// Reply message from the actor, or `ActorRefError::Timeout` if no reply received
-    ///
-    /// ## How It Works
-    ///
-    /// ### Request Phase
-    /// 1. Generates a ULID `correlation_id` for this request.
-    /// 2. Registers a oneshot channel in `PendingAsks` keyed by `correlation_id`.
-    /// 3. Sets `sender_id` to a virtual temporary-sender `ActorId` (no live actor created).
-    /// 4. Dispatches the request to the target actor's mailbox (local) or via gRPC AskReply (remote).
-    ///
-    /// ### Reply Delivery Phase
-    /// 1. The target actor calls `ctx.send_reply()`, routing the reply to the temporary-sender id.
-    /// 2. `ActorRegistry::dispatch_local_message` intercepts: `ActorId::is_temporary_sender()` → true.
-    /// 3. `PendingAsks::resolve(correlation_id, reply)` fires the oneshot channel.
-    /// 4. `ask()` receives the reply via `rx.await`.
-    ///
-    /// ### Waiting Phase
-    /// Awaits the oneshot receiver with `tokio::time::timeout`. On expiry: `PendingAsks::cancel()`
-    /// is called and `ActorRefError::Timeout` is returned.
-    ///
-    /// ## Examples
+    /// # Examples
     /// ```rust,ignore
-    /// // Send request and wait for reply (works for local and remote)
-    /// let request = create_test_message(b"get_state".to_vec());
     /// let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
-    /// println!("Received: {:?}", reply.payload);
     /// ```
-    ///
-    /// ## Errors
-    /// - `ActorRefError::Timeout` - No reply received within timeout
-    /// - `ActorRefError::SendFailed` - Failed to send request message
-    /// - `ActorRefError::ActorTerminated` - Actor terminated before reply
-    ///
-    /// ## Arguments
-    /// * `ctx` - Caller's [`crate::RequestContext`] (JWT / gRPC / HTTP boundary), same as [`Self::tell`].
     pub async fn ask(
         &self,
         ctx: &crate::RequestContext,
@@ -151,7 +120,9 @@ impl ActorRef {
         duration: Duration,
         result: &Result<Message, ActorRefError>,
     ) {
-        registry.scope_metrics(ctx, &self.id).record_ask(result.is_ok());
+        registry
+            .scope_metrics(ctx, &self.id)
+            .record_ask(result.is_ok());
         match result {
             Ok(_) => {
                 if tracing::enabled!(tracing::Level::DEBUG) {

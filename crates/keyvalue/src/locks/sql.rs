@@ -49,16 +49,16 @@
 //! When a conditional statement changes nothing, a follow-up `SELECT` only classifies why, to
 //! return the right error.
 
-use crate::locks::error::require_tenant;
 use crate::locks::codec::{decode_metadata, encode_metadata, timestamp};
+use crate::locks::error::require_tenant;
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
     RenewLockOptions,
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use plexspaces_db::{on_pool, SqlPool};
 use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_db::{on_pool, SqlPool};
 use sqlx::Row;
 use tracing::instrument;
 use ulid::Ulid;
@@ -121,7 +121,6 @@ impl LockRow {
 fn backend_err(context: &'static str) -> impl Fn(sqlx::Error) -> LockError {
     move |e| LockError::BackendError(format!("{context}: {e}"))
 }
-
 
 /// SQL lock manager over SQLite or PostgreSQL.
 #[derive(Clone)]
@@ -348,7 +347,10 @@ impl LockManager for SqlLockManager {
     #[instrument(skip(self, ctx), fields(lock_key = %lock_key, tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
     async fn get_lock(&self, ctx: &RequestContext, lock_key: &str) -> LockResult<Option<Lock>> {
         require_tenant(ctx)?;
-        self.find(ctx, lock_key).await?.map(LockRow::into_lock).transpose()
+        self.find(ctx, lock_key)
+            .await?
+            .map(LockRow::into_lock)
+            .transpose()
     }
 }
 

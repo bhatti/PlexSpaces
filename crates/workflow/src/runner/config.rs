@@ -18,7 +18,6 @@
 
 //! Configuration of the [`WorkflowRunner`](super::WorkflowRunner)
 //!
-//! ## Purpose
 //! [`RunnerConfig`] holds the effective values (every default filled in) and
 //! [`RunnerConfig::from_proto`] turns the optional proto message
 //! `plexspaces.node.v1.WorkflowRunnerConfig` into it.
@@ -212,7 +211,9 @@ impl RunnerConfig {
         if raw.resume_backoff_max_seconds != 0 {
             effective.resume_backoff_max = seconds(raw.resume_backoff_max_seconds);
         } else {
-            effective.resume_backoff_max = effective.resume_backoff_max.max(effective.resume_backoff_initial);
+            effective.resume_backoff_max = effective
+                .resume_backoff_max
+                .max(effective.resume_backoff_initial);
         }
         effective.validate()?;
         Ok(effective)
@@ -237,7 +238,10 @@ impl RunnerConfig {
         if self.max_concurrent_runs == 0 || self.max_concurrent_resumes == 0 {
             return Err(invalid("the concurrency limits must be at least 1"));
         }
-        if self.max_map_concurrency == 0 || self.max_map_items == 0 || self.max_parallel_branches == 0 {
+        if self.max_map_concurrency == 0
+            || self.max_map_items == 0
+            || self.max_parallel_branches == 0
+        {
             return Err(invalid("the fan-out limits must be at least 1"));
         }
         self.check_upper_bounds()?;
@@ -264,29 +268,69 @@ impl RunnerConfig {
     /// Refuses a value above the proto bound of its field (see the constants).
     fn check_upper_bounds(&self) -> Result<(), WorkflowError> {
         let durations = [
-            ("stale threshold", self.stale_threshold, MAX_THRESHOLD_SECONDS),
-            ("scan interval", self.scan_interval, MAX_SCAN_INTERVAL_SECONDS),
-            ("heartbeat interval", self.heartbeat_interval, MAX_HEARTBEAT_SECONDS),
+            (
+                "stale threshold",
+                self.stale_threshold,
+                MAX_THRESHOLD_SECONDS,
+            ),
+            (
+                "scan interval",
+                self.scan_interval,
+                MAX_SCAN_INTERVAL_SECONDS,
+            ),
+            (
+                "heartbeat interval",
+                self.heartbeat_interval,
+                MAX_HEARTBEAT_SECONDS,
+            ),
             ("drain", self.drain, MAX_DRAIN_SECONDS),
-            ("resume backoff initial", self.resume_backoff_initial, MAX_RESUME_BACKOFF_SECONDS),
-            ("resume backoff max", self.resume_backoff_max, MAX_RESUME_BACKOFF_SECONDS),
+            (
+                "resume backoff initial",
+                self.resume_backoff_initial,
+                MAX_RESUME_BACKOFF_SECONDS,
+            ),
+            (
+                "resume backoff max",
+                self.resume_backoff_max,
+                MAX_RESUME_BACKOFF_SECONDS,
+            ),
         ];
         for (name, value, max) in durations {
             if value > Duration::from_secs(u64::from(max)) {
-                return Err(invalid(&format!("the {name} ({value:?}) is above the maximum of {max} seconds")));
+                return Err(invalid(&format!(
+                    "the {name} ({value:?}) is above the maximum of {max} seconds"
+                )));
             }
         }
         let counts = [
             ("max_concurrent_runs", self.max_concurrent_runs, MAX_RUNS),
-            ("max_concurrent_resumes", self.max_concurrent_resumes, MAX_RESUMES),
-            ("max_resume_attempts", self.max_resume_attempts as usize, MAX_RESUME_ATTEMPTS),
-            ("max_map_concurrency", self.max_map_concurrency, MAX_MAP_CONCURRENCY),
+            (
+                "max_concurrent_resumes",
+                self.max_concurrent_resumes,
+                MAX_RESUMES,
+            ),
+            (
+                "max_resume_attempts",
+                self.max_resume_attempts as usize,
+                MAX_RESUME_ATTEMPTS,
+            ),
+            (
+                "max_map_concurrency",
+                self.max_map_concurrency,
+                MAX_MAP_CONCURRENCY,
+            ),
             ("max_map_items", self.max_map_items, MAX_MAP_ITEMS),
-            ("max_parallel_branches", self.max_parallel_branches, MAX_PARALLEL_BRANCHES),
+            (
+                "max_parallel_branches",
+                self.max_parallel_branches,
+                MAX_PARALLEL_BRANCHES,
+            ),
         ];
         for (name, value, max) in counts {
             if value > max as usize {
-                return Err(invalid(&format!("{name} is {value}, above the maximum {max}")));
+                return Err(invalid(&format!(
+                    "{name} is {value}, above the maximum {max}"
+                )));
             }
         }
         Ok(())
@@ -299,7 +343,9 @@ impl RunnerConfig {
             return Err(invalid("max_resume_attempts must be at least 1"));
         }
         if self.resume_backoff_initial < Duration::from_secs(1) {
-            return Err(invalid("the resume backoff initial wait must be at least one second"));
+            return Err(invalid(
+                "the resume backoff initial wait must be at least one second",
+            ));
         }
         if self.resume_backoff_initial > self.resume_backoff_max {
             return Err(invalid(&format!(
@@ -324,16 +370,44 @@ fn invalid(reason: &str) -> WorkflowError {
 /// Refuses a field above the bound the proto declares for it.
 fn check_bounds(raw: &WorkflowRunnerConfig) -> Result<(), WorkflowError> {
     let fields = [
-        ("stale_threshold_seconds", raw.stale_threshold_seconds, MAX_THRESHOLD_SECONDS),
-        ("scan_interval_seconds", raw.scan_interval_seconds, MAX_SCAN_INTERVAL_SECONDS),
-        ("heartbeat_interval_seconds", raw.heartbeat_interval_seconds, MAX_HEARTBEAT_SECONDS),
+        (
+            "stale_threshold_seconds",
+            raw.stale_threshold_seconds,
+            MAX_THRESHOLD_SECONDS,
+        ),
+        (
+            "scan_interval_seconds",
+            raw.scan_interval_seconds,
+            MAX_SCAN_INTERVAL_SECONDS,
+        ),
+        (
+            "heartbeat_interval_seconds",
+            raw.heartbeat_interval_seconds,
+            MAX_HEARTBEAT_SECONDS,
+        ),
         ("max_concurrent_runs", raw.max_concurrent_runs, MAX_RUNS),
-        ("max_concurrent_resumes", raw.max_concurrent_resumes, MAX_RESUMES),
+        (
+            "max_concurrent_resumes",
+            raw.max_concurrent_resumes,
+            MAX_RESUMES,
+        ),
         ("drain_seconds", raw.drain_seconds, MAX_DRAIN_SECONDS),
-        ("max_resume_attempts", raw.max_resume_attempts, MAX_RESUME_ATTEMPTS),
-        ("max_map_concurrency", raw.max_map_concurrency, MAX_MAP_CONCURRENCY),
+        (
+            "max_resume_attempts",
+            raw.max_resume_attempts,
+            MAX_RESUME_ATTEMPTS,
+        ),
+        (
+            "max_map_concurrency",
+            raw.max_map_concurrency,
+            MAX_MAP_CONCURRENCY,
+        ),
         ("max_map_items", raw.max_map_items, MAX_MAP_ITEMS),
-        ("max_parallel_branches", raw.max_parallel_branches, MAX_PARALLEL_BRANCHES),
+        (
+            "max_parallel_branches",
+            raw.max_parallel_branches,
+            MAX_PARALLEL_BRANCHES,
+        ),
         (
             "resume_backoff_initial_seconds",
             raw.resume_backoff_initial_seconds,
@@ -347,7 +421,9 @@ fn check_bounds(raw: &WorkflowRunnerConfig) -> Result<(), WorkflowError> {
     ];
     for (name, value, max) in fields {
         if value > max {
-            return Err(invalid(&format!("{name} is {value}, above the maximum {max}")));
+            return Err(invalid(&format!(
+                "{name} is {value}, above the maximum {max}"
+            )));
         }
     }
     Ok(())
@@ -436,13 +512,28 @@ mod tests {
     fn a_hand_built_poison_policy_is_validated_too() {
         let base = RunnerConfig::default();
         let broken = [
-            RunnerConfig { max_resume_attempts: 0, ..base.clone() },
-            RunnerConfig { resume_backoff_initial: Duration::from_millis(500), ..base.clone() },
-            RunnerConfig { max_resume_attempts: 1_001, ..base.clone() },
-            RunnerConfig { resume_backoff_max: Duration::from_secs(86_401), ..base.clone() },
+            RunnerConfig {
+                max_resume_attempts: 0,
+                ..base.clone()
+            },
+            RunnerConfig {
+                resume_backoff_initial: Duration::from_millis(500),
+                ..base.clone()
+            },
+            RunnerConfig {
+                max_resume_attempts: 1_001,
+                ..base.clone()
+            },
+            RunnerConfig {
+                resume_backoff_max: Duration::from_secs(86_401),
+                ..base.clone()
+            },
         ];
         for config in broken {
-            assert!(matches!(config.validate(), Err(WorkflowError::Storage(_))), "{config:?}");
+            assert!(
+                matches!(config.validate(), Err(WorkflowError::Storage(_))),
+                "{config:?}"
+            );
         }
     }
 
@@ -483,7 +574,11 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            (config.max_map_concurrency, config.max_map_items, config.max_parallel_branches),
+            (
+                config.max_map_concurrency,
+                config.max_map_items,
+                config.max_parallel_branches
+            ),
             (8, 50, 4)
         );
         assert_eq!(config.max_resume_attempts, 3);
@@ -491,7 +586,10 @@ mod tests {
         assert_eq!(config.resume_backoff_max, Duration::from_secs(80));
         assert_eq!(config.scan_interval, Duration::from_secs(7));
         assert_eq!(config.heartbeat_interval, Duration::from_secs(10));
-        assert_eq!((config.max_concurrent_runs, config.max_concurrent_resumes), (3, 2));
+        assert_eq!(
+            (config.max_concurrent_runs, config.max_concurrent_resumes),
+            (3, 2)
+        );
         assert_eq!(config.drain, Duration::from_secs(5));
     }
 
@@ -523,15 +621,42 @@ mod tests {
     #[test]
     fn values_above_the_proto_bounds_are_refused_by_name() {
         let cases = [
-            WorkflowRunnerConfig { stale_threshold_seconds: 86_401, ..message() },
-            WorkflowRunnerConfig { scan_interval_seconds: 86_401, ..message() },
-            WorkflowRunnerConfig { heartbeat_interval_seconds: 3_601, ..message() },
-            WorkflowRunnerConfig { max_concurrent_runs: 100_001, ..message() },
-            WorkflowRunnerConfig { max_concurrent_resumes: 10_001, ..message() },
-            WorkflowRunnerConfig { drain_seconds: 3_601, ..message() },
-            WorkflowRunnerConfig { max_resume_attempts: 1_001, ..message() },
-            WorkflowRunnerConfig { resume_backoff_initial_seconds: 86_401, ..message() },
-            WorkflowRunnerConfig { resume_backoff_max_seconds: 86_401, ..message() },
+            WorkflowRunnerConfig {
+                stale_threshold_seconds: 86_401,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                scan_interval_seconds: 86_401,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                heartbeat_interval_seconds: 3_601,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                max_concurrent_runs: 100_001,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                max_concurrent_resumes: 10_001,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                drain_seconds: 3_601,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                max_resume_attempts: 1_001,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                resume_backoff_initial_seconds: 86_401,
+                ..message()
+            },
+            WorkflowRunnerConfig {
+                resume_backoff_max_seconds: 86_401,
+                ..message()
+            },
         ];
         for case in cases {
             let text = reason(RunnerConfig::from_proto(Some(&case)).unwrap_err());
@@ -543,20 +668,53 @@ mod tests {
     fn a_hand_built_configuration_is_validated_too() {
         let base = RunnerConfig::default();
         let broken = [
-            RunnerConfig { stale_threshold: Duration::from_millis(500), ..base.clone() },
-            RunnerConfig { scan_interval: Duration::ZERO, ..base.clone() },
-            RunnerConfig { max_concurrent_runs: 0, ..base.clone() },
-            RunnerConfig { max_concurrent_resumes: 0, ..base.clone() },
+            RunnerConfig {
+                stale_threshold: Duration::from_millis(500),
+                ..base.clone()
+            },
+            RunnerConfig {
+                scan_interval: Duration::ZERO,
+                ..base.clone()
+            },
+            RunnerConfig {
+                max_concurrent_runs: 0,
+                ..base.clone()
+            },
+            RunnerConfig {
+                max_concurrent_resumes: 0,
+                ..base.clone()
+            },
             // Above the proto bounds: no overflow in `scan_interval * 8`, `Instant + delay`
-            RunnerConfig { scan_interval: Duration::MAX, ..base.clone() },
-            RunnerConfig { stale_threshold: Duration::MAX, ..base.clone() },
-            RunnerConfig { heartbeat_interval: Duration::from_secs(3_601), ..base.clone() },
-            RunnerConfig { drain: Duration::MAX, ..base.clone() },
-            RunnerConfig { max_concurrent_runs: usize::MAX, ..base.clone() },
-            RunnerConfig { max_concurrent_resumes: 10_001, ..base.clone() },
+            RunnerConfig {
+                scan_interval: Duration::MAX,
+                ..base.clone()
+            },
+            RunnerConfig {
+                stale_threshold: Duration::MAX,
+                ..base.clone()
+            },
+            RunnerConfig {
+                heartbeat_interval: Duration::from_secs(3_601),
+                ..base.clone()
+            },
+            RunnerConfig {
+                drain: Duration::MAX,
+                ..base.clone()
+            },
+            RunnerConfig {
+                max_concurrent_runs: usize::MAX,
+                ..base.clone()
+            },
+            RunnerConfig {
+                max_concurrent_resumes: 10_001,
+                ..base.clone()
+            },
         ];
         for config in broken {
-            assert!(matches!(config.validate(), Err(WorkflowError::Storage(_))), "{config:?}");
+            assert!(
+                matches!(config.validate(), Err(WorkflowError::Storage(_))),
+                "{config:?}"
+            );
         }
         assert_eq!(base.stale_threshold_seconds(), 300);
     }
@@ -583,7 +741,10 @@ mod tests {
         let config = RunnerConfig::defaults_for(Duration::from_secs(90));
         assert_eq!(config.scan_interval, Duration::from_secs(45));
         assert_eq!(config.heartbeat_interval, Duration::from_secs(30));
-        assert_eq!(RunnerConfig::defaults_for(Duration::from_secs(300)), RunnerConfig::default());
+        assert_eq!(
+            RunnerConfig::defaults_for(Duration::from_secs(300)),
+            RunnerConfig::default()
+        );
         config.validate().unwrap();
     }
 }

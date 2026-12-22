@@ -27,16 +27,14 @@
 //! - get_childspec() - get child specification
 //! - Parent-child registration integration
 
-use plexspaces_actor::ServiceLocator as _;
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
 use plexspaces_actor::child_spec::StartedChild;
 use plexspaces_actor::supervisor::{
     RestartPolicy, SupervisionStrategy, Supervisor, SupervisorEvent,
 };
-use plexspaces_actor::{
-    ActorContext, ActorError, BehaviorError, Message,
-};
+use plexspaces_actor::ServiceLocator as _;
+use plexspaces_actor::{ActorContext, ActorError, BehaviorError, Message};
 use plexspaces_actor::{ActorInstance, ChildSpec};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
@@ -104,10 +102,22 @@ impl plexspaces_actor::Actor for TestActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(test_actor_id("test-supervisor"), SupervisionStrategy::OneForOne {
+    Supervisor::new(
+        test_actor_id("test-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    )
 }
 
 #[tokio::test]
@@ -124,7 +134,12 @@ async fn test_start_child() {
             let actor_id = actor_id_for_closure.clone();
             Box::pin(async move {
                 let mailbox_pair = Mailbox::new(
-                    MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                    MailboxConfig::default(),
+                    format!("mailbox-{}", actor_id.clone()),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -133,9 +148,12 @@ async fn test_start_child() {
                     Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string())
+                    "namespace".to_string(),
+                )
                 .await;
-                Ok(StartedChild::Worker { actor: Box::new(actor) })
+                Ok(StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         }),
     );
@@ -165,7 +183,12 @@ async fn test_delete_child() {
             let actor_id = actor_id_for_closure.clone();
             Box::pin(async move {
                 let mailbox_pair = Mailbox::new(
-                    MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                    MailboxConfig::default(),
+                    format!("mailbox-{}", actor_id.clone()),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -174,9 +197,12 @@ async fn test_delete_child() {
                     Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string())
+                    "namespace".to_string(),
+                )
                 .await;
-                Ok(StartedChild::Worker { actor: Box::new(actor) })
+                Ok(StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         }),
     );
@@ -213,7 +239,12 @@ async fn test_which_children() {
                 let actor_id = actor_id.clone();
                 Box::pin(async move {
                     let mailbox_pair = Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -222,9 +253,12 @@ async fn test_which_children() {
                         Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string())
+                        "namespace".to_string(),
+                    )
                     .await;
-                    Ok(StartedChild::Worker { actor: Box::new(actor) })
+                    Ok(StartedChild::Worker {
+                        actor: Box::new(actor),
+                    })
                 })
             }),
         );
@@ -267,7 +301,12 @@ async fn test_count_children() {
                 let actor_id = actor_id.clone();
                 Box::pin(async move {
                     let mailbox_pair = Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -276,9 +315,12 @@ async fn test_count_children() {
                         Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string())
+                        "namespace".to_string(),
+                    )
                     .await;
-                    Ok(StartedChild::Worker { actor: Box::new(actor) })
+                    Ok(StartedChild::Worker {
+                        actor: Box::new(actor),
+                    })
                 })
             }),
         );
@@ -309,7 +351,12 @@ async fn test_get_childspec() {
             let actor_id = actor_id_for_closure.clone();
             Box::pin(async move {
                 let mailbox_pair = Mailbox::new(
-                    MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                    MailboxConfig::default(),
+                    format!("mailbox-{}", actor_id.clone()),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -318,9 +365,12 @@ async fn test_get_childspec() {
                     Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string())
+                    "namespace".to_string(),
+                )
                 .await;
-                Ok(StartedChild::Worker { actor: Box::new(actor) })
+                Ok(StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         }),
     );
@@ -360,7 +410,12 @@ async fn test_restart_child() {
                         .expect("Failed to create runtime for mailbox");
                     let mailbox_pair = rt
                         .block_on(Mailbox::new(
-                            MailboxConfig::default(), format!("mailbox-{}", actor_id_for_thread.clone()), String::new(), String::new(), None, None,
+                            MailboxConfig::default(),
+                            format!("mailbox-{}", actor_id_for_thread.clone()),
+                            String::new(),
+                            String::new(),
+                            None,
+                            None,
                         ))
                         .expect("Failed to create mailbox in factory");
                     rt.block_on(actor_with_default_service_locator(
@@ -368,7 +423,8 @@ async fn test_restart_child() {
                         Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string()))
+                        "namespace".to_string(),
+                    ))
                 })
                 .join()
                 .expect("Thread panicked");

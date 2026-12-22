@@ -119,13 +119,19 @@ pub(super) struct ApiError {
 impl ApiError {
     /// A 400 whose body is `message`.
     pub(super) fn bad_request(message: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, message: message.into() }
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
     }
 }
 
 impl From<StatusCode> for ApiError {
     fn from(status: StatusCode) -> Self {
-        Self { status, message: String::new() }
+        Self {
+            status,
+            message: String::new(),
+        }
     }
 }
 
@@ -271,9 +277,18 @@ pub(super) mod tests {
         use tonic::Status;
         // The table itself is tested next to it (`http_status`); this checks the delegation on
         // the refusals a dashboard page must keep distinct from a server fault.
-        assert_eq!(http_status_of(&Status::permission_denied("no")), StatusCode::FORBIDDEN);
-        assert_eq!(http_status_of(&Status::unauthenticated("no")), StatusCode::UNAUTHORIZED);
-        assert_eq!(http_status_of(&Status::failed_precondition("no")), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            http_status_of(&Status::permission_denied("no")),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            http_status_of(&Status::unauthenticated("no")),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            http_status_of(&Status::failed_precondition("no")),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]
@@ -281,7 +296,10 @@ pub(super) mod tests {
         use super::internal_failure;
         use axum::http::StatusCode;
         let cause = std::io::Error::other("postgres://user:secret@db/host");
-        assert_eq!(internal_failure("tenant list", &cause), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            internal_failure("tenant list", &cause),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     /// A health reporter with nothing to report.
@@ -311,7 +329,8 @@ pub(super) mod tests {
             host_metrics,
             process_sampler,
             None,
-            tokio::time::Instant::now(), std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+            tokio::time::Instant::now(),
+            std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     }
 
@@ -332,15 +351,23 @@ pub(super) mod tests {
 
         // Authentication on and no tenant: 401; a namespace outside the grant: 403.
         assert_eq!(
-            caller_of(&service, &HeaderMap::new(), true).await.unwrap_err(),
+            caller_of(&service, &HeaderMap::new(), true)
+                .await
+                .unwrap_err(),
             StatusCode::UNAUTHORIZED
         );
         headers.insert("x-namespace", "ns-b".parse().unwrap());
-        assert_eq!(caller_of(&service, &headers, true).await.unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            caller_of(&service, &headers, true).await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
 
         // A node without authentication: the caller is unrestricted.
         let open = service_over(true);
-        assert!(caller_of(&open, &headers, false).await.unwrap().can_see_namespace("ns-b"));
+        assert!(caller_of(&open, &headers, false)
+            .await
+            .unwrap()
+            .can_see_namespace("ns-b"));
     }
 
     #[tokio::test]
@@ -352,13 +379,17 @@ pub(super) mod tests {
         let response = page_request(&params).unwrap_err().into_response();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(body.as_ref(), b"page size must not be negative (got -3)");
 
         // Any other status keeps an empty body.
         let bare = super::ApiError::from(StatusCode::FORBIDDEN).into_response();
         assert_eq!(bare.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(bare.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(bare.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(body.is_empty());
     }
 
@@ -381,7 +412,10 @@ pub(super) mod tests {
         assert_eq!(with(&(max_limit + 1).to_string()).unwrap().limit, max_limit);
         let negative_limit = with("-1").unwrap_err();
         assert_eq!(negative_limit.status, StatusCode::BAD_REQUEST);
-        assert_eq!(negative_limit.message, "page size must not be negative (got -1)");
+        assert_eq!(
+            negative_limit.message,
+            "page size must not be negative (got -1)"
+        );
         let not_a_number = with("oops").unwrap_err();
         assert_eq!(not_a_number.status, StatusCode::BAD_REQUEST);
         assert_eq!(not_a_number.message, "limit must be an integer");

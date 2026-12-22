@@ -26,7 +26,10 @@ fn queue(name: &str) -> TaskQueueConfig {
     TaskQueueConfig {
         name: name.to_string(),
         pool_name: "workers".to_string(),
-        retry_policy: Some(RetryPolicy { max_attempts: 1, ..Default::default() }),
+        retry_policy: Some(RetryPolicy {
+            max_attempts: 1,
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -38,9 +41,15 @@ async fn node_with_tasks(tasks: Vec<TaskQueueConfig>) -> (TestDb, Arc<Node>) {
         .with_listen_addr("127.0.0.1:8000")
         .build()
         .await;
-    let mut runtime = node.service_locator().get_runtime_config().await.unwrap_or_default();
+    let mut runtime = node
+        .service_locator()
+        .get_runtime_config()
+        .await
+        .unwrap_or_default();
     runtime.tasks = tasks;
-    node.service_locator().register_runtime_config(RuntimeConfig { ..runtime }).await;
+    node.service_locator()
+        .register_runtime_config(RuntimeConfig { ..runtime })
+        .await;
     (test_db, Arc::new(node))
 }
 
@@ -55,7 +64,11 @@ async fn no_queues_means_no_task_service() {
 async fn configured_queues_register_a_service_that_shutdown_stops() {
     let (_db, node) = node_with_tasks(vec![queue("jobs")]).await;
     node.start_tasks().await.unwrap();
-    let tasks = node.service_locator().get_task_service().await.expect("registered");
+    let tasks = node
+        .service_locator()
+        .get_task_service()
+        .await
+        .expect("registered");
     let ctx = RequestContext::new_without_auth("tenant".to_string(), "ns".to_string());
     let spec = plexspaces_proto::tasks::v1::TaskSpec {
         queue_name: "jobs".to_string(),
@@ -68,7 +81,9 @@ async fn configured_queues_register_a_service_that_shutdown_stops() {
     node.stop_tasks(std::time::Duration::from_secs(30)).await;
     assert!(matches!(
         tasks.submit(&ctx, spec).await,
-        Err(plexspaces_common::task_service::TaskServiceError::Backend(_))
+        Err(plexspaces_common::task_service::TaskServiceError::Backend(
+            _
+        ))
     ));
 }
 
@@ -94,10 +109,18 @@ impl plexspaces_actor::Actor for EchoWorker {
         }
         let from = ActorId::from_canonical(&msg.receiver_id)
             .map_err(|e| plexspaces_actor::BehaviorError::ProcessingError(e.to_string()))?;
-        let reply = Message { payload: msg.payload.clone(), ..Default::default() };
-        ctx.send_reply(Some(msg.correlation_id.as_str()), &msg.sender_id, from, reply)
-            .await
-            .map_err(|e| plexspaces_actor::BehaviorError::ProcessingError(e.to_string()))
+        let reply = Message {
+            payload: msg.payload.clone(),
+            ..Default::default()
+        };
+        ctx.send_reply(
+            Some(msg.correlation_id.as_str()),
+            &msg.sender_id,
+            from,
+            reply,
+        )
+        .await
+        .map_err(|e| plexspaces_actor::BehaviorError::ProcessingError(e.to_string()))
     }
 
     fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
@@ -120,7 +143,10 @@ async fn a_submitted_task_runs_on_a_real_pool_worker() {
                 min_size: 1,
                 max_size: 2,
                 initial_size: 1,
-                actor_config: Some(ActorConfig { actor_type: "echo".to_string(), ..Default::default() }),
+                actor_config: Some(ActorConfig {
+                    actor_type: "echo".to_string(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
         }],
@@ -128,7 +154,10 @@ async fn a_submitted_task_runs_on_a_real_pool_worker() {
         ..Default::default()
     };
     let node = NodeBuilder::new("tasks-e2e-node")
-        .with_release_spec(ReleaseSpec { runtime: Some(runtime), ..Default::default() })
+        .with_release_spec(ReleaseSpec {
+            runtime: Some(runtime),
+            ..Default::default()
+        })
         .with_shared_db_connection_string(test_db.url())
         .with_listen_addr("127.0.0.1:8000")
         .build()
@@ -145,8 +174,17 @@ async fn a_submitted_task_runs_on_a_real_pool_worker() {
         .unwrap();
     node.start_tasks().await.unwrap();
 
-    let mut done = node.service_locator().event_bus().subscribe_system::<TaskCompletedEvent>().await.unwrap();
-    let tasks = node.service_locator().get_task_service().await.expect("registered");
+    let mut done = node
+        .service_locator()
+        .event_bus()
+        .subscribe_system::<TaskCompletedEvent>()
+        .await
+        .unwrap();
+    let tasks = node
+        .service_locator()
+        .get_task_service()
+        .await
+        .expect("registered");
     let spec = TaskSpec {
         queue_name: "jobs".to_string(),
         method: "run".to_string(),
@@ -156,10 +194,17 @@ async fn a_submitted_task_runs_on_a_real_pool_worker() {
     let id = tasks.submit(&ctx, spec).await.unwrap();
 
     use futures::StreamExt;
-    let event = tokio::time::timeout(MAILBOX_WAIT, done.next()).await.expect("completion event").unwrap();
+    let event = tokio::time::timeout(MAILBOX_WAIT, done.next())
+        .await
+        .expect("completion event")
+        .unwrap();
     assert_eq!(event.task_id, id);
     let record = tasks.get(&ctx, &id).await.unwrap();
-    assert_eq!(record.status, TaskStatus::TaskStatusSucceeded as i32, "{record:?}");
+    assert_eq!(
+        record.status,
+        TaskStatus::TaskStatusSucceeded as i32,
+        "{record:?}"
+    );
     assert_eq!(record.result.unwrap().payload, b"hello");
     node.stop_tasks(std::time::Duration::from_secs(30)).await;
 }

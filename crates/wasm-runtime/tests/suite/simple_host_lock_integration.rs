@@ -23,8 +23,9 @@ mod tests {
         let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
         // Every lock belongs to a tenant, as in a deployed instance.
-        let host_functions =
-            Arc::new(HostFunctions::new().with_tenant("test-tenant".to_string(), "test-ns".to_string()));
+        let host_functions = Arc::new(
+            HostFunctions::new().with_tenant("test-tenant".to_string(), "test-ns".to_string()),
+        );
         SimpleHostImpl::with_services(actor_id, host_functions, None, Some(lock_manager), None)
     }
 

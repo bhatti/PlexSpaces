@@ -41,19 +41,26 @@ async fn test_actor_registration() {
         .build()
         .await;
 
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_ref = ActorRef::local(
         test_runtime_actor_id("test-actor", "test-node"),
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -65,7 +72,10 @@ async fn test_actor_registration() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -88,10 +98,14 @@ async fn test_actor_registration() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Should find local actor via ActorRegistry
-    assert!(actor_registry.lookup_actor(&empty_scope(), actor_ref.id()).await.is_some());
+    assert!(actor_registry
+        .lookup_actor(&empty_scope(), actor_ref.id())
+        .await
+        .is_some());
 }
 
 #[tokio::test]
@@ -114,12 +128,16 @@ async fn test_actor_unregistration() {
         .build()
         .await;
 
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -127,7 +145,10 @@ async fn test_actor_unregistration() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -139,7 +160,10 @@ async fn test_actor_unregistration() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -161,11 +185,15 @@ async fn test_actor_unregistration() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Update actor registration with config (idempotent - actor already registered)
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -180,11 +208,15 @@ async fn test_actor_unregistration() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
     // Test code - looking up test actors
     // This is test code, so node.service_locator().request_context_for_system_operations().await is acceptable for test operations
-    assert!(actor_registry.lookup_actor(&empty_scope(), actor_ref.id()).await.is_some());
+    assert!(actor_registry
+        .lookup_actor(&empty_scope(), actor_ref.id())
+        .await
+        .is_some());
 
     // Unregister
     actor_registry
@@ -192,7 +224,9 @@ async fn test_actor_unregistration() {
         .await
         .unwrap();
     // After unregistering, the local sender should no longer be discoverable.
-    let lookup_result = actor_registry.lookup_actor(&empty_scope(), actor_ref.id()).await;
+    let lookup_result = actor_registry
+        .lookup_actor(&empty_scope(), actor_ref.id())
+        .await;
     assert!(
         lookup_result.is_none(),
         "Actor should not be found after unregistering"
@@ -210,12 +244,16 @@ async fn test_duplicate_actor_registration() {
         .build()
         .await;
 
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -223,7 +261,10 @@ async fn test_duplicate_actor_registration() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -232,7 +273,10 @@ async fn test_duplicate_actor_registration() {
 
     // First registration should succeed
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -247,14 +291,18 @@ async fn test_duplicate_actor_registration() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Second registration should also succeed (idempotent - safe to call multiple times)
     // This is a production-grade design: register_actor is idempotent
     // to allow safe retries and prevent errors from duplicate calls
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -269,7 +317,8 @@ async fn test_duplicate_actor_registration() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 }
 
@@ -285,12 +334,16 @@ async fn test_route_message_local() {
 
     let node = node_arc.as_ref();
 
-    let (mailbox_inner, mut mailbox_receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, mut mailbox_receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -298,7 +351,10 @@ async fn test_route_message_local() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -324,7 +380,8 @@ async fn test_route_message_local() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Send message via ActorRef directly to local mailbox
     let message = Message {

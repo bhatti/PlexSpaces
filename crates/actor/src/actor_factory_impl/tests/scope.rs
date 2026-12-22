@@ -77,14 +77,19 @@ fn a_caller_without_a_tenant_has_no_access_to_any_actor() {
     let error = ActorFactoryImpl::validate_actor_scope(&foreign_admin, &actor_id, "acme", "ns")
         .unwrap_err();
     assert!(
-        error.to_string().contains("caller tenant 'globex' cannot access actor"),
+        error
+            .to_string()
+            .contains("caller tenant 'globex' cannot access actor"),
         "{error}"
     );
 
     let error = ActorFactoryImpl::validate_actor_scope(&foreign_admin, &actor_id, "acme", "ns")
         .unwrap_err()
         .to_string();
-    assert!(!error.contains("acme"), "the owner tenant must not be named: {error}");
+    assert!(
+        !error.contains("acme"),
+        "the owner tenant must not be named: {error}"
+    );
 
     let owner = RequestContext::new_without_auth("acme".to_string(), String::new());
     assert!(ActorFactoryImpl::validate_actor_scope(&owner, &actor_id, "acme", "ns").is_ok());
@@ -95,5 +100,8 @@ fn a_spec_naming_another_tenant_cannot_split_the_mailbox_from_its_channel() {
     let error = scope_of("acme", "globex").unwrap_err();
     assert!(error.contains("Tenant isolation violation"), "{error}");
     assert!(error.contains("acme"), "{error}");
-    assert!(!error.contains("globex"), "the other tenant must not be named: {error}");
+    assert!(
+        !error.contains("globex"),
+        "the other tenant must not be named: {error}"
+    );
 }

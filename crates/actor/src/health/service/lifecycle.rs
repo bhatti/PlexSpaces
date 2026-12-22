@@ -24,27 +24,9 @@ use tokio::time::{Duration, Instant};
 use super::reporter::PlexSpacesHealthReporter;
 
 impl PlexSpacesHealthReporter {
-    /// Mark startup complete (NOT_SERVING → SERVING transition)
-    ///
-    /// ## Purpose
-    /// Called by PlexSpacesNode after initialization completes:
-    /// - gRPC server started
-    /// - TupleSpace backend connected
-    /// - Actor registry initialized
-    /// - Initial actors spawned
-    ///
-    /// ## Arguments
-    /// * `message` - Optional message explaining what was initialized
-    ///
-    /// ## Returns
-    /// Startup duration
-    ///
-    /// ## Examples
-    /// ```rust,ignore
-    /// // After node initialization
-    /// let duration = reporter.mark_startup_complete(None).await;
-    /// tracing::warn!("Startup took {:?}", duration);
-    /// ```
+    /// Marks startup complete: the node goes NOT_SERVING -> SERVING and the startup duration is
+    /// returned. The node calls it after its gRPC server, backends and registries are up.
+    /// `message` replaces the default state reason. A node already shutting down stays NOT_SERVING.
     pub async fn mark_startup_complete(&self, message: Option<String>) -> Duration {
         // SERVING is never published before the dependencies were seen. This waits for one
         // refresh, which a hung checker bounds at its timeout (5 s) plus the evaluator's
@@ -74,31 +56,9 @@ impl PlexSpacesHealthReporter {
         startup_duration
     }
 
-    /// Begin graceful shutdown sequence
-    ///
-    /// ## Purpose
-    /// Initiates graceful shutdown:
-    /// 1. Set health to NOT_SERVING (K8s removes from service)
-    /// 2. Drain in-flight requests (configurable timeout)
-    /// 3. Return when ready for final shutdown
-    ///
-    /// ## Arguments
-    /// * `drain_timeout` - Override default drain timeout (default: 30s from config)
-    ///
-    /// ## Returns
-    /// Tuple of:
-    /// - `requests_drained`: Number of requests drained
-    /// - `drain_duration`: Time taken to drain
-    /// - `drain_completed`: Whether drain completed or timed out
-    ///
-    /// ## Examples
-    /// ```rust,ignore
-    /// // On SIGTERM
-    /// let (drained, duration, completed) = reporter.begin_shutdown(None).await;
-    /// if !completed {
-    ///     tracing::warn!("Warning: {} requests still in flight", drained);
-    /// }
-    /// ```
+    /// Starts graceful shutdown: sets NOT_SERVING (Kubernetes stops routing here), then waits
+    /// for in-flight requests to drain, up to `drain_timeout` (30 s from config when `None`).
+    /// Returns `(requests still in flight, time waited, whether the drain completed)`.
     pub async fn begin_shutdown(&self, drain_timeout: Option<Duration>) -> (u64, Duration, bool) {
         self.enter_shutdown().await;
         let timeout = drain_timeout.unwrap_or_else(|| self.configured_drain_timeout());
@@ -140,14 +100,9 @@ impl PlexSpacesHealthReporter {
         }
     }
 
-    /// Waits until no request is in flight or `timeout` passes.
-    ///
-    /// ## Arguments
-    /// * `timeout` - Maximum time to wait for draining
-    ///
-    /// ## Returns
-    /// Tuple of (requests still in flight, time waited, whether the drain completed). Requests
-    /// that finish exactly at the deadline count as drained.
+    /// Waits until no request is in flight or `timeout` passes. Returns `(requests still in
+    /// flight, time waited, whether the drain completed)`; requests finishing exactly at the
+    /// deadline count as drained.
     pub async fn drain_requests(&self, timeout: Duration) -> (u64, Duration, bool) {
         let start = Instant::now();
         let deadline = start + timeout;
@@ -176,10 +131,7 @@ impl PlexSpacesHealthReporter {
         (remaining, waited, completed)
     }
 
-    /// Check if shutdown is in progress
-    ///
-    /// ## Returns
-    /// `true` if shutdown is in progress, `false` otherwise
+    /// Whether graceful shutdown has begun.
     pub async fn is_shutting_down(&self) -> bool {
         let flag = self.shutdown_flag.read().await;
         *flag

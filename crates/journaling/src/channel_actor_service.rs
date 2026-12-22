@@ -16,14 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Test double: an `ActorService` that forwards every sent message to a channel, so tests
 //! wait for delivery by receiving instead of sleeping.
 
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
-use plexspaces_service_traits::{SpawnedActorRef, ActorService};
+use plexspaces_service_traits::{ActorService, SpawnedActorRef};
 use tokio::sync::mpsc;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;

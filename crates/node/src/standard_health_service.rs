@@ -18,13 +18,11 @@
 
 //! # Standard gRPC Health Service Implementation
 //!
-//! ## Purpose
 //! Implements the standard `grpc.health.v1.Health` service that integrates with
 //! PlexSpacesHealthReporter to provide service-specific health status.
 //!
-//! ## Architecture Context
 //! This service implements the standard gRPC Health Checking Protocol:
-//! - https://grpc.io/docs/guides/health-checking/
+//! - <https://grpc.io/docs/guides/health-checking/>
 //! - Supports service-specific health checks (e.g., "plexspaces.actor.v1.ActorService")
 //! - Integrates with PlexSpacesHealthReporter for status tracking
 //! - Rejects requests during shutdown
@@ -53,18 +51,14 @@
 //! - **A shutdown ends the stream.** The last message is `NOT_SERVING` (for any service name),
 //!   then the stream closes cleanly, so clients re-resolve instead of waiting on a dead node.
 //! - **A stalled watcher is dropped.** A send that the client does not read within
-//!   [`WATCH_SEND_TIMEOUT`] ends the stream and frees its slot.
-//! - **One task per watcher for now.** Rejected for now: a `futures::stream::unfold` stream
-//!   without a task per watcher, which needs the same slot accounting moved into the stream's
-//!   drop (tracked in PROJECT_TRACKER.md).
+//!   `WATCH_SEND_TIMEOUT` ends the stream and frees its slot.
+//! - **One task per watcher.** Rejected: a `futures::stream::unfold` stream without a task per
+//!   watcher, which needs the same slot accounting moved into the stream's drop.
 
 use plexspaces_actor::{HealthSnapshot, PlexSpacesHealthReporter};
 use plexspaces_proto::system::v1::ServingStatus;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
-// Import health service types from tonic-health
-// Note: tonic-health v0.10 uses pb module for proto types
-// Check dependency_registration.rs for correct import pattern
 use tonic_health::pb::health_check_response::ServingStatus as HealthServingStatus;
 use tonic_health::pb::health_server::Health;
 use tonic_health::pb::HealthCheckRequest;
@@ -131,7 +125,10 @@ impl StandardHealthServiceImpl {
     }
 
     /// Create a health service that allows at most `limit` open `Watch` streams.
-    pub fn with_watcher_limit(health_reporter: Arc<PlexSpacesHealthReporter>, limit: usize) -> Self {
+    pub fn with_watcher_limit(
+        health_reporter: Arc<PlexSpacesHealthReporter>,
+        limit: usize,
+    ) -> Self {
         Self::with_watcher_limits(health_reporter, limit, MAX_HEALTH_WATCHERS_PER_TENANT)
     }
 
@@ -161,7 +158,11 @@ impl StandardHealthServiceImpl {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("too many open health watchers"))?;
         {
-            let mut open = self.per_tenant.open.lock().unwrap_or_else(|p| p.into_inner());
+            let mut open = self
+                .per_tenant
+                .open
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let count = open.entry(tenant.clone()).or_insert(0);
             if *count >= self.per_tenant.limit {
                 if *count == 0 {
@@ -320,7 +321,9 @@ mod tests {
     }
 
     fn watch_request() -> Request<HealthCheckRequest> {
-        Request::new(HealthCheckRequest { service: String::new() })
+        Request::new(HealthCheckRequest {
+            service: String::new(),
+        })
     }
 
     #[tokio::test]
@@ -330,7 +333,10 @@ mod tests {
         let second = service.watch(watch_request()).await;
         assert_eq!(second.unwrap_err().code(), tonic::Code::ResourceExhausted);
 
-        assert!(first.next().await.is_some(), "the current status is sent first");
+        assert!(
+            first.next().await.is_some(),
+            "the current status is sent first"
+        );
         drop(first);
         // The slot returns once the watcher task notices the closed stream.
         let permit = service.watchers.clone().acquire_owned().await.unwrap();
@@ -340,8 +346,12 @@ mod tests {
 
     fn tenant_watch(tenant: &str) -> Request<HealthCheckRequest> {
         let mut request = watch_request();
-        request.metadata_mut().insert("x-tenant-id", tenant.parse().unwrap());
-        request.extensions_mut().insert(plexspaces_common::AuthLayerApplied::new(true));
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", tenant.parse().unwrap());
+        request
+            .extensions_mut()
+            .insert(plexspaces_common::AuthLayerApplied::new(true));
         request
     }
 
@@ -354,7 +364,9 @@ mod tests {
         );
         let forged = |tenant: &str| {
             let mut request = watch_request();
-            request.metadata_mut().insert("x-tenant-id", tenant.parse().unwrap());
+            request
+                .metadata_mut()
+                .insert("x-tenant-id", tenant.parse().unwrap());
             request
         };
 
@@ -402,22 +414,25 @@ mod tests {
         let (reporter, _service) = PlexSpacesHealthReporter::new();
         let reporter = Arc::new(reporter);
         let service = StandardHealthServiceImpl::new(reporter.clone());
-        let overall = || HealthCheckRequest { service: String::new() };
+        let overall = || HealthCheckRequest {
+            service: String::new(),
+        };
 
         let before = service.check(Request::new(overall())).await.unwrap();
-        assert_eq!(before.get_ref().status, HealthServingStatus::NotServing as i32);
+        assert_eq!(
+            before.get_ref().status,
+            HealthServingStatus::NotServing as i32
+        );
 
         reporter.mark_startup_complete(None).await;
         let after = service.check(Request::new(overall())).await.unwrap();
         assert_eq!(after.get_ref().status, HealthServingStatus::Serving as i32);
     }
 
-    fn counted(
-        totals: &plexspaces_actor::test_metrics::CounterTotals,
-        source: &str,
-    ) -> [u64; 2] {
-        PROBE_COUNTERS
-            .map(|counter| plexspaces_actor::test_metrics::counter_sum(totals, counter, "source", source))
+    fn counted(totals: &plexspaces_actor::test_metrics::CounterTotals, source: &str) -> [u64; 2] {
+        PROBE_COUNTERS.map(|counter| {
+            plexspaces_actor::test_metrics::counter_sum(totals, counter, "source", source)
+        })
     }
 
     #[test]
@@ -426,18 +441,34 @@ mod tests {
         let service = StandardHealthServiceImpl::new(Arc::new(reporter));
 
         let checked = plexspaces_actor::test_metrics::counter_totals_async(async {
-            service.check(Request::new(HealthCheckRequest { service: String::new() })).await.unwrap();
+            service
+                .check(Request::new(HealthCheckRequest {
+                    service: String::new(),
+                }))
+                .await
+                .unwrap();
         });
-        assert_eq!(counted(&checked, "probe"), [1, 1], "Check counts one liveness and one readiness probe");
+        assert_eq!(
+            counted(&checked, "probe"),
+            [1, 1],
+            "Check counts one liveness and one readiness probe"
+        );
         assert_eq!(counted(&checked, "background"), [0, 0]);
 
         let watched = plexspaces_actor::test_metrics::counter_totals_async(async {
             let mut stream = service.watch(watch_request()).await.unwrap().into_inner();
-            assert!(stream.next().await.is_some(), "the current status is sent first");
+            assert!(
+                stream.next().await.is_some(),
+                "the current status is sent first"
+            );
             service.health_reporter.mark_startup_complete(None).await;
             assert!(stream.next().await.is_some(), "the change is pushed");
         });
-        assert_eq!(counted(&watched, "probe"), [0, 0], "Watch must not count probes");
+        assert_eq!(
+            counted(&watched, "probe"),
+            [0, 0],
+            "Watch must not count probes"
+        );
         assert_eq!(counted(&watched, "background"), [0, 0]);
     }
 
@@ -501,7 +532,9 @@ mod tests {
     }
 
     fn service_watch(name: &str) -> Request<HealthCheckRequest> {
-        Request::new(HealthCheckRequest { service: name.to_string() })
+        Request::new(HealthCheckRequest {
+            service: name.to_string(),
+        })
     }
 
     #[tokio::test]
@@ -521,7 +554,9 @@ mod tests {
         assert_eq!(next_status(&mut stream).await, Some(NOT_SERVING));
 
         // Changes the snapshot but not the overall status.
-        reporter.set_service_status("other", ServingStatus::ServingStatusServing).await;
+        reporter
+            .set_service_status("other", ServingStatus::ServingStatusServing)
+            .await;
         reporter.mark_startup_complete(None).await;
         assert_eq!(
             next_status(&mut stream).await,
@@ -533,11 +568,21 @@ mod tests {
     #[tokio::test]
     async fn a_service_watcher_ignores_changes_of_the_overall_status() {
         let (service, reporter) = service_with_reporter();
-        let mut stream = service.watch(service_watch("svc")).await.unwrap().into_inner();
-        assert_eq!(next_status(&mut stream).await, Some(UNKNOWN), "unknown names stay UNKNOWN");
+        let mut stream = service
+            .watch(service_watch("svc"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            next_status(&mut stream).await,
+            Some(UNKNOWN),
+            "unknown names stay UNKNOWN"
+        );
 
         reporter.mark_startup_complete(None).await;
-        reporter.set_service_status("svc", ServingStatus::ServingStatusNotServing).await;
+        reporter
+            .set_service_status("svc", ServingStatus::ServingStatusNotServing)
+            .await;
         assert_eq!(
             next_status(&mut stream).await,
             Some(NOT_SERVING),
@@ -546,7 +591,12 @@ mod tests {
     }
 
     async fn check_status(service: &StandardHealthServiceImpl, name: &str) -> i32 {
-        service.check(service_watch(name)).await.unwrap().get_ref().status
+        service
+            .check(service_watch(name))
+            .await
+            .unwrap()
+            .get_ref()
+            .status
     }
 
     /// The statuses of `["", "liveness", "readiness", "startup"]`, in that order.
@@ -579,9 +629,21 @@ mod tests {
     #[tokio::test]
     async fn watch_follows_each_probe_name_and_ends_at_shutdown() {
         let (service, reporter) = service_with_reporter();
-        let mut liveness = service.watch(service_watch("liveness")).await.unwrap().into_inner();
-        let mut readiness = service.watch(service_watch("readiness")).await.unwrap().into_inner();
-        let mut startup = service.watch(service_watch("startup")).await.unwrap().into_inner();
+        let mut liveness = service
+            .watch(service_watch("liveness"))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut readiness = service
+            .watch(service_watch("readiness"))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut startup = service
+            .watch(service_watch("startup"))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(next_status(&mut liveness).await, Some(SERVING));
         assert_eq!(next_status(&mut readiness).await, Some(NOT_SERVING));
         assert_eq!(next_status(&mut startup).await, Some(NOT_SERVING));
@@ -622,7 +684,11 @@ mod tests {
 
         reporter.begin_shutdown(Some(Duration::ZERO)).await;
         assert_eq!(next_status(&mut stream).await, Some(NOT_SERVING));
-        assert_eq!(next_status(&mut stream).await, None, "the stream ends after NOT_SERVING");
+        assert_eq!(
+            next_status(&mut stream).await,
+            None,
+            "the stream ends after NOT_SERVING"
+        );
 
         // The slot returns once the task has ended.
         drop(service.watchers.clone().acquire_owned().await.unwrap());
@@ -633,7 +699,11 @@ mod tests {
     async fn watch_of_a_node_already_shutting_down_sends_not_serving_and_ends() {
         let (service, reporter) = service_with_reporter();
         reporter.begin_shutdown(Some(Duration::ZERO)).await;
-        let mut stream = service.watch(service_watch("svc")).await.unwrap().into_inner();
+        let mut stream = service
+            .watch(service_watch("svc"))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(next_status(&mut stream).await, Some(NOT_SERVING));
         assert_eq!(next_status(&mut stream).await, None);
     }
@@ -655,14 +725,20 @@ mod tests {
     async fn a_watcher_that_never_reads_is_dropped_after_the_send_timeout() {
         let (service, reporter) = service_with_reporter();
         let slot = service.claim_slot("a".to_string()).unwrap();
-        assert_eq!(service.watchers.available_permits(), MAX_HEALTH_WATCHERS - 1);
+        assert_eq!(
+            service.watchers.available_permits(),
+            MAX_HEALTH_WATCHERS - 1
+        );
 
         // A buffer that is already full, so the first status cannot be sent.
         let (tx, _unread) = tokio::sync::mpsc::channel(1);
-        tx.send(Ok(HealthCheckResponse { status: UNKNOWN })).await.unwrap();
+        tx.send(Ok(HealthCheckResponse { status: UNKNOWN }))
+            .await
+            .unwrap();
         let started = tokio::time::Instant::now();
 
-        let follow = StandardHealthServiceImpl::follow(reporter.subscribe(), tx, String::new(), slot);
+        let follow =
+            StandardHealthServiceImpl::follow(reporter.subscribe(), tx, String::new(), slot);
         tokio::time::timeout(2 * WATCH_SEND_TIMEOUT, follow)
             .await
             .expect("the stalled watcher was never dropped");
@@ -681,7 +757,11 @@ mod tests {
         );
         let _held = service.watch(tenant_watch("a")).await.unwrap().into_inner();
         for tenant in ["a", "b", "c"] {
-            let refused = service.watch(tenant_watch(tenant)).await.err().expect("refused");
+            let refused = service
+                .watch(tenant_watch(tenant))
+                .await
+                .err()
+                .expect("refused");
             assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
         }
         let open = service.per_tenant.open.lock().unwrap();

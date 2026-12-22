@@ -44,7 +44,11 @@ impl Supervisor {
 
     /// Records `child` under this supervisor in the actor registry's hierarchy, within `scope`
     /// (the scope the child is registered under).
-    pub(super) async fn register_child_relationship(&self, scope: &RequestContext, child: &ActorId) {
+    pub(super) async fn register_child_relationship(
+        &self,
+        scope: &RequestContext,
+        child: &ActorId,
+    ) {
         self.actor_registry
             .register_parent_child(scope, &self.id, child)
             .await;
@@ -78,7 +82,9 @@ pub(super) fn publish_event(
     if let Err(mpsc::error::TrySendError::Full(_)) = event_tx.try_send(event) {
         // The proto enum is a closed set; a value outside it counts as unspecified.
         let kind = plexspaces_proto::supervision::v1::SupervisorEventType::try_from(event_type)
-            .unwrap_or(plexspaces_proto::supervision::v1::SupervisorEventType::SupervisorEventUnspecified)
+            .unwrap_or(
+                plexspaces_proto::supervision::v1::SupervisorEventType::SupervisorEventUnspecified,
+            )
             .as_str_name();
         metrics::counter!("plexspaces_supervisor_events_dropped_total",
             "tenant_id" => scope.tenant_id().to_string(),

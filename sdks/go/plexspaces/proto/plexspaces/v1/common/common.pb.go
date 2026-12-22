@@ -16,117 +16,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Common Types API
+// Shared types used by almost every other proto: metadata, errors, retry policy, QoS,
+// resource state, the facet model, RequestContext and the unified Message envelope.
+// Depends only on Google well-known types, so any proto may import it.
 //
-// ## Purpose
-// Provides fundamental data types and utilities shared across all PlexSpaces services.
-// This is the foundation layer that all other proto files depend on, defining core
-// abstractions like actor identity, metadata, error handling, and the Facet system.
+// Design notes:
+// - Most wire fields carry an actor id as a plain string (see the note above `Empty`); the
+//   structured `ActorId` message exists for declaration-time construction.
+// - Metadata labels are for filtering; annotations hold arbitrary `Any` payloads.
+// - QoS (delivery guarantee) and RetryPolicy (failure recovery) are separate on purpose:
+//   they compose independently.
+// - ResourceState is an enum, not bool flags, so supervision can act on each lifecycle stage.
+// - Facets live here, not in their own file, so actors, workflows and nodes can all use them
+//   without circular imports.
 //
-// ## Architecture Context
-// This proto file is foundational to ALL five PlexSpaces pillars:
-// - **Pillar 1 (TupleSpace)**: Uses Metadata for tuple annotations, QoSLevel for delivery guarantees
-// - **Pillar 2 (Erlang/OTP)**: Uses string actor IDs for identity, RetryPolicy for supervision
-// - **Pillar 3 (Durability)**: Uses Metadata timestamps for journal ordering, RetryPolicy for recovery
-// - **Pillar 4 (WASM)**: Uses Facets to dynamically add WASM execution capabilities
-// - **Pillar 5 (Firecracker)**: Uses ResourceState to track VM lifecycle
-//
-// ### Core Abstractions Provided
-// 1. **Actor IDs**: Plain strings for actor identity (format: "{namespace}/{actor_name}")
-// 2. **Metadata**: Standard resource metadata (creation time, labels, annotations)
-// 3. **ErrorDetail**: Structured error reporting with extensible details
-// 4. **RetryPolicy**: Configurable retry behavior for fault tolerance
-// 5. **QoSLevel**: Message delivery guarantees (none, best-effort, at-least-once, exactly-once)
-// 6. **ResourceState**: Lifecycle states for managed resources (creating, active, deleting, etc.)
-// 7. **Facet System**: Dynamic capability composition (THE key extensibility mechanism)
-//
-// ## Component Interactions
-// - **Used by**: ALL other proto files (actor_runtime.proto, tuplespace.proto, supervision.proto, etc.)
-// - **Depends on**: Only Google well-known types (Timestamp, Duration, Any, Struct)
-// - **Provides**: Core types that enable distributed actor communication and resource management
-//
-// ## Design Decisions
-// - **Why actor IDs are plain strings**:
-//   - Simplicity: No wrapper message, direct string usage
-//   - Human-readable: Easy debugging and logging
-//   - Wire efficiency: No extra message overhead
-//   - Flexibility: Can embed namespace, node_id in string format
-//
-// - **Why Metadata uses maps for labels and annotations**:
-//   - Labels: Simple string key-value pairs for filtering/grouping (Kubernetes-inspired)
-//   - Annotations: Complex structured data using google.protobuf.Any (arbitrary payloads)
-//   - Enables extensibility without proto changes
-//
-// - **Why separate QoSLevel and RetryPolicy**:
-//   - QoS: Message delivery semantics (fire-and-forget vs guaranteed)
-//   - RetryPolicy: Failure recovery behavior (backoff, max attempts)
-//   - Orthogonal concerns that compose independently
-//
-// - **Why ResourceState enum instead of bool flags**:
-//   - State machine validation: only valid transitions allowed
-//   - Clear semantics: CREATING vs ACTIVE vs DELETING are distinct
-//   - Enables supervision logic based on state
-//
-// - **Why Facet system in common.proto instead of facets.proto**:
-//   - CRITICAL DESIGN: Facets are THE extensibility mechanism
-//   - Must be available to all components without circular dependencies
-//   - Enables "Static for core, Dynamic for extensions" principle
-//   - Actors, workflows, nodes all use Facets for runtime composition
-//
-// ## Facet System (CRITICAL EXTENSIBILITY MECHANISM)
-// Facets provide dynamic capabilities to actors and resources WITHOUT changing core abstractions.
-// This is the key to PlexSpaces' "one powerful actor" philosophy instead of "20 specialized types".
-//
-// ### Philosophy
-// - **Core = Static**: Identity, state, behavior, mailbox, journal (always present, compiled in)
-// - **Extensions = Facets**: Mobility, metrics, tracing, security (optional, runtime-composed)
-// - **Pay for what you use**: Only actors that need a capability pay its cost
-//
-// ### Example: Virtual Actor = Actor + VirtualActorFacet
-// ```protobuf
-// Actor {
-//   id: "user-123"
-//   facets: [
-//     Facet {
-//       type: "virtual_actor"
-//       config: { "activation_strategy": "lazy", "deactivation_timeout": "5m" }
-//       priority: 100  // Higher priority = runs first in interceptor chain
-//     }
-//   ]
-// }
-// ```
-//
-// ### Example: Mobile Actor = Actor + MobilityFacet
-// ```protobuf
-// Actor {
-//   id: "agent-456"
-//   facets: [
-//     Facet {
-//       type: "mobility"
-//       config: { "migration_strategy": "eager", "state_transfer": "checkpoint" }
-//       priority: 50
-//     }
-//   ]
-// }
-// ```
-//
-// ### Common Facet Types (defined in facets.proto)
-// - **virtual_actor**: Automatic activation/deactivation (Orbit-inspired)
-// - **otp_genserver**: GenServer behavior with handle_call/cast/info
-// - **durable_execution**: Journaling and deterministic replay (Restate-inspired)
-// - **mobility**: Actor migration between nodes
-// - **metrics**: Prometheus metrics collection
-// - **tracing**: Distributed tracing (OpenTelemetry)
-// - **security**: Authorization and authentication
-// - **collaboration**: Multi-agent coordination
-//
-// ### Facet Priority Ranges
-// Priority determines execution order in the facet interceptor chain:
-// - **1000+**: Security/Auth facets (run first, can block execution)
-// - **900-999**: Logging/Tracing facets (capture all events)
-// - **800-899**: Metrics facets (measure performance)
-// - **100-500**: Domain logic facets (business capabilities)
-// - **1-99**: Persistence facets (run last, commit state)
+// Facets add optional capabilities (virtual actor, durability, metrics, ...) to an actor
+// without changing its core. Each facet has a `type` name, a string `config` map and a
+// `priority`. Higher priority runs first in the interceptor chain and last in the after-hooks.
+// Built-in defaults (see the `*_FACET_DEFAULT_PRIORITY` constants in the Rust crates):
+// logging 900, metrics 800, virtual_actor 100, schema_validation 95, durability 90,
+// execution_trace 85, timer/reminder 50, keyvalue/locks/registry/process_group/transaction 30,
+// streaming/stateless_worker 25, secrets/http_client/blob_storage 20, event_emitter 10.
+// See docs/detailed-design.md for the facet list.
 
 // Code generated by protoc-gen-go. DO NOT EDIT.
 // versions:
@@ -158,10 +69,8 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Activation strategy for virtual actors (single definition used by actor_runtime and node.release).
-//
-// Used by VirtualActorConfig (actor_runtime), DefaultVirtualActorConfig (release), and Rust
-// VirtualActorFacet. Define here so it is not duplicated across protos or crates.
+// How a virtual actor is activated. One definition shared by actor_runtime, node.release
+// and the Rust VirtualActorFacet.
 type ActivationStrategy int32
 
 const (
@@ -512,11 +421,8 @@ func (OutboundHttpClientErrorCode) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_common_common_proto_rawDescGZIP(), []int{5}
 }
 
-// Empty message (replacement for plexspaces.common.v1.Empty)
-//
-// Used for RPC methods that don't return a meaningful value.
-// We define our own instead of using plexspaces.common.v1.Empty because
-// prost_types doesn't include it.
+// Empty request/response for RPCs with nothing to say (defined here because prost_types
+// has no `Empty`).
 type Empty struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -1125,7 +1031,7 @@ func (x *PageResponse) GetTotalSizeKnown() bool {
 // Philosophy: Facets augment core functionality without replacing it
 type Facet struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Facet type identifier (e.g., "virtual_actor", "otp_genserver", "durable_execution")
+	// Facet type name as registered on the node, e.g. "virtual_actor", "durability", "metrics"
 	Type string `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
 	// Configuration as key-value pairs (all values are strings for simplicity)
 	Config map[string]string `protobuf:"bytes,2,rep,name=config,proto3" json:"config,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
@@ -1557,29 +1463,9 @@ func (x *ResourceSpec) GetGpuType() string {
 	return ""
 }
 
-// Request Context (Go-style context.Context)
-//
-// ## Purpose
-// Provides request-scoped context similar to Go's context.Context.
-// Carries tenant isolation, tracing, and request metadata through the call chain.
-//
-// ## Design Philosophy
-// - **Tenant Isolation**: tenant_id is REQUIRED for all operations
-// - **Tracing**: request_id and correlation_id for distributed tracing
-// - **Extensible**: metadata map for additional context
-// - **Immutable**: Context should be passed by reference, not mutated
-//
-// ## Usage Pattern
-// ```rust
-// // Create context from request
-// let ctx = RequestContext::new("tenant-123".to_string())
-//
-//	.with_namespace("production".to_string())
-//	.with_user_id("user-456".to_string());
-//
-// // Pass to repository/service
-// let result = repository.get(&ctx, "resource-id").await?;
-// ```
+// Request-scoped context (like Go's context.Context): tenant isolation, tracing ids and
+// request metadata carried through the call chain. `tenant_id` is required for every
+// tenant-scoped operation.
 type RequestContext struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tenant ID (REQUIRED for all operations)

@@ -20,9 +20,7 @@
 //! `ApplicationNode` for applications and `Service` for registration in the `ServiceLocator`.
 
 use super::definition::Node;
-use plexspaces_actor::{
-    ServiceLocator as ServiceLocatorTrait,
-};
+use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
 use plexspaces_application::ApplicationNode;
 use std::sync::Arc;
 

@@ -60,7 +60,9 @@ impl Drop for QueuedMessage {
 /// Locks `mutex`; the guarded maps hold no invariant a panic could break, so poisoning is
 /// ignored.
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl VirtualActorManager {
@@ -115,7 +117,10 @@ impl VirtualActorManager {
         message: Message,
     ) -> Result<(InstanceKey, u64), VirtualActorError> {
         let key = InstanceKey::new(ctx, actor_id);
-        let slot = self.registry.next_pending_slot.fetch_add(1, Ordering::Relaxed);
+        let slot = self
+            .registry
+            .next_pending_slot
+            .fetch_add(1, Ordering::Relaxed);
         let mut pending = lock(&self.registry.pending_activations);
         let queue = pending.entry(key.clone()).or_default();
         if queue.len() >= MAX_PENDING_MESSAGES_PER_INSTANCE {

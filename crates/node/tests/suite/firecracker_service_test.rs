@@ -6,13 +6,13 @@
 #[cfg(feature = "firecracker")]
 mod firecracker_service_tests {
     use plexspaces_node::{Node, NodeBuilder};
-    use plexspaces_test_utils::test_db::TestDb;
     use plexspaces_proto::firecracker::v1::{
         firecracker_vm_service_server::FirecrackerVmService, BootVmRequest, CreateVmRequest,
         DeployApplicationRequest, GetVmStateRequest, ListVmsRequest, StopVmRequest,
         UndeployApplicationRequest, VmConfig as ProtoVmConfig, VmState as ProtoVmState,
     };
     use plexspaces_services::firecracker_service::FirecrackerVmServiceImpl;
+    use plexspaces_test_utils::test_db::TestDb;
     use std::sync::Arc;
     use tonic::Request;
 
@@ -303,10 +303,11 @@ mod firecracker_service_tests {
             "VM application deployment is not implemented"
         );
 
-        let list = FirecrackerVmService::list_vms(&service, Request::new(ListVmsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner();
+        let list =
+            FirecrackerVmService::list_vms(&service, Request::new(ListVmsRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
         assert_eq!(list.total_count, 0, "an unknown vm_id must not create a VM");
     }
 

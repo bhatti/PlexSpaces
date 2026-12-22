@@ -92,7 +92,11 @@ async fn test_unregister_namespace_removes_virtual_types_and_instances() {
     assert_eq!(cleanup.actor_ids, vec![actor_id.clone()]);
     assert_eq!(cleanup.actor_types, vec!["abstractions".to_string()]);
     assert!(manager.get_metadata(&ctx, &actor_id).await.is_none());
-    assert!(!manager.is_virtual_actor_type(&ctx, "demo", "abstractions").await);
+    assert!(
+        !manager
+            .is_virtual_actor_type(&ctx, "demo", "abstractions")
+            .await
+    );
 }
 
 #[test]

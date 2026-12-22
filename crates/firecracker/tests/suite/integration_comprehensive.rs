@@ -357,4 +357,3 @@ async fn test_health_monitor_detects_failure() {
         "Stopped VM should be unhealthy"
     );
 }
-

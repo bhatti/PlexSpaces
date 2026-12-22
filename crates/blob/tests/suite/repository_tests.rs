@@ -19,8 +19,8 @@
 //! Repository tests for blob metadata storage on SQLite; the scenarios are shared with the
 //! PostgreSQL suite (see `repository_scenarios`).
 
-use super::service_tests::init_sqlx_drivers;
 use super::repository_scenarios::{self, repository_scenarios};
+use super::service_tests::init_sqlx_drivers;
 use plexspaces_blob::repository::sql::SqlBlobRepository;
 use std::sync::Arc;
 

@@ -18,7 +18,6 @@
 
 //! The supervisor of a [`WorkflowRunner`]: the stale scan that takes over dead nodes' executions
 //!
-//! ## Purpose
 //! Every `scan_interval` the supervisor looks for PENDING and RUNNING executions whose
 //! heartbeat is older than the stale threshold (in EVERY tenant: recovery after a node death has
 //! to), claims as many as it has free resume capacity and resumes them with the heartbeat.
@@ -62,8 +61,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
-use plexspaces_common::paging::MAX_PAGE_SIZE;
 use plexspaces_common::compute_backoff;
+use plexspaces_common::paging::MAX_PAGE_SIZE;
 use plexspaces_proto::common::v1::RetryPolicy;
 use rand::Rng;
 use tokio::task::JoinHandle;
@@ -114,7 +113,10 @@ pub(crate) struct Supervision {
 
 impl Supervision {
     pub(crate) fn health(&self, live_runs: usize) -> RunnerHealth {
-        let health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let health = self
+            .health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let running = self
             .handle
             .lock()
@@ -130,14 +132,20 @@ impl Supervision {
     }
 
     fn scan_succeeded(&self) {
-        let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut health = self
+            .health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         health.consecutive_failures = 0;
         health.last_ok = Some(Instant::now());
     }
 
     /// Counts a failed scan and returns the number of failures in a row.
     fn scan_failed(&self) -> u32 {
-        let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut health = self
+            .health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         health.consecutive_failures = health.consecutive_failures.saturating_add(1);
         health.consecutive_failures
     }
@@ -220,7 +228,11 @@ async fn supervise(inner: Arc<Inner>) {
     loop {
         let delay = match supervised_scan(&inner).await {
             Ok(summary) => {
-                let result = if summary.no_capacity { ScanResult::NoCapacity } else { ScanResult::Ok };
+                let result = if summary.no_capacity {
+                    ScanResult::NoCapacity
+                } else {
+                    ScanResult::Ok
+                };
                 inner.metrics.scan_finished(result);
                 inner.supervision.scan_succeeded();
                 jittered(inner.config.scan_interval)
@@ -290,7 +302,10 @@ impl Inner {
                     proof,
                     None,
                     self.config.stale_threshold_seconds(),
-                    vec![ExecutionStatus::ExecutionStatusRunning, ExecutionStatus::ExecutionStatusPending],
+                    vec![
+                        ExecutionStatus::ExecutionStatusRunning,
+                        ExecutionStatus::ExecutionStatusPending,
+                    ],
                     request,
                 )
                 .await?;
@@ -375,7 +390,9 @@ impl Inner {
         self.metrics.claim_finished(match &claimed {
             Ok(Claimed::Resume) => ClaimResult::Won,
             Ok(Claimed::Exhausted) => ClaimResult::Exhausted,
-            Err(WorkflowError::ConcurrentUpdate(_) | WorkflowError::NotFound(_)) => ClaimResult::Lost,
+            Err(WorkflowError::ConcurrentUpdate(_) | WorkflowError::NotFound(_)) => {
+                ClaimResult::Lost
+            }
             Err(_) => ClaimResult::Error,
         });
         claimed
@@ -392,7 +409,10 @@ impl Inner {
         let id = &execution.execution_id;
         if attempts >= self.config.max_resume_attempts {
             let reason = exhaustion_reason(self.config.max_resume_attempts, &execution.error);
-            let decision = ClaimDecision::Exhausted { expected_attempts: attempts, reason: &reason };
+            let decision = ClaimDecision::Exhausted {
+                expected_attempts: attempts,
+                reason: &reason,
+            };
             self.storage
                 .claim_stale_execution(ctx, id, &self.node_id, threshold, decision)
                 .await?;
@@ -441,7 +461,11 @@ pub(crate) enum Claimed {
 /// backoff always outlasts the claim's own heartbeat second. `pub(super)` for the runner tests.
 pub(super) fn resume_delay_secs(config: &RunnerConfig, attempts_before: u32) -> u64 {
     let policy = backoff_policy(config.resume_backoff_initial, config.resume_backoff_max);
-    let delay = compute_backoff(&policy, attempts_before.saturating_add(1), &mut rand::thread_rng());
+    let delay = compute_backoff(
+        &policy,
+        attempts_before.saturating_add(1),
+        &mut rand::thread_rng(),
+    );
     delay.as_secs() + u64::from(delay.subsec_nanos() > 0)
 }
 
@@ -455,8 +479,8 @@ pub(super) fn exhaustion_reason(max_attempts: u32, last_error: &str) -> String {
     } else {
         last_error
     };
-    let mut reason = format!("exceeded {max_attempts} resume attempts: {last}")
-        .replace('\0', "\u{FFFD}");
+    let mut reason =
+        format!("exceeded {max_attempts} resume attempts: {last}").replace('\0', "\u{FFFD}");
     let mut end = reason.len().min(MAX_FAILURE_REASON_LEN);
     while !reason.is_char_boundary(end) {
         end -= 1;

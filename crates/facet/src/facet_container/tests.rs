@@ -211,17 +211,28 @@ impl Facet for SpoofingFacet {
 
 #[tokio::test]
 async fn a_scope_in_the_facets_own_config_never_reaches_on_attach() {
-    for scope in [None, Some(("actor-tenant".to_string(), "actor-ns".to_string()))] {
+    for scope in [
+        None,
+        Some(("actor-tenant".to_string(), "actor-ns".to_string())),
+    ] {
         let attached_with = Arc::new(std::sync::Mutex::new(Value::Null));
-        let facet = Box::new(SpoofingFacet { attached_with: attached_with.clone() });
+        let facet = Box::new(SpoofingFacet {
+            attached_with: attached_with.clone(),
+        });
         let mut container = FacetContainer::new();
         let (tenant, namespace) = scope.clone().unzip();
 
-        container.attach_with_tenant_context(facet, "a", tenant, namespace).await.unwrap();
+        container
+            .attach_with_tenant_context(facet, "a", tenant, namespace)
+            .await
+            .unwrap();
 
         let config = attached_with.lock().unwrap().clone();
         match scope {
-            None => assert_eq!((config.get("_tenant_id"), config.get("_namespace")), (None, None)),
+            None => assert_eq!(
+                (config.get("_tenant_id"), config.get("_namespace")),
+                (None, None)
+            ),
             Some(_) => {
                 assert_eq!(config["_tenant_id"], "actor-tenant");
                 assert_eq!(config["_namespace"], "actor-ns");
@@ -270,7 +281,11 @@ async fn detach_while_facet_is_write_locked_removes_facet_consistently() {
 
     result.unwrap();
     assert!(detached.load(Ordering::SeqCst), "on_detach must run");
-    assert_eq!(container.get_facet_count(), 0, "facet must not stay attached");
+    assert_eq!(
+        container.get_facet_count(),
+        0,
+        "facet must not stay attached"
+    );
     assert!(container.get_metadata().is_empty());
 }
 
@@ -306,15 +321,26 @@ async fn intercept_before_replaces_args_short_circuits_and_propagates_errors() {
     container.attach(Box::new(RewriteFacet), "a").await.unwrap();
     let headers = HashMap::new();
 
-    match container.intercept_before("m", b"orig", &headers).await.unwrap() {
+    match container
+        .intercept_before("m", b"orig", &headers)
+        .await
+        .unwrap()
+    {
         BeforeInterceptOutcome::CallActorWithArgs(args) => assert_eq!(args, b"rewritten"),
         other => panic!("unexpected {other:?}"),
     }
-    match container.intercept_before("hit", b"orig", &headers).await.unwrap() {
+    match container
+        .intercept_before("hit", b"orig", &headers)
+        .await
+        .unwrap()
+    {
         BeforeInterceptOutcome::ShortCircuit(r) => assert_eq!(r, b"cached"),
         other => panic!("unexpected {other:?}"),
     }
-    let err = container.intercept_before("fail", b"x", &headers).await.unwrap_err();
+    let err = container
+        .intercept_before("fail", b"x", &headers)
+        .await
+        .unwrap_err();
     assert!(matches!(err, FacetError::InterceptionFailed(_)));
 }
 
@@ -361,7 +387,9 @@ impl Facet for ErrorProbe {
             .unwrap()
             .push((method.to_string(), error.to_string()));
         if self.fail {
-            Err(FacetError::InterceptionFailed("on_error failed".to_string()))
+            Err(FacetError::InterceptionFailed(
+                "on_error failed".to_string(),
+            ))
         } else {
             Ok(ErrorHandling::Propagate)
         }
@@ -379,14 +407,22 @@ async fn intercept_error_notifies_every_facet_even_when_one_fails() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut container = FacetContainer::new();
     for (kind, fail) in [("first", true), ("second", false)] {
-        let facet = ErrorProbe { kind, seen: seen.clone(), fail };
+        let facet = ErrorProbe {
+            kind,
+            seen: seen.clone(),
+            fail,
+        };
         container.attach(Box::new(facet), "a").await.unwrap();
     }
 
     let errors = container.intercept_error("m", "handler failed").await;
 
     assert_eq!(errors.len(), 1);
-    assert_eq!(seen.lock().unwrap().len(), 2, "both facets must see the failure");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "both facets must see the failure"
+    );
     assert!(seen
         .lock()
         .unwrap()
@@ -400,10 +436,16 @@ async fn empty_container_interception_borrows_and_does_not_replace() {
     let headers = HashMap::new();
 
     assert!(matches!(
-        container.intercept_before("m", b"orig", &headers).await.unwrap(),
+        container
+            .intercept_before("m", b"orig", &headers)
+            .await
+            .unwrap(),
         BeforeInterceptOutcome::CallActor
     ));
-    let result = container.intercept_after("m", b"orig", b"reply", &headers).await.unwrap();
+    let result = container
+        .intercept_after("m", b"orig", b"reply", &headers)
+        .await
+        .unwrap();
     assert!(matches!(result, std::borrow::Cow::Borrowed(b) if b == b"reply"));
 }
 
@@ -413,7 +455,10 @@ async fn unreplaced_after_result_is_borrowed() {
     let facet = Box::new(LoggingFacet::new(serde_json::json!({}), 10));
     container.attach(facet, "a").await.unwrap();
 
-    let result = container.intercept_after("m", b"a", b"reply", &HashMap::new()).await.unwrap();
+    let result = container
+        .intercept_after("m", b"a", b"reply", &HashMap::new())
+        .await
+        .unwrap();
 
     assert!(matches!(result, std::borrow::Cow::Borrowed(_)));
 }
@@ -526,12 +571,18 @@ async fn reject_stops_the_chain_and_names_the_facet_and_code() {
         container.attach(facet, "a").await.unwrap();
     }
 
-    let outcome = container.intercept_before("m", b"x", &HashMap::new()).await.unwrap();
+    let outcome = container
+        .intercept_before("m", b"x", &HashMap::new())
+        .await
+        .unwrap();
 
     match outcome {
         BeforeInterceptOutcome::Reject { facet, rejection } => {
             assert_eq!(facet, "gate");
-            assert_eq!(rejection.code(), FacetRejectionCode::FacetRejectionCodeInvalidArgument);
+            assert_eq!(
+                rejection.code(),
+                FacetRejectionCode::FacetRejectionCodeInvalidArgument
+            );
             assert_eq!(rejection.code_label(), "invalid_argument");
             assert_eq!(rejection.message, "bad payload");
         }
@@ -539,7 +590,11 @@ async fn reject_stops_the_chain_and_names_the_facet_and_code() {
     }
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(later_calls.load(Ordering::SeqCst), 0, "later facets must not run");
+    assert_eq!(
+        later_calls.load(Ordering::SeqCst),
+        0,
+        "later facets must not run"
+    );
 }
 
 #[tokio::test]
@@ -548,9 +603,15 @@ async fn replace_result_from_before_method_is_a_facet_error() {
     let (facet, _) = StageFacet::boxed("misuse", 1, || InterceptResult::ReplaceResult(vec![1]));
     container.attach(facet, "a").await.unwrap();
 
-    let err = container.intercept_before("m", b"x", &HashMap::new()).await.unwrap_err();
+    let err = container
+        .intercept_before("m", b"x", &HashMap::new())
+        .await
+        .unwrap_err();
 
-    assert!(matches!(&err, FacetError::InterceptionFailed(m) if m.contains("misuse")), "{err}");
+    assert!(
+        matches!(&err, FacetError::InterceptionFailed(m) if m.contains("misuse")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -563,10 +624,17 @@ async fn args_or_short_circuit_from_after_method_is_a_facet_error() {
         let mut container = FacetContainer::new();
         let (mut facet, _) = StageFacet::boxed("misuse", 1, || InterceptResult::Continue);
         // Swap the after stage through the concrete type before attaching.
-        facet.as_any_mut().downcast_mut::<StageFacet>().unwrap().after = after;
+        facet
+            .as_any_mut()
+            .downcast_mut::<StageFacet>()
+            .unwrap()
+            .after = after;
         container.attach(facet, "a").await.unwrap();
 
-        let err = container.intercept_after("m", b"a", b"r", &HashMap::new()).await.unwrap_err();
+        let err = container
+            .intercept_after("m", b"a", b"r", &HashMap::new())
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, FacetError::InterceptionFailed(_)));
     }

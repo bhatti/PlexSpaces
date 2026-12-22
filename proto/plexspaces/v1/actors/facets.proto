@@ -16,194 +16,29 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Facet System API
+// Facets: capabilities attached to an actor at runtime (durability, timers, metrics, key-value...).
 //
-// ## Purpose
-// Implements dynamic capability composition for actors - THE key extensibility mechanism
-// in PlexSpaces. Facets allow actors to acquire new capabilities at runtime without
-// changing the core actor abstraction, embodying the "Static for core, Dynamic for
-// extensions" principle.
+// An actor is one type; facets add abilities without new actor kinds. Facets form an interceptor
+// chain around message handling: higher priority runs first before the handler and last after it.
+// The Facet message itself lives in common.proto to avoid import cycles; this file holds the
+// management service (register, attach, detach, configure).
 //
-// ## Architecture Context
-// Facets are foundational to ALL five PlexSpaces pillars - they enable runtime extensibility:
-// - **Pillar 1 (TupleSpace)**: Facets can add tuple coordination capabilities
-// - **Pillar 2 (Erlang/OTP)**: GenServer, GenEvent facets add OTP behaviors
-// - **Pillar 3 (Durability)**: Durable execution facet adds journaling/replay
-// - **Pillar 4 (WASM)**: WASM runtime facet enables portable execution
-// - **Pillar 5 (Firecracker)**: VM isolation facet adds security boundaries
+// Default priorities (the *_FACET_DEFAULT_PRIORITY constants): logging 900, metrics 800,
+// virtual_actor 100, schema_validation 95, durability 90, execution_trace 85, timer and reminder
+// 50, keyvalue/locks/registry/process_group/transaction 30, streaming and stateless_worker 25,
+// secrets/http_client/blob_storage 20, event_emitter 10. Custom facets pick their own.
 //
-// ### The Facet Philosophy
-// **Problem**: How to support specialized actor types (Virtual Actors, Mobile Agents,
-// OTP GenServers, Workflows) WITHOUT creating 20 different actor implementations?
+// Design decisions:
+// - `config` is map<string,string> so each facet defines its own keys, works from every language
+//   (including WASM), and can add keys without proto changes. Config is fixed at attach time;
+//   mutable runtime data is facet state (google.protobuf.Any).
+// - Behaviors (GenServer, GenEvent, Workflow) are compile-time patterns; facets are runtime
+//   capabilities with a small interception cost.
 //
-// **Solution**: ONE powerful Actor type + composable Facets
-// ```
-// VirtualActor = Actor + VirtualActorFacet
-// MobileAgent = Actor + MobilityFacet + ItineraryFacet
-// GenServer = Actor + OTPGenServerFacet
-// DurableWorkflow = Actor + DurableExecutionFacet + WorkflowFacet
-// ```
+// Lifecycle: register a facet type once at startup, attach it to an actor at creation or later,
+// detach it at runtime. Not implemented: the `mobility` facet (design in docs/detailed-design.md).
 //
-// ## Component Interactions
-// - **Used by**: All actors (core abstraction), nodes (facet registry), applications (custom facets)
-// - **Depends on**: common.proto (Facet, FacetDescriptor defined there for circular dependency avoidance)
-// - **Provides**: Facet lifecycle management (register, attach, detach, configure)
-//
-// ## Design Decisions
-// - **Why facets in common.proto but service here**:
-//   - Facet message must be available to ALL proto files (actors, workflows, etc.)
-//   - Putting in common.proto avoids circular dependencies
-//   - This file provides the management service (attach/detach/etc.)
-//
-// - **Why priority-based execution**:
-//   - Facets form an interceptor chain (process messages in priority order)
-//   - Security facets run first (can block execution)
-//   - Persistence facets run last (commit after business logic)
-//   - Priority ranges: 1000+ (security), 900-999 (tracing), 800-899 (metrics), 100-500 (domain), 1-99 (persistence)
-//
-// - **Why config as map<string, string>**:
-//   - Simplicity: No complex schemas, just key-value pairs
-//   - Flexibility: Each facet defines its own config keys
-//   - Compatibility: Works across all languages (WASM, native)
-//   - Evolution: Add new config keys without proto changes
-//
-// - **Why facet state separate from config**:
-//   - Config: Immutable settings (set at attach time)
-//   - State: Mutable runtime data (e.g., request count for metrics facet)
-//   - State uses google.protobuf.Any for flexibility
-//
-// ## Common Facet Types
-//
-// ### Infrastructure Facets (Always Available)
-// - **virtual_actor**: Automatic activation/deactivation (Orbit-inspired)
-//   - Config: `activation_strategy=lazy`, `deactivation_timeout=5m`
-//   - Use: Stateful actors with millions of instances
-//
-// - **durable_execution**: Journaling and deterministic replay (Restate-inspired)
-//   - Config: `journal_backend=kafka`, `replay_on_restart=true`
-//   - Use: Workflows, sagas, critical business logic
-//
-// - **mobility**: Actor migration between nodes (not implemented; design in docs/detailed-design.md "Mobility")
-//   - Config: `migration_strategy=eager`, `state_transfer=checkpoint`
-//   - Use: Mobile agents, load balancing, node maintenance
-//   - Note: WASM migration may replace this (state-only transfer, code cached)
-//
-// ### Capability Facets (I/O Operations)
-// - **http_client**: HTTP client for outbound requests
-//   - Config: `base_url`, `timeout`, `retry_policy`
-//   - Use: External API calls, webhooks
-//
-// - **keyvalue**: Key-value store access
-//   - Config: `store_type=memory|redis|dynamodb`, `connection_string`
-//   - Use: Caching, session storage, configuration
-//
-// ## Important: Behaviors vs Facets
-//
-// **Behaviors** (compile-time, Rust traits):
-// - `GenServerBehavior`: Request-reply pattern (defined in behaviors.proto)
-// - `GenEventBehavior`: Event bus pattern (defined in behaviors.proto)
-// - `WorkflowBehavior`: Durable workflow execution (defined in workflow.proto)
-//
-// **Facets** (runtime, dynamic attachment):
-// - Infrastructure: Durability, VirtualActor, Mobility
-// - Capabilities: HTTP, KeyValue, etc.
-// - Operational: Metrics, Tracing, Logging
-//
-// **Key Difference**: Behaviors are compile-time patterns (zero overhead),
-// while Facets are runtime capabilities (small interception overhead).
-//
-// ### Observability Facets
-// - **metrics**: Prometheus metrics collection
-//   - Config: `namespace=plexspaces`, `push_interval=10s`
-//   - Use: Monitoring, alerting, capacity planning
-//
-// - **tracing**: Distributed tracing (OpenTelemetry)
-//   - Config: `sampler=always`, `exporter=jaeger`
-//   - Use: Performance debugging, request flow analysis
-//
-// - **logging**: Structured logging with levels
-//   - Config: `level=info`, `format=json`
-//   - Use: Debugging, audit trails
-//
-// ### Security Facets
-// - **authentication**: Identity verification
-//   - Config: `provider=oauth2`, `issuer=https://auth.example.com`
-//   - Use: Verify caller identity
-//
-// - **authorization**: Permission checking
-//   - Config: `policy=rbac`, `roles=admin,user`
-//   - Use: Enforce access control
-//
-// - **encryption**: Message encryption
-//   - Config: `algorithm=aes256`, `key_rotation=daily`
-//   - Use: Protect sensitive data
-//
-// ## Facet Lifecycle
-//
-// ### 1. Register (System Startup)
-// ```protobuf
-// RegisterFacet {
-//   facet_type: "virtual_actor"
-//   definition: {
-//     description: "Automatic activation/deactivation"
-//     category: "infrastructure"
-//     config_options: [
-//       { key: "activation_strategy", default: "lazy", required: false },
-//       { key: "deactivation_timeout", default: "5m", required: false }
-//     ]
-//   }
-// }
-// ```
-//
-// ### 2. Attach (Actor Creation or Runtime)
-// ```protobuf
-// AttachFacet {
-//   actor_id: "user-123"
-//   facet_type: "virtual_actor"
-//   priority: 100
-//   config: {
-//     "activation_strategy": "lazy",
-//     "deactivation_timeout": "5m"
-//   }
-// }
-// ```
-//
-// ### 3. Detach (Runtime)
-// ```protobuf
-// DetachFacet {
-//   actor_id: "user-123"
-//   facet_type: "virtual_actor"
-// }
-// ```
-//
-// ## Custom Facet Example
-//
-// Users can create custom facets for domain-specific capabilities:
-//
-// ```protobuf
-// RegisterFacet {
-//   facet_type: "fraud_detection"
-//   definition: {
-//     description: "Real-time fraud scoring"
-//     category: "domain"
-//     config_options: [
-//       { key: "ml_model", required: true },
-//       { key: "threshold", default: "0.8" }
-//     ]
-//   }
-// }
-//
-// // Later, attach to payment actors
-// AttachFacet {
-//   actor_id: "payment-456"
-//   facet_type: "fraud_detection"
-//   priority: 200  // Run after auth (1000+), before persistence (1-99)
-//   config: {
-//     "ml_model": "fraud-v2.onnx",
-//     "threshold": "0.95"
-//   }
-// }
-// ```
+// See docs/detailed-design.md#facets and crates/facet/README.md.
 
 syntax = "proto3";
 

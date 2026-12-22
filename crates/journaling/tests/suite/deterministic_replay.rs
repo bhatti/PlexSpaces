@@ -10,8 +10,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -186,7 +186,10 @@ mod sqlite_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+                storage
+                    .save_checkpoint(&test_ctx(), &checkpoint)
+                    .await
+                    .unwrap();
             }
         }
 
@@ -198,7 +201,10 @@ mod sqlite_tests {
         // The manual checkpoint was created at message 50 (sequence 100)
         // But automatic checkpointing at sequence 200 (checkpoint_interval=50) will create a new checkpoint
         // The latest checkpoint will be at sequence 200
-        let latest_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let latest_checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert!(
             latest_checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100"
@@ -229,7 +235,10 @@ mod sqlite_tests {
         );
 
         // Verify checkpoint still exists
-        let checkpoint_after_restart = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let checkpoint_after_restart = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(
             checkpoint_after_restart.sequence, latest_checkpoint.sequence,
             "Checkpoint should persist after restart"
@@ -286,7 +295,10 @@ mod sqlite_tests {
                 ),
             ),
         };
-        storage.append_entry(&test_ctx(), &side_effect_entry).await.unwrap();
+        storage
+            .append_entry(&test_ctx(), &side_effect_entry)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Verify side effect was journaled

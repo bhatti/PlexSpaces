@@ -58,7 +58,10 @@ async fn test_create_local_actor_ref() {
     assert_eq!(actor_ref.id(), &test_actor_id("test-actor", "test-node"));
     assert!(actor_ref.is_local());
     assert!(!actor_ref.is_remote());
-    assert!(Arc::ptr_eq(&actor_ref.routing_registry().unwrap(), &registry));
+    assert!(Arc::ptr_eq(
+        &actor_ref.routing_registry().unwrap(),
+        &registry
+    ));
 }
 
 /// TEST 2: Can create a remote ActorRef
@@ -152,8 +155,14 @@ async fn test_queue_depth_counts_queued_messages_and_is_none_for_a_remote_ref() 
     assert_eq!(local.queue_depth(), Some(0));
 
     let ctx = tell_test_ctx();
-    local.tell(&ctx, create_test_message(b"a".to_vec())).await.unwrap();
-    local.tell(&ctx, create_test_message(b"b".to_vec())).await.unwrap();
+    local
+        .tell(&ctx, create_test_message(b"a".to_vec()))
+        .await
+        .unwrap();
+    local
+        .tell(&ctx, create_test_message(b"b".to_vec()))
+        .await
+        .unwrap();
     let sender: Arc<dyn MessageSender> = Arc::new(local);
     assert_eq!(sender.queue_depth(), Some(2));
 
@@ -205,7 +214,8 @@ async fn test_actor_ref_is_cloneable() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Clone it
@@ -382,8 +392,13 @@ async fn clones_share_the_registration_metadata() {
     let clone = original.clone();
 
     clone.set_actor_type(Some("counter".to_string())).await;
-    clone.set_behavior_kind(Some("gen_server".to_string())).await;
+    clone
+        .set_behavior_kind(Some("gen_server".to_string()))
+        .await;
 
     assert_eq!(original.actor_type().await.as_deref(), Some("counter"));
-    assert_eq!(original.behavior_kind().await.as_deref(), Some("gen_server"));
+    assert_eq!(
+        original.behavior_kind().await.as_deref(),
+        Some("gen_server")
+    );
 }

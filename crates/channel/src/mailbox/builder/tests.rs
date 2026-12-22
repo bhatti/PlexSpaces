@@ -11,7 +11,10 @@ fn msg(payload: &str) -> plexspaces_proto::common::v1::Message {
 
 #[tokio::test]
 async fn default_builder_makes_an_in_memory_fifo_mailbox_that_round_trips() {
-    let (mailbox, mut receiver) = MailboxBuilder::new().build("b-default".into()).await.unwrap();
+    let (mailbox, mut receiver) = MailboxBuilder::new()
+        .build("b-default".into())
+        .await
+        .unwrap();
     assert_eq!(mailbox.backend_type(), "in_memory");
     assert!(!mailbox.is_durable());
     mailbox.enqueue(msg("a")).await.unwrap();
@@ -22,7 +25,10 @@ async fn default_builder_makes_an_in_memory_fifo_mailbox_that_round_trips() {
 
 #[tokio::test]
 async fn default_impl_matches_new() {
-    let (mailbox, _rx) = MailboxBuilder::default().build("b-default-impl".into()).await.unwrap();
+    let (mailbox, _rx) = MailboxBuilder::default()
+        .build("b-default-impl".into())
+        .await
+        .unwrap();
     assert_eq!(mailbox.backend_type(), "in_memory");
 }
 
@@ -36,7 +42,10 @@ async fn with_capacity_bounds_the_data_queue() {
         .unwrap();
     mailbox.enqueue(msg("1")).await.unwrap();
     mailbox.enqueue(msg("2")).await.unwrap();
-    assert!(matches!(mailbox.enqueue(msg("3")).await, Err(MailboxError::Full { capacity: 2, .. })));
+    assert!(matches!(
+        mailbox.enqueue(msg("3")).await,
+        Err(MailboxError::Full { capacity: 2, .. })
+    ));
 }
 
 #[tokio::test]
@@ -89,8 +98,13 @@ async fn custom_in_memory_channel_config_is_accepted() {
 
 #[test]
 fn with_redis_records_provider_url_and_capacity() {
-    let builder = MailboxBuilder::new().with_capacity(77).with_redis("redis://h:1".into());
-    assert_eq!(builder.channel_provider, Some(ChannelProvider::ChannelProviderRedis));
+    let builder = MailboxBuilder::new()
+        .with_capacity(77)
+        .with_redis("redis://h:1".into());
+    assert_eq!(
+        builder.channel_provider,
+        Some(ChannelProvider::ChannelProviderRedis)
+    );
     let config = builder.channel_config.unwrap();
     match config.backend_config {
         Some(BackendConfig::Redis(redis)) => assert_eq!(redis.url, "redis://h:1"),
@@ -101,7 +115,10 @@ fn with_redis_records_provider_url_and_capacity() {
 #[test]
 fn with_kafka_records_provider_and_brokers() {
     let builder = MailboxBuilder::new().with_kafka(vec!["k1:9092".into(), "k2:9092".into()]);
-    assert_eq!(builder.channel_provider, Some(ChannelProvider::ChannelProviderKafka));
+    assert_eq!(
+        builder.channel_provider,
+        Some(ChannelProvider::ChannelProviderKafka)
+    );
     match builder.channel_config.unwrap().backend_config {
         Some(BackendConfig::Kafka(kafka)) => assert_eq!(kafka.brokers.len(), 2),
         other => panic!("expected kafka config, got {other:?}"),
@@ -110,7 +127,9 @@ fn with_kafka_records_provider_and_brokers() {
 
 #[test]
 fn with_capacity_after_a_backend_updates_the_channel_capacity() {
-    let builder = MailboxBuilder::new().with_sqlite(":memory:".into()).with_capacity(123);
+    let builder = MailboxBuilder::new()
+        .with_sqlite(":memory:".into())
+        .with_capacity(123);
     assert_eq!(builder.channel_config.unwrap().capacity, 123);
 }
 
@@ -121,7 +140,10 @@ fn with_channel_config_adopts_the_provider_it_names() {
         ..Default::default()
     };
     let builder = MailboxBuilder::new().with_channel_config(config);
-    assert_eq!(builder.channel_provider, Some(ChannelProvider::ChannelProviderNats));
+    assert_eq!(
+        builder.channel_provider,
+        Some(ChannelProvider::ChannelProviderNats)
+    );
 }
 
 #[cfg(feature = "mailbox-sqlite")]
@@ -141,7 +163,10 @@ async fn sqlite_builder_makes_a_durable_mailbox_that_round_trips() {
 
 #[test]
 fn durable_backends_dead_letter_poison_messages_by_default() {
-    let config = MailboxBuilder::new().with_sqlite(":memory:".into()).channel_config.unwrap();
+    let config = MailboxBuilder::new()
+        .with_sqlite(":memory:".into())
+        .channel_config
+        .unwrap();
     assert!(config.dlq_enabled);
 }
 
@@ -152,8 +177,14 @@ async fn a_best_effort_provider_is_refused_instead_of_downgraded() {
         provider: ChannelProvider::ChannelProviderUdp as i32,
         ..Default::default()
     };
-    let result = MailboxBuilder::new().with_channel_config(config).build("b-udp".into()).await;
-    assert!(matches!(result, Err(MailboxError::PersistenceUnavailable(_))));
+    let result = MailboxBuilder::new()
+        .with_channel_config(config)
+        .build("b-udp".into())
+        .await;
+    assert!(matches!(
+        result,
+        Err(MailboxError::PersistenceUnavailable(_))
+    ));
 }
 
 #[tokio::test]
@@ -166,8 +197,14 @@ async fn an_injected_in_memory_channel_is_refused_instead_of_ignored() {
         ..Default::default()
     };
     let channel = crate::create_channel(&ctx, config).await.unwrap();
-    let result = MailboxBuilder::new().with_channel(std::sync::Arc::from(channel)).build("b-inj".into()).await;
-    assert!(matches!(result, Err(MailboxError::PersistenceUnavailable(_))));
+    let result = MailboxBuilder::new()
+        .with_channel(std::sync::Arc::from(channel))
+        .build("b-inj".into())
+        .await;
+    assert!(matches!(
+        result,
+        Err(MailboxError::PersistenceUnavailable(_))
+    ));
 }
 
 #[cfg(feature = "mailbox-sqlite")]

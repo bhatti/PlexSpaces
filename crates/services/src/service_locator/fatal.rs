@@ -20,18 +20,12 @@
 
 use std::io::Write;
 
-/// Exit the process immediately with a non-zero code
+/// Exits the process with a non-zero code for fatal configuration errors during start-up.
 ///
-/// ## Purpose
-/// Forces immediate process termination, flushing all output first.
-/// This is used for fatal configuration errors during initialization.
-///
-/// ## Behavior
-/// - Flushes stdout and stderr
-/// - Writes the reason to stderr, which survives a missing tracing subscriber
-/// - Uses libc::_exit() on Unix for immediate termination (bypasses cleanup)
-/// - Falls back to std::process::exit() on other platforms
-/// - Does not wait for any tasks or cleanup
+/// Flushes stdout/stderr and writes the reason to stderr (it survives a missing tracing
+/// subscriber), then uses `libc::_exit()` on Unix so no cleanup handler or spawned task can
+/// keep the process alive, even when called inside a tokio task. Other platforms fall back to
+/// `std::process::exit()`.
 ///
 /// ## Design decision
 /// No channel to the CLI's main task and no global state: a build-time failure runs inside the
@@ -39,14 +33,8 @@ use std::io::Write;
 /// 1, which this function already does. Rejected: an injected handler threaded through
 /// NodeBuilder and the locator for the same observable result.
 ///
-/// ## Testing
-/// Under `cfg(test)` of this crate the function panics instead of exiting. Integration test
-/// binaries link the non-test library, so they must not reach it.
-///
-/// ## Note
-/// We use libc::_exit() because it terminates the process immediately without
-/// running any cleanup handlers, which ensures spawned tasks don't keep the
-/// process alive. This works even when called from within a spawned tokio task.
+/// Under `cfg(test)` of this crate it panics instead of exiting. Integration test binaries
+/// link the non-test library, so they must not reach it.
 pub(crate) fn fatal_exit(message: &str) -> ! {
     tracing::error!("{}", message);
     let _ = std::io::stdout().flush();

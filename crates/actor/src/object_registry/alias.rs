@@ -134,8 +134,9 @@ impl AliasLruCache {
     fn compact_stale_markers(&mut self) {
         if self.queue.len() > self.capacity.max(1) * 2 {
             let map = &self.map;
-            self.queue
-                .retain(|(key, generation)| map.get(key).is_some_and(|e| e.generation == *generation));
+            self.queue.retain(|(key, generation)| {
+                map.get(key).is_some_and(|e| e.generation == *generation)
+            });
         }
     }
 
@@ -145,7 +146,11 @@ impl AliasLruCache {
             let Some((key, generation)) = self.queue.pop_front() else {
                 return;
             };
-            if self.map.get(&key).is_some_and(|e| e.generation == generation) {
+            if self
+                .map
+                .get(&key)
+                .is_some_and(|e| e.generation == generation)
+            {
                 self.map.remove(&key);
             }
         }
@@ -174,7 +179,10 @@ impl ObjectRegistryImpl {
     /// Drops the cached entry for `alias`; a no-op for an empty alias.
     pub(super) async fn evict_alias(&self, ctx: &RequestContext, alias: &str) {
         if !alias.is_empty() {
-            self.alias_cache.write().await.remove(&cache_key(ctx, alias));
+            self.alias_cache
+                .write()
+                .await
+                .remove(&cache_key(ctx, alias));
         }
     }
 
@@ -277,7 +285,9 @@ impl ObjectRegistryImpl {
                         Err(e) => return Err(e),
                     }
                 }
-                Err(ObjectRegistryError::ObjectAlreadyRegistered(registration.alias))
+                Err(ObjectRegistryError::ObjectAlreadyRegistered(
+                    registration.alias,
+                ))
             },
         )
         .await

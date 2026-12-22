@@ -49,7 +49,9 @@ async fn wire_durability_facet(
 ) {
     let Some(durability) = facet.as_any_mut().downcast_mut::<DurabilityFacet>() else {
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!("Facet of type durability is not a DurabilityFacet; replay uses default mode");
+            tracing::debug!(
+                "Facet of type durability is not a DurabilityFacet; replay uses default mode"
+            );
         }
         return;
     };
@@ -59,12 +61,16 @@ async fn wire_durability_facet(
         context: Arc::clone(context),
         replay_signal,
     };
-    durability.set_replay_handler(Box::new(replay_handler)).await;
+    durability
+        .set_replay_handler(Box::new(replay_handler))
+        .await;
     let checkpoint_adapter = ActorCheckpointStateAdapter {
         behavior: Arc::clone(behavior),
         context: Arc::clone(context),
     };
-    durability.set_checkpoint_state_adapter(Box::new(checkpoint_adapter)).await;
+    durability
+        .set_checkpoint_state_adapter(Box::new(checkpoint_adapter))
+        .await;
     context.install_side_effect_recorder(durability.side_effect_recorder());
 }
 
@@ -116,7 +122,9 @@ impl ActorInstance {
             self.mailbox
                 .graceful_shutdown(Some(MAILBOX_FLUSH_TIMEOUT))
                 .await
-                .map_err(|e| ActorError::MailboxError(format!("Failed to gracefully shutdown mailbox: {e}")))?;
+                .map_err(|e| {
+                    ActorError::MailboxError(format!("Failed to gracefully shutdown mailbox: {e}"))
+                })?;
             self.log_final_mailbox_stats();
         }
 

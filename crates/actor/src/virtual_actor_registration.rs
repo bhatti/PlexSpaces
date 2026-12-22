@@ -16,18 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Centralized virtual actor type registration helper
+//! One place to register virtual actor types, whatever the source (Rust SDK annotations,
+//! `app-config.toml`, WASM applications).
 //!
-//! ## Purpose
-//! Provides helper functions to register virtual actor types from SDK annotations,
-//! app-config.toml, or WASM applications. Ensures consistent behavior across all
-//! languages and entry points using `ActorSpawnSpec` as the single source of truth.
-//!
-//! ## Design
-//! - `register_virtual_actor_definition` takes `ActorSpawnSpec` directly — no intermediate struct.
-//! - `register_virtual_actor_type_consistent` is a convenience wrapper for callers that build
-//!   registration data from SDK facets + proto facets rather than a fully-formed spec.
-//! - Idempotent (safe to call multiple times).
+//! Every path ends in `VirtualActorManager::register_virtual_actor_definition` with an
+//! `ActorSpawnSpec`, so activation later rebuilds the actor from the same data. Registering the
+//! same type again replaces the earlier definition.
 
 use plexspaces_facet::Facet;
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
@@ -36,9 +30,7 @@ use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use plexspaces_proto::v1::actor::ActorConfig;
 use std::collections::HashMap;
 
-/// Convert SDK/runtime facets into proto-shaped facets for shared metadata.
-///
-/// Prefers proto_facets when provided; otherwise converts SDK trait objects.
+/// Returns `proto_facets` if given, else converts the SDK facet objects to proto facets.
 pub fn proto_facets_for_registration(
     facets: Option<&[Box<dyn Facet>]>,
     proto_facets: Option<&[ProtoFacet]>,
@@ -77,20 +69,20 @@ fn value_to_proto_config(value: &serde_json::Value) -> HashMap<String, String> {
     config
 }
 
-/// Parameters for [`register_virtual_actor_type_consistent`].
+/// Input of [`register_virtual_actor_type_consistent`].
 #[derive(Default)]
 pub struct VirtualActorTypeSpec<'a> {
-    /// Behavior class (VirtualActorManager key, BehaviorRegistry key).
+    /// Behavior class; the key in both `VirtualActorManager` and the behavior registry.
     pub actor_type: String,
     /// Declaration-time name; empty for type-only registration.
     pub instance_name: String,
-    /// Namespace for isolation.
+    /// Namespace the type is registered in.
     pub namespace: String,
-    /// Optional SDK trait-object facets (from Rust SDK annotations).
+    /// SDK facet objects (from Rust SDK annotations).
     pub facets: Option<&'a [Box<dyn plexspaces_facet::Facet>]>,
-    /// Optional proto facets (from WASM app-config.toml).
+    /// Proto facets (from WASM `app-config.toml`); win over `facets`.
     pub proto_facets: Option<&'a [ProtoFacet]>,
-    /// Optional actor runtime configuration.
+    /// Actor runtime configuration.
     pub actor_config: Option<ActorConfig>,
     /// Tenant the virtual actor type belongs to; required, because activation re-spawns
     /// instances under it.
@@ -99,10 +91,7 @@ pub struct VirtualActorTypeSpec<'a> {
     pub args: HashMap<String, String>,
 }
 
-/// Register a virtual actor type consistently across all entry points.
-///
-/// Convenience wrapper that constructs an `ActorSpawnSpec` from [`VirtualActorTypeSpec`]
-/// and delegates to `register_virtual_actor_definition`.
+/// Builds an `ActorSpawnSpec` from `spec` and registers it via [`register_virtual_actor_definition`].
 pub async fn register_virtual_actor_type_consistent(
     manager: &crate::VirtualActorManager,
     spec: VirtualActorTypeSpec<'_>,
@@ -118,8 +107,7 @@ pub async fn register_virtual_actor_type_consistent(
         args,
     } = spec;
     let effective_proto_facets = proto_facets_for_registration(facets, proto_facets);
-    // behavior_kind is not known at this call site — callers that know it should call
-    // register_virtual_actor_definition directly with a fully-formed ActorSpawnSpec.
+    // behavior_kind is unknown here; callers that know it use register_virtual_actor_definition.
     let spawn_spec = ActorSpawnSpec {
         identity: Some(ActorIdentity {
             name: instance_name,
@@ -139,12 +127,10 @@ pub async fn register_virtual_actor_type_consistent(
     register_virtual_actor_definition(manager, spawn_spec).await
 }
 
-/// Register a virtual actor definition using `ActorSpawnSpec` as the single source of truth.
+/// Stores `spec` in the manager so activation can later derive the init bytes from it.
 ///
-/// ## Purpose
-/// All registration paths (WASM `ChildSpec`, Rust SDK `spawn_with_facets`, tests) converge here.
-/// Stores the spec in `VirtualActorManager` so `wasm_init_payload` can derive init bytes at
-/// activation time without any intermediate JSON encoding.
+/// Failure is logged and returned; the actor still works if spawned directly, but
+/// auto-activation will fail.
 pub async fn register_virtual_actor_definition(
     manager: &crate::VirtualActorManager,
     spec: ActorSpawnSpec,

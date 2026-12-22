@@ -42,7 +42,10 @@ async fn test_start_application_failure() {
     manager.register(&app_ctx("test-app"), app).await.unwrap();
     let result = manager.start(&ctx(), "test-app").await;
 
-    assert!(matches!(result, Err(ApplicationError::StartupFailed(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(ApplicationError::StartupFailed(_))),
+        "{result:?}"
+    );
     assert_eq!(
         manager.get_state(&ctx(), "test-app").await,
         Some(ApplicationState::ApplicationStateFailed)
@@ -83,7 +86,10 @@ async fn test_stop_application_timeout() {
         .stop(&ctx(), "test-app", Duration::from_millis(100))
         .await;
 
-    assert!(matches!(result, Err(ApplicationError::ShutdownTimeout(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(ApplicationError::ShutdownTimeout(_))),
+        "{result:?}"
+    );
     assert_eq!(
         manager.get_state(&ctx(), "test-app").await,
         Some(ApplicationState::ApplicationStateFailed)
@@ -134,7 +140,10 @@ async fn stop_hands_the_application_the_limit_less_the_force_stop_allowance() {
     manager.register(&app_ctx("limited"), app).await.unwrap();
     manager.start(&ctx(), "limited").await.unwrap();
 
-    manager.stop(&ctx(), "limited", Duration::from_secs(42)).await.unwrap();
+    manager
+        .stop(&ctx(), "limited", Duration::from_secs(42))
+        .await
+        .unwrap();
 
     assert_eq!(*stop_limits.lock().unwrap(), [Duration::from_secs(37)]);
 }
@@ -151,7 +160,10 @@ async fn a_short_limit_reserves_a_fifth_of_itself_for_the_force_stop() {
     manager.register(&app_ctx("limited"), app).await.unwrap();
     manager.start(&ctx(), "limited").await.unwrap();
 
-    manager.stop(&ctx(), "limited", Duration::from_millis(100)).await.unwrap();
+    manager
+        .stop(&ctx(), "limited", Duration::from_millis(100))
+        .await
+        .unwrap();
 
     assert_eq!(*stop_limits.lock().unwrap(), [Duration::from_millis(80)]);
 }
@@ -168,10 +180,17 @@ async fn a_limit_beyond_the_shutdown_maximum_is_cut_to_it() {
     manager.register(&app_ctx("limited"), app).await.unwrap();
     manager.start(&ctx(), "limited").await.unwrap();
 
-    manager.stop(&ctx(), "limited", Duration::MAX).await.unwrap();
+    manager
+        .stop(&ctx(), "limited", Duration::MAX)
+        .await
+        .unwrap();
 
-    let maximum = Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
-    assert_eq!(*stop_limits.lock().unwrap(), [maximum - force_stop_allowance(maximum)]);
+    let maximum =
+        Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
+    assert_eq!(
+        *stop_limits.lock().unwrap(),
+        [maximum - force_stop_allowance(maximum)]
+    );
 }
 
 /// An application whose `stop` takes `takes` of virtual time, or never returns without it.
@@ -220,7 +239,11 @@ struct TreeApplication {
 impl TreeApplication {
     fn new(
         policy: Option<plexspaces_proto::application::v1::ApplicationRestartPolicy>,
-    ) -> (Self, tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<Vec<tokio::time::Instant>>) {
+    ) -> (
+        Self,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<Vec<tokio::time::Instant>>,
+    ) {
         let (failure, _) = tokio::sync::watch::channel(false);
         let (starts, seen) = tokio::sync::watch::channel(Vec::new());
         (
@@ -241,7 +264,12 @@ impl TreeApplication {
     }
 
     /// The same application under another name, depending on `dependencies`, writing to `log`.
-    fn named(mut self, name: &str, dependencies: &[&str], log: &Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+    fn named(
+        mut self,
+        name: &str,
+        dependencies: &[&str],
+        log: &Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Self {
         self.name = name.to_string();
         self.dependencies = dependencies.iter().map(|d| d.to_string()).collect();
         self.log = log.clone();
@@ -266,21 +294,32 @@ impl Application for TreeApplication {
     }
     async fn start(&mut self, _node: Arc<dyn ApplicationNode>) -> Result<(), ApplicationError> {
         use std::sync::atomic::Ordering::SeqCst;
-        self.starts.send_modify(|starts| starts.push(tokio::time::Instant::now()));
-        let failing = self.fail_starts.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+        self.starts
+            .send_modify(|starts| starts.push(tokio::time::Instant::now()));
+        let failing = self
+            .fail_starts
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok();
         if failing {
-            return Err(ApplicationError::StartupFailed("the test start fails".to_string()));
+            return Err(ApplicationError::StartupFailed(
+                "the test start fails".to_string(),
+            ));
         }
         // A new tree has lost nothing.
         self.failure.send_replace(false);
-        self.log.lock().unwrap().push(format!("start:{}", self.name));
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", self.name));
         Ok(())
     }
     async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.log.lock().unwrap().push(format!("stop:{}", self.name));
         if self.fail_stop.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(ApplicationError::ShutdownFailed("the test stop fails".to_string()));
+            return Err(ApplicationError::ShutdownFailed(
+                "the test stop fails".to_string(),
+            ));
         }
         Ok(())
     }
@@ -296,8 +335,14 @@ fn restart_policy(
 ) -> plexspaces_proto::application::v1::ApplicationRestartPolicy {
     plexspaces_proto::application::v1::ApplicationRestartPolicy {
         max_restarts,
-        window: Some(prost_types::Duration { seconds: window_secs, nanos: 0 }),
-        backoff: Some(prost_types::Duration { seconds: backoff_secs, nanos: 0 }),
+        window: Some(prost_types::Duration {
+            seconds: window_secs,
+            nanos: 0,
+        }),
+        backoff: Some(prost_types::Duration {
+            seconds: backoff_secs,
+            nanos: 0,
+        }),
     }
 }
 
@@ -307,10 +352,13 @@ async fn wait_for_starts(
     count: usize,
 ) -> Vec<tokio::time::Instant> {
     // Guard, in virtual time: a manager that never restarts fails here instead of hanging.
-    let seen = tokio::time::timeout(Duration::from_secs(600), starts.wait_for(|s| s.len() >= count))
-        .await
-        .expect("the application starts again")
-        .expect("the application outlives the test");
+    let seen = tokio::time::timeout(
+        Duration::from_secs(600),
+        starts.wait_for(|s| s.len() >= count),
+    )
+    .await
+    .expect("the application starts again")
+    .expect("the application outlives the test");
     seen.clone()
 }
 
@@ -322,7 +370,10 @@ async fn wait_for_state(manager: &ApplicationManagerImpl, name: &str, state: App
         if manager.get_state(&ctx(), name).await == wanted {
             return;
         }
-        changes.changed().await.expect("the manager outlives the test");
+        changes
+            .changed()
+            .await
+            .expect("the manager outlives the test");
     }
 }
 
@@ -336,7 +387,10 @@ async fn a_running_application_whose_tree_lost_a_child_ends_failed_and_not_resta
         .await
         .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
-    assert_eq!(manager.get_state(&ctx(), "tree").await, Some(ApplicationState::ApplicationStateRunning));
+    assert_eq!(
+        manager.get_state(&ctx(), "tree").await,
+        Some(ApplicationState::ApplicationStateRunning)
+    );
 
     failure.send_replace(true);
     // Guard, in virtual time: a manager that never watches fails here instead of hanging.
@@ -353,7 +407,10 @@ async fn a_running_application_whose_tree_lost_a_child_ends_failed_and_not_resta
     assert!(
         matches!(
             restarted,
-            Err(ApplicationError::NotRestartable { cause: crate::FailureCause::TreeFailed, .. })
+            Err(ApplicationError::NotRestartable {
+                cause: crate::FailureCause::TreeFailed,
+                ..
+            })
         ),
         "{restarted:?}"
     );
@@ -363,7 +420,10 @@ async fn a_running_application_whose_tree_lost_a_child_ends_failed_and_not_resta
 async fn a_tree_that_lost_a_child_restarts_the_application_after_the_backoff() {
     let manager = manager_with_node().await;
     let (app, failure, mut starts) = TreeApplication::new(Some(restart_policy(2, 60, 5)));
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     let lost_at = tokio::time::Instant::now();
 
@@ -371,15 +431,24 @@ async fn a_tree_that_lost_a_child_restarts_the_application_after_the_backoff() {
     let seen = wait_for_starts(&mut starts, 2).await;
     wait_for_state(&manager, "tree", ApplicationState::ApplicationStateRunning).await;
 
-    assert!(seen[1] - lost_at >= Duration::from_secs(5), "the backoff comes before the start");
-    assert_eq!(manager.get_state(&ctx(), "tree").await, Some(ApplicationState::ApplicationStateRunning));
+    assert!(
+        seen[1] - lost_at >= Duration::from_secs(5),
+        "the backoff comes before the start"
+    );
+    assert_eq!(
+        manager.get_state(&ctx(), "tree").await,
+        Some(ApplicationState::ApplicationStateRunning)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_tree_that_keeps_failing_ends_failed_once_the_restart_budget_is_spent() {
     let manager = manager_with_node().await;
     let (app, failure, mut starts) = TreeApplication::new(Some(restart_policy(1, 600, 1)));
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     failure.send_replace(true);
     wait_for_starts(&mut starts, 2).await;
@@ -398,18 +467,28 @@ async fn a_tree_that_keeps_failing_ends_failed_once_the_restart_budget_is_spent(
     assert!(
         matches!(
             restarted,
-            Err(ApplicationError::NotRestartable { cause: crate::FailureCause::TreeFailed, .. })
+            Err(ApplicationError::NotRestartable {
+                cause: crate::FailureCause::TreeFailed,
+                ..
+            })
         ),
         "{restarted:?}"
     );
-    assert_eq!(starts.borrow().len(), 2, "the refused start did not start it");
+    assert_eq!(
+        starts.borrow().len(),
+        2,
+        "the refused start did not start it"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn restarts_older_than_the_window_do_not_count_against_the_budget() {
     let manager = manager_with_node().await;
     let (app, failure, mut starts) = TreeApplication::new(Some(restart_policy(1, 30, 1)));
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     failure.send_replace(true);
     wait_for_starts(&mut starts, 2).await;
@@ -428,7 +507,10 @@ async fn a_restart_policy_with_an_out_of_range_duration_is_refused_at_registrati
 
     let refused = manager.register(&app_ctx("tree"), Box::new(app)).await;
 
-    assert!(matches!(refused, Err(ApplicationError::ConfigError(ref m)) if m.contains("window")), "{refused:?}");
+    assert!(
+        matches!(refused, Err(ApplicationError::ConfigError(ref m)) if m.contains("window")),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -441,15 +523,25 @@ async fn a_tree_failure_after_a_stop_does_not_fail_the_stopped_application() {
         .await
         .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
-    manager.stop(&ctx(), "tree", Duration::from_secs(5)).await.unwrap();
+    manager
+        .stop(&ctx(), "tree", Duration::from_secs(5))
+        .await
+        .unwrap();
 
     failure.send_replace(true);
     let_the_clock_run().await;
 
     // Neither failed nor restarted, though it had a restart budget.
-    assert_eq!(manager.get_state(&ctx(), "tree").await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        manager.get_state(&ctx(), "tree").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
     assert_eq!(starts.borrow().len(), 1, "no start after the stop");
-    assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1, "no second stop");
+    assert_eq!(
+        stops.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no second stop"
+    );
 }
 
 /// Runs the paused clock past any backoff the tests declare; a paused-clock sleep ends only when
@@ -459,7 +551,10 @@ async fn let_the_clock_run() {
 }
 
 /// Latches the tree loss of `tree` and waits until the manager has stopped it for the restart.
-async fn lose_the_tree(failure: &tokio::sync::watch::Sender<bool>, manager: &ApplicationManagerImpl) {
+async fn lose_the_tree(
+    failure: &tokio::sync::watch::Sender<bool>,
+    manager: &ApplicationManagerImpl,
+) {
     failure.send_replace(true);
     tokio::time::timeout(
         Duration::from_secs(60),
@@ -473,47 +568,78 @@ async fn lose_the_tree(failure: &tokio::sync::watch::Sender<bool>, manager: &App
 async fn a_redeploy_during_the_backoff_is_not_started_by_the_pending_restart() {
     let manager = manager_with_node().await;
     let (app, failure, _) = TreeApplication::new(Some(restart_policy(2, 600, 30)));
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     lose_the_tree(&failure, &manager).await;
     manager.unregister(&ctx(), "tree").await.unwrap();
     let (again, _, again_starts) = TreeApplication::new(None);
-    manager.register(&app_ctx("tree"), Box::new(again)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(again))
+        .await
+        .unwrap();
 
     let_the_clock_run().await;
 
-    assert!(again_starts.borrow().is_empty(), "the new deployment was started by the old restart");
-    assert_eq!(manager.get_state(&ctx(), "tree").await, Some(ApplicationState::ApplicationStateCreated));
+    assert!(
+        again_starts.borrow().is_empty(),
+        "the new deployment was started by the old restart"
+    );
+    assert_eq!(
+        manager.get_state(&ctx(), "tree").await,
+        Some(ApplicationState::ApplicationStateCreated)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_stop_during_the_backoff_cancels_the_pending_restart() {
     let manager = manager_with_node().await;
     let (app, failure, starts) = TreeApplication::new(Some(restart_policy(2, 600, 30)));
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     lose_the_tree(&failure, &manager).await;
 
-    manager.stop(&ctx(), "tree", Duration::from_secs(5)).await.unwrap();
+    manager
+        .stop(&ctx(), "tree", Duration::from_secs(5))
+        .await
+        .unwrap();
     let_the_clock_run().await;
 
     assert_eq!(starts.borrow().len(), 1, "only the first start happened");
-    assert_eq!(manager.get_state(&ctx(), "tree").await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        manager.get_state(&ctx(), "tree").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_shutdown_during_the_backoff_cancels_the_pending_restart() {
     let manager = manager_with_node().await;
     let (app, failure, starts) = TreeApplication::new(Some(restart_policy(2, 600, 30)));
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     lose_the_tree(&failure, &manager).await;
 
     manager.request_shutdown().await;
     let_the_clock_run().await;
 
-    assert_eq!(starts.borrow().len(), 1, "no start after the shutdown request");
-    assert_eq!(manager.get_state(&ctx(), "tree").await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        starts.borrow().len(),
+        1,
+        "no start after the shutdown request"
+    );
+    assert_eq!(
+        manager.get_state(&ctx(), "tree").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -521,7 +647,10 @@ async fn a_start_that_fails_after_a_restart_is_retried_within_the_budget() {
     let manager = manager_with_node().await;
     let (app, failure, mut starts) = TreeApplication::new(Some(restart_policy(3, 600, 2)));
     let fail_starts = app.fail_starts.clone();
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     fail_starts.store(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -529,7 +658,10 @@ async fn a_start_that_fails_after_a_restart_is_retried_within_the_budget() {
     let seen = wait_for_starts(&mut starts, 3).await;
     wait_for_state(&manager, "tree", ApplicationState::ApplicationStateRunning).await;
 
-    assert!(seen[2] - seen[1] >= Duration::from_secs(4), "the retry waits twice the backoff");
+    assert!(
+        seen[2] - seen[1] >= Duration::from_secs(4),
+        "the retry waits twice the backoff"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -537,7 +669,10 @@ async fn start_failures_that_use_up_the_budget_end_failed_as_tree_failed() {
     let manager = manager_with_node().await;
     let (app, failure, starts) = TreeApplication::new(Some(restart_policy(1, 600, 1)));
     let fail_starts = app.fail_starts.clone();
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     fail_starts.store(10, std::sync::atomic::Ordering::SeqCst);
 
@@ -550,12 +685,19 @@ async fn start_failures_that_use_up_the_budget_end_failed_as_tree_failed() {
     .expect("the budget is spent");
     let_the_clock_run().await;
 
-    assert_eq!(starts.borrow().len(), 2, "the first start and the one restart attempt");
+    assert_eq!(
+        starts.borrow().len(),
+        2,
+        "the first start and the one restart attempt"
+    );
     let again = manager.start(&ctx(), "tree").await;
     assert!(
         matches!(
             again,
-            Err(ApplicationError::NotRestartable { cause: crate::FailureCause::TreeFailed, .. })
+            Err(ApplicationError::NotRestartable {
+                cause: crate::FailureCause::TreeFailed,
+                ..
+            })
         ),
         "{again:?}"
     );
@@ -567,8 +709,14 @@ async fn a_restart_stops_the_dependents_first_and_starts_them_after_the_applicat
     let log: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let (a, failure, _) = TreeApplication::new(Some(restart_policy(2, 600, 1)));
     let (b, _, _) = TreeApplication::new(None);
-    manager.register(&app_ctx("a"), Box::new(a.named("a", &[], &log))).await.unwrap();
-    manager.register(&app_ctx("b"), Box::new(b.named("b", &["a"], &log))).await.unwrap();
+    manager
+        .register(&app_ctx("a"), Box::new(a.named("a", &[], &log)))
+        .await
+        .unwrap();
+    manager
+        .register(&app_ctx("b"), Box::new(b.named("b", &["a"], &log)))
+        .await
+        .unwrap();
     manager.start(&ctx(), "b").await.unwrap();
 
     failure.send_replace(true);
@@ -591,17 +739,31 @@ async fn a_guard_dropped_while_the_table_is_locked_settles_once_the_lock_is_free
     let manager = manager_with_node().await;
     let log: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let (app, _, _) = TreeApplication::new(None);
-    manager.register(&app_ctx("g"), Box::new(app.named("g", &[], &log))).await.unwrap();
+    manager
+        .register(&app_ctx("g"), Box::new(app.named("g", &[], &log)))
+        .await
+        .unwrap();
     let key = AppKey::new(TENANT, "g");
     let mut changes = manager.state_changes.subscribe();
 
     let held = manager.applications.write().await;
-    drop(TransitionGuard::new(&manager, &key, ApplicationState::ApplicationStateStopped));
+    drop(TransitionGuard::new(
+        &manager,
+        &key,
+        ApplicationState::ApplicationStateStopped,
+    ));
     let before = held.get(&key).expect("registered").state.clone();
-    assert_ne!(before, ApplicationState::ApplicationStateStopped, "nothing settles under the lock");
+    assert_ne!(
+        before,
+        ApplicationState::ApplicationStateStopped,
+        "nothing settles under the lock"
+    );
     drop(held);
 
-    changes.changed().await.expect("the settlement announces itself");
+    changes
+        .changed()
+        .await
+        .expect("the settlement announces itself");
     assert_eq!(
         manager.get_state(&ctx(), "g").await,
         Some(ApplicationState::ApplicationStateStopped)
@@ -622,8 +784,14 @@ fn a_restart_counts_each_dependent_it_cascades_to_and_not_the_failed_application
             let log: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
             let (a, failure, _) = TreeApplication::new(Some(restart_policy(2, 600, 1)));
             let (b, _, _) = TreeApplication::new(None);
-            manager.register(&app_ctx("a"), Box::new(a.named("a", &[], &log))).await.unwrap();
-            manager.register(&app_ctx("b"), Box::new(b.named("b", &["a"], &log))).await.unwrap();
+            manager
+                .register(&app_ctx("a"), Box::new(a.named("a", &[], &log)))
+                .await
+                .unwrap();
+            manager
+                .register(&app_ctx("b"), Box::new(b.named("b", &["a"], &log)))
+                .await
+                .unwrap();
             manager.start(&ctx(), "b").await.unwrap();
 
             failure.send_replace(true);
@@ -635,8 +803,16 @@ fn a_restart_counts_each_dependent_it_cascades_to_and_not_the_failed_application
     });
 
     const NAME: &str = "plexspaces_application_cascaded_restarts_total";
-    assert_eq!(recorder.counter(NAME, TENANT, "b"), Some(1.0), "the dependent is counted");
-    assert_eq!(recorder.counter(NAME, TENANT, "a"), None, "the failed application is not");
+    assert_eq!(
+        recorder.counter(NAME, TENANT, "b"),
+        Some(1.0),
+        "the dependent is counted"
+    );
+    assert_eq!(
+        recorder.counter(NAME, TENANT, "a"),
+        None,
+        "the failed application is not"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -644,7 +820,10 @@ async fn a_stop_that_fails_during_a_restart_leaves_the_application_failed_and_st
     let manager = manager_with_node().await;
     let (app, failure, starts) = TreeApplication::new(Some(restart_policy(2, 600, 1)));
     let fail_stop = app.fail_stop.clone();
-    manager.register(&app_ctx("tree"), Box::new(app)).await.unwrap();
+    manager
+        .register(&app_ctx("tree"), Box::new(app))
+        .await
+        .unwrap();
     manager.start(&ctx(), "tree").await.unwrap();
     fail_stop.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -683,27 +862,55 @@ async fn an_application_that_finishes_inside_its_force_stop_allowance_is_stopped
     let limit = Duration::from_secs(10);
     // The application ends its own stop by force after its graceful budget, inside the limit.
     let takes = limit - force_stop_allowance(limit) / 2;
-    manager.register(&app_ctx("slow"), Box::new(SlowStopApplication { takes: Some(takes) })).await.unwrap();
+    manager
+        .register(
+            &app_ctx("slow"),
+            Box::new(SlowStopApplication { takes: Some(takes) }),
+        )
+        .await
+        .unwrap();
     manager.start(&ctx(), "slow").await.unwrap();
 
-    manager.stop(&ctx(), "slow", limit).await.expect("the application finished within the limit");
+    manager
+        .stop(&ctx(), "slow", limit)
+        .await
+        .expect("the application finished within the limit");
 
-    assert_eq!(manager.get_state(&ctx(), "slow").await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        manager.get_state(&ctx(), "slow").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_application_that_ignores_its_limit_is_force_stopped_at_the_limit_and_ends_failed() {
     let manager = manager_with_node().await;
     let limit = Duration::from_secs(10);
-    manager.register(&app_ctx("slow"), Box::new(SlowStopApplication { takes: None })).await.unwrap();
+    manager
+        .register(
+            &app_ctx("slow"),
+            Box::new(SlowStopApplication { takes: None }),
+        )
+        .await
+        .unwrap();
     manager.start(&ctx(), "slow").await.unwrap();
     let started = tokio::time::Instant::now();
 
     let result = manager.stop(&ctx(), "slow", limit).await;
 
-    assert!(matches!(result, Err(ApplicationError::ShutdownTimeout(_))), "{result:?}");
-    assert_eq!(started.elapsed(), limit, "the declared limit is the whole bound");
-    assert_eq!(manager.get_state(&ctx(), "slow").await, Some(ApplicationState::ApplicationStateFailed));
+    assert!(
+        matches!(result, Err(ApplicationError::ShutdownTimeout(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        started.elapsed(),
+        limit,
+        "the declared limit is the whole bound"
+    );
+    assert_eq!(
+        manager.get_state(&ctx(), "slow").await,
+        Some(ApplicationState::ApplicationStateFailed)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -711,15 +918,27 @@ async fn an_application_that_takes_longer_than_its_limit_is_cut_at_the_limit() {
     let manager = manager_with_node().await;
     let limit = Duration::from_secs(10);
     let takes = limit + Duration::from_millis(1);
-    manager.register(&app_ctx("slow"), Box::new(SlowStopApplication { takes: Some(takes) })).await.unwrap();
+    manager
+        .register(
+            &app_ctx("slow"),
+            Box::new(SlowStopApplication { takes: Some(takes) }),
+        )
+        .await
+        .unwrap();
     manager.start(&ctx(), "slow").await.unwrap();
     let started = tokio::time::Instant::now();
 
     let result = manager.stop(&ctx(), "slow", limit).await;
 
-    assert!(matches!(result, Err(ApplicationError::ShutdownTimeout(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(ApplicationError::ShutdownTimeout(_))),
+        "{result:?}"
+    );
     assert_eq!(started.elapsed(), limit);
-    assert_eq!(manager.get_state(&ctx(), "slow").await, Some(ApplicationState::ApplicationStateFailed));
+    assert_eq!(
+        manager.get_state(&ctx(), "slow").await,
+        Some(ApplicationState::ApplicationStateFailed)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -735,9 +954,15 @@ async fn the_cleanup_stop_after_a_failed_start_gets_the_cleanup_limit_less_the_a
 
     let started = manager.start(&ctx(), "limited").await;
 
-    assert!(matches!(started, Err(ApplicationError::StartupFailed(_))), "{started:?}");
+    assert!(
+        matches!(started, Err(ApplicationError::StartupFailed(_))),
+        "{started:?}"
+    );
     let cleanup = crate::application_manager::lifecycle::FAILED_START_CLEANUP_TIMEOUT;
-    assert_eq!(*stop_limits.lock().unwrap(), [cleanup - force_stop_allowance(cleanup)]);
+    assert_eq!(
+        *stop_limits.lock().unwrap(),
+        [cleanup - force_stop_allowance(cleanup)]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -753,7 +978,10 @@ async fn the_cleanup_stop_of_an_application_that_ignores_its_limit_ends_at_the_c
 
     let started = manager.start(&ctx(), "limited").await;
 
-    assert!(matches!(started, Err(ApplicationError::StartupFailed(_))), "{started:?}");
+    assert!(
+        matches!(started, Err(ApplicationError::StartupFailed(_))),
+        "{started:?}"
+    );
     assert_eq!(
         started_at.elapsed(),
         crate::application_manager::lifecycle::FAILED_START_CLEANUP_TIMEOUT
@@ -818,7 +1046,10 @@ async fn test_supervisor_count_can_be_updated_after_start() {
         .await
         .unwrap();
 
-    let info = manager.get_application_info(&ctx(), "test-app").await.unwrap();
+    let info = manager
+        .get_application_info(&ctx(), "test-app")
+        .await
+        .unwrap();
     let metrics = info.metrics.expect("metrics should be present");
     assert_eq!(metrics.supervisor_count, 3);
 }
@@ -840,10 +1071,7 @@ async fn test_app_start_may_reenter_manager() {
         fn version(&self) -> &str {
             "1.0"
         }
-        async fn start(
-            &mut self,
-            _node: Arc<dyn ApplicationNode>,
-        ) -> Result<(), ApplicationError> {
+        async fn start(&mut self, _node: Arc<dyn ApplicationNode>) -> Result<(), ApplicationError> {
             // Paused time turns a re-entrant call that blocks on the table lock into a
             // timeout instead of a hung test.
             tokio::time::timeout(
@@ -952,7 +1180,10 @@ async fn slow_start_of_one_tenant_does_not_block_another_tenant() {
             .register(&tenant_app_ctx("tenant-b", "fast"), mock_app("fast"))
             .await
             .unwrap();
-        assert_eq!(manager.list_applications(&b).await, vec!["fast".to_string()]);
+        assert_eq!(
+            manager.list_applications(&b).await,
+            vec!["fast".to_string()]
+        );
         assert_eq!(
             manager.health_check(&b, "fast").await.unwrap(),
             HealthStatus::HealthStatusUnhealthy
@@ -1011,7 +1242,10 @@ async fn concurrent_transitions_of_the_same_application_are_rejected() {
         .stop(&ctx(), "slow", Duration::from_secs(1))
         .await
         .unwrap_err();
-    assert!(matches!(stop, ApplicationError::InvalidState { .. }), "{stop:?}");
+    assert!(
+        matches!(stop, ApplicationError::InvalidState { .. }),
+        "{stop:?}"
+    );
     assert!(
         matches!(
             manager.unregister(&ctx(), "slow").await,
@@ -1037,7 +1271,10 @@ async fn start_without_node_context_restores_the_previous_state() {
         .unwrap();
 
     assert!(
-        matches!(manager.start(&ctx(), "test-app").await, Err(ApplicationError::NodeContextNotSet)),
+        matches!(
+            manager.start(&ctx(), "test-app").await,
+            Err(ApplicationError::NodeContextNotSet)
+        ),
         "no node context: the start is refused"
     );
     assert_eq!(
@@ -1075,7 +1312,9 @@ async fn a_start_outlives_a_caller_that_is_dropped() {
     let mut changes = manager.state_changes.subscribe();
     release.send(()).unwrap();
     tokio::time::timeout(plexspaces_test_utils::wait::HANG_GUARD, async {
-        while manager.get_state(&ctx(), "slow").await != Some(ApplicationState::ApplicationStateRunning) {
+        while manager.get_state(&ctx(), "slow").await
+            != Some(ApplicationState::ApplicationStateRunning)
+        {
             changes.changed().await.unwrap();
         }
     })
@@ -1125,10 +1364,17 @@ async fn stop_running_stops_in_reverse_registration_order_and_counts_the_result(
             stops: stops.clone(),
             fail_stop,
         });
-        manager.register(&tenant_app_ctx(tenant, name), app).await.unwrap();
+        manager
+            .register(&tenant_app_ctx(tenant, name), app)
+            .await
+            .unwrap();
     }
     // Starting in another order must not change the stop order.
-    for (tenant, name) in [("tenant-a", "third"), ("tenant-a", "first"), ("tenant-b", "second")] {
+    for (tenant, name) in [
+        ("tenant-a", "third"),
+        ("tenant-a", "first"),
+        ("tenant-b", "second"),
+    ] {
         manager.start(&tenant_ctx(tenant), name).await.unwrap();
     }
 
@@ -1137,7 +1383,11 @@ async fn stop_running_stops_in_reverse_registration_order_and_counts_the_result(
     assert_eq!(*stops.lock().unwrap(), vec!["third", "second", "first"]);
     assert_eq!(report.stopped, 2);
     assert_eq!(report.failures.len(), 1);
-    assert!(report.failures[0].starts_with("second: "), "{:?}", report.failures);
+    assert!(
+        report.failures[0].starts_with("second: "),
+        "{:?}",
+        report.failures
+    );
 }
 
 #[tokio::test]
@@ -1155,26 +1405,44 @@ async fn running_application_keys_lists_every_tenants_running_applications_newes
             stops: stops.clone(),
             fail_stop: false,
         });
-        manager.register(&tenant_app_ctx(tenant, name), app).await.unwrap();
+        manager
+            .register(&tenant_app_ctx(tenant, name), app)
+            .await
+            .unwrap();
     }
-    for (tenant, name) in [("tenant-a", "third"), ("tenant-a", "first"), ("tenant-b", "second")] {
+    for (tenant, name) in [
+        ("tenant-a", "third"),
+        ("tenant-a", "first"),
+        ("tenant-b", "second"),
+    ] {
         manager.start(&tenant_ctx(tenant), name).await.unwrap();
     }
     let key = |tenant: &str, name: &str| (tenant.to_string(), name.to_string());
 
     assert_eq!(
         manager.running_application_keys().await,
-        [key("tenant-a", "third"), key("tenant-b", "second"), key("tenant-a", "first")],
+        [
+            key("tenant-a", "third"),
+            key("tenant-b", "second"),
+            key("tenant-a", "first")
+        ],
         "registration order, newest first, not start order; unstarted applications are left out"
     );
 
-    manager.stop(&tenant_ctx("tenant-b"), "second", Duration::from_secs(5)).await.unwrap();
+    manager
+        .stop(&tenant_ctx("tenant-b"), "second", Duration::from_secs(5))
+        .await
+        .unwrap();
     assert_eq!(
         manager.running_application_keys().await,
         [key("tenant-a", "third"), key("tenant-a", "first")],
         "a stopped application is no longer running"
     );
-    assert_eq!(*stops.lock().unwrap(), ["second"], "listing stopped nothing");
+    assert_eq!(
+        *stops.lock().unwrap(),
+        ["second"],
+        "listing stopped nothing"
+    );
 }
 
 #[test]
@@ -1183,9 +1451,15 @@ fn lifecycle_counters_are_emitted_once_per_call_under_bounded_labels() {
 
     with_gauge_recorder(&recorder, async {
         let manager = manager_with_node().await;
-        manager.register(&app_ctx("app-a"), mock_app("app-a")).await.unwrap();
+        manager
+            .register(&app_ctx("app-a"), mock_app("app-a"))
+            .await
+            .unwrap();
         manager.start(&ctx(), "app-a").await.unwrap();
-        manager.stop(&ctx(), "app-a", Duration::from_secs(5)).await.unwrap();
+        manager
+            .stop(&ctx(), "app-a", Duration::from_secs(5))
+            .await
+            .unwrap();
     });
 
     for name in [
@@ -1223,11 +1497,23 @@ impl Application for HangingHealthApplication {
 #[tokio::test(start_paused = true)]
 async fn a_hung_health_probe_reads_unhealthy_and_does_not_block_a_stop() {
     let manager = manager_with_node().await;
-    manager.register(&app_ctx("hanging-health"), Box::new(HangingHealthApplication)).await.unwrap();
+    manager
+        .register(
+            &app_ctx("hanging-health"),
+            Box::new(HangingHealthApplication),
+        )
+        .await
+        .unwrap();
     manager.start(&ctx(), "hanging-health").await.unwrap();
 
-    let health = manager.health_check(&ctx(), "hanging-health").await.unwrap();
-    manager.stop(&ctx(), "hanging-health", Duration::from_secs(5)).await.unwrap();
+    let health = manager
+        .health_check(&ctx(), "hanging-health")
+        .await
+        .unwrap();
+    manager
+        .stop(&ctx(), "hanging-health", Duration::from_secs(5))
+        .await
+        .unwrap();
 
     assert_eq!(health, HealthStatus::HealthStatusUnhealthy);
 }

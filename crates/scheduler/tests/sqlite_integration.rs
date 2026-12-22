@@ -27,9 +27,9 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_actor::{RequestContext, RequestContextExt};
     use plexspaces_channel::InMemoryChannel;
-    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_proto::{
         actor::v1::ActorResourceRequirements,
         channel::v1::ChannelConfig,
@@ -38,14 +38,12 @@ mod sqlite_tests {
         scheduling::v1::{ScheduleActorRequest, SchedulingRequest, SchedulingStatus},
     };
     use plexspaces_scheduler::{
-        capacity_tracker::CapacityTracker,
-        SchedulingServiceImpl, SchedulingStateStore, SchedulingStoreError,
-        SqliteSchedulingStateStore,
+        capacity_tracker::CapacityTracker, SchedulingServiceImpl, SchedulingStateStore,
+        SchedulingStoreError, SqliteSchedulingStateStore,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::SystemTime;
-    
 
     /// Helper to create in-memory SQLite state store
     async fn create_sqlite_state_store() -> SqliteSchedulingStateStore {
@@ -206,7 +204,10 @@ mod sqlite_tests {
 
         let ctx = create_test_context();
         let result = SchedulingStateStore::update_request(&store, &ctx, request).await;
-        assert!(matches!(result, Err(SchedulingStoreError::NotFound(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(SchedulingStoreError::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -214,9 +215,12 @@ mod sqlite_tests {
         let state_store: Arc<dyn SchedulingStateStore> =
             Arc::new(create_sqlite_state_store().await);
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry = Arc::new(ObjectRegistryImpl::new(repo));
         let capacity_tracker = Arc::new(CapacityTracker::new(registry));
@@ -232,12 +236,14 @@ mod sqlite_tests {
                 as i32,
             ..Default::default()
         };
-        let channel = Arc::new(InMemoryChannel::new(
+        let channel = Arc::new(
+            InMemoryChannel::new(
                 &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
                 channel_config,
             )
             .await
-            .unwrap());
+            .unwrap(),
+        );
 
         let service =
             SchedulingServiceImpl::new(state_store.clone(), channel.clone(), capacity_tracker);

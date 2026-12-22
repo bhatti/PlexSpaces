@@ -97,11 +97,18 @@ impl SqliteIdempotencyStore {
         // Without the unified channel/journal migrations: this database holds only the
         // idempotency table.
         let options = SqliteConnectOptions::from_str(&connection_string).map_err(storage)?;
-        let pool = plexspaces_db::connect_sqlite_pool(options, 1).await.map_err(storage)?;
+        let pool = plexspaces_db::connect_sqlite_pool(options, 1)
+            .await
+            .map_err(storage)?;
 
         Self::run_schema(&pool).await?;
 
-        Ok(Self { pool, ttl, claims: AtomicU64::new(0), cleanup_interval: CLEANUP_INTERVAL })
+        Ok(Self {
+            pool,
+            ttl,
+            claims: AtomicU64::new(0),
+            cleanup_interval: CLEANUP_INTERVAL,
+        })
     }
 
     async fn run_schema(pool: &Pool<Sqlite>) -> IdempotencyResult<()> {
@@ -143,7 +150,12 @@ impl SqliteIdempotencyStore {
     }
 
     /// Insert the key or reset an expired row to in-flight; true when this call now owns it.
-    async fn try_claim(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<bool> {
+    async fn try_claim(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<bool> {
         let now = Self::now_unix_ms();
         let result = sqlx::query(
             r#"INSERT INTO idempotency_entries
@@ -212,7 +224,12 @@ impl SqliteIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for SqliteIdempotencyStore {
-    async fn claim(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<IdempotencyClaim> {
+    async fn claim(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<IdempotencyClaim> {
         for _ in 0..CLAIM_ATTEMPTS {
             if self.try_claim(tenant_id, namespace, key).await? {
                 self.cleanup_if_due().await;
@@ -232,7 +249,12 @@ impl IdempotencyStore for SqliteIdempotencyStore {
         ))
     }
 
-    async fn peek(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<Option<IdempotencyStatus>> {
+    async fn peek(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<Option<IdempotencyStatus>> {
         self.read_live(tenant_id, namespace, key).await
     }
 
@@ -259,7 +281,12 @@ impl IdempotencyStore for SqliteIdempotencyStore {
         Ok(())
     }
 
-    async fn abort_record(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<()> {
+    async fn abort_record(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<()> {
         sqlx::query(
             r#"DELETE FROM idempotency_entries
                WHERE tenant_id = ? AND namespace = ? AND idempotency_key = ? AND state = 'in_flight'"#,
@@ -288,7 +315,9 @@ mod tests {
     use super::*;
 
     async fn store() -> SqliteIdempotencyStore {
-        SqliteIdempotencyStore::new(":memory:", Duration::from_secs(60)).await.unwrap()
+        SqliteIdempotencyStore::new(":memory:", Duration::from_secs(60))
+            .await
+            .unwrap()
     }
 
     /// Push every entry's expiry into the past, so TTL behaviour is tested without waiting.
@@ -325,10 +354,18 @@ mod tests {
     async fn an_expired_completed_key_is_claimed_afresh_with_its_old_response_cleared() {
         let s = store().await;
         s.claim("t", "ns", "k").await.unwrap();
-        s.complete_record("t", "ns", "k", Some(Bytes::from_static(b"old"))).await.unwrap();
+        s.complete_record("t", "ns", "k", Some(Bytes::from_static(b"old")))
+            .await
+            .unwrap();
         expire_all(&s).await;
-        assert!(matches!(s.claim("t", "ns", "k").await.unwrap(), IdempotencyClaim::NewClaim));
-        assert!(matches!(s.claim("t", "ns", "k").await.unwrap(), IdempotencyClaim::InFlight));
+        assert!(matches!(
+            s.claim("t", "ns", "k").await.unwrap(),
+            IdempotencyClaim::NewClaim
+        ));
+        assert!(matches!(
+            s.claim("t", "ns", "k").await.unwrap(),
+            IdempotencyClaim::InFlight
+        ));
     }
 
     #[tokio::test]
@@ -337,7 +374,10 @@ mod tests {
         s.claim("t", "ns", "k").await.unwrap();
         expire_all(&s).await;
         s.complete_record("t", "ns", "k", None).await.unwrap();
-        assert!(matches!(s.claim("t", "ns", "k").await.unwrap(), IdempotencyClaim::Completed(None)));
+        assert!(matches!(
+            s.claim("t", "ns", "k").await.unwrap(),
+            IdempotencyClaim::Completed(None)
+        ));
     }
 
     #[tokio::test]
@@ -350,7 +390,11 @@ mod tests {
         expire_all(&s).await;
         assert_eq!(row_count(&s).await, 3);
         s.claim("t", "ns", "fresh").await.unwrap();
-        assert_eq!(row_count(&s).await, 1, "the 4th claim sweeps the expired rows");
+        assert_eq!(
+            row_count(&s).await,
+            1,
+            "the 4th claim sweeps the expired rows"
+        );
     }
 
     #[tokio::test]
@@ -359,14 +403,24 @@ mod tests {
         s.claim("t", "ns", "k").await.unwrap();
         expire_all(&s).await;
         assert!(s.peek("t", "ns", "k").await.unwrap().is_none());
-        assert_eq!(row_count(&s).await, 1, "peek leaves the expired row for claim or cleanup");
-        assert!(matches!(s.claim("t", "ns", "k").await.unwrap(), IdempotencyClaim::NewClaim));
+        assert_eq!(
+            row_count(&s).await,
+            1,
+            "peek leaves the expired row for claim or cleanup"
+        );
+        assert!(matches!(
+            s.claim("t", "ns", "k").await.unwrap(),
+            IdempotencyClaim::NewClaim
+        ));
     }
 
     #[tokio::test]
     async fn the_pool_keeps_a_bounded_automatic_wal_checkpoint() {
         let s = store().await;
-        let pages: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint").fetch_one(&s.pool).await.unwrap();
+        let pages: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
         assert_eq!(pages, 1000, "0 would let the WAL grow until restart");
     }
 }

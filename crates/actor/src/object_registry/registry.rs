@@ -33,8 +33,7 @@ use tracing::instrument;
 /// Capacity of the in-process alias cache.
 const ALIAS_CACHE_CAPACITY: usize = 10_000;
 
-/// Time-to-live of an alias cache entry. Shorter than the discovery cache because placement
-/// decisions need fresher data.
+/// Time-to-live of an alias cache entry. Short, because placement decisions need fresh data.
 const ALIAS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Rejects the unspecified object type: ids are unique per type, so a type is required.
@@ -47,27 +46,23 @@ fn require_object_type(object_type: &ObjectType) -> Result<(), ObjectRegistryErr
     Ok(())
 }
 
-/// Unified registry for actors, tuplespaces, services, nodes, workflows and applications.
+/// The object registry: register, look up and discover actors, tuplespaces, services, nodes,
+/// workflows and applications, stored through an [`ObjectRegistryRepository`].
 ///
-/// ## Purpose
-/// Central registration and discovery of distributed objects, persisted through an
-/// [`ObjectRegistryRepository`].
+/// Implements the [`ObjectRegistry`](crate::ObjectRegistry) trait that the rest of the framework
+/// reaches through the service locator. Every call is scoped to the caller's tenant and
+/// namespace. Only the system scope (an admin context with no tenant, built by node-internal
+/// code, never from request headers or claims) reads across tenants; a tenant admin is confined
+/// to its tenant.
 ///
-/// ## Architecture Context
-/// Implements the [`ObjectRegistry`](crate::ObjectRegistry) trait that the rest of the
-/// framework consumes through the service locator. Every operation is scoped to the tenant
-/// and namespace of the caller's `RequestContext`. Only the system scope (an admin context with no
-/// tenant, built by node-internal code and never from request headers or claims) reads across
-/// tenants; an admin of one tenant is confined to it.
-///
-/// ## Design
-/// - Indexed columns serve queries by type, node, health and heartbeat; the full
-///   registration is kept as a blob.
-/// - A per-process alias cache (see `ALIAS_CACHE_TTL` and `ALIAS_CACHE_CAPACITY`) short-circuits the hot
-///   unique-placement check; every write that changes an alias evicts its entry.
+/// Design:
+/// - Indexed columns serve queries by type, node, health and heartbeat. The full registration
+///   is kept as a blob.
+/// - A per-process alias cache (see `ALIAS_CACHE_TTL`) speeds up the unique-alias check. Every
+///   write that changes an alias evicts its entry.
 /// - Each operation increments `plexspaces_object_registry_operations_total`.
 ///
-/// ## Examples
+/// # Examples
 /// ```rust,no_run
 /// # use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 /// # use std::sync::Arc;
@@ -94,11 +89,10 @@ impl std::fmt::Debug for ObjectRegistryImpl {
 impl ObjectRegistryImpl {
     /// Creates a registry backed by `repository`.
     ///
-    /// Decision: the registry owns no clock; it reads time through
-    /// [`ObjectRegistryRepository::clock`]. The registry stamps heartbeats and the repository
-    /// judges their staleness, so one clock owned by the repository makes a mismatch
-    /// impossible by construction. Rejected: a second constructor argument (two clocks that
-    /// must be kept equal by every caller) and a default clock hidden in the constructor.
+    /// Decision: the registry owns no clock and reads time from the repository's clock. The
+    /// registry stamps heartbeats and the repository judges staleness, so one shared clock
+    /// cannot disagree with itself. Rejected: a second clock argument (callers must keep two
+    /// clocks equal) and a hidden default clock.
     pub fn new(repository: Arc<dyn ObjectRegistryRepository>) -> Self {
         Self {
             repository,
@@ -113,43 +107,26 @@ impl ObjectRegistryImpl {
 
     /// Registers an object, replacing any registration with the same id (upsert).
     ///
-    /// The registration's tenant and namespace are taken from `ctx`; if the registration
-    /// already carries different values it is rejected.
+    /// The registration's tenant and namespace are taken from `ctx`; different values already
+    /// on the registration are rejected.
     ///
-    /// ## Errors
+    /// # Errors
     /// - [`ObjectRegistryError::InvalidInput`]: missing `object_id`/`grpc_address`, an
     ///   `object_id`, tenant or namespace longer than [`MAX_KEY_FIELD_LEN`] bytes, tenant or
     ///   namespace mismatch, or a node id already registered to another node object
     /// - [`ObjectRegistryError::StorageError`]: repository failure
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
-    /// # use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
-    /// # use plexspaces_common::{RequestContext, RequestContextExt};
-    /// # use std::sync::Arc;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let clock = Arc::new(plexspaces_common::SystemClock);
-    /// # let repo = Arc::new(SqliteObjectRegistryRepository::new(":memory:", clock).await?);
-    /// # let registry = ObjectRegistryImpl::new(repo);
-    /// let ctx = RequestContext::new_without_auth("default".to_string(), "production".to_string());
-    /// let registration = ObjectRegistration {
-    ///     object_id: "counter@node1".to_string(),
-    ///     object_type: ObjectType::ObjectTypeActor as i32,
-    ///     grpc_address: "http://node1:8000".to_string(),
-    ///     ..Default::default()
-    /// };
-    /// registry.register(&ctx, registration).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     #[instrument(skip(self, ctx, registration), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), object_id = %registration.object_id))]
     pub async fn register(
         &self,
         ctx: &RequestContext,
         registration: ObjectRegistration,
     ) -> Result<(), ObjectRegistryError> {
-        observe(ctx, Operation::Register, self.store_registration(ctx, registration)).await
+        observe(
+            ctx,
+            Operation::Register,
+            self.store_registration(ctx, registration),
+        )
+        .await
     }
 
     /// Validates, stamps and persists `registration`; shared by `register` and
@@ -189,14 +166,14 @@ impl ObjectRegistryImpl {
                 "grpc_address is required".to_string(),
             ));
         }
-        // Only the system scope writes the node table (docs/security.md, "Thin node registration").
+        // Only the system scope writes node rows (see docs/security.md).
         if registration.object_type == ObjectType::ObjectTypeNode as i32 && !ctx.is_system_admin() {
             return Err(ObjectRegistryError::InvalidInput(
                 "a node row is registered by the system scope only".to_string(),
             ));
         }
 
-        // Page tokens carry the whole key and are bounded by these lengths.
+        // Page tokens carry the whole key, so these lengths bound them.
         let (tenant_id, namespace) = (ctx.tenant_id(), ctx.namespace());
         for (field, value) in [
             ("object_id", registration.object_id.as_str()),
@@ -249,7 +226,10 @@ impl ObjectRegistryImpl {
             ..Default::default()
         };
         let existing = self.repository.discover(ctx, &filter, 0, 2).await?;
-        if existing.iter().any(|item| item.object_id != registration.object_id) {
+        if existing
+            .iter()
+            .any(|item| item.object_id != registration.object_id)
+        {
             return Err(ObjectRegistryError::InvalidInput(format!(
                 "node_id '{}' is already registered to a different node object",
                 registration.node_id
@@ -260,7 +240,7 @@ impl ObjectRegistryImpl {
 
     /// Removes an object of `object_type`.
     ///
-    /// ## Errors
+    /// # Errors
     /// - [`ObjectRegistryError::InvalidInput`]: `object_type` is unspecified
     /// - [`ObjectRegistryError::ObjectNotFound`]: the object does not exist
     /// - [`ObjectRegistryError::StorageError`]: repository failure
@@ -273,7 +253,7 @@ impl ObjectRegistryImpl {
     ) -> Result<(), ObjectRegistryError> {
         observe(ctx, Operation::Unregister, async {
             require_object_type(&object_type)?;
-            // Fetch first so the alias cache entry can be evicted.
+            // Read first to learn the alias whose cache entry must be evicted.
             let existing = self
                 .repository
                 .get(ctx, object_type.clone(), object_id)
@@ -297,7 +277,7 @@ impl ObjectRegistryImpl {
     /// not exist there. Ids are unique per object type, so a node and an actor with the same
     /// id are different objects.
     ///
-    /// ## Errors
+    /// # Errors
     /// - [`ObjectRegistryError::InvalidInput`]: `object_type` is unspecified
     /// - [`ObjectRegistryError::StorageError`]: repository failure
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), object_id = %object_id))]
@@ -320,21 +300,17 @@ impl ObjectRegistryImpl {
     }
 
     /// Discovers objects matching `opts` in the scope of `ctx`. Only the system scope
-    /// (`is_system_admin`: an admin with no tenant, set by node-internal code and never derived
-    /// from a request) sees every tenant; a tenant admin sees its own tenant.
+    /// (`is_system_admin`) sees every tenant; a tenant admin sees its own.
     ///
     /// With `opts.cursor` the page is ordered by registry key and starts strictly after the
     /// cursor (build the next one with [`DiscoverCursor::after`](crate::DiscoverCursor::after)
     /// on the last entry), so entries whose health changes between pages are neither skipped
     /// nor repeated. Without it, `opts.offset` pages by creation time.
     ///
-    /// ## Errors
+    /// # Errors
     /// - [`ObjectRegistryError::InvalidInput`]: the cursor belongs to another tenant or
     ///   namespace than `ctx`, or is combined with a non-zero offset
     /// - [`ObjectRegistryError::StorageError`]: repository failure
-    ///
-    /// ## Performance
-    /// O(log n + k) using indexed columns for filtering.
     #[instrument(skip(self, ctx, opts), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), object_type = ?opts.object_type, offset = %opts.offset, limit = %opts.limit))]
     pub async fn discover(
         &self,
@@ -355,8 +331,8 @@ impl ObjectRegistryImpl {
                 cursor: opts.cursor,
                 ..Default::default()
             };
-            // The repository applies the tenant scope in its query, before offset and limit, so
-            // a page is never shortened by other tenants' rows.
+            // The repository applies the tenant scope before offset and limit, so other tenants'
+            // rows never shorten a page.
             Ok(self
                 .repository
                 .discover(ctx, &filter, opts.offset, opts.limit)
@@ -383,9 +359,6 @@ impl ObjectRegistryImpl {
     }
 
     /// Lists distinct tenant ids that have registrations of `object_type`.
-    ///
-    /// Lets callers discover tenants from the registry itself rather than from dashboard
-    /// projections.
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), object_type = ?object_type))]
     pub async fn list_tenant_ids_by_object_type(
         &self,

@@ -47,7 +47,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             Err(e) => {
                 error!(error = %e, "Failed to save workflow definition");
                 operation.failed();
-                Err(super::super::transient::sdk_error("DynamoDB put_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB put_item failed",
+                    &e,
+                ))
             }
         }
     }
@@ -102,11 +105,15 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             .map(|item| Self::string_attr(item, "sk").to_string())
             .collect();
         let page = Page::from_overfetch(sort_keys, limit, |sort_key| {
-            let version = sort_key.strip_prefix(DEFINITION_SORT_PREFIX).unwrap_or_default();
+            let version = sort_key
+                .strip_prefix(DEFINITION_SORT_PREFIX)
+                .unwrap_or_default();
             encode_key(&[tenant_id, namespace, id, version])
         });
         Ok(map_page(page, |sort_key| {
-            sort_key.strip_prefix(DEFINITION_SORT_PREFIX).map(str::to_string)
+            sort_key
+                .strip_prefix(DEFINITION_SORT_PREFIX)
+                .map(str::to_string)
         }))
     }
 
@@ -138,11 +145,21 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         let order = |item: &Item| Self::string_attr(item, "definition_order").to_string();
         let stream = Stream {
             horizon: read.resume.as_ref().map(order),
-            items: read.items.into_iter().map(|item| (order(&item), item)).collect(),
+            items: read
+                .items
+                .into_iter()
+                .map(|item| (order(&item), item))
+                .collect(),
         };
         let merged = merge(vec![stream], limit);
-        let next = match merged.position.as_deref().and_then(|order| order.split_once(KEY_DELIMITER)) {
-            Some((id, version)) => Some(encode_token(&encode_key(&[tenant_id, namespace, id, version]))),
+        let next = match merged
+            .position
+            .as_deref()
+            .and_then(|order| order.split_once(KEY_DELIMITER))
+        {
+            Some((id, version)) => Some(encode_token(&encode_key(&[
+                tenant_id, namespace, id, version,
+            ]))),
             None => None,
         };
         let items = merged
@@ -180,7 +197,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         // execution keeps its stored state; a later `execute_from_state` finds no definition.
         // Not made atomic on purpose: that would need a reference marker on every definition.
         for referenced_version in &versions {
-            if self.definition_is_referenced(ctx, id, referenced_version).await? {
+            if self
+                .definition_is_referenced(ctx, id, referenced_version)
+                .await?
+            {
                 operation.finish("referenced");
                 return Err(WorkflowError::InvalidDefinition(format!(
                     "Definition {}:{} is still referenced by executions and cannot be deleted",
@@ -205,7 +225,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             if let Err(e) = deleted {
                 error!(error = %e, definition_id = %id, version = %version, "Failed to delete definition");
                 operation.failed();
-                return Err(super::super::transient::sdk_error("DynamoDB delete_item failed", &e));
+                return Err(super::super::transient::sdk_error(
+                    "DynamoDB delete_item failed",
+                    &e,
+                ));
             }
         }
         operation.finish("success");
@@ -242,7 +265,12 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         // checking it in the same transaction as the write leaves no window for a delete
         let definition_key = Self::definition_key(ctx, definition_id, definition_version)?;
         let written = self
-            .put_if_exists(self.definitions_table(), definition_key, &self.executions_table(), item)
+            .put_if_exists(
+                self.definitions_table(),
+                definition_key,
+                &self.executions_table(),
+                item,
+            )
             .await
             .inspect_err(|e| {
                 error!(error = %e, execution_id = %execution_id, "Failed to create execution");
@@ -304,7 +332,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         let operation = Operation::start("update_execution_status");
         let update = self.status_update(ctx, execution_id, &status, None)?;
 
-        match Self::require_execution_item(update, expected_version).send().await {
+        match Self::require_execution_item(update, expected_version)
+            .send()
+            .await
+        {
             Ok(_) => {
                 operation.finish("success");
                 Ok(())
@@ -321,14 +352,19 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
                     "Execution {} version mismatch or already finished (expected version: {:?})",
                     execution_id, expected_version
                 );
-                let error = self.explain_failed_condition(ctx, execution_id, conflict).await;
+                let error = self
+                    .explain_failed_condition(ctx, execution_id, conflict)
+                    .await;
                 operation.finish("concurrent_update");
                 Err(error)
             }
             Err(e) => {
                 error!(error = %e, execution_id = %execution_id, "Failed to update execution status");
                 operation.failed();
-                Err(super::super::transient::sdk_error("DynamoDB update_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB update_item failed",
+                    &e,
+                ))
             }
         }
     }
@@ -363,7 +399,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
                 AttributeValue::N(Utc::now().timestamp().to_string()),
             );
 
-        match Self::require_execution_item(update, expected_version).send().await {
+        match Self::require_execution_item(update, expected_version)
+            .send()
+            .await
+        {
             Ok(_) => {
                 operation.finish("success");
                 Ok(())
@@ -373,12 +412,17 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
                     "Execution {} version mismatch or already finished (concurrent update detected)",
                     execution_id
                 );
-                Err(self.explain_failed_condition(ctx, execution_id, conflict).await)
+                Err(self
+                    .explain_failed_condition(ctx, execution_id, conflict)
+                    .await)
             }
             Err(e) => {
                 error!(error = %e, execution_id = %execution_id, "Failed to update execution output");
                 operation.failed();
-                Err(super::super::transient::sdk_error("DynamoDB update_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB update_item failed",
+                    &e,
+                ))
             }
         }
     }
@@ -416,14 +460,19 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
                     "Execution {} is already finished; a finished execution is not written again",
                     execution_id
                 );
-                let error = self.explain_failed_condition(ctx, execution_id, conflict).await;
+                let error = self
+                    .explain_failed_condition(ctx, execution_id, conflict)
+                    .await;
                 operation.finish("concurrent_update");
                 Err(error)
             }
             Err(e) => {
                 error!(error = %e, execution_id = %execution_id, "Failed to complete execution");
                 operation.failed();
-                Err(super::super::transient::sdk_error("DynamoDB update_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB update_item failed",
+                    &e,
+                ))
             }
         }
     }
@@ -488,14 +537,19 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
     ) -> Result<String, WorkflowError> {
         let operation = Operation::start("create_step_execution");
         // The execution id inside the step id lets get/complete derive the item key
-        let step_execution_id =
-            format!("{}{}{}", execution_id, STEP_ID_SEPARATOR, self.ids.next());
+        let step_execution_id = format!("{}{}{}", execution_id, STEP_ID_SEPARATOR, self.ids.next());
 
         check_json_value(&input)?;
         let input_json = serde_json::to_string(&input)
             .map_err(|e| WorkflowError::Serialization(e.to_string()))?;
-        let item =
-            Self::step_item(ctx, execution_id, &step_execution_id, step_id, input_json, attempt)?;
+        let item = Self::step_item(
+            ctx,
+            execution_id,
+            &step_execution_id,
+            step_id,
+            input_json,
+            attempt,
+        )?;
 
         self.write_step(ctx, execution_id, step_id, item, operation)
             .await?;
@@ -592,7 +646,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             Err(e) => {
                 error!(error = %e, step_exec_id = %step_exec_id, "Failed to complete step execution");
                 operation.failed();
-                Err(super::super::transient::sdk_error("DynamoDB update_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB update_item failed",
+                    &e,
+                ))
             }
         }
     }
@@ -634,7 +691,11 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             .await?
             .items;
         let page = Page::from_overfetch(items, limit, |item| {
-            encode_key(&[tenant_id, namespace, Self::string_attr(item, "step_execution_id")])
+            encode_key(&[
+                tenant_id,
+                namespace,
+                Self::string_attr(item, "step_execution_id"),
+            ])
         });
         // A row that cannot be read FAILS the read, naming the row (as on SQL):
         // a resume replays this history, and a skipped COMPLETED row
@@ -652,7 +713,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         match items {
             Ok(items) => {
                 operation.finish("success");
-                Ok(Page { items, next: page.next })
+                Ok(Page {
+                    items,
+                    next: page.next,
+                })
             }
             Err(error) => {
                 operation.failed();
@@ -673,25 +737,45 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         let received_at = Utc::now().timestamp();
         // The id keeps signals received in the same second apart; it is a monotonic ULID, so
         // within one storage instance they sort in arrival order, like the SQL backend
-        let sk = format!("{}{}#{}", Self::signal_sk_prefix(signal_name), received_at, signal_id);
+        let sk = format!(
+            "{}{}#{}",
+            Self::signal_sk_prefix(signal_name),
+            received_at,
+            signal_id
+        );
 
         check_json_value(&payload)?;
         let payload_json = serde_json::to_string(&payload)
             .map_err(|e| WorkflowError::Serialization(e.to_string()))?;
 
         let item = HashMap::from([
-            ("pk".to_string(), AttributeValue::S(Self::composite_key(ctx, execution_id)?)),
+            (
+                "pk".to_string(),
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            ),
             ("sk".to_string(), AttributeValue::S(sk)),
             ("signal_id".to_string(), AttributeValue::S(signal_id)),
-            ("execution_id".to_string(), AttributeValue::S(execution_id.to_string())),
-            ("signal_name".to_string(), AttributeValue::S(signal_name.to_string())),
+            (
+                "execution_id".to_string(),
+                AttributeValue::S(execution_id.to_string()),
+            ),
+            (
+                "signal_name".to_string(),
+                AttributeValue::S(signal_name.to_string()),
+            ),
             ("payload".to_string(), AttributeValue::S(payload_json)),
-            ("received_at".to_string(), AttributeValue::N(received_at.to_string())),
+            (
+                "received_at".to_string(),
+                AttributeValue::N(received_at.to_string()),
+            ),
         ]);
 
         // Verify the tenant-scoped execution exists and write the signal in one
         // transaction, so a missing or foreign execution never receives a signal.
-        let parent = (Self::composite_key(ctx, execution_id)?, EXECUTION_SORT_KEY.to_string());
+        let parent = (
+            Self::composite_key(ctx, execution_id)?,
+            EXECUTION_SORT_KEY.to_string(),
+        );
         let written = self
             .put_if_exists(self.executions_table(), parent, &self.signals_table(), item)
             .await;
@@ -744,7 +828,11 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             }
         }
 
-        operation.finish(if payload.is_some() { "found" } else { "not_found" });
+        operation.finish(if payload.is_some() {
+            "found"
+        } else {
+            "not_found"
+        });
         Ok(payload)
     }
 
@@ -775,14 +863,18 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             .map(|key| -> Result<String, WorkflowError> {
                 let fields = scoped_fields(ctx, &key, 2)?;
                 let created_at = fields[0].parse::<i64>().ok().filter(|time| *time >= 0);
-                let created_at = created_at.filter(|_| !fields[1].is_empty()).ok_or_else(malformed_token)?;
+                let created_at = created_at
+                    .filter(|_| !fields[1].is_empty())
+                    .ok_or_else(malformed_token)?;
                 require_token_part("id", &fields[1])?;
                 Ok(created_key(created_at, &fields[1]))
             })
             .transpose()?;
         // The filters are values the storage could hold, refused like on every other call
         node_id.map(require_node_id).transpose()?;
-        definition_id.map(|id| require_definition_part("id", id)).transpose()?;
+        definition_id
+            .map(|id| require_definition_part("id", id))
+            .transpose()?;
 
         // A status listed twice is read once, like the SQL `IN` list; none is an empty page
         let mut statuses = statuses;
@@ -790,7 +882,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         statuses.dedup();
         if statuses.is_empty() {
             operation.finish("success");
-            return Ok(Page { items: Vec::new(), next: None });
+            return Ok(Page {
+                items: Vec::new(),
+                next: None,
+            });
         }
 
         let streams = self
@@ -803,11 +898,19 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             )
             .await?;
         let merged = merge(streams, limit);
-        let next = merged
-            .position
-            .as_deref()
-            .and_then(created_key_parts)
-            .map(|(created_at, id)| encode_token(&encode_key(&[tenant_id, namespace, &created_at.to_string(), id])));
+        let next =
+            merged
+                .position
+                .as_deref()
+                .and_then(created_key_parts)
+                .map(|(created_at, id)| {
+                    encode_token(&encode_key(&[
+                        tenant_id,
+                        namespace,
+                        &created_at.to_string(),
+                        id,
+                    ]))
+                });
         let items = merged
             .emitted
             .into_iter()
@@ -859,7 +962,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         let stale = self.confirmed_stale(&candidates, &wanted, times).await?;
 
         operation.finish("success");
-        Ok(Page { items: stale, next: next.map(|cursors| encode_token(&Self::stale_token_key(&cursors))) })
+        Ok(Page {
+            items: stale,
+            next: next.map(|cursors| encode_token(&Self::stale_token_key(&cursors))),
+        })
     }
 
     async fn claim_stale_execution(
@@ -875,9 +981,13 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
         let threshold = i64::try_from(stale_threshold_seconds).unwrap_or(i64::MAX);
         let cutoff = now_secs.saturating_sub(threshold);
         let (update, expected_attempts) = match decision {
-            ClaimDecision::Resume { expected_attempts, retry_delay_secs } => {
+            ClaimDecision::Resume {
+                expected_attempts,
+                retry_delay_secs,
+            } => {
                 // Bounded by `MAX_RETRY_DELAY_SECS`, checked above
-                let not_before = now_secs.saturating_add(i64::try_from(retry_delay_secs).unwrap_or(0));
+                let not_before =
+                    now_secs.saturating_add(i64::try_from(retry_delay_secs).unwrap_or(0));
                 let update = self
                     .resume_update(ctx, execution_id, new_node_id, not_before)?
                     .expression_attribute_values(
@@ -886,21 +996,34 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
                     );
                 (update, expected_attempts)
             }
-            ClaimDecision::Exhausted { expected_attempts, reason } => {
+            ClaimDecision::Exhausted {
+                expected_attempts,
+                reason,
+            } => {
                 let failed = ExecutionStatus::ExecutionStatusFailed;
                 let update = self.status_update(ctx, execution_id, &failed, Some(reason))?;
                 (update, expected_attempts)
             }
         };
-        let status_value = |status: ExecutionStatus| AttributeValue::S(status.as_sql_str().to_string());
+        let status_value =
+            |status: ExecutionStatus| AttributeValue::S(status.as_sql_str().to_string());
         let result = update
             .condition_expression(CLAIM_CONDITION)
             .expression_attribute_names("#status", "status")
             .expression_attribute_values(":now", AttributeValue::N(now_secs.to_string()))
             .expression_attribute_values(":cutoff", AttributeValue::N(cutoff.to_string()))
-            .expression_attribute_values(":running", status_value(ExecutionStatus::ExecutionStatusRunning))
-            .expression_attribute_values(":pending", status_value(ExecutionStatus::ExecutionStatusPending))
-            .expression_attribute_values(":expected", AttributeValue::N(expected_attempts.to_string()))
+            .expression_attribute_values(
+                ":running",
+                status_value(ExecutionStatus::ExecutionStatusRunning),
+            )
+            .expression_attribute_values(
+                ":pending",
+                status_value(ExecutionStatus::ExecutionStatusPending),
+            )
+            .expression_attribute_values(
+                ":expected",
+                AttributeValue::N(expected_attempts.to_string()),
+            )
             .send()
             .await;
 
@@ -919,7 +1042,10 @@ impl WorkflowStorage for DynamoDBWorkflowStorage {
             }
             Err(e) => {
                 error!(error = %e, execution_id = %execution_id, "Failed to claim execution");
-                Err(super::super::transient::sdk_error("DynamoDB update_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB update_item failed",
+                    &e,
+                ))
             }
         }
     }

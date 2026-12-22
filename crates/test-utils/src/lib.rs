@@ -16,34 +16,27 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Test Utilities
+//! Test helpers shared by the workspace's crates, so none re-defines them. Use it only from
+//! `[dev-dependencies]` (`plexspaces-test-utils = { workspace = true }`).
 //!
-//! Shared test helpers used across all PlexSpaces crates. This crate eliminates
-//! the 38+ duplicate `create_test_message` definitions that were scattered across
-//! the workspace.
+//! It depends only on `plexspaces-proto`, `plexspaces-common`, `plexspaces-service-traits`,
+//! `tonic`/`tokio-stream` (stub peers) and `syn` (source scans), so any crate above those can use it without a dependency cycle. Waits use explicit
+//! conditions or paused time (see [`wait`]), never real sleeps.
 //!
-//! # Usage
-//!
-//! Add to your crate's `[dev-dependencies]`:
-//! ```toml
-//! plexspaces-test-utils = { workspace = true }
-//! ```
-//!
-//! Then import in test modules:
 //! ```rust,no_run
 //! use plexspaces_test_utils::messages::create_test_message;
 //! use plexspaces_test_utils::env::setup_aws_local_env;
 //! ```
 
 pub mod actors;
+pub mod blob_stub;
 pub mod env;
 pub mod faulty_object_registry;
 pub mod fixtures;
 pub mod messages;
 pub mod net;
-pub mod purge_failures;
-pub mod blob_stub;
 pub mod object_registry_stub;
+pub mod purge_failures;
 pub mod route_scan;
 pub mod service_guards;
 pub mod source_scan;

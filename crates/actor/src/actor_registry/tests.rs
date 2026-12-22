@@ -27,7 +27,11 @@ use plexspaces_proto::common::v1::Message;
 use ulid::Ulid;
 
 async fn test_registry() -> ActorRegistry {
-    ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, std::sync::Arc::new(crate::NoMetricScopes))
+    ActorRegistry::new(
+        "test-node".to_string(),
+        crate::in_memory_object_registry().await,
+        std::sync::Arc::new(crate::NoMetricScopes),
+    )
 }
 
 fn test_ctx() -> RequestContext {
@@ -119,14 +123,20 @@ impl plexspaces_common::outbox_service::OutboxService for RecordingOutbox {
         Ok("id".to_string())
     }
 
-    async fn expedite(&self, _node: &str) -> Result<u64, plexspaces_common::outbox_service::OutboxServiceError> {
+    async fn expedite(
+        &self,
+        _node: &str,
+    ) -> Result<u64, plexspaces_common::outbox_service::OutboxServiceError> {
         Ok(0)
     }
 
     async fn status(
         &self,
         _ctx: &RequestContext,
-    ) -> Result<plexspaces_proto::outbox::v1::OutboxStatus, plexspaces_common::outbox_service::OutboxServiceError> {
+    ) -> Result<
+        plexspaces_proto::outbox::v1::OutboxStatus,
+        plexspaces_common::outbox_service::OutboxServiceError,
+    > {
         Ok(Default::default())
     }
 
@@ -137,7 +147,10 @@ impl plexspaces_common::outbox_service::OutboxService for RecordingOutbox {
 async fn tell_reliable_via_service_enqueues_for_the_actors_node_on_failure() {
     let registry = test_registry().await;
     let actor_id = ActorId::new("ghost", "GenServer", "test-ns", "node-b").unwrap();
-    let outbox = RecordingOutbox { enqueued: Default::default(), fail: false };
+    let outbox = RecordingOutbox {
+        enqueued: Default::default(),
+        fail: false,
+    };
 
     let direct = registry
         .tell_reliable_via_service(&test_ctx(), &actor_id, test_message(), &outbox)
@@ -156,21 +169,30 @@ async fn tell_reliable_via_service_enqueues_for_the_actors_node_on_failure() {
 async fn tell_reliable_via_service_fails_when_the_outbox_refuses() {
     let registry = test_registry().await;
     let actor_id = ActorId::new("ghost", "GenServer", "test-ns", "node-b").unwrap();
-    let outbox = RecordingOutbox { enqueued: Default::default(), fail: true };
+    let outbox = RecordingOutbox {
+        enqueued: Default::default(),
+        fail: true,
+    };
 
     let err = registry
         .tell_reliable_via_service(&test_ctx(), &actor_id, test_message(), &outbox)
         .await
         .unwrap_err();
 
-    assert!(err.to_string().contains("outbox fallback also failed"), "{err}");
+    assert!(
+        err.to_string().contains("outbox fallback also failed"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
 async fn tell_reliable_via_service_does_not_queue_a_permanent_failure() {
     let registry = test_registry().await;
     let actor_id = worker_id("ghost", "test-ns");
-    let outbox = RecordingOutbox { enqueued: Default::default(), fail: false };
+    let outbox = RecordingOutbox {
+        enqueued: Default::default(),
+        fail: false,
+    };
 
     let err = registry
         .tell_reliable_via_service(&test_ctx(), &actor_id, test_message(), &outbox)
@@ -192,7 +214,10 @@ async fn tell_refuses_control_messages_from_callers() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, ActorRegistryError::InvalidOperation(_)), "{err}");
+    assert!(
+        matches!(err, ActorRegistryError::InvalidOperation(_)),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -202,11 +227,19 @@ async fn ask_refuses_control_messages_from_callers() {
     message.message_type = "__PING__".to_string();
 
     let err = registry
-        .ask(&test_ctx(), &worker_id("w", "test-ns"), message, std::time::Duration::from_secs(1))
+        .ask(
+            &test_ctx(),
+            &worker_id("w", "test-ns"),
+            message,
+            std::time::Duration::from_secs(1),
+        )
         .await
         .unwrap_err();
 
-    assert!(matches!(err, ActorRegistryError::InvalidOperation(_)), "{err}");
+    assert!(
+        matches!(err, ActorRegistryError::InvalidOperation(_)),
+        "{err}"
+    );
 }
 
 fn worker_id(name: &str, ns: &str) -> ActorId {
@@ -228,7 +261,8 @@ async fn register_worker(registry: &ActorRegistry, ctx: &RequestContext, name: &
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 }
 
 /// Sender of an actor that is draining for a graceful stop: it hands every message back.
@@ -241,7 +275,9 @@ impl crate::MessageSender for DrainingSender {
         _ctx: &RequestContext,
         message: Message,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err(Box::new(crate::ActorRefError::ActorStopping(Box::new(message))))
+        Err(Box::new(crate::ActorRefError::ActorStopping(Box::new(
+            message,
+        ))))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -267,11 +303,15 @@ async fn a_message_refused_by_a_draining_actor_that_cannot_be_reactivated_fails_
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // No virtual actor manager: there is no next incarnation to take the message, so the sender
     // is told instead of the message being dropped.
-    let error = registry.tell(&ctx, &actor_id, test_message()).await.unwrap_err();
+    let error = registry
+        .tell(&ctx, &actor_id, test_message())
+        .await
+        .unwrap_err();
 
     assert!(
         matches!(&error, ActorRegistryError::SendFailed(text) if text.contains("stopping")),
@@ -288,25 +328,47 @@ async fn the_type_index_picks_and_finds_actors_and_forgets_the_removed_ones() {
     }
     // Registering again does not duplicate the entry.
     register_worker(&registry, &ctx, "a").await;
-    assert_eq!(registry.discover_actors_by_type(&ctx, "worker").await.len(), 3);
+    assert_eq!(
+        registry.discover_actors_by_type(&ctx, "worker").await.len(),
+        3
+    );
 
     assert_eq!(
-        registry.find_actor_of_type_by_name(&ctx, "worker", "b").await,
+        registry
+            .find_actor_of_type_by_name(&ctx, "worker", "b")
+            .await,
         Some(worker_id("b", "ns"))
     );
-    assert_eq!(registry.find_actor_of_type_by_name(&ctx, "worker", "zzz").await, None);
-    let picked = registry.pick_actor_of_type(&ctx, "worker").await.expect("one of three");
+    assert_eq!(
+        registry
+            .find_actor_of_type_by_name(&ctx, "worker", "zzz")
+            .await,
+        None
+    );
+    let picked = registry
+        .pick_actor_of_type(&ctx, "worker")
+        .await
+        .expect("one of three");
     assert_eq!(picked.namespace(), "ns");
 
     // The index is per tenant and namespace.
     let other_tenant = RequestContext::new_without_auth("t2".to_string(), "ns".to_string());
-    assert_eq!(registry.pick_actor_of_type(&other_tenant, "worker").await, None);
+    assert_eq!(
+        registry.pick_actor_of_type(&other_tenant, "worker").await,
+        None
+    );
 
     for name in ["a", "b", "c"] {
-        registry.unregister_with_cleanup(&ctx, &worker_id(name, "ns")).await.unwrap();
+        registry
+            .unregister_with_cleanup(&ctx, &worker_id(name, "ns"))
+            .await
+            .unwrap();
     }
     assert_eq!(registry.pick_actor_of_type(&ctx, "worker").await, None);
-    assert!(registry.actor_type_entries().await.is_empty(), "empty type entries are dropped");
+    assert!(
+        registry.actor_type_entries().await.is_empty(),
+        "empty type entries are dropped"
+    );
 }
 
 #[test]
@@ -360,7 +422,8 @@ async fn registering_an_actor_admits_its_scope_to_the_metrics_service() {
     register_worker(&registry, &ctx, "a").await;
     registry
         .register_virtual_actor_index(&ctx, worker_id("v", "virtual-ns"), "worker".to_string())
-        .await.unwrap();
+        .await
+        .unwrap();
 
     assert_eq!(
         *admission.0.lock().unwrap(),

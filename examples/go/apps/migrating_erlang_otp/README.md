@@ -2,6 +2,8 @@
 
 Demonstrates **Erlang/OTP GenServer** pattern for API gateway rate limiting.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 **Real-world use case**: API rate limiting (NGINX, Kong, Envoy, Cloudflare) where
 each client gets an independent sliding window with configurable request limits.
 
@@ -82,3 +84,7 @@ cd examples/go/apps/migrating_erlang_otp
 | `build.sh` | Build WASM module via TinyGo |
 | `test.sh` | Deploy + test + benchmarks |
 | `native/rate_limiter.erl` | Native Erlang/OTP reference |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

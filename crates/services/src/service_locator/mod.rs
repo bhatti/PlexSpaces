@@ -16,20 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ServiceLocator - typed slots for the node's common services
+//! `ServiceLocatorImpl`: the one place the node registers and looks up its common services.
 //!
-//! ## Purpose
-//! ServiceLocator provides centralized registration and retrieval of the node's common
-//! services. Outbound peer clients live in `plexspaces_actor::ClientsManager`, reached through
-//! `get_clients_manager()`.
-//!
-//! ## Design Philosophy
-//! - **Centralized Management**: Single place to register/get the node's common services
-//! - **Clients Separate**: Peer channels and transport clients are owned by `ClientsManager`
-//! - **Typed Slots**: Each service has its own typed slot; there is no name-keyed registry
-//! - **Thread Safety**: Uses `Arc<RwLock<...>>` for read-heavy workloads
-//!
-//! ## Usage
+//! Each service has its own typed slot (no name-keyed registry) behind an `Arc<RwLock<..>>`, so
+//! reads stay cheap. Outbound peer clients are not here: `plexspaces_actor::ClientsManager`
+//! owns them, reached through `get_clients_manager()`. The trait is defined in
+//! `plexspaces-actor`; this crate implements it.
 //!
 //! ### Registering Services
 //! ```rust,ignore
@@ -46,14 +38,6 @@
 //!     .ok_or("ActorRegistry not registered")?;
 //! let factory: Arc<dyn ActorFactory> = plexspaces_actor::get_actor_factory(&service_locator).await
 //!     .ok_or("ActorFactoryImpl not registered")?;
-//! ```
-//!
-//! ### Getting Node Info
-//! ```rust,ignore
-//! // Use ObjectRegistry to lookup node address, then create gRPC client
-//! let object_registry = service_locator.get_object_registry().await?;
-//! let registration = object_registry.lookup_full(&ctx, ObjectType::ObjectTypeNode, node_id).await?;
-//! let node_address = registration.grpc_address;
 //! ```
 //!
 //! ## Layout

@@ -60,13 +60,9 @@ pub struct ApplicationServiceImpl {
 }
 
 impl ApplicationServiceImpl {
-    /// Creates a new application service.
-    ///
-    /// ## Arguments
-    /// * `service_locator` - ServiceLocator for ApplicationManager, WASM runtime, etc.
-    /// * `node_connectivity` - Optional; when set (e.g. by node), deploy will connect to spec.seed_nodes.
-    /// * `shutdown_grace` - The node's configured grace period, the undeploy limit of last resort.
-    /// * `metric_admission` - The metrics service that gives an established scope its own series.
+    /// `node_connectivity`, when set, lets deploy connect to `spec.seed_nodes`.
+    /// `shutdown_grace` is the node's grace period, the undeploy limit of last resort.
+    /// `metric_admission` gives an established tenant scope its own metric series.
     pub fn new(
         service_locator: Arc<dyn ServiceLocator>,
         node_connectivity: Option<Arc<dyn plexspaces_actor::NodeConnectivity>>,
@@ -131,7 +127,7 @@ impl ApplicationServiceImpl {
 
 /// The admin-only deploy endpoint: the single method of its own gRPC service, so the service's
 /// module-sized decode limit does not apply to the other application methods. All logic and
-/// checks are those of [`ApplicationServiceImpl::deploy`].
+/// checks are those of `ApplicationServiceImpl::deploy`.
 #[derive(Clone)]
 pub struct ApplicationDeployServiceImpl {
     application: ApplicationServiceImpl,

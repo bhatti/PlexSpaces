@@ -18,22 +18,17 @@
 
 //! Workflow type definitions
 //!
-//! ## Purpose
-//! Core types for workflow orchestration following proto-first design.
-//! All data models are defined in `workflow.proto` — this module re-exports
-//! the proto-generated types as the canonical types and adds extension traits
-//! for SQL string serialization.
-//!
-//! ## Proto-First Design
-//! See `proto/plexspaces/v1/workflow.proto` for the source of truth.
+//! The workflow data models are defined in `proto/plexspaces/v1/workflow.proto`; this module
+//! re-exports the generated types as the canonical ones and adds extension traits for SQL string
+//! serialization.
 
 // Re-export proto-generated types as the canonical types
+pub use plexspaces_proto::common::v1::RetryPolicy;
+use plexspaces_proto::json_value::{check_json, json_to_prost_value, prost_value_to_json};
 pub use plexspaces_proto::workflow::v1::{
     ExecutionStatus, Step, StepExecution, StepStatus, StepType, WorkflowDefinition,
     WorkflowExecution,
 };
-pub use plexspaces_proto::common::v1::RetryPolicy;
-use plexspaces_proto::json_value::{check_json, json_to_prost_value, prost_value_to_json};
 
 // Re-export proto-generated error enum
 pub use plexspaces_proto::workflow::v1::WorkflowError as WorkflowErrorProto;
@@ -111,7 +106,6 @@ pub fn check_json_value(v: &serde_json::Value) -> Result<(), WorkflowError> {
 
 /// Workflow error type (wraps proto enum for thiserror compatibility)
 ///
-/// ## Proto-First Design
 /// The proto enum (`WorkflowErrorProto`) is the wire contract. This wrapper adds:
 /// - String payloads (proto enum values carry no message)
 /// - `thiserror::Error` implementation for `?` ergonomics
@@ -399,7 +393,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(step.input_value(), Some(serde_json::json!([1, 2])));
-        assert_eq!(StepExecutionExt::output_value(&step), Some(serde_json::json!({"n": 3})));
+        assert_eq!(
+            StepExecutionExt::output_value(&step),
+            Some(serde_json::json!({"n": 3}))
+        );
     }
 
     #[test]
@@ -417,7 +414,10 @@ mod tests {
     fn permission_denied_has_a_fixed_message_and_round_trips_its_code() {
         let err = WorkflowError::PermissionDenied;
         assert_eq!(err.to_string(), "Permission denied");
-        assert_eq!(err.code(), WorkflowErrorProto::WorkflowErrorPermissionDenied);
+        assert_eq!(
+            err.code(),
+            WorkflowErrorProto::WorkflowErrorPermissionDenied
+        );
         assert!(matches!(
             WorkflowError::from(WorkflowErrorProto::WorkflowErrorPermissionDenied),
             WorkflowError::PermissionDenied
@@ -427,13 +427,19 @@ mod tests {
     #[test]
     fn shutting_down_and_at_capacity_map_to_their_own_codes() {
         let shutting_down = WorkflowError::ShuttingDown;
-        assert_eq!(shutting_down.code(), WorkflowErrorProto::WorkflowErrorShuttingDown);
+        assert_eq!(
+            shutting_down.code(),
+            WorkflowErrorProto::WorkflowErrorShuttingDown
+        );
         assert!(matches!(
             WorkflowError::from(WorkflowErrorProto::WorkflowErrorShuttingDown),
             WorkflowError::ShuttingDown
         ));
         let at_capacity = WorkflowError::AtCapacity("limit 2".into());
-        assert_eq!(at_capacity.code(), WorkflowErrorProto::WorkflowErrorAtCapacity);
+        assert_eq!(
+            at_capacity.code(),
+            WorkflowErrorProto::WorkflowErrorAtCapacity
+        );
         assert!(at_capacity.to_string().contains("limit 2"));
         assert!(matches!(
             WorkflowError::from(WorkflowErrorProto::WorkflowErrorAtCapacity),

@@ -23,8 +23,8 @@
 //! through a second connection (see `StorageControl`). The same scenarios run against DynamoDB
 //! in `ddb_conformance_tests.rs`.
 
-use super::storage_scenarios::{epoch_now, storage_scenarios, Harness, StorageControl};
 use super::storage_scenarios as scenarios;
+use super::storage_scenarios::{epoch_now, storage_scenarios, Harness, StorageControl};
 use async_trait::async_trait;
 use plexspaces_actor::RequestContext;
 use plexspaces_test_utils::test_db::TestDb;
@@ -43,7 +43,12 @@ struct SqliteControl {
 
 #[async_trait]
 impl StorageControl for SqliteControl {
-    async fn backdate_heartbeat(&self, _ctx: &RequestContext, execution_id: &str, seconds_ago: i64) {
+    async fn backdate_heartbeat(
+        &self,
+        _ctx: &RequestContext,
+        execution_id: &str,
+        seconds_ago: i64,
+    ) {
         sqlx::query("UPDATE workflow_executions SET last_heartbeat = ? WHERE execution_id = ?")
             .bind(epoch_now() - seconds_ago)
             .bind(execution_id)
@@ -122,12 +127,20 @@ impl StorageControl for SqliteControl {
 async fn open() -> (TestDb, Harness) {
     let database = TestDb::new();
     let path = database.path();
-    plexspaces_db::run_migrations(path.to_str().unwrap()).await.unwrap();
-    let storage = SqlWorkflowStorage::new_sqlite(path.to_str().unwrap()).await.unwrap();
+    plexspaces_db::run_migrations(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let storage = SqlWorkflowStorage::new_sqlite(path.to_str().unwrap())
+        .await
+        .unwrap();
     let options = SqliteConnectOptions::from_str(&database.url())
         .unwrap()
         .busy_timeout(Duration::from_secs(30));
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
     let harness = Harness {
         storage: Arc::new(storage),
         control: Arc::new(SqliteControl { pool }),

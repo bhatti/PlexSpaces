@@ -39,8 +39,8 @@
 //! alternatives: all-or-nothing for the whole batch (one broken application stops every
 //! healthy one) and no rollback (a dependent running against a failed dependency).
 
-use super::dependency_graph::{connected_groups, post_order};
 use super::dependencies::{declared_dependencies, start_order_error};
+use super::dependency_graph::{connected_groups, post_order};
 use super::lifecycle::{ROLLBACK_STOP_TIMEOUT, ROLLBACK_TOTAL_TIMEOUT};
 use super::start_report::{AppStart, GroupReport, NotAttempted, StartOutcome, StartReport};
 use super::state::{AppKey, ApplicationManagerImpl};
@@ -67,15 +67,20 @@ type SharedBatch = Arc<BatchState>;
 /// A dependency group, ordered or rejected.
 enum PlannedGroup {
     /// `order` lists the group dependencies first with whether each was running when planned.
-    Valid { roots: Vec<AppKey>, order: Vec<(AppKey, bool)> },
+    Valid {
+        roots: Vec<AppKey>,
+        order: Vec<(AppKey, bool)>,
+    },
     /// The group cannot be ordered; `members` are the registered applications and roots in it.
-    Invalid { members: Vec<AppKey>, error: ApplicationError },
+    Invalid {
+        members: Vec<AppKey>,
+        error: ApplicationError,
+    },
 }
 
 impl ApplicationManagerImpl {
     /// Start several applications together
     ///
-    /// ## Purpose
     /// Start `targets` and everything they depend on, dependencies first. The node starts the
     /// auto-start applications of its release, and the WASM applications found in its apps
     /// directory, with it.
@@ -94,11 +99,6 @@ impl ApplicationManagerImpl {
     ///   call started in that group are stopped again, last started first (each within a fixed
     ///   rollback limit, all within a total one). Other groups are not affected.
     /// - The batch runs in a task owned by the manager; see the `dependencies` module.
-    ///
-    /// ## Returns
-    /// A [`StartReport`] with one typed outcome per application. If an application or the batch
-    /// code panics, what the running group had started is rolled back and the report still holds
-    /// the groups that finished, with `abnormal` set. `Err` only if the owned task itself is lost.
     pub async fn start_many(
         &self,
         targets: &[(RequestContext, String)],
@@ -108,7 +108,8 @@ impl ApplicationManagerImpl {
             keys.push(Self::key(ctx, name));
         }
         let manager = self.clone();
-        self.run_owned(async move { manager.start_batch(&keys, false).await }).await
+        self.run_owned(async move { manager.start_batch(&keys, false).await })
+            .await
     }
 
     /// Runs the batch groups in a task of their own, so a panic in an application or in the
@@ -125,7 +126,10 @@ impl ApplicationManagerImpl {
         };
         let abnormal = match task.await {
             Ok(()) => None,
-            Err(error) => Some(self.recover_panicked_group(&state, &error.to_string()).await),
+            Err(error) => Some(
+                self.recover_panicked_group(&state, &error.to_string())
+                    .await,
+            ),
         };
         let groups = std::mem::take(&mut *state.done.lock().unwrap_or_else(|p| p.into_inner()));
         Ok(StartReport { groups, abnormal })
@@ -153,7 +157,10 @@ impl ApplicationManagerImpl {
             .done
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(GroupReport { apps, invalid: None });
+            .push(GroupReport {
+                apps,
+                invalid: None,
+            });
         format!(
             "start batch ended abnormally ({error}); rolled back {} application(s), \
              {stuck} not rolled back (possibly still running)",
@@ -163,7 +170,11 @@ impl ApplicationManagerImpl {
 
     async fn start_groups(&self, roots: &[AppKey], strict_roots: bool, state: &SharedBatch) {
         for group in self.plan_groups(roots).await {
-            state.started.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            state
+                .started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             let report = if *self.shutdown.borrow() {
                 shutting_down_group(&group)
             } else {
@@ -174,7 +185,11 @@ impl ApplicationManagerImpl {
                     PlannedGroup::Invalid { members, error } => invalid_group(members, error),
                 }
             };
-            state.done.lock().unwrap_or_else(|p| p.into_inner()).push(report);
+            state
+                .done
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(report);
         }
     }
 
@@ -251,7 +266,9 @@ impl ApplicationManagerImpl {
             let outcome = if running && !strict {
                 StartOutcome::SkippedRunning
             } else if let Some(failed) = &failed {
-                StartOutcome::NotAttempted(NotAttempted::GroupFailed { failed: failed.clone() })
+                StartOutcome::NotAttempted(NotAttempted::GroupFailed {
+                    failed: failed.clone(),
+                })
             } else {
                 let result = if strict {
                     self.start_key(&key).await.map(|()| true)
@@ -260,7 +277,11 @@ impl ApplicationManagerImpl {
                 };
                 match result {
                     Ok(true) => {
-                        state.started.lock().unwrap_or_else(|p| p.into_inner()).push(key.clone());
+                        state
+                            .started
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(key.clone());
                         started_at.push(apps.len());
                         StartOutcome::Started
                     }
@@ -272,12 +293,19 @@ impl ApplicationManagerImpl {
                 }
             };
             let failed_now = matches!(outcome, StartOutcome::Failed(_));
-            apps.push(AppStart { tenant_id: key.tenant_id.clone(), name: key.name.clone(), outcome });
+            apps.push(AppStart {
+                tenant_id: key.tenant_id.clone(),
+                name: key.name.clone(),
+                outcome,
+            });
             if failed_now {
                 self.roll_back_group(&mut apps, &started_at).await;
             }
         }
-        GroupReport { apps, invalid: None }
+        GroupReport {
+            apps,
+            invalid: None,
+        }
     }
 
     /// Stops the applications of `apps[started_at]` again and records how that went.

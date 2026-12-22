@@ -150,7 +150,10 @@ fn visit_labels<'a>(label_src: &'a str, mut visit: impl FnMut(&'a str, Cow<'a, s
             Cow::Borrowed(raw)
         };
         visit(key.trim(), value);
-        rest = body[closing + 1..].trim_start().trim_start_matches(',').trim_start();
+        rest = body[closing + 1..]
+            .trim_start()
+            .trim_start_matches(',')
+            .trim_start();
     }
 }
 
@@ -177,7 +180,9 @@ fn unescape_label_value(raw: &str) -> String {
 fn parse_labels(label_src: &str) -> HashMap<String, String> {
     let mut labels = HashMap::new();
     visit_labels(label_src, |key, value| {
-        labels.entry(key.to_string()).or_insert_with(|| value.into_owned());
+        labels
+            .entry(key.to_string())
+            .or_insert_with(|| value.into_owned());
     });
     labels
 }
@@ -264,13 +269,15 @@ impl MetricsVisibility {
         if tenant.is_empty() {
             return None;
         }
-        Some(match plexspaces_common::namespaces_grant_lists(held, admin) {
-            None => Self::Tenant(tenant.to_string()),
-            Some(allowed) => Self::Namespaces {
-                tenant: tenant.to_string(),
-                allowed,
+        Some(
+            match plexspaces_common::namespaces_grant_lists(held, admin) {
+                None => Self::Tenant(tenant.to_string()),
+                Some(allowed) => Self::Namespaces {
+                    tenant: tenant.to_string(),
+                    allowed,
+                },
             },
-        })
+        )
     }
 
     /// The visibility of an authorized request context: everything for the system scope and for
@@ -315,7 +322,8 @@ impl MetricsVisibility {
     /// # Errors
     /// `PermissionDenied` with the shared namespace-denial text.
     pub fn authorize_filter(&self, filter: &HashMap<String, String>) -> Result<(), tonic::Status> {
-        if let (Self::Namespaces { allowed, .. }, Some(asked)) = (self, filter.get(NAMESPACE_LABEL)) {
+        if let (Self::Namespaces { allowed, .. }, Some(asked)) = (self, filter.get(NAMESPACE_LABEL))
+        {
             if !allowed.contains(asked) {
                 return Err(tonic::Status::permission_denied(
                     plexspaces_common::RequestContextError::NamespaceNotAllowed.to_string(),
@@ -389,7 +397,10 @@ impl MetricsVisibility {
             }
             let family = ["_bucket", "_sum", "_count"]
                 .iter()
-                .find_map(|suffix| name.strip_suffix(suffix).filter(|f| pending.contains_key(f)))
+                .find_map(|suffix| {
+                    name.strip_suffix(suffix)
+                        .filter(|f| pending.contains_key(f))
+                })
                 .unwrap_or(name);
             if let Some(comments) = pending.remove(family) {
                 for comment in comments {

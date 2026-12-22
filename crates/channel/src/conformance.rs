@@ -70,7 +70,8 @@ pub(crate) trait Fixture: Send + Sync {
     async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel>;
 
     /// Number of messages dead-lettered by the channel `name` in `scope`.
-    async fn dead_lettered(&self, scope: &ChannelScope, name: &str, channel: &dyn Channel) -> usize;
+    async fn dead_lettered(&self, scope: &ChannelScope, name: &str, channel: &dyn Channel)
+        -> usize;
 
     /// Moves the fixture's injected clock forward by `by` and returns true, or returns false
     /// when the backend runs on real (server) time and cannot be driven.
@@ -115,7 +116,11 @@ fn payloads(messages: &[Message]) -> Vec<String> {
 
 /// Receives until `count` messages arrived (acknowledging each on explicit-ack backends so a
 /// peeking backend does not return it again) or a receive comes back empty.
-async fn receive_up_to(channel: &dyn Channel, caps: ChannelCapabilities, count: usize) -> Vec<Message> {
+async fn receive_up_to(
+    channel: &dyn Channel,
+    caps: ChannelCapabilities,
+    count: usize,
+) -> Vec<Message> {
     let mut collected = Vec::new();
     while collected.len() < count {
         let batch = guarded("receive", channel.receive((count - collected.len()) as u32))
@@ -211,7 +216,9 @@ async fn run_expiry_cases(fixture: &dyn Fixture, caps: ChannelCapabilities) {
 
 async fn send_then_receive_round_trips_payload(fixture: &dyn Fixture) {
     let caps = capabilities(fixture.provider());
-    let channel = fixture.open(&scope("t", "ns"), &unique("roundtrip"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("roundtrip"), &Options::default())
+        .await;
     channel.send(message("hello")).await.expect("send");
     let received = receive_up_to(channel.as_ref(), caps, 1).await;
     assert_eq!(payloads(&received), ["hello"]);
@@ -219,7 +226,9 @@ async fn send_then_receive_round_trips_payload(fixture: &dyn Fixture) {
 
 async fn messages_arrive_in_send_order(fixture: &dyn Fixture) {
     let caps = capabilities(fixture.provider());
-    let channel = fixture.open(&scope("t", "ns"), &unique("order"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("order"), &Options::default())
+        .await;
     let expected: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
     for payload in &expected {
         channel.send(message(payload)).await.expect("send");
@@ -230,7 +239,9 @@ async fn messages_arrive_in_send_order(fixture: &dyn Fixture) {
 
 async fn stats_count_sent_and_received(fixture: &dyn Fixture) {
     let caps = capabilities(fixture.provider());
-    let channel = fixture.open(&scope("t", "ns"), &unique("stats"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("stats"), &Options::default())
+        .await;
     for payload in ["a", "b", "c"] {
         channel.send(message(payload)).await.expect("send");
     }
@@ -240,10 +251,15 @@ async fn stats_count_sent_and_received(fixture: &dyn Fixture) {
 }
 
 async fn closed_channel_rejects_send(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("closed"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("closed"), &Options::default())
+        .await;
     channel.close().await.expect("close");
     assert!(channel.is_closed());
-    let err = channel.send(message("late")).await.expect_err("send after close");
+    let err = channel
+        .send(message("late"))
+        .await
+        .expect_err("send after close");
     assert!(matches!(err, ChannelError::ChannelClosed(_)), "{err:?}");
 }
 
@@ -263,25 +279,51 @@ async fn scopes_do_not_see_each_other(fixture: &dyn Fixture) {
         let channel = fixture.open(s, &name, &Options::default()).await;
         let mut m = message(&format!("scope-{i}"));
         m.id = shared_id.clone();
-        channel.send(m).await.expect("send with an id another scope also uses");
+        channel
+            .send(m)
+            .await
+            .expect("send with an id another scope also uses");
         channels.push(channel);
     }
     for (i, channel) in channels.iter().enumerate() {
-        let got = guarded("try_receive", channel.try_receive(10)).await.expect("try_receive");
-        assert_eq!(payloads(&got), [format!("scope-{i}")], "scope {i} saw another scope's data");
+        let got = guarded("try_receive", channel.try_receive(10))
+            .await
+            .expect("try_receive");
+        assert_eq!(
+            payloads(&got),
+            [format!("scope-{i}")],
+            "scope {i} saw another scope's data"
+        );
     }
 }
 
 async fn ack_removes_message(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("ack"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("ack"), &Options::default())
+        .await;
     channel.send(message("once")).await.expect("send");
-    let received = guarded("receive", channel.receive(1)).await.expect("receive");
+    let received = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     channel.ack(&received[0].id).await.expect("ack");
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
+    assert!(channel
+        .try_receive(10)
+        .await
+        .expect("try_receive")
+        .is_empty());
     let again = channel.ack(&received[0].id).await.expect_err("second ack");
-    assert!(matches!(again, ChannelError::MessageNotFound(_)), "{again:?}");
-    let unknown = channel.nack("never-delivered", true, None).await.expect_err("unknown nack");
-    assert!(matches!(unknown, ChannelError::MessageNotFound(_)), "{unknown:?}");
+    assert!(
+        matches!(again, ChannelError::MessageNotFound(_)),
+        "{again:?}"
+    );
+    let unknown = channel
+        .nack("never-delivered", true, None)
+        .await
+        .expect_err("unknown nack");
+    assert!(
+        matches!(unknown, ChannelError::MessageNotFound(_)),
+        "{unknown:?}"
+    );
 }
 
 /// A received message is claimed: neither this handle nor (where consumers compete) another
@@ -295,7 +337,11 @@ async fn claimed_message_is_invisible_to_other_handles(fixture: &dyn Fixture) {
     assert!(first.try_receive(10).await.expect("try_receive").is_empty());
     if capabilities(fixture.provider()).competing_consumers {
         let second = fixture.open(&s, &name, &Options::default()).await;
-        assert!(second.try_receive(10).await.expect("try_receive").is_empty());
+        assert!(second
+            .try_receive(10)
+            .await
+            .expect("try_receive")
+            .is_empty());
     }
     first.ack(&claimed[0].id).await.expect("ack");
 }
@@ -320,7 +366,10 @@ async fn concurrent_consumers_claim_disjoint_messages(fixture: &dyn Fixture) {
         from_a.extend(guarded("receive", a.receive(8)).await.expect("consumer a"));
         from_b.extend(guarded("receive", b.receive(8)).await.expect("consumer b"));
     }
-    let mut seen: Vec<String> = payloads(&from_a).into_iter().chain(payloads(&from_b)).collect();
+    let mut seen: Vec<String> = payloads(&from_a)
+        .into_iter()
+        .chain(payloads(&from_b))
+        .collect();
     seen.sort();
     assert_eq!(seen, expected, "each message must be claimed exactly once");
     for m in &from_a {
@@ -332,68 +381,130 @@ async fn concurrent_consumers_claim_disjoint_messages(fixture: &dyn Fixture) {
 }
 
 async fn ack_without_acknowledgement_support(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("noack"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("noack"), &Options::default())
+        .await;
     let ack = channel.ack("any").await;
     let nack = channel.nack("any", true, None).await;
     assert!(matches!(ack, Err(ChannelError::NotSupported(_))), "{ack:?}");
-    assert!(matches!(nack, Err(ChannelError::NotSupported(_))), "{nack:?}");
+    assert!(
+        matches!(nack, Err(ChannelError::NotSupported(_))),
+        "{nack:?}"
+    );
 }
 
 async fn nack_requeue_redelivers_with_a_higher_count(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("requeue"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("requeue"), &Options::default())
+        .await;
     channel.send(message("retry-me")).await.expect("send");
-    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     assert_eq!(first[0].delivery_count, 0);
     channel.nack(&first[0].id, true, None).await.expect("nack");
-    let second = guarded("receive", channel.receive(1)).await.expect("receive again");
+    let second = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive again");
     assert_eq!(payloads(&second), ["retry-me"]);
-    assert_eq!(second[0].delivery_count, 1, "a requeue counts as a delivery");
+    assert_eq!(
+        second[0].delivery_count, 1,
+        "a requeue counts as a delivery"
+    );
     channel.ack(&second[0].id).await.expect("ack");
 }
 
 async fn nack_with_delay_hides_message(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("delay"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("delay"), &Options::default())
+        .await;
     channel.send(message("later")).await.expect("send");
-    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     channel
         .nack(&first[0].id, true, Some(Duration::from_secs(3600)))
         .await
         .expect("nack");
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
+    assert!(channel
+        .try_receive(10)
+        .await
+        .expect("try_receive")
+        .is_empty());
 }
 
 /// A deferred, unclaimed message becomes receivable at once, and the count says how many moved;
 /// with nothing deferred the count is zero.
 async fn expedite_moves_deferred_unclaimed_messages(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("expedite"), &Options::default()).await;
-    assert_eq!(channel.expedite().await.expect("expedite on an empty channel"), 0);
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("expedite"), &Options::default())
+        .await;
+    assert_eq!(
+        channel
+            .expedite()
+            .await
+            .expect("expedite on an empty channel"),
+        0
+    );
     channel.send(message("deferred")).await.expect("send");
-    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     channel
         .nack(&first[0].id, true, Some(Duration::from_secs(3600)))
         .await
         .expect("nack");
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
+    assert!(channel
+        .try_receive(10)
+        .await
+        .expect("try_receive")
+        .is_empty());
 
     assert_eq!(channel.expedite().await.expect("expedite"), 1);
-    let again = guarded("receive", channel.receive(1)).await.expect("receive");
+    let again = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     assert_eq!(again[0].id, first[0].id);
-    assert_eq!(channel.expedite().await.expect("second expedite"), 0, "nothing is deferred now");
+    assert_eq!(
+        channel.expedite().await.expect("second expedite"),
+        0,
+        "nothing is deferred now"
+    );
 }
 
 /// A claimed (in-flight) message is not moved, so its delivery is not disturbed.
 async fn expedite_leaves_claimed_messages_alone(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("expedite-claimed"), &Options::default()).await;
+    let channel = fixture
+        .open(
+            &scope("t", "ns"),
+            &unique("expedite-claimed"),
+            &Options::default(),
+        )
+        .await;
     channel.send(message("in-flight")).await.expect("send");
-    let claimed = guarded("receive", channel.receive(1)).await.expect("receive");
+    let claimed = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     assert_eq!(channel.expedite().await.expect("expedite"), 0);
-    channel.ack(&claimed[0].id).await.expect("the claim is still valid");
+    channel
+        .ack(&claimed[0].id)
+        .await
+        .expect("the claim is still valid");
 }
 
 /// A backend with no deferral says so instead of reporting zero.
 async fn expedite_is_not_supported(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("expedite-none"), &Options::default()).await;
-    assert!(matches!(channel.expedite().await, Err(ChannelError::NotSupported(_))));
+    let channel = fixture
+        .open(
+            &scope("t", "ns"),
+            &unique("expedite-none"),
+            &Options::default(),
+        )
+        .await;
+    assert!(matches!(
+        channel.expedite().await,
+        Err(ChannelError::NotSupported(_))
+    ));
 }
 
 fn dead_letter_options(max_retries: Option<u32>) -> Options {
@@ -410,9 +521,18 @@ async fn nack_without_requeue_dead_letters(fixture: &dyn Fixture) {
     assert!(options.dead_letter_queue.is_some());
     let channel = fixture.open(&s, &name, &options).await;
     channel.send(message("poison")).await.expect("send");
-    let received = guarded("receive", channel.receive(1)).await.expect("receive");
-    channel.nack(&received[0].id, false, None).await.expect("nack");
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
+    let received = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
+    channel
+        .nack(&received[0].id, false, None)
+        .await
+        .expect("nack");
+    assert!(channel
+        .try_receive(10)
+        .await
+        .expect("try_receive")
+        .is_empty());
     assert_eq!(fixture.dead_lettered(&s, &name, channel.as_ref()).await, 1);
 }
 
@@ -426,9 +546,14 @@ async fn exhausted_retries_dead_letter(fixture: &dyn Fixture) {
     let mut deliveries = 0;
     loop {
         let batch = channel.try_receive(1).await.expect("try_receive");
-        let Some(delivered) = batch.first() else { break };
+        let Some(delivered) = batch.first() else {
+            break;
+        };
         deliveries += 1;
-        assert!(deliveries <= 3, "message redelivered beyond its retry budget");
+        assert!(
+            deliveries <= 3,
+            "message redelivered beyond its retry budget"
+        );
         channel.nack(&delivered.id, true, None).await.expect("nack");
     }
     assert_eq!(deliveries, 3);
@@ -448,31 +573,63 @@ const PAST_TIMEOUT: Duration = Duration::from_secs(11);
 
 async fn unacked_claim_is_redelivered_after_the_visibility_timeout(fixture: &dyn Fixture) {
     let channel = fixture
-        .open(&scope("t", "ns"), &unique("expiry"), &timeout_options(TEN_SECONDS))
+        .open(
+            &scope("t", "ns"),
+            &unique("expiry"),
+            &timeout_options(TEN_SECONDS),
+        )
         .await;
     channel.send(message("slow-consumer")).await.expect("send");
-    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     assert!(fixture.advance(Duration::from_secs(5)).await);
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty(), "claim still live");
+    assert!(
+        channel
+            .try_receive(10)
+            .await
+            .expect("try_receive")
+            .is_empty(),
+        "claim still live"
+    );
     assert!(fixture.advance(Duration::from_secs(6)).await);
     let second = channel.try_receive(10).await.expect("try_receive");
-    assert_eq!(payloads(&second), ["slow-consumer"], "expired claim must be redelivered");
+    assert_eq!(
+        payloads(&second),
+        ["slow-consumer"],
+        "expired claim must be redelivered"
+    );
     assert_eq!(second[0].delivery_count, first[0].delivery_count + 1);
     channel.ack(&second[0].id).await.expect("ack the new claim");
     assert!(fixture.advance(PAST_TIMEOUT).await);
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty(), "ack deletes");
+    assert!(
+        channel
+            .try_receive(10)
+            .await
+            .expect("try_receive")
+            .is_empty(),
+        "ack deletes"
+    );
 }
 
 /// Without a controllable clock the broker's own timer redelivers: `receive` blocks until the
 /// one-second timeout passes.
 async fn unacked_claim_is_redelivered_by_the_broker(fixture: &dyn Fixture) {
     let channel = fixture
-        .open(&scope("t", "ns"), &unique("expiry-real"), &timeout_options(Duration::from_secs(1)))
+        .open(
+            &scope("t", "ns"),
+            &unique("expiry-real"),
+            &timeout_options(Duration::from_secs(1)),
+        )
         .await;
     channel.send(message("slow-consumer")).await.expect("send");
-    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     let second = loop {
-        let batch = guarded("redelivery", channel.receive(1)).await.expect("receive again");
+        let batch = guarded("redelivery", channel.receive(1))
+            .await
+            .expect("receive again");
         if !batch.is_empty() {
             break batch;
         }
@@ -485,32 +642,61 @@ async fn unacked_claim_is_redelivered_by_the_broker(fixture: &dyn Fixture) {
 /// ack and nack fail once the claim expired, whether or not another consumer re-claimed.
 async fn expired_claim_cannot_be_settled(fixture: &dyn Fixture) {
     let channel = fixture
-        .open(&scope("t", "ns"), &unique("late"), &timeout_options(TEN_SECONDS))
+        .open(
+            &scope("t", "ns"),
+            &unique("late"),
+            &timeout_options(TEN_SECONDS),
+        )
         .await;
     channel.send(message("late")).await.expect("send");
-    let claimed = guarded("receive", channel.receive(1)).await.expect("receive");
+    let claimed = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     assert!(fixture.advance(PAST_TIMEOUT).await);
-    let late_ack = channel.ack(&claimed[0].id).await.expect_err("ack after expiry");
-    assert!(matches!(late_ack, ChannelError::MessageNotFound(_)), "{late_ack:?}");
-    let late_nack = channel.nack(&claimed[0].id, true, None).await.expect_err("nack after expiry");
-    assert!(matches!(late_nack, ChannelError::MessageNotFound(_)), "{late_nack:?}");
+    let late_ack = channel
+        .ack(&claimed[0].id)
+        .await
+        .expect_err("ack after expiry");
+    assert!(
+        matches!(late_ack, ChannelError::MessageNotFound(_)),
+        "{late_ack:?}"
+    );
+    let late_nack = channel
+        .nack(&claimed[0].id, true, None)
+        .await
+        .expect_err("nack after expiry");
+    assert!(
+        matches!(late_nack, ChannelError::MessageNotFound(_)),
+        "{late_nack:?}"
+    );
     let redelivered = channel.try_receive(10).await.expect("try_receive");
     assert_eq!(payloads(&redelivered), ["late"], "the message was not lost");
     channel.ack(&redelivered[0].id).await.expect("ack");
 }
 
 async fn delayed_nack_reappears_after_the_delay(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("delayed"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("delayed"), &Options::default())
+        .await;
     channel.send(message("later")).await.expect("send");
-    let first = guarded("receive", channel.receive(1)).await.expect("receive");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
     channel
         .nack(&first[0].id, true, Some(Duration::from_secs(20)))
         .await
         .expect("nack");
     assert!(fixture.advance(TEN_SECONDS).await);
-    assert!(channel.try_receive(10).await.expect("try_receive").is_empty());
+    assert!(channel
+        .try_receive(10)
+        .await
+        .expect("try_receive")
+        .is_empty());
     assert!(fixture.advance(TEN_SECONDS + Duration::from_secs(1)).await);
-    assert_eq!(payloads(&channel.try_receive(10).await.expect("try_receive")), ["later"]);
+    assert_eq!(
+        payloads(&channel.try_receive(10).await.expect("try_receive")),
+        ["later"]
+    );
 }
 
 /// With a budget of one retry and a ten second timeout, a message whose consumer never answers
@@ -523,12 +709,19 @@ async fn expired_claims_dead_letter_after_the_retry_budget(fixture: &dyn Fixture
     };
     let channel = fixture.open(&s, &name, &options).await;
     channel.send(message("poison")).await.expect("send");
-    assert_eq!(channel.try_receive(1).await.expect("first delivery").len(), 1);
+    assert_eq!(
+        channel.try_receive(1).await.expect("first delivery").len(),
+        1
+    );
     assert!(fixture.advance(PAST_TIMEOUT).await);
     let second = channel.try_receive(1).await.expect("second delivery");
     assert_eq!(second[0].delivery_count, 1);
     assert!(fixture.advance(PAST_TIMEOUT).await);
-    assert!(channel.try_receive(1).await.expect("after budget").is_empty());
+    assert!(channel
+        .try_receive(1)
+        .await
+        .expect("after budget")
+        .is_empty());
     assert_eq!(fixture.dead_lettered(&s, &name, channel.as_ref()).await, 1);
 }
 
@@ -536,7 +729,9 @@ async fn expired_claims_dead_letter_after_the_retry_budget(fixture: &dyn Fixture
 /// and `channel`), so routing fields such as `receiver_id` are never lost on the way through a
 /// store. Comparing whole messages also covers fields added to `Message` later.
 async fn send_then_receive_returns_the_whole_message(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("whole"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("whole"), &Options::default())
+        .await;
     let sent = Message {
         sender_id: "caller@node-a".to_string(),
         receiver_id: "receiver@node-b".to_string(),
@@ -545,7 +740,10 @@ async fn send_then_receive_returns_the_whole_message(fixture: &dyn Fixture) {
         idempotency_key: "key-1".to_string(),
         priority: 7,
         headers: [("k".to_string(), "v".to_string())].into(),
-        timestamp: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 5_000_000 }),
+        timestamp: Some(prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 5_000_000,
+        }),
         ..message("body")
     };
     channel.send(sent.clone()).await.expect("send");
@@ -568,16 +766,22 @@ async fn messages_survive_reopening(fixture: &dyn Fixture) {
 }
 
 async fn publish_reaches_subscriber(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("pubsub"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("pubsub"), &Options::default())
+        .await;
     let mut stream = channel.subscribe(None).await.expect("subscribe");
     channel.publish(message("event")).await.expect("publish");
-    let event = guarded("subscription", stream.next()).await.expect("stream ended");
+    let event = guarded("subscription", stream.next())
+        .await
+        .expect("stream ended");
     assert_eq!(event.payload, b"event");
 }
 
 /// Subscribes first (a live fan-out channel retains nothing), then publishes in order.
 async fn fan_out_preserves_publish_order(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("fanout"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("fanout"), &Options::default())
+        .await;
     let mut stream = channel.subscribe(None).await.expect("subscribe");
     let expected: Vec<String> = (0..5).map(|i| format!("e{i}")).collect();
     for payload in &expected {
@@ -585,7 +789,11 @@ async fn fan_out_preserves_publish_order(fixture: &dyn Fixture) {
     }
     let mut seen = Vec::new();
     while seen.len() < expected.len() {
-        seen.push(guarded("subscription", stream.next()).await.expect("stream ended"));
+        seen.push(
+            guarded("subscription", stream.next())
+                .await
+                .expect("stream ended"),
+        );
     }
     assert_eq!(payloads(&seen), expected);
 }
@@ -594,23 +802,37 @@ async fn fan_out_preserves_publish_order(fixture: &dyn Fixture) {
 /// name. Delivery is ordered, so B's first event is its own marker unless A's probe leaked.
 async fn fan_out_does_not_cross_scopes(fixture: &dyn Fixture) {
     let name = unique("fanout-scope");
-    let a = fixture.open(&scope("t", "n:x"), &name, &Options::default()).await;
-    let b = fixture.open(&scope("t:n", "x"), &name, &Options::default()).await;
+    let a = fixture
+        .open(&scope("t", "n:x"), &name, &Options::default())
+        .await;
+    let b = fixture
+        .open(&scope("t:n", "x"), &name, &Options::default())
+        .await;
     let mut stream_b = b.subscribe(None).await.expect("subscribe");
     a.publish(message("from-a")).await.expect("publish");
     b.publish(message("from-b")).await.expect("publish");
-    let first = guarded("subscription", stream_b.next()).await.expect("stream ended");
+    let first = guarded("subscription", stream_b.next())
+        .await
+        .expect("stream ended");
     assert_eq!(first.payload, b"from-b", "scope B received scope A's event");
 }
 
 async fn subscribe_is_not_supported(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("nosub"), &Options::default()).await;
-    let err = channel.subscribe(None).await.err().expect("subscribe must fail");
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("nosub"), &Options::default())
+        .await;
+    let err = channel
+        .subscribe(None)
+        .await
+        .err()
+        .expect("subscribe must fail");
     assert!(matches!(err, ChannelError::NotSupported(_)), "{err:?}");
 }
 
 async fn overwrite_replaces_queued_message(fixture: &dyn Fixture) {
-    let channel = fixture.open(&scope("t", "ns"), &unique("overwrite"), &Options::default()).await;
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("overwrite"), &Options::default())
+        .await;
     for payload in ["old", "new"] {
         let mut m = message(payload);
         m.idempotency_key = "key".to_string();

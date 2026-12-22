@@ -18,13 +18,9 @@
 
 //! Transport client traits for protocol-agnostic node-to-node communication.
 //!
-//! # Purpose
-//! Abstracts the underlying transport (gRPC or WebSocket) so that high-level
-//! services — `ActorServiceImpl`, `NodeRegistry`, SWIM — call these traits
-//! instead of building gRPC clients directly. The transport layer then routes
-//! via WebSocket if the target node is connected via WS, falling back to gRPC.
+//! Hides gRPC vs WebSocket: callers (`ActorServiceImpl`, `NodeRegistry`, SWIM) use these traits;
+//! the implementation prefers WebSocket when the target is connected that way, else gRPC.
 //!
-//! # Architecture
 //! ```text
 //! ActorServiceImpl::route_message()
 //!     └─ ActorTransportClient::send_message(node_id, req)
@@ -37,11 +33,8 @@
 //!             └─ GrpcNodeTransportClient (gRPC-only, used pre-WS)
 //! ```
 //!
-//! # Design
-//! Traits live in `plexspaces-service-traits` (not in `plexspaces-actor` or
-//! `plexspaces-node`) to avoid circular dependencies: both `plexspaces-actor`
-//! and `plexspaces-node` implement these traits, and `plexspaces-services`
-//! consumes them via `ServiceLocator`.
+//! The traits live here, not in `plexspaces-actor` or `plexspaces-node`, because both implement
+//! them and `plexspaces-services` consumes them via `ServiceLocator`.
 
 use std::sync::Arc;
 use std::time::Duration;

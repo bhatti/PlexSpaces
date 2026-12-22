@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use plexspaces_node::NodeBuilder;
 use plexspaces_common::ManualClock;
+use plexspaces_node::NodeBuilder;
 use plexspaces_proto::node::v1::{GrpcConfig, GrpcRateLimitConfig, ReleaseSpec, RuntimeConfig};
 use plexspaces_test_utils::net::reserve_free_port;
 use plexspaces_test_utils::test_db::TestDb;
@@ -51,9 +51,14 @@ async fn a_node_refuses_calls_over_the_configured_rate() {
             .build()
             .await,
     );
-    let _running = start_node_until_listening(node.clone()).await.expect("the node starts");
+    let _running = start_node_until_listening(node.clone())
+        .await
+        .expect("the node starts");
 
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     let health_check = || async {
         h2.post(format!("http://127.0.0.1:{port}{LIST_ACTORS}"))
             .header("content-type", "application/grpc")
@@ -64,7 +69,10 @@ async fn a_node_refuses_calls_over_the_configured_rate() {
             .unwrap()
     };
     let admitted = health_check().await;
-    assert_ne!(admitted.headers().get("grpc-status").map(|v| v.as_bytes()), Some(&b"8"[..]));
+    assert_ne!(
+        admitted.headers().get("grpc-status").map(|v| v.as_bytes()),
+        Some(&b"8"[..])
+    );
     admitted.bytes().await.unwrap();
 
     let refused = health_check().await;
@@ -93,7 +101,10 @@ async fn the_limit_is_per_verified_tenant_and_not_per_header() {
     };
     let auth = auth_node_with("grpc-rate-limit-auth", true, true, Some(release)).await;
     let _running = start(&auth).await.expect("the node starts");
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     let call = |path: &'static str, token: Option<String>, forged_tenant: Option<&'static str>| {
         let mut request = h2
             .post(format!("http://127.0.0.1:{}{path}", auth.port))
@@ -108,8 +119,10 @@ async fn the_limit_is_per_verified_tenant_and_not_per_header() {
         }
         async move {
             let response = request.send().await.unwrap();
-            let status =
-                response.headers().get("grpc-status").map(|v| v.to_str().unwrap().to_string());
+            let status = response
+                .headers()
+                .get("grpc-status")
+                .map(|v| v.to_str().unwrap().to_string());
             response.bytes().await.unwrap();
             status
         }
@@ -117,12 +130,20 @@ async fn the_limit_is_per_verified_tenant_and_not_per_header() {
     let token_a = tenant_token(&auth.key, "tenant-a", false, &["*"]);
     let token_b = tenant_token(&auth.key, "tenant-b", false, &["*"]);
 
-    assert_ne!(call(LIST_ACTORS, Some(token_a.clone()), None).await.as_deref(), Some("8"));
+    assert_ne!(
+        call(LIST_ACTORS, Some(token_a.clone()), None)
+            .await
+            .as_deref(),
+        Some("8")
+    );
     // A header naming another tenant does not buy a fresh bucket: the verified tenant counts.
     let forged = call(LIST_ACTORS, Some(token_a), Some("tenant-b")).await;
     assert_eq!(forged.as_deref(), Some("8"));
     // Tenant B has its own bucket.
-    assert_ne!(call(LIST_ACTORS, Some(token_b), None).await.as_deref(), Some("8"));
+    assert_ne!(
+        call(LIST_ACTORS, Some(token_b), None).await.as_deref(),
+        Some("8")
+    );
     // Anonymous callers of the public liveness check are never limited.
     for _ in 0..3 {
         assert_ne!(call(HEALTH_CHECK, None, None).await.as_deref(), Some("8"));

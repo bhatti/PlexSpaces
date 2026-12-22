@@ -30,9 +30,9 @@
 //! DynamoDB queries into one page.
 //!
 //! This module also holds what both backends must do alike, in one place so that they cannot
-//! drift: the tenant-scope and definition-key validation ([`require_scope`],
-//! [`require_definition_part`]), the in-flight status rule ([`is_in_flight`]) and the monotonic
-//! id generator ([`MonotonicIds`]). The shared conformance suite
+//! drift: the tenant-scope and definition-key validation (`require_scope`,
+//! `require_definition_part`), the in-flight status rule (`is_in_flight`) and the monotonic
+//! id generator (`MonotonicIds`). The shared conformance suite
 //! (`crates/workflow/tests/suite/storage_scenarios.rs`) runs the same scenarios against every
 //! backend.
 
@@ -40,10 +40,10 @@ pub mod definition_codec;
 pub mod factory;
 #[cfg(any(test, feature = "ddb-backend"))]
 mod merge;
-mod transient;
 pub mod paging;
 pub mod recovery_scope;
 pub mod sql;
+mod transient;
 pub mod workflow_storage;
 
 #[cfg(feature = "ddb-backend")]
@@ -96,7 +96,10 @@ pub(crate) fn require_scope(ctx: &RequestContext) -> Result<(&str, &str), Workfl
 }
 
 /// Checks a `(tenant, namespace)` pair like [`require_scope`]; shared with the scan filter.
-fn scope_parts<'a>(tenant_id: &'a str, namespace: &'a str) -> Result<(&'a str, &'a str), WorkflowError> {
+fn scope_parts<'a>(
+    tenant_id: &'a str,
+    namespace: &'a str,
+) -> Result<(&'a str, &'a str), WorkflowError> {
     // Too long is refused like empty: a longer scope would make a stored key bigger than the
     // page token bound, and a page of it could not be continued (see `MAX_KEY_FIELD_LEN`)
     let unusable = |part: &str| {
@@ -158,7 +161,8 @@ pub(crate) fn is_final(status: &ExecutionStatus) -> bool {
 
 /// The final statuses as the strings the backends store, for a status predicate. A unit test
 /// ties this list to [`is_final`] over every status, so the two cannot drift.
-pub(crate) const FINAL_STATUS_STRINGS: [&str; 4] = ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"];
+pub(crate) const FINAL_STATUS_STRINGS: [&str; 4] =
+    ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"];
 
 /// The error of a stored row that cannot be read where skipping it would be wrong (the step
 /// history a resume replays). Names the kind of row and its id and carries the error code
@@ -222,8 +226,7 @@ pub(crate) fn require_definition_part<'a>(
     if value.len() > MAX_KEY_FIELD_LEN {
         return Err(WorkflowError::InvalidDefinition(format!(
             "Definition {} must not be longer than {} bytes",
-            kind,
-            MAX_KEY_FIELD_LEN
+            kind, MAX_KEY_FIELD_LEN
         )));
     }
     Ok(value)
@@ -275,9 +278,9 @@ pub(crate) const MAX_FAILURE_REASON_LEN: usize = 2048;
 /// `WorkflowError::InvalidDefinition`.
 pub(crate) fn require_claim_decision(decision: &ClaimDecision<'_>) -> Result<(), WorkflowError> {
     match *decision {
-        ClaimDecision::Resume { retry_delay_secs, .. }
-            if !(1..=MAX_RETRY_DELAY_SECS).contains(&retry_delay_secs) =>
-        {
+        ClaimDecision::Resume {
+            retry_delay_secs, ..
+        } if !(1..=MAX_RETRY_DELAY_SECS).contains(&retry_delay_secs) => {
             Err(WorkflowError::InvalidDefinition(format!(
                 "Retry delay must be between 1 and {MAX_RETRY_DELAY_SECS} seconds"
             )))
@@ -353,19 +356,39 @@ mod tests {
     #[test]
     fn a_definition_part_holds_no_byte_below_the_delimiter() {
         // The allowed set: every byte from 0x24 up, non-ASCII included
-        for good in ["a", "wf-1_2.3:4", "a$", "a%", "~", "\u{e9}\u{4e16}", "1.0.0-rc.1+build"] {
-            assert_eq!(require_definition_part("id", good).unwrap(), good, "{good:?}");
+        for good in [
+            "a",
+            "wf-1_2.3:4",
+            "a$",
+            "a%",
+            "~",
+            "\u{e9}\u{4e16}",
+            "1.0.0-rc.1+build",
+        ] {
+            assert_eq!(
+                require_definition_part("id", good).unwrap(),
+                good,
+                "{good:?}"
+            );
         }
         // Empty, the delimiter, anything below it (control characters, space, '!', '"'), too long
-        for bad in ["", "a#b", "a b", "a!", "a\"", "a\0", "a\t", "a\n", "\u{1f}", "\u{7}x"] {
+        for bad in [
+            "", "a#b", "a b", "a!", "a\"", "a\0", "a\t", "a\n", "\u{1f}", "\u{7}x",
+        ] {
             assert!(is_invalid(require_definition_part("id", bad)), "{bad:?}");
         }
-        assert!(is_invalid(require_definition_part("version", &"v".repeat(256))));
+        assert!(is_invalid(require_definition_part(
+            "version",
+            &"v".repeat(256)
+        )));
         assert!(require_definition_part("version", &"v".repeat(255)).is_ok());
         // Every single byte below the bound is refused, the bound itself ('#') too
         for byte in 0u8..=MIN_DEFINITION_BYTE {
             let value = format!("a{}b", char::from(byte));
-            assert!(is_invalid(require_definition_part("id", &value)), "byte {byte:#x}");
+            assert!(
+                is_invalid(require_definition_part("id", &value)),
+                "byte {byte:#x}"
+            );
         }
     }
 
@@ -392,7 +415,9 @@ mod tests {
         // Every status the proto defines: `try_from` accepts exactly the defined numbers
         let mut seen = 0;
         for number in 0..64 {
-            let Ok(status) = ExecutionStatus::try_from(number) else { continue };
+            let Ok(status) = ExecutionStatus::try_from(number) else {
+                continue;
+            };
             seen += 1;
             assert_eq!(
                 FINAL_STATUS_STRINGS.contains(&status.as_sql_str()),
@@ -400,13 +425,18 @@ mod tests {
                 "{status:?}"
             );
         }
-        assert!(seen >= FINAL_STATUS_STRINGS.len(), "only {seen} statuses were checked");
+        assert!(
+            seen >= FINAL_STATUS_STRINGS.len(),
+            "only {seen} statuses were checked"
+        );
     }
 
     #[test]
     fn a_node_id_is_bounded_by_the_gsi_key_limit() {
         assert!(require_node_id(&"n".repeat(MAX_NODE_ID_LEN)).is_ok());
-        assert!(is_invalid(require_node_id(&"n".repeat(MAX_NODE_ID_LEN + 1))));
+        assert!(is_invalid(require_node_id(
+            &"n".repeat(MAX_NODE_ID_LEN + 1)
+        )));
         // The longest node index key still fits the 2048 bytes DynamoDB allows
         let longest = MAX_KEY_FIELD_LEN * 2 + 2 + MAX_NODE_ID_LEN;
         assert!(longest <= 2048, "{longest}");

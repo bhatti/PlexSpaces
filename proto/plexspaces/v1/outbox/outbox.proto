@@ -16,24 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Outbox / Flow-Controlled Messaging API
-//
-// ## Purpose
-// Provides flow-controlled, durable message dispatch for high-fan-out scenarios.
-// Protects both senders (bounded memory via DB-backed outbox) and receivers
-// (bounded mailbox backpressure) when sending messages to millions of actors.
-//
-// ## Architecture Context
-// The outbox pattern uses existing PlexSpaces primitives:
-// - DB-backed channels (SQLite/Postgres) for durable message storage
-// - AIMD concurrency control for adaptive throughput
-// - IdempotencyStore for exactly-once delivery
-// - Bounded mailbox for receiver-side backpressure
-//
-// ## Use Cases
-// - Bulk upgrade: send upgrade command to millions of nodes at controlled rate
-// - Job queue: dispatch work with priority, retry, and dead-letter handling
-// - Thundering herd prevention: receivers reject excess, dispatcher backs off
+// Flow-controlled, durable dispatch for high fan-out (for example one command to millions of
+// actors). A DB-backed channel stores pending messages, so sender memory stays bounded; AIMD
+// concurrency control adapts throughput; the IdempotencyStore gives exactly-once delivery;
+// and a bounded receiver mailbox pushes back so a thundering herd is rejected and the
+// dispatcher backs off. Also usable as a job queue with priority, retry and dead-lettering.
 
 syntax = "proto3";
 

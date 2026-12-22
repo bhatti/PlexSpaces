@@ -35,7 +35,9 @@ pub async fn in_memory_object_registry() -> Arc<dyn ObjectRegistry> {
 
 /// Builds an object registry backed by a private in-memory SQLite database that reads `clock`
 /// (the registry takes its time from its repository).
-pub async fn in_memory_object_registry_with_clock(clock: Arc<dyn Clock>) -> Arc<dyn ObjectRegistry> {
+pub async fn in_memory_object_registry_with_clock(
+    clock: Arc<dyn Clock>,
+) -> Arc<dyn ObjectRegistry> {
     let repo = Arc::new(
         SqliteObjectRegistryRepository::new(":memory:", clock)
             .await

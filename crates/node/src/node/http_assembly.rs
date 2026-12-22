@@ -159,7 +159,9 @@ impl Node {
             .service_locator
             .get_clients_manager()
             .await
-            .ok_or_else(|| NodeError::ConfigError("ClientsManager is not initialized".to_string()))?;
+            .ok_or_else(|| {
+                NodeError::ConfigError("ClientsManager is not initialized".to_string())
+            })?;
         let (grpc_actor, grpc_node) = clients.grpc_transport_clients();
 
         let ws_actor = std::sync::Arc::new(WsActorTransportClient::new(
@@ -246,7 +248,13 @@ mod tests {
 
     /// The identity headers the handler sees, as `tenant|admin`.
     async fn echo_identity(headers: HeaderMap) -> String {
-        let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+        let value = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_string()
+        };
         format!("{}|{}", value("x-tenant-id"), value("x-admin"))
     }
 
@@ -276,7 +284,8 @@ mod tests {
             "test-node".to_string(),
             tokio::time::Instant::now(),
             host_metrics,
-            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+            process_sampler,
+            std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         ));
         let application = plexspaces_services::application_service::ApplicationServiceImpl::new(
             locator.clone(),
@@ -304,7 +313,9 @@ mod tests {
     async fn answer(router: &axum::Router, req: axum::extract::Request) -> (StatusCode, String) {
         let response = router.clone().oneshot(req).await.unwrap();
         let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
@@ -351,8 +362,15 @@ mod tests {
             .chain(OPEN_ROUTES.iter().map(|route| route.path))
             .collect();
         #[cfg(feature = "dashboard")]
-        patterns.extend(plexspaces_dashboard::DASHBOARD_HTTP_ROUTES.iter().map(|r| r.path));
-        assert!(patterns.contains(policy_gate::WS.path), "the WebSocket route is probed");
+        patterns.extend(
+            plexspaces_dashboard::DASHBOARD_HTTP_ROUTES
+                .iter()
+                .map(|r| r.path),
+        );
+        assert!(
+            patterns.contains(policy_gate::WS.path),
+            "the WebSocket route is probed"
+        );
 
         for pattern in patterns {
             let uri = path_matching(pattern);
@@ -362,14 +380,24 @@ mod tests {
             if public {
                 assert_ne!(status, StatusCode::UNAUTHORIZED, "GET {pattern} is public");
             } else {
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "GET {pattern} is not public");
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "GET {pattern} is not public"
+                );
             }
         }
         for route in crate::http_gateway::public_routes() {
             let uri = path_matching(route.path);
             let req = request(route.method.as_str(), &uri, None, None);
             let (status, _) = answer(&router, req).await;
-            assert_ne!(status, StatusCode::UNAUTHORIZED, "{} {} is public", route.method, uri);
+            assert_ne!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{} {} is public",
+                route.method,
+                uri
+            );
         }
     }
 
@@ -422,8 +450,12 @@ mod tests {
         let router = assembled(&key).await;
         let member = bearer(&key, false);
 
-        let (status, body) = answer(&router, ws_request(Some(&member), "https://evil.example")).await;
-        assert_eq!((status, body.as_str()), (StatusCode::FORBIDDEN, r#"{"error":"origin not allowed"}"#));
+        let (status, body) =
+            answer(&router, ws_request(Some(&member), "https://evil.example")).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::FORBIDDEN, r#"{"error":"origin not allowed"}"#)
+        );
 
         // Without a token the caller gets the authentication answer, whatever the origin.
         let (status, _) = answer(&router, ws_request(None, "https://evil.example")).await;
@@ -441,7 +473,8 @@ mod tests {
         let router = assembled(&key).await;
         let member = bearer(&key, false);
         let mut req = request("GET", PROBE_PATH, Some(&member), None);
-        req.headers_mut().insert("x-tenant-id", "tenant-evil".parse().unwrap());
+        req.headers_mut()
+            .insert("x-tenant-id", "tenant-evil".parse().unwrap());
         req.headers_mut().insert("x-admin", "true".parse().unwrap());
         let (status, body) = answer(&router, req).await;
         assert_eq!(status, StatusCode::OK);

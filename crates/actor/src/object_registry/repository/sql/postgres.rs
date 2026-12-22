@@ -27,9 +27,8 @@ use super::common::{
 };
 use crate::object_registry::repository::scope::own_tenant_only;
 use crate::object_registry::repository::{
-    grpc_address_key,
-    fill_keyset_page, keyset_cursor, KeysetBatch, max_heartbeat_failures, DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository,
-    RepositoryError, RepositoryResult,
+    fill_keyset_page, grpc_address_key, keyset_cursor, max_heartbeat_failures, DiscoverFilter,
+    HeartbeatFailure, KeysetBatch, ObjectRegistryRepository, RepositoryError, RepositoryResult,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -68,11 +67,7 @@ const UPSERT: &str = r#"
         registration_blob = EXCLUDED.registration_blob
 "#;
 
-/// PostgreSQL Object Registry Repository.
-///
-/// ## Purpose
-/// Persistent storage in the `object_registrations` table for production deployments.
-/// Every query is scoped by the tenant and namespace of the caller's `RequestContext`.
+/// PostgreSQL object registry repository (table `object_registrations`), for production.
 #[derive(Clone)]
 pub struct PostgresObjectRegistryRepository {
     pool: Pool<Postgres>,
@@ -117,7 +112,9 @@ impl PostgresObjectRegistryRepository {
         let health_status = row
             .try_get("health_status")
             .unwrap_or_else(|_| default_health.unwrap_or(registration.health_status));
-        let failure_count = row.try_get::<i32, _>("heartbeat_failure_count").unwrap_or(0);
+        let failure_count = row
+            .try_get::<i32, _>("heartbeat_failure_count")
+            .unwrap_or(0);
         let max_failures = row.try_get::<i32, _>("max_heartbeat_failures").unwrap_or(3);
         merge_indexed_columns(
             &mut registration,
@@ -188,7 +185,11 @@ impl PostgresObjectRegistryRepository {
                     object_id: row.try_get("object_id").map_err(storage_err)?,
                 }),
             };
-            Ok(KeysetBatch { registrations, last_key, fetched: rows.len() })
+            Ok(KeysetBatch {
+                registrations,
+                last_key,
+                fetched: rows.len(),
+            })
         })
         .await
     }
@@ -196,8 +197,11 @@ impl PostgresObjectRegistryRepository {
 
 /// The `health_status` column of `row` as a status.
 fn status_of(row: &PgRow) -> RepositoryResult<HealthStatus> {
-    Ok(HealthStatus::try_from(row.try_get::<i32, _>("health_status").map_err(storage_err)?)
-        .unwrap_or(HealthStatus::HealthStatusUnknown))
+    Ok(HealthStatus::try_from(
+        row.try_get::<i32, _>("health_status")
+            .map_err(storage_err)?,
+    )
+    .unwrap_or(HealthStatus::HealthStatusUnknown))
 }
 
 /// Converts Unix seconds to the `timestamptz` the table stores; out-of-range seconds saturate
@@ -452,7 +456,9 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
             return Ok(Vec::new());
         }
         if let Some(cursor) = cursor {
-            return self.discover_keyset(ctx, filter, cursor.key().cloned(), limit).await;
+            return self
+                .discover_keyset(ctx, filter, cursor.key().cloned(), limit)
+                .await;
         }
         let (where_clause, param) = filter_clause(ctx, filter);
         let sql = format!(
@@ -657,7 +663,8 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
         .await
         .map_err(storage_err)?;
 
-        row.map(|row| Self::decode_indexed_row(&row, Some(0))).transpose()
+        row.map(|row| Self::decode_indexed_row(&row, Some(0)))
+            .transpose()
     }
 
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), object_id = %object_id))]
@@ -710,9 +717,14 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
             .ok_or_else(|| RepositoryError::NotFound(object_id.to_string()))?,
         };
         Ok(HeartbeatFailure {
-            failures: row.try_get::<i32, _>("heartbeat_failure_count").map_err(storage_err)? as u32,
-            status: HealthStatus::try_from(row.try_get::<i32, _>("health_status").map_err(storage_err)?)
-                .unwrap_or(HealthStatus::HealthStatusUnknown),
+            failures: row
+                .try_get::<i32, _>("heartbeat_failure_count")
+                .map_err(storage_err)? as u32,
+            status: HealthStatus::try_from(
+                row.try_get::<i32, _>("health_status")
+                    .map_err(storage_err)?,
+            )
+            .unwrap_or(HealthStatus::HealthStatusUnknown),
         })
     }
 
@@ -788,7 +800,10 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
     ) -> RepositoryResult<u64> {
         // DEAD=3; live statuses are HEALTHY=1, DEGRADED=2, STARTING=4. $1 is the update time,
         // $2 the node, then the optional tenant and namespace.
-        let mut conditions = vec!["node_id = $2".to_string(), "health_status IN (1, 2, 4)".to_string()];
+        let mut conditions = vec![
+            "node_id = $2".to_string(),
+            "health_status IN (1, 2, 4)".to_string(),
+        ];
         let mut param = 2;
         if !ctx.is_system_admin() {
             param += 1;
@@ -802,7 +817,9 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
             "UPDATE object_registrations SET health_status = 3, updated_at = $1 WHERE {}",
             conditions.join(" AND ")
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.now()).bind(node_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(self.now())
+            .bind(node_id);
         if !ctx.is_system_admin() {
             query = query.bind(ctx.tenant_id());
         }
@@ -828,7 +845,10 @@ impl ObjectRegistryRepository for PostgresObjectRegistryRepository {
         // LIMIT) and the tenant scoping cannot drift from the other read paths.
         let filter = DiscoverFilter {
             object_type,
-            health_statuses: vec![HealthStatus::HealthStatusHealthy, HealthStatus::HealthStatusDegraded],
+            health_statuses: vec![
+                HealthStatus::HealthStatusHealthy,
+                HealthStatus::HealthStatusDegraded,
+            ],
             last_heartbeat_before: Some(self.clock.now_ms() / 1000 - threshold_seconds),
             ..Default::default()
         };

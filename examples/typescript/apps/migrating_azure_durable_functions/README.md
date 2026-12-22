@@ -37,3 +37,7 @@ cd examples/typescript/apps/migrating_azure_durable_functions
 ## References
 
 - [Azure Durable Functions](https://learn.microsoft.com/en-us/azure/azure-functions/durable/)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md)

@@ -16,43 +16,42 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Node management and distribution for PlexSpaces
+//! The PlexSpaces node: one process that hosts actors, the gRPC and HTTP servers, auth, health and
+//! the optional services (see `docs/architecture.md`).
 //!
-//! Provides location transparency and distribution capabilities,
-//! inspired by Erlang's node system but elevated for modern needs.
+//! Start here: [`NodeBuilder`] builds a node, [`Node`] runs it, [`ConfigBootstrap`] loads the
+//! release config. Remote calls go through [`grpc_client`] or the WebSocket clients in
+//! [`ws_transport_client`], so actors do not care whether a peer is local or remote.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
-// Main node module
+// Node lifecycle and the gRPC service wiring
 
 mod node;
 pub use node::*;
 
 mod actor_liveness;
 
-// Cluster management (ClusterManager, ClusterConfig)
 pub mod cluster;
 pub use cluster::{ClusterConfig, ClusterManager};
 
-// gRPC client for remote actor communication
 pub mod grpc_client;
 
-// HTTP router for blob service endpoints
 pub mod blob_http_router;
 pub mod blob_startup;
 
-// JWT validation for HTTP gateway (tenant_id from claims when auth enabled)
+// JWT validation for the HTTP gateway: tenant comes from the claims when auth is on
 pub mod http_jwt;
 
-// Authentication layer for all gRPC services
-pub mod grpc_auth;
+// Auth layer in front of every gRPC service
 mod failed_auth_limiter;
-mod http_serve;
+pub mod grpc_auth;
 mod grpc_request_limit;
 mod grpc_stream_expiry;
+mod http_serve;
 
-// Guard tests: where every gRPC method authorizes its namespace
+// Guard test: every gRPC method authorizes its namespace
 #[cfg(test)]
 mod namespace_gate;
 
@@ -64,10 +63,9 @@ mod header_literals;
 #[cfg(test)]
 mod route_tables;
 
-// HTTP gateway module (types, helpers, middleware for actor ask/tell via HTTP)
+// HTTP gateway: actor ask/tell over HTTP
 pub mod http_gateway;
 
-// Modular HTTP REST bridge route handlers
 pub mod http_routes;
 
 // Wrapper so NodeServiceServer and NodeConnectivity share the same Arc<NodeServiceImpl>
@@ -77,36 +75,30 @@ mod node_service_handler;
 pub mod health;
 pub use health::circuit_breaker as health_checker_circuit_breaker;
 
-// OpenTelemetry tracing setup (Phase 5)
+// OpenTelemetry tracing setup
 pub mod tracing_setup;
 
-// Standard gRPC Health Service implementation (Phase 5)
+// Standard gRPC health service
 pub mod standard_health_service;
 
-// Automatic dependency registration (includes built-in dependencies)
 pub mod dependency_registration;
 
-// External dependency health checkers (embedded object store, DynamoDB, SQS)
+// Health checkers for external dependencies (embedded object store, DynamoDB, SQS)
 pub mod external_dependency_checkers;
 
-// Actor builder for fluent actor creation API
-
-// Node builder for fluent node creation API
 pub mod node_builder;
 pub mod service_wrappers;
-// TODO: regular_actor_wrapper module file missing - commented out until file is created
-// pub mod regular_actor_wrapper;
 pub use node_builder::NodeBuilder;
 
 /// Config module - consolidated configuration loading and bootstrapping
 pub mod config;
 pub use config::bootstrap::{ConfigBootstrap, ConfigError};
 pub use config::loader::ConfigLoader;
-// Backward compatibility aliases
+// Short aliases for the config modules
 pub use config::bootstrap as config_bootstrap;
 pub use config::loader as config_loader;
 
-// WASM applications auto-deploy loader (Tomcat-style webapps)
+// Auto-deploys WASM apps found in the apps directory (Tomcat-style webapps)
 pub mod wasm_apps_loader;
 
 pub mod metrics_helper;
@@ -114,20 +106,17 @@ pub mod service_locator_helpers;
 pub use metrics_helper::CoordinationComputeTracker;
 pub use service_locator_helpers::create_default_service_locator;
 
-// Health service helpers (uses health module)
 pub use health::helpers as health_service_helpers;
 pub use health::helpers::{create_and_register_health_service, create_default_health_service};
 
-// Object registry helper functions
 pub mod object_registry_helpers;
 
-// WebSocket session registry (tracks active WS connections by node_id)
+// WebSocket session registry, keyed by node id
 pub mod ws_registry;
 pub use ws_registry::WsRegistry;
 
-// WebSocket-first transport clients (WS + gRPC fallback)
+// Transport clients that try WebSocket first and fall back to gRPC
 pub mod ws_transport_client;
-pub use ws_transport_client::{WsPendingAsks, WsActorTransportClient, WsNodeTransportClient};
+pub use ws_transport_client::{WsActorTransportClient, WsNodeTransportClient, WsPendingAsks};
 
-// Re-export for convenience
 pub use plexspaces_proto::node::v1::{NodeConfig, ReleaseSpec};

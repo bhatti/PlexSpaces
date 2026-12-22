@@ -74,7 +74,10 @@ pub(crate) async fn check_actor_liveness(
         let options = DiscoverOptions {
             object_type: Some(ObjectType::ObjectTypeActor),
             node_id: Some(local_node_id.to_string()),
-            health_statuses: vec![HealthStatus::HealthStatusHealthy, HealthStatus::HealthStatusDegraded],
+            health_statuses: vec![
+                HealthStatus::HealthStatusHealthy,
+                HealthStatus::HealthStatusDegraded,
+            ],
             cursor: Some(cursor),
             limit: MAX_PAGE_SIZE,
             ..Default::default()
@@ -90,8 +93,14 @@ pub(crate) async fn check_actor_liveness(
             return;
         };
         let (next, read) = (DiscoverCursor::after(last), page.len());
-        let dead =
-            check_page(local_node_id, actor_registry, object_registry, unowned_scopes, page).await;
+        let dead = check_page(
+            local_node_id,
+            actor_registry,
+            object_registry,
+            unowned_scopes,
+            page,
+        )
+        .await;
         record_failures(object_registry, dead).await;
         if read < MAX_PAGE_SIZE {
             return;
@@ -117,7 +126,8 @@ async fn check_page(
     let mut first_unowned = None;
     for registration in page {
         if registration.node_id != local_node_id {
-            let scope = unowned_scopes.admit_and_get(&registration.tenant_id, &registration.namespace);
+            let scope =
+                unowned_scopes.admit_and_get(&registration.tenant_id, &registration.namespace);
             metrics::counter!("plexspaces_actor_liveness_unowned_total",
                 "tenant_id" => scope.tenant_id.clone(),
                 "namespace" => scope.namespace.clone()
@@ -168,7 +178,10 @@ async fn check_local_actors(
 }
 
 /// Records the heartbeat failure of every dead actor, with bounded concurrency.
-pub(crate) async fn record_failures(object_registry: &Arc<dyn ObjectRegistry>, dead: Vec<DeadActor>) {
+pub(crate) async fn record_failures(
+    object_registry: &Arc<dyn ObjectRegistry>,
+    dead: Vec<DeadActor>,
+) {
     stream::iter(dead)
         .for_each_concurrent(CHECK_CONCURRENCY, |(ctx, object_id)| async move {
             record_liveness(object_registry, &ctx, &object_id, false).await;
@@ -270,16 +283,32 @@ mod tests {
 
     async fn new_object_registry() -> Arc<dyn ObjectRegistry> {
         let repository = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         Arc::new(ObjectRegistryImpl::new(repository))
     }
 
     /// Registers a HEALTHY actor entry that dies after one missed heartbeat.
-    async fn register_actor(registry: &Arc<dyn ObjectRegistry>, tenant: &str, object_id: &str, node_id: &str) {
-        register_actor_with(registry, tenant, object_id, node_id, HealthStatus::HealthStatusHealthy, 1).await;
+    async fn register_actor(
+        registry: &Arc<dyn ObjectRegistry>,
+        tenant: &str,
+        object_id: &str,
+        node_id: &str,
+    ) {
+        register_actor_with(
+            registry,
+            tenant,
+            object_id,
+            node_id,
+            HealthStatus::HealthStatusHealthy,
+            1,
+        )
+        .await;
     }
 
     async fn register_actor_with(
@@ -339,7 +368,11 @@ mod tests {
             HealthStatus::HealthStatusHealthy as i32,
             "only the owning node records heartbeat failures"
         );
-        assert_eq!(failures_of(&registry, id).await, 0, "no miss, not even a refresh");
+        assert_eq!(
+            failures_of(&registry, id).await,
+            0,
+            "no miss, not even a refresh"
+        );
     }
 
     #[tokio::test]
@@ -353,10 +386,21 @@ mod tests {
             } else {
                 (format!("a{n}//worker::ns@other"), "other", &mut foreign)
             };
-            register_actor_with(&registry, "tenant-a", &id, node, HealthStatus::HealthStatusHealthy, 5).await;
+            register_actor_with(
+                &registry,
+                "tenant-a",
+                &id,
+                node,
+                HealthStatus::HealthStatusHealthy,
+                5,
+            )
+            .await;
             bucket.push(id);
         }
-        assert!(owned.len() > MAX_PAGE_SIZE, "the owned entries span more than one page");
+        assert!(
+            owned.len() > MAX_PAGE_SIZE,
+            "the owned entries span more than one page"
+        );
 
         sweep(&local_actor_registry().await, &registry).await;
 
@@ -367,7 +411,10 @@ mod tests {
         }
         for id in &foreign {
             assert_eq!(failures_of(&registry, id).await, 0, "{id}");
-            assert_eq!(health_of(&registry, "tenant-a", id).await, HealthStatus::HealthStatusHealthy as i32);
+            assert_eq!(
+                health_of(&registry, "tenant-a", id).await,
+                HealthStatus::HealthStatusHealthy as i32
+            );
         }
     }
 
@@ -375,7 +422,15 @@ mod tests {
     async fn a_dead_owners_actors_are_handled_by_the_node_death_cascade_not_the_sweep() {
         let id = "a//worker::ns@dead-node";
         let registry = new_object_registry().await;
-        register_actor_with(&registry, "tenant-a", id, "dead-node", HealthStatus::HealthStatusHealthy, 5).await;
+        register_actor_with(
+            &registry,
+            "tenant-a",
+            id,
+            "dead-node",
+            HealthStatus::HealthStatusHealthy,
+            5,
+        )
+        .await;
 
         sweep(&local_actor_registry().await, &registry).await;
         assert_eq!(
@@ -386,8 +441,17 @@ mod tests {
 
         // The cascade a surviving node runs when the owner's node registration goes stale.
         let system = RequestContext::system_admin();
-        assert_eq!(registry.mark_objects_dead_by_node(&system, "dead-node").await.unwrap(), 1);
-        assert_eq!(health_of(&registry, "tenant-a", id).await, HealthStatus::HealthStatusDead as i32);
+        assert_eq!(
+            registry
+                .mark_objects_dead_by_node(&system, "dead-node")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            health_of(&registry, "tenant-a", id).await,
+            HealthStatus::HealthStatusDead as i32
+        );
     }
 
     #[tokio::test]
@@ -402,9 +466,19 @@ mod tests {
             ..Default::default()
         }];
 
-        let dead = check_page("local", &local_actor_registry().await, &registry, &new_scopes(), page).await;
+        let dead = check_page(
+            "local",
+            &local_actor_registry().await,
+            &registry,
+            &new_scopes(),
+            page,
+        )
+        .await;
 
-        assert!(dead.is_empty(), "never judge an entry whose owner is another node");
+        assert!(
+            dead.is_empty(),
+            "never judge an entry whose owner is another node"
+        );
     }
 
     #[tokio::test]
@@ -422,7 +496,14 @@ mod tests {
             })
             .collect();
 
-        check_page("local", &local_actor_registry().await, &registry, &scopes, page).await;
+        check_page(
+            "local",
+            &local_actor_registry().await,
+            &registry,
+            &scopes,
+            page,
+        )
+        .await;
 
         assert_eq!(scopes.admitted(), plexspaces_actor::MAX_SCOPES_PER_TENANT);
     }
@@ -460,7 +541,8 @@ mod tests {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
 
         sweep(&actors, &registry).await;
 
@@ -488,7 +570,9 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_marks_dead_every_local_actor_across_pages() {
         let registry = new_object_registry().await;
-        let ids: Vec<String> = (0..MAX_PAGE_SIZE + 5).map(|n| format!("a{n}//worker::ns@local")).collect();
+        let ids: Vec<String> = (0..MAX_PAGE_SIZE + 5)
+            .map(|n| format!("a{n}//worker::ns@local"))
+            .collect();
         for id in &ids {
             register_actor(&registry, "tenant-a", id, "local").await;
         }
@@ -520,8 +604,14 @@ mod tests {
         let registry = new_object_registry().await;
         let skipped = [
             ("dead//worker::ns@local", HealthStatus::HealthStatusDead),
-            ("stopping//worker::ns@local", HealthStatus::HealthStatusStopping),
-            ("starting//worker::ns@local", HealthStatus::HealthStatusStarting),
+            (
+                "stopping//worker::ns@local",
+                HealthStatus::HealthStatusStopping,
+            ),
+            (
+                "starting//worker::ns@local",
+                HealthStatus::HealthStatusStarting,
+            ),
         ];
         for (id, health) in &skipped {
             register_actor_with(&registry, "tenant-a", id, "local", health.clone(), 5).await;
@@ -530,7 +620,11 @@ mod tests {
         sweep(&local_actor_registry().await, &registry).await;
 
         for (id, health) in &skipped {
-            assert_eq!(health_of(&registry, "tenant-a", id).await, health.clone() as i32, "{id}");
+            assert_eq!(
+                health_of(&registry, "tenant-a", id).await,
+                health.clone() as i32,
+                "{id}"
+            );
             assert_eq!(failures_of(&registry, id).await, 0, "{id} was judged");
         }
     }
@@ -539,17 +633,30 @@ mod tests {
     async fn a_degraded_entry_is_swept() {
         let id = "a//worker::ns@local";
         let registry = new_object_registry().await;
-        register_actor_with(&registry, "tenant-a", id, "local", HealthStatus::HealthStatusDegraded, 1).await;
+        register_actor_with(
+            &registry,
+            "tenant-a",
+            id,
+            "local",
+            HealthStatus::HealthStatusDegraded,
+            1,
+        )
+        .await;
 
         sweep(&local_actor_registry().await, &registry).await;
 
-        assert_eq!(health_of(&registry, "tenant-a", id).await, HealthStatus::HealthStatusDead as i32);
+        assert_eq!(
+            health_of(&registry, "tenant-a", id).await,
+            HealthStatus::HealthStatusDead as i32
+        );
     }
 
     #[tokio::test]
     async fn healthy_and_degraded_entries_across_pages_each_count_one_miss() {
         let registry = new_object_registry().await;
-        let ids: Vec<String> = (0..MAX_PAGE_SIZE + 5).map(|n| format!("a{n}//worker::ns@local")).collect();
+        let ids: Vec<String> = (0..MAX_PAGE_SIZE + 5)
+            .map(|n| format!("a{n}//worker::ns@local"))
+            .collect();
         for (n, id) in ids.iter().enumerate() {
             let health = if n % 2 == 0 {
                 HealthStatus::HealthStatusHealthy
@@ -571,12 +678,23 @@ mod tests {
     async fn one_sweep_counts_one_miss_once() {
         let id = "a//worker::ns@local";
         let registry = new_object_registry().await;
-        register_actor_with(&registry, "tenant-a", id, "local", HealthStatus::HealthStatusHealthy, 3).await;
+        register_actor_with(
+            &registry,
+            "tenant-a",
+            id,
+            "local",
+            HealthStatus::HealthStatusHealthy,
+            3,
+        )
+        .await;
 
         sweep(&local_actor_registry().await, &registry).await;
 
         // HEALTHY becomes DEGRADED in the sweep; the DEGRADED pass must not see it again.
         assert_eq!(failures_of(&registry, id).await, 1);
-        assert_eq!(health_of(&registry, "tenant-a", id).await, HealthStatus::HealthStatusDegraded as i32);
+        assert_eq!(
+            health_of(&registry, "tenant-a", id).await,
+            HealthStatus::HealthStatusDegraded as i32
+        );
     }
 }

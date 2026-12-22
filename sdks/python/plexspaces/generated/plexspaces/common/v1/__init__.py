@@ -70,10 +70,8 @@ class ConflictResolutionPolicy(betterproto.Enum):
 
 class ActivationStrategy(betterproto.Enum):
     """
-    Activation strategy for virtual actors (single definition used by actor_runtime and node.release).
-
-     Used by VirtualActorConfig (actor_runtime), DefaultVirtualActorConfig (release), and Rust
-     VirtualActorFacet. Define here so it is not duplicated across protos or crates.
+    How a virtual actor is activated. One definition shared by actor_runtime, node.release
+     and the Rust VirtualActorFacet.
     """
 
     UNSPECIFIED = 0
@@ -207,11 +205,8 @@ class IdempotencyConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class Empty(betterproto.Message):
     """
-    Empty message (replacement for plexspaces.common.v1.Empty)
-
-     Used for RPC methods that don't return a meaningful value.
-     We define our own instead of using plexspaces.common.v1.Empty because
-     prost_types doesn't include it.
+    Empty request/response for RPCs with nothing to say (defined here because prost_types
+     has no `Empty`).
     """
 
     pass
@@ -401,7 +396,7 @@ class Facet(betterproto.Message):
 
     type: str = betterproto.string_field(1)
     """
-    Facet type identifier (e.g., "virtual_actor", "otp_genserver", "durable_execution")
+    Facet type name as registered on the node, e.g. "virtual_actor", "durability", "metrics"
     """
 
     config: Dict[str, str] = betterproto.map_field(
@@ -536,28 +531,9 @@ class ResourceSpec(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class RequestContext(betterproto.Message):
     """
-    Request Context (Go-style context.Context)
-
-     ## Purpose
-     Provides request-scoped context similar to Go's context.Context.
-     Carries tenant isolation, tracing, and request metadata through the call chain.
-
-     ## Design Philosophy
-     - **Tenant Isolation**: tenant_id is REQUIRED for all operations
-     - **Tracing**: request_id and correlation_id for distributed tracing
-     - **Extensible**: metadata map for additional context
-     - **Immutable**: Context should be passed by reference, not mutated
-
-     ## Usage Pattern
-     ```rust
-     // Create context from request
-     let ctx = RequestContext::new("tenant-123".to_string())
-         .with_namespace("production".to_string())
-         .with_user_id("user-456".to_string());
-
-     // Pass to repository/service
-     let result = repository.get(&ctx, "resource-id").await?;
-     ```
+    Request-scoped context (like Go's context.Context): tenant isolation, tracing ids and
+     request metadata carried through the call chain. `tenant_id` is required for every
+     tenant-scoped operation.
     """
 
     tenant_id: str = betterproto.string_field(1)

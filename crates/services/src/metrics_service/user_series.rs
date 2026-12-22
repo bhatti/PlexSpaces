@@ -37,7 +37,13 @@ pub(super) struct UserSeries {
 
 impl UserSeries {
     /// Admits the series `key` of metric `name` (a `kind` of `counter` or `gauge`) for `tenant`.
-    pub(super) fn admit(&mut self, tenant: &str, kind: &'static str, name: &str, key: &str) -> Result<(), Status> {
+    pub(super) fn admit(
+        &mut self,
+        tenant: &str,
+        kind: &'static str,
+        name: &str,
+        key: &str,
+    ) -> Result<(), Status> {
         let kind_key = (tenant.to_string(), name.to_string());
         if let Some(existing) = self.kinds.get(&kind_key) {
             if *existing != kind {
@@ -59,7 +65,10 @@ impl UserSeries {
                  and {MAX_USER_METRIC_SERIES} per node are accepted"
             )));
         }
-        self.by_tenant.entry(tenant.to_string()).or_default().insert(key.to_string());
+        self.by_tenant
+            .entry(tenant.to_string())
+            .or_default()
+            .insert(key.to_string());
         self.kinds.insert(kind_key, kind);
         self.total += 1;
         Ok(())
@@ -86,7 +95,8 @@ const RESERVED_LABEL_KEYS: [&str; 3] = ["tenant_id", "namespace", "node_id"];
 fn is_identifier(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// Validates a caller-supplied metric into its exported name, its labels (sorted, so the same
@@ -97,29 +107,43 @@ pub(super) fn user_metric(
     labels: &HashMap<String, String>,
 ) -> Result<(String, Vec<metrics::Label>, String), Status> {
     if name.starts_with("plexspaces_") {
-        return Err(Status::invalid_argument("metric names starting with `plexspaces_` are reserved"));
+        return Err(Status::invalid_argument(
+            "metric names starting with `plexspaces_` are reserved",
+        ));
     }
     if !is_identifier(name) {
-        return Err(Status::invalid_argument("metric.name must be a snake-case identifier of at most 64 characters"));
+        return Err(Status::invalid_argument(
+            "metric.name must be a snake-case identifier of at most 64 characters",
+        ));
     }
     if labels.len() > MAX_USER_METRIC_LABELS {
-        return Err(Status::invalid_argument(format!("at most {MAX_USER_METRIC_LABELS} labels are accepted")));
+        return Err(Status::invalid_argument(format!(
+            "at most {MAX_USER_METRIC_LABELS} labels are accepted"
+        )));
     }
     let mut pairs: Vec<(&String, &String)> = labels.iter().collect();
     pairs.sort();
     for (key, value) in &pairs {
         if !is_identifier(key) || RESERVED_LABEL_KEYS.contains(&key.as_str()) {
-            return Err(Status::invalid_argument(format!("label key `{key}` is not allowed")));
+            return Err(Status::invalid_argument(format!(
+                "label key `{key}` is not allowed"
+            )));
         }
         if value.len() > 64 {
-            return Err(Status::invalid_argument(format!("label `{key}` value is longer than 64 characters")));
+            return Err(Status::invalid_argument(format!(
+                "label `{key}` value is longer than 64 characters"
+            )));
         }
     }
     let exported = format!("{USER_METRIC_PREFIX}{name}");
     let key = format!("{exported}{pairs:?}");
     // The tenant label keeps tenants' series apart: one cannot overwrite another's value.
     let labels = std::iter::once(metrics::Label::new("tenant_id", tenant_id.to_string()))
-        .chain(pairs.into_iter().map(|(k, v)| metrics::Label::new(k.clone(), v.clone())))
+        .chain(
+            pairs
+                .into_iter()
+                .map(|(k, v)| metrics::Label::new(k.clone(), v.clone())),
+        )
         .collect();
     Ok((exported, labels, key))
 }

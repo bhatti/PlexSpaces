@@ -1,227 +1,155 @@
-# Message Routing Design
+# Message Routing
 
-## Overview
+This page explains how `tell` and `ask` reach an actor whether it runs in the same process or on another node, and what happens when delivery fails.
+For actors, `ActorRef` and spawning, read the [actor system guide](actor-system.md) first; this page goes one level deeper into the router.
+Code: `crates/actor/src/actor_registry`, `crates/actor/src/pending_asks.rs`, `crates/node/src` (transport clients), `crates/channel`.
 
-This document describes the message routing design for the PlexSpaces actor system, covering `tell()` and `ask()` patterns for local and remote actors.
+## Contents
 
-## Design Principles
+1. [One router, one rule](#one-router-one-rule)
+2. [tell](#tell)
+3. [ask](#ask)
+4. [Transports: gRPC and WebSocket](#transports-grpc-and-websocket)
+5. [Reliable delivery: tell_reliable and the outbox](#reliable-delivery-tell_reliable-and-the-outbox)
+6. [Channels](#channels)
+7. [Errors](#errors)
+8. [Reference: limits and metrics](#reference-limits-and-metrics)
 
-1. **Location Transparency**: Actors communicate without knowing if the target is local or remote.
-2. **Request-Reply Pattern**: `ask()` provides synchronous request-reply semantics over async messaging.
-3. **Zero-allocation reply routing**: `ask()` uses a ULID-keyed oneshot channel in `PendingAsks`. No actor object, mailbox, or HashMap lock is created per ask.
-4. **ActorRegistry as Routing Authority**: All routing logic is centralized in `ActorRegistry::tell()`/`ask()`/`ask_with_sender()`.
-5. **Dynamic Locality**: Locality is determined dynamically by comparing node_id via `ActorId::is_on_node()`, not by ActorRef variant.
-6. **Tenant ID Propagation**: `tenant_id` flows from API → JWT/header → `RequestContext` → all routing calls.
-7. **Parallel Operations**: `ask_with_sender()` enables fanout: one caller supplies N distinct correlation IDs, each registered independently in `PendingAsks`.
-8. **Scoped Lookup**: Runtime paths use `(tenant_id, namespace, actor_id)` and fail closed on ambiguous flat IDs.
-9. **Link and monitor**: `ActorRegistry::{link, unlink, monitor, demonitor}` are location-transparent: local targets run `validate_link_monitor_operand_scope` then `ActorMonitor` updates; remote targets use `ActorService` gRPC only.
+Related: [concepts](concepts.md), [websocket](websocket.md), [durability](durability.md#durable-mailbox-channel-backed), [metrics](metrics.md), [security](security.md).
 
-## gRPC spawn contract (`SpawnActorRequest`)
+---
 
-- **Single source of truth**: `SpawnActorRequest` carries `spec` (`ActorSpawnSpec` in `proto/plexspaces/v1/actors/actor_runtime.proto`) — identity, role, args, facets, labels, config, `visibility`, etc.
-- **Namespace merge**: If `SpawnActorRequest.namespace` is non-empty, the server merges it into `spec.namespace` for that RPC only (override). Otherwise `spec.namespace` is used. For WASM deployments, namespace aligns with the application id / app namespace from `application-spec.toml`.
-- **Tenant**: When authentication is enabled, the authoritative tenant is taken from JWT claims via `request_context_from_grpc_request` — same rule as all other ActorService RPCs. Use `RequestContext` from the gateway, not ad-hoc string formatting.
-- **Replicas**: `instances_count > 1` on a single `SpawnActor` RPC is rejected; use `SpawnActors` (batch) for N identical instances.
-- **Canonical IDs**: Construct and compare actors with `ActorId::new`, `ActorId::from_canonical`, and `to_string()` — do not concatenate `name//type::ns@node` by hand.
+## One router, one rule
 
-## `ActorVisibility` (tell / ask)
+Every send goes through `ActorRegistry` (`tell`, `ask`, `ask_with_sender`). Callers pass a `RequestContext` (tenant and namespace); lookups are keyed by it, so one tenant can never reach another tenant's actor.
 
-Tenant isolation comes first and does not depend on visibility: a caller in another tenant is refused for every visibility, `PUBLIC` included; only internal contexts and the system scope (an admin context with no tenant, built by node-internal code, never from headers or claims) cross tenants; the admin flag of a tenant-bound caller does not. Spawn-time `ActorVisibility` on `ActorSpawnSpec` then narrows access inside the owner's tenant (`PRIVATE`: the actor's own namespace only; `PUBLIC` and `PROTECTED`: any namespace of the tenant), and constrains who may tell and ask via `ActorRef`. Call sites pass `RequestContext` into `ActorRef::tell` / `ask`; enforcement uses `enforce_visibility_for_actor_ref_messaging`. `ActorRegistry::tell` / `ask` do not duplicate visibility checks; every registry lookup is keyed by the caller's tenant, so another tenant's actor, virtual actor registration or queued message is never reachable, and local delivery goes through registered senders which enforce on send.
+The routing rule is decided at send time, not by the kind of `ActorRef`: a target is **remote** when its `node_id` is not this node and no local sender is registered for it (`ActorRegistry::is_remote`). Otherwise it is delivered locally.
 
-## tell() Pattern
-
-### Local Actor (Same Node)
-
-```
-Caller → ActorRef::tell() → ActorRegistry lookup → Local ActorRef → Actor runtime
-```
-
-1. `ActorRef::tell(ctx, message)` is called.
-2. If local: route through the local actor ref directly.
-3. If remote pointing to local: look up the scoped local actor ref in `ActorRegistry`.
-4. Deliver through the local actor runtime.
-5. Actor processes the message.
-
-### Remote Actor (Different Node)
-
-```
-Caller → ActorRef::tell() → gRPC → Remote Node → ActorRegistry → Local ActorRef → Actor runtime
+```mermaid
+flowchart TD
+    S["tell / ask with ctx"] --> V["Check tenant, namespace, visibility"]
+    V --> Q{"Target on this node?"}
+    Q -->|"yes"| M["Local mailbox"]
+    Q -->|"no"| A["ActorService"]
+    A --> T["Transport client: WebSocket or gRPC"]
+    T --> N["Remote node: same local path"]
 ```
 
-Uses gRPC for network transport; message serialization is handled automatically.
+---
 
-## ask() Pattern
+## tell
 
-### Overview
-
-`ask()` provides request-reply semantics via `PendingAsks` — a DashMap of ULID-keyed oneshot channels. No actor object or mailbox is created per ask.
-
-```
-ask() call:
-  1. Generate ULID correlation_id
-  2. Build temporary-sender ActorId  (ActorId::temporary_sender)
-  3. Set message.sender_id = temp_sender_id, message.correlation_id = correlation_id
-  4. Register oneshot channel: PendingAsks::register(correlation_id, tenant_id, timeout) → Result<Receiver<Message>, RegisterError>
-  5. dispatch_local_message(actor_id, message)
-  6. tokio::time::timeout(timeout, rx.await)
-
-Reply delivery:
-  1. Actor calls ctx.send_reply(correlation_id, reply_to, from, reply_msg)
-  2. reply_to is the temp_sender_id from the original message
-  3. dispatch_local_message(temp_sender_id, reply_msg)
-  4. Guard at top of dispatch_local_message: actor_id.is_temporary_sender() == true
-  5. PendingAsks::resolve(correlation_id, reply_msg) → sends on oneshot channel
-  6. ask() rx.await returns reply
-```
-
-**Tenant isolation**: Correlation IDs are ULIDs (128-bit globally unique). The isolation guarantee is structural — two asks never share a key regardless of tenant. There is no tenant-scoped composite key because `resolve()` is called with the *replying actor's* context, not the *caller's* context.
-
-### Local Actor ask() Flow
-
-```
-Actor A → ActorRegistry::ask(ctx, actor_id, msg, timeout)
-        → PendingAsks::register(corr_id)
-        → dispatch_local_message(actor_id, msg)
-        → Actor B runtime
-              ↓ handle_request()
-              ↓ ctx.send_reply(corr_id, temp_sender_id, ...)
-              ↓ dispatch_local_message(temp_sender_id, reply)
-              ↓ PendingAsks::resolve(corr_id, reply)  ← intercept before mailbox lookup
-              ↓ oneshot channel → ask() returns reply
-```
-
-### Remote Actor ask() Flow
-
-For remote actors, `ask()` delegates directly to gRPC `AskReply` — no `PendingAsks` entry is created. The gRPC transport handles the request-reply inline.
-
-```
-ActorRegistry::ask(ctx, remote_actor_id, msg, timeout)
-  → actor_id.is_on_node(local_node_id) == false
-  → ActorService::send_and_wait(ctx, actor_id, msg, Some(timeout))
-  → gRPC AskReply → Remote Node → Actor B → gRPC reply
-  → returns reply inline
-```
-
-### Fanout (ask_with_sender)
-
-`ask_with_sender()` enables shard-group parallel asks: the caller supplies a pre-generated ULID correlation_id per shard, each registered independently in `PendingAsks`.
+Fire and forget: returns once the message is queued (or sent to the remote node), not when it is handled.
 
 ```rust
-// In crates/services/src/actor_service/partition/parallel.rs shard fanout:
-let futures: Vec<_> = shard_ids.iter().map(|shard_id| {
-    let correlation_id = Ulid::new().to_string();
-    registry.ask_with_sender(&ctx, shard_id, msg.clone(), timeout, correlation_id)
-}).collect();
-let results = join_all(futures).await;
+use plexspaces_sdk::cast_message;
+actor_ref.tell(&ctx, cast_message(json!({ "event": "user_login" }))).await?;
 ```
 
-No shared temporary actor object is created — each shard ask has its own oneshot channel entry.
+`ActorRegistry::tell` refuses control messages (`__EXIT__`, `__DOWN__`, ...): those are reserved for the framework (`tell_framework`).
 
-## PendingAsks Implementation
+---
 
-```
-DashMap<correlation_id: String, PendingAskEntry {
-    tenant_id: String,
-    tx: oneshot::Sender<Message>,
-    expires_at: Instant,
-}>
-```
+## ask
 
-- 16 shards for concurrent writes under high load.
-- A correlation id already in flight is refused (`RegisterError::DuplicateCorrelationId`, surfaced by `ask_with_sender` as `InvalidOperation`, gRPC `INVALID_ARGUMENT`) instead of replacing the first ask.
-- At most 10,000 asks per tenant may be in flight (`RegisterError::TooManyPending`, mapped to `ActorRegistryError::TooManyAsksInFlight`, `RESOURCE_EXHAUSTED` over gRPC); replies, cancels and expiries free the slots.
-- Background GC task sweeps expired entries every 5 seconds.
-- Metrics: `plexspaces_actor_pending_asks_inflight` (gauge), `plexspaces_actor_pending_asks_expired_total` (counter), `plexspaces_actor_ask_errors_total` labeled by `tenant_id`, `namespace` and reason (`dispatch`, `timeout`, `channel_closed`); see [Metrics](metrics.md#message-routing).
-- Configurable default timeout via `PLEXSPACES_ASK_TIMEOUT_MS` env var (default 30s).
+Request and reply. The reply is matched to the caller by a **correlation id** (a ULID), not by a temporary actor.
 
-## Temporary Sender ActorId
-
-The temporary sender is a virtual routing identity — not a live actor. It is an `ActorId` with:
-- `actor_type = "temporary_sender"`
-- `name = "ask_{correlation_id}"`
-- `node_id = local_node_id`
-- `namespace = ctx.namespace()`
-
-`ActorId::is_temporary_sender()` is used by `dispatch_local_message` to intercept replies before any mailbox lookup.
-
-## Tenant ID Propagation
-
-### Flow: API → JWT → RequestContext → routing
-
-1. **API Layer**: Extracts `tenant_id` from JWT claims (auth enabled) or request namespace param.
-2. **RequestContext**: Created with `tenant_id` and `namespace` from the gateway/gRPC metadata.
-3. **ask()**: Passes `ctx` to all routing functions; `temp_sender_id` carries the namespace.
-4. **Routing**: All routing functions require explicit `RequestContext`; no global state.
-
-## ActorRegistry as Routing Authority
-
-All routing logic is centralized in `ActorRegistry` (`crates/actor/src/actor_registry/`):
-
-- **`ActorRegistry::tell(ctx, actor_id, message)`**: Fire-and-forget; local or remote via ActorService gRPC.
-- **`ActorRegistry::ask(ctx, actor_id, message, timeout)`**: Request-reply; uses `PendingAsks` for local, gRPC AskReply for remote.
-- **`ActorRegistry::ask_with_sender(ctx, actor_id, message, timeout, correlation_id)`**: Ask with caller-supplied ULID for fanout; fails with `TooManyAsksInFlight` over the tenant cap and `InvalidOperation` for a correlation id already in flight.
-- **`ActorId::is_on_node(node_id)`**: Determines locality by comparing node_id suffix.
-
-## Error Handling
-
-- **Dispatch error**: `PendingAsks::cancel(corr_id)` called immediately; metrics counter incremented with `reason=dispatch`.
-- **Timeout**: `PendingAsks::cancel(corr_id)` called; metrics counter with `reason=timeout`. Background GC also sweeps expired entries.
-- **Channel closed**: Receiver dropped before reply arrived; metrics counter with `reason=channel_closed`.
-- **Actor Not Found**: `ask()` returns `ActorRegistryError::ActorNotFound` immediately (before waiting).
-
-## Message Flow Diagrams
-
-### Local ask()
-
-```
-┌─────────────┐   ask(ctx, actor_id, msg)   ┌──────────────────┐
-│  Caller     ├───────────────────────────►  │  ActorRegistry   │
-│             │                              │  PendingAsks     │
-│             │◄──────────────────────────── │  register(cid)   │
-│             │   rx = oneshot channel       └────────┬─────────┘
-│             │                                       │ dispatch_local_message
-│             │                              ┌────────▼─────────┐
-│             │                              │    Actor B       │
-│             │                              │  handle_request  │
-│             │                              └────────┬─────────┘
-│             │                                       │ ctx.send_reply
-│             │                              ┌────────▼─────────┐
-│             │                              │  dispatch_local_ │
-│             │                              │  message(temp_   │
-│             │                              │  sender_id, rpl) │
-│             │                              │  is_temp → true  │
-│             │                              │  PendingAsks.    │
-│             │                              │  resolve(cid)    │
-│             │◄──────────────────────────── └──────────────────┘
-│             │   rx.await → reply
-└─────────────┘
+```rust
+use plexspaces_sdk::call_message;
+let reply = actor_ref.ask(&ctx, call_message(json!({ "action": "get_balance" })), Duration::from_secs(5)).await?;
 ```
 
-### Remote ask()
+| Where the target is | What happens |
+|---|---|
+| Local | The registry stores a one-shot channel in `PendingAsks` under the correlation id, sets the message sender to a temporary sender id (`ActorId::temporary_sender`, name `ask_<correlation id>`), and delivers. The reply sent to that address is intercepted before any mailbox lookup and resolves the channel. |
+| Remote | The registry calls `ActorService` `AskReply` through the transport client. The remote node runs the local path above, so the `PendingAsks` entry lives on the node that hosts the target. |
 
+Fan-out: `ask_with_sender` takes a caller-chosen correlation id, so a shard-group call can ask N shards in parallel, each with its own entry (`crates/services/src/actor_service/partition`).
+
+`PendingAsks` facts (`crates/actor/src/pending_asks.rs`):
+- Default timeout 30 s, override with env var `PLEXSPACES_ASK_TIMEOUT_MS`.
+- A correlation id already in flight is refused (`InvalidOperation`).
+- At most 10,000 asks in flight per tenant (`TooManyAsksInFlight`, gRPC `RESOURCE_EXHAUSTED`).
+- A reply resolves an ask only for the same tenant. A background sweep removes expired entries every 5 s.
+
+---
+
+## Transports: gRPC and WebSocket
+
+The registry never opens connections itself. `ActorService` calls an `ActorTransportClient`:
+
+- **gRPC**: `GrpcActorTransportClient` between full nodes. Clients are created only through `GrpcConnectionManager`. The tenant and namespace travel in gRPC metadata.
+- **WebSocket**: `WsActorTransportClient` (`crates/node/src/ws_transport_client.rs`) checks `WsRegistry::is_connected(node_id)` first and uses the live WebSocket session if there is one, otherwise falls back to gRPC. Thin nodes and browsers that cannot accept inbound connections are reached this way. An ask over WebSocket keeps a pending map keyed by `request_id` until the `AskReplyResponse` frame arrives. See [websocket](websocket.md).
+
+---
+
+## Reliable delivery: tell_reliable and the outbox
+
+`tell` can fail: mailbox full, actor not found, node unreachable. `tell_reliable` keeps the message instead of dropping it.
+
+```mermaid
+flowchart LR
+    T["tell_reliable"] --> D{"tell succeeds?"}
+    D -->|"yes"| Y["Ok(true)"]
+    D -->|"no"| O["Store in outbox"]
+    O --> N["Ok(false)"]
+    O --> R["Relay retries with backoff"]
+    R --> T2["tell again"]
 ```
-Node1                              Node2
-┌─────────┐                       ┌──────────────┐
-│ Caller  │  gRPC AskReply        │  Actor B     │
-│         ├──────────────────────►│              │
-│         │                       │ handle_req() │
-│         │                       │ send_reply() │
-│         │◄──────────────────────│ gRPC reply   │
-│ ask()   │                       └──────────────┘
-│ returns │
-└─────────┘
-```
 
-## Observability
+Two flavors on `ActorRegistry`:
 
-All ask() calls include:
-- `tracing::debug!` at dispatch and resolve points (gated).
-- `plexspaces_actor_pending_asks_inflight` gauge: current in-flight asks.
-- `plexspaces_actor_pending_asks_expired_total` counter: GC-swept entries.
-- `plexspaces_actor_ask_errors_total{tenant_id,namespace,reason}` counter: errors by reason (dispatch, timeout, channel_closed).
+| Method | Fallback store | Notes |
+|---|---|---|
+| `tell_reliable(ctx, id, msg, &dyn Channel)` | Any channel you pass | SDK: `plexspaces_sdk::tell_reliable(&ctx, &*locator, &actor_id, msg, &*channel)` |
+| `tell_reliable_via_service(ctx, id, msg, &dyn OutboxService)` | The node outbox, stored durably per target node | Only transient errors fall back; a permanent error is returned at once |
 
-## References
+Both return `Ok(true)` if delivered directly and `Ok(false)` if stored; `Err` only if both paths fail. Delivery is **at least once**, so receivers must tolerate duplicates.
 
-- [Akka Ask Pattern](https://doc.akka.io/docs/akka/current/typed/interaction-patterns.html#request-response)
-- [Erlang gen_server:call](https://www.erlang.org/doc/man/gen_server.html#call-2)
-- [Orleans Request-Response](https://dotnet.github.io/orleans/docs/grains/communication/index.html)
+The node outbox (`crates/node/src/node/outbox.rs`, enabled by `runtime.outbox` in the release config) relays through the normal `tell`, so relayed messages get the same routing and tenant checks. The relay pieces live in `crates/channel/src/outbox` (feature `outbox`): `OutboxRelay`, `PartitionedOutboxRelay` (hash-routed partitions), and an AIMD `ConcurrencyLimiter` that slows sending when targets push back.
+
+---
+
+## Channels
+
+A **channel** (`crates/channel`, proto `channel/channel.proto`) is a named queue or topic outside any one actor: work queues, pub/sub, streaming, and the storage behind durable mailboxes and the outbox.
+
+| Provider (`ChannelProvider`) | Use |
+|---|---|
+| In-memory | Same-node, fastest, not durable |
+| SQLite, PostgreSQL | Durable, single node or shared database |
+| Redis, Kafka, NATS, SQS | Distributed queues and streams |
+| UDP | Best-effort multicast, no ack |
+| Process group | Fan-out to a named actor group |
+
+Core calls: `send`, `receive`, `subscribe`, `publish`, `ack`, `nack`. Queue channels **claim** a message for a visibility timeout (default 30 s); `ack` deletes it, `nack` requeues or dead-letters it, and an unsettled claim becomes visible again. Settings: `ChannelConfig` (delivery guarantee, ordering FIFO or total, capacity). Full contract per provider: [channel README](../crates/channel/README.md#queue-contract).
+
+`ChannelService` (gRPC) is defined in the proto but not mounted on the node today ([services](services.md#service-catalog)); use the Rust `Channel` trait or the polyglot host functions.
+
+---
+
+## Errors
+
+| Situation | Result |
+|---|---|
+| Target not found | `ActorNotFound`, returned before waiting |
+| Target in another tenant, or namespace not allowed | Refused (`NamespaceNotAllowed`) |
+| Remote hop failed | Error naming the target node |
+| ask timed out | Timeout error; the entry is cancelled |
+| Dispatch failed | Entry cancelled, counted with `reason=dispatch` |
+
+---
+
+## Reference: limits and metrics
+
+| Name | Meaning |
+|---|---|
+| `plexspaces_actor_registry_tell_total{outcome}` | tells by result |
+| `plexspaces_actor_ref_ask_total{outcome}` | asks by result |
+| `plexspaces_actor_tell_reliable_total{outcome}` | `Direct`, `Outbox`, `Failed` |
+| `plexspaces_actor_ask_errors_total{reason}` | `dispatch`, `timeout`, `channel_closed` |
+| `plexspaces_actor_pending_asks_inflight` | gauge of open asks |
+| `plexspaces_actor_pending_asks_expired_total` | asks removed by the sweep |
+| `plexspaces_actor_messages_routed_total`, `plexspaces_actor_message_routing_duration_seconds` | routed messages and latency |
+
+All are listed in [metrics](metrics.md).

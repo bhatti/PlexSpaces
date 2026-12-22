@@ -29,5 +29,5 @@ mod readiness;
 mod registration;
 mod shutdown;
 mod spawn_and_remote;
-mod tasks;
 mod support;
+mod tasks;

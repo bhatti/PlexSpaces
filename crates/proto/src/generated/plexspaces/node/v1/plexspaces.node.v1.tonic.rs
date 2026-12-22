@@ -585,19 +585,8 @@ pub mod node_service_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
-    /** NodeService provides node management operations
-
- ## Purpose
- Centralized service for:
- - Node registration and discovery
- - Health and metrics reporting
- - Capacity calculation
- - Application listing on nodes
-
- ## Design
- - Replaces direct Node methods with gRPC service
- - Uses ServiceLocator for accessing required services
- - Supports pagination and streaming for scalability
+    /** NodeService: node registration, health and metrics reporting, capacity, and the node-to-node
+ SWIM and connect/disconnect calls.
 */
     #[derive(Debug, Clone)]
     pub struct NodeServiceClient<T> {
@@ -1154,19 +1143,8 @@ pub mod node_service_server {
             tonic::Status,
         >;
     }
-    /** NodeService provides node management operations
-
- ## Purpose
- Centralized service for:
- - Node registration and discovery
- - Health and metrics reporting
- - Capacity calculation
- - Application listing on nodes
-
- ## Design
- - Replaces direct Node methods with gRPC service
- - Uses ServiceLocator for accessing required services
- - Supports pagination and streaming for scalability
+    /** NodeService: node registration, health and metrics reporting, capacity, and the node-to-node
+ SWIM and connect/disconnect calls.
 */
     #[derive(Debug)]
     pub struct NodeServiceServer<T> {

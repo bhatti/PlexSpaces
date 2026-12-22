@@ -26,16 +26,9 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default timeout for FSM operations (30 seconds).
 pub const DEFAULT_FSM_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default timeout for workflow operations (30 seconds).
-///
-/// Following Temporal's approach where:
-/// - **Workflow lifetime**: Can be days/months/years (no timeout on the handle itself)
-/// - **Operation timeout**: Per-call timeout with sensible defaults
+/// Default timeout for workflow queries and signals that wait (30 seconds). The workflow itself
+/// can live much longer; only each call is time-limited.
 pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Extended timeout for long-running workflow executions (5 minutes).
-///
-/// Reasonable default for workflow runs that may involve multiple steps,
-/// external service calls, or human-in-the-loop approvals.
-/// For workflows that may take hours/days, use `run_with_timeout()`.
+/// Default timeout for `WorkflowRef::run` (5 minutes). Use `run_with_timeout` for longer runs.
 pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(300);

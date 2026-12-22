@@ -2,6 +2,8 @@
 
 Synthetic retrieval-augmented generation benchmark using the Go SDK with a multinode leader/worker shard-group layout.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Purpose
 
 Show ingest, chunking, embedding, and retrieval across multiple workers with:
@@ -71,3 +73,7 @@ The actor service logs a warning with `list_cluster_filter`, `node_config_cluste
 - This is a synthetic RAG benchmark, not a real embedding/vector database integration.
 - The leader models ingest/chunking/query orchestration while workers simulate chunk embedding and retrieval scoring.
 - Workers write node-local `ApplicationMetrics`, and the leader combines per-node application metrics deltas into the final report.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

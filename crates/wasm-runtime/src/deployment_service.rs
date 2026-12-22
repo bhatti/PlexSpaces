@@ -18,40 +18,29 @@
 
 //! WASM Deployment Service
 //!
-//! ## Purpose
 //! Implements the WasmRuntimeService gRPC interface for dynamic deployment
 //! of WASM modules to cluster nodes.
 //!
-//! ## Architecture
 //! - **Deploy Module**: Upload WASM bytes to node, compile, cache
 //!
 //! Actors are created by the application deployment path, not by this service.
-//!
-//! ## Usage
-//! ```rust,no_run
-//! use plexspaces_wasm_runtime::deployment_service::WasmDeploymentService;
-//! use plexspaces_wasm_runtime::WasmRuntime;
-//! use std::sync::Arc;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let runtime = Arc::new(WasmRuntime::new().await?);
-//! let service = WasmDeploymentService::new(runtime);
-//!
-//! // Service is ready for gRPC requests
-//! # Ok(())
-//! # }
-//! ```
 
 use crate::error::{WasmError, WasmResult};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
+/// Application identity attached to the deploy log line so a module upload can be traced to its app.
 pub struct ApplicationDeployLogContext {
+    /// Tenant that owns the application.
     pub tenant_id: String,
+    /// Namespace the application is deployed into.
     pub namespace: String,
+    /// Application version being deployed.
     pub version: String,
+    /// Whether the deploy carries a WASM module.
     pub has_wasm_module: bool,
+    /// Whether the deploy carries an `app-config.toml`.
     pub has_config: bool,
 }
 
@@ -68,55 +57,15 @@ pub struct WasmDeploymentService {
 
 impl WasmDeploymentService {
     /// Create new deployment service
-    ///
-    /// ## Arguments
-    /// * `runtime` - WASM runtime instance (trait object)
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_wasm_runtime::*;
-    /// # use std::sync::Arc;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let runtime = Arc::new(WasmRuntime::new().await?);
-    /// let service = deployment_service::WasmDeploymentService::new(runtime);
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn new(runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait>) -> Self {
         Self { runtime }
     }
 
     /// Deploy WASM module to this node
     ///
-    /// ## Arguments
-    /// * `name` - Module name (e.g., "counter-actor")
-    /// * `version` - Module version (semantic versioning: "1.2.3")
-    /// * `module_bytes` - Compiled WASM bytes (Component Model format)
-    ///
-    /// ## Returns
-    /// Module hash (SHA-256) on success
-    ///
     /// ## Errors
     /// - `WasmError::CompilationFailed`: Invalid WASM bytecode
     /// - `WasmError::HashMismatch`: Integrity check failed
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_wasm_runtime::*;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let service = deployment_service::WasmDeploymentService::new(
-    /// #     std::sync::Arc::new(WasmRuntime::new().await?)
-    /// # );
-    /// let wasm_bytes = std::fs::read("actor.wasm")?;
-    /// let hash = service.deploy_module(
-    ///     "my-actor",
-    ///     "1.0.0",
-    ///     &wasm_bytes
-    /// ).await?;
-    /// println!("Deployed module with hash: {}", hash);
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn deploy_module(
         &self,
         name: &str,
@@ -127,6 +76,7 @@ impl WasmDeploymentService {
             .await
     }
 
+    /// Deploys a module as part of an application deploy; same as `deploy_module` plus tenant, namespace and config presence in the log.
     pub async fn deploy_module_for_application(
         &self,
         name: &str,
@@ -216,24 +166,6 @@ impl WasmDeploymentService {
     }
 
     /// List deployed modules on this node
-    ///
-    /// ## Returns
-    /// List of (module_name, module_version, module_hash) tuples
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_wasm_runtime::*;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let service = deployment_service::WasmDeploymentService::new(
-    /// #     std::sync::Arc::new(WasmRuntime::new().await?)
-    /// # );
-    /// let modules = service.list_modules().await?;
-    /// for (name, version, hash) in modules {
-    ///     println!("{}@{}: {}", name, version, hash);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn list_modules(&self) -> WasmResult<Vec<(String, String, String)>> {
         // Get all cached modules
         let modules = self.runtime.list_modules().await;
@@ -241,27 +173,6 @@ impl WasmDeploymentService {
     }
 
     /// Remove module from cache
-    ///
-    /// ## Arguments
-    /// * `module_hash` - Module hash to remove
-    ///
-    /// ## Returns
-    /// true if module was removed, false if not found
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_wasm_runtime::*;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let service = deployment_service::WasmDeploymentService::new(
-    /// #     std::sync::Arc::new(WasmRuntime::new().await?)
-    /// # );
-    /// let removed = service.remove_module("a1b2c3...").await?;
-    /// if removed {
-    ///     println!("Module removed from cache");
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn remove_module(&self, module_hash: &str) -> WasmResult<bool> {
         let removed = self.runtime.evict_module(module_hash).await;
         if removed {
@@ -271,19 +182,6 @@ impl WasmDeploymentService {
     }
 
     /// Compute SHA-256 hash of module bytes
-    ///
-    /// ## Arguments
-    /// * `bytes` - Module bytes to hash
-    ///
-    /// ## Returns
-    /// Hex-encoded SHA-256 hash (64 characters)
-    ///
-    /// ## Examples
-    /// ```
-    /// # use plexspaces_wasm_runtime::deployment_service::WasmDeploymentService;
-    /// let hash = WasmDeploymentService::compute_hash(b"hello");
-    /// assert_eq!(hash.len(), 64); // SHA-256 = 32 bytes = 64 hex chars
-    /// ```
     pub fn compute_hash(bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(bytes);

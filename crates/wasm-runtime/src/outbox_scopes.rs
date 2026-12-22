@@ -82,9 +82,7 @@ impl ScopeOutbox {
         )?;
         let tenant_id = ctx.tenant_id().to_string();
         let namespace = ctx.namespace().to_string();
-        let counter = |name: &'static str| {
-            metrics::counter!(name, "tenant_id" => tenant_id.clone(), "namespace" => namespace.clone())
-        };
+        let counter = |name: &'static str| metrics::counter!(name, "tenant_id" => tenant_id.clone(), "namespace" => namespace.clone());
         Ok(Self {
             limiter,
             dispatched: AtomicU64::new(0),
@@ -112,7 +110,8 @@ impl ScopeOutbox {
         self.dispatched.fetch_add(total, Ordering::Relaxed);
         self.accepted.fetch_add(accepted, Ordering::Relaxed);
         self.queued.fetch_add(queued, Ordering::Relaxed);
-        self.rejected.fetch_add(total - accepted - queued, Ordering::Relaxed);
+        self.rejected
+            .fetch_add(total - accepted - queued, Ordering::Relaxed);
         self.metrics.dispatch_success.increment(accepted);
     }
 
@@ -158,7 +157,9 @@ impl Scopes {
             .by_tenant
             .iter()
             .flat_map(|(tenant, namespaces)| {
-                namespaces.iter().map(move |(namespace, slot)| (tenant, namespace, slot))
+                namespaces
+                    .iter()
+                    .map(move |(namespace, slot)| (tenant, namespace, slot))
             })
             .filter(|(_, _, slot)| Arc::strong_count(&slot.outbox) == 1)
             .min_by_key(|(_, _, slot)| slot.last_used)
@@ -212,7 +213,10 @@ impl OutboxScopes {
                 "outbox scope: tenant_id must not be empty".to_string(),
             ));
         }
-        let mut scopes = self.scopes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut scopes = self
+            .scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         scopes.clock += 1;
         let now = scopes.clock;
         if let Some(slot) = scopes
@@ -250,7 +254,10 @@ impl OutboxScopes {
 
     /// Number of scopes currently tracked.
     pub fn len(&self) -> usize {
-        self.scopes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len
+        self.scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len
     }
 
     /// Whether no scope is tracked.
@@ -278,12 +285,21 @@ mod tests {
 
         let permit = a.limiter.try_acquire().unwrap();
         a.limiter.on_rejection(permit);
-        assert_eq!(b.limiter.current_limit(), INITIAL_LIMIT / 2, "peer sees the halved limit");
+        assert_eq!(
+            b.limiter.current_limit(),
+            INITIAL_LIMIT / 2,
+            "peer sees the halved limit"
+        );
 
         a.record_outcome(5, 3, 0);
         assert_eq!(
             b.stats(),
-            ScopeOutboxStats { dispatched: 5, accepted: 3, queued: 0, rejected: 2 }
+            ScopeOutboxStats {
+                dispatched: 5,
+                accepted: 3,
+                queued: 0,
+                rejected: 2
+            }
         );
     }
 
@@ -327,7 +343,14 @@ mod tests {
         old.record_outcome(1, 1, 0);
         assert_eq!(old.stats().dispatched, 1, "kept scope retains its state");
         // "recent" was evicted, so re-creating it started from zero and evicted another scope.
-        assert_eq!(scopes.outbox_for(&ctx("t", "recent")).unwrap().stats().dispatched, 0);
+        assert_eq!(
+            scopes
+                .outbox_for(&ctx("t", "recent"))
+                .unwrap()
+                .stats()
+                .dispatched,
+            0
+        );
     }
 
     #[test]
@@ -341,7 +364,14 @@ mod tests {
             Err(ChannelError::InvalidConfiguration(m)) if m == EMPTY_TENANT
         ));
         assert_eq!(scopes.len(), 1);
-        assert_eq!(scopes.outbox_for(&ctx("t", "a")).unwrap().stats().dispatched, 1);
+        assert_eq!(
+            scopes
+                .outbox_for(&ctx("t", "a"))
+                .unwrap()
+                .stats()
+                .dispatched,
+            1
+        );
     }
 
     #[test]

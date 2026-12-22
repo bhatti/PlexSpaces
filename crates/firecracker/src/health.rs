@@ -18,7 +18,6 @@
 
 //! # VM Health Monitoring
 //!
-//! ## Purpose
 //! Reports changes in the health of one Firecracker VM by polling it.
 //!
 //! ## Health Criteria
@@ -31,7 +30,7 @@
 //! Nothing acts on these events yet, and there is deliberately no restart logic here. When
 //! the VM product is built (one VM per application), the monitor is to emit VM-exit events
 //! into the application supervisor, which owns the restart policy for all application
-//! children; a second, VM-only supervisor was removed as a duplicate of it.
+//! children.
 
 use crate::api_client::FirecrackerApiClient;
 use crate::error::{FirecrackerError, FirecrackerResult};
@@ -72,7 +71,6 @@ pub type HealthEventCallback = Arc<
 
 /// VM Health Monitor
 ///
-/// ## Purpose
 /// Monitors health of a single Firecracker VM using periodic checks.
 ///
 /// ## Design
@@ -94,13 +92,6 @@ pub struct VmHealthMonitor {
 
 impl VmHealthMonitor {
     /// Create new health monitor for a VM
-    ///
-    /// ## Arguments
-    /// * `vm` - VM to monitor (wrapped in Arc for shared ownership)
-    /// * `check_interval` - How often to check health
-    ///
-    /// ## Returns
-    /// New health monitor (not started yet)
     pub fn new(vm: Arc<RwLock<FirecrackerVm>>, check_interval: Duration) -> Self {
         Self {
             vm,
@@ -124,9 +115,6 @@ impl VmHealthMonitor {
 
     /// Check VM health (synchronous check)
     ///
-    /// ## Returns
-    /// HealthStatus indicating if VM is healthy
-    ///
     /// ## Health Criteria
     /// 1. VM state must be Running or Paused
     /// 2. API must be responsive (get_instance_info() succeeds)
@@ -136,9 +124,6 @@ impl VmHealthMonitor {
     }
 
     /// Start background health monitoring
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Design Notes
     /// Spawns a background task that periodically checks health.
@@ -223,7 +208,10 @@ async fn check_vm_health(vm: &RwLock<FirecrackerVm>) -> HealthStatus {
         return HealthStatus::Unhealthy("No socket path configured".to_string());
     }
 
-    match FirecrackerApiClient::new(&socket_path).get_instance_info().await {
+    match FirecrackerApiClient::new(&socket_path)
+        .get_instance_info()
+        .await
+    {
         Ok(info) => match info.state.as_str() {
             "Running" | "Paused" => HealthStatus::Healthy,
             _ => HealthStatus::Unhealthy(format!("API reports state: {}", info.state)),

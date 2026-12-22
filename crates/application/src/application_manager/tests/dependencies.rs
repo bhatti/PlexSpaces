@@ -65,7 +65,10 @@ impl Behaviour {
 }
 
 fn gate() -> Gate {
-    Gate { entered: Arc::new(Notify::new()), release: Arc::new(Notify::new()) }
+    Gate {
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    }
 }
 
 /// Records `start:<name>` and `stop:<name>` in the order the manager calls it.
@@ -100,24 +103,38 @@ impl Application for RecordingApp {
     }
 
     async fn start(&mut self, _node: Arc<dyn ApplicationNode>) -> Result<(), ApplicationError> {
-        self.events.lock().unwrap().push(format!("start:{}", self.name));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", self.name));
         self.start
-            .run(ApplicationError::StartupFailed(format!("{} refused to start", self.name)))
+            .run(ApplicationError::StartupFailed(format!(
+                "{} refused to start",
+                self.name
+            )))
             .await
     }
 
     async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
-        self.events.lock().unwrap().push(format!("stop:{}", self.name));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("stop:{}", self.name));
         self.stop
-            .run(ApplicationError::ShutdownFailed(format!("{} refused to stop", self.name)))
+            .run(ApplicationError::ShutdownFailed(format!(
+                "{} refused to stop",
+                self.name
+            )))
             .await
     }
 
     async fn health_check(&self) -> plexspaces_proto::v1::application::HealthStatus {
-        let _ = self.health.run(ApplicationError::Other("unhealthy".to_string())).await;
+        let _ = self
+            .health
+            .run(ApplicationError::Other("unhealthy".to_string()))
+            .await;
         plexspaces_proto::v1::application::HealthStatus::HealthStatusHealthy
     }
-
 }
 
 fn app(name: &str, dependencies: &[&str], events: &Events) -> RecordingApp {
@@ -139,7 +156,10 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    Fixture { manager: manager_with_node().await, events: Events::default() }
+    Fixture {
+        manager: manager_with_node().await,
+        events: Events::default(),
+    }
 }
 
 impl Fixture {
@@ -253,7 +273,10 @@ async fn start_many_orders_the_targets_by_their_dependencies() {
     f.add("web", &["db"]).await;
     f.add("db", &[]).await;
 
-    f.manager.start_many(&[target("web"), target("db")]).await.unwrap();
+    f.manager
+        .start_many(&[target("web"), target("db")])
+        .await
+        .unwrap();
 
     assert_eq!(f.events(), ["start:db", "start:web"]);
 }
@@ -300,7 +323,10 @@ async fn an_application_that_depends_on_itself_is_a_cycle() {
 
     let error = f.manager.start(&ctx(), "a").await.unwrap_err();
 
-    assert!(matches!(&error, ApplicationError::DependencyCycle(path) if path == &["a", "a"]), "{error:?}");
+    assert!(
+        matches!(&error, ApplicationError::DependencyCycle(path) if path == &["a", "a"]),
+        "{error:?}"
+    );
 }
 
 /// Validation is per dependency group: a broken group is reported and not started, the healthy
@@ -324,17 +350,23 @@ async fn an_invalid_group_does_not_keep_a_healthy_group_from_starting() {
     assert_eq!(f.state("sibling").await, CREATED);
     assert!(!report.is_success());
     assert_eq!(report.groups.len(), 2);
-    let invalid = report.groups[0].invalid.as_ref().expect("the broken group is invalid");
+    let invalid = report.groups[0]
+        .invalid
+        .as_ref()
+        .expect("the broken group is invalid");
     assert!(
         matches!(invalid, ApplicationError::MissingDependency { application, dependency }
             if application == "broken" && dependency == "ghost"),
         "{invalid:?}"
     );
-    assert!(report.groups[0]
-        .apps
-        .iter()
-        .all(|app| matches!(app.outcome, StartOutcome::NotAttempted(NotAttempted::InvalidGroup))));
-    assert!(matches!(report.groups[1].apps[0].outcome, StartOutcome::Started));
+    assert!(report.groups[0].apps.iter().all(|app| matches!(
+        app.outcome,
+        StartOutcome::NotAttempted(NotAttempted::InvalidGroup)
+    )));
+    assert!(matches!(
+        report.groups[1].apps[0].outcome,
+        StartOutcome::Started
+    ));
 }
 
 #[tokio::test]
@@ -344,10 +376,17 @@ async fn a_dependency_cycle_in_one_group_is_reported_with_its_path_and_other_gro
     f.add("b", &["a"]).await;
     f.add("ok", &[]).await;
 
-    let report = f.manager.start_many(&[target("a"), target("ok")]).await.unwrap();
+    let report = f
+        .manager
+        .start_many(&[target("a"), target("ok")])
+        .await
+        .unwrap();
 
     let invalid = report.groups[0].invalid.as_ref().unwrap();
-    assert!(matches!(invalid, ApplicationError::DependencyCycle(path) if path == &["a", "b", "a"]), "{invalid:?}");
+    assert!(
+        matches!(invalid, ApplicationError::DependencyCycle(path) if path == &["a", "b", "a"]),
+        "{invalid:?}"
+    );
     assert_eq!(f.state("ok").await, RUNNING);
     assert_eq!(f.state("a").await, CREATED);
 }
@@ -359,8 +398,15 @@ async fn an_unknown_target_is_not_found() {
     let report = f.manager.start_many(&[target("ghost")]).await.unwrap();
 
     let invalid = report.groups[0].invalid.as_ref().unwrap();
-    assert!(matches!(invalid, ApplicationError::NotFound(name) if name == "ghost"), "{invalid:?}");
-    assert_eq!(report.groups[0].apps.len(), 1, "the requested target is listed");
+    assert!(
+        matches!(invalid, ApplicationError::NotFound(name) if name == "ghost"),
+        "{invalid:?}"
+    );
+    assert_eq!(
+        report.groups[0].apps.len(),
+        1,
+        "the requested target is listed"
+    );
 }
 
 /// A group that fails rolls back only itself: the group that started before it stays up, the
@@ -383,7 +429,11 @@ async fn a_failure_rolls_back_only_its_own_dependency_group() {
 
     assert_eq!(f.state("first").await, RUNNING);
     assert_eq!(f.state("last").await, RUNNING);
-    assert_eq!(f.state("db").await, STOPPED, "db was started for api's group and rolled back with it");
+    assert_eq!(
+        f.state("db").await,
+        STOPPED,
+        "db was started for api's group and rolled back with it"
+    );
     assert_eq!(f.state("api").await, FAILED);
     let outcomes: Vec<(&str, &str)> = report
         .apps()
@@ -401,7 +451,12 @@ async fn a_failure_rolls_back_only_its_own_dependency_group() {
         .collect();
     assert_eq!(
         outcomes,
-        [("first", "started"), ("db", "rolled back"), ("api", "failed"), ("last", "started")]
+        [
+            ("first", "started"),
+            ("db", "rolled back"),
+            ("api", "failed"),
+            ("last", "started")
+        ]
     );
 }
 
@@ -430,8 +485,17 @@ async fn groups_of_different_tenants_with_the_same_names_fail_and_start_independ
     let failing = |tenant: &str| tenant_app_ctx(tenant, "web");
     let mut bad_web = app("web", &[], &f.events);
     bad_web.start = Behaviour::Fails;
-    f.manager.register(&failing("tenant-bad"), Box::new(bad_web)).await.unwrap();
-    f.manager.register(&failing("tenant-good"), Box::new(app("web", &[], &f.events))).await.unwrap();
+    f.manager
+        .register(&failing("tenant-bad"), Box::new(bad_web))
+        .await
+        .unwrap();
+    f.manager
+        .register(
+            &failing("tenant-good"),
+            Box::new(app("web", &[], &f.events)),
+        )
+        .await
+        .unwrap();
 
     let report = f
         .manager
@@ -442,9 +506,19 @@ async fn groups_of_different_tenants_with_the_same_names_fail_and_start_independ
         .await
         .unwrap();
 
-    assert_eq!(f.manager.get_state(&failing("tenant-good"), "web").await, RUNNING);
-    assert_eq!(f.manager.get_state(&failing("tenant-bad"), "web").await, FAILED);
-    assert_eq!(report.groups.len(), 2, "applications of different tenants are never one group");
+    assert_eq!(
+        f.manager.get_state(&failing("tenant-good"), "web").await,
+        RUNNING
+    );
+    assert_eq!(
+        f.manager.get_state(&failing("tenant-bad"), "web").await,
+        FAILED
+    );
+    assert_eq!(
+        report.groups.len(),
+        2,
+        "applications of different tenants are never one group"
+    );
 }
 
 // ------------------------------------------------------------ start rollback
@@ -461,16 +535,28 @@ async fn a_failing_dependency_rolls_back_the_ones_started_before_it_and_names_it
     let error = f.manager.start(&ctx(), "a").await.unwrap_err();
 
     match &error {
-        ApplicationError::StartAborted { application, cause, rolled_back, rollback_failed } => {
+        ApplicationError::StartAborted {
+            application,
+            cause,
+            rolled_back,
+            rollback_failed,
+        } => {
             assert_eq!(application, "b");
-            assert!(matches!(**cause, ApplicationError::StartupFailed(_)), "{cause:?}");
+            assert!(
+                matches!(**cause, ApplicationError::StartupFailed(_)),
+                "{cause:?}"
+            );
             assert_eq!(rolled_back, &["c"]);
             assert!(rollback_failed.is_empty());
         }
         other => panic!("{other:?}"),
     }
     // "b" is stopped once more right after its failed start, so nothing it created leaks.
-    assert_eq!(f.events(), ["start:c", "start:b", "stop:b", "stop:c"], "a is never called");
+    assert_eq!(
+        f.events(),
+        ["start:c", "start:b", "stop:b", "stop:c"],
+        "a is never called"
+    );
     assert_eq!(f.state("c").await, STOPPED);
     assert_eq!(f.state("b").await, FAILED);
     assert_eq!(f.state("a").await, CREATED);
@@ -492,7 +578,10 @@ async fn rollback_stops_the_applications_started_by_the_call_newest_first() {
             if application == "z" && rolled_back == &["y", "x"]),
         "{error:?}"
     );
-    assert_eq!(f.events(), ["start:x", "start:y", "start:z", "stop:z", "stop:y", "stop:x"]);
+    assert_eq!(
+        f.events(),
+        ["start:x", "start:y", "start:z", "stop:z", "stop:y", "stop:x"]
+    );
 }
 
 #[tokio::test]
@@ -507,7 +596,10 @@ async fn rollback_leaves_alone_what_was_running_before_the_call() {
     let error = f.manager.start(&ctx(), "top").await.unwrap_err();
 
     // Only "top" was to start: its own error comes back and "base" keeps running.
-    assert!(matches!(error, ApplicationError::StartupFailed(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::StartupFailed(_)),
+        "{error:?}"
+    );
     assert_eq!(f.state("base").await, RUNNING);
     assert_eq!(f.events(), ["start:base", "start:top", "stop:top"]);
 }
@@ -558,13 +650,26 @@ async fn a_start_begins_from_created_stopped_or_failed_and_is_refused_from_runni
 
         if from == "running" {
             assert!(
-                matches!(&result, Err(ApplicationError::InvalidState { state: ApplicationState::ApplicationStateRunning, .. })),
+                matches!(
+                    &result,
+                    Err(ApplicationError::InvalidState {
+                        state: ApplicationState::ApplicationStateRunning,
+                        ..
+                    })
+                ),
                 "{from}: {result:?}"
             );
         } else if from == "failed" {
             // The stub still refuses, so it ends Failed again; what matters is that it was called.
-            assert!(matches!(result, Err(ApplicationError::StartupFailed(_))), "{from}: {result:?}");
-            assert_eq!(f.events().iter().filter(|e| *e == "start:only").count(), 2, "{from}");
+            assert!(
+                matches!(result, Err(ApplicationError::StartupFailed(_))),
+                "{from}: {result:?}"
+            );
+            assert_eq!(
+                f.events().iter().filter(|e| *e == "start:only").count(),
+                2,
+                "{from}"
+            );
         } else {
             assert!(result.is_ok(), "{from}: {result:?}");
             assert_eq!(f.state("only").await, RUNNING, "{from}");
@@ -602,7 +707,10 @@ async fn a_failed_start_is_followed_by_a_best_effort_stop_whose_failure_is_ignor
 
     let error = f.manager.start(&ctx(), "only").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::StartupFailed(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::StartupFailed(_)),
+        "{error:?}"
+    );
     assert_eq!(f.events(), ["start:only", "stop:only"]);
     assert_eq!(f.state("only").await, FAILED);
 }
@@ -617,7 +725,10 @@ async fn the_cleanup_after_a_timed_out_start_is_itself_bounded() {
 
     let error = f.manager.start(&ctx(), "only").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::StartTimeout(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::StartTimeout(_)),
+        "{error:?}"
+    );
     assert_eq!(f.events(), ["start:only", "stop:only"]);
     assert_eq!(f.state("only").await, FAILED);
 }
@@ -640,7 +751,10 @@ async fn the_start_timeout_of_the_application_replaces_the_default() {
 
     let error = f.manager.start(&ctx(), "short").await.unwrap_err();
 
-    assert!(matches!(&error, ApplicationError::StartTimeout(d) if d.seconds == 5), "{error:?}");
+    assert!(
+        matches!(&error, ApplicationError::StartTimeout(d) if d.seconds == 5),
+        "{error:?}"
+    );
     // 5 s to start, then the (instant) cleanup stop; far less than the 60 s default.
     assert!(started.elapsed() < DEFAULT_START_TIMEOUT);
 }
@@ -668,12 +782,22 @@ async fn an_invalid_start_timeout_is_refused_at_registration() {
     let f = fixture().await;
     for seconds in [-1, MAX_START_TIMEOUT.as_secs() as i64 + 1] {
         let app = app_with_start_timeout("bad", seconds, &f.events);
-        let error = f.manager.register(&app_ctx("bad"), Box::new(app)).await.unwrap_err();
-        assert!(matches!(error, ApplicationError::ConfigError(_)), "{seconds}: {error:?}");
+        let error = f
+            .manager
+            .register(&app_ctx("bad"), Box::new(app))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ApplicationError::ConfigError(_)),
+            "{seconds}: {error:?}"
+        );
     }
     assert_eq!(f.state("bad").await, None);
     let at_max = app_with_start_timeout("max", MAX_START_TIMEOUT.as_secs() as i64, &f.events);
-    f.manager.register(&app_ctx("max"), Box::new(at_max)).await.unwrap();
+    f.manager
+        .register(&app_ctx("max"), Box::new(at_max))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -685,7 +809,10 @@ async fn an_application_that_never_finishes_starting_times_out_and_is_failed() {
 
     let error = f.manager.start(&ctx(), "slow").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::StartTimeout(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::StartTimeout(_)),
+        "{error:?}"
+    );
     assert_eq!(f.state("slow").await, FAILED);
 }
 
@@ -716,7 +843,10 @@ async fn a_dependency_that_times_out_rolls_back_the_batch_and_the_dependent_neve
 #[tokio::test]
 async fn a_dependency_stopped_after_planning_fails_the_dependent_in_its_own_group() {
     let f = fixture().await;
-    let gate = Gate { entered: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+    let gate = Gate {
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
     f.add("db", &[]).await;
     let mut slow = app("slow", &[], &f.events);
     slow.start = Behaviour::Gated(gate.clone());
@@ -726,9 +856,8 @@ async fn a_dependency_stopped_after_planning_fails_the_dependent_in_its_own_grou
 
     // "db" is running when the batch is planned, so only "slow" and "web" are to start.
     let manager = f.manager.clone();
-    let batch = tokio::spawn(async move {
-        manager.start_many(&[target("slow"), target("web")]).await
-    });
+    let batch =
+        tokio::spawn(async move { manager.start_many(&[target("slow"), target("web")]).await });
     timeout(HANG_GUARD, gate.entered.notified()).await.unwrap();
     f.stop("db").await.unwrap();
     gate.release.notify_one();
@@ -738,7 +867,10 @@ async fn a_dependency_stopped_after_planning_fails_the_dependent_in_its_own_grou
     // stays up.
     let web = report.apps().find(|app| app.name == "web").unwrap();
     assert!(
-        matches!(&web.outcome, StartOutcome::Failed(ApplicationError::DependencyFailed(_))),
+        matches!(
+            &web.outcome,
+            StartOutcome::Failed(ApplicationError::DependencyFailed(_))
+        ),
         "{:?}",
         web.outcome
     );
@@ -816,7 +948,10 @@ async fn the_stop_plan_names_what_a_stop_would_stop_and_stops_nothing() {
     let missing = f.manager.stop_plan(&ctx(), "absent").await.unwrap_err();
 
     assert_eq!(plan, ["a", "b", "c"]);
-    assert!(matches!(missing, ApplicationError::NotFound(_)), "{missing:?}");
+    assert!(
+        matches!(missing, ApplicationError::NotFound(_)),
+        "{missing:?}"
+    );
     for name in ["a", "b", "c"] {
         assert_eq!(f.state(name).await, RUNNING, "{name} is untouched");
     }
@@ -883,16 +1018,27 @@ async fn a_failing_dependent_aborts_the_cascade_names_it_and_leaves_the_dependen
     let error = f.stop("c").await.unwrap_err();
 
     match &error {
-        ApplicationError::StopAborted { application, cause, stopped } => {
+        ApplicationError::StopAborted {
+            application,
+            cause,
+            stopped,
+        } => {
             assert_eq!(application, "b");
-            assert!(matches!(**cause, ApplicationError::ShutdownFailed(_)), "{cause:?}");
+            assert!(
+                matches!(**cause, ApplicationError::ShutdownFailed(_)),
+                "{cause:?}"
+            );
             assert_eq!(stopped, &["a"]);
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(f.state("a").await, STOPPED);
     assert_eq!(f.state("b").await, FAILED);
-    assert_eq!(f.state("c").await, RUNNING, "nothing is stopped under a dependent that failed to stop");
+    assert_eq!(
+        f.state("c").await,
+        RUNNING,
+        "nothing is stopped under a dependent that failed to stop"
+    );
 }
 
 #[tokio::test]
@@ -905,7 +1051,10 @@ async fn a_stop_of_one_application_returns_its_own_error() {
 
     let error = f.stop("only").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::ShutdownFailed(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::ShutdownFailed(_)),
+        "{error:?}"
+    );
 }
 
 // --------------------------------------------------------------- tenant scoping
@@ -915,13 +1064,22 @@ async fn dependency_names_resolve_inside_the_tenant_of_the_dependent() {
     let f = fixture().await;
     let other = |name: &str| tenant_app_ctx("other-tenant", name);
     // "db" exists only for the other tenant, so it does not satisfy this tenant's "web".
-    f.manager.register(&other("db"), Box::new(app("db", &[], &f.events))).await.unwrap();
+    f.manager
+        .register(&other("db"), Box::new(app("db", &[], &f.events)))
+        .await
+        .unwrap();
     f.add("web", &["db"]).await;
 
     let error = f.manager.start(&ctx(), "web").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::MissingDependency { .. }), "{error:?}");
-    assert!(f.events().is_empty(), "the other tenant's db was not started");
+    assert!(
+        matches!(error, ApplicationError::MissingDependency { .. }),
+        "{error:?}"
+    );
+    assert!(
+        f.events().is_empty(),
+        "the other tenant's db was not started"
+    );
     assert_eq!(f.manager.get_state(&other("x"), "db").await, CREATED);
 }
 
@@ -932,11 +1090,17 @@ async fn applications_of_two_tenants_with_the_same_names_start_and_stop_independ
     let second = |name: &str| tenant_app_ctx("tenant-2", name);
     for tenant in ["tenant-1", "tenant-2"] {
         f.manager
-            .register(&tenant_app_ctx(tenant, "db"), Box::new(app("db", &[], &f.events)))
+            .register(
+                &tenant_app_ctx(tenant, "db"),
+                Box::new(app("db", &[], &f.events)),
+            )
             .await
             .unwrap();
         f.manager
-            .register(&tenant_app_ctx(tenant, "web"), Box::new(app("web", &["db"], &f.events)))
+            .register(
+                &tenant_app_ctx(tenant, "web"),
+                Box::new(app("web", &["db"], &f.events)),
+            )
             .await
             .unwrap();
     }
@@ -1007,7 +1171,10 @@ async fn two_starts_sharing_a_dependency_start_it_once_and_both_succeed() {
 
     timeout(HANG_GUARD, first).await.unwrap().unwrap().unwrap();
     timeout(HANG_GUARD, second).await.unwrap().unwrap().unwrap();
-    assert_eq!(f.events().iter().filter(|e| *e == "start:shared").count(), 1);
+    assert_eq!(
+        f.events().iter().filter(|e| *e == "start:shared").count(),
+        1
+    );
     for name in ["shared", "a", "b"] {
         assert_eq!(f.state(name).await, RUNNING, "{name}");
     }
@@ -1037,11 +1204,25 @@ async fn a_dependency_that_fails_in_the_other_batch_fails_the_waiting_one_cleanl
     wait_for_receivers(&f, baseline + 1).await;
     gate.release.notify_one();
 
-    let first = timeout(HANG_GUARD, first).await.unwrap().unwrap().unwrap_err();
-    let second = timeout(HANG_GUARD, second).await.unwrap().unwrap().unwrap_err();
+    let first = timeout(HANG_GUARD, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    let second = timeout(HANG_GUARD, second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
     // "shared" was the only application either batch tried, so each gets its own error.
-    assert!(matches!(&first, ApplicationError::StartupFailed(_)), "{first:?}");
-    assert!(matches!(&second, ApplicationError::DependencyFailed(_)), "{second:?}");
+    assert!(
+        matches!(&first, ApplicationError::StartupFailed(_)),
+        "{first:?}"
+    );
+    assert!(
+        matches!(&second, ApplicationError::DependencyFailed(_)),
+        "{second:?}"
+    );
     assert_eq!(f.state("shared").await, FAILED);
     assert_eq!(f.state("b").await, CREATED);
 }
@@ -1065,7 +1246,11 @@ async fn a_rollback_refused_because_another_batch_depends_on_the_application_is_
     // "d" is running (started by the batch of "z"); "w" starts on it.
     f.manager.start(&ctx(), "w").await.unwrap();
     gate.release.notify_one();
-    let error = timeout(HANG_GUARD, batch).await.unwrap().unwrap().unwrap_err();
+    let error = timeout(HANG_GUARD, batch)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
 
     assert!(
         matches!(&error, ApplicationError::StartAborted { application, rolled_back, rollback_failed, .. }
@@ -1097,7 +1282,11 @@ async fn a_dependent_started_after_the_cascade_was_planned_keeps_the_dependency_
     timeout(HANG_GUARD, gate.entered.notified()).await.unwrap();
     f.manager.start(&ctx(), "w").await.unwrap();
     gate.release.notify_one();
-    let error = timeout(HANG_GUARD, cascade).await.unwrap().unwrap().unwrap_err();
+    let error = timeout(HANG_GUARD, cascade)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
 
     assert!(
         matches!(&error, ApplicationError::StopAborted { application, cause, stopped }
@@ -1136,7 +1325,11 @@ async fn a_cascade_meeting_a_dependent_that_is_still_starting_stops_nothing() {
     );
     assert_eq!(f.state("d").await, RUNNING);
     gate.release.notify_one();
-    timeout(HANG_GUARD, starting).await.unwrap().unwrap().unwrap();
+    timeout(HANG_GUARD, starting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 // ------------------------------------------------------------- rollback failures
@@ -1187,7 +1380,15 @@ async fn the_rollback_is_bounded_in_total_and_names_what_it_did_not_reach() {
     assert_eq!(started.elapsed(), Duration::from_secs(60));
     assert_eq!(
         f.events(),
-        ["start:x", "start:y", "start:z", "start:top", "stop:top", "stop:z", "stop:y"],
+        [
+            "start:x",
+            "start:y",
+            "start:z",
+            "start:top",
+            "stop:top",
+            "stop:z",
+            "stop:y"
+        ],
         "x was never asked to stop"
     );
 }
@@ -1201,7 +1402,10 @@ async fn start_many_leaves_a_target_that_is_already_running_alone() {
     f.add("new", &["up"]).await;
     f.manager.start(&ctx(), "up").await.unwrap();
 
-    f.manager.start_many(&[target("up"), target("new")]).await.unwrap();
+    f.manager
+        .start_many(&[target("up"), target("new")])
+        .await
+        .unwrap();
 
     assert_eq!(f.events(), ["start:up", "start:new"]);
     assert_eq!(f.state("new").await, RUNNING);
@@ -1272,7 +1476,11 @@ async fn a_cascade_whose_caller_is_dropped_still_stops_every_application() {
     f.add("b", &[]).await;
     f.manager.start(&ctx(), "a").await.unwrap();
 
-    let abandoned = timeout(Duration::from_secs(1), f.manager.stop(&ctx(), "b", STOP_LIMIT)).await;
+    let abandoned = timeout(
+        Duration::from_secs(1),
+        f.manager.stop(&ctx(), "b", STOP_LIMIT),
+    )
+    .await;
     assert_eq!(abandoned.unwrap_err().to_string(), "deadline has elapsed");
     gate.release.notify_one();
 
@@ -1289,12 +1497,21 @@ async fn a_panic_in_the_application_is_an_error_for_the_caller_and_leaves_it_fai
 
     let error = f.manager.start(&ctx(), "boom").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::LifecycleTaskFailed(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::LifecycleTaskFailed(_)),
+        "{error:?}"
+    );
     wait_for_state(&f, "boom", FAILED).await;
     // An abandoned transition may have left anything behind: it is not started again by itself.
     let again = f.manager.start(&ctx(), "boom").await.unwrap_err();
     assert!(
-        matches!(again, ApplicationError::NotRestartable { cause: FailureCause::Abandoned, .. }),
+        matches!(
+            again,
+            ApplicationError::NotRestartable {
+                cause: FailureCause::Abandoned,
+                ..
+            }
+        ),
         "{again:?}"
     );
 }
@@ -1310,7 +1527,10 @@ async fn a_panic_during_a_batch_still_rolls_back_what_the_group_started() {
 
     let error = f.manager.start(&ctx(), "z").await.unwrap_err();
 
-    assert!(matches!(&error, ApplicationError::LifecycleTaskFailed(message) if message.contains("rolled back 1")), "{error:?}");
+    assert!(
+        matches!(&error, ApplicationError::LifecycleTaskFailed(message) if message.contains("rolled back 1")),
+        "{error:?}"
+    );
     assert_eq!(f.state("x").await, STOPPED);
     wait_for_state(&f, "z", FAILED).await;
 }
@@ -1329,7 +1549,13 @@ async fn a_failed_application_is_started_again_only_after_a_start_that_cleaned_u
     f.manager.start(&ctx(), "only").await.unwrap_err();
     let again = f.manager.start(&ctx(), "only").await.unwrap_err();
     assert!(
-        matches!(again, ApplicationError::NotRestartable { cause: FailureCause::CleanupFailed, .. }),
+        matches!(
+            again,
+            ApplicationError::NotRestartable {
+                cause: FailureCause::CleanupFailed,
+                ..
+            }
+        ),
         "{again:?}"
     );
 
@@ -1342,7 +1568,13 @@ async fn a_failed_application_is_started_again_only_after_a_start_that_cleaned_u
     f.stop("only").await.unwrap_err();
     let again = f.manager.start(&ctx(), "only").await.unwrap_err();
     assert!(
-        matches!(again, ApplicationError::NotRestartable { cause: FailureCause::StopFailed, .. }),
+        matches!(
+            again,
+            ApplicationError::NotRestartable {
+                cause: FailureCause::StopFailed,
+                ..
+            }
+        ),
         "{again:?}"
     );
 }
@@ -1359,7 +1591,13 @@ async fn a_cleanup_that_times_out_leaves_the_application_not_restartable() {
     let again = f.manager.start(&ctx(), "only").await.unwrap_err();
 
     assert!(
-        matches!(again, ApplicationError::NotRestartable { cause: FailureCause::CleanupFailed, .. }),
+        matches!(
+            again,
+            ApplicationError::NotRestartable {
+                cause: FailureCause::CleanupFailed,
+                ..
+            }
+        ),
         "{again:?}"
     );
 }
@@ -1435,7 +1673,10 @@ async fn a_root_another_batch_is_starting_is_awaited_not_refused() {
     timeout(HANG_GUARD, first).await.unwrap().unwrap().unwrap();
     let report = timeout(HANG_GUARD, second).await.unwrap().unwrap().unwrap();
     assert!(report.is_success());
-    assert!(matches!(report.groups[0].apps[0].outcome, StartOutcome::SkippedRunning));
+    assert!(matches!(
+        report.groups[0].apps[0].outcome,
+        StartOutcome::SkippedRunning
+    ));
     assert_eq!(f.events().iter().filter(|e| *e == "start:slow").count(), 1);
 }
 
@@ -1463,7 +1704,11 @@ async fn a_stop_waits_for_a_dependent_that_is_stopping_and_then_stops_the_depend
     wait_for_receivers(&f, baseline + 1).await;
     gate.release.notify_one();
 
-    timeout(HANG_GUARD, stopping_web).await.unwrap().unwrap().unwrap();
+    timeout(HANG_GUARD, stopping_web)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let report = timeout(HANG_GUARD, shutdown_pass).await.unwrap().unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(f.state("db").await, STOPPED);
@@ -1482,7 +1727,10 @@ async fn nothing_starts_once_shutdown_is_requested() {
     let report = f.manager.start_many(&[target("a")]).await.unwrap();
 
     assert!(matches!(error, ApplicationError::ShuttingDown), "{error:?}");
-    assert!(matches!(report.groups[0].apps[0].outcome, StartOutcome::NotAttempted(NotAttempted::ShuttingDown)));
+    assert!(matches!(
+        report.groups[0].apps[0].outcome,
+        StartOutcome::NotAttempted(NotAttempted::ShuttingDown)
+    ));
     assert_eq!(f.state("a").await, CREATED);
     assert!(f.events().is_empty());
 }
@@ -1505,7 +1753,11 @@ async fn a_batch_cancelled_by_shutdown_cleans_up_and_rolls_back() {
     timeout(HANG_GUARD, gate.entered.notified()).await.unwrap();
 
     f.manager.request_shutdown().await;
-    let error = timeout(HANG_GUARD, batch).await.unwrap().unwrap().unwrap_err();
+    let error = timeout(HANG_GUARD, batch)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
 
     assert!(
         matches!(&error, ApplicationError::StartAborted { application, cause, rolled_back, .. }
@@ -1556,7 +1808,11 @@ async fn two_requested_applications_sharing_a_running_dependency_are_separate_gr
     f.add_app(b).await;
     f.manager.start(&ctx(), "db").await.unwrap();
 
-    let report = f.manager.start_many(&[target("a"), target("b")]).await.unwrap();
+    let report = f
+        .manager
+        .start_many(&[target("a"), target("b")])
+        .await
+        .unwrap();
 
     assert_eq!(report.groups.len(), 2, "{report:?}");
     // "b" failing rolls back only its own group: "a" and the running "db" stay up.
@@ -1575,7 +1831,11 @@ async fn an_invalid_group_does_not_list_a_healthy_running_member_as_unattempted(
     let report = f.manager.start_many(&[target("web")]).await.unwrap();
 
     let names: Vec<&str> = report.apps().map(|app| app.name.as_str()).collect();
-    assert_eq!(names, ["web"], "the running dependency is not part of the invalid group");
+    assert_eq!(
+        names,
+        ["web"],
+        "the running dependency is not part of the invalid group"
+    );
     assert!(matches!(
         report.groups[0].invalid,
         Some(ApplicationError::MissingDependency { .. })
@@ -1594,7 +1854,10 @@ async fn a_start_whose_first_dependency_fails_returns_that_dependencys_own_error
 
     let error = f.manager.start(&ctx(), "web").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::StartupFailed(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::StartupFailed(_)),
+        "{error:?}"
+    );
     assert_eq!(f.state("web").await, CREATED);
 }
 
@@ -1602,11 +1865,21 @@ async fn a_start_whose_first_dependency_fails_returns_that_dependencys_own_error
 async fn a_start_timeout_with_a_fraction_of_a_second_is_refused() {
     let f = fixture().await;
     let mut fractional = app("fraction", &[], &f.events);
-    fractional.start_timeout = Some(prost_types::Duration { seconds: 5, nanos: 500 });
+    fractional.start_timeout = Some(prost_types::Duration {
+        seconds: 5,
+        nanos: 500,
+    });
 
-    let error = f.manager.register(&app_ctx("fraction"), Box::new(fractional)).await.unwrap_err();
+    let error = f
+        .manager
+        .register(&app_ctx("fraction"), Box::new(fractional))
+        .await
+        .unwrap_err();
 
-    assert!(matches!(error, ApplicationError::ConfigError(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::ConfigError(_)),
+        "{error:?}"
+    );
 }
 
 // ------------------------------------------------------------ panics keep the report
@@ -1628,16 +1901,33 @@ async fn a_panic_in_a_later_group_keeps_the_report_of_the_earlier_ones() {
         .await
         .unwrap();
 
-    assert!(report.abnormal.as_deref().is_some_and(|message| message.contains("rolled back 1")), "{report:?}");
+    assert!(
+        report
+            .abnormal
+            .as_deref()
+            .is_some_and(|message| message.contains("rolled back 1")),
+        "{report:?}"
+    );
     assert!(!report.is_success());
     let outcomes: Vec<(&str, bool)> = report
         .apps()
-        .map(|app| (app.name.as_str(), matches!(app.outcome, StartOutcome::Started | StartOutcome::RolledBack)))
+        .map(|app| {
+            (
+                app.name.as_str(),
+                matches!(
+                    app.outcome,
+                    StartOutcome::Started | StartOutcome::RolledBack
+                ),
+            )
+        })
         .collect();
     assert_eq!(outcomes, [("first", true), ("db", true)]);
     assert_eq!(f.state("first").await, RUNNING);
     assert_eq!(f.state("db").await, STOPPED);
-    assert!(f.manager.wait_for_batches(Duration::from_secs(1)).await, "no batch is left counted");
+    assert!(
+        f.manager.wait_for_batches(Duration::from_secs(1)).await,
+        "no batch is left counted"
+    );
 }
 
 /// The application's lock is part of the stop bound: a health check that holds it longer than the
@@ -1656,9 +1946,16 @@ async fn a_stop_does_not_wait_for_the_applications_lock_beyond_its_limit() {
     });
     timeout(HANG_GUARD, gate.entered.notified()).await.unwrap();
 
-    let error = f.manager.stop(&ctx(), "only", Duration::from_secs(1)).await.unwrap_err();
+    let error = f
+        .manager
+        .stop(&ctx(), "only", Duration::from_secs(1))
+        .await
+        .unwrap_err();
 
-    assert!(matches!(error, ApplicationError::ShutdownTimeout(_)), "{error:?}");
+    assert!(
+        matches!(error, ApplicationError::ShutdownTimeout(_)),
+        "{error:?}"
+    );
     assert_eq!(f.state("only").await, FAILED);
     gate.release.notify_one();
     timeout(HANG_GUARD, health).await.unwrap().unwrap().unwrap();

@@ -16,15 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Journal storage trait for backend abstraction.
-//!
-//! # Purpose
-//! Provides a unified interface for journal persistence across different storage backends.
-//! All backends must implement this trait to be usable with DurabilityFacet.
-//!
-//! # Architecture Context
-//! Moved to `plexspaces-service-traits` so that `plexspaces-journaling` can depend on it
-//! without creating a cycle through `plexspaces-actor`.
+//! Journal storage trait: one interface over every journal backend (SQLite, PostgreSQL, ...).
+//! Lives here, not in `plexspaces-journaling`, so `plexspaces-actor` can use it without a cycle.
 
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;

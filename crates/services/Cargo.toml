@@ -76,7 +76,7 @@ ulid = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = { workspace = true }  # persisted application-spec.toml is serialized, never hand-formatted
+toml = { workspace = true }  # persisted app-config.toml is serialized, never hand-formatted
 rand = "0.8"
 
 # System calls for forceful exit

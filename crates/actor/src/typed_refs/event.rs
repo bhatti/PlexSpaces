@@ -23,55 +23,31 @@ use serde::Serialize;
 use super::errors::EventError;
 use crate::{ActorRef, Message, RequestContext};
 
-/// High-level GenEvent actor handle for fire-and-forget event emission.
-///
-/// Provides a clean API for sending events to GenEvent actors without
-/// manual Message construction.
-///
-/// ## Design Philosophy
-/// - **Fire-and-forget**: Events are processed asynchronously
-/// - **Typed API**: Automatic serialization of event data
-/// - **No timeouts**: Events are sent to mailbox and return immediately
-///
-/// ## Example
-/// ```ignore
-/// use plexspaces_actor::EventRef;
-///
-/// // Create from ActorRef
-/// let logger = EventRef::new(actor_ref);
-///
-/// // Emit events (fire-and-forget)
-/// logger.emit("user_login", &LoginEvent { user_id: "alice".into() }).await?;
-/// logger.emit("document_created", &DocEvent { doc_id: "doc-123".into() }).await?;
-/// ```
+/// Typed handle for emitting events to a GenEvent actor. Fire-and-forget: no reply, no timeout.
 pub struct EventRef {
     inner: ActorRef,
 }
 
 impl EventRef {
-    /// Create a new EventRef from an ActorRef.
+    /// Wraps `actor_ref`.
     pub fn new(actor_ref: ActorRef) -> Self {
         Self { inner: actor_ref }
     }
 
-    /// Get the event actor ID.
+    /// The event actor's id.
     pub fn id(&self) -> &str {
         self.inner.id()
     }
 
-    /// Get the underlying ActorRef for advanced use cases.
+    /// The underlying `ActorRef`.
     pub fn actor_ref(&self) -> &ActorRef {
         &self.inner
     }
 
-    /// Emit an event (fire-and-forget).
+    /// Sends `data` as JSON with `message_type = event_type`; returns once it is queued.
     ///
-    /// Events are processed asynchronously - this method returns immediately
-    /// after sending the event to the actor's mailbox.
-    ///
-    /// ## Example
     /// ```ignore
-    /// logger.emit("user_login", &LoginEvent { user_id: "alice".into() }).await?;
+    /// logger.emit(&ctx, "user_login", &LoginEvent { user_id: "alice".into() }).await?;
     /// ```
     pub async fn emit<T: Serialize>(
         &self,

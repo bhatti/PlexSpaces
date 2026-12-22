@@ -18,8 +18,7 @@
 
 //! DynamoDB-based BlobRepository implementation.
 //!
-//! ## Purpose
-//! Provides a DynamoDB backend for blob metadata storage with the same semantics as the SQL
+//! DynamoDB backend for blob metadata, with the same semantics as the SQL
 //! repository: every operation is scoped to exactly one `(tenant_id, namespace)` and listings
 //! are ordered newest first with exact totals.
 //!
@@ -86,10 +85,7 @@ pub struct DynamoDBBlobRepository {
 impl DynamoDBBlobRepository {
     /// Create a new DynamoDB BlobRepository, creating the table if it does not exist.
     ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `table_name` - DynamoDB table name
-    /// * `endpoint_url` - Optional endpoint URL (for DynamoDB Local testing)
+    /// `endpoint_url` overrides the AWS endpoint (DynamoDB Local in tests).
     #[instrument(skip(region, table_name, endpoint_url), fields(region = %region, table_name = %table_name))]
     pub async fn new(
         region: String,
@@ -211,21 +207,30 @@ fn item_to_metadata(item: &Item) -> BlobResult<BlobMetadata> {
 /// The `expiry_index` partition of `blob_id`: FNV-1a, which (unlike `DefaultHasher`) is stable
 /// across Rust versions, so a row is always written to and queried from the same shard.
 fn expiry_shard(blob_id: &str) -> String {
-    let hash = blob_id
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let hash = blob_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
     (hash % u64::from(ddb_schema::EXPIRY_SHARDS)).to_string()
 }
 
 /// True when `metadata` has no expiry or it lies after `now_secs`.
 fn is_live(metadata: &BlobMetadata, now_secs: i64) -> bool {
-    metadata.expires_at.as_ref().map_or(true, |at| at.seconds > now_secs)
+    metadata
+        .expires_at
+        .as_ref()
+        .map_or(true, |at| at.seconds > now_secs)
 }
 
 fn metadata_to_item(ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<Item> {
     let now = Utc::now().timestamp_millis();
-    let created_at = metadata.created_at.as_ref().map_or(now, timestamp_to_millis);
-    let updated_at = metadata.updated_at.as_ref().map_or(now, timestamp_to_millis);
+    let created_at = metadata
+        .created_at
+        .as_ref()
+        .map_or(now, timestamp_to_millis);
+    let updated_at = metadata
+        .updated_at
+        .as_ref()
+        .map_or(now, timestamp_to_millis);
     let s = |value: &str| AttributeValue::S(value.to_string());
     let n = |value: i64| AttributeValue::N(value.to_string());
 
@@ -266,7 +271,10 @@ fn metadata_to_item(ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult
     }
     if let Some(expires_at) = &metadata.expires_at {
         item.insert("expires_at".to_string(), n(expires_at.seconds));
-        item.insert("expiry_shard".to_string(), s(&expiry_shard(&metadata.blob_id)));
+        item.insert(
+            "expiry_shard".to_string(),
+            s(&expiry_shard(&metadata.blob_id)),
+        );
     }
     Ok(item)
 }
@@ -423,7 +431,8 @@ impl DynamoDBBlobRepository {
             }
         }
         due.sort_by(|a, b| {
-            let key = |m: &BlobMetadata| (m.expires_at.as_ref().map(|t| t.seconds), m.blob_id.clone());
+            let key =
+                |m: &BlobMetadata| (m.expires_at.as_ref().map(|t| t.seconds), m.blob_id.clone());
             key(a).cmp(&key(b))
         });
         due.truncate(usize::try_from(limit).unwrap_or(0));
@@ -520,14 +529,11 @@ impl BlobRepository for DynamoDBBlobRepository {
     ) -> BlobResult<(Vec<BlobMetadata>, i64)> {
         validate_page(page_size, offset)?;
         let start = std::time::Instant::now();
-        let result = self
-            .query_scope(ctx, filters)
-            .await
-            .map(|mut items| {
-                let now = Utc::now().timestamp();
-                items.retain(|m| is_live(m, now));
-                newest_first_page(items, page_size, offset)
-            });
+        let result = self.query_scope(ctx, filters).await.map(|mut items| {
+            let now = Utc::now().timestamp();
+            items.retain(|m| is_live(m, now));
+            newest_first_page(items, page_size, offset)
+        });
         observe("list", start, &result);
         result
     }
@@ -638,10 +644,7 @@ mod tests {
     #[test]
     fn millis_round_trip_through_timestamps() {
         for millis in [0, 1, 999, 1_000, 1_700_000_000_123] {
-            assert_eq!(
-                timestamp_to_millis(&timestamp_from_millis(millis)),
-                millis
-            );
+            assert_eq!(timestamp_to_millis(&timestamp_from_millis(millis)), millis);
         }
         let sub_ms = Timestamp {
             seconds: 7,

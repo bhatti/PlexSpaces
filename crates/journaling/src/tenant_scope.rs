@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Tenant and namespace scope handed to a facet when it is attached.
 //!
 //! The facet container injects `_tenant_id` and `_namespace` into the attach config. Facets
@@ -63,7 +62,10 @@ impl TenantScope {
     /// storage call.
     pub(crate) fn required(facet: &str, config: &Value) -> Result<Self, FacetError> {
         let (tenant_id, namespace) = plexspaces_facet::capabilities::attach_scope(facet, config)?;
-        Ok(Self { tenant_id, namespace })
+        Ok(Self {
+            tenant_id,
+            namespace,
+        })
     }
 
     /// Tenant id (empty when the facet is not attached).
@@ -157,9 +159,11 @@ mod tests {
                 "{refused}"
             );
         }
-        let scope =
-            TenantScope::required("reminder", &serde_json::json!({"_tenant_id": "t1", "_namespace": ""}))
-                .unwrap();
+        let scope = TenantScope::required(
+            "reminder",
+            &serde_json::json!({"_tenant_id": "t1", "_namespace": ""}),
+        )
+        .unwrap();
         assert_eq!((scope.tenant_id(), scope.namespace()), ("t1", ""));
     }
 

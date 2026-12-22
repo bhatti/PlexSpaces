@@ -18,9 +18,8 @@
 
 //! DynamoDB-based WorkflowStorage implementation.
 //!
-//! ## Purpose
-//! Provides a production-grade DynamoDB backend for workflow storage
-//! with proper tenant isolation, optimistic locking, and comprehensive observability.
+//! DynamoDB backend for workflow storage: tenant-scoped keys, optimistic locking and
+//! tracing/metrics on every call.
 //!
 //! ## Design
 //! - **Composite Partition Keys**: `{tenant_id}#{namespace}#{entity_id}` for tenant isolation
@@ -30,7 +29,6 @@
 //! - **Strong reads**: every read of a base-table key or partition uses a strongly consistent
 //!   read, because the results decide between `NotFound` and `ConcurrentUpdate`, ownership and
 //!   read-your-writes. Only index queries are eventually consistent (see below).
-//! - **Production-grade**: Full observability (metrics, tracing, structured logging)
 //!
 //! ## Table Schema
 //!
@@ -267,14 +265,14 @@
 use super::definition_codec::validate_definition;
 use super::merge::{merge, Stream, StreamOutcome};
 use super::paging::{
-    decode_key_groups, encode_key, malformed_token, map_page, require_token_scope,
-    scoped_fields, CursorPageRequest, MAX_STALE_CURSORS, MAX_STALE_TOKEN_LEN, STALE_CURSOR_FIELDS,
+    decode_key_groups, encode_key, malformed_token, map_page, require_token_scope, scoped_fields,
+    CursorPageRequest, MAX_STALE_CURSORS, MAX_STALE_TOKEN_LEN, STALE_CURSOR_FIELDS,
 };
 use super::{
     is_final, is_in_flight, require_claim_decision, require_definition_part, require_filter_scope,
-    require_node_id, require_scope, require_token_part, skip_unreadable,
-    unreadable_row, ClaimDecision, MonotonicIds, RecoveryScope, WorkflowStorage,
-    FINAL_STATUS_STRINGS, KEY_DELIMITER,
+    require_node_id, require_scope, require_token_part, skip_unreadable, unreadable_row,
+    ClaimDecision, MonotonicIds, RecoveryScope, WorkflowStorage, FINAL_STATUS_STRINGS,
+    KEY_DELIMITER,
 };
 use crate::types::*;
 use async_trait::async_trait;
@@ -282,7 +280,8 @@ use aws_sdk_dynamodb::{
     client::Waiters,
     error::ProvideErrorMetadata,
     operation::{
-        create_table::builders::CreateTableFluentBuilder, delete_item::DeleteItemError,
+        create_table::builders::CreateTableFluentBuilder,
+        delete_item::DeleteItemError,
         query::builders::QueryFluentBuilder,
         transact_write_items::TransactWriteItemsError,
         update_item::{builders::UpdateItemFluentBuilder, UpdateItemError},
@@ -308,7 +307,6 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tracing::{debug, error, instrument, warn};
 
-
 /// DynamoDB implementation of [`WorkflowStorage`].
 ///
 /// The storage contract and its semantics are documented on the trait; the module
@@ -332,10 +330,8 @@ pub struct DynamoDBWorkflowStorage {
 impl DynamoDBWorkflowStorage {
     /// Create a new DynamoDB WorkflowStorage.
     ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `table_prefix` - Table name prefix (tables will be: {prefix}-definitions, {prefix}-executions, etc.)
-    /// * `endpoint_url` - Optional endpoint URL (for DynamoDB Local testing)
+    /// Tables are named `{table_prefix}-definitions`, `{table_prefix}-executions` and so on.
+    /// `endpoint_url` points at DynamoDB Local in tests.
     #[instrument(skip(region, table_prefix, endpoint_url), fields(region = %region, table_prefix = %table_prefix))]
     pub async fn new(
         region: String,
@@ -391,13 +387,12 @@ impl DynamoDBWorkflowStorage {
             signal_bell: Arc::new(tokio::sync::Notify::new()),
         })
     }
-
 }
 
-use support::*;
 pub use support::RECOVERY_SHARDS;
-mod recovery;
+use support::*;
 mod items;
+mod recovery;
 mod schema;
 mod storage_impl;
 mod support;

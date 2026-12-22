@@ -157,30 +157,19 @@ impl TypeKey {
     }
 }
 
-/// Virtual Actor Metadata
+/// Everything needed to recreate a virtual actor after it was passivated.
 ///
-/// ## Purpose
-/// Stores all metadata needed to recreate a virtual actor after suspension.
-/// Per Orleans design: Virtual actors always exist (virtually) - metadata persists
-/// even when the actor instance is deactivated.
-///
-/// ## Design Principles
-/// - **Source of Truth**: VirtualActorManager is the ONLY place storing virtual actor metadata
-/// - **ActorRegistry Separation**: ActorRegistry only tracks active instances and MessageSenders
-/// - **No Memory Leaks**: Regular actors don't have metadata here (only in ActorRegistry)
-/// - **Always Rebuildable**: All info needed to rebuild suspended actors is stored here
-/// - **Proto-First**: ActorSpawnSpec is the canonical data shape
+/// Only virtual actors have metadata here. Regular actors live only in `ActorRegistry`.
 #[derive(Clone)]
 pub struct VirtualActorMetadata {
-    /// Canonical spawn specification – single source of truth for all actor attributes.
+    /// The spawn spec; the one source for all actor attributes.
     pub spec: ActorSpawnSpec,
-    /// Virtual actor facet (for lifecycle management)
-    /// For type-level registration, this may be None (facet created from facet_config)
+    /// Lifecycle facet. `None` for type-level registrations, where it is built from the facet config.
     pub facet: Option<Arc<RwLock<Box<dyn VirtualActorLifecycleFacet>>>>,
 }
 
 impl VirtualActorMetadata {
-    /// Actor type (e.g., "GenServer", "read-state-tracker") – from spec identity.
+    /// Actor type from the spec identity; empty if the spec has no identity.
     pub fn actor_type(&self) -> &str {
         self.spec
             .identity
@@ -189,7 +178,7 @@ impl VirtualActorMetadata {
             .unwrap_or("")
     }
 
-    /// Behavior kind, if set (e.g. "GenServer", "GenEvent").
+    /// Behavior kind such as "GenServer", or `None` if unset.
     pub fn behavior_kind(&self) -> Option<&str> {
         if self.spec.behavior_kind.is_empty() {
             None
@@ -198,9 +187,7 @@ impl VirtualActorMetadata {
         }
     }
 
-    /// Canonical keyed facet config derived from proto facets.
-    ///
-    /// Returns `None` when the spec has no facets or all facets produce an empty config.
+    /// Facet config as JSON keyed by facet name; `None` if the spec has no facets or they yield an empty config.
     pub fn facet_config(&self) -> Option<serde_json::Value> {
         use plexspaces_facet::facet_helpers::extract_facet_config_for_registration;
         if self.spec.facets.is_empty() {
@@ -214,40 +201,39 @@ impl VirtualActorMetadata {
         }
     }
 
-    /// Activation strategy derived from the virtual_actor facet config.
+    /// Activation strategy from the `virtual_actor` facet config; lazy if absent.
     pub fn activation_strategy(&self) -> ActivationStrategy {
         let facet_config = self.facet_config().unwrap_or(serde_json::Value::Null);
         VirtualActorManager::activation_strategy_from_facet_config(&facet_config)
     }
 
-    /// Namespace for tenant isolation.
+    /// Namespace of the spec.
     pub fn namespace(&self) -> &str {
         &self.spec.namespace
     }
 
-    /// Tenant ID.
+    /// Tenant that owns the spec.
     pub fn tenant_id(&self) -> &str {
         &self.spec.tenant_id
     }
 
-    /// Actor config (resource requirements, etc.).
+    /// Actor config such as resource requirements.
     pub fn config(&self) -> Option<&plexspaces_proto::v1::actor::ActorConfig> {
         self.spec.config.as_ref()
     }
 
-    /// Proto-first facets.
+    /// Facets declared in the spec.
     pub fn proto_facets(&self) -> &[plexspaces_proto::common::v1::Facet] {
         &self.spec.facets
     }
 
-    /// Labels.
+    /// Labels of the spec.
     pub fn labels(&self) -> &HashMap<String, String> {
         &self.spec.labels
     }
 }
 
-/// Active instance tracking for LRU eviction
-/// Tracks active instances per actor_type with last_access time
+/// An active instance and when it last handled a message; input of LRU eviction.
 #[derive(Clone)]
 pub struct ActiveInstance {
     /// The actor ID of the active instance.
@@ -273,14 +259,14 @@ pub struct VirtualActorNamespaceCleanup {
     pub actor_types: Vec<String>,
 }
 
-/// Virtual Actor Error
+/// Errors of virtual actor activation and lookup.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum VirtualActorError {
-    /// Actor not found
+    /// No registration exists for the actor in the caller's tenant.
     #[error("Actor not found: {0}")]
     ActorNotFound(String),
 
-    /// Activation failed
+    /// Spawning or initializing the instance failed.
     #[error("Activation failed: {0}")]
     ActivationFailed(String),
 }
@@ -305,7 +291,8 @@ mod tests {
 
     #[test]
     fn a_borrowed_key_finds_the_owned_key_of_the_same_tenant_and_actor_only() {
-        let ctx = |tenant: &str| RequestContext::new_without_auth(tenant.to_string(), String::new());
+        let ctx =
+            |tenant: &str| RequestContext::new_without_auth(tenant.to_string(), String::new());
         let actor = ActorId::new("a", "worker", "ns", "node").unwrap();
         let other = ActorId::new("b", "worker", "ns", "node").unwrap();
         let map = HashMap::from([(InstanceKey::new(&ctx("t1"), &actor), 1)]);
@@ -317,7 +304,11 @@ mod tests {
         };
 
         assert_eq!(lookup("t1", &actor), Some(1));
-        assert_eq!(lookup("t2", &actor), None, "another tenant's key is another key");
+        assert_eq!(
+            lookup("t2", &actor),
+            None,
+            "another tenant's key is another key"
+        );
         assert_eq!(lookup("t1", &other), None);
     }
 }

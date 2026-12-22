@@ -18,13 +18,9 @@
 
 //! How a task step runs
 //!
-//! ## Purpose
 //! The executor records and retries task steps; a [`StepDispatcher`] runs one attempt. The
 //! production dispatcher, [`ActorStepDispatcher`], sends the step to an actor and uses the
-//! reply as the step output.
-//!
-//! ## Architecture Context
-//! The executor holds an `Arc<dyn StepDispatcher>` (see `WorkflowExecutor::new`). Tests of the
+//! reply as the step output. The executor holds an `Arc<dyn StepDispatcher>` (see `WorkflowExecutor::new`). Tests of the
 //! executor inject a fake; `simulated::SimulatedStepDispatcher` (feature `test-support`) runs
 //! the `action` steps the workflow tests use.
 //!
@@ -104,10 +100,8 @@ impl StepDispatchError {
 
 /// Runs one attempt of a task step.
 ///
-/// # Purpose
 /// The seam between the executor (history, retries) and whatever runs the step.
 ///
-/// # Architecture Context
 /// Decision: a trait owned by the workflow crate, implemented over the actor service by
 /// [`ActorStepDispatcher`]. Rejected: calling an `ActorRef` from the executor (it would tie
 /// the crate to actor routing and make the executor untestable without a node).
@@ -172,15 +166,10 @@ fn required_string(config: &Value, key: &str) -> Result<String, StepDispatchErro
 
 /// Runs a task step by calling an actor.
 ///
-/// # Purpose
-/// Gives a workflow step real work: the actor named in the step config handles the call and its
-/// reply is the step output.
+/// The actor named in the step config handles the call and its reply is the step output. Built
+/// over the node's [`ActorService`], so the call routes like any other (local registry or remote
+/// node) and runs in the caller's tenant and namespace.
 ///
-/// # Architecture Context
-/// Built over the node's [`ActorService`], so the call routes like any other (local registry or
-/// remote node) and runs in the caller's tenant and namespace.
-///
-/// # Examples
 /// ```rust,ignore
 /// let dispatcher = ActorStepDispatcher::new(actor_service);
 /// let executor = WorkflowExecutor::new(storage, Arc::new(dispatcher));
@@ -197,7 +186,10 @@ impl ActorStepDispatcher {
 
     /// The call message for `call`; the payload is built from the parsed config, never from the
     /// raw one, so an unrelated config key cannot reach the actor.
-    fn call_message(config: &TaskStepConfig, call: &StepCall<'_>) -> Result<Message, StepDispatchError> {
+    fn call_message(
+        config: &TaskStepConfig,
+        call: &StepCall<'_>,
+    ) -> Result<Message, StepDispatchError> {
         let payload = json!({
             "action": config.method,
             "input": call.input,
@@ -220,11 +212,17 @@ impl ActorStepDispatcher {
         if reply.message_type == ERROR_REPLY_TYPE {
             let text = body
                 .ok()
-                .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_string))
+                .and_then(|body| {
+                    body.get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
                 .unwrap_or_else(|| "The actor answered with an error".to_string());
             return Err(StepDispatchError::StepFailed(text));
         }
-        body.map_err(|e| StepDispatchError::StepFailed(format!("The actor's reply is not JSON: {e}")))
+        body.map_err(|e| {
+            StepDispatchError::StepFailed(format!("The actor's reply is not JSON: {e}"))
+        })
     }
 
     /// Classifies the failure of `send_and_wait`.
@@ -329,7 +327,11 @@ mod tests {
                 message,
                 timeout,
             });
-            self.answer.lock().unwrap().take().expect("one call per fake")
+            self.answer
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one call per fake")
         }
 
         async fn spawn_actor(
@@ -354,8 +356,16 @@ mod tests {
     }
 
     fn task(config: Value) -> Step {
-        make_step("charge", "Charge".to_string(), StepType::StepTypeTask, config, None, None, None)
-            .unwrap()
+        make_step(
+            "charge",
+            "Charge".to_string(),
+            StepType::StepTypeTask,
+            config,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
     }
 
     async fn run(
@@ -370,7 +380,9 @@ mod tests {
             input: &input,
             attempt: 1,
         };
-        ActorStepDispatcher::new(service.clone()).dispatch(&ctx(), call).await
+        ActorStepDispatcher::new(service.clone())
+            .dispatch(&ctx(), call)
+            .await
     }
 
     fn actor_config() -> Value {
@@ -396,7 +408,10 @@ mod tests {
 
     #[test]
     fn test_error_text_is_the_message() {
-        assert_eq!(StepDispatchError::StepFailed("boom".into()).to_string(), "boom");
+        assert_eq!(
+            StepDispatchError::StepFailed("boom".into()).to_string(),
+            "boom"
+        );
     }
 
     #[test]
@@ -478,20 +493,28 @@ mod tests {
         let service = FakeActorService::answering(Ok(reply("reply", json!(1))));
         run(&service, actor_config()).await.unwrap();
         let seen = service.seen.lock().unwrap();
-        assert_eq!((seen[0].tenant.as_str(), seen[0].namespace.as_str()), ("tenant-a", "ns-a"));
+        assert_eq!(
+            (seen[0].tenant.as_str(), seen[0].namespace.as_str()),
+            ("tenant-a", "ns-a")
+        );
     }
 
     #[tokio::test]
     async fn test_dispatch_uses_the_default_timeout_without_one_in_the_config() {
         let service = FakeActorService::answering(Ok(reply("reply", json!(1))));
         run(&service, actor_config()).await.unwrap();
-        assert_eq!(service.seen.lock().unwrap()[0].timeout, Some(Duration::from_secs(30)));
+        assert_eq!(
+            service.seen.lock().unwrap()[0].timeout,
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[tokio::test]
     async fn test_invalid_config_sends_nothing() {
         let service = FakeActorService::answering(Ok(reply("reply", json!(1))));
-        let error = run(&service, json!({ "method": "charge" })).await.unwrap_err();
+        let error = run(&service, json!({ "method": "charge" }))
+            .await
+            .unwrap_err();
         assert!(matches!(error, StepDispatchError::InvalidStep(_)));
         assert!(service.seen.lock().unwrap().is_empty());
     }

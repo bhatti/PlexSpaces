@@ -52,7 +52,10 @@ pub struct ActorQuotaLimits {
 
 impl Default for ActorQuotaLimits {
     fn default() -> Self {
-        Self { default_max: DEFAULT_MAX_ACTORS_PER_TENANT as usize, overrides: HashMap::new() }
+        Self {
+            default_max: DEFAULT_MAX_ACTORS_PER_TENANT as usize,
+            overrides: HashMap::new(),
+        }
     }
 }
 
@@ -63,21 +66,32 @@ impl ActorQuotaLimits {
     /// A zero cap (default or override): the config has no "unlimited", and proto3 cannot tell an
     /// unset number from 0.
     pub fn from_config(quota: Option<&ActorQuota>) -> Result<Self, String> {
-        let Some(quota) = quota else { return Ok(Self::default()) };
+        let Some(quota) = quota else {
+            return Ok(Self::default());
+        };
         if quota.default_max_actors == 0 {
             return Err("actor_quota.default_max_actors must be positive".to_string());
         }
         if let Some((tenant, _)) = quota.tenant_overrides.iter().find(|(_, max)| **max == 0) {
-            return Err(format!("actor_quota.tenant_overrides['{tenant}'] must be positive"));
+            return Err(format!(
+                "actor_quota.tenant_overrides['{tenant}'] must be positive"
+            ));
         }
         Ok(Self {
             default_max: quota.default_max_actors as usize,
-            overrides: quota.tenant_overrides.iter().map(|(t, max)| (t.clone(), *max as usize)).collect(),
+            overrides: quota
+                .tenant_overrides
+                .iter()
+                .map(|(t, max)| (t.clone(), *max as usize))
+                .collect(),
         })
     }
 
     fn max_for(&self, tenant: &str) -> usize {
-        self.overrides.get(tenant).copied().unwrap_or(self.default_max)
+        self.overrides
+            .get(tenant)
+            .copied()
+            .unwrap_or(self.default_max)
     }
 }
 
@@ -90,7 +104,10 @@ pub(super) struct TenantActorQuota {
 
 impl TenantActorQuota {
     pub(super) fn new(limits: ActorQuotaLimits) -> Self {
-        Self { limits, counts: Mutex::default() }
+        Self {
+            limits,
+            counts: Mutex::default(),
+        }
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
@@ -133,7 +150,10 @@ impl TenantActorQuota {
         let mut counts = self.counts();
         // A removal without a counted entry means the count drifted from the inventory: loud in
         // debug builds, clamped in release so a drift never wraps the cap open.
-        debug_assert!(counts.contains_key(tenant), "removed an entry the quota never counted");
+        debug_assert!(
+            counts.contains_key(tenant),
+            "removed an entry the quota never counted"
+        );
         if let Some(held) = counts.get_mut(tenant) {
             *held = held.saturating_sub(1);
             if *held == 0 {
@@ -157,7 +177,10 @@ mod tests {
     }
 
     fn refused(result: Result<(), ActorRegistryError>) -> bool {
-        matches!(result, Err(ActorRegistryError::LimitReached(ACTOR_QUOTA_REACHED)))
+        matches!(
+            result,
+            Err(ActorRegistryError::LimitReached(ACTOR_QUOTA_REACHED))
+        )
     }
 
     #[test]
@@ -203,7 +226,11 @@ mod tests {
         let quota = quota(10, &[]);
         let admitted = std::thread::scope(|scope| {
             let attempts: Vec<_> = (0..50).map(|_| scope.spawn(|| quota.admit("t"))).collect();
-            attempts.into_iter().map(|attempt| attempt.join().unwrap()).filter(Result::is_ok).count()
+            attempts
+                .into_iter()
+                .map(|attempt| attempt.join().unwrap())
+                .filter(Result::is_ok)
+                .count()
         });
 
         assert_eq!(admitted, 10);
@@ -212,9 +239,15 @@ mod tests {
     #[test]
     fn a_missing_quota_gives_the_finite_default_and_a_zero_cap_is_rejected() {
         let limits = ActorQuotaLimits::from_config(None).unwrap();
-        assert_eq!(limits.max_for("any"), DEFAULT_MAX_ACTORS_PER_TENANT as usize);
+        assert_eq!(
+            limits.max_for("any"),
+            DEFAULT_MAX_ACTORS_PER_TENANT as usize
+        );
 
-        let zero_default = ActorQuota { default_max_actors: 0, tenant_overrides: HashMap::new() };
+        let zero_default = ActorQuota {
+            default_max_actors: 0,
+            tenant_overrides: HashMap::new(),
+        };
         assert_eq!(
             ActorQuotaLimits::from_config(Some(&zero_default)).unwrap_err(),
             "actor_quota.default_max_actors must be positive"
@@ -305,8 +338,14 @@ mod tests {
         register(&registry, &ctx, &actor("a")).await.unwrap();
 
         assert!(refused(register(&registry, &ctx, &actor("b")).await));
-        assert!(!registry.registered_actor_ids().await.contains(&actor("b")), "the refused actor is not registered");
-        registry.unregister_with_cleanup(&ctx, &actor("a")).await.unwrap();
+        assert!(
+            !registry.registered_actor_ids().await.contains(&actor("b")),
+            "the refused actor is not registered"
+        );
+        registry
+            .unregister_with_cleanup(&ctx, &actor("a"))
+            .await
+            .unwrap();
         assert!(register(&registry, &ctx, &actor("b")).await.is_ok());
     }
 
@@ -324,11 +363,20 @@ mod tests {
     async fn a_passivated_virtual_actor_holds_its_slot_and_its_activation_takes_none() {
         let registry = registry_with_cap(1).await;
         let ctx = scope("t");
-        registry.register_virtual_actor_index(&ctx, actor("v"), "counter".to_string()).await.unwrap();
+        registry
+            .register_virtual_actor_index(&ctx, actor("v"), "counter".to_string())
+            .await
+            .unwrap();
 
         assert!(refused(register(&registry, &ctx, &actor("b")).await));
-        assert!(register(&registry, &ctx, &actor("v")).await.is_ok(), "activation");
-        assert!(refused(register(&registry, &ctx, &actor("b")).await), "still one entry");
+        assert!(
+            register(&registry, &ctx, &actor("v")).await.is_ok(),
+            "activation"
+        );
+        assert!(
+            refused(register(&registry, &ctx, &actor("b")).await),
+            "still one entry"
+        );
     }
 
     #[tokio::test]
@@ -337,7 +385,9 @@ mod tests {
         let ctx = scope("t");
         register(&registry, &ctx, &actor("a")).await.unwrap();
 
-        let refusal = registry.register_virtual_actor_index(&ctx, actor("v"), "counter".to_string()).await;
+        let refusal = registry
+            .register_virtual_actor_index(&ctx, actor("v"), "counter".to_string())
+            .await;
 
         assert!(refused(refusal));
     }
@@ -348,7 +398,14 @@ mod tests {
         let ctx = scope("t");
         register(&registry, &ctx, &actor("a")).await.unwrap();
 
-        assert!(registry.ensure_actor_capacity_for(&ctx, &[actor("a")]).await.is_ok());
-        assert!(refused(registry.ensure_actor_capacity_for(&ctx, &[actor("a"), actor("b")]).await));
+        assert!(registry
+            .ensure_actor_capacity_for(&ctx, &[actor("a")])
+            .await
+            .is_ok());
+        assert!(refused(
+            registry
+                .ensure_actor_capacity_for(&ctx, &[actor("a"), actor("b")])
+                .await
+        ));
     }
 }

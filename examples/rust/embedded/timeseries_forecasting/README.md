@@ -90,11 +90,10 @@ cargo build
 ### Run the Example
 
 ```bash
-# Run single-node example
+# Run the example (single node)
+./scripts/run.sh
+# or the single-node variant
 ./scripts/run_single_node.sh
-
-# Run multi-node example (requires Redis)
-./scripts/run_multi_node.sh
 ```
 
 ### Test the Example
@@ -105,6 +104,12 @@ cargo test
 
 # Run integration tests
 cargo test --test integration
+```
+
+End to end (calls `scripts/test.sh`; needs a running node and a JWT, which `test.sh` generates):
+
+```bash
+./test.sh
 ```
 
 ## Example Workflow
@@ -146,3 +151,7 @@ This example demonstrates similar capabilities to Ray's time-series forecasting:
 - [Ray Time-Series Forecasting Example](https://docs.ray.io/en/latest/ray-overview/examples/e2e-timeseries/README.html)
 - [DLinear Paper](https://arxiv.org/abs/2205.13504)
 - [PlexSpaces Overview](../../../../README.md)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [SDK](../../../../docs/sdk.md) · [Actor system](../../../../docs/actor-system.md)

@@ -6,8 +6,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -239,7 +239,8 @@ mod sqlite_tests {
 
         println!("=== Step 3: Flush after before_method ===");
         storage.flush().await.unwrap();
-        let entries_after_before_flush = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
+        let entries_after_before_flush =
+            storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after before_method (after flush): {}",
             entries_after_before_flush.len()
@@ -308,11 +309,17 @@ mod sqlite_tests {
 
         storage1.flush().await.unwrap();
 
-        let entries1 = storage1.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
+        let entries1 = storage1
+            .replay_from(&test_ctx(), actor_id, 0)
+            .await
+            .unwrap();
         println!("Entries using storage1: {}", entries1.len());
 
         let storage2 = storage1.clone();
-        let entries2 = storage2.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
+        let entries2 = storage2
+            .replay_from(&test_ctx(), actor_id, 0)
+            .await
+            .unwrap();
         println!("Entries using storage2 (clone): {}", entries2.len());
 
         assert_eq!(entries1.len(), 2, "storage1 should see entries");
@@ -414,7 +421,10 @@ mod sqlite_tests {
             .unwrap();
         storage1.flush().await.unwrap();
 
-        let entries1 = storage1.replay_from(&test_ctx(), actor_id1, 0).await.unwrap();
+        let entries1 = storage1
+            .replay_from(&test_ctx(), actor_id1, 0)
+            .await
+            .unwrap();
         println!("Entries with checkpoint_interval=10: {}", entries1.len());
 
         println!("=== Test 2: checkpoint_interval=1000 ===");
@@ -450,7 +460,10 @@ mod sqlite_tests {
             .unwrap();
         storage2.flush().await.unwrap();
 
-        let entries2 = storage2.replay_from(&test_ctx(), actor_id2, 0).await.unwrap();
+        let entries2 = storage2
+            .replay_from(&test_ctx(), actor_id2, 0)
+            .await
+            .unwrap();
         println!("Entries with checkpoint_interval=1000: {}", entries2.len());
 
         assert_eq!(entries1.len(), 2, "checkpoint_interval=10 should work");
@@ -604,7 +617,10 @@ mod sqlite_tests {
         storage1.append_entry(&test_ctx(), &entry).await.unwrap();
         storage1.flush().await.unwrap();
 
-        let entries = storage2.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
+        let entries = storage2
+            .replay_from(&test_ctx(), actor_id, 0)
+            .await
+            .unwrap();
         println!("Entries from cloned storage: {}", entries.len());
         assert_eq!(entries.len(), 1, "Cloned storage should see entries");
     }
@@ -763,7 +779,9 @@ mod sqlite_tests {
         let actor_id = "debug-minimal";
 
         println!("=== Step 1: Attach facet ===");
-        let attach_result = facet.on_attach(actor_id, crate::suite::attach_config()).await;
+        let attach_result = facet
+            .on_attach(actor_id, crate::suite::attach_config())
+            .await;
         println!("Attach result: {:?}", attach_result);
         assert!(attach_result.is_ok(), "Attach should succeed");
 
@@ -856,7 +874,10 @@ mod sqlite_tests {
             .unwrap();
         storage1.flush().await.unwrap();
 
-        let entries1 = storage1.replay_from(&test_ctx(), actor_id1, 0).await.unwrap();
+        let entries1 = storage1
+            .replay_from(&test_ctx(), actor_id1, 0)
+            .await
+            .unwrap();
         println!(
             "Entries with replay_on_activation=false: {}",
             entries1.len()
@@ -896,7 +917,10 @@ mod sqlite_tests {
             .unwrap();
         storage2.flush().await.unwrap();
 
-        let entries2 = storage2.replay_from(&test_ctx(), actor_id2, 0).await.unwrap();
+        let entries2 = storage2
+            .replay_from(&test_ctx(), actor_id2, 0)
+            .await
+            .unwrap();
         println!("Entries with replay_on_activation=true: {}", entries2.len());
         assert_eq!(entries2.len(), 2, "Should have 2 entries");
     }
@@ -1036,7 +1060,10 @@ mod sqlite_tests {
             .unwrap();
         storage.flush().await.unwrap();
 
-        let entries_facet = storage.replay_from(&test_ctx(), actor_id2, 0).await.unwrap();
+        let entries_facet = storage
+            .replay_from(&test_ctx(), actor_id2, 0)
+            .await
+            .unwrap();
         println!("Entries from facet write: {}", entries_facet.len());
         assert_eq!(
             entries_facet.len(),
@@ -1138,7 +1165,10 @@ mod sqlite_tests {
         let entries_1 = storage.replay_from(&test_ctx(), actor_id, 1).await.unwrap();
         println!("Entries with from_sequence=1: {}", entries_1.len());
 
-        let stats = storage.get_stats(&test_ctx(), Some(actor_id)).await.unwrap();
+        let stats = storage
+            .get_stats(&test_ctx(), Some(actor_id))
+            .await
+            .unwrap();
         println!("Stats for actor: total_entries={}", stats.total_entries);
     }
 
@@ -1161,7 +1191,9 @@ mod sqlite_tests {
         let actor_id = "debug-step";
 
         println!("=== Step 1: on_attach ===");
-        let attach_result = facet.on_attach(actor_id, crate::suite::attach_config()).await;
+        let attach_result = facet
+            .on_attach(actor_id, crate::suite::attach_config())
+            .await;
         println!("Attach result: {:?}", attach_result);
 
         let checkpoint_result = storage.get_latest_checkpoint(&test_ctx(), actor_id).await;

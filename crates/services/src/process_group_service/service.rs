@@ -23,11 +23,11 @@ use async_trait::async_trait;
 use tracing::{debug, trace};
 
 use plexspaces_actor::actor_context::ProcessGroupService;
-use plexspaces_service_traits::PublishOutcome;
 use plexspaces_actor::process_groups::ProcessGroupError;
 use plexspaces_actor::{DiscoverOptions, RequestContext, RequestContextExt};
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+use plexspaces_service_traits::PublishOutcome;
 
 use super::state::{LocalGroupState, LocalMembership, ProcessGroupServiceImpl};
 
@@ -85,7 +85,10 @@ impl ProcessGroupServiceImpl {
     ) -> PublishOutcome {
         use futures::StreamExt;
         let Some(registry) = self.service_locator.actor_registry().await else {
-            return PublishOutcome { delivered: 0, failed: recipients.len() as u32 };
+            return PublishOutcome {
+                delivered: 0,
+                failed: recipients.len() as u32,
+            };
         };
         let results: Vec<bool> = futures::stream::iter(recipients)
             .map(|member| {
@@ -107,7 +110,10 @@ impl ProcessGroupServiceImpl {
             .collect()
             .await;
         let delivered = results.iter().filter(|ok| **ok).count() as u32;
-        PublishOutcome { delivered, failed: results.len() as u32 - delivered }
+        PublishOutcome {
+            delivered,
+            failed: results.len() as u32 - delivered,
+        }
     }
 
     /// Registers `actor_id` in the local cache (or raises its join count) and merges `topics`;
@@ -286,9 +292,16 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
                 },
             )
             .await?;
-        for membership in memberships.into_iter().filter(|r| r.object_id.starts_with(&member_prefix)) {
+        for membership in memberships
+            .into_iter()
+            .filter(|r| r.object_id.starts_with(&member_prefix))
+        {
             object_registry
-                .unregister(ctx, ObjectType::ObjectTypeProcessGroup, &membership.object_id)
+                .unregister(
+                    ctx,
+                    ObjectType::ObjectTypeProcessGroup,
+                    &membership.object_id,
+                )
                 .await?;
         }
 
@@ -540,7 +553,8 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
         metrics::histogram!("plexspaces_process_groups_fanout_size")
             .record(f64::from(outcome.delivered + outcome.failed));
         if outcome.failed > 0 {
-            self.count_operation("plexspaces_process_groups_publish_failures_total", ctx).await;
+            self.count_operation("plexspaces_process_groups_publish_failures_total", ctx)
+                .await;
         }
 
         Ok(outcome)

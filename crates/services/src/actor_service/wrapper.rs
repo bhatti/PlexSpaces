@@ -45,15 +45,15 @@ use plexspaces_proto::common::v1::Empty;
 
 use super::service::ActorServiceImpl;
 
-/// Newtype wrapper for Arc<ActorServiceImpl> to implement ActorServiceTrait
+/// Newtype wrapper for `Arc<ActorServiceImpl>` to implement ActorServiceTrait
 ///
 /// This wrapper exists to satisfy Rust's orphan rules - we can't implement
-/// a foreign trait (ActorServiceTrait) for a foreign type (Arc<T>), but we
+/// a foreign trait (ActorServiceTrait) for a foreign type (`Arc<T>`), but we
 /// can implement it for our own newtype.
 ///
 /// ## Why This Exists
 /// Tonic's ActorServiceServer requires a type that implements ActorService.
-/// By wrapping Arc<ActorServiceImpl> in a newtype, we can:
+/// By wrapping `Arc<ActorServiceImpl>` in a newtype, we can:
 /// 1. Clone the Arc for the gRPC server (which needs ownership)
 /// 2. Keep references for other uses (registration, local routing)
 /// 3. Follow the Node pattern for lifecycle management

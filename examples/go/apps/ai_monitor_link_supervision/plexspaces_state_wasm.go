@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AuditLogActor after each message.
+// MarshalStateWASM snapshots AuditLogActor for a checkpoint.
 func (a *AuditLogActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"events":      stateEnc_Slice_string(a.Events),
@@ -28,7 +28,7 @@ func (a *AuditLogActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots PipelineSupervisor after each message.
+// MarshalStateWASM snapshots PipelineSupervisor for a checkpoint.
 func (a *PipelineSupervisor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":         a.ActorID,
@@ -51,7 +51,7 @@ func (a *PipelineSupervisor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ValidatorAgent after each message.
+// MarshalStateWASM snapshots ValidatorAgent for a checkpoint.
 func (a *ValidatorAgent) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":         a.ActorID,

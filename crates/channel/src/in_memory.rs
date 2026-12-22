@@ -18,7 +18,6 @@
 
 //! In-memory channel with queue semantics: claims, visibility timeout, ack/nack, dead-letter
 //!
-//! ## Purpose
 //! Fast same-node queue between actors, pools and services. With
 //! `DeliveryGuarantee::AtLeastOnce` it implements the full queue contract documented on
 //! [`Channel`]: `receive` claims messages for the visibility timeout, any number of consumers
@@ -205,12 +204,10 @@ struct Budget {
 
 /// In-memory channel
 ///
-/// ## Purpose
 /// Same-node queue with the queue contract of [`Channel`] (competing consumers, visibility
 /// timeout, ack/nack, dead-lettering) for elastic actor pools, GenServer request queues and
 /// event buses.
 ///
-/// ## Architecture Context
 /// - **Delivery**: claims only when the config asks for `AtLeastOnce` (see module docs);
 ///   otherwise `receive` consumes.
 /// - **Bounded/Unbounded**: `capacity` bounds unsettled messages (0 = unbounded); senders block
@@ -220,10 +217,6 @@ struct Budget {
 ///   [`InMemoryChannel::dead_letters`].
 /// - **Scope**: each instance is private to its creator and carries the [`ChannelScope`] it was
 ///   created for; it labels metrics and nothing else can reach its queue.
-///
-/// ## Performance
-/// - Latency: < 10μs for send/receive
-/// - Memory: ~100 bytes per pending message plus the payload
 pub struct InMemoryChannel {
     config: ChannelConfig,
     scope: ChannelScope,
@@ -246,36 +239,9 @@ pub struct InMemoryChannel {
 impl InMemoryChannel {
     /// Create a new in-memory channel on the system clock
     ///
-    /// ## Arguments
-    /// * `scope` - Tenant and namespace the channel belongs to
-    /// * `config` - Channel configuration from proto
-    ///
-    /// ## Returns
-    /// New InMemoryChannel instance
-    ///
     /// ## Errors
     /// - [`ChannelError::InvalidConfiguration`]: wrong provider or an out-of-range
     ///   `visibility_timeout`
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_channel::*;
-    /// # use plexspaces_proto::channel::v1::*;
-    /// # async fn example() -> ChannelResult<()> {
-    /// let config = ChannelConfig {
-    ///     name: "work-queue".to_string(),
-    ///     provider: ChannelProvider::ChannelProviderInMemory as i32,
-    ///     capacity: 100,
-    ///     delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
-    ///     ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
-    ///     ..Default::default()
-    /// };
-    ///
-    /// let scope = ChannelScope::new("tenant", "ns");
-    /// let channel = InMemoryChannel::new(&scope, config).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn new(scope: &ChannelScope, config: ChannelConfig) -> ChannelResult<Self> {
         Self::with_clock(scope, config, Arc::new(SystemClock)).await
     }
@@ -328,7 +294,10 @@ impl InMemoryChannel {
         self.state.lock().expect("in-memory channel state lock")
     }
 
-    fn in_memory_timeout(&self, pick: fn(&plexspaces_proto::channel::v1::InMemoryConfig) -> &Option<prost_types::Duration>) -> Option<Duration> {
+    fn in_memory_timeout(
+        &self,
+        pick: fn(&plexspaces_proto::channel::v1::InMemoryConfig) -> &Option<prost_types::Duration>,
+    ) -> Option<Duration> {
         match self.config.backend_config.as_ref()? {
             channel_config::BackendConfig::InMemory(cfg) => pick(cfg).as_ref().map(|d| {
                 Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64)
@@ -374,14 +343,20 @@ impl InMemoryChannel {
         state.release_due(now);
         let mut batch = Vec::new();
         while batch.len() < max as usize {
-            let Some((_, mut entry)) = state.ready.pop_first() else { break };
+            let Some((_, mut entry)) = state.ready.pop_first() else {
+                break;
+            };
             entry.message.delivery_count = entry.delivered;
             if self.claims {
                 // The queue must keep the original for redelivery (expiry, nack), so the
                 // consumer's copy is inherent to at-least-once; at-most-once moves it instead.
                 batch.push(entry.message.clone());
                 let key = (now + self.visibility.as_millis() as i64, entry.seq);
-                state.claims_by_id.entry(entry.message.id.clone()).or_default().push(key);
+                state
+                    .claims_by_id
+                    .entry(entry.message.id.clone())
+                    .or_default()
+                    .push(key);
                 state.claimed.insert(key, entry);
             } else {
                 batch.push(entry.message);
@@ -439,7 +414,9 @@ impl InMemoryChannel {
     }
 
     async fn reserve_capacity(&self) -> ChannelResult<()> {
-        let Some(permits) = &self.capacity else { return Ok(()) };
+        let Some(permits) = &self.capacity else {
+            return Ok(());
+        };
         let closed = || ChannelError::ChannelClosed(self.config.name.clone());
         let permit = match self.get_send_timeout() {
             Some(limit) => timeout(limit, permits.acquire())
@@ -479,7 +456,14 @@ impl Channel for InMemoryChannel {
             let mut state = self.lock();
             let seq = state.next_seq;
             state.next_seq += 1;
-            state.ready.insert(seq, Entry { seq, message, delivered: 0 });
+            state.ready.insert(
+                seq,
+                Entry {
+                    seq,
+                    message,
+                    delivered: 0,
+                },
+            );
         }
         self.available.notify_waiters();
         self.telemetry.sent(ChannelOperation::Send, start);
@@ -563,30 +547,43 @@ impl Channel for InMemoryChannel {
     }
 
     /// Requeues or dead-letters; a requeue with a `delay` stays hidden for that long.
-    async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        message_id: &str,
+        requeue: bool,
+        delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         if !self.claims {
             return Ok(());
         }
         let entry = self
             .take_live_claim(message_id)
             .inspect_err(|_| self.telemetry.failed(ChannelOperation::Nack))?;
-        let visible_at = delay
-            .filter(|d| !d.is_zero())
-            .map(|d| self.clock.now_ms().saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
+        let visible_at = delay.filter(|d| !d.is_zero()).map(|d| {
+            self.clock
+                .now_ms()
+                .saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        });
         let (fate, delivered) = self.lock().fail(entry, requeue, &self.budget, visible_at);
         match fate {
             Fate::Requeued => {
                 self.available.notify_waiters();
-                self.telemetry.nacked(message_id, ChannelOutcome::Requeued, delivered);
+                self.telemetry
+                    .nacked(message_id, ChannelOutcome::Requeued, delivered);
             }
             Fate::DeadLettered => {
                 self.release_capacity(1);
-                let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
+                let reason = if requeue {
+                    "max_retries_exceeded"
+                } else {
+                    "rejected"
+                };
                 self.telemetry.dead_lettered(message_id, delivered, reason);
             }
             Fate::Dropped => {
                 self.release_capacity(1);
-                self.telemetry.nacked(message_id, ChannelOutcome::Dropped, delivered);
+                self.telemetry
+                    .nacked(message_id, ChannelOutcome::Dropped, delivered);
             }
         }
         Ok(())
@@ -643,12 +640,14 @@ mod tests {
             delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
             dlq_enabled: options.dead_letter_queue.is_some(),
             dead_letter_queue: options.dead_letter_queue.clone().unwrap_or_default(),
-            retry_policy: options
-                .max_retries
-                .map(|max_attempts| RetryPolicy { max_attempts, ..Default::default() }),
-            visibility_timeout: options
-                .visibility_timeout
-                .map(|t| ProtoDuration { seconds: t.as_secs() as i64, nanos: 0 }),
+            retry_policy: options.max_retries.map(|max_attempts| RetryPolicy {
+                max_attempts,
+                ..Default::default()
+            }),
+            visibility_timeout: options.visibility_timeout.map(|t| ProtoDuration {
+                seconds: t.as_secs() as i64,
+                nanos: 0,
+            }),
             ..Default::default()
         }
     }
@@ -665,15 +664,26 @@ mod tests {
             ChannelProvider::ChannelProviderInMemory
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            options: &Options,
+        ) -> Arc<dyn Channel> {
             let key = (scope.clone(), name.to_string());
             if let Some(open) = self.channels.lock().unwrap().get(&key) {
                 return open.clone();
             }
-            let channel = InMemoryChannel::with_clock(scope, queue_config(name, options), self.clock.clone())
-                .await
-                .unwrap();
-            self.channels.lock().unwrap().entry(key).or_insert(Arc::new(channel)).clone()
+            let channel =
+                InMemoryChannel::with_clock(scope, queue_config(name, options), self.clock.clone())
+                    .await
+                    .unwrap();
+            self.channels
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert(Arc::new(channel))
+                .clone()
         }
 
         async fn dead_lettered(&self, _: &ChannelScope, _: &str, channel: &dyn Channel) -> usize {
@@ -726,13 +736,17 @@ mod tests {
             visibility_timeout: proto_secs(10),
             ..config(capacity, None)
         };
-        InMemoryChannel::with_clock(&scope(), config, clock).await.unwrap()
+        InMemoryChannel::with_clock(&scope(), config, clock)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
     async fn creates_bounded_and_unbounded_channels_in_a_scope() {
         for capacity in [0, 10] {
-            let channel = InMemoryChannel::new(&scope(), config(capacity, None)).await.unwrap();
+            let channel = InMemoryChannel::new(&scope(), config(capacity, None))
+                .await
+                .unwrap();
             assert_eq!(channel.get_config().capacity, capacity);
             assert_eq!(channel.scope(), &scope());
             assert!(!channel.is_closed());
@@ -757,7 +771,9 @@ mod tests {
 
     #[tokio::test]
     async fn at_most_once_receive_consumes_and_ack_nack_are_no_ops() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         channel.send(message("a")).await.unwrap();
         let received = channel.receive(10).await.unwrap();
         assert_eq!(received[0].id, "a");
@@ -769,7 +785,9 @@ mod tests {
 
     #[tokio::test]
     async fn receive_returns_what_is_queued_without_waiting_for_max() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         for id in ["a", "b", "c"] {
             channel.send(message(id)).await.unwrap();
         }
@@ -781,30 +799,52 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn receive_times_out_on_an_empty_channel() {
-        let channel = InMemoryChannel::new(&scope(), config(0, Some(1))).await.unwrap();
-        assert!(matches!(channel.receive(1).await, Err(ChannelError::Timeout(_))));
+        let channel = InMemoryChannel::new(&scope(), config(0, Some(1)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            channel.receive(1).await,
+            Err(ChannelError::Timeout(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]
     async fn send_times_out_on_a_full_bounded_channel() {
-        let channel = InMemoryChannel::new(&scope(), config(1, Some(1))).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(1, Some(1)))
+            .await
+            .unwrap();
         channel.send(message("fits")).await.unwrap();
-        assert!(matches!(channel.send(message("blocked")).await, Err(ChannelError::Timeout(_))));
+        assert!(matches!(
+            channel.send(message("blocked")).await,
+            Err(ChannelError::Timeout(_))
+        ));
         assert_eq!(channel.get_stats().await.unwrap().messages_failed, 1);
     }
 
     #[tokio::test]
     async fn closed_channel_rejects_send_and_publish() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         channel.close().await.unwrap();
         assert!(channel.is_closed());
-        assert!(matches!(channel.send(message("x")).await, Err(ChannelError::ChannelClosed(_))));
-        assert!(matches!(channel.publish(message("x")).await, Err(ChannelError::ChannelClosed(_))));
+        assert!(matches!(
+            channel.send(message("x")).await,
+            Err(ChannelError::ChannelClosed(_))
+        ));
+        assert!(matches!(
+            channel.publish(message("x")).await,
+            Err(ChannelError::ChannelClosed(_))
+        ));
     }
 
     #[tokio::test]
     async fn close_wakes_a_blocked_receiver_with_channel_closed() {
-        let channel = Arc::new(InMemoryChannel::new(&scope(), config(0, None)).await.unwrap());
+        let channel = Arc::new(
+            InMemoryChannel::new(&scope(), config(0, None))
+                .await
+                .unwrap(),
+        );
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let waiting = {
             let channel = channel.clone();
@@ -819,16 +859,24 @@ mod tests {
         };
         started_rx.await.unwrap();
         channel.close().await.unwrap();
-        assert!(matches!(waiting.await.unwrap(), Err(ChannelError::ChannelClosed(_))));
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Err(ChannelError::ChannelClosed(_))
+        ));
     }
 
     #[tokio::test]
     async fn a_closed_channel_drains_before_receive_reports_closed() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         channel.send(message("last")).await.unwrap();
         channel.close().await.unwrap();
         assert_eq!(channel.receive(10).await.unwrap()[0].id, "last");
-        assert!(matches!(channel.receive(1).await, Err(ChannelError::ChannelClosed(_))));
+        assert!(matches!(
+            channel.receive(1).await,
+            Err(ChannelError::ChannelClosed(_))
+        ));
         assert!(channel.try_receive(1).await.unwrap().is_empty());
     }
 
@@ -843,12 +891,19 @@ mod tests {
         };
         tokio::task::yield_now().await;
         channel.close().await.unwrap();
-        assert!(matches!(waiting.await.unwrap(), Err(ChannelError::ChannelClosed(_))));
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Err(ChannelError::ChannelClosed(_))
+        ));
     }
 
     #[tokio::test]
     async fn close_fails_a_sender_blocked_on_capacity() {
-        let channel = Arc::new(InMemoryChannel::new(&scope(), config(1, None)).await.unwrap());
+        let channel = Arc::new(
+            InMemoryChannel::new(&scope(), config(1, None))
+                .await
+                .unwrap(),
+        );
         channel.send(message("fits")).await.unwrap();
         let mut blocked = Box::pin(channel.send(message("blocked")));
         assert!(futures::poll!(&mut blocked).is_pending());
@@ -858,13 +913,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_tenant_cannot_own_a_channel() {
-        let err = InMemoryChannel::new(&ChannelScope::new("", "ns"), config(0, None)).await.err();
+        let err = InMemoryChannel::new(&ChannelScope::new("", "ns"), config(0, None))
+            .await
+            .err();
         assert!(matches!(err, Some(ChannelError::InvalidConfiguration(_))));
     }
 
     #[tokio::test]
     async fn publish_reaches_every_subscriber() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         let mut first = channel.subscribe(None).await.unwrap();
         let mut second = channel.subscribe(None).await.unwrap();
         assert_eq!(channel.publish(message("event")).await.unwrap(), 2);
@@ -874,37 +933,56 @@ mod tests {
 
     #[tokio::test]
     async fn publish_before_any_subscribe_does_not_allocate_the_broadcast_channel() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         assert_eq!(channel.publish(message("m")).await.unwrap(), 0);
         assert!(channel.broadcast_tx.get().is_none());
     }
 
     #[tokio::test]
     async fn stats_track_sent_received_and_pending() {
-        let channel = InMemoryChannel::new(&scope(), config(10, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(10, None))
+            .await
+            .unwrap();
         for id in ["a", "b", "c"] {
             channel.send(message(id)).await.unwrap();
         }
         channel.try_receive(2).await.unwrap();
         let stats = channel.get_stats().await.unwrap();
         assert_eq!(
-            (stats.messages_sent, stats.messages_received, stats.messages_pending),
+            (
+                stats.messages_sent,
+                stats.messages_received,
+                stats.messages_pending
+            ),
             (3, 2, 1)
         );
     }
 
     #[tokio::test]
     async fn full_bounded_channel_blocks_the_sender_until_a_receive_makes_room() {
-        let channel = InMemoryChannel::new(&scope(), config(2, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(2, None))
+            .await
+            .unwrap();
         channel.send(message("a")).await.unwrap();
         channel.send(message("b")).await.unwrap();
 
         let mut blocked = Box::pin(channel.send(message("c")));
-        assert!(futures::poll!(&mut blocked).is_pending(), "send must block at capacity");
+        assert!(
+            futures::poll!(&mut blocked).is_pending(),
+            "send must block at capacity"
+        );
 
         assert_eq!(channel.receive(1).await.unwrap()[0].id, "a");
         assert_eq!(blocked.await.unwrap(), "c");
-        let ids: Vec<_> = channel.receive(10).await.unwrap().into_iter().map(|m| m.id).collect();
+        let ids: Vec<_> = channel
+            .receive(10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(ids, ["b", "c"]);
     }
 
@@ -915,7 +993,10 @@ mod tests {
         let claimed = channel.receive(1).await.unwrap();
 
         let mut blocked = Box::pin(channel.send(message("b")));
-        assert!(futures::poll!(&mut blocked).is_pending(), "a claimed message still counts");
+        assert!(
+            futures::poll!(&mut blocked).is_pending(),
+            "a claimed message still counts"
+        );
 
         channel.ack(&claimed[0].id).await.unwrap();
         assert_eq!(blocked.await.unwrap(), "b");
@@ -923,7 +1004,11 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_senders_beyond_capacity_all_complete_as_the_consumer_drains() {
-        let channel = Arc::new(InMemoryChannel::new(&scope(), config(3, None)).await.unwrap());
+        let channel = Arc::new(
+            InMemoryChannel::new(&scope(), config(3, None))
+                .await
+                .unwrap(),
+        );
         let senders: Vec<_> = (0..10)
             .map(|i| {
                 let channel = channel.clone();
@@ -942,7 +1027,9 @@ mod tests {
 
     #[tokio::test]
     async fn unbounded_channel_never_blocks_the_sender() {
-        let channel = InMemoryChannel::new(&scope(), config(0, None)).await.unwrap();
+        let channel = InMemoryChannel::new(&scope(), config(0, None))
+            .await
+            .unwrap();
         for i in 0..5_000 {
             channel.send(message(&i.to_string())).await.unwrap();
         }
@@ -954,7 +1041,10 @@ mod tests {
         let channel = Arc::new(claiming(0, Arc::new(PausedClock::start())).await);
         channel.send(message("m")).await.unwrap();
         let first = channel.receive(1).await.unwrap();
-        channel.nack(&first[0].id, true, Some(Duration::from_secs(5))).await.unwrap();
+        channel
+            .nack(&first[0].id, true, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
         // Nothing is claimable until the delay ends; paused time jumps there once idle.
         let again = channel.receive(1).await.unwrap();
         assert_eq!((again[0].id.as_str(), again[0].delivery_count), ("m", 1));
@@ -969,12 +1059,19 @@ mod tests {
         // The queue is empty (the message is claimed): this receive blocks until the ten second
         // claim expires; paused time jumps there as soon as every task is idle.
         let redelivered = channel.receive(1).await.unwrap();
-        assert_eq!((redelivered[0].id.as_str(), redelivered[0].delivery_count), ("m", 1));
+        assert_eq!(
+            (redelivered[0].id.as_str(), redelivered[0].delivery_count),
+            ("m", 1)
+        );
     }
 
     #[tokio::test]
     async fn a_blocked_receiver_wakes_on_a_send_from_another_task() {
-        let channel = Arc::new(InMemoryChannel::new(&scope(), config(0, None)).await.unwrap());
+        let channel = Arc::new(
+            InMemoryChannel::new(&scope(), config(0, None))
+                .await
+                .unwrap(),
+        );
         let waiting = {
             let channel = channel.clone();
             tokio::spawn(async move { channel.receive(1).await })
@@ -994,9 +1091,19 @@ mod tests {
         channel.nack(&first[0].id, true, None).await.unwrap();
         let second = channel.try_receive(2).await.unwrap();
         let ids: Vec<_> = second.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["a", "b"], "the requeued message keeps the head of the queue");
+        assert_eq!(
+            ids,
+            ["a", "b"],
+            "the requeued message keeps the head of the queue"
+        );
         clock.advance(Duration::from_secs(11));
-        let ids: Vec<_> = channel.try_receive(3).await.unwrap().into_iter().map(|m| m.id).collect();
+        let ids: Vec<_> = channel
+            .try_receive(3)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(ids, ["a", "b", "c"]);
     }
 
@@ -1006,7 +1113,9 @@ mod tests {
             dead_letter_queue: Some("dlq".into()),
             ..Options::default()
         };
-        let with_dlq = InMemoryChannel::new(&scope(), queue_config("q", &options)).await.unwrap();
+        let with_dlq = InMemoryChannel::new(&scope(), queue_config("q", &options))
+            .await
+            .unwrap();
         with_dlq.send(message("bad")).await.unwrap();
         let bad = with_dlq.try_receive(1).await.unwrap();
         with_dlq.nack(&bad[0].id, false, None).await.unwrap();
@@ -1014,18 +1123,28 @@ mod tests {
         assert_eq!((dead[0].id.as_str(), dead[0].delivery_count), ("bad", 1));
         assert_eq!(with_dlq.get_stats().await.unwrap().messages_pending, 0);
 
-        let no_dlq = InMemoryChannel::new(&scope(), queue_config("q", &Options::default())).await.unwrap();
+        let no_dlq = InMemoryChannel::new(&scope(), queue_config("q", &Options::default()))
+            .await
+            .unwrap();
         no_dlq.send(message("bad")).await.unwrap();
         let bad = no_dlq.try_receive(1).await.unwrap();
         no_dlq.nack(&bad[0].id, false, None).await.unwrap();
         assert!(no_dlq.dead_letters().is_empty());
-        assert_eq!(no_dlq.get_stats().await.unwrap().backend_stats["dead_lettered"], "0");
+        assert_eq!(
+            no_dlq.get_stats().await.unwrap().backend_stats["dead_lettered"],
+            "0"
+        );
     }
 
     #[tokio::test]
     async fn the_dead_letter_list_keeps_only_the_latest_messages() {
-        let options = Options { dead_letter_queue: Some("dlq".into()), ..Options::default() };
-        let channel = InMemoryChannel::new(&scope(), queue_config("q", &options)).await.unwrap();
+        let options = Options {
+            dead_letter_queue: Some("dlq".into()),
+            ..Options::default()
+        };
+        let channel = InMemoryChannel::new(&scope(), queue_config("q", &options))
+            .await
+            .unwrap();
         for i in 0..MAX_RETAINED_DEAD_LETTERS + 5 {
             channel.send(message(&i.to_string())).await.unwrap();
         }
@@ -1036,7 +1155,8 @@ mod tests {
         let kept = channel.dead_letters();
         assert_eq!(kept.len(), MAX_RETAINED_DEAD_LETTERS);
         assert_eq!(kept[0].id, "5");
-        let total = channel.get_stats().await.unwrap().backend_stats["dead_lettered"].parse::<usize>();
+        let total =
+            channel.get_stats().await.unwrap().backend_stats["dead_lettered"].parse::<usize>();
         assert_eq!(total.unwrap(), MAX_RETAINED_DEAD_LETTERS + 5);
     }
 
@@ -1048,7 +1168,10 @@ mod tests {
         assert_eq!(channel.try_receive(5).await.unwrap().len(), 2);
         channel.ack("dup").await.unwrap();
         channel.ack("dup").await.unwrap();
-        assert!(matches!(channel.ack("dup").await, Err(ChannelError::MessageNotFound(_))));
+        assert!(matches!(
+            channel.ack("dup").await,
+            Err(ChannelError::MessageNotFound(_))
+        ));
         assert_eq!(channel.get_stats().await.unwrap().messages_pending, 0);
     }
 }

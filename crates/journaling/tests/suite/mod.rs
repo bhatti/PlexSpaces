@@ -19,9 +19,9 @@ pub mod replay_integration;
 pub mod replay_isolation;
 pub mod side_effect_caching;
 pub mod sqlite_persistence;
+pub mod storage_contract;
 pub mod timer_facet_tests;
 pub mod truncation_tests;
-pub mod storage_contract;
 
 /// Tenant used by every journaling integration test (storage ctx and facet attach scope).
 pub const TEST_TENANT: &str = "tenant";

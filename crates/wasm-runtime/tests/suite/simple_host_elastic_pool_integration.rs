@@ -11,9 +11,9 @@
 #[cfg(feature = "component-model")]
 mod tests {
     use async_trait::async_trait;
-    use plexspaces_actor::{ActorId};
-    use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
+    use plexspaces_actor::ActorId;
     use plexspaces_proto::pool::v1::{ActorHandle, PoolConfig, PoolMetrics};
+    use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
     use plexspaces_wasm_runtime::simple_component_host::plexspaces::actor::host_pool::Host;
     use plexspaces_wasm_runtime::simple_component_host::SimpleHostImpl;
     use plexspaces_wasm_runtime::HostFunctions;
@@ -352,9 +352,17 @@ mod tests {
         let recorder = Arc::new(ScopeRecorder::default());
         let host_functions = Arc::new(
             HostFunctions::with_all_services(
-                None, None, None, None, None, None, None, None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 Some(recorder.clone() as Arc<dyn ElasticPoolService>),
-                None, None,
+                None,
+                None,
             )
             .with_tenant("acme".to_string(), "orders".to_string()),
         );
@@ -375,8 +383,14 @@ mod tests {
             vec![("acme".to_string(), "orders".to_string())],
             "the pool sees the guest's deployed tenant and namespace, never a guest value"
         );
-        assert!(checkout.starts_with("pool_checkout failed: POOL_SERVICE_ERROR_QUOTA_EXCEEDED: "), "{checkout}");
-        assert!(checkin.starts_with("pool_checkin failed: POOL_SERVICE_ERROR_INVALID_CHECKOUT: "), "{checkin}");
+        assert!(
+            checkout.starts_with("pool_checkout failed: POOL_SERVICE_ERROR_QUOTA_EXCEEDED: "),
+            "{checkout}"
+        );
+        assert!(
+            checkin.starts_with("pool_checkin failed: POOL_SERVICE_ERROR_INVALID_CHECKOUT: "),
+            "{checkin}"
+        );
     }
 
     #[tokio::test]

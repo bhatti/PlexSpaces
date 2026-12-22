@@ -21,7 +21,7 @@
 use super::support::*;
 
 // ============================================================================
-// Phase 3: Actor Resource Requirements Tests
+// Actor resource requirements
 // ============================================================================
 
 /// Helper to create an actor config with resource requirements
@@ -83,12 +83,16 @@ async fn test_register_actor_with_config() {
         .build()
         .await;
 
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -96,7 +100,10 @@ async fn test_register_actor_with_config() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     // Register actor with MessageSender (mailbox is internal)
@@ -106,7 +113,10 @@ async fn test_register_actor_with_config() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -128,13 +138,17 @@ async fn test_register_actor_with_config() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     let config = create_actor_config_with_resources(2.0, 1024 * 1024 * 512, 1024 * 1024 * 1024, 0);
 
     // Update actor registration with config (idempotent - actor already registered)
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -149,7 +163,8 @@ async fn test_register_actor_with_config() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Verify config is stored
@@ -184,12 +199,16 @@ async fn test_register_actor_without_config() {
         .build()
         .await;
 
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -197,7 +216,10 @@ async fn test_register_actor_without_config() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     // Register actor with MessageSender (mailbox is internal)
@@ -207,7 +229,10 @@ async fn test_register_actor_without_config() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -229,7 +254,8 @@ async fn test_register_actor_without_config() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Actor already registered - no need to update config
     let _actor_registry = get_actor_registry(&node).await;
@@ -252,12 +278,16 @@ async fn test_unregister_actor_removes_config() {
         .build()
         .await;
 
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -265,7 +295,10 @@ async fn test_unregister_actor_removes_config() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     // Register actor with MessageSender (mailbox is internal)
@@ -275,7 +308,10 @@ async fn test_unregister_actor_removes_config() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -297,13 +333,17 @@ async fn test_unregister_actor_removes_config() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     let config = create_actor_config_with_resources(1.0, 1024 * 1024 * 256, 0, 0);
 
     // Register actor with config
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -318,7 +358,8 @@ async fn test_unregister_actor_removes_config() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Verify config is stored
@@ -357,12 +398,16 @@ async fn test_calculate_node_capacity_with_actors() {
         .await;
 
     // Register first actor with resources
-    let (mailbox1_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-1-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox1_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-1-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox1 = Arc::new(mailbox1_inner);
     let actor1_id = test_runtime_actor_id("actor-1", "test-node");
     let actor1_ref = ActorRef::local(
@@ -370,7 +415,10 @@ async fn test_calculate_node_capacity_with_actors() {
         "".to_string(),
         "".to_string(),
         mailbox1.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     // Register actor with MessageSender (mailbox is internal)
@@ -380,7 +428,10 @@ async fn test_calculate_node_capacity_with_actors() {
         "".to_string(),
         "".to_string(),
         mailbox1.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -400,10 +451,14 @@ async fn test_calculate_node_capacity_with_actors() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     let config1 = create_actor_config_with_resources(2.0, 1024 * 1024 * 512, 1024 * 1024 * 1024, 0);
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender1) = actor_registry.lookup_actor(&empty_scope(), &actor1_ref.id().clone()).await {
+    if let Some(sender1) = actor_registry
+        .lookup_actor(&empty_scope(), &actor1_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -418,16 +473,21 @@ async fn test_calculate_node_capacity_with_actors() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Register second actor with resources
-    let (mailbox2_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-2-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox2_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-2-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox2 = Arc::new(mailbox2_inner);
     let actor2_id = test_runtime_actor_id("actor-2", "test-node");
     let actor2_ref = ActorRef::local(
@@ -435,7 +495,10 @@ async fn test_calculate_node_capacity_with_actors() {
         "".to_string(),
         "".to_string(),
         mailbox2.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let config2 = create_actor_config_with_resources(1.5, 1024 * 1024 * 256, 512 * 1024 * 1024, 1);
@@ -445,7 +508,10 @@ async fn test_calculate_node_capacity_with_actors() {
         "".to_string(),
         "".to_string(),
         mailbox2.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -465,9 +531,13 @@ async fn test_calculate_node_capacity_with_actors() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender2) = actor_registry.lookup_actor(&empty_scope(), &actor2_ref.id().clone()).await {
+    if let Some(sender2) = actor_registry
+        .lookup_actor(&empty_scope(), &actor2_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -482,7 +552,8 @@ async fn test_calculate_node_capacity_with_actors() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Calculate capacity
@@ -542,12 +613,16 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
         .await;
 
     // Register actor without resource requirements
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            plexspaces_channel::mailbox::mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        plexspaces_channel::mailbox::mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("actor-1", "test-node");
     let actor_ref = ActorRef::local(
@@ -555,7 +630,10 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     // Register actor with MessageSender (mailbox is internal)
@@ -565,7 +643,10 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -587,12 +668,16 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     let mut config = plexspaces_proto::v1::actor::ActorConfig::default();
     config.resource_requirements = None; // No resource requirements
     config.config_schema_version = 1;
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -607,7 +692,8 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Calculate capacity
@@ -630,12 +716,16 @@ async fn test_calculate_node_capacity_after_unregister() {
         .await;
 
     // Register actor with resources
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("actor-1", "test-node");
     let actor_ref = ActorRef::local(
@@ -643,7 +733,10 @@ async fn test_calculate_node_capacity_after_unregister() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let config = create_actor_config_with_resources(2.0, 1024 * 1024 * 512, 0, 0);
@@ -666,7 +759,8 @@ async fn test_calculate_node_capacity_after_unregister() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Verify allocated resources
     let capacity = node.calculate_node_capacity().await;
@@ -728,12 +822,16 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
     config.config_schema_version = 1;
 
     use std::sync::Arc;
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("actor-1", "test-node");
     let actor_ref = ActorRef::local(
@@ -741,7 +839,10 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     // Register actor with MessageSender (mailbox is internal)
@@ -751,7 +852,10 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(&node).await;
@@ -773,9 +877,13 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     let actor_registry = get_actor_registry(&node).await;
-    if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
+    if let Some(sender) = actor_registry
+        .lookup_actor(&empty_scope(), &actor_ref.id().clone())
+        .await
+    {
         // Tenant comes from auth, not config
         let ctx = RequestContext::new_without_auth(String::new(), String::new());
         actor_registry
@@ -790,7 +898,8 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Calculate capacity

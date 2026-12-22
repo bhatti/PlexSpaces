@@ -26,23 +26,23 @@ use super::repository::RepositoryError;
 /// `StorageError`.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectRegistryError {
-    /// Object not found
+    /// No object with that id (and type) in the caller's scope.
     #[error("Object not found: {0}")]
     ObjectNotFound(String),
 
-    /// Object already registered
+    /// Another object already holds the unique alias.
     #[error("Object already registered: {0}")]
     ObjectAlreadyRegistered(String),
 
-    /// Storage error
+    /// The storage backend failed or is unreachable.
     #[error("Storage error: {0}")]
     StorageError(String),
 
-    /// Serialization error
+    /// A stored registration could not be encoded or decoded.
     #[error("Serialization error: {0}")]
     SerializationError(String),
 
-    /// Invalid input
+    /// The request was rejected before storage (missing field, wrong tenant, bad cursor).
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 }

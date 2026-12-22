@@ -16,45 +16,26 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! DynamoDB-based lock manager implementation.
+//! DynamoDB lock manager.
 //!
-//! ## Purpose
-//! DynamoDB backend for distributed lock/lease coordination
-//! with proper tenant isolation, version-based optimistic locking, and comprehensive observability.
+//! Single-item layout, one item per lock:
+//! - `pk = "{tenant}#{namespace}#{lock_key}"` (each part percent-encoded, so tenants cannot collide),
+//!   `sk = "LOCK"`.
+//! - `holder_id`, `version` (ULID, new on every acquire/renew), `expires_at` and `last_heartbeat`
+//!   (UNIX seconds), `lease_duration_secs`, `locked` (1/0), `metadata` (JSON string).
+//! - `ttl` = `expires_at` + 1 day, so DynamoDB's lazy TTL deletion never removes a live lease.
 //!
-//! ## Design
-//! - **Composite Partition Key**: `{tenant_id}#{namespace}#{lock_key}` for tenant isolation
-//! - **Conditional writes**: Acquire, renew and release are single atomic operations
-//! - **TTL support**: Uses DynamoDB TTL for automatic expiration cleanup
-//! - **Auto-table creation**: Creates table with proper schema on initialization
-//! - **Extensible schema**: Metadata is a JSON string
-//!
-//! ## Table Schema
-//! ```text
-//! Partition Key: pk = "{tenant_id}#{namespace}#{lock_key}"
-//! Sort Key: sk = "LOCK" (for future extensibility)
-//! Attributes:
-//!   - holder_id: String (current lock holder)
-//!   - version: String (ULID for optimistic locking)
-//!   - expires_at: Number (UNIX timestamp in seconds)
-//!   - lease_duration_secs: Number
-//!   - last_heartbeat: Number (UNIX timestamp)
-//!   - locked: Number (1 = locked, 0 = unlocked)
-//!   - metadata: String (JSON-encoded)
-//!   - ttl: Number (DynamoDB TTL attribute, expires_at + buffer)
-//! ```
-//!
-//! ## Observability
-//! Operations are traced with tenant, namespace, lock key and holder fields.
+//! Acquire, renew and release are single conditional writes, so concurrent holders cannot both win.
+//! Expiry is judged from the client clock, not the server's.
 
-use crate::locks::error::require_tenant;
+use crate::ddb_client::condition_failed;
 use crate::locks::codec::{decode_metadata, encode_metadata, timestamp};
+use crate::locks::error::require_tenant;
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
     RenewLockOptions,
 };
 use async_trait::async_trait;
-use crate::ddb_client::condition_failed;
 use aws_sdk_dynamodb::{types::AttributeValue, Client as DynamoDbClient};
 use chrono::Utc;
 use plexspaces_common::{decode_key_segment, key_segment, RequestContext, RequestContextExt};
@@ -62,32 +43,7 @@ use std::collections::HashMap;
 use tracing::instrument;
 use ulid::Ulid;
 
-/// DynamoDB lock manager.
-///
-/// ## Example
-/// ```rust,no_run
-/// use plexspaces_keyvalue::locks::{AcquireLockOptions, LockManager, ddb::DynamoDBLockManager};
-/// use plexspaces_common::{RequestContext, RequestContextExt};
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let manager = DynamoDBLockManager::new(
-///     "us-east-1".to_string(),
-///     "plexspaces-locks".to_string(),
-///     Some("http://localhost:8000".to_string()), // For local testing
-/// ).await?;
-///
-/// let ctx = RequestContext::new_without_auth("tenant-1".to_string(), "namespace-1".to_string());
-/// let lock = manager.acquire_lock(&ctx, AcquireLockOptions {
-///     lock_key: "resource".to_string(),
-///     holder_id: "node-1".to_string(),
-///     lease_duration_secs: 30,
-///     additional_wait_time_ms: 0,
-///     refresh_period_ms: 100,
-///     metadata: Default::default(),
-/// }).await?;
-/// # Ok(())
-/// # }
-/// ```
+/// DynamoDB lock manager; see the module docs for the item layout.
 #[derive(Clone)]
 pub struct DynamoDBLockManager {
     /// DynamoDB client
@@ -97,19 +53,7 @@ pub struct DynamoDBLockManager {
 }
 
 impl DynamoDBLockManager {
-    /// Create a new DynamoDB lock manager.
-    ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `table_name` - DynamoDB table name
-    /// * `endpoint_url` - Optional endpoint URL (for DynamoDB Local testing)
-    ///
-    /// ## Behavior
-    /// - Creates table if it doesn't exist (idempotent)
-    /// - Sets up TTL for automatic expiration cleanup
-    ///
-    /// ## Returns
-    /// DynamoDBLockManager or error if table creation fails
+    /// Connects and creates the table (with TTL enabled) if missing; `endpoint_url` points at DynamoDB Local.
     #[instrument(skip(region, table_name, endpoint_url), fields(region = %region, table_name = %table_name))]
     pub async fn new(
         region: String,
@@ -176,7 +120,11 @@ impl DynamoDBLockManager {
             expires_at: Some(timestamp(number("expires_at")?)),
             lease_duration_secs,
             last_heartbeat: Some(timestamp(number("last_heartbeat")?)),
-            metadata: decode_metadata(item.get("metadata").and_then(|v| v.as_s().ok()).map(String::as_str))?,
+            metadata: decode_metadata(
+                item.get("metadata")
+                    .and_then(|v| v.as_s().ok())
+                    .map(String::as_str),
+            )?,
             locked: number("locked")? != 0,
         })
     }
@@ -191,12 +139,18 @@ impl DynamoDBLockManager {
         let text = |value: &str| AttributeValue::S(value.to_string());
         let number = |value: i64| AttributeValue::N(value.to_string());
         let mut item = HashMap::from([
-            ("pk".to_string(), text(&Self::composite_key(ctx, &lock.lock_key))),
+            (
+                "pk".to_string(),
+                text(&Self::composite_key(ctx, &lock.lock_key)),
+            ),
             ("sk".to_string(), text("LOCK")),
             ("holder_id".to_string(), text(&lock.holder_id)),
             ("version".to_string(), text(&lock.version)),
             ("expires_at".to_string(), number(expires_at_secs)),
-            ("lease_duration_secs".to_string(), number(i64::from(lock.lease_duration_secs))),
+            (
+                "lease_duration_secs".to_string(),
+                number(i64::from(lock.lease_duration_secs)),
+            ),
             ("last_heartbeat".to_string(), number(last_heartbeat_secs)),
             ("locked".to_string(), number(i64::from(lock.locked))),
             // DynamoDB removes the item a day after it expires.
@@ -294,7 +248,10 @@ impl LockManager for DynamoDBLockManager {
             }
             if let Some(existing) = self.find(ctx, &options.lock_key).await? {
                 let live = existing.locked
-                    && existing.expires_at.as_ref().is_some_and(|at| at.seconds > now);
+                    && existing
+                        .expires_at
+                        .as_ref()
+                        .is_some_and(|at| at.seconds > now);
                 if live {
                     return if existing.holder_id == options.holder_id {
                         Ok(existing)
@@ -320,13 +277,17 @@ impl LockManager for DynamoDBLockManager {
         let now = Utc::now().timestamp();
         let expires_at = now + i64::from(options.lease_duration_secs);
         let n = |v: i64| AttributeValue::N(v.to_string());
-        let mut update = "SET #version = :version, #exp = :exp, #lease = :lease, #hb = :now, #ttl = :ttl"
-            .to_string();
+        let mut update =
+            "SET #version = :version, #exp = :exp, #lease = :lease, #hb = :now, #ttl = :ttl"
+                .to_string();
         let mut request = self
             .client
             .update_item()
             .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(Self::composite_key(ctx, &options.lock_key)))
+            .key(
+                "pk",
+                AttributeValue::S(Self::composite_key(ctx, &options.lock_key)),
+            )
             .key("sk", AttributeValue::S("LOCK".to_string()))
             .condition_expression("#holder = :holder AND #locked = :one AND #exp > :now")
             .expression_attribute_names("#version", "version")
@@ -353,7 +314,9 @@ impl LockManager for DynamoDBLockManager {
         match request.update_expression(update).send().await {
             Ok(output) => match output.attributes() {
                 Some(item) => Self::item_to_lock(item),
-                None => Err(LockError::BackendError("renew returned no item".to_string())),
+                None => Err(LockError::BackendError(
+                    "renew returned no item".to_string(),
+                )),
             },
             Err(e) if condition_failed(&e) => Err(self
                 .classify_refusal(ctx, &options.lock_key, &options.holder_id, |_| {

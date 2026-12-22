@@ -16,18 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Virtual Actor Configuration Helpers
-//!
-//! ## Purpose
-//! Provides helper functions to extract default virtual actor configuration
-//! from `RuntimeConfig.default_virtual_actor_config` and apply defaults
-//! when configuration is not provided.
-//!
-//! ## Default Values
-//! When `default_virtual_actor_config` is `None` or fields are not set:
-//! - `idle_timeout`: 5 minutes (300 seconds)
-//! - `max_pool_per_actor_type`: 100
-//! - `activation_strategy`: LAZY
+//! Defaults for `RuntimeConfig.default_virtual_actor_config`: applied when the block or a
+//! field is unset (idle timeout 5 minutes, pool 100 per actor type, lazy activation).
 
 use crate::ActivationStrategy;
 use plexspaces_proto::node::v1::DefaultVirtualActorConfig;
@@ -43,13 +33,7 @@ pub const DEFAULT_MAX_POOL_PER_ACTOR_TYPE: u32 = 100;
 pub const DEFAULT_ACTIVATION_STRATEGY: ActivationStrategy =
     ActivationStrategy::ActivationStrategyLazy;
 
-/// Get max pool size per actor type from DefaultVirtualActorConfig, applying defaults
-///
-/// ## Arguments
-/// * `config` - Optional DefaultVirtualActorConfig from RuntimeConfig
-///
-/// ## Returns
-/// Max pool size (defaults to 100 if not set or 0)
+/// Pool size per actor type; unset or 0 gives the default (100).
 pub fn get_max_pool_per_actor_type(config: Option<&DefaultVirtualActorConfig>) -> u32 {
     config
         .and_then(|c| {
@@ -62,13 +46,7 @@ pub fn get_max_pool_per_actor_type(config: Option<&DefaultVirtualActorConfig>) -
         .unwrap_or(DEFAULT_MAX_POOL_PER_ACTOR_TYPE)
 }
 
-/// Get activation strategy from DefaultVirtualActorConfig, applying defaults
-///
-/// ## Arguments
-/// * `config` - Optional DefaultVirtualActorConfig from RuntimeConfig
-///
-/// ## Returns
-/// ActivationStrategy (defaults to LAZY if not set or UNSPECIFIED)
+/// Activation strategy; unset or UNSPECIFIED gives LAZY.
 pub fn get_activation_strategy(config: Option<&DefaultVirtualActorConfig>) -> ActivationStrategy {
     config
         .and_then(|c| ActivationStrategy::try_from(c.activation_strategy).ok())
@@ -76,13 +54,7 @@ pub fn get_activation_strategy(config: Option<&DefaultVirtualActorConfig>) -> Ac
         .unwrap_or(DEFAULT_ACTIVATION_STRATEGY)
 }
 
-/// Format Duration as string (e.g., "5m", "300s", "1h")
-///
-/// ## Arguments
-/// * `d` - Duration to format
-///
-/// ## Returns
-/// String representation (e.g., "5m" for 300 seconds, "1h" for 3600 seconds)
+/// Formats whole hours as "1h", whole minutes as "5m", anything else as seconds ("90s").
 pub fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
     if secs > 0 && secs.is_multiple_of(3600) {
@@ -114,7 +86,11 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
-        _ => return Err(format!("unknown unit '{unit}' in '{text}' (use ms, s, m or h)")),
+        _ => {
+            return Err(format!(
+                "unknown unit '{unit}' in '{text}' (use ms, s, m or h)"
+            ))
+        }
     };
     value
         .checked_mul(millis_per_unit)
@@ -128,7 +104,10 @@ mod tests {
 
     #[test]
     fn parse_duration_accepts_all_units() {
-        assert_eq!(parse_duration("1500ms").unwrap(), Duration::from_millis(1500));
+        assert_eq!(
+            parse_duration("1500ms").unwrap(),
+            Duration::from_millis(1500)
+        );
         assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
         assert_eq!(parse_duration(" 2m ").unwrap(), Duration::from_secs(120));
         assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
@@ -138,19 +117,30 @@ mod tests {
     fn parse_duration_rejects_bad_input() {
         // No unit at all.
         for bad in ["", "5"] {
-            assert!(parse_duration(bad).unwrap_err().contains("needs a unit"), "{bad}");
+            assert!(
+                parse_duration(bad).unwrap_err().contains("needs a unit"),
+                "{bad}"
+            );
         }
         // Not led by a whole number.
         for bad in ["s", "-5s"] {
             let err = parse_duration(bad).unwrap_err();
-            assert!(err.contains("does not start with a whole number"), "{bad}: {err}");
+            assert!(
+                err.contains("does not start with a whole number"),
+                "{bad}: {err}"
+            );
         }
         // The fraction's dot is read as the start of a unit.
         for bad in ["1.5s", "5d", "5 s"] {
-            assert!(parse_duration(bad).unwrap_err().contains("unknown unit"), "{bad}");
+            assert!(
+                parse_duration(bad).unwrap_err().contains("unknown unit"),
+                "{bad}"
+            );
         }
         assert!(
-            parse_duration("18446744073709551615h").unwrap_err().contains("too large"),
+            parse_duration("18446744073709551615h")
+                .unwrap_err()
+                .contains("too large"),
             "overflow must not wrap"
         );
     }

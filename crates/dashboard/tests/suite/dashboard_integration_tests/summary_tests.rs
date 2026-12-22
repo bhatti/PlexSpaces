@@ -19,7 +19,9 @@
 //! `GetSummary`: node, cluster, tenant and application counts.
 
 use super::support::{create_dashboard_service, create_test_node, register_applications};
-use plexspaces_proto::dashboard::v1::{dashboard_service_server::DashboardService, GetSummaryRequest};
+use plexspaces_proto::dashboard::v1::{
+    dashboard_service_server::DashboardService, GetSummaryRequest,
+};
 use tonic::Request;
 
 #[tokio::test]

@@ -101,8 +101,8 @@ const LOOPBACK_INTERFACES: &[&str] = &["lo", "lo0"];
 /// of a container that crosses its `veth`, the bridge and `eth0` would be counted three times
 /// otherwise. A physical interface whose name starts with one of these is not expected.
 const VIRTUAL_INTERFACE_PREFIXES: &[&str] = &[
-    "docker", "br-", "virbr", "veth", "cni", "flannel", "cali", "cilium", "kube-", "vxlan",
-    "tun", "utun", "bridge", "awdl", "llw", "gif", "stf",
+    "docker", "br-", "virbr", "veth", "cni", "flannel", "cali", "cilium", "kube-", "vxlan", "tun",
+    "utun", "bridge", "awdl", "llw", "gif", "stf",
 ];
 
 /// Load averages over 1, 5 and 15 minutes.
@@ -230,7 +230,9 @@ pub fn network_rate(previous: &NetworkTotals, current: &NetworkTotals) -> Option
     if elapsed.is_zero() {
         return None;
     }
-    let received = current.received_bytes.checked_sub(previous.received_bytes)?;
+    let received = current
+        .received_bytes
+        .checked_sub(previous.received_bytes)?;
     let sent = current.sent_bytes.checked_sub(previous.sent_bytes)?;
     let seconds = elapsed.as_secs_f64();
     Some(NetworkRate {
@@ -252,7 +254,7 @@ fn names_a_device(mount: &MountReading) -> bool {
 }
 
 /// Whether `interface` is loopback or a software interface whose bytes are already counted on
-/// a physical one (see [`VIRTUAL_INTERFACE_PREFIXES`]).
+/// a physical one (see `VIRTUAL_INTERFACE_PREFIXES`).
 pub fn is_virtual_interface(interface: &str) -> bool {
     LOOPBACK_INTERFACES.contains(&interface)
         || VIRTUAL_INTERFACE_PREFIXES
@@ -263,11 +265,11 @@ pub fn is_virtual_interface(interface: &str) -> bool {
 /// Sums the distinct filesystems among `mounts`.
 ///
 /// A mount is skipped when it reports no size, when its filesystem type is in
-/// [`VIRTUAL_FILE_SYSTEMS`], or when its device name, its mount point or its exact (total,
+/// `VIRTUAL_FILE_SYSTEMS`, or when its device name, its mount point or its exact (total,
 /// available) pair was already seen. Bind mounts repeat a device, containers repeat `overlay`
 /// mount points, and APFS volumes of one container (macOS) report the same container-wide sizes
 /// under different device names; counting any of them again would inflate the totals. A device
-/// name is a key only when it identifies a device (see [`names_a_device`]): `none`, `tmpfs` or
+/// name is a key only when it identifies a device (see `names_a_device`): `none`, `tmpfs` or
 /// `overlay` are shared by unrelated mounts and would otherwise hide all but the first. The
 /// size-pair rule is a heuristic: two unrelated filesystems with byte-identical total and
 /// available space would be merged.
@@ -464,7 +466,11 @@ impl SysinfoReader {
         self.networks.refresh_list();
 
         let (mut received, mut sent) = (0u64, 0u64);
-        for (_, data) in self.networks.iter().filter(|(name, _)| !is_virtual_interface(name)) {
+        for (_, data) in self
+            .networks
+            .iter()
+            .filter(|(name, _)| !is_virtual_interface(name))
+        {
             received = received.saturating_add(data.total_received());
             sent = sent.saturating_add(data.total_transmitted());
         }
@@ -784,8 +790,14 @@ mod tests {
             mount_fs("/dev/sr0", "iso9660", "/media/cd", 2 * GB, 0),
         ];
         let usage = deduplicate_mounts(&mounts).expect("usage");
-        assert_eq!((usage.total_bytes, usage.available_bytes), (100 * GB, 40 * GB));
-        assert!(deduplicate_mounts(&mounts[1..]).is_none(), "nothing but virtual filesystems");
+        assert_eq!(
+            (usage.total_bytes, usage.available_bytes),
+            (100 * GB, 40 * GB)
+        );
+        assert!(
+            deduplicate_mounts(&mounts[1..]).is_none(),
+            "nothing but virtual filesystems"
+        );
     }
 
     #[test]
@@ -952,11 +964,7 @@ mod tests {
             active_actors_by_type: [("worker".to_string(), 3)].into_iter().collect(),
             ..Default::default()
         };
-        let metrics = build_system_metrics(
-            None,
-            Some(components.clone()),
-            Duration::new(7, 500),
-        );
+        let metrics = build_system_metrics(None, Some(components.clone()), Duration::new(7, 500));
         assert!(metrics.cpu.is_none());
         assert!(metrics.memory.is_none());
         assert!(metrics.disk.is_none());
@@ -969,12 +977,30 @@ mod tests {
     #[test]
     fn loopback_and_software_interfaces_are_virtual_and_physical_ones_are_not() {
         for virtual_interface in [
-            "lo", "lo0", "docker0", "br-3f2a", "veth1a2b", "virbr0", "cni0", "flannel.1",
-            "cali1234", "tunl0", "tun0", "vxlan.calico", "utun3", "awdl0", "bridge100",
+            "lo",
+            "lo0",
+            "docker0",
+            "br-3f2a",
+            "veth1a2b",
+            "virbr0",
+            "cni0",
+            "flannel.1",
+            "cali1234",
+            "tunl0",
+            "tun0",
+            "vxlan.calico",
+            "utun3",
+            "awdl0",
+            "bridge100",
         ] {
-            assert!(is_virtual_interface(virtual_interface), "{virtual_interface}");
+            assert!(
+                is_virtual_interface(virtual_interface),
+                "{virtual_interface}"
+            );
         }
-        for physical in ["eth0", "ens5", "enp0s3", "en0", "wlan0", "wlp2s0", "bond0", "lo1x"] {
+        for physical in [
+            "eth0", "ens5", "enp0s3", "en0", "wlan0", "wlp2s0", "bond0", "lo1x",
+        ] {
             assert!(!is_virtual_interface(physical), "{physical}");
         }
     }
@@ -1029,7 +1055,9 @@ mod tests {
             for caller in callers {
                 snapshots.push(caller.await.expect("caller finished"));
             }
-            assert!(snapshots.iter().all(|snapshot| Arc::ptr_eq(snapshot, &snapshots[0])));
+            assert!(snapshots
+                .iter()
+                .all(|snapshot| Arc::ptr_eq(snapshot, &snapshots[0])));
             assert_eq!(reads.load(Ordering::SeqCst), 1);
         });
     }

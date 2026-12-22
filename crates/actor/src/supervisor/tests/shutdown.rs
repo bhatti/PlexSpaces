@@ -52,12 +52,22 @@ impl Actor for MarksStopSpan {
         Ok(())
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, _reason: &ExitReason) -> Result<(), ActorError> {
-        self.marks.lock().unwrap().push(format!("start-{}", self.name));
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &ExitReason,
+    ) -> Result<(), ActorError> {
+        self.marks
+            .lock()
+            .unwrap()
+            .push(format!("start-{}", self.name));
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        self.marks.lock().unwrap().push(format!("end-{}", self.name));
+        self.marks
+            .lock()
+            .unwrap()
+            .push(format!("end-{}", self.name));
         Ok(())
     }
 
@@ -70,24 +80,40 @@ impl Actor for MarksStopSpan {
 async fn workers_stop_one_at_a_time_newest_first() {
     let (mut supervisor, _event_rx) = create_test_supervisor(
         "test-supervisor".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
     )
     .await;
     let marks = Arc::new(std::sync::Mutex::new(Vec::new()));
     for name in ["db", "cache", "api"] {
         let marks = Arc::clone(&marks);
         let spec = create_child_spec_with(name.to_string(), RestartPolicy::Permanent, move || {
-            Box::new(MarksStopSpan { name, marks: Arc::clone(&marks) })
+            Box::new(MarksStopSpan {
+                name,
+                marks: Arc::clone(&marks),
+            })
         });
         supervisor.add_child(spec).await.unwrap();
     }
 
-    tokio::time::timeout(SHUTDOWN_TIMEOUT, supervisor.shutdown()).await.unwrap().unwrap();
+    tokio::time::timeout(SHUTDOWN_TIMEOUT, supervisor.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 
     // A worker that depends on an older one is gone before the older one starts stopping.
     assert_eq!(
         *marks.lock().unwrap(),
-        ["start-api", "end-api", "start-cache", "end-cache", "start-db", "end-db"]
+        [
+            "start-api",
+            "end-api",
+            "start-cache",
+            "end-cache",
+            "start-db",
+            "end-db"
+        ]
     );
 }
 
@@ -144,7 +170,10 @@ async fn shutdown_removes_the_children_from_the_actor_registry() {
     .await;
     let child = super::common::test_actor_id("child-0");
     supervisor
-        .add_child(create_child_spec_sync("child-0".to_string(), RestartPolicy::Permanent))
+        .add_child(create_child_spec_sync(
+            "child-0".to_string(),
+            RestartPolicy::Permanent,
+        ))
         .await
         .unwrap();
     let _ = next_event(&mut event_rx).await; // ChildStarted
@@ -172,18 +201,27 @@ async fn remove_child_stops_it_and_unregisters_it() {
     .await;
     let child = super::common::test_actor_id("child-0");
     supervisor
-        .add_child(create_child_spec_sync("child-0".to_string(), RestartPolicy::Permanent))
+        .add_child(create_child_spec_sync(
+            "child-0".to_string(),
+            RestartPolicy::Permanent,
+        ))
         .await
         .unwrap();
     let _ = next_event(&mut event_rx).await; // ChildStarted
     let registry = std::sync::Arc::clone(&supervisor.actor_registry);
     let supervisor_id: crate::ActorId = supervisor.id.clone().into();
-    assert_eq!(registry.get_children(&child_scope(), &supervisor_id).await, vec![child.clone()]);
+    assert_eq!(
+        registry.get_children(&child_scope(), &supervisor_id).await,
+        vec![child.clone()]
+    );
 
     supervisor.remove_child(&child).await.unwrap();
 
     assert!(!registry.is_actor_registered(&child_scope(), &child).await);
-    assert!(registry.get_children(&child_scope(), &supervisor_id).await.is_empty());
+    assert!(registry
+        .get_children(&child_scope(), &supervisor_id)
+        .await
+        .is_empty());
     let again = supervisor.remove_child(&child).await;
     assert!(
         matches!(&again, Err(crate::supervisor::SupervisorError::ChildNotFound(id)) if *id == child),
@@ -204,7 +242,11 @@ impl Actor for PanicsOnTerminate {
         Ok(())
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, _reason: &ExitReason) -> Result<(), ActorError> {
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &ExitReason,
+    ) -> Result<(), ActorError> {
         panic!("the cleanup panicked");
     }
 
@@ -232,53 +274,75 @@ fn supervisor_over_stub_registry(
     );
     create_test_supervisor_with(
         id.to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
         registry,
     )
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_a_stop_task_is_an_error_and_the_other_children_still_stop() {
-    let (mut supervisor, _events) =
-        supervisor_over_stub_registry("test-supervisor", "panicking");
+    let (mut supervisor, _events) = supervisor_over_stub_registry("test-supervisor", "panicking");
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&finished);
-    let healthy = create_child_spec_with("healthy".to_string(), RestartPolicy::Permanent, move || {
-        Box::new(SlowTerminate { takes: Duration::ZERO, finished: Arc::clone(&flag) })
-    });
-    let panicking = create_child_spec_with("panicking".to_string(), RestartPolicy::Permanent, || {
-        Box::new(SlowTerminate {
-            takes: Duration::ZERO,
-            finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
-    });
+    let healthy =
+        create_child_spec_with("healthy".to_string(), RestartPolicy::Permanent, move || {
+            Box::new(SlowTerminate {
+                takes: Duration::ZERO,
+                finished: Arc::clone(&flag),
+            })
+        });
+    let panicking =
+        create_child_spec_with("panicking".to_string(), RestartPolicy::Permanent, || {
+            Box::new(SlowTerminate {
+                takes: Duration::ZERO,
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        });
     supervisor.add_child(healthy).await.unwrap();
     supervisor.add_child(panicking).await.unwrap();
 
     let outcome = supervisor.shutdown().await;
 
     assert!(
-        matches!(outcome, Err(SupervisorError::ShutdownTaskFailed(StopTaskFailure::Panicked))),
+        matches!(
+            outcome,
+            Err(SupervisorError::ShutdownTaskFailed(
+                StopTaskFailure::Panicked
+            ))
+        ),
         "{outcome:?}"
     );
-    assert!(finished.load(std::sync::atomic::Ordering::SeqCst), "the other child was stopped");
+    assert!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        "the other child was stopped"
+    );
 }
 
 #[tokio::test]
 async fn a_panic_in_a_childs_terminate_is_contained_by_its_own_teardown() {
     let (mut supervisor, _events) = create_test_supervisor(
         "test-supervisor".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
     )
     .await;
-    let panicking = create_child_spec_with("panicking".to_string(), RestartPolicy::Permanent, || {
-        Box::new(PanicsOnTerminate)
-    });
+    let panicking =
+        create_child_spec_with("panicking".to_string(), RestartPolicy::Permanent, || {
+            Box::new(PanicsOnTerminate)
+        });
     supervisor.add_child(panicking).await.unwrap();
 
     let outcome = supervisor.shutdown().await;
 
-    assert!(outcome.is_ok(), "the actor's teardown task contains the panic: {outcome:?}");
+    assert!(
+        outcome.is_ok(),
+        "the actor's teardown task contains the panic: {outcome:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -287,12 +351,13 @@ async fn a_panic_in_a_child_supervisors_stop_task_reaches_the_root() {
     // because the SQLite-backed test registry does not start on a paused clock.
     let (mut root, _events) = supervisor_over_stub_registry("root", "panicking");
     let (child, _child_events) = supervisor_over_stub_registry("child", "panicking");
-    let panicking = create_child_spec_with("panicking".to_string(), RestartPolicy::Permanent, || {
-        Box::new(SlowTerminate {
-            takes: Duration::ZERO,
-            finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
-    });
+    let panicking =
+        create_child_spec_with("panicking".to_string(), RestartPolicy::Permanent, || {
+            Box::new(SlowTerminate {
+                takes: Duration::ZERO,
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        });
     child.add_child(panicking).await.unwrap();
     let (forwarded_tx, forwarded_rx) = tokio::sync::mpsc::channel(1);
     drop(forwarded_tx);
@@ -309,7 +374,12 @@ async fn a_panic_in_a_child_supervisors_stop_task_reaches_the_root() {
     let outcome = root.shutdown().await;
 
     assert!(
-        matches!(outcome, Err(SupervisorError::ShutdownTaskFailed(StopTaskFailure::Panicked))),
+        matches!(
+            outcome,
+            Err(SupervisorError::ShutdownTaskFailed(
+                StopTaskFailure::Panicked
+            ))
+        ),
         "{outcome:?}"
     );
 }
@@ -330,9 +400,14 @@ impl Actor for SlowTerminate {
         Ok(())
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, _reason: &ExitReason) -> Result<(), ActorError> {
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &ExitReason,
+    ) -> Result<(), ActorError> {
         tokio::time::sleep(self.takes).await;
-        self.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -357,7 +432,11 @@ impl Actor for GatedCleanup {
         Ok(())
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, _reason: &ExitReason) -> Result<(), ActorError> {
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &ExitReason,
+    ) -> Result<(), ActorError> {
         if let Some(release) = self.release.take() {
             let _ = release.await;
         }
@@ -381,7 +460,10 @@ async fn shutdown_with_child(
 ) {
     let (supervisor, _events) = create_test_supervisor(
         "test-supervisor".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
     )
     .await;
     let mut supervisor = match default_timeout {
@@ -401,7 +483,10 @@ async fn shutdown_with_child(
 async fn the_default_shutdown_timeout_covers_a_full_graceful_actor_stop() {
     let (supervisor, _rx) = create_test_supervisor(
         "test-supervisor".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
     )
     .await;
     assert_eq!(
@@ -413,7 +498,10 @@ async fn the_default_shutdown_timeout_covers_a_full_graceful_actor_stop() {
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let child_finished = Arc::clone(&finished);
     shutdown_with_child(None, move || {
-        Box::new(SlowTerminate { takes: almost_the_whole_stop, finished: Arc::clone(&child_finished) })
+        Box::new(SlowTerminate {
+            takes: almost_the_whole_stop,
+            finished: Arc::clone(&child_finished),
+        })
     })
     .await;
     assert!(
@@ -431,21 +519,29 @@ async fn a_shorter_default_shutdown_timeout_stops_the_wait_but_not_the_cleanup()
     // The cleanup is held shut, so the supervisor's timeout is what ends its wait.
     shutdown_with_child(Some(Duration::from_secs(2)), move || {
         let (release, finished) = gates.lock().unwrap().take().expect("the child starts once");
-        Box::new(GatedCleanup { release: Some(release), finished: Some(finished) })
+        Box::new(GatedCleanup {
+            release: Some(release),
+            finished: Some(finished),
+        })
     })
     .await;
 
     // The teardown belongs to the actor, not to the waiting supervisor: once it can go on it
     // runs to its end.
     release_tx.send(()).unwrap();
-    finished_rx.await.expect("the cleanup was not cut short by the supervisor giving up");
+    finished_rx
+        .await
+        .expect("the cleanup was not cut short by the supervisor giving up");
 }
 
 #[tokio::test]
 async fn a_child_deadline_is_its_own_budget_but_never_past_the_shared_deadline() {
     let (supervisor, _rx) = create_test_supervisor(
         "test-supervisor".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
     )
     .await;
     tokio::time::pause();
@@ -455,25 +551,46 @@ async fn a_child_deadline_is_its_own_budget_but_never_past_the_shared_deadline()
 
     // Unset ("infinity") is the default budget, cut at the shared deadline.
     assert_eq!(supervisor.child_deadline(shared, None), shared);
-    assert_eq!(supervisor.child_deadline(now + default * 2, None), now + default);
+    assert_eq!(
+        supervisor.child_deadline(now + default * 2, None),
+        now + default
+    );
     // An own timeout counts from now, and a longer one or an overflowing one is cut as well.
-    assert_eq!(supervisor.child_deadline(shared, Some(Duration::from_secs(3))), now + Duration::from_secs(3));
-    assert_eq!(supervisor.child_deadline(shared, Some(Duration::from_secs(30))), shared);
-    assert_eq!(supervisor.child_deadline(shared, Some(Duration::MAX)), shared);
+    assert_eq!(
+        supervisor.child_deadline(shared, Some(Duration::from_secs(3))),
+        now + Duration::from_secs(3)
+    );
+    assert_eq!(
+        supervisor.child_deadline(shared, Some(Duration::from_secs(30))),
+        shared
+    );
+    assert_eq!(
+        supervisor.child_deadline(shared, Some(Duration::MAX)),
+        shared
+    );
 }
 
 #[tokio::test]
 async fn the_graceful_wait_for_a_hung_child_ends_exactly_at_its_deadline() {
     let (supervisor, _rx) = create_test_supervisor(
         "test-supervisor".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 3,
+            within_seconds: 60,
+        },
     )
     .await;
-    supervisor.add_child(super::common::hung_child_spec("hung")).await.unwrap();
+    supervisor
+        .add_child(super::common::hung_child_spec("hung"))
+        .await
+        .unwrap();
     let id = test_actor_id("hung");
     let (actor, handle) = {
         let children = supervisor.children.read().await;
-        (std::sync::Arc::clone(&children[&id].actor), children[&id].handle.clone())
+        (
+            std::sync::Arc::clone(&children[&id].actor),
+            children[&id].handle.clone(),
+        )
     };
     tokio::time::pause();
     let started = tokio::time::Instant::now();
@@ -493,7 +610,10 @@ async fn a_child_supervisor_stops_by_the_deadline_of_the_root() {
     // Registry stubs without I/O: the SQLite-backed one does not start on a paused clock.
     let (root, _events) = supervisor_over_stub_registry("root", "never");
     let (child, _child_events) = supervisor_over_stub_registry("child", "never");
-    child.add_child(super::common::hung_child_spec("hung")).await.unwrap();
+    child
+        .add_child(super::common::hung_child_spec("hung"))
+        .await
+        .unwrap();
     let (_forwarded_tx, forwarded_rx) = tokio::sync::mpsc::channel(1);
     root.add_supervisor_child(
         child,
@@ -506,9 +626,15 @@ async fn a_child_supervisor_stops_by_the_deadline_of_the_root() {
     .unwrap();
     let started = tokio::time::Instant::now();
 
-    root.shutdown_by(started + Duration::from_secs(10)).await.unwrap();
+    root.shutdown_by(started + Duration::from_secs(10))
+        .await
+        .unwrap();
 
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A child supervisor that cannot be locked by its deadline was not stopped; that is an error,
@@ -533,10 +659,17 @@ async fn a_child_supervisor_busy_at_the_deadline_is_a_failed_shutdown() {
     };
     let _busy = held.write().await;
 
-    let outcome = root.shutdown_by(tokio::time::Instant::now() + Duration::from_secs(1)).await;
+    let outcome = root
+        .shutdown_by(tokio::time::Instant::now() + Duration::from_secs(1))
+        .await;
 
     assert!(
-        matches!(outcome, Err(SupervisorError::ShutdownTaskFailed(StopTaskFailure::SupervisorBusy))),
+        matches!(
+            outcome,
+            Err(SupervisorError::ShutdownTaskFailed(
+                StopTaskFailure::SupervisorBusy
+            ))
+        ),
         "{outcome:?}"
     );
 }
@@ -558,7 +691,10 @@ fn supervisor_series_carry_exactly_tenant_and_namespace() {
         .await;
         for name in ["child-a", "child-b"] {
             supervisor
-                .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+                .add_child(create_child_spec_sync(
+                    name.to_string(),
+                    RestartPolicy::Permanent,
+                ))
                 .await
                 .unwrap();
         }
@@ -578,7 +714,10 @@ fn supervisor_series_carry_exactly_tenant_and_namespace() {
         assert_eq!(series[name], [scope.clone()], "{name}");
     }
     assert!(
-        series.values().all(|key_sets| key_sets.iter().all(|k| !k.contains(&"supervisor_id".to_string()) && !k.contains(&"child_id".to_string()))),
+        series.values().all(|key_sets| key_sets
+            .iter()
+            .all(|k| !k.contains(&"supervisor_id".to_string())
+                && !k.contains(&"child_id".to_string()))),
         "{series:?}"
     );
 }
@@ -586,11 +725,16 @@ fn supervisor_series_carry_exactly_tenant_and_namespace() {
 #[test]
 fn a_failed_stop_task_has_its_own_proto_code_and_a_payload_free_text() {
     use plexspaces_proto::actor::v1::SupervisorErrorCode;
-    for cause in
-        [StopTaskFailure::Panicked, StopTaskFailure::Cancelled, StopTaskFailure::SupervisorBusy]
-    {
+    for cause in [
+        StopTaskFailure::Panicked,
+        StopTaskFailure::Cancelled,
+        StopTaskFailure::SupervisorBusy,
+    ] {
         let error = SupervisorError::ShutdownTaskFailed(cause);
-        assert_eq!(error.code(), SupervisorErrorCode::SupervisorErrorShutdownTaskFailed);
+        assert_eq!(
+            error.code(),
+            SupervisorErrorCode::SupervisorErrorShutdownTaskFailed
+        );
         assert_eq!(error.to_string(), format!("Shutdown task failed: {cause}"));
     }
 }
@@ -631,10 +775,16 @@ async fn children_stop_newest_first_across_workers_and_child_supervisors() {
     let recording = |name: &'static str| {
         let order = Arc::clone(&order);
         create_child_spec_with(name.to_string(), RestartPolicy::Permanent, move || {
-            Box::new(RecordsStop { name, order: Arc::clone(&order) })
+            Box::new(RecordsStop {
+                name,
+                order: Arc::clone(&order),
+            })
         })
     };
-    let strategy = SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 };
+    let strategy = SupervisionStrategy::OneForOne {
+        max_restarts: 3,
+        within_seconds: 60,
+    };
     let (mut root, _root_events) =
         create_test_supervisor("root".to_string(), strategy.clone()).await;
     let (db, db_events) = create_test_supervisor("db".to_string(), strategy).await;

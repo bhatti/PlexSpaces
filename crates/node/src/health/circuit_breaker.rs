@@ -16,18 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # Circuit Breaker Wrapper for Health Checkers
-//!
-//! ## Purpose
-//! Wraps health checkers with circuit breakers to track dependency state transitions
-//! and support degraded mode. When a non-critical dependency fails, the circuit breaker
-//! allows the node to continue operating in degraded mode.
-//!
-//! ## Architecture Context
-//! - Integrates circuit breaker pattern with health checking
-//! - Supports degraded mode for non-critical dependencies
-//! - Tracks dependency state transitions (healthy → degraded → unhealthy)
-//! - Provides metrics for dashboard monitoring
+//! Wraps a health checker in a circuit breaker so a failing non-critical dependency puts the
+//! node in degraded mode instead of failing readiness. State and counters feed the dashboard.
 
 use plexspaces_actor::{
     check_within_timeout, HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
@@ -41,16 +31,10 @@ use prost_types::Duration as ProstDuration;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// Circuit breaker wrapper for health checkers
+/// Health checker guarded by a circuit breaker.
 ///
-/// ## Purpose
-/// Wraps a health checker with a circuit breaker to track dependency state
-/// and support degraded mode transitions.
-///
-/// ## Design Notes
-/// - Critical dependencies: Circuit open = readiness false
-/// - Non-critical dependencies: Circuit open = degraded mode (readiness can still be true)
-/// - Circuit breaker tracks failure patterns and auto-recovers
+/// Critical dependency, circuit open: readiness is false. Non-critical, circuit open: degraded
+/// mode, readiness can still be true. The breaker recovers on its own.
 pub struct CircuitBreakerHealthChecker {
     /// Underlying health checker
     checker: Arc<dyn HealthChecker>,
@@ -63,18 +47,8 @@ pub struct CircuitBreakerHealthChecker {
 }
 
 impl CircuitBreakerHealthChecker {
-    /// Create a new circuit breaker health checker
-    ///
-    /// ## Arguments
-    /// * `checker` - The underlying health checker
-    /// * `config` - Optional circuit breaker configuration (uses defaults if None)
-    ///
-    /// ## Returns
-    /// A new `CircuitBreakerHealthChecker` instance
-    ///
-    /// ## Design Notes
-    /// Uses existing CircuitBreaker implementation from plexspaces-circuit-breaker crate.
-    /// Follows proto-first design by using CircuitBreakerConfig from proto definitions.
+    /// Wraps `checker`; `config` of `None` uses the breaker defaults. Criticality is copied from
+    /// the checker. The breaker is `plexspaces_common::circuit_breaker`.
     pub fn new(checker: Arc<dyn HealthChecker>, config: Option<CircuitBreakerConfig>) -> Self {
         let is_critical = checker.is_critical();
 
@@ -122,14 +96,7 @@ impl CircuitBreakerHealthChecker {
         circuit.get_metrics().await
     }
 
-    /// Get circuit breaker info for dependency health check
-    ///
-    /// ## Returns
-    /// `Some(DependencyCircuitBreakerInfo)` with circuit state and metrics, or `None` if not available
-    ///
-    /// ## Design Notes
-    /// Uses existing CircuitBreaker implementation and converts metrics to proto format.
-    /// Follows proto-first design by using proto-defined message types.
+    /// Breaker state and metrics in the proto shape the health response embeds.
     pub async fn get_circuit_breaker_info(&self) -> Option<DependencyCircuitBreakerInfo> {
         Some(self.get_circuit_breaker_info_impl().await)
     }
@@ -161,10 +128,7 @@ impl CircuitBreakerHealthChecker {
         !circuit.is_request_allowed().await
     }
 
-    /// Check if dependency is in degraded mode
-    ///
-    /// ## Returns
-    /// `true` if circuit is open but dependency is non-critical (degraded mode)
+    /// True when the circuit is open but the dependency is non-critical.
     pub async fn is_degraded(&self) -> bool {
         !self.is_critical && self.is_circuit_open().await
     }
@@ -305,12 +269,21 @@ mod tests {
         for _ in 0..5 {
             assert!(!breaker.is_circuit_open().await);
             let result = breaker.check(&ctx).await;
-            assert!(matches!(result, Err(HealthCheckError::Timeout(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(HealthCheckError::Timeout(_))),
+                "{result:?}"
+            );
         }
 
-        assert!(breaker.is_circuit_open().await, "the timeouts were recorded as failures");
+        assert!(
+            breaker.is_circuit_open().await,
+            "the timeouts were recorded as failures"
+        );
         let rejected = breaker.check(&ctx).await.unwrap_err();
-        assert!(rejected.to_string().contains("Circuit breaker open"), "{rejected}");
+        assert!(
+            rejected.to_string().contains("Circuit breaker open"),
+            "{rejected}"
+        );
     }
 
     #[tokio::test]

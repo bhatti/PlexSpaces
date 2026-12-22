@@ -63,15 +63,15 @@
 
 use super::definition::Node;
 use super::error::NodeError;
+use plexspaces_actor::object_registrations::is_system_node_row;
 use plexspaces_actor::{
     DiscoverCursor, DiscoverOptions, HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry,
     RequestContext, RequestContextExt, ServiceLocator as _, StaleObservation,
 };
-use plexspaces_actor::object_registrations::is_system_node_row;
+use plexspaces_common::is_thin_node_id;
 use plexspaces_common::{Clock, MAX_PAGE_SIZE};
 use plexspaces_proto::node::v1::NodeCapacity;
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectType};
-use plexspaces_common::is_thin_node_id;
 use plexspaces_services::ServiceLocatorImpl;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -185,7 +185,13 @@ async fn live_node_ids(
                 },
             )
             .await?;
-        live.extend(live_ids_from_entries(&page, stale_ids, local_id, now_ms, interval_ms));
+        live.extend(live_ids_from_entries(
+            &page,
+            stale_ids,
+            local_id,
+            now_ms,
+            interval_ms,
+        ));
         match page.last() {
             Some(last) if page.len() >= page_size => cursor = DiscoverCursor::after(last),
             _ => return Ok(live.into_iter().collect()),
@@ -316,7 +322,12 @@ async fn scan_with_registry(
     // cannot crowd nodes out. The tenant and thin-node filters below run after the limit, so a
     // NODE row of a tenant or a thin node can use up part of one scan; the next scan sees the rest.
     let stale = match object_registry
-        .find_stale_heartbeats(&admin_ctx, threshold_secs, Some(ObjectType::ObjectTypeNode), MAX_PAGE_SIZE)
+        .find_stale_heartbeats(
+            &admin_ctx,
+            threshold_secs,
+            Some(ObjectType::ObjectTypeNode),
+            MAX_PAGE_SIZE,
+        )
         .await
     {
         // A thin node's liveness is its socket (the WsRegistry), its row's heartbeat is never
@@ -396,14 +407,22 @@ where
     let mut cursor = Some(DiscoverCursor::First);
     while let Some(at) = cursor {
         let (rows, next) = thin_rows_page(object_registry, at, page_size).await?;
-        for row in rows.iter().filter(|row| !written_after(row, sweep_started_ms)) {
+        for row in rows
+            .iter()
+            .filter(|row| !written_after(row, sweep_started_ms))
+        {
             let owner = row.owner_node_id.as_str();
             if owner.is_empty() || owner == local_node_id {
                 remove_thin_row(object_registry, row).await?;
                 removed += 1;
             } else if !live_owners.contains(owner) && !suspects.contains_key(owner) {
-                match look_at_owner(object_registry, owner, clock.now_ms(), heartbeat_interval_ms)
-                    .await?
+                match look_at_owner(
+                    object_registry,
+                    owner,
+                    clock.now_ms(),
+                    heartbeat_interval_ms,
+                )
+                .await?
                 {
                     OwnerLook::Live => {
                         live_owners.insert(owner.to_string());
@@ -423,16 +442,28 @@ where
     between_looks().await;
     let mut gone = BTreeSet::new();
     for (owner, first_heartbeat) in suspects {
-        let look = look_at_owner(object_registry, &owner, clock.now_ms(), heartbeat_interval_ms)
-            .await?;
-        if look == (OwnerLook::Stale { heartbeat: first_heartbeat }) {
+        let look = look_at_owner(
+            object_registry,
+            &owner,
+            clock.now_ms(),
+            heartbeat_interval_ms,
+        )
+        .await?;
+        if look
+            == (OwnerLook::Stale {
+                heartbeat: first_heartbeat,
+            })
+        {
             gone.insert(owner);
         }
     }
     let mut cursor = Some(DiscoverCursor::First);
     while let Some(at) = cursor {
         let (rows, next) = thin_rows_page(object_registry, at, page_size).await?;
-        for row in rows.iter().filter(|row| !written_after(row, sweep_started_ms)) {
+        for row in rows
+            .iter()
+            .filter(|row| !written_after(row, sweep_started_ms))
+        {
             if gone.contains(row.owner_node_id.as_str()) {
                 remove_thin_row(object_registry, row).await?;
                 removed += 1;
@@ -466,14 +497,20 @@ async fn thin_rows_page(
         Some(last) if page.len() >= page_size => Some(DiscoverCursor::after(last)),
         _ => None,
     };
-    let thin = page.into_iter().filter(|row| is_thin_node_id(&row.object_id)).collect();
+    let thin = page
+        .into_iter()
+        .filter(|row| is_thin_node_id(&row.object_id))
+        .collect();
     Ok((thin, next))
 }
 
 /// Whether `row` was created or updated after `instant_ms`.
 fn written_after(row: &ObjectRegistration, instant_ms: i64) -> bool {
     let millis = |stamp: &prost_types::Timestamp| {
-        stamp.seconds.saturating_mul(1000).saturating_add(i64::from(stamp.nanos) / 1_000_000)
+        stamp
+            .seconds
+            .saturating_mul(1000)
+            .saturating_add(i64::from(stamp.nanos) / 1_000_000)
     };
     [row.created_at.as_ref(), row.updated_at.as_ref()]
         .into_iter()
@@ -491,7 +528,9 @@ enum OwnerLook {
     /// max([`STALE_THRESHOLD_HEARTBEATS`] intervals, [`SWEEP_MIN_STALE_MS`]).
     Live,
     /// No such row; `heartbeat` is the newest heartbeat the owner's rows carry, if any.
-    Stale { heartbeat: Option<prost_types::Timestamp> },
+    Stale {
+        heartbeat: Option<prost_types::Timestamp>,
+    },
 }
 
 /// Looks at the full node `owner`, which serves the sockets of its thin rows if it is
@@ -520,8 +559,10 @@ async fn look_at_owner(
         .await?;
     let stale_after_ms =
         ((heartbeat_interval_ms * STALE_THRESHOLD_HEARTBEATS) as i64).max(SWEEP_MIN_STALE_MS);
-    let owner_rows: Vec<_> =
-        rows.iter().filter(|row| is_system_node_row(row) && !is_thin_node_id(&row.node_id)).collect();
+    let owner_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| is_system_node_row(row) && !is_thin_node_id(&row.node_id))
+        .collect();
     let live = owner_rows.iter().any(|row| {
         row.health_status != HealthStatus::HealthStatusDead as i32
             && heartbeat_age_ms(row, now_ms).is_some_and(|age| age <= stale_after_ms)
@@ -546,8 +587,8 @@ async fn remove_thin_row(
     row: &ObjectRegistration,
 ) -> Result<(), RegistryError> {
     // tenant-source: the tenant and namespace of the registry row being removed.
-    let row_scope =
-        RequestContext::new_without_auth(row.tenant_id.clone(), row.namespace.clone()).with_admin(true);
+    let row_scope = RequestContext::new_without_auth(row.tenant_id.clone(), row.namespace.clone())
+        .with_admin(true);
     match object_registry
         .unregister(&row_scope, ObjectType::ObjectTypeNode, &row.object_id)
         .await
@@ -565,12 +606,23 @@ async fn remove_thin_row(
 /// What this scan saw of the stale registration `reg`: the heartbeat it read and how many
 /// heartbeat intervals of silence had passed (the slot of the idempotent failure record).
 /// Whole seconds, like the stored heartbeat; an interval under a second counts as one second.
-fn stale_observation(reg: &ObjectRegistration, now_ms: i64, heartbeat_interval_ms: u64) -> StaleObservation {
-    let last_heartbeat_secs = reg.last_heartbeat.as_ref().map(|heartbeat| heartbeat.seconds);
-    let interval_secs = i64::try_from(heartbeat_interval_ms / 1000).unwrap_or(i64::MAX).max(1);
+fn stale_observation(
+    reg: &ObjectRegistration,
+    now_ms: i64,
+    heartbeat_interval_ms: u64,
+) -> StaleObservation {
+    let last_heartbeat_secs = reg
+        .last_heartbeat
+        .as_ref()
+        .map(|heartbeat| heartbeat.seconds);
+    let interval_secs = i64::try_from(heartbeat_interval_ms / 1000)
+        .unwrap_or(i64::MAX)
+        .max(1);
     StaleObservation {
         last_heartbeat_secs,
-        slot: (now_ms / 1000).saturating_sub(last_heartbeat_secs.unwrap_or(0)).div_euclid(interval_secs),
+        slot: (now_ms / 1000)
+            .saturating_sub(last_heartbeat_secs.unwrap_or(0))
+            .div_euclid(interval_secs),
     }
 }
 
@@ -597,7 +649,12 @@ async fn record_stale_heartbeat(
     // tenant-source: the tenant and namespace of the stale registry row being recorded.
     let row_scope = RequestContext::new_without_auth(reg.tenant_id.clone(), reg.namespace.clone());
     match object_registry
-        .record_stale_heartbeat_failure(&row_scope, ObjectType::ObjectTypeNode, &reg.object_id, observed)
+        .record_stale_heartbeat_failure(
+            &row_scope,
+            ObjectType::ObjectTypeNode,
+            &reg.object_id,
+            observed,
+        )
         .await
     {
         Ok(HeartbeatFailureOutcome::Recorded(new_status)) => {
@@ -717,7 +774,13 @@ mod tests {
     }
 
     fn live_entry(id: &str, age_secs: i64, now_ms: i64) -> ObjectRegistration {
-        node_entry(id, HealthStatus::HealthStatusHealthy, Some(age_secs), "http://n:9000", now_ms)
+        node_entry(
+            id,
+            HealthStatus::HealthStatusHealthy,
+            Some(age_secs),
+            "http://n:9000",
+            now_ms,
+        )
     }
 
     #[test]
@@ -729,10 +792,28 @@ mod tests {
             live_entry("b", RECENT_SECS, now),
             // The same node registered in another namespace.
             live_entry("b", RECENT_SECS, now),
-            node_entry("dead", HealthStatus::HealthStatusDead, Some(RECENT_SECS), "http://n:9000", now),
-            node_entry("degraded", HealthStatus::HealthStatusDegraded, Some(RECENT_SECS), "http://n:9000", now),
+            node_entry(
+                "dead",
+                HealthStatus::HealthStatusDead,
+                Some(RECENT_SECS),
+                "http://n:9000",
+                now,
+            ),
+            node_entry(
+                "degraded",
+                HealthStatus::HealthStatusDegraded,
+                Some(RECENT_SECS),
+                "http://n:9000",
+                now,
+            ),
             live_entry("in-stale-set", RECENT_SECS, now),
-            node_entry("thin:t:c1", healthy(), Some(RECENT_SECS), "http://n:9000", now),
+            node_entry(
+                "thin:t:c1",
+                healthy(),
+                Some(RECENT_SECS),
+                "http://n:9000",
+                now,
+            ),
             // Exactly at the bound is not younger than it.
             live_entry("at-bound", FRESHNESS_SECS, now),
             live_entry("silent", SILENT_SECS, now),
@@ -756,10 +837,16 @@ mod tests {
     #[test]
     fn a_stale_local_node_is_not_in_the_ring_and_a_zero_interval_keeps_only_the_local_node() {
         let now = 1_000_000_000_000;
-        let entries = vec![live_entry("b", RECENT_SECS, now), live_entry("local", RECENT_SECS, now)];
+        let entries = vec![
+            live_entry("b", RECENT_SECS, now),
+            live_entry("local", RECENT_SECS, now),
+        ];
 
         let stale: HashSet<&str> = HashSet::from(["local"]);
-        assert_eq!(live_ids_from_entries(&entries, &stale, "local", now, INTERVAL_MS), ids(&["b"]));
+        assert_eq!(
+            live_ids_from_entries(&entries, &stale, "local", now, INTERVAL_MS),
+            ids(&["b"])
+        );
 
         assert_eq!(
             live_ids_from_entries(&entries, &HashSet::new(), "local", now, 0),
@@ -770,16 +857,26 @@ mod tests {
     #[test]
     fn the_slot_counts_whole_intervals_of_silence_since_the_observed_heartbeat() {
         let now = 1_000_000_000_000;
-        let at = |age_secs: i64| stale_observation(&live_entry("p", age_secs, now), now, INTERVAL_MS);
+        let at =
+            |age_secs: i64| stale_observation(&live_entry("p", age_secs, now), now, INTERVAL_MS);
 
-        assert_eq!(at(STALE_AGE_SECS), StaleObservation { last_heartbeat_secs: Some(now / 1000 - STALE_AGE_SECS), slot: 3 });
+        assert_eq!(
+            at(STALE_AGE_SECS),
+            StaleObservation {
+                last_heartbeat_secs: Some(now / 1000 - STALE_AGE_SECS),
+                slot: 3
+            }
+        );
         assert_eq!(at(39).slot, 3);
         assert_eq!(at(40).slot, 4);
 
         // No heartbeat: counted from the epoch; an interval under a second counts as one second.
         let mut never = live_entry("p", 0, now);
         never.last_heartbeat = None;
-        assert_eq!(stale_observation(&never, now, INTERVAL_MS).last_heartbeat_secs, None);
+        assert_eq!(
+            stale_observation(&never, now, INTERVAL_MS).last_heartbeat_secs,
+            None
+        );
         assert_eq!(stale_observation(&live_entry("p", 7, now), now, 0).slot, 7);
     }
 
@@ -801,7 +898,11 @@ mod tests {
     ) -> Arc<FaultyObjectRegistry> {
         let inner = plexspaces_actor::in_memory_object_registry_with_clock(clock.clone()).await;
         let registry = FaultyObjectRegistry::over(inner);
-        Arc::new(if fail_discover { registry.failing_discover() } else { registry })
+        Arc::new(if fail_discover {
+            registry.failing_discover()
+        } else {
+            registry
+        })
     }
 
     /// The scope of a cluster: node registrations live in the system tenant, one namespace per
@@ -828,12 +929,27 @@ mod tests {
     }
 
     async fn register_live(registry: &FaultyObjectRegistry, cluster: &str, id: &str, now: i64) {
-        register_in(registry, cluster, id, HealthStatus::HealthStatusHealthy, RECENT_SECS, now).await;
+        register_in(
+            registry,
+            cluster,
+            id,
+            HealthStatus::HealthStatusHealthy,
+            RECENT_SECS,
+            now,
+        )
+        .await;
     }
 
     async fn register_stale(registry: &FaultyObjectRegistry, cluster: &str, id: &str, now: i64) {
-        register_in(registry, cluster, id, HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
-            .await;
+        register_in(
+            registry,
+            cluster,
+            id,
+            HealthStatus::HealthStatusHealthy,
+            STALE_AGE_SECS,
+            now,
+        )
+        .await;
     }
 
     async fn failures_in(registry: &FaultyObjectRegistry, cluster: &str, id: &str) -> u32 {
@@ -855,8 +971,10 @@ mod tests {
     /// (which refuses a tenant's NODE row).
     async fn registry_with_repository(
         clock: &Arc<ManualClock>,
-    ) -> (Arc<FaultyObjectRegistry>, Arc<plexspaces_actor::object_registry::SqliteObjectRegistryRepository>)
-    {
+    ) -> (
+        Arc<FaultyObjectRegistry>,
+        Arc<plexspaces_actor::object_registry::SqliteObjectRegistryRepository>,
+    ) {
         let repository = Arc::new(
             plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
                 ":memory:",
@@ -865,8 +983,9 @@ mod tests {
             .await
             .unwrap(),
         );
-        let inner: Arc<dyn ObjectRegistry> =
-            Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(repository.clone()));
+        let inner: Arc<dyn ObjectRegistry> = Arc::new(
+            plexspaces_actor::object_registry::ObjectRegistryImpl::new(repository.clone()),
+        );
         let registry = Arc::new(FaultyObjectRegistry::over(inner));
         (registry, repository)
     }
@@ -973,7 +1092,10 @@ mod tests {
             now,
         );
         row.owner_node_id = owner_node_id.to_string();
-        registry.register(&cluster_scope("east"), row).await.unwrap();
+        registry
+            .register(&cluster_scope("east"), row)
+            .await
+            .unwrap();
     }
 
     /// A sweep by `a1` whose wait between the two looks does nothing.
@@ -1047,10 +1169,24 @@ mod tests {
         let (registry, _repository) = registry_with_repository(&clock).await;
         register_live(&registry, "east", "a1", now).await;
         // Past the election freshness bound (15 s), under the stale threshold (30 s).
-        register_in(&registry, "east", "slow", HealthStatus::HealthStatusHealthy, SILENT_SECS, now)
-            .await;
-        register_in(&registry, "east", "lost", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
-            .await;
+        register_in(
+            &registry,
+            "east",
+            "slow",
+            HealthStatus::HealthStatusHealthy,
+            SILENT_SECS,
+            now,
+        )
+        .await;
+        register_in(
+            &registry,
+            "east",
+            "lost",
+            HealthStatus::HealthStatusHealthy,
+            STALE_AGE_SECS,
+            now,
+        )
+        .await;
         register_thin(&registry, "thin:t:of-slow", "slow", now).await;
         register_thin(&registry, "thin:t:of-lost", "lost", now).await;
 
@@ -1058,8 +1194,14 @@ mod tests {
         let removed = sweep(&shared, &clock, MAX_PAGE_SIZE).await.unwrap();
 
         assert_eq!(removed, 1);
-        assert!(is_registered(&registry, "thin:t:of-slow").await, "a peer under the threshold");
-        assert!(!is_registered(&registry, "thin:t:of-lost").await, "a peer past the threshold");
+        assert!(
+            is_registered(&registry, "thin:t:of-slow").await,
+            "a peer under the threshold"
+        );
+        assert!(
+            !is_registered(&registry, "thin:t:of-lost").await,
+            "a peer past the threshold"
+        );
     }
 
     #[tokio::test]
@@ -1068,8 +1210,15 @@ mod tests {
         let now = clock.now_ms();
         let (registry, _repository) = registry_with_repository(&clock).await;
         register_live(&registry, "east", "a1", now).await;
-        register_in(&registry, "east", "lost", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
-            .await;
+        register_in(
+            &registry,
+            "east",
+            "lost",
+            HealthStatus::HealthStatusHealthy,
+            STALE_AGE_SECS,
+            now,
+        )
+        .await;
         register_thin(&registry, "thin:t:of-lost", "lost", now).await;
         let shared: Arc<dyn ObjectRegistry> = registry.clone();
 
@@ -1103,8 +1252,15 @@ mod tests {
         let now = clock.now_ms();
         let (registry, _repository) = registry_with_repository(&clock).await;
         register_live(&registry, "east", "a1", now).await;
-        register_in(&registry, "east", "lagging", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
-            .await;
+        register_in(
+            &registry,
+            "east",
+            "lagging",
+            HealthStatus::HealthStatusHealthy,
+            STALE_AGE_SECS,
+            now,
+        )
+        .await;
         register_thin(&registry, "thin:t:of-lagging", "lagging", now).await;
         let shared: Arc<dyn ObjectRegistry> = registry.clone();
 
@@ -1132,11 +1288,21 @@ mod tests {
         let now = clock.now_ms();
         let (registry, _repository) = registry_with_repository(&clock).await;
         // 5 s interval: three intervals are 15 s, under the 30 s floor.
-        register_in(&registry, "east", "quiet", HealthStatus::HealthStatusHealthy, 20, now).await;
+        register_in(
+            &registry,
+            "east",
+            "quiet",
+            HealthStatus::HealthStatusHealthy,
+            20,
+            now,
+        )
+        .await;
         let shared: Arc<dyn ObjectRegistry> = registry.clone();
 
         let live = look_at_owner(&shared, "quiet", now, 5_000).await.unwrap();
-        let stale = look_at_owner(&shared, "quiet", now + 11_000, 5_000).await.unwrap();
+        let stale = look_at_owner(&shared, "quiet", now + 11_000, 5_000)
+            .await
+            .unwrap();
         assert_eq!(live, OwnerLook::Live);
         assert!(matches!(stale, OwnerLook::Stale { heartbeat: Some(_) }));
     }
@@ -1147,8 +1313,15 @@ mod tests {
         let now = clock.now_ms();
         let (registry, _repository) = registry_with_repository(&clock).await;
         register_live(&registry, "east", "a1", now).await;
-        register_in(&registry, "east", "skewed", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS + 5, now)
-            .await;
+        register_in(
+            &registry,
+            "east",
+            "skewed",
+            HealthStatus::HealthStatusHealthy,
+            STALE_AGE_SECS + 5,
+            now,
+        )
+        .await;
         register_thin(&registry, "thin:t:of-skewed", "skewed", now).await;
         let shared: Arc<dyn ObjectRegistry> = registry.clone();
 
@@ -1160,8 +1333,15 @@ mod tests {
             MAX_PAGE_SIZE,
             || async {
                 // A live owner whose clock lags: its heartbeat moves but still reads as stale.
-                register_in(&registry, "east", "skewed", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
-                    .await;
+                register_in(
+                    &registry,
+                    "east",
+                    "skewed",
+                    HealthStatus::HealthStatusHealthy,
+                    STALE_AGE_SECS,
+                    now,
+                )
+                .await;
             },
         )
         .await
@@ -1181,7 +1361,9 @@ mod tests {
 
         let shared: Arc<dyn ObjectRegistry> = registry.clone();
         let started_before_the_row = ManualClock::at(now - 1_000);
-        let removed = sweep(&shared, &started_before_the_row, MAX_PAGE_SIZE).await.unwrap();
+        let removed = sweep(&shared, &started_before_the_row, MAX_PAGE_SIZE)
+            .await
+            .unwrap();
 
         assert_eq!(removed, 0);
         assert!(is_registered(&registry, "thin:t:fresh").await);
@@ -1201,7 +1383,10 @@ mod tests {
 
         assert_eq!(failed.unwrap_err().to_string(), "registry unavailable");
         assert!(registry.marked_dead().is_empty(), "nothing was marked dead");
-        assert!(!is_registered(&registry, "thin:t:orphaned").await, "the row was removed first");
+        assert!(
+            !is_registered(&registry, "thin:t:orphaned").await,
+            "the row was removed first"
+        );
 
         // The retry finds the row gone and the marking works again: nothing to remove.
         registry.set_marking_fails(false);
@@ -1217,12 +1402,20 @@ mod tests {
         register_thin(&registry, "thin:t:half-done", "gone", now).await;
         let shared: Arc<dyn ObjectRegistry> = registry.clone();
         let row = registry
-            .lookup_full(&cluster_scope("east"), ObjectType::ObjectTypeNode, "thin:t:half-done")
+            .lookup_full(
+                &cluster_scope("east"),
+                ObjectType::ObjectTypeNode,
+                "thin:t:half-done",
+            )
             .await
             .unwrap()
             .unwrap();
         registry
-            .unregister(&cluster_scope("east"), ObjectType::ObjectTypeNode, "thin:t:half-done")
+            .unregister(
+                &cluster_scope("east"),
+                ObjectType::ObjectTypeNode,
+                "thin:t:half-done",
+            )
             .await
             .unwrap();
 
@@ -1247,12 +1440,22 @@ mod tests {
 
         for (page_size, pages) in [(1, 8), (2, 4), (3, 3), (7, 2), (100, 1)] {
             let before = registry.discovers();
-            let live =
-                live_node_ids(&object_registry, &HashSet::new(), "me", now, INTERVAL_MS, page_size)
-                    .await
-                    .unwrap();
+            let live = live_node_ids(
+                &object_registry,
+                &HashSet::new(),
+                "me",
+                now,
+                INTERVAL_MS,
+                page_size,
+            )
+            .await
+            .unwrap();
             assert_eq!(live, expected, "page size {page_size}");
-            assert_eq!(registry.discovers() - before, pages, "pages read at page size {page_size}");
+            assert_eq!(
+                registry.discovers() - before,
+                pages,
+                "pages read at page size {page_size}"
+            );
         }
     }
 
@@ -1316,7 +1519,11 @@ mod tests {
         scan(&registry, "live", now, MAX_PAGE_SIZE).await;
 
         for cluster in ["east", "west"] {
-            assert_eq!(failures_in(&registry, cluster, "twin").await, 1, "{cluster}");
+            assert_eq!(
+                failures_in(&registry, cluster, "twin").await,
+                1,
+                "{cluster}"
+            );
         }
     }
 
@@ -1329,7 +1536,15 @@ mod tests {
         register_live(&registry, "east", "a3", now).await;
         // Between the stale peer "a15" and "a3" on the ring: it would be elected, but its
         // heartbeat is past the freshness bound while still under the stale threshold.
-        register_in(&registry, "east", "a2", HealthStatus::HealthStatusHealthy, SILENT_SECS, now).await;
+        register_in(
+            &registry,
+            "east",
+            "a2",
+            HealthStatus::HealthStatusHealthy,
+            SILENT_SECS,
+            now,
+        )
+        .await;
         register_stale(&registry, "east", "a15", now).await;
         assert!(SILENT_SECS > FRESHNESS_SECS && SILENT_SECS < STALE_SECS);
 
@@ -1347,7 +1562,15 @@ mod tests {
         let registry = counting_registry(&clock, false).await;
         register_live(&registry, "east", "a1", now).await;
         register_live(&registry, "east", "a3", now).await;
-        register_in(&registry, "east", "a2", HealthStatus::HealthStatusDead, RECENT_SECS, now).await;
+        register_in(
+            &registry,
+            "east",
+            "a2",
+            HealthStatus::HealthStatusDead,
+            RECENT_SECS,
+            now,
+        )
+        .await;
         register_stale(&registry, "east", "a15", now).await;
 
         scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
@@ -1384,7 +1607,11 @@ mod tests {
         // A scanning node's own stale registration is nobody's peer either.
         register_stale(&registry, "east", "a2", now).await;
         scan(&registry, "a2", now, MAX_PAGE_SIZE).await;
-        assert_eq!(registry.discovers(), 0, "only the node's own registration is stale");
+        assert_eq!(
+            registry.discovers(),
+            0,
+            "only the node's own registration is stale"
+        );
         assert_eq!(failures_in(&registry, "east", "a2").await, 0);
     }
 }

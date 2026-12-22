@@ -19,12 +19,20 @@ pub(crate) struct RecordingStopFactory {
 impl RecordingStopFactory {
     /// A factory whose every stop fails with `refusal`.
     pub(crate) fn refusing(refusal: &'static str) -> Self {
-        Self { stopped: Mutex::default(), refusal: Some(refusal), hangs: false }
+        Self {
+            stopped: Mutex::default(),
+            refusal: Some(refusal),
+            hangs: false,
+        }
     }
 
     /// A factory whose every stop never finishes, like a teardown that never ends.
     pub(crate) fn hanging() -> Self {
-        Self { stopped: Mutex::default(), refusal: None, hangs: true }
+        Self {
+            stopped: Mutex::default(),
+            refusal: None,
+            hangs: true,
+        }
     }
 
     /// The ids of the stops asked so far, in call order.

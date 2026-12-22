@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AlarmDemo after each message.
+// MarshalStateWASM snapshots AlarmDemo for a checkpoint.
 func (a *AlarmDemo) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"pending_requests":   stateEnc_Slice_string(a.PendingRequests),
@@ -32,7 +32,7 @@ func (a *AlarmDemo) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ChatRoom after each message.
+// MarshalStateWASM snapshots ChatRoom for a checkpoint.
 func (a *ChatRoom) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"room_id":          a.RoomID,
@@ -67,7 +67,7 @@ func (a *ChatRoom) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots RateLimiter after each message.
+// MarshalStateWASM snapshots RateLimiter for a checkpoint.
 func (a *RateLimiter) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"max_tokens":     int64(a.MaxTokens),

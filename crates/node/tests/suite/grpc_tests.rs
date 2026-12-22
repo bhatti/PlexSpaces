@@ -14,12 +14,12 @@ use plexspaces_node::{
     grpc_client::{RemoteActorClient, RemoteClientError},
     Node, NodeBuilder,
 };
-use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_proto::{
     actor::v1::SendMessageRequest, common::v1::Message as ProtoMessageCommon,
     ActorService as ActorServiceTrait, ActorServiceServer,
 };
 use plexspaces_services::actor_service::ActorServiceImpl;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 use tonic::{transport::Server, Request};
 
@@ -47,7 +47,7 @@ fn create_proto_message_common(
         ttl: None,
         headers: std::collections::HashMap::new(),
         idempotency_key: String::new(),
-            conflict_resolution: 0,
+        conflict_resolution: 0,
         uri_method: String::new(),
         uri_path: String::new(),
         ..Default::default()
@@ -69,7 +69,7 @@ fn create_proto_message(
         payload,
         timestamp: None,
         idempotency_key: String::new(),
-            conflict_resolution: 0,
+        conflict_resolution: 0,
         priority: 25,
         ttl: None,
         headers: std::collections::HashMap::new(),
@@ -139,7 +139,11 @@ async fn start_test_server(node: Arc<Node>) -> String {
     });
 
     assert!(
-        plexspaces_test_utils::net::wait_until_listening(bound_addr, super::test_helpers::HANG_GUARD).await,
+        plexspaces_test_utils::net::wait_until_listening(
+            bound_addr,
+            super::test_helpers::HANG_GUARD
+        )
+        .await,
         "gRPC test server on {bound_addr} never listened"
     );
 
@@ -160,7 +164,10 @@ async fn create_test_node_with_actor(node_name: &str) -> (TestDb, Arc<Node>, Act
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor-1")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -524,7 +531,9 @@ async fn test_message_with_headers_via_service() {
 
     let response = ActorServiceTrait::send_message(&service, request).await;
 
-    let response = response.expect("Message with headers should succeed").into_inner();
+    let response = response
+        .expect("Message with headers should succeed")
+        .into_inner();
     assert!(!response.message_id.is_empty());
     assert!(response.success, "Tell response should acknowledge success");
 }

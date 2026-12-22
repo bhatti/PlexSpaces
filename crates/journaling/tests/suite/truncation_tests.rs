@@ -37,7 +37,8 @@ mod sqlite_tests {
             metadata: HashMap::new(),
         };
 
-        let checkpoint_manager = CheckpointManager::new(storage.clone(), test_ctx(), actor_id, checkpoint_config, 1);
+        let checkpoint_manager =
+            CheckpointManager::new(storage.clone(), test_ctx(), actor_id, checkpoint_config, 1);
 
         // Create entries 1-10
         for i in 1..=10 {
@@ -75,8 +76,14 @@ mod sqlite_tests {
 
         // Verify: every entry up to the checkpoint is gone, the checkpoint remains
         let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
-        assert!(entries.is_empty(), "entries covered by the checkpoint are truncated");
-        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        assert!(
+            entries.is_empty(),
+            "entries covered by the checkpoint are truncated"
+        );
+        let checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(checkpoint.sequence, 10);
     }
 }

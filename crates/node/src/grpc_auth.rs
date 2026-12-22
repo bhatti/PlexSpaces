@@ -18,7 +18,6 @@
 
 //! Authentication and authorization layer for the node's gRPC services (native gRPC and gRPC-Web).
 //!
-//! ## Purpose
 //! The HTTP routes are guarded by `http_auth_middleware`; this layer guards every gRPC
 //! service, so that with auth enabled the tenant, user and admin flag a handler reads from
 //! request metadata come from a verified token and never from client-supplied headers, and so
@@ -58,8 +57,8 @@
 //!
 //! With authentication disabled the layer does nothing.
 
-use std::collections::HashMap;
 use plexspaces_grpc_middleware::JwtClaimsExt as _;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use axum::{
@@ -76,8 +75,8 @@ use plexspaces_actor::{
 };
 use plexspaces_common::{
     validate_namespace_name, validate_tenant_name, AuthDecision, CountedAuthFailure, GrpcKind,
-    RequestContextError,
-    ADMIN_HEADER, NAMESPACE_HEADER, NAMESPACE_WILDCARD, TENANT_HEADER, USER_ID_HEADER,
+    RequestContextError, ADMIN_HEADER, NAMESPACE_HEADER, NAMESPACE_WILDCARD, TENANT_HEADER,
+    USER_ID_HEADER,
 };
 use plexspaces_grpc_middleware::jwt::{JwtClaims, RejectionKind, IDENTITY_HEADERS};
 use plexspaces_grpc_middleware::{peek_issuer, validate_node_token, JwtKeyPair, NODE_TOKEN_ISSUER};
@@ -174,9 +173,16 @@ fn add(table: &mut HashMap<String, Policy>, service: &str, rows: &[Row]) {
     for (method, user, node) in rows {
         let previous = table.insert(
             format!("/{service}/{method}"),
-            Policy { user: *user, node: *node, max_request_bytes: DEFAULT_MAX_REQUEST_BYTES },
+            Policy {
+                user: *user,
+                node: *node,
+                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            },
         );
-        debug_assert!(previous.is_none(), "duplicate policy for {service}/{method}");
+        debug_assert!(
+            previous.is_none(),
+            "duplicate policy for {service}/{method}"
+        );
     }
 }
 
@@ -191,11 +197,21 @@ fn build_policy() -> HashMap<String, Policy> {
     ] {
         let expected = table.len() + group.len();
         table.extend(group);
-        debug_assert_eq!(table.len(), expected, "a service appears in two policy groups");
+        debug_assert_eq!(
+            table.len(),
+            expected,
+            "a service appears in two policy groups"
+        );
     }
     for path in MODULE_METHODS {
-        let policy = table.get_mut(path).unwrap_or_else(|| panic!("{path} is not classified"));
-        debug_assert_eq!(policy.user, U::TenantAdmin, "{path} takes a module: admin only");
+        let policy = table
+            .get_mut(path)
+            .unwrap_or_else(|| panic!("{path} is not classified"));
+        debug_assert_eq!(
+            policy.user,
+            U::TenantAdmin,
+            "{path} takes a module: admin only"
+        );
         policy.max_request_bytes = MODULE_MAX_REQUEST_BYTES;
     }
     table
@@ -204,286 +220,368 @@ fn build_policy() -> HashMap<String, Policy> {
 /// Health checks and the actor service.
 fn actor_policy() -> HashMap<String, Policy> {
     let mut t = HashMap::new();
-    add(&mut t, "grpc.health.v1.Health", &[
-        ("Check", U::Public, N::None),
-        // A stream per caller: authenticated, and capped by the health service.
-        ("Watch", U::Member, N::None),
-    ]);
-    add(&mut t, "plexspaces.actor.v1.ActorService", &[
-        ("SpawnActor", U::Member, N::Delegated),
-        ("SpawnActors", U::Member, N::None),
-        ("GetActor", U::Member, N::None),
-        ("ListActors", U::Member, N::None),
-        ("SendMessage", U::Member, N::Delegated),
-        ("StreamMessages", U::Member, N::None),
-        // Delegated: a failed shard-group create stops the shards it placed on other nodes.
-        ("DeleteActor", U::Member, N::Delegated),
-        ("MonitorActor", U::Member, N::Delegated),
-        ("DemonitorActor", U::Member, N::Delegated),
-        ("LinkActor", U::Member, N::Delegated),
-        ("UnlinkActor", U::Member, N::Delegated),
-        // The peer halves act in the caller's tenant (the handler refuses an empty one), so only
-        // a delegated node call reaches them, never a user token. NotifyActorDown is how a
-        // node delivers a cross-node EXIT/DOWN; the handler checks the recorded link/monitor.
-        ("PeerLinkActor", U::SystemOnly, N::Delegated),
-        ("PeerUnlinkActor", U::SystemOnly, N::Delegated),
-        ("NotifyActorDown", U::SystemOnly, N::Delegated),
-        ("CheckActorExists", U::Member, N::None),
-        ("GetActorStates", U::Member, N::Delegated),
-        ("AskReply", U::Member, N::Delegated),
-        ("CreateShardGroup", U::Member, N::None),
-        ("DeleteShardGroup", U::Member, N::None),
-        ("GetShardGroup", U::Member, N::None),
-        ("ListShardGroups", U::Member, N::None),
-        ("ScaleShardGroup", U::Member, N::None),
-        ("SendToShard", U::Member, N::None),
-        ("BroadcastShardGroup", U::Member, N::None),
-        ("ReduceShardGroup", U::Member, N::None),
-        ("AllReduceShardGroup", U::Member, N::None),
-        ("BarrierShardGroup", U::Member, N::None),
-        ("ScatterGather", U::Member, N::None),
-        ("BulkUpdateShardGroup", U::Member, N::None),
-        ("MapShardGroup", U::Member, N::None),
-    ]);
+    add(
+        &mut t,
+        "grpc.health.v1.Health",
+        &[
+            ("Check", U::Public, N::None),
+            // A stream per caller: authenticated, and capped by the health service.
+            ("Watch", U::Member, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.actor.v1.ActorService",
+        &[
+            ("SpawnActor", U::Member, N::Delegated),
+            ("SpawnActors", U::Member, N::None),
+            ("GetActor", U::Member, N::None),
+            ("ListActors", U::Member, N::None),
+            ("SendMessage", U::Member, N::Delegated),
+            ("StreamMessages", U::Member, N::None),
+            // Delegated: a failed shard-group create stops the shards it placed on other nodes.
+            ("DeleteActor", U::Member, N::Delegated),
+            ("MonitorActor", U::Member, N::Delegated),
+            ("DemonitorActor", U::Member, N::Delegated),
+            ("LinkActor", U::Member, N::Delegated),
+            ("UnlinkActor", U::Member, N::Delegated),
+            // The peer halves act in the caller's tenant (the handler refuses an empty one), so only
+            // a delegated node call reaches them, never a user token. NotifyActorDown is how a
+            // node delivers a cross-node EXIT/DOWN; the handler checks the recorded link/monitor.
+            ("PeerLinkActor", U::SystemOnly, N::Delegated),
+            ("PeerUnlinkActor", U::SystemOnly, N::Delegated),
+            ("NotifyActorDown", U::SystemOnly, N::Delegated),
+            ("CheckActorExists", U::Member, N::None),
+            ("GetActorStates", U::Member, N::Delegated),
+            ("AskReply", U::Member, N::Delegated),
+            ("CreateShardGroup", U::Member, N::None),
+            ("DeleteShardGroup", U::Member, N::None),
+            ("GetShardGroup", U::Member, N::None),
+            ("ListShardGroups", U::Member, N::None),
+            ("ScaleShardGroup", U::Member, N::None),
+            ("SendToShard", U::Member, N::None),
+            ("BroadcastShardGroup", U::Member, N::None),
+            ("ReduceShardGroup", U::Member, N::None),
+            ("AllReduceShardGroup", U::Member, N::None),
+            ("BarrierShardGroup", U::Member, N::None),
+            ("ScatterGather", U::Member, N::None),
+            ("BulkUpdateShardGroup", U::Member, N::None),
+            ("MapShardGroup", U::Member, N::None),
+        ],
+    );
     t
 }
 
 /// Coordination, key/value storage, scheduling and the deployment of code.
 fn workload_policy() -> HashMap<String, Policy> {
     let mut t = HashMap::new();
-    add(&mut t, "plexspaces.tuplespace.v1.TupleSpaceService", &[
-        ("Write", U::Member, N::None),
-        ("Read", U::Member, N::None),
-        ("Take", U::Member, N::None),
-        ("Count", U::Member, N::Delegated),
-        ("Exists", U::Member, N::None),
-        // Bulk destructive (deletes every tuple of the scoped space): a tenant admin only.
-        ("Clear", U::TenantAdmin, N::None),
-        ("GetStats", U::Member, N::None),
-        ("RenewLease", U::Member, N::None),
-        ("Subscribe", U::Member, N::None),
-        ("Unsubscribe", U::Member, N::None),
-        ("BeginTransaction", U::Member, N::None),
-        ("CommitTransaction", U::Member, N::None),
-        ("AbortTransaction", U::Member, N::None),
-    ]);
-    add(&mut t, "plexspaces.keyvalue.v1.KeyValueService", &[
-        ("Get", U::Member, N::None),
-        ("Put", U::Member, N::None),
-        ("PutWithTtl", U::Member, N::None),
-        ("Delete", U::Member, N::None),
-        ("Exists", U::Member, N::None),
-        ("GetTtl", U::Member, N::None),
-        ("List", U::Member, N::Delegated),
-        ("MultiGet", U::Member, N::None),
-        ("MultiPut", U::Member, N::None),
-        ("Cas", U::Member, N::None),
-        ("Increment", U::Member, N::None),
-        ("Decrement", U::Member, N::None),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.tuplespace.v1.TupleSpaceService",
+        &[
+            ("Write", U::Member, N::None),
+            ("Read", U::Member, N::None),
+            ("Take", U::Member, N::None),
+            ("Count", U::Member, N::Delegated),
+            ("Exists", U::Member, N::None),
+            // Bulk destructive (deletes every tuple of the scoped space): a tenant admin only.
+            ("Clear", U::TenantAdmin, N::None),
+            ("GetStats", U::Member, N::None),
+            ("RenewLease", U::Member, N::None),
+            ("Subscribe", U::Member, N::None),
+            ("Unsubscribe", U::Member, N::None),
+            ("BeginTransaction", U::Member, N::None),
+            ("CommitTransaction", U::Member, N::None),
+            ("AbortTransaction", U::Member, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.keyvalue.v1.KeyValueService",
+        &[
+            ("Get", U::Member, N::None),
+            ("Put", U::Member, N::None),
+            ("PutWithTtl", U::Member, N::None),
+            ("Delete", U::Member, N::None),
+            ("Exists", U::Member, N::None),
+            ("GetTtl", U::Member, N::None),
+            ("List", U::Member, N::Delegated),
+            ("MultiGet", U::Member, N::None),
+            ("MultiPut", U::Member, N::None),
+            ("Cas", U::Member, N::None),
+            ("Increment", U::Member, N::None),
+            ("Decrement", U::Member, N::None),
+        ],
+    );
     // Using a pool is member work; creating, resizing or deleting one spends the tenant's
     // worker quota, so it needs an admin.
-    add(&mut t, "plexspaces.pool.v1.PoolService", &[
-        ("CreatePool", U::TenantAdmin, N::None),
-        ("Checkout", U::Member, N::None),
-        ("Checkin", U::Member, N::None),
-        ("GetStats", U::Member, N::None),
-        ("Scale", U::TenantAdmin, N::None),
-        ("PauseScaling", U::TenantAdmin, N::None),
-        ("ResumeScaling", U::TenantAdmin, N::None),
-        ("Drain", U::TenantAdmin, N::None),
-        ("DeletePool", U::TenantAdmin, N::None),
-        ("StreamMetrics", U::Member, N::None),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.pool.v1.PoolService",
+        &[
+            ("CreatePool", U::TenantAdmin, N::None),
+            ("Checkout", U::Member, N::None),
+            ("Checkin", U::Member, N::None),
+            ("GetStats", U::Member, N::None),
+            ("Scale", U::TenantAdmin, N::None),
+            ("PauseScaling", U::TenantAdmin, N::None),
+            ("ResumeScaling", U::TenantAdmin, N::None),
+            ("Drain", U::TenantAdmin, N::None),
+            ("DeletePool", U::TenantAdmin, N::None),
+            ("StreamMetrics", U::Member, N::None),
+        ],
+    );
     // Queues come from node configuration, so every task call is member work.
-    add(&mut t, "plexspaces.tasks.v1.TaskService", &[
-        ("SubmitTask", U::Member, N::None),
-        ("GetTask", U::Member, N::None),
-        ("CancelTask", U::Member, N::None),
-        ("ListTasks", U::Member, N::None),
-    ]);
-    add(&mut t, "plexspaces.scheduling.v1.SchedulingService", &[
-        ("ScheduleActor", U::Member, N::None),
-        // Cluster capacity is node topology, not tenant data: the handlers read it in the
-        // system scope (they require the internal node-call proof), so no tenant (admin or
-        // not) may call them and only a peer node acting for itself can.
-        ("GetNodeCapacity", U::SystemOnly, N::Internal),
-        ("ListNodeCapacities", U::SystemOnly, N::Internal),
-        ("GetSchedulingStatus", U::TenantAdmin, N::None),
-    ]);
-    add(&mut t, "plexspaces.wasm.v1.WasmRuntimeService", &[
-        // Deploying code runs it on the node; the module is inert without an application grant.
-        ("DeployModule", U::TenantAdmin, N::None),
-    ]);
-    add(&mut t, "plexspaces.application.v1.ApplicationDeployService", &[
-        ("DeployApplication", U::TenantAdmin, N::None),
-    ]);
-    add(&mut t, "plexspaces.application.v1.ApplicationService", &[
-        ("UndeployApplication", U::TenantAdmin, N::None),
-        ("ListApplications", U::Member, N::None),
-        ("GetApplicationStatus", U::Member, N::InternalOrDelegated),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.tasks.v1.TaskService",
+        &[
+            ("SubmitTask", U::Member, N::None),
+            ("GetTask", U::Member, N::None),
+            ("CancelTask", U::Member, N::None),
+            ("ListTasks", U::Member, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.scheduling.v1.SchedulingService",
+        &[
+            ("ScheduleActor", U::Member, N::None),
+            // Cluster capacity is node topology, not tenant data: the handlers read it in the
+            // system scope (they require the internal node-call proof), so no tenant (admin or
+            // not) may call them and only a peer node acting for itself can.
+            ("GetNodeCapacity", U::SystemOnly, N::Internal),
+            ("ListNodeCapacities", U::SystemOnly, N::Internal),
+            ("GetSchedulingStatus", U::TenantAdmin, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.wasm.v1.WasmRuntimeService",
+        &[
+            // Deploying code runs it on the node; the module is inert without an application grant.
+            ("DeployModule", U::TenantAdmin, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.application.v1.ApplicationDeployService",
+        &[("DeployApplication", U::TenantAdmin, N::None)],
+    );
+    add(
+        &mut t,
+        "plexspaces.application.v1.ApplicationService",
+        &[
+            ("UndeployApplication", U::TenantAdmin, N::None),
+            ("ListApplications", U::Member, N::None),
+            ("GetApplicationStatus", U::Member, N::InternalOrDelegated),
+        ],
+    );
     t
 }
 
 /// Node-wide operations: system control, metrics and process groups.
 fn platform_policy() -> HashMap<String, Policy> {
     let mut t = HashMap::new();
-    add(&mut t, "plexspaces.system.v1.SystemService", &[
-        ("GetHealth", U::Member, N::None),
-        ("LivenessProbe", U::Member, N::None),
-        ("ReadinessProbe", U::Member, N::None),
-        ("StartupProbe", U::Member, N::None),
-        ("GetNodeReadiness", U::Member, N::None),
-        ("GetShutdownStatus", U::Member, N::None),
-        ("MarkStartupComplete", U::SystemOnly, N::None),
-        ("BeginShutdown", U::SystemOnly, N::None),
-        ("Shutdown", U::SystemOnly, N::None),
-        ("CreateBackup", U::SystemOnly, N::None),
-        ("RestoreBackup", U::SystemOnly, N::None),
-        ("ListBackups", U::SystemOnly, N::None),
-        ("GetConfig", U::SystemOnly, N::None),
-        ("SetConfig", U::SystemOnly, N::None),
-        ("GetLogs", U::SystemOnly, N::None),
-        ("GetMetrics", U::SystemOnly, N::None),
-        ("GetSystemInfo", U::SystemOnly, N::None),
-        ("GetDetailedHealth", U::SystemOnly, N::None),
-    ]);
-    add(&mut t, "plexspaces.metrics.v1.MetricsService", &[
-        ("ListMetricDefinitions", U::Member, N::None),
-        // The registry spans tenants. A delegated call (a peer forwarding a tenant's dashboard
-        // query) is answered with that tenant's series only; the unfiltered view is for
-        // internal node calls (see `visibility_of_call` in the metrics service).
-        ("GetMetrics", U::SystemOnly, N::InternalOrDelegated),
-        ("ExportPrometheus", U::SystemOnly, N::None),
-        // Tenant callers record their own series: the handler labels every series with the
-        // caller's tenant and caps them per tenant (128) and per node (1024), so one tenant
-        // can neither overwrite another's values nor exhaust the registry.
-        ("RecordMetric", U::Member, N::None),
-        // The typed RED recorders write the framework's own `plexspaces_*` series, which
-        // dashboards and alerts trust: no remote caller, tenant or node, may forge them. The
-        // node records them in process; the RPCs stay reachable only on an open node.
-        ("RecordActorActivation", U::SystemOnly, N::None),
-        ("RecordChannelMetrics", U::SystemOnly, N::None),
-        ("RecordMessageRouting", U::SystemOnly, N::None),
-    ]);
-    add(&mut t, "plexspaces.processgroups.v1.ProcessGroupService", &[
-        ("CreateGroup", U::Member, N::None),
-        ("DeleteGroup", U::Member, N::None),
-        ("JoinGroup", U::Member, N::None),
-        ("LeaveGroup", U::Member, N::None),
-        ("ListGroups", U::Member, N::None),
-        ("GetMembers", U::Member, N::None),
-        ("GetLocalMembers", U::Member, N::None),
-        ("PublishToGroup", U::Member, N::None),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.system.v1.SystemService",
+        &[
+            ("GetHealth", U::Member, N::None),
+            ("LivenessProbe", U::Member, N::None),
+            ("ReadinessProbe", U::Member, N::None),
+            ("StartupProbe", U::Member, N::None),
+            ("GetNodeReadiness", U::Member, N::None),
+            ("GetShutdownStatus", U::Member, N::None),
+            ("MarkStartupComplete", U::SystemOnly, N::None),
+            ("BeginShutdown", U::SystemOnly, N::None),
+            ("Shutdown", U::SystemOnly, N::None),
+            ("CreateBackup", U::SystemOnly, N::None),
+            ("RestoreBackup", U::SystemOnly, N::None),
+            ("ListBackups", U::SystemOnly, N::None),
+            ("GetConfig", U::SystemOnly, N::None),
+            ("SetConfig", U::SystemOnly, N::None),
+            ("GetLogs", U::SystemOnly, N::None),
+            ("GetMetrics", U::SystemOnly, N::None),
+            ("GetSystemInfo", U::SystemOnly, N::None),
+            ("GetDetailedHealth", U::SystemOnly, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.metrics.v1.MetricsService",
+        &[
+            ("ListMetricDefinitions", U::Member, N::None),
+            // The registry spans tenants. A delegated call (a peer forwarding a tenant's dashboard
+            // query) is answered with that tenant's series only; the unfiltered view is for
+            // internal node calls (see `visibility_of_call` in the metrics service).
+            ("GetMetrics", U::SystemOnly, N::InternalOrDelegated),
+            ("ExportPrometheus", U::SystemOnly, N::None),
+            // Tenant callers record their own series: the handler labels every series with the
+            // caller's tenant and caps them per tenant (128) and per node (1024), so one tenant
+            // can neither overwrite another's values nor exhaust the registry.
+            ("RecordMetric", U::Member, N::None),
+            // The typed RED recorders write the framework's own `plexspaces_*` series, which
+            // dashboards and alerts trust: no remote caller, tenant or node, may forge them. The
+            // node records them in process; the RPCs stay reachable only on an open node.
+            ("RecordActorActivation", U::SystemOnly, N::None),
+            ("RecordChannelMetrics", U::SystemOnly, N::None),
+            ("RecordMessageRouting", U::SystemOnly, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.processgroups.v1.ProcessGroupService",
+        &[
+            ("CreateGroup", U::Member, N::None),
+            ("DeleteGroup", U::Member, N::None),
+            ("JoinGroup", U::Member, N::None),
+            ("LeaveGroup", U::Member, N::None),
+            ("ListGroups", U::Member, N::None),
+            ("GetMembers", U::Member, N::None),
+            ("GetLocalMembers", U::Member, N::None),
+            ("PublishToGroup", U::Member, N::None),
+        ],
+    );
     t
 }
 
 /// Membership between nodes, service links, tracing control and the Firecracker VM service.
 fn cluster_policy() -> HashMap<String, Policy> {
     let mut t = HashMap::new();
-    add(&mut t, "plexspaces.node.v1.NodeService", &[
-        // Membership between nodes.
-        ("Ping", U::SystemOnly, N::Internal),
-        ("PingReq", U::SystemOnly, N::Internal),
-        ("SendHeartbeat", U::SystemOnly, N::Internal),
-        ("GetMetrics", U::SystemOnly, N::Internal),
-        // Control plane: changing which nodes this node talks to is an operator action.
-        ("RegisterNodes", U::SystemOnly, N::None),
-        ("UnregisterNode", U::SystemOnly, N::None),
-        ("ConnectNodes", U::SystemOnly, N::None),
-        ("DisconnectNodes", U::SystemOnly, N::None),
-        ("GetHealth", U::Member, N::None),
-        ("CalculateCapacity", U::SystemOnly, N::None),
-        ("ListNodeApplications", U::SystemOnly, N::None),
-        ("ListConnectedNodes", U::SystemOnly, N::None),
-        ("StreamConnectedNodes", U::SystemOnly, N::None),
-        ("GetReleaseSpec", U::SystemOnly, N::None),
-    ]);
-    add(&mut t, "plexspaces.node.v1.ServiceLinkService", &[
-        ("AddServiceLink", U::SystemOnly, N::None),
-        ("RemoveServiceLink", U::SystemOnly, N::None),
-        ("GetServiceLink", U::TenantAdmin, N::None),
-        ("ListServiceLinks", U::TenantAdmin, N::Delegated),
-    ]);
-    add(&mut t, "plexspaces.admin.v1.TracingControlService", &[
-        ("EnableTracing", U::SystemOnly, N::None),
-        ("DisableTracing", U::SystemOnly, N::None),
-        ("GetTracingStatus", U::SystemOnly, N::None),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.node.v1.NodeService",
+        &[
+            // Membership between nodes.
+            ("Ping", U::SystemOnly, N::Internal),
+            ("PingReq", U::SystemOnly, N::Internal),
+            ("SendHeartbeat", U::SystemOnly, N::Internal),
+            ("GetMetrics", U::SystemOnly, N::Internal),
+            // Control plane: changing which nodes this node talks to is an operator action.
+            ("RegisterNodes", U::SystemOnly, N::None),
+            ("UnregisterNode", U::SystemOnly, N::None),
+            ("ConnectNodes", U::SystemOnly, N::None),
+            ("DisconnectNodes", U::SystemOnly, N::None),
+            ("GetHealth", U::Member, N::None),
+            ("CalculateCapacity", U::SystemOnly, N::None),
+            ("ListNodeApplications", U::SystemOnly, N::None),
+            ("ListConnectedNodes", U::SystemOnly, N::None),
+            ("StreamConnectedNodes", U::SystemOnly, N::None),
+            ("GetReleaseSpec", U::SystemOnly, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.node.v1.ServiceLinkService",
+        &[
+            ("AddServiceLink", U::SystemOnly, N::None),
+            ("RemoveServiceLink", U::SystemOnly, N::None),
+            ("GetServiceLink", U::TenantAdmin, N::None),
+            ("ListServiceLinks", U::TenantAdmin, N::Delegated),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.admin.v1.TracingControlService",
+        &[
+            ("EnableTracing", U::SystemOnly, N::None),
+            ("DisableTracing", U::SystemOnly, N::None),
+            ("GetTracingStatus", U::SystemOnly, N::None),
+        ],
+    );
     // Starting host processes and TAP devices is a platform-operator capability, and there
     // is no such role yet. The node builds this service but does not register it; these rows
     // keep every caller out if a later change registers it before the role exists.
-    add(&mut t, "plexspaces.firecracker.v1.FirecrackerVmService", &[
-        ("CreateVm", U::SystemOnly, N::None),
-        ("BootVm", U::SystemOnly, N::None),
-        ("PauseVm", U::SystemOnly, N::None),
-        ("ResumeVm", U::SystemOnly, N::None),
-        ("StopVm", U::SystemOnly, N::None),
-        ("GetVmState", U::SystemOnly, N::None),
-        ("ListVms", U::SystemOnly, N::None),
-        ("DeployApplication", U::SystemOnly, N::None),
-        ("UndeployApplication", U::SystemOnly, N::None),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.firecracker.v1.FirecrackerVmService",
+        &[
+            ("CreateVm", U::SystemOnly, N::None),
+            ("BootVm", U::SystemOnly, N::None),
+            ("PauseVm", U::SystemOnly, N::None),
+            ("ResumeVm", U::SystemOnly, N::None),
+            ("StopVm", U::SystemOnly, N::None),
+            ("GetVmState", U::SystemOnly, N::None),
+            ("ListVms", U::SystemOnly, N::None),
+            ("DeployApplication", U::SystemOnly, N::None),
+            ("UndeployApplication", U::SystemOnly, N::None),
+        ],
+    );
     t
 }
 
 /// The dashboard, blobs, the object registry and user management.
 fn data_and_identity_policy() -> HashMap<String, Policy> {
     let mut t = HashMap::new();
-    add(&mut t, "plexspaces.dashboard.v1.DashboardService", &[
-        ("GetSummary", U::Member, N::None),
-        ("GetNodes", U::Member, N::None),
-        ("GetNodeDashboard", U::Member, N::None),
-        ("GetApplications", U::Member, N::None),
-        ("GetActors", U::Member, N::None),
-        ("GetWorkflows", U::Member, N::None),
-        ("GetObjects", U::Member, N::None),
-        ("GetKeyValues", U::Member, N::None),
-        ("GetTupleSpaces", U::Member, N::None),
-        ("GetBlobs", U::Member, N::None),
-        ("GetBlobPresignedUrl", U::Member, N::None),
-        ("GetServiceLinks", U::Member, N::None),
-        ("GetDependencyHealth", U::Member, N::None),
-        ("GetDashboardMetrics", U::Member, N::None),
-        ("GetMetricsTable", U::Member, N::None),
-    ]);
-    add(&mut t, "plexspaces.storage.v1.BlobService", &[
-        ("UploadBlob", U::Member, N::None),
-        ("DownloadBlob", U::Member, N::None),
-        ("DeleteBlob", U::Member, N::None),
-        ("GetBlobMetadata", U::Member, N::None),
-        ("ListBlobs", U::Member, N::Delegated),
-        ("GeneratePresignedUrl", U::Member, N::Delegated),
-    ]);
-    add(&mut t, "plexspaces.object_registry.v1.ObjectRegistry", &[
-        // Writes decide where nodes and services are reached.
-        ("Register", U::TenantAdmin, N::None),
-        ("Unregister", U::TenantAdmin, N::None),
-        ("Heartbeat", U::TenantAdmin, N::None),
-        ("BatchHeartbeat", U::TenantAdmin, N::None),
-        ("Lookup", U::Member, N::None),
-        ("Discover", U::Member, N::Delegated),
-        ("ListObjectTypes", U::Member, N::None),
-    ]);
-    add(&mut t, "plexspaces.security.v1.UserService", &[
-        ("CreateApiToken", U::Member, N::None),
-        ("DeleteApiToken", U::Member, N::None),
-        ("ListApiTokens", U::Member, N::None),
-        ("ListUsers", U::TenantAdmin, N::None),
-        // The handler allows an admin of the user's tenant or the account owner (who cannot
-        // grant themselves admin), so the layer lets every member reach it.
-        ("UpdateUser", U::Member, N::None),
-        // Roles, groups and namespaces are privileges: only an admin of the user's tenant
-        // changes them, never the account owner (see `UpdateUser`).
-        ("SetUserGrants", U::TenantAdmin, N::None),
-        ("ListTenants", U::TenantAdmin, N::None),
-        // Provisioning accounts is not a network operation: the OIDC login flow calls the
-        // user repository in process, and no remote caller (user or node) is meant to reach
-        // this RPC, so it stays closed to everyone.
-        ("GetOrCreateByEmail", U::SystemOnly, N::None),
-    ]);
+    add(
+        &mut t,
+        "plexspaces.dashboard.v1.DashboardService",
+        &[
+            ("GetSummary", U::Member, N::None),
+            ("GetNodes", U::Member, N::None),
+            ("GetNodeDashboard", U::Member, N::None),
+            ("GetApplications", U::Member, N::None),
+            ("GetActors", U::Member, N::None),
+            ("GetWorkflows", U::Member, N::None),
+            ("GetObjects", U::Member, N::None),
+            ("GetKeyValues", U::Member, N::None),
+            ("GetTupleSpaces", U::Member, N::None),
+            ("GetBlobs", U::Member, N::None),
+            ("GetBlobPresignedUrl", U::Member, N::None),
+            ("GetServiceLinks", U::Member, N::None),
+            ("GetDependencyHealth", U::Member, N::None),
+            ("GetDashboardMetrics", U::Member, N::None),
+            ("GetMetricsTable", U::Member, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.storage.v1.BlobService",
+        &[
+            ("UploadBlob", U::Member, N::None),
+            ("DownloadBlob", U::Member, N::None),
+            ("DeleteBlob", U::Member, N::None),
+            ("GetBlobMetadata", U::Member, N::None),
+            ("ListBlobs", U::Member, N::Delegated),
+            ("GeneratePresignedUrl", U::Member, N::Delegated),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.object_registry.v1.ObjectRegistry",
+        &[
+            // Writes decide where nodes and services are reached.
+            ("Register", U::TenantAdmin, N::None),
+            ("Unregister", U::TenantAdmin, N::None),
+            ("Heartbeat", U::TenantAdmin, N::None),
+            ("BatchHeartbeat", U::TenantAdmin, N::None),
+            ("Lookup", U::Member, N::None),
+            ("Discover", U::Member, N::Delegated),
+            ("ListObjectTypes", U::Member, N::None),
+        ],
+    );
+    add(
+        &mut t,
+        "plexspaces.security.v1.UserService",
+        &[
+            ("CreateApiToken", U::Member, N::None),
+            ("DeleteApiToken", U::Member, N::None),
+            ("ListApiTokens", U::Member, N::None),
+            ("ListUsers", U::TenantAdmin, N::None),
+            // The handler allows an admin of the user's tenant or the account owner (who cannot
+            // grant themselves admin), so the layer lets every member reach it.
+            ("UpdateUser", U::Member, N::None),
+            // Roles, groups and namespaces are privileges: only an admin of the user's tenant
+            // changes them, never the account owner (see `UpdateUser`).
+            ("SetUserGrants", U::TenantAdmin, N::None),
+            ("ListTenants", U::TenantAdmin, N::None),
+            // Provisioning accounts is not a network operation: the OIDC login flow calls the
+            // user repository in process, and no remote caller (user or node) is meant to reach
+            // this RPC, so it stays closed to everyone.
+            ("GetOrCreateByEmail", U::SystemOnly, N::None),
+        ],
+    );
     t
 }
 
@@ -559,7 +657,11 @@ pub(crate) struct StreamingMethod {
 /// credential's expiry, and only these have their messages counted by the metrics layer.
 /// A test checks it against the proto descriptors so it cannot drift.
 const STREAMING_METHODS: [StreamingMethod; 5] = [
-    StreamingMethod { path: "/grpc.health.v1.Health/Watch", client: false, server: true },
+    StreamingMethod {
+        path: "/grpc.health.v1.Health/Watch",
+        client: false,
+        server: true,
+    },
     StreamingMethod {
         path: "/plexspaces.actor.v1.ActorService/StreamMessages",
         client: true,
@@ -588,7 +690,9 @@ pub(crate) fn streaming_methods() -> impl Iterator<Item = StreamingMethod> {
 }
 
 fn is_streaming_response(path: &str) -> bool {
-    STREAMING_METHODS.iter().any(|method| method.server && method.path == path)
+    STREAMING_METHODS
+        .iter()
+        .any(|method| method.server && method.path == path)
 }
 
 /// Wraps every route of `grpc_routes` in the authentication layer.
@@ -642,9 +746,9 @@ impl Rejection {
     fn status(self, detail: &str) -> Status {
         match self {
             Rejection::Unavailable => Status::unavailable(detail),
-            Rejection::Unauthenticated
-            | Rejection::BadCredential
-            | Rejection::HeaderTooLarge => Status::unauthenticated(detail),
+            Rejection::Unauthenticated | Rejection::BadCredential | Rejection::HeaderTooLarge => {
+                Status::unauthenticated(detail)
+            }
             Rejection::NodeCallKindInvalid
             | Rejection::NodeTenantInvalid
             | Rejection::ScopeNameInvalid => Status::invalid_argument(detail),
@@ -677,7 +781,8 @@ async fn grpc_auth_middleware(
     // Every request this layer processes is marked, on the authentication-off path and on every
     // authenticated path (user, delegated, internal and public methods) alike; services read the
     // marker, and a request without it skipped the layer.
-    req.extensions_mut().insert(AuthLayerApplied::new(!state.auth_disabled));
+    req.extensions_mut()
+        .insert(AuthLayerApplied::new(!state.auth_disabled));
     let path = req.uri().path().to_string();
     let mut req = limit_request_body(req, &path);
     if state.auth_disabled {
@@ -690,7 +795,10 @@ async fn grpc_auth_middleware(
     // The limiter's open-request slot is released here, not when the response ends.
     AuthDecision::report(
         req.extensions(),
-        decision.as_ref().err().is_some_and(|(rejection, _)| rejection.counts_against_limiter()),
+        decision
+            .as_ref()
+            .err()
+            .is_some_and(|(rejection, _)| rejection.counts_against_limiter()),
     );
     match decision {
         Ok(authenticated) => {
@@ -731,7 +839,8 @@ async fn grpc_auth_middleware(
 /// the method's size at a time. gRPC-Web, a single message, is capped as a whole body.
 fn limit_request_body(req: Request, path: &str) -> Request {
     use crate::grpc_request_limit::{limit_each_message, limit_whole_body, web_text_limit};
-    let limit = policy_for(path).map_or(DEFAULT_MAX_REQUEST_BYTES, |policy| policy.max_request_bytes);
+    let limit =
+        policy_for(path).map_or(DEFAULT_MAX_REQUEST_BYTES, |policy| policy.max_request_bytes);
     let (parts, body) = req.into_parts();
     let body = match GrpcKind::of_headers(&parts.headers) {
         Some(GrpcKind::Grpc) => limit_each_message(body, limit),
@@ -755,7 +864,10 @@ async fn admit(
     headers: &mut HeaderMap,
 ) -> Result<Option<Authenticated>, Denied> {
     let Some(policy) = policy_for(path) else {
-        return Err((Rejection::MethodUnlisted, "method is not classified".to_string()));
+        return Err((
+            Rejection::MethodUnlisted,
+            "method is not classified".to_string(),
+        ));
     };
     if policy.user == UserAccess::Public {
         strip_identity_headers(headers);
@@ -788,12 +900,19 @@ async fn authenticate(
 fn single_bearer_token(headers: &HeaderMap) -> Result<String, Denied> {
     let unauthenticated = |m: &str| (Rejection::Unauthenticated, m.to_string());
     let mut values = headers.get_all("authorization").iter();
-    let header = values.next().ok_or_else(|| unauthenticated("missing bearer token"))?;
+    let header = values
+        .next()
+        .ok_or_else(|| unauthenticated("missing bearer token"))?;
     if values.next().is_some() {
-        return Err(unauthenticated("exactly one authorization header is allowed"));
+        return Err(unauthenticated(
+            "exactly one authorization header is allowed",
+        ));
     }
     if header.len() > MAX_AUTHORIZATION_BYTES {
-        return Err((Rejection::HeaderTooLarge, "authorization header too large".into()));
+        return Err((
+            Rejection::HeaderTooLarge,
+            "authorization header too large".into(),
+        ));
     }
     Ok(header
         .to_str()
@@ -867,7 +986,10 @@ async fn authenticate_user(
     headers.remove(NODE_CALL_KIND_HEADER);
     claims.stamp_identity_headers(headers);
     metrics::counter!("plexspaces_grpc_auth_accepted_total", "caller" => "user").increment(1);
-    Ok(Authenticated { claims, node_call: None })
+    Ok(Authenticated {
+        claims,
+        node_call: None,
+    })
 }
 
 /// Whether the method's user policy admits this caller (members always, admins-only methods
@@ -892,7 +1014,9 @@ fn validate_namespace_header(headers: &HeaderMap) -> Result<(), Denied> {
         if values.next().is_some() {
             return Err(invalid("more than one namespace"));
         }
-        let namespace = first.to_str().map_err(|_| invalid("namespace is not text"))?;
+        let namespace = first
+            .to_str()
+            .map_err(|_| invalid("namespace is not text"))?;
         validate_namespace_name(namespace).map_err(|e| invalid(&format!("namespace: {e}")))?;
     }
     Ok(())
@@ -902,11 +1026,17 @@ fn validate_namespace_header(headers: &HeaderMap) -> Result<(), Denied> {
 /// "Namespace authorization"); an absent or empty header names none and passes to the services.
 /// Call after [`validate_namespace_header`], so the header is single-valued text.
 fn authorize_namespace_header(headers: &HeaderMap, claims: &JwtClaims) -> Result<(), Denied> {
-    let namespace = headers.get(NAMESPACE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let namespace = headers
+        .get(NAMESPACE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     if claims.reaches_named_namespace(namespace) {
         Ok(())
     } else {
-        Err((Rejection::NamespaceDenied, RequestContextError::NamespaceNotAllowed.to_string()))
+        Err((
+            Rejection::NamespaceDenied,
+            RequestContextError::NamespaceNotAllowed.to_string(),
+        ))
     }
 }
 
@@ -947,12 +1077,19 @@ fn accept_node_call(
         tracing::debug!(path = %path, kind = kind.as_str(), "node call refused by policy");
         return Err((
             Rejection::NodeMethodDenied,
-            format!("{} node calls are not allowed on this method", kind.as_str()),
+            format!(
+                "{} node calls are not allowed on this method",
+                kind.as_str()
+            ),
         ));
     }
 
-    let node_caller = HeaderValue::from_str(&claims.sub)
-        .map_err(|_| (Rejection::Unauthenticated, "invalid node subject".to_string()))?;
+    let node_caller = HeaderValue::from_str(&claims.sub).map_err(|_| {
+        (
+            Rejection::Unauthenticated,
+            "invalid node subject".to_string(),
+        )
+    })?;
     match kind {
         NodeCallKind::Internal => {
             // The system scope carries no tenant or user. `x-namespace` is not an identity
@@ -962,12 +1099,21 @@ fn accept_node_call(
             headers.insert(ADMIN_HEADER, HeaderValue::from_static("true"));
         }
         NodeCallKind::Delegated => {
-            let bad_tenant = || (Rejection::NodeTenantInvalid, "delegated call needs exactly one valid tenant".to_string());
+            let bad_tenant = || {
+                (
+                    Rejection::NodeTenantInvalid,
+                    "delegated call needs exactly one valid tenant".to_string(),
+                )
+            };
             let tenant = single_header(headers, plexspaces_common::TENANT_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(bad_tenant)?;
-            validate_tenant_name(tenant, true)
-                .map_err(|e| (Rejection::NodeTenantInvalid, format!("delegated tenant: {e}")))?;
+            validate_tenant_name(tenant, true).map_err(|e| {
+                (
+                    Rejection::NodeTenantInvalid,
+                    format!("delegated tenant: {e}"),
+                )
+            })?;
             validate_namespace_header(headers)?;
             validate_user_id_header(headers)?;
             // A delegated call is never admin: a node token cannot confer admin rights.
@@ -978,7 +1124,10 @@ fn accept_node_call(
             // The origin node authorized the client and forwards no claims, so the grant is the
             // wildcard, stamped here for services that cannot see the node-call proof
             // (docs/security.md, "Trust model").
-            headers.insert(ALLOWED_NAMESPACES_HEADER, HeaderValue::from_static(NAMESPACE_WILDCARD));
+            headers.insert(
+                ALLOWED_NAMESPACES_HEADER,
+                HeaderValue::from_static(NAMESPACE_WILDCARD),
+            );
         }
     }
     headers.remove(NODE_CALL_KIND_HEADER);
@@ -1010,7 +1159,10 @@ const SELF_DECLARED_HEADERS: [&str; 2] = [TENANT_HEADER, USER_ID_HEADER];
 /// a new one is stripped by default) and keeps [`SELF_DECLARED_HEADERS`]
 /// (docs/security.md, "HTTP gateway").
 pub(crate) fn strip_privileged_headers(headers: &mut HeaderMap) {
-    for name in IDENTITY_HEADERS.iter().filter(|name| !SELF_DECLARED_HEADERS.contains(name)) {
+    for name in IDENTITY_HEADERS
+        .iter()
+        .filter(|name| !SELF_DECLARED_HEADERS.contains(name))
+    {
         headers.remove(*name);
     }
     headers.remove(NODE_CALL_KIND_HEADER);
@@ -1020,8 +1172,11 @@ pub(crate) fn strip_privileged_headers(headers: &mut HeaderMap) {
 /// changes the HTTP status of a gRPC-Web call (browsers surface it before the trailers); every
 /// other rejection keeps HTTP 200 with `grpc-status`, which gRPC-Web clients read.
 pub(crate) fn rejection_response(status: Status, grpc_web: bool) -> Response {
-    let http_status = matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied)
-        .then(|| plexspaces_grpc_middleware::http_status::http_status_of_code(status.code()));
+    let http_status = matches!(
+        status.code(),
+        Code::Unauthenticated | Code::PermissionDenied
+    )
+    .then(|| plexspaces_grpc_middleware::http_status::http_status_of_code(status.code()));
     let mut response = status.into_http::<Body>();
     if let (true, Some(code)) = (grpc_web, http_status) {
         *response.status_mut() = code;
@@ -1038,11 +1193,18 @@ mod tests {
         for path in classified_paths() {
             let policy = policy_for(path).expect("a classified path has a policy");
             let carries_module = MODULE_METHODS.contains(&path);
-            assert_eq!(policy.max_request_bytes == MODULE_MAX_REQUEST_BYTES, carries_module, "{path}");
+            assert_eq!(
+                policy.max_request_bytes == MODULE_MAX_REQUEST_BYTES,
+                carries_module,
+                "{path}"
+            );
             if carries_module {
                 assert_eq!(policy.user, UserAccess::TenantAdmin, "{path}");
             } else {
-                assert_eq!(policy.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES, "{path}");
+                assert_eq!(
+                    policy.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES,
+                    "{path}"
+                );
             }
         }
     }
@@ -1069,7 +1231,11 @@ mod tests {
     #[test]
     fn registration_limits_follow_the_module_services() {
         for service in MODULE_SERVICES {
-            assert_eq!(service_decode_limit(service), MODULE_MAX_REQUEST_BYTES, "{service}");
+            assert_eq!(
+                service_decode_limit(service),
+                MODULE_MAX_REQUEST_BYTES,
+                "{service}"
+            );
         }
         assert_eq!(
             service_decode_limit("plexspaces.application.v1.ApplicationService"),
@@ -1081,7 +1247,10 @@ mod tests {
     /// The methods whose cap the size tests exercise, with the method's limit.
     const CAPPED: [(&str, usize); 2] = [
         (MODULE_METHODS[0], MODULE_MAX_REQUEST_BYTES),
-        ("/plexspaces.actor.v1.ActorService/SendMessage", DEFAULT_MAX_REQUEST_BYTES),
+        (
+            "/plexspaces.actor.v1.ActorService/SendMessage",
+            DEFAULT_MAX_REQUEST_BYTES,
+        ),
     ];
 
     /// A gRPC message: uncompressed flag, big-endian length, `payload` bytes of body.
@@ -1114,9 +1283,14 @@ mod tests {
     async fn a_native_grpc_stream_of_messages_within_the_limit_passes_whatever_its_length() {
         for (path, limit) in CAPPED {
             let message = 64 * 1024;
-            let chunks = (0..limit / message + 2).map(|_| grpc_message(message, message)).collect();
+            let chunks = (0..limit / message + 2)
+                .map(|_| grpc_message(message, message))
+                .collect();
             let read = read_body(capped_body("application/grpc", path, chunks)).await;
-            assert!(read.unwrap() > limit, "{path}: more than the limit in total");
+            assert!(
+                read.unwrap() > limit,
+                "{path}: more than the limit in total"
+            );
         }
     }
 
@@ -1129,14 +1303,22 @@ mod tests {
                 assert_eq!(read.unwrap(), 5 + limit, "{path} at the limit");
                 let over = vec![grpc_message(limit + 1, 0)];
                 let refused = read_body(capped_body(content_type, path, over)).await;
-                assert_eq!(refused.unwrap_err().code(), Code::ResourceExhausted, "{path} over");
+                assert_eq!(
+                    refused.unwrap_err().code(),
+                    Code::ResourceExhausted,
+                    "{path} over"
+                );
             }
         }
     }
 
     #[tokio::test]
     async fn a_body_error_that_is_not_the_limit_is_not_reported_as_too_large() {
-        for content_type in ["application/grpc", "application/grpc-web", "application/grpc-web-text"] {
+        for content_type in [
+            "application/grpc",
+            "application/grpc-web",
+            "application/grpc-web-text",
+        ] {
             let path = CAPPED[1].0;
             let broken = Body::from_stream(futures::stream::iter(vec![Err::<Vec<u8>, _>(
                 Status::cancelled("client reset"),
@@ -1164,7 +1346,11 @@ mod tests {
                 let at = read_body(capped_body(content_type, path, vec![vec![0; cap]])).await;
                 assert_eq!(at.unwrap(), cap, "{path} {content_type} at the cap");
                 let over = read_body(capped_body(content_type, path, vec![vec![0; cap + 1]])).await;
-                assert_eq!(over.unwrap_err().code(), Code::ResourceExhausted, "{path} {content_type}");
+                assert_eq!(
+                    over.unwrap_err().code(),
+                    Code::ResourceExhausted,
+                    "{path} {content_type}"
+                );
             }
         }
     }
@@ -1195,7 +1381,11 @@ mod tests {
                 request = request.header("authorization", authorization);
             }
             let body = Body::from(grpc_message(DEFAULT_MAX_REQUEST_BYTES + 1, 0));
-            let response = app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+            let response = app
+                .clone()
+                .oneshot(request.body(body).unwrap())
+                .await
+                .unwrap();
             let status = Status::from_header_map(response.headers())
                 .unwrap_or_else(|| panic!("{path}: no grpc-status in the response headers"));
             assert_eq!(status.code(), Code::ResourceExhausted, "{path}");
@@ -1235,7 +1425,11 @@ mod tests {
         assert!(headers.contains_key(TENANT_HEADER) && headers.contains_key(USER_ID_HEADER));
         assert!(headers.contains_key("x-request-id"));
         assert!(!headers.contains_key(NODE_CALL_KIND_HEADER));
-        assert_eq!(headers.len(), 3, "tenant, user and the unrelated header: {headers:?}");
+        assert_eq!(
+            headers.len(),
+            3,
+            "tenant, user and the unrelated header: {headers:?}"
+        );
     }
 
     const PING: &str = "/plexspaces.node.v1.NodeService/Ping";
@@ -1265,7 +1459,10 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
             .collect();
         if let Some(proof) = req.extensions().get::<AuthenticatedNodeCall>() {
-            seen.insert(PROOF.to_string(), format!("{}/{}", proof.node_id(), proof.kind().as_str()));
+            seen.insert(
+                PROOF.to_string(),
+                format!("{}/{}", proof.node_id(), proof.kind().as_str()),
+            );
         }
         if let Some(marker) = AuthLayerApplied::of(req.extensions()) {
             seen.insert(MARKER.to_string(), marker.auth_enabled().to_string());
@@ -1291,7 +1488,12 @@ mod tests {
     }
 
     /// A user token holding exactly `namespaces` (empty: none).
-    fn user_token_holding(key: &JwtKeyPair, tenant: &str, admin: bool, namespaces: &[&str]) -> String {
+    fn user_token_holding(
+        key: &JwtKeyPair,
+        tenant: &str,
+        admin: bool,
+        namespaces: &[&str],
+    ) -> String {
         let now = chrono::Utc::now().timestamp();
         sign_jwt_with_keypair(
             key,
@@ -1313,7 +1515,9 @@ mod tests {
     }
 
     fn node_token(key: &Arc<JwtKeyPair>) -> String {
-        NodeTokenMinter::new(key.clone(), "n1").bearer_token().unwrap()
+        NodeTokenMinter::new(key.clone(), "n1")
+            .bearer_token()
+            .unwrap()
     }
 
     struct Reply {
@@ -1328,7 +1532,11 @@ mod tests {
         for (name, value) in headers {
             req = req.header(*name, *value);
         }
-        let response = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         let http = response.status();
         let grpc_status = response
             .headers()
@@ -1339,9 +1547,16 @@ mod tests {
             .get("grpc-message")
             .map(|v| v.to_str().unwrap().to_string())
             .unwrap_or_default();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let seen = serde_json::from_slice(&body).unwrap_or_default();
-        Reply { http, grpc_status, grpc_message, seen }
+        Reply {
+            http,
+            grpc_status,
+            grpc_message,
+            seen,
+        }
     }
 
     fn code(c: Code) -> Option<String> {
@@ -1373,10 +1588,14 @@ mod tests {
         }
         if let Some((node, kind)) = reply.seen.get(PROOF).and_then(|p| p.split_once('/')) {
             let kind = NodeCallKind::parse(kind).unwrap();
-            request.extensions_mut().insert(AuthenticatedNodeCall::new(node, kind));
+            request
+                .extensions_mut()
+                .insert(AuthenticatedNodeCall::new(node, kind));
         }
         if let Some(enabled) = reply.seen.get(MARKER) {
-            request.extensions_mut().insert(AuthLayerApplied::new(enabled == "true"));
+            request
+                .extensions_mut()
+                .insert(AuthLayerApplied::new(enabled == "true"));
         }
         let locator: Arc<dyn plexspaces_actor::ServiceLocator> =
             Arc::new(plexspaces_actor::TestServiceLocatorStub::new());
@@ -1394,9 +1613,18 @@ mod tests {
     #[tokio::test]
     async fn a_request_without_a_token_is_unauthenticated() {
         let app = app(&key(), false);
-        let reply = call(&app, SEND, &[("x-tenant-id", "victim"), ("x-admin", "true")]).await;
+        let reply = call(
+            &app,
+            SEND,
+            &[("x-tenant-id", "victim"), ("x-admin", "true")],
+        )
+        .await;
         assert_eq!(reply.grpc_status, code(Code::Unauthenticated));
-        assert_eq!(reply.http, StatusCode::OK, "native gRPC errors travel in the grpc-status header");
+        assert_eq!(
+            reply.http,
+            StatusCode::OK,
+            "native gRPC errors travel in the grpc-status header"
+        );
     }
 
     #[tokio::test]
@@ -1422,13 +1650,20 @@ mod tests {
         }
         // Jsonwebtoken judges expiry on the system clock, so the minter's manual clock starts
         // two hours before it.
-        let long_ago = plexspaces_common::ManualClock::at(
-            plexspaces_common::SystemClock.now_ms() - 7_200_000,
-        );
+        let long_ago =
+            plexspaces_common::ManualClock::at(plexspaces_common::SystemClock.now_ms() - 7_200_000);
         let expired = NodeTokenMinter::with_clock(key.clone(), "n1", 120, Arc::new(long_ago))
             .bearer_token()
             .unwrap();
-        let reply = call(&app, PING, &[("authorization", &bearer(&expired)), ("x-plexspaces-call-kind", "internal")]).await;
+        let reply = call(
+            &app,
+            PING,
+            &[
+                ("authorization", &bearer(&expired)),
+                ("x-plexspaces-call-kind", "internal"),
+            ],
+        )
+        .await;
         assert_eq!(reply.grpc_status, code(Code::Unauthenticated));
     }
 
@@ -1439,9 +1674,19 @@ mod tests {
         for (name, value) in headers {
             req = req.header(*name, *value);
         }
-        let response = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-        let status = response.headers().get("grpc-status").map(|v| v.to_str().unwrap().to_string());
-        (response.extensions().get::<CountedAuthFailure>().is_some(), status)
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response
+            .headers()
+            .get("grpc-status")
+            .map(|v| v.to_str().unwrap().to_string());
+        (
+            response.extensions().get::<CountedAuthFailure>().is_some(),
+            status,
+        )
     }
 
     #[tokio::test]
@@ -1454,9 +1699,8 @@ mod tests {
             assert!(marked, "{token}");
             assert_eq!(status, code(Code::Unauthenticated));
         }
-        let long_ago = plexspaces_common::ManualClock::at(
-            plexspaces_common::SystemClock.now_ms() - 7_200_000,
-        );
+        let long_ago =
+            plexspaces_common::ManualClock::at(plexspaces_common::SystemClock.now_ms() - 7_200_000);
         let expired_node = NodeTokenMinter::with_clock(key.clone(), "n1", 120, Arc::new(long_ago))
             .bearer_token()
             .unwrap();
@@ -1464,15 +1708,30 @@ mod tests {
             .bearer_token()
             .unwrap();
         let expired_user = expired_user_token(&key);
-        for (token, marked) in [(expired_node, false), (forged_node, true), (expired_user, false)] {
-            let headers = [("authorization", &*bearer(&token)), ("x-plexspaces-call-kind", "internal")];
+        for (token, marked) in [
+            (expired_node, false),
+            (forged_node, true),
+            (expired_user, false),
+        ] {
+            let headers = [
+                ("authorization", &*bearer(&token)),
+                ("x-plexspaces-call-kind", "internal"),
+            ];
             let (actual, status) = counted(&app, PING, &headers).await;
             assert_eq!(actual, marked);
             assert_eq!(status, code(Code::Unauthenticated));
         }
         // No credential, an oversized header and a refused role are not guesses.
         assert!(!counted(&app, SEND, &[]).await.0);
-        assert!(!counted(&app, SEND, &[("authorization", &"a".repeat(MAX_AUTHORIZATION_BYTES + 1))]).await.0);
+        assert!(
+            !counted(
+                &app,
+                SEND,
+                &[("authorization", &"a".repeat(MAX_AUTHORIZATION_BYTES + 1))]
+            )
+            .await
+            .0
+        );
         let member = bearer(&user_token_for(&key, "t1", false));
         let (denied, status) = counted(&app, LIST_USERS, &[("authorization", &member)]).await;
         assert!(!denied);
@@ -1492,10 +1751,14 @@ mod tests {
         }
         let mut req = req.body(Body::empty()).unwrap();
         let peer: std::net::SocketAddr = "203.0.113.9:4000".parse().unwrap();
-        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
         let response = app.clone().oneshot(req).await.unwrap();
         let header = |name: &str| {
-            response.headers().get(name).map(|value| value.to_str().unwrap().to_string())
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_string())
         };
         (header("grpc-status"), header("retry-after"))
     }
@@ -1532,13 +1795,25 @@ mod tests {
         let forged = NodeTokenMinter::new(JwtKeyPair::generate_es256().unwrap().into(), "n1")
             .bearer_token()
             .unwrap();
-        let headers = [("authorization", &*bearer(&forged)), ("x-plexspaces-call-kind", "internal")];
+        let headers = [
+            ("authorization", &*bearer(&forged)),
+            ("x-plexspaces-call-kind", "internal"),
+        ];
         for _ in 0..crate::failed_auth_limiter::FAILED_AUTH_MAX {
-            assert_eq!(limited_call(&app, PING, &headers).await.0, code(Code::Unauthenticated));
+            assert_eq!(
+                limited_call(&app, PING, &headers).await.0,
+                code(Code::Unauthenticated)
+            );
         }
         let genuine = bearer(&node_token(&key));
-        let headers = [("authorization", &*genuine), ("x-plexspaces-call-kind", "internal")];
-        assert_eq!(limited_call(&app, PING, &headers).await.0, code(Code::ResourceExhausted));
+        let headers = [
+            ("authorization", &*genuine),
+            ("x-plexspaces-call-kind", "internal"),
+        ];
+        assert_eq!(
+            limited_call(&app, PING, &headers).await.0,
+            code(Code::ResourceExhausted)
+        );
     }
 
     fn expired_user_token(key: &JwtKeyPair) -> String {
@@ -1565,8 +1840,17 @@ mod tests {
         let reply = call(&app, SEND, &[("authorization", &huge)]).await;
         assert_eq!(reply.grpc_status, code(Code::Unauthenticated));
         let good = bearer(&user_token_for(&key, "t1", false));
-        let reply = call(&app, SEND, &[("authorization", &good), ("authorization", &good)]).await;
-        assert_eq!(reply.grpc_status, code(Code::Unauthenticated), "two authorization headers");
+        let reply = call(
+            &app,
+            SEND,
+            &[("authorization", &good), ("authorization", &good)],
+        )
+        .await;
+        assert_eq!(
+            reply.grpc_status,
+            code(Code::Unauthenticated),
+            "two authorization headers"
+        );
     }
 
     #[tokio::test]
@@ -1602,8 +1886,16 @@ mod tests {
         assert_eq!(reply.seen["x-tenant-id"], "tenant-a");
         assert_eq!(reply.seen["x-user-id"], "user-1");
         assert_eq!(reply.seen["x-admin"], "false");
-        for forged in ["x-user-roles", "x-user-groups", "x-node-caller", "x-plexspaces-call-kind"] {
-            assert!(!reply.seen.contains_key(forged), "{forged} must not survive");
+        for forged in [
+            "x-user-roles",
+            "x-user-groups",
+            "x-node-caller",
+            "x-plexspaces-call-kind",
+        ] {
+            assert!(
+                !reply.seen.contains_key(forged),
+                "{forged} must not survive"
+            );
         }
         let ctx = ctx_of(&reply).await;
         assert_eq!(ctx.tenant_id(), "tenant-a");
@@ -1629,9 +1921,17 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let watch = "/grpc.health.v1.Health/Watch";
-        assert_eq!(call(&app, watch, &[]).await.grpc_status, code(Code::Unauthenticated));
+        assert_eq!(
+            call(&app, watch, &[]).await.grpc_status,
+            code(Code::Unauthenticated)
+        );
         let token = bearer(&user_token_for(&key, "t1", false));
-        assert_eq!(call(&app, watch, &[("authorization", &token)]).await.grpc_status, None);
+        assert_eq!(
+            call(&app, watch, &[("authorization", &token)])
+                .await
+                .grpc_status,
+            None
+        );
     }
 
     #[tokio::test]
@@ -1650,7 +1950,16 @@ mod tests {
         let app = app(&key, false);
         // A node token presented without a call kind is a node call, never a user.
         let node = bearer(&node_token(&key));
-        let as_user = call(&app, LIST_USERS, &[("authorization", &node), ("x-plexspaces-call-kind", "delegated"), ("x-tenant-id", "t1")]).await;
+        let as_user = call(
+            &app,
+            LIST_USERS,
+            &[
+                ("authorization", &node),
+                ("x-plexspaces-call-kind", "delegated"),
+                ("x-tenant-id", "t1"),
+            ],
+        )
+        .await;
         assert_eq!(as_user.grpc_status, code(Code::PermissionDenied));
         // A user token that merely looks like a node token is validated as a user.
         let now = chrono::Utc::now().timestamp();
@@ -1670,8 +1979,20 @@ mod tests {
             },
         )
         .unwrap();
-        let reply = call(&app, PING, &[("authorization", &bearer(&lookalike)), ("x-plexspaces-call-kind", "internal")]).await;
-        assert_eq!(reply.grpc_status, code(Code::Unauthenticated), "no node audience or node key id");
+        let reply = call(
+            &app,
+            PING,
+            &[
+                ("authorization", &bearer(&lookalike)),
+                ("x-plexspaces-call-kind", "internal"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            reply.grpc_status,
+            code(Code::Unauthenticated),
+            "no node audience or node key id"
+        );
     }
 
     // ----- policy table ---------------------------------------------------------------------
@@ -1681,7 +2002,12 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let token = bearer(&user_token_for(&key, "t1", true));
-        let reply = call(&app, "/plexspaces.actor.v1.ActorService/BrandNewMethod", &[("authorization", &token)]).await;
+        let reply = call(
+            &app,
+            "/plexspaces.actor.v1.ActorService/BrandNewMethod",
+            &[("authorization", &token)],
+        )
+        .await;
         assert_eq!(reply.grpc_status, code(Code::PermissionDenied));
     }
 
@@ -1690,7 +2016,14 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let token = bearer(&user_token_for(&key, "t1", false));
-        for path in [LIST_USERS, SHUTDOWN, CONNECT, PING, "/plexspaces.admin.v1.TracingControlService/EnableTracing", "/plexspaces.wasm.v1.WasmRuntimeService/DeployModule"] {
+        for path in [
+            LIST_USERS,
+            SHUTDOWN,
+            CONNECT,
+            PING,
+            "/plexspaces.admin.v1.TracingControlService/EnableTracing",
+            "/plexspaces.wasm.v1.WasmRuntimeService/DeployModule",
+        ] {
             let reply = call(&app, path, &[("authorization", &token)]).await;
             assert_eq!(reply.grpc_status, code(Code::PermissionDenied), "{path}");
         }
@@ -1701,10 +2034,24 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let token = bearer(&user_token_for(&key, "t1", true));
-        for path in [LIST_USERS, "/plexspaces.wasm.v1.WasmRuntimeService/DeployModule"] {
-            assert_eq!(call(&app, path, &[("authorization", &token)]).await.grpc_status, None, "{path}");
+        for path in [
+            LIST_USERS,
+            "/plexspaces.wasm.v1.WasmRuntimeService/DeployModule",
+        ] {
+            assert_eq!(
+                call(&app, path, &[("authorization", &token)])
+                    .await
+                    .grpc_status,
+                None,
+                "{path}"
+            );
         }
-        for path in [SHUTDOWN, CONNECT, PING, "/plexspaces.admin.v1.TracingControlService/EnableTracing"] {
+        for path in [
+            SHUTDOWN,
+            CONNECT,
+            PING,
+            "/plexspaces.admin.v1.TracingControlService/EnableTracing",
+        ] {
             let reply = call(&app, path, &[("authorization", &token)]).await;
             assert_eq!(reply.grpc_status, code(Code::PermissionDenied), "{path}");
         }
@@ -1718,9 +2065,18 @@ mod tests {
         let app = app(&key, false);
         for admin in [false, true] {
             let token = bearer(&user_token_for(&key, "t1", admin));
-            for path in [CONNECT, "/plexspaces.node.v1.NodeService/RegisterNodes", "/plexspaces.node.v1.NodeService/UnregisterNode", "/plexspaces.node.v1.NodeService/DisconnectNodes"] {
+            for path in [
+                CONNECT,
+                "/plexspaces.node.v1.NodeService/RegisterNodes",
+                "/plexspaces.node.v1.NodeService/UnregisterNode",
+                "/plexspaces.node.v1.NodeService/DisconnectNodes",
+            ] {
                 let reply = call(&app, path, &[("authorization", &token)]).await;
-                assert_eq!(reply.grpc_status, code(Code::PermissionDenied), "{path} admin={admin}");
+                assert_eq!(
+                    reply.grpc_status,
+                    code(Code::PermissionDenied),
+                    "{path} admin={admin}"
+                );
             }
         }
     }
@@ -1763,220 +2119,283 @@ mod tests {
     /// in the module docs and kept apart from `build_policy`, so a wrong table row fails here
     /// instead of being echoed by a test that reads the same table.
     const EXPECTED_BY_SERVICE: &[(&str, &[(&str, Access)])] = &[
-        ("grpc.health.v1.Health", &[("Check", PUBLIC), ("Watch", MEMBER)]),
-        ("plexspaces.actor.v1.ActorService", &[
-            ("SpawnActor", MEMBER_DELEGATED),
-            ("SpawnActors", MEMBER),
-            ("GetActor", MEMBER),
-            ("ListActors", MEMBER),
-            ("SendMessage", MEMBER_DELEGATED),
-            ("StreamMessages", MEMBER),
-            ("DeleteActor", MEMBER_DELEGATED),
-            ("MonitorActor", MEMBER_DELEGATED),
-            ("DemonitorActor", MEMBER_DELEGATED),
-            ("LinkActor", MEMBER_DELEGATED),
-            ("UnlinkActor", MEMBER_DELEGATED),
-            ("PeerLinkActor", DELEGATED_NODE_ONLY),
-            ("PeerUnlinkActor", DELEGATED_NODE_ONLY),
-            ("NotifyActorDown", DELEGATED_NODE_ONLY),
-            ("CheckActorExists", MEMBER),
-            ("GetActorStates", MEMBER_DELEGATED),
-            ("AskReply", MEMBER_DELEGATED),
-            ("CreateShardGroup", MEMBER),
-            ("DeleteShardGroup", MEMBER),
-            ("GetShardGroup", MEMBER),
-            ("ListShardGroups", MEMBER),
-            ("ScaleShardGroup", MEMBER),
-            ("SendToShard", MEMBER),
-            ("BroadcastShardGroup", MEMBER),
-            ("ReduceShardGroup", MEMBER),
-            ("AllReduceShardGroup", MEMBER),
-            ("BarrierShardGroup", MEMBER),
-            ("ScatterGather", MEMBER),
-            ("BulkUpdateShardGroup", MEMBER),
-            ("MapShardGroup", MEMBER),
-        ]),
-        ("plexspaces.tuplespace.v1.TupleSpaceService", &[
-            ("Write", MEMBER),
-            ("Read", MEMBER),
-            ("Take", MEMBER),
-            ("Count", MEMBER_DELEGATED),
-            ("Exists", MEMBER),
-            ("Clear", ADMIN),
-            ("GetStats", MEMBER),
-            ("RenewLease", MEMBER),
-            ("Subscribe", MEMBER),
-            ("Unsubscribe", MEMBER),
-            ("BeginTransaction", MEMBER),
-            ("CommitTransaction", MEMBER),
-            ("AbortTransaction", MEMBER),
-        ]),
-        ("plexspaces.keyvalue.v1.KeyValueService", &[
-            ("Get", MEMBER),
-            ("Put", MEMBER),
-            ("PutWithTtl", MEMBER),
-            ("Delete", MEMBER),
-            ("Exists", MEMBER),
-            ("GetTtl", MEMBER),
-            ("List", MEMBER_DELEGATED),
-            ("MultiGet", MEMBER),
-            ("MultiPut", MEMBER),
-            ("Cas", MEMBER),
-            ("Increment", MEMBER),
-            ("Decrement", MEMBER),
-        ]),
-        ("plexspaces.pool.v1.PoolService", &[
-            ("CreatePool", ADMIN),
-            ("Checkout", MEMBER),
-            ("Checkin", MEMBER),
-            ("GetStats", MEMBER),
-            ("Scale", ADMIN),
-            ("PauseScaling", ADMIN),
-            ("ResumeScaling", ADMIN),
-            ("Drain", ADMIN),
-            ("DeletePool", ADMIN),
-            ("StreamMetrics", MEMBER),
-        ]),
-        ("plexspaces.tasks.v1.TaskService", &[
-            ("SubmitTask", MEMBER),
-            ("GetTask", MEMBER),
-            ("CancelTask", MEMBER),
-            ("ListTasks", MEMBER),
-        ]),
-        ("plexspaces.scheduling.v1.SchedulingService", &[
-            ("ScheduleActor", MEMBER),
-            ("GetNodeCapacity", SYSTEM_INTERNAL),
-            ("ListNodeCapacities", SYSTEM_INTERNAL),
-            ("GetSchedulingStatus", ADMIN),
-        ]),
-        ("plexspaces.wasm.v1.WasmRuntimeService", &[("DeployModule", ADMIN)]),
-        ("plexspaces.application.v1.ApplicationDeployService", &[("DeployApplication", ADMIN)]),
-        ("plexspaces.application.v1.ApplicationService", &[
-            ("UndeployApplication", ADMIN),
-            ("ListApplications", MEMBER),
-            ("GetApplicationStatus", MEMBER_ANY_NODE),
-        ]),
-        ("plexspaces.system.v1.SystemService", &[
-            ("GetHealth", MEMBER),
-            ("LivenessProbe", MEMBER),
-            ("ReadinessProbe", MEMBER),
-            ("StartupProbe", MEMBER),
-            ("GetNodeReadiness", MEMBER),
-            ("GetShutdownStatus", MEMBER),
-            ("MarkStartupComplete", NOBODY),
-            ("BeginShutdown", NOBODY),
-            ("Shutdown", NOBODY),
-            ("CreateBackup", NOBODY),
-            ("RestoreBackup", NOBODY),
-            ("ListBackups", NOBODY),
-            ("GetConfig", NOBODY),
-            ("SetConfig", NOBODY),
-            ("GetLogs", NOBODY),
-            ("GetMetrics", NOBODY),
-            ("GetSystemInfo", NOBODY),
-            ("GetDetailedHealth", NOBODY),
-        ]),
-        ("plexspaces.metrics.v1.MetricsService", &[
-            ("ListMetricDefinitions", MEMBER),
-            ("GetMetrics", SYSTEM_ANY_NODE),
-            ("ExportPrometheus", NOBODY),
-            ("RecordMetric", MEMBER),
-            ("RecordActorActivation", NOBODY),
-            ("RecordChannelMetrics", NOBODY),
-            ("RecordMessageRouting", NOBODY),
-        ]),
-        ("plexspaces.processgroups.v1.ProcessGroupService", &[
-            ("CreateGroup", MEMBER),
-            ("DeleteGroup", MEMBER),
-            ("JoinGroup", MEMBER),
-            ("LeaveGroup", MEMBER),
-            ("ListGroups", MEMBER),
-            ("GetMembers", MEMBER),
-            ("GetLocalMembers", MEMBER),
-            ("PublishToGroup", MEMBER),
-        ]),
-        ("plexspaces.node.v1.NodeService", &[
-            ("Ping", SYSTEM_INTERNAL),
-            ("PingReq", SYSTEM_INTERNAL),
-            ("SendHeartbeat", SYSTEM_INTERNAL),
-            ("GetMetrics", SYSTEM_INTERNAL),
-            ("RegisterNodes", NOBODY),
-            ("UnregisterNode", NOBODY),
-            ("ConnectNodes", NOBODY),
-            ("DisconnectNodes", NOBODY),
-            ("GetHealth", MEMBER),
-            ("CalculateCapacity", NOBODY),
-            ("ListNodeApplications", NOBODY),
-            ("ListConnectedNodes", NOBODY),
-            ("StreamConnectedNodes", NOBODY),
-            ("GetReleaseSpec", NOBODY),
-        ]),
-        ("plexspaces.node.v1.ServiceLinkService", &[
-            ("AddServiceLink", NOBODY),
-            ("RemoveServiceLink", NOBODY),
-            ("GetServiceLink", ADMIN),
-            ("ListServiceLinks", ADMIN_DELEGATED),
-        ]),
-        ("plexspaces.admin.v1.TracingControlService", &[
-            ("EnableTracing", NOBODY),
-            ("DisableTracing", NOBODY),
-            ("GetTracingStatus", NOBODY),
-        ]),
-        ("plexspaces.firecracker.v1.FirecrackerVmService", &[
-            ("CreateVm", NOBODY),
-            ("BootVm", NOBODY),
-            ("PauseVm", NOBODY),
-            ("ResumeVm", NOBODY),
-            ("StopVm", NOBODY),
-            ("GetVmState", NOBODY),
-            ("ListVms", NOBODY),
-            ("DeployApplication", NOBODY),
-            ("UndeployApplication", NOBODY),
-        ]),
-        ("plexspaces.dashboard.v1.DashboardService", &[
-            ("GetSummary", MEMBER),
-            ("GetNodes", MEMBER),
-            ("GetNodeDashboard", MEMBER),
-            ("GetApplications", MEMBER),
-            ("GetActors", MEMBER),
-            ("GetWorkflows", MEMBER),
-            ("GetObjects", MEMBER),
-            ("GetKeyValues", MEMBER),
-            ("GetTupleSpaces", MEMBER),
-            ("GetBlobs", MEMBER),
-            ("GetBlobPresignedUrl", MEMBER),
-            ("GetServiceLinks", MEMBER),
-            ("GetDependencyHealth", MEMBER),
-            ("GetDashboardMetrics", MEMBER),
-            ("GetMetricsTable", MEMBER),
-        ]),
-        ("plexspaces.storage.v1.BlobService", &[
-            ("UploadBlob", MEMBER),
-            ("DownloadBlob", MEMBER),
-            ("DeleteBlob", MEMBER),
-            ("GetBlobMetadata", MEMBER),
-            ("ListBlobs", MEMBER_DELEGATED),
-            ("GeneratePresignedUrl", MEMBER_DELEGATED),
-        ]),
-        ("plexspaces.object_registry.v1.ObjectRegistry", &[
-            ("Register", ADMIN),
-            ("Unregister", ADMIN),
-            ("Heartbeat", ADMIN),
-            ("BatchHeartbeat", ADMIN),
-            ("Lookup", MEMBER),
-            ("Discover", MEMBER_DELEGATED),
-            ("ListObjectTypes", MEMBER),
-        ]),
-        ("plexspaces.security.v1.UserService", &[
-            ("CreateApiToken", MEMBER),
-            ("DeleteApiToken", MEMBER),
-            ("ListApiTokens", MEMBER),
-            ("ListUsers", ADMIN),
-            ("UpdateUser", MEMBER),
-            ("SetUserGrants", ADMIN),
-            ("ListTenants", ADMIN),
-            ("GetOrCreateByEmail", NOBODY),
-        ]),
+        (
+            "grpc.health.v1.Health",
+            &[("Check", PUBLIC), ("Watch", MEMBER)],
+        ),
+        (
+            "plexspaces.actor.v1.ActorService",
+            &[
+                ("SpawnActor", MEMBER_DELEGATED),
+                ("SpawnActors", MEMBER),
+                ("GetActor", MEMBER),
+                ("ListActors", MEMBER),
+                ("SendMessage", MEMBER_DELEGATED),
+                ("StreamMessages", MEMBER),
+                ("DeleteActor", MEMBER_DELEGATED),
+                ("MonitorActor", MEMBER_DELEGATED),
+                ("DemonitorActor", MEMBER_DELEGATED),
+                ("LinkActor", MEMBER_DELEGATED),
+                ("UnlinkActor", MEMBER_DELEGATED),
+                ("PeerLinkActor", DELEGATED_NODE_ONLY),
+                ("PeerUnlinkActor", DELEGATED_NODE_ONLY),
+                ("NotifyActorDown", DELEGATED_NODE_ONLY),
+                ("CheckActorExists", MEMBER),
+                ("GetActorStates", MEMBER_DELEGATED),
+                ("AskReply", MEMBER_DELEGATED),
+                ("CreateShardGroup", MEMBER),
+                ("DeleteShardGroup", MEMBER),
+                ("GetShardGroup", MEMBER),
+                ("ListShardGroups", MEMBER),
+                ("ScaleShardGroup", MEMBER),
+                ("SendToShard", MEMBER),
+                ("BroadcastShardGroup", MEMBER),
+                ("ReduceShardGroup", MEMBER),
+                ("AllReduceShardGroup", MEMBER),
+                ("BarrierShardGroup", MEMBER),
+                ("ScatterGather", MEMBER),
+                ("BulkUpdateShardGroup", MEMBER),
+                ("MapShardGroup", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.tuplespace.v1.TupleSpaceService",
+            &[
+                ("Write", MEMBER),
+                ("Read", MEMBER),
+                ("Take", MEMBER),
+                ("Count", MEMBER_DELEGATED),
+                ("Exists", MEMBER),
+                ("Clear", ADMIN),
+                ("GetStats", MEMBER),
+                ("RenewLease", MEMBER),
+                ("Subscribe", MEMBER),
+                ("Unsubscribe", MEMBER),
+                ("BeginTransaction", MEMBER),
+                ("CommitTransaction", MEMBER),
+                ("AbortTransaction", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.keyvalue.v1.KeyValueService",
+            &[
+                ("Get", MEMBER),
+                ("Put", MEMBER),
+                ("PutWithTtl", MEMBER),
+                ("Delete", MEMBER),
+                ("Exists", MEMBER),
+                ("GetTtl", MEMBER),
+                ("List", MEMBER_DELEGATED),
+                ("MultiGet", MEMBER),
+                ("MultiPut", MEMBER),
+                ("Cas", MEMBER),
+                ("Increment", MEMBER),
+                ("Decrement", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.pool.v1.PoolService",
+            &[
+                ("CreatePool", ADMIN),
+                ("Checkout", MEMBER),
+                ("Checkin", MEMBER),
+                ("GetStats", MEMBER),
+                ("Scale", ADMIN),
+                ("PauseScaling", ADMIN),
+                ("ResumeScaling", ADMIN),
+                ("Drain", ADMIN),
+                ("DeletePool", ADMIN),
+                ("StreamMetrics", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.tasks.v1.TaskService",
+            &[
+                ("SubmitTask", MEMBER),
+                ("GetTask", MEMBER),
+                ("CancelTask", MEMBER),
+                ("ListTasks", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.scheduling.v1.SchedulingService",
+            &[
+                ("ScheduleActor", MEMBER),
+                ("GetNodeCapacity", SYSTEM_INTERNAL),
+                ("ListNodeCapacities", SYSTEM_INTERNAL),
+                ("GetSchedulingStatus", ADMIN),
+            ],
+        ),
+        (
+            "plexspaces.wasm.v1.WasmRuntimeService",
+            &[("DeployModule", ADMIN)],
+        ),
+        (
+            "plexspaces.application.v1.ApplicationDeployService",
+            &[("DeployApplication", ADMIN)],
+        ),
+        (
+            "plexspaces.application.v1.ApplicationService",
+            &[
+                ("UndeployApplication", ADMIN),
+                ("ListApplications", MEMBER),
+                ("GetApplicationStatus", MEMBER_ANY_NODE),
+            ],
+        ),
+        (
+            "plexspaces.system.v1.SystemService",
+            &[
+                ("GetHealth", MEMBER),
+                ("LivenessProbe", MEMBER),
+                ("ReadinessProbe", MEMBER),
+                ("StartupProbe", MEMBER),
+                ("GetNodeReadiness", MEMBER),
+                ("GetShutdownStatus", MEMBER),
+                ("MarkStartupComplete", NOBODY),
+                ("BeginShutdown", NOBODY),
+                ("Shutdown", NOBODY),
+                ("CreateBackup", NOBODY),
+                ("RestoreBackup", NOBODY),
+                ("ListBackups", NOBODY),
+                ("GetConfig", NOBODY),
+                ("SetConfig", NOBODY),
+                ("GetLogs", NOBODY),
+                ("GetMetrics", NOBODY),
+                ("GetSystemInfo", NOBODY),
+                ("GetDetailedHealth", NOBODY),
+            ],
+        ),
+        (
+            "plexspaces.metrics.v1.MetricsService",
+            &[
+                ("ListMetricDefinitions", MEMBER),
+                ("GetMetrics", SYSTEM_ANY_NODE),
+                ("ExportPrometheus", NOBODY),
+                ("RecordMetric", MEMBER),
+                ("RecordActorActivation", NOBODY),
+                ("RecordChannelMetrics", NOBODY),
+                ("RecordMessageRouting", NOBODY),
+            ],
+        ),
+        (
+            "plexspaces.processgroups.v1.ProcessGroupService",
+            &[
+                ("CreateGroup", MEMBER),
+                ("DeleteGroup", MEMBER),
+                ("JoinGroup", MEMBER),
+                ("LeaveGroup", MEMBER),
+                ("ListGroups", MEMBER),
+                ("GetMembers", MEMBER),
+                ("GetLocalMembers", MEMBER),
+                ("PublishToGroup", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.node.v1.NodeService",
+            &[
+                ("Ping", SYSTEM_INTERNAL),
+                ("PingReq", SYSTEM_INTERNAL),
+                ("SendHeartbeat", SYSTEM_INTERNAL),
+                ("GetMetrics", SYSTEM_INTERNAL),
+                ("RegisterNodes", NOBODY),
+                ("UnregisterNode", NOBODY),
+                ("ConnectNodes", NOBODY),
+                ("DisconnectNodes", NOBODY),
+                ("GetHealth", MEMBER),
+                ("CalculateCapacity", NOBODY),
+                ("ListNodeApplications", NOBODY),
+                ("ListConnectedNodes", NOBODY),
+                ("StreamConnectedNodes", NOBODY),
+                ("GetReleaseSpec", NOBODY),
+            ],
+        ),
+        (
+            "plexspaces.node.v1.ServiceLinkService",
+            &[
+                ("AddServiceLink", NOBODY),
+                ("RemoveServiceLink", NOBODY),
+                ("GetServiceLink", ADMIN),
+                ("ListServiceLinks", ADMIN_DELEGATED),
+            ],
+        ),
+        (
+            "plexspaces.admin.v1.TracingControlService",
+            &[
+                ("EnableTracing", NOBODY),
+                ("DisableTracing", NOBODY),
+                ("GetTracingStatus", NOBODY),
+            ],
+        ),
+        (
+            "plexspaces.firecracker.v1.FirecrackerVmService",
+            &[
+                ("CreateVm", NOBODY),
+                ("BootVm", NOBODY),
+                ("PauseVm", NOBODY),
+                ("ResumeVm", NOBODY),
+                ("StopVm", NOBODY),
+                ("GetVmState", NOBODY),
+                ("ListVms", NOBODY),
+                ("DeployApplication", NOBODY),
+                ("UndeployApplication", NOBODY),
+            ],
+        ),
+        (
+            "plexspaces.dashboard.v1.DashboardService",
+            &[
+                ("GetSummary", MEMBER),
+                ("GetNodes", MEMBER),
+                ("GetNodeDashboard", MEMBER),
+                ("GetApplications", MEMBER),
+                ("GetActors", MEMBER),
+                ("GetWorkflows", MEMBER),
+                ("GetObjects", MEMBER),
+                ("GetKeyValues", MEMBER),
+                ("GetTupleSpaces", MEMBER),
+                ("GetBlobs", MEMBER),
+                ("GetBlobPresignedUrl", MEMBER),
+                ("GetServiceLinks", MEMBER),
+                ("GetDependencyHealth", MEMBER),
+                ("GetDashboardMetrics", MEMBER),
+                ("GetMetricsTable", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.storage.v1.BlobService",
+            &[
+                ("UploadBlob", MEMBER),
+                ("DownloadBlob", MEMBER),
+                ("DeleteBlob", MEMBER),
+                ("GetBlobMetadata", MEMBER),
+                ("ListBlobs", MEMBER_DELEGATED),
+                ("GeneratePresignedUrl", MEMBER_DELEGATED),
+            ],
+        ),
+        (
+            "plexspaces.object_registry.v1.ObjectRegistry",
+            &[
+                ("Register", ADMIN),
+                ("Unregister", ADMIN),
+                ("Heartbeat", ADMIN),
+                ("BatchHeartbeat", ADMIN),
+                ("Lookup", MEMBER),
+                ("Discover", MEMBER_DELEGATED),
+                ("ListObjectTypes", MEMBER),
+            ],
+        ),
+        (
+            "plexspaces.security.v1.UserService",
+            &[
+                ("CreateApiToken", MEMBER),
+                ("DeleteApiToken", MEMBER),
+                ("ListApiTokens", MEMBER),
+                ("ListUsers", ADMIN),
+                ("UpdateUser", MEMBER),
+                ("SetUserGrants", ADMIN),
+                ("ListTenants", ADMIN),
+                ("GetOrCreateByEmail", NOBODY),
+            ],
+        ),
     ];
 
     /// `EXPECTED_BY_SERVICE` flattened to `(path, access)`.
@@ -1993,11 +2412,16 @@ mod tests {
 
     #[test]
     fn the_expected_access_list_covers_exactly_the_classified_methods() {
-        let expected: std::collections::BTreeSet<String> =
-            expected_access().into_iter().map(|(path, _)| path).collect();
+        let expected: std::collections::BTreeSet<String> = expected_access()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
         assert_eq!(
             expected.len(),
-            EXPECTED_BY_SERVICE.iter().map(|(_, m)| m.len()).sum::<usize>(),
+            EXPECTED_BY_SERVICE
+                .iter()
+                .map(|(_, m)| m.len())
+                .sum::<usize>(),
             "a method is listed twice"
         );
         let classified: std::collections::BTreeSet<String> =
@@ -2008,10 +2432,16 @@ mod tests {
     #[test]
     fn only_streaming_methods_are_cut_off_at_expiry_and_each_is_classified() {
         for method in STREAMING_METHODS {
-            assert!(policy_for(method.path).is_some(), "{} is not classified", method.path);
+            assert!(
+                policy_for(method.path).is_some(),
+                "{} is not classified",
+                method.path
+            );
             assert_eq!(is_streaming_response(method.path), method.server);
         }
-        assert!(!is_streaming_response("/plexspaces.actor.v1.ActorService/SendMessage"));
+        assert!(!is_streaming_response(
+            "/plexspaces.actor.v1.ActorService/SendMessage"
+        ));
     }
 
     // The list is the classified streaming methods of the protos, so a new streaming method
@@ -2019,18 +2449,13 @@ mod tests {
     #[test]
     fn the_streaming_list_equals_the_classified_streaming_methods_of_the_protos() {
         use prost::Message as _;
-        let set = prost_types::FileDescriptorSet::decode(plexspaces_proto::FILE_DESCRIPTOR_SET)
-            .unwrap();
+        let set =
+            prost_types::FileDescriptorSet::decode(plexspaces_proto::FILE_DESCRIPTOR_SET).unwrap();
         let mut from_protos = std::collections::BTreeSet::new();
         for file in &set.file {
             for service in &file.service {
                 for method in &service.method {
-                    let path = format!(
-                        "/{}.{}/{}",
-                        file.package(),
-                        service.name(),
-                        method.name()
-                    );
+                    let path = format!("/{}.{}/{}", file.package(), service.name(), method.name());
                     let (client, server) = (method.client_streaming(), method.server_streaming());
                     if (client || server) && policy_for(&path).is_some() {
                         from_protos.insert((path, client, server));
@@ -2080,7 +2505,12 @@ mod tests {
             );
         }
         let prefix = format!("/{SERVICE}/");
-        assert_eq!(classified_paths().filter(|p| p.starts_with(&prefix)).count(), rpcs.len());
+        assert_eq!(
+            classified_paths()
+                .filter(|p| p.starts_with(&prefix))
+                .count(),
+            rpcs.len()
+        );
     }
 
     /// Whether the layer let the request through to the handler.
@@ -2098,17 +2528,41 @@ mod tests {
         for (path, (member_ok, admin_ok, internal_ok, delegated_ok)) in &expected_access() {
             let by_member = call(&app, path, &[("authorization", &member)]).await;
             let by_admin = call(&app, path, &[("authorization", &admin)]).await;
-            let by_internal = call(&app, path, &[("authorization", &node), ("x-plexspaces-call-kind", "internal")]).await;
+            let by_internal = call(
+                &app,
+                path,
+                &[
+                    ("authorization", &node),
+                    ("x-plexspaces-call-kind", "internal"),
+                ],
+            )
+            .await;
             let by_delegated = call(
                 &app,
                 path,
-                &[("authorization", &node), ("x-plexspaces-call-kind", "delegated"), ("x-tenant-id", "t1")],
+                &[
+                    ("authorization", &node),
+                    ("x-plexspaces-call-kind", "delegated"),
+                    ("x-tenant-id", "t1"),
+                ],
             )
             .await;
             assert_eq!(reached_handler(&by_member), *member_ok, "member on {path}");
-            assert_eq!(reached_handler(&by_admin), *admin_ok, "tenant admin on {path}");
-            assert_eq!(reached_handler(&by_internal), *internal_ok, "internal node call on {path}");
-            assert_eq!(reached_handler(&by_delegated), *delegated_ok, "delegated node call on {path}");
+            assert_eq!(
+                reached_handler(&by_admin),
+                *admin_ok,
+                "tenant admin on {path}"
+            );
+            assert_eq!(
+                reached_handler(&by_internal),
+                *internal_ok,
+                "internal node call on {path}"
+            );
+            assert_eq!(
+                reached_handler(&by_delegated),
+                *delegated_ok,
+                "delegated node call on {path}"
+            );
         }
     }
 
@@ -2136,16 +2590,34 @@ mod tests {
             };
             let by_member = call(&app, path, &[("authorization", &member)]).await;
             let by_admin = call(&app, path, &[("authorization", &admin)]).await;
-            assert_eq!(reached_handler(&by_member), user_ok(false), "member on {path}");
-            assert_eq!(reached_handler(&by_admin), user_ok(true), "tenant admin on {path}");
+            assert_eq!(
+                reached_handler(&by_member),
+                user_ok(false),
+                "member on {path}"
+            );
+            assert_eq!(
+                reached_handler(&by_admin),
+                user_ok(true),
+                "tenant admin on {path}"
+            );
             if policy.user == UserAccess::Public {
                 continue;
             }
-            for (kind, extra) in [("internal", None), ("delegated", Some(("x-tenant-id", "t1")))] {
-                let mut headers = vec![("authorization", node.as_str()), ("x-plexspaces-call-kind", kind)];
+            for (kind, extra) in [
+                ("internal", None),
+                ("delegated", Some(("x-tenant-id", "t1"))),
+            ] {
+                let mut headers = vec![
+                    ("authorization", node.as_str()),
+                    ("x-plexspaces-call-kind", kind),
+                ];
                 headers.extend(extra);
                 let reply = call(&app, path, &headers).await;
-                assert_eq!(reached_handler(&reply), node_ok(kind), "{kind} node call on {path}");
+                assert_eq!(
+                    reached_handler(&reply),
+                    node_ok(kind),
+                    "{kind} node call on {path}"
+                );
             }
         }
     }
@@ -2182,7 +2654,9 @@ mod tests {
     async fn endless_stream() -> Response {
         Response::builder()
             .header("content-type", "application/grpc")
-            .body(Body::from_stream(futures::stream::pending::<Result<axum::body::Bytes, std::io::Error>>()))
+            .body(Body::from_stream(futures::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >()))
             .unwrap()
     }
 
@@ -2253,7 +2727,8 @@ mod tests {
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         let mut body = response.into_body();
-        let pending = tokio::time::timeout(std::time::Duration::from_secs(3600), body.frame()).await;
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_secs(3600), body.frame()).await;
         let _elapsed: tokio::time::error::Elapsed =
             pending.expect_err("the public stream is still open an hour later");
 
@@ -2266,7 +2741,8 @@ mod tests {
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
         let mut body = response.into_body();
-        let pending = tokio::time::timeout(std::time::Duration::from_secs(3600), body.frame()).await;
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_secs(3600), body.frame()).await;
         let _elapsed: tokio::time::error::Elapsed =
             pending.expect_err("a unary response is not cut off at the credential's expiry");
     }
@@ -2301,7 +2777,11 @@ mod tests {
             let reply = call(
                 &app,
                 PING,
-                &[("authorization", &node), ("x-plexspaces-call-kind", "internal"), ("x-namespace", bad)],
+                &[
+                    ("authorization", &node),
+                    ("x-plexspaces-call-kind", "internal"),
+                    ("x-namespace", bad),
+                ],
             )
             .await;
             assert_eq!(reply.grpc_status, code(Code::InvalidArgument), "{bad:?}");
@@ -2309,7 +2789,11 @@ mod tests {
         let ok = call(
             &app,
             PING,
-            &[("authorization", &node), ("x-plexspaces-call-kind", "internal"), ("x-namespace", "ns-1")],
+            &[
+                ("authorization", &node),
+                ("x-plexspaces-call-kind", "internal"),
+                ("x-namespace", "ns-1"),
+            ],
         )
         .await;
         assert_eq!(ok.grpc_status, None);
@@ -2339,8 +2823,16 @@ mod tests {
             }
         };
         assert_eq!(delegated("user-1").await.grpc_status, None);
-        assert_eq!(delegated("with space").await.grpc_status, code(Code::InvalidArgument));
-        assert_eq!(delegated(&"u".repeat(MAX_USER_ID_BYTES + 1)).await.grpc_status, code(Code::InvalidArgument));
+        assert_eq!(
+            delegated("with space").await.grpc_status,
+            code(Code::InvalidArgument)
+        );
+        assert_eq!(
+            delegated(&"u".repeat(MAX_USER_ID_BYTES + 1))
+                .await
+                .grpc_status,
+            code(Code::InvalidArgument)
+        );
     }
 
     // ----- API token revocation -------------------------------------------------------------
@@ -2361,7 +2853,9 @@ mod tests {
     }
 
     fn api_token(key: &JwtKeyPair) -> String {
-        bearer(&crate::http_gateway::test_support::signed_api_token(key, "t1", false))
+        bearer(&crate::http_gateway::test_support::signed_api_token(
+            key, "t1", false,
+        ))
     }
 
     #[tokio::test]
@@ -2370,12 +2864,18 @@ mod tests {
         let key = key();
         let token = api_token(&key);
         let call_with = |repo: Option<Result<bool, &'static str>>| {
-            let app = app_with_revocation(&key, repo.map(|r| Arc::new(FixedRevocation(r)) as Arc<dyn ApiTokenRepository>));
+            let app = app_with_revocation(
+                &key,
+                repo.map(|r| Arc::new(FixedRevocation(r)) as Arc<dyn ApiTokenRepository>),
+            );
             let token = token.clone();
             async move { call(&app, SEND, &[("authorization", &token)]).await }
         };
         assert_eq!(call_with(Some(Ok(false))).await.grpc_status, None);
-        assert_eq!(call_with(Some(Ok(true))).await.grpc_status, code(Code::Unauthenticated));
+        assert_eq!(
+            call_with(Some(Ok(true))).await.grpc_status,
+            code(Code::Unauthenticated)
+        );
     }
 
     #[tokio::test]
@@ -2386,18 +2886,27 @@ mod tests {
         // The revocation database errors.
         let broken = app_with_revocation(&key, Some(Arc::new(FixedRevocation(Err("db down")))));
         assert_eq!(
-            call(&broken, SEND, &[("authorization", &token)]).await.grpc_status,
+            call(&broken, SEND, &[("authorization", &token)])
+                .await
+                .grpc_status,
             code(Code::Unavailable)
         );
         // The node started without a revocation list (user database unreachable at startup).
         let none = app_with_revocation(&key, None);
         assert_eq!(
-            call(&none, SEND, &[("authorization", &token)]).await.grpc_status,
+            call(&none, SEND, &[("authorization", &token)])
+                .await
+                .grpc_status,
             code(Code::Unavailable)
         );
         // Session tokens carry no jti, so they do not depend on the list.
         let session = bearer(&user_token_for(&key, "t1", false));
-        assert_eq!(call(&none, SEND, &[("authorization", &session)]).await.grpc_status, None);
+        assert_eq!(
+            call(&none, SEND, &[("authorization", &session)])
+                .await
+                .grpc_status,
+            None
+        );
     }
 
     // ----- proofs of authentication ---------------------------------------------------------
@@ -2429,8 +2938,10 @@ mod tests {
         // An outer layer standing in for anything that could put a proof into the extensions.
         let planted = app(&key, false).layer(axum::middleware::from_fn(
             |mut req: Request, next: Next| async move {
-                req.extensions_mut()
-                    .insert(AuthenticatedNodeCall::new("node:evil", NodeCallKind::Internal));
+                req.extensions_mut().insert(AuthenticatedNodeCall::new(
+                    "node:evil",
+                    NodeCallKind::Internal,
+                ));
                 next.run(req).await
             },
         ));
@@ -2451,7 +2962,13 @@ mod tests {
         let authenticating = app(&key, false);
         let user = bearer(&user_token_for(&key, "t1", false));
         let node = bearer(&node_token(&key));
-        let kinds = |kind| [("authorization", node.as_str()), ("x-plexspaces-call-kind", kind), ("x-tenant-id", "t1")];
+        let kinds = |kind| {
+            [
+                ("authorization", node.as_str()),
+                ("x-plexspaces-call-kind", kind),
+                ("x-tenant-id", "t1"),
+            ]
+        };
 
         let replies = [
             call(&authenticating, SEND, &[("authorization", &user)]).await,
@@ -2482,11 +2999,14 @@ mod tests {
     async fn a_marker_planted_before_the_layer_is_replaced() {
         let key = key();
         let planted = |auth_disabled| {
-            app(&key, auth_disabled).layer(axum::middleware::from_fn(move |mut req: Request, next: Next| async move {
-                // The opposite of what the layer will do.
-                req.extensions_mut().insert(AuthLayerApplied::new(auth_disabled));
-                next.run(req).await
-            }))
+            app(&key, auth_disabled).layer(axum::middleware::from_fn(
+                move |mut req: Request, next: Next| async move {
+                    // The opposite of what the layer will do.
+                    req.extensions_mut()
+                        .insert(AuthLayerApplied::new(auth_disabled));
+                    next.run(req).await
+                },
+            ))
         };
         let token = bearer(&user_token_for(&key, "t1", false));
         let on = call(&planted(false), SEND, &[("authorization", &token)]).await;
@@ -2544,11 +3064,49 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let token = bearer(&node_token(&key));
-        let internal_on_delegable = call(&app, SEND, &[("authorization", &token), ("x-plexspaces-call-kind", "internal")]).await;
-        let delegated_on_internal = call(&app, PING, &[("authorization", &token), ("x-plexspaces-call-kind", "delegated"), ("x-tenant-id", "t1")]).await;
-        let control_plane = call(&app, CONNECT, &[("authorization", &token), ("x-plexspaces-call-kind", "internal")]).await;
-        let unlisted = call(&app, "/plexspaces.security.v1.UserService/Nope", &[("authorization", &token), ("x-plexspaces-call-kind", "internal")]).await;
-        for reply in [internal_on_delegable, delegated_on_internal, control_plane, unlisted] {
+        let internal_on_delegable = call(
+            &app,
+            SEND,
+            &[
+                ("authorization", &token),
+                ("x-plexspaces-call-kind", "internal"),
+            ],
+        )
+        .await;
+        let delegated_on_internal = call(
+            &app,
+            PING,
+            &[
+                ("authorization", &token),
+                ("x-plexspaces-call-kind", "delegated"),
+                ("x-tenant-id", "t1"),
+            ],
+        )
+        .await;
+        let control_plane = call(
+            &app,
+            CONNECT,
+            &[
+                ("authorization", &token),
+                ("x-plexspaces-call-kind", "internal"),
+            ],
+        )
+        .await;
+        let unlisted = call(
+            &app,
+            "/plexspaces.security.v1.UserService/Nope",
+            &[
+                ("authorization", &token),
+                ("x-plexspaces-call-kind", "internal"),
+            ],
+        )
+        .await;
+        for reply in [
+            internal_on_delegable,
+            delegated_on_internal,
+            control_plane,
+            unlisted,
+        ] {
             assert_eq!(reply.grpc_status, code(Code::PermissionDenied));
         }
     }
@@ -2559,7 +3117,15 @@ mod tests {
         let app = app(&key, false);
         let token = bearer(&node_token(&key));
         let missing = call(&app, PING, &[("authorization", &token)]).await;
-        let unknown = call(&app, PING, &[("authorization", &token), ("x-plexspaces-call-kind", "system")]).await;
+        let unknown = call(
+            &app,
+            PING,
+            &[
+                ("authorization", &token),
+                ("x-plexspaces-call-kind", "system"),
+            ],
+        )
+        .await;
         for reply in [missing, unknown] {
             assert_eq!(reply.grpc_status, code(Code::InvalidArgument));
         }
@@ -2616,16 +3182,47 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let token = bearer(&node_token(&key));
-        let base = [("authorization", token.as_str()), ("x-plexspaces-call-kind", "delegated")];
+        let base = [
+            ("authorization", token.as_str()),
+            ("x-plexspaces-call-kind", "delegated"),
+        ];
         let none = call(&app, SEND, &base).await;
         let empty = call(&app, SEND, &[base[0], base[1], ("x-tenant-id", "")]).await;
-        let two = call(&app, SEND, &[base[0], base[1], ("x-tenant-id", "a"), ("x-tenant-id", "b")]).await;
-        let reserved = call(&app, SEND, &[base[0], base[1], ("x-tenant-id", "plexspaces-node")]).await;
+        let two = call(
+            &app,
+            SEND,
+            &[base[0], base[1], ("x-tenant-id", "a"), ("x-tenant-id", "b")],
+        )
+        .await;
+        let reserved = call(
+            &app,
+            SEND,
+            &[base[0], base[1], ("x-tenant-id", "plexspaces-node")],
+        )
+        .await;
         let bad_chars = call(&app, SEND, &[base[0], base[1], ("x-tenant-id", "a b")]).await;
         let long = "t".repeat(129);
         let too_long = call(&app, SEND, &[base[0], base[1], ("x-tenant-id", &long)]).await;
-        let bad_namespace = call(&app, SEND, &[base[0], base[1], ("x-tenant-id", "t1"), ("x-namespace", "a/b")]).await;
-        for reply in [none, empty, two, reserved, bad_chars, too_long, bad_namespace] {
+        let bad_namespace = call(
+            &app,
+            SEND,
+            &[
+                base[0],
+                base[1],
+                ("x-tenant-id", "t1"),
+                ("x-namespace", "a/b"),
+            ],
+        )
+        .await;
+        for reply in [
+            none,
+            empty,
+            two,
+            reserved,
+            bad_chars,
+            too_long,
+            bad_namespace,
+        ] {
             assert_eq!(reply.grpc_status, code(Code::InvalidArgument));
         }
     }
@@ -2637,12 +3234,26 @@ mod tests {
         for tenant in ["default", "plexspaces-node", "__other__", "has space"] {
             let token = bearer(&user_token_for(&key, tenant, false));
             let reply = call(&app, SEND, &[("authorization", &token)]).await;
-            assert_eq!(reply.grpc_status, code(Code::InvalidArgument), "tenant {tenant}");
+            assert_eq!(
+                reply.grpc_status,
+                code(Code::InvalidArgument),
+                "tenant {tenant}"
+            );
         }
         let token = bearer(&user_token_for(&key, "t1", false));
-        let reply = call(&app, SEND, &[("authorization", &token), ("x-namespace", "bad/ns")]).await;
+        let reply = call(
+            &app,
+            SEND,
+            &[("authorization", &token), ("x-namespace", "bad/ns")],
+        )
+        .await;
         assert_eq!(reply.grpc_status, code(Code::InvalidArgument));
-        let ok = call(&app, SEND, &[("authorization", &token), ("x-namespace", "good.ns")]).await;
+        let ok = call(
+            &app,
+            SEND,
+            &[("authorization", &token), ("x-namespace", "good.ns")],
+        )
+        .await;
         assert_eq!(ok.grpc_status, None);
     }
 
@@ -2664,14 +3275,28 @@ mod tests {
         for (name, grant, admin, reaches_a, reaches_zzz) in USERS {
             let token = bearer(&user_token_holding(&key, "t1", admin, grant));
             for (ns, reaches) in [("a", reaches_a), ("zzz", reaches_zzz)] {
-                let reply = call(&app, SEND, &[("authorization", &token), ("x-namespace", ns)]).await;
-                let expected = if reaches { None } else { code(Code::PermissionDenied) };
+                let reply = call(
+                    &app,
+                    SEND,
+                    &[("authorization", &token), ("x-namespace", ns)],
+                )
+                .await;
+                let expected = if reaches {
+                    None
+                } else {
+                    code(Code::PermissionDenied)
+                };
                 assert_eq!(reply.grpc_status, expected, "{name} {ns}");
             }
             // No namespace named: the layer cannot refuse; services and the context decide.
             let absent = call(&app, SEND, &[("authorization", &token)]).await;
             assert_eq!(absent.grpc_status, None, "{name} absent");
-            let empty = call(&app, SEND, &[("authorization", &token), ("x-namespace", "")]).await;
+            let empty = call(
+                &app,
+                SEND,
+                &[("authorization", &token), ("x-namespace", "")],
+            )
+            .await;
             assert_eq!(empty.grpc_status, None, "{name} empty");
         }
     }
@@ -2681,11 +3306,28 @@ mod tests {
         let key = key();
         let app = app(&key, false);
         let token = bearer(&user_token_holding(&key, "t1", false, &["secret-ns"]));
-        let first = call(&app, SEND, &[("authorization", &token), ("x-namespace", "missing")]).await;
-        let second = call(&app, SEND, &[("authorization", &token), ("x-namespace", "existing")]).await;
+        let first = call(
+            &app,
+            SEND,
+            &[("authorization", &token), ("x-namespace", "missing")],
+        )
+        .await;
+        let second = call(
+            &app,
+            SEND,
+            &[("authorization", &token), ("x-namespace", "existing")],
+        )
+        .await;
         assert_eq!(first.grpc_status, code(Code::PermissionDenied));
-        assert_eq!(first.grpc_message, second.grpc_message, "no existence oracle");
-        assert!(!first.grpc_message.contains("secret-ns"), "{}", first.grpc_message);
+        assert_eq!(
+            first.grpc_message, second.grpc_message,
+            "no existence oracle"
+        );
+        assert!(
+            !first.grpc_message.contains("secret-ns"),
+            "{}",
+            first.grpc_message
+        );
     }
 
     #[tokio::test]
@@ -2696,7 +3338,11 @@ mod tests {
         let reply = call(
             &app,
             SEND,
-            &[("authorization", &token), ("x-namespace", "a"), ("x-namespace", "zzz")],
+            &[
+                ("authorization", &token),
+                ("x-namespace", "a"),
+                ("x-namespace", "zzz"),
+            ],
         )
         .await;
         assert_eq!(reply.grpc_status, code(Code::InvalidArgument));
@@ -2715,13 +3361,21 @@ mod tests {
                 "wildcard" | "tenant admin" => Some("*"),
                 _ => None,
             };
-            assert_eq!(reply.seen.get("x-allowed-namespaces").map(String::as_str), expected, "{name}");
+            assert_eq!(
+                reply.seen.get("x-allowed-namespaces").map(String::as_str),
+                expected,
+                "{name}"
+            );
             // The handler's context decides with exactly what the layer stamped.
             let ctx = ctx_of(&reply).await;
             assert_eq!(ctx.authorize_namespace("a").is_ok(), reaches_a, "{name}");
             // The empty namespace: an admin and a wildcard holder reach it, the others do not.
             let reaches_empty = matches!(name, "wildcard" | "tenant admin");
-            assert_eq!(ctx.authorize_namespace("").is_ok(), reaches_empty, "{name} empty");
+            assert_eq!(
+                ctx.authorize_namespace("").is_ok(),
+                reaches_empty,
+                "{name} empty"
+            );
         }
     }
 
@@ -2733,13 +3387,19 @@ mod tests {
         for (name, grant, admin, _, reaches_zzz) in USERS {
             let token = bearer(&user_token_holding(&key, "t1", admin, grant));
             let reply = call(&app, SEND, &[("authorization", &token)]).await;
-            assert_eq!(reply.grpc_status, None, "{name}: the layer sees no namespace");
+            assert_eq!(
+                reply.grpc_status, None,
+                "{name}: the layer sees no namespace"
+            );
             let built = try_ctx_of(&reply, &labels).await;
             if reaches_zzz {
                 assert!(built.is_ok(), "{name}");
             } else {
                 assert!(
-                    matches!(built, Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)),
+                    matches!(
+                        built,
+                        Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)
+                    ),
                     "{name}"
                 );
             }

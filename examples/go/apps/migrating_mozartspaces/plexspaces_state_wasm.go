@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AuctionActor after each message.
+// MarshalStateWASM snapshots AuctionActor for a checkpoint.
 func (a *AuctionActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"auction_id":       a.AuctionID,

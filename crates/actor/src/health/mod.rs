@@ -5,6 +5,11 @@
 
 //! Health checking, reporting and the node health service.
 //!
+//! Used by the node and its gRPC server to answer Kubernetes probes and `grpc.health.v1`, and
+//! to drain requests on shutdown. Checkers are plugged in from other crates through the traits in
+//! `plexspaces-service-traits`. Invariant: a probe never depends on a background task being
+//! alive (see `service`).
+//!
 //! - `checker`: the [`HealthChecker`] trait (re-exported from `plexspaces-service-traits`) and
 //!   the built-in checkers.
 //! - `reporter`: the [`HealthReporter`] trait.

@@ -4,6 +4,8 @@ A large-scale chat example implemented as a Go WASM actor application.  This is
 a faithful port of the [Python chat_room](../../../python/apps/chat_room/) example,
 demonstrating the same high-level patterns using the Go SDK.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## What it demonstrates
 
 - **Durable virtual actors** — `SessionActor`, `GuildActor`, `ChannelActor`,
@@ -41,6 +43,15 @@ demonstrating the same high-level patterns using the Go SDK.
 ```
 
 Output: `<repo-root>/target/examples/go/chat_room/chat_room_actor.wasm`
+
+## Test
+
+With a node running (see [Getting started](../../../../docs/getting-started.md)):
+
+```bash
+./build.sh
+HTTP_PORT=8091 ./test.sh   # or ./test.sh 8091
+```
 
 ## References
 

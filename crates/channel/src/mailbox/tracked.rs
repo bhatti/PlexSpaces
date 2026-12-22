@@ -11,7 +11,8 @@ use plexspaces_proto::common::v1::Message as ProtoMessage;
 /// A keyed message is tracked unless it is a last-write-wins message: for those the key names the
 /// slot being replaced, not a delivery to deduplicate.
 pub(crate) fn tracked_key(message: &ProtoMessage) -> Option<&str> {
-    Some(message.idempotency_key.as_str()).filter(|key| !key.is_empty() && overwrite_key(message).is_none())
+    Some(message.idempotency_key.as_str())
+        .filter(|key| !key.is_empty() && overwrite_key(message).is_none())
 }
 
 #[cfg(test)]
@@ -20,12 +21,19 @@ mod tests {
     use plexspaces_proto::v1::common::ConflictResolutionPolicy;
 
     fn message(key: &str, policy: ConflictResolutionPolicy) -> ProtoMessage {
-        ProtoMessage { idempotency_key: key.into(), conflict_resolution: policy as i32, ..Default::default() }
+        ProtoMessage {
+            idempotency_key: key.into(),
+            conflict_resolution: policy as i32,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn keyed_messages_are_tracked_unless_they_overwrite() {
-        use ConflictResolutionPolicy::{ConflictResolutionPolicyKeepOriginal as Keep, ConflictResolutionPolicyOverwrite as Overwrite};
+        use ConflictResolutionPolicy::{
+            ConflictResolutionPolicyKeepOriginal as Keep,
+            ConflictResolutionPolicyOverwrite as Overwrite,
+        };
         assert_eq!(tracked_key(&message("k", Keep)), Some("k"));
         assert_eq!(tracked_key(&message("", Keep)), None);
         assert_eq!(tracked_key(&message("k", Overwrite)), None);

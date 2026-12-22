@@ -51,7 +51,8 @@ async fn a_release_before_the_wait_starts_is_not_lost() {
     let wait = waiter(manager.try_acquire_activation(&ctx, &id));
     drop(guard);
 
-    let outcome = tokio::time::timeout(Duration::from_secs(1), wait.wait(Duration::from_secs(30))).await;
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(1), wait.wait(Duration::from_secs(30))).await;
     assert!(
         matches!(outcome, Ok(Ok(()))),
         "the wait must return as soon as the guard was released: {outcome:?}"

@@ -16,21 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Actor Behaviors API
+// Actor behavior contracts (GenServer, GenEvent and related message shapes).
 //
-// ## Purpose
-// Defines behavioral patterns for actors, inspired by:
-// - Erlang/OTP (GenServer, GenEvent, Supervision)
-// - Orleans (grain methods, task-based)
-// - Restate (shared/exclusive handlers, durable execution)
-// - Cloudflare Durable Objects (fetch/alarm pattern)
-//
-// ## Design Philosophy
-// We take INSPIRATION from these frameworks, not copy their implementations:
-// - **Type Safety**: Compiler enforces semantics (sync vs async)
-// - **Simplicity**: Fewer handlers, clearer mental model
-// - **Proto-First**: All behavior contracts defined here
-// - **Composability**: Traits can be combined
+// Ideas come from Erlang/OTP, Orleans, Restate and Cloudflare Durable Objects, but the
+// semantics here are PlexSpaces' own: the compiler enforces sync vs async, and all behavior
+// contracts are defined in proto first.
 
 syntax = "proto3";
 

@@ -14,7 +14,9 @@
 //! Tests for the gRPC TupleSpace service: status mapping and per-tenant isolation.
 
 use super::*;
-use plexspaces_proto::tuplespace::v1::{tuple_field::Value as ProtoValue, TupleField as ProtoTupleField};
+use plexspaces_proto::tuplespace::v1::{
+    tuple_field::Value as ProtoValue, TupleField as ProtoTupleField,
+};
 use tonic::Code;
 
 use crate::service_locator::ServiceLocatorImpl;
@@ -114,11 +116,7 @@ fn write_req(fields_list: Vec<Vec<ProtoTupleField>>) -> Request<WriteRequest> {
     })
 }
 
-fn read_req(
-    fields: Vec<ProtoTupleField>,
-    max_results: i32,
-    take: bool,
-) -> Request<ReadRequest> {
+fn read_req(fields: Vec<ProtoTupleField>, max_results: i32, take: bool) -> Request<ReadRequest> {
     Request::new(ReadRequest {
         template: Some(make_tuple(fields)),
         timeout: None,
@@ -139,8 +137,10 @@ async fn make_test_service() -> TupleSpaceServiceImpl {
         ..Default::default()
     })
     .await;
-    sl.register_tuplespace_factory(Arc::new(plexspaces_tuplespace::TupleSpaceFactory::in_memory()))
-        .await;
+    sl.register_tuplespace_factory(Arc::new(
+        plexspaces_tuplespace::TupleSpaceFactory::in_memory(),
+    ))
+    .await;
     TupleSpaceServiceImpl::new(sl, std::sync::Arc::new(plexspaces_actor::NoMetricScopes))
 }
 
@@ -171,17 +171,30 @@ async fn test_clear_and_stats_cover_every_arity_and_only_the_callers_scope() {
         .await
         .unwrap();
     service
-        .write(as_tenant(write_req(vec![vec![proto_int(9)]]), "tenant-b", "ns"))
+        .write(as_tenant(
+            write_req(vec![vec![proto_int(9)]]),
+            "tenant-b",
+            "ns",
+        ))
         .await
         .unwrap();
 
-    let stats_of = |tenant: &'static str| {
-        service.get_stats(as_tenant(Request::new(Empty {}), tenant, "ns"))
-    };
-    let a = stats_of("tenant-a").await.unwrap().into_inner().stats.unwrap();
+    let stats_of =
+        |tenant: &'static str| service.get_stats(as_tenant(Request::new(Empty {}), tenant, "ns"));
+    let a = stats_of("tenant-a")
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
     assert_eq!(a.tuple_count, 3, "all arities are counted");
     assert_eq!(a.write_operations, 3, "stats are the caller's own");
-    let b = stats_of("tenant-b").await.unwrap().into_inner().stats.unwrap();
+    let b = stats_of("tenant-b")
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
     assert_eq!((b.tuple_count, b.write_operations), (1, 1));
 
     service
@@ -189,9 +202,19 @@ async fn test_clear_and_stats_cover_every_arity_and_only_the_callers_scope() {
         .await
         .unwrap();
 
-    let a = stats_of("tenant-a").await.unwrap().into_inner().stats.unwrap();
+    let a = stats_of("tenant-a")
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
     assert_eq!(a.tuple_count, 0, "clear removes tuples of every arity");
-    let b = stats_of("tenant-b").await.unwrap().into_inner().stats.unwrap();
+    let b = stats_of("tenant-b")
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
     assert_eq!(b.tuple_count, 1, "clear must not touch another tenant");
 }
 
@@ -228,7 +251,10 @@ async fn test_tenants_are_isolated_through_grpc() {
         .await
         .unwrap()
         .into_inner();
-    assert!(as_b.tuples.is_empty(), "tenant-b must not see tenant-a tuples");
+    assert!(
+        as_b.tuples.is_empty(),
+        "tenant-b must not see tenant-a tuples"
+    );
 
     let taken_by_b = service
         .take(as_tenant(
@@ -239,7 +265,10 @@ async fn test_tenants_are_isolated_through_grpc() {
         .await
         .unwrap()
         .into_inner();
-    assert!(taken_by_b.tuples.is_empty(), "tenant-b must not take tenant-a tuples");
+    assert!(
+        taken_by_b.tuples.is_empty(),
+        "tenant-b must not take tenant-a tuples"
+    );
 
     let other_ns = service
         .read(as_tenant(
@@ -250,7 +279,10 @@ async fn test_tenants_are_isolated_through_grpc() {
         .await
         .unwrap()
         .into_inner();
-    assert!(other_ns.tuples.is_empty(), "another namespace must not see the tuple");
+    assert!(
+        other_ns.tuples.is_empty(),
+        "another namespace must not see the tuple"
+    );
 }
 
 #[tokio::test]
@@ -578,7 +610,10 @@ async fn request_metrics_use_a_bounded_number_of_namespace_labels() {
 
     // The tenant's own scopes plus the shared one.
     let namespaces = recorded_namespaces(&service, &contexts);
-    assert_eq!(namespaces.len(), plexspaces_actor::MAX_SCOPES_PER_TENANT + 1);
+    assert_eq!(
+        namespaces.len(),
+        plexspaces_actor::MAX_SCOPES_PER_TENANT + 1
+    );
     assert!(namespaces.contains(plexspaces_actor::OTHER_SCOPE_LABEL));
 }
 
@@ -591,7 +626,10 @@ async fn counting_a_request_never_takes_a_slot() {
 
     let namespaces = recorded_namespaces(&service, &contexts);
 
-    assert_eq!(namespaces.into_iter().collect::<Vec<_>>(), [plexspaces_actor::OTHER_SCOPE_LABEL]);
+    assert_eq!(
+        namespaces.into_iter().collect::<Vec<_>>(),
+        [plexspaces_actor::OTHER_SCOPE_LABEL]
+    );
     assert_eq!(service.metric_scopes.admitted(), 0);
 }
 
@@ -626,17 +664,29 @@ async fn opening_a_space_for_a_verified_tenant_admits_its_scope_to_the_metrics_s
         ..Default::default()
     })
     .await;
-    sl.register_tuplespace_factory(Arc::new(plexspaces_tuplespace::TupleSpaceFactory::in_memory()))
-        .await;
+    sl.register_tuplespace_factory(Arc::new(
+        plexspaces_tuplespace::TupleSpaceFactory::in_memory(),
+    ))
+    .await;
     let service = TupleSpaceServiceImpl::new(sl, metrics.clone());
 
     service
-        .write(as_tenant(write_req(vec![vec![proto_int(1)]]), "tenant-a", "prod"))
+        .write(as_tenant(
+            write_req(vec![vec![proto_int(1)]]),
+            "tenant-a",
+            "prod",
+        ))
         .await
         .unwrap();
 
-    assert_eq!(metrics.admitted(), [("tenant-a".to_string(), "prod".to_string())]);
-    assert_eq!(service.metric_scopes.get("tenant-a", "prod").namespace, "prod");
+    assert_eq!(
+        metrics.admitted(),
+        [("tenant-a".to_string(), "prod".to_string())]
+    );
+    assert_eq!(
+        service.metric_scopes.get("tenant-a", "prod").namespace,
+        "prod"
+    );
 }
 
 mod namespace_auth {
@@ -662,8 +712,10 @@ mod namespace_auth {
             ..Default::default()
         })
         .await;
-        sl.register_tuplespace_factory(Arc::new(plexspaces_tuplespace::TupleSpaceFactory::in_memory()))
-            .await;
+        sl.register_tuplespace_factory(Arc::new(
+            plexspaces_tuplespace::TupleSpaceFactory::in_memory(),
+        ))
+        .await;
         (TupleSpaceServiceImpl::new(sl, metrics.clone()), metrics)
     }
 
@@ -684,7 +736,8 @@ mod namespace_auth {
         for caller in CALLERS.iter() {
             let (service, _) = auth_service().await;
             let mut call = request(caller, Case::Own, one_tuple());
-            call.metadata_mut().insert("x-namespace", OTHER.parse().unwrap());
+            call.metadata_mut()
+                .insert("x-namespace", OTHER.parse().unwrap());
             let denied = matches!(caller.name, "restricted" | "no claim");
             assert_outcome(caller.name, service.write(call).await, denied, &[Code::Ok]);
         }
@@ -695,7 +748,9 @@ mod namespace_auth {
         let (service, metrics) = auth_service().await;
         let restricted = &CALLERS[0];
 
-        let refused = service.write(request(restricted, Case::Empty, one_tuple())).await;
+        let refused = service
+            .write(request(restricted, Case::Empty, one_tuple()))
+            .await;
 
         assert_outcome("write", refused, true, &[]);
         assert!(metrics.admitted().is_empty());
@@ -731,7 +786,14 @@ fn read_options_outside_the_proto_bounds_or_not_implemented_are_refused() {
 async fn read_honours_max_results_and_says_when_more_remain() {
     let service = make_test_service().await;
     let tuple = |n: i64| vec![proto_string("k"), proto_int(n)];
-    service.write(as_tenant(write_req(vec![tuple(1), tuple(2), tuple(3)]), "t", "ns")).await.unwrap();
+    service
+        .write(as_tenant(
+            write_req(vec![tuple(1), tuple(2), tuple(3)]),
+            "t",
+            "ns",
+        ))
+        .await
+        .unwrap();
     let template = vec![proto_string("k"), proto_wildcard()];
 
     let page = service
@@ -750,7 +812,11 @@ async fn read_honours_max_results_and_says_when_more_remain() {
         .read(as_tenant(read_req(template, 1, true), "t", "ns"))
         .await
         .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::InvalidArgument, "take belongs to Take");
+    assert_eq!(
+        status.code(),
+        tonic::Code::InvalidArgument,
+        "take belongs to Take"
+    );
 }
 
 #[tokio::test]
@@ -758,7 +824,10 @@ async fn a_write_with_a_transaction_or_too_many_tuples_is_refused() {
     let service = make_test_service().await;
     let mut request = write_req(vec![vec![proto_string("k")]]);
     request.get_mut().transaction_id = "tx".to_string();
-    let status = service.write(as_tenant(request, "t", "ns")).await.unwrap_err();
+    let status = service
+        .write(as_tenant(request, "t", "ns"))
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
     let many = write_req(vec![vec![proto_string("k")]; 10_001]);

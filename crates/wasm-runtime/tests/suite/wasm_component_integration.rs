@@ -11,10 +11,10 @@
 //! The calculator fixture is checked in; a missing fixture, a failed instantiation or a failed
 //! call fails the tests (see `calculator_support`).
 
+use plexspaces_test_utils::wait::HANG_GUARD;
 #[cfg(feature = "component-model")]
 use plexspaces_wasm_runtime::WasmError;
 use plexspaces_wasm_runtime::WasmRuntime;
-use plexspaces_test_utils::wait::HANG_GUARD;
 use tokio::time::timeout;
 
 #[cfg(feature = "component-model")]
@@ -57,7 +57,10 @@ async fn test_traditional_module_still_works() {
     // Minimal valid traditional (non-component) module: magic number and version 1.
     let wasm_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
-    let module = timeout(HANG_GUARD, runtime.load_module("test-module", "1.0.0", &wasm_bytes))
+    let module = timeout(
+        HANG_GUARD,
+        runtime.load_module("test-module", "1.0.0", &wasm_bytes),
+    )
     .await
     .expect("Module loading hung")
     .unwrap_or_else(|e| panic!("Traditional WASM modules should load successfully: {e}"));
@@ -78,7 +81,7 @@ async fn test_component_init_function() {
         &runtime,
         module,
         "test-calculator-init",
-                br#"{"application_id":"test-app"}"#,
+        br#"{"application_id":"test-app"}"#,
     )
     .await;
 
@@ -99,8 +102,13 @@ async fn test_component_handle_message() {
         serde_json::from_str(&call(&instance, "call", "test-message").await)
             .expect("the calculator answers JSON");
 
-    let error = reply["error"].as_str().expect("a non-JSON payload must answer an error");
-    assert!(error.starts_with("invalid payload"), "unexpected error reply: {reply}");
+    let error = reply["error"]
+        .as_str()
+        .expect("a non-JSON payload must answer an error");
+    assert!(
+        error.starts_with("invalid payload"),
+        "unexpected error reply: {reply}"
+    );
 }
 
 /// Test component error handling
@@ -148,8 +156,14 @@ async fn test_component_observability() {
     assert_sum(&add(&instance, 4, 5).await, 4, 5);
 
     let state = state(&instance).await;
-    assert_eq!(state["calculation_count"], 1, "one call must be counted: {state}");
-    assert_eq!(state["last_result"], 9.0, "last result must be add(4, 5): {state}");
+    assert_eq!(
+        state["calculation_count"], 1,
+        "one call must be counted: {state}"
+    );
+    assert_eq!(
+        state["last_result"], 9.0,
+        "last result must be add(4, 5): {state}"
+    );
 }
 
 /// Test component with different message types
@@ -162,14 +176,18 @@ async fn test_component_different_message_types() {
 
     // With an empty payload "call"/"cast" carry no `op`; any other type is taken as the op name.
     for msg_type in ["call", "cast", "info", "custom-type"] {
-        let reply: serde_json::Value =
-            serde_json::from_str(&call(&instance, msg_type, "").await)
-                .expect("the calculator answers JSON");
-        let error = reply["error"].as_str().unwrap_or_else(|| panic!("'{msg_type}': {reply}"));
+        let reply: serde_json::Value = serde_json::from_str(&call(&instance, msg_type, "").await)
+            .expect("the calculator answers JSON");
+        let error = reply["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("'{msg_type}': {reply}"));
         if msg_type == "call" || msg_type == "cast" {
             assert_eq!(error, "missing op", "'{msg_type}'");
         } else {
-            assert!(error.contains(msg_type), "'{msg_type}' must name itself: {reply}");
+            assert!(
+                error.contains(msg_type),
+                "'{msg_type}' must name itself: {reply}"
+            );
         }
     }
 }

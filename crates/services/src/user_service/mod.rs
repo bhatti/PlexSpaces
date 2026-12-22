@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 
-//! OAuth User Service implementation.
-//!
-//! ## Purpose
-//! Implements all UserService RPCs: OIDC login flow, user/tenant listing,
-//! and long-lived API token management.
-//!
-//! ## Architecture
-//! UserServiceImpl (gRPC handler)
-//!   → UserRepository      (users table)
-//!   → TenantRepository    (tenants table)
-//!   → ApiTokenRepository  (api_tokens table)
+//! `UserService` RPCs: OIDC login, user/tenant listing and long-lived API tokens.
+//! `UserServiceImpl` delegates to `UserRepository` (users), `TenantRepository` (tenants) and
+//! `ApiTokenRepository` (api_tokens).
 //!
 //! ## Layout
 //! - `service`: [`UserServiceImpl`] and the request helpers its handlers share.

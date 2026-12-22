@@ -19,23 +19,24 @@
 //! `ObjectRegistry`: the trait through which actors, services and applications register
 //! themselves and discover each other.
 //!
-//! # Purpose
 //! One storage-neutral contract for registering objects (actors, tuple spaces, services,
 //! applications, nodes), looking them up by id or alias, discovering them with filters and
 //! keyset pages, and keeping them alive with heartbeats.
 //!
-//! # Architecture Context
 //! Every operation takes the caller's `RequestContext`: rows are keyed by tenant and namespace,
 //! and [`DiscoverOptions::namespaces`] narrows a tenant-wide read to the namespaces a caller may
 //! list, inside the storage query. Implementations live in the actor crate (SQLite, PostgreSQL,
 //! DynamoDB repositories behind one service); the gRPC handler is in the services crate.
 
-use async_trait::async_trait;
 use crate::discover_cursor::DiscoverCursor;
+use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 
+/// One registered object (actor, node, workflow, ...), as stored in the registry.
 pub type ObjectRegistration = plexspaces_proto::object_registry::v1::ObjectRegistration;
+/// Health of a registered object.
 pub type HealthStatus = plexspaces_proto::object_registry::v1::HealthStatus;
+/// Kind of registered object; ids are unique per kind.
 pub type ObjectType = plexspaces_proto::object_registry::v1::ObjectType;
 
 /// Parameters for object discovery queries
@@ -144,18 +145,23 @@ pub trait ObjectRegistry: Send + Sync {
         object_id: &str,
     ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// Registers the object, replacing any registration with the same id (upsert), in the scope
+    /// of `ctx`.
     async fn register(
         &self,
         ctx: &RequestContext,
         registration: ObjectRegistration,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+    /// Returns the registrations matching `opts`, within the scope of `ctx`.
     async fn discover(
         &self,
         ctx: &RequestContext,
         opts: DiscoverOptions,
     ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// Sorted distinct tenant ids that have an object of `object_type`, paged by `offset`/`limit`.
+    /// Default implementation scans up to 10,000 registrations.
     async fn list_tenant_ids_by_object_type(
         &self,
         ctx: &RequestContext,
@@ -182,6 +188,8 @@ pub trait ObjectRegistry: Send + Sync {
         Ok(tenant_ids.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// Number of distinct tenant ids that have an object of `object_type` (same 10,000-row scan
+    /// as [`Self::list_tenant_ids_by_object_type`]).
     async fn count_tenant_ids_by_object_type(
         &self,
         ctx: &RequestContext,
@@ -206,6 +214,7 @@ pub trait ObjectRegistry: Send + Sync {
         Ok(tenant_ids.len())
     }
 
+    /// Removes one registration; a missing one is an `ObjectNotFound` error.
     async fn unregister(
         &self,
         ctx: &RequestContext,
@@ -213,6 +222,7 @@ pub trait ObjectRegistry: Send + Sync {
         object_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+    /// Removes every registration visible to `ctx` (up to 10,000); returns how many were removed.
     async fn unregister_all(
         &self,
         ctx: &RequestContext,
@@ -239,6 +249,7 @@ pub trait ObjectRegistry: Send + Sync {
         Ok(removed)
     }
 
+    /// Refreshes the heartbeat timestamp, clears the failure count and restores HEALTHY.
     async fn heartbeat(
         &self,
         ctx: &RequestContext,

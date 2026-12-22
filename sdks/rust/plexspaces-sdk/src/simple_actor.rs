@@ -14,6 +14,14 @@ wit_bindgen::generate!({
 pub use exports::plexspaces::actor::actor::Guest;
 
 use plexspaces::actor::host_actor::pg_members;
+pub use plexspaces::actor::host_durability::{
+    is_replaying, journal_append, journal_compact, journal_last_sequence, side_effect_lookup,
+    side_effect_record, side_effect_record_failure,
+};
+use plexspaces::actor::host_durability::{
+    journal_append_batch as raw_journal_append_batch, journal_read as raw_journal_read,
+    JournalEvent,
+};
 use plexspaces::actor::host_kv::{
     alarm_delete as raw_alarm_delete, alarm_get as raw_alarm_get, alarm_set as raw_alarm_set,
     kv_cas as raw_kv_cas, kv_get, kv_increment as raw_kv_increment,
@@ -21,14 +29,6 @@ use plexspaces::actor::host_kv::{
     kv_put_with_ttl as raw_kv_put_with_ttl,
 };
 pub use plexspaces::actor::host_kv::{kv_delete, kv_list};
-use plexspaces::actor::host_durability::{
-    journal_append_batch as raw_journal_append_batch, journal_read as raw_journal_read,
-    JournalEvent,
-};
-pub use plexspaces::actor::host_durability::{
-    is_replaying, journal_append, journal_compact, journal_last_sequence, side_effect_lookup,
-    side_effect_record, side_effect_record_failure,
-};
 use plexspaces::actor::host_logging::{log, now_ms};
 use plexspaces::actor::host_shard::application_metrics_add;
 
@@ -497,7 +497,7 @@ macro_rules! export_actor_world_app {
 
 #[cfg(test)]
 mod tests {
-    
+
     use plexspaces_proto::application::v1::ApplicationMetrics;
     use prost::Message as ProstMessage;
     use serde::{Deserialize, Serialize};
@@ -666,11 +666,15 @@ mod tests {
                         (None, Some(Err(m))) => Err(format!("side-effect-failed: {m}")),
                     },
                     |n, outcome| {
-                        self.journal.borrow_mut().insert(n.to_string(), Ok(outcome.clone()));
+                        self.journal
+                            .borrow_mut()
+                            .insert(n.to_string(), Ok(outcome.clone()));
                         Ok(())
                     },
                     |n, message| {
-                        self.journal.borrow_mut().insert(n.to_string(), Err(message.to_string()));
+                        self.journal
+                            .borrow_mut()
+                            .insert(n.to_string(), Err(message.to_string()));
                         Ok(())
                     },
                     || {
@@ -688,7 +692,10 @@ mod tests {
                 sequence,
                 event_type: event_type.into(),
                 event_data: data.to_vec(),
-                timestamp: Some(Timestamp { seconds: 1_700_000_000, nanos: 123_000_000 }),
+                timestamp: Some(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 123_000_000,
+                }),
                 caused_by: "corr-1".into(),
                 metadata: HashMap::from([("k".to_string(), "v".to_string())]),
             }
@@ -719,15 +726,20 @@ mod tests {
         #[test]
         fn append_batch_lowers_each_pair_in_order() {
             let events = journal_events(&[("a", b"1"), ("b", b"")]);
-            let lowered: Vec<_> =
-                events.iter().map(|e| (e.event_type.as_str(), e.data.as_slice())).collect();
+            let lowered: Vec<_> = events
+                .iter()
+                .map(|e| (e.event_type.as_str(), e.data.as_slice()))
+                .collect();
             assert_eq!(lowered, vec![("a", &b"1"[..]), ("b", &b""[..])]);
         }
 
         #[test]
         fn run_side_effect_runs_once_and_records_the_outcome() {
             let fake = FakeEffects::default();
-            assert_eq!(fake.run("charge", || Ok(b"result".to_vec())), Ok(b"result".to_vec()));
+            assert_eq!(
+                fake.run("charge", || Ok(b"result".to_vec())),
+                Ok(b"result".to_vec())
+            );
             assert_eq!(fake.ran.get(), 1);
             assert_eq!(fake.journal.borrow()["charge"], Ok(b"result".to_vec()));
         }
@@ -735,8 +747,13 @@ mod tests {
         #[test]
         fn run_side_effect_replayed_success_skips_the_function() {
             let fake = FakeEffects::default();
-            fake.journal.borrow_mut().insert("charge".into(), Ok(b"journaled".to_vec()));
-            assert_eq!(fake.run("charge", || Ok(b"new".to_vec())), Ok(b"journaled".to_vec()));
+            fake.journal
+                .borrow_mut()
+                .insert("charge".into(), Ok(b"journaled".to_vec()));
+            assert_eq!(
+                fake.run("charge", || Ok(b"new".to_vec())),
+                Ok(b"journaled".to_vec())
+            );
             assert_eq!(fake.ran.get(), 0);
         }
 
@@ -745,13 +762,18 @@ mod tests {
             let fake = FakeEffects::default();
             let result = fake.run("charge", || Err("card declined".into()));
             assert_eq!(result, Err("card declined".to_string()));
-            assert_eq!(fake.journal.borrow()["charge"], Err("card declined".to_string()));
+            assert_eq!(
+                fake.journal.borrow()["charge"],
+                Err("card declined".to_string())
+            );
         }
 
         #[test]
         fn run_side_effect_replayed_failure_returns_the_journaled_error_without_running() {
             let fake = FakeEffects::default();
-            fake.journal.borrow_mut().insert("charge".into(), Err("card declined".into()));
+            fake.journal
+                .borrow_mut()
+                .insert("charge".into(), Err("card declined".into()));
             assert_eq!(
                 fake.run("charge", || Ok(b"new".to_vec())),
                 Err("side-effect-failed: card declined".to_string())
@@ -765,7 +787,10 @@ mod tests {
                 lookup_error: Some("side-effect-diverged".into()),
                 ..Default::default()
             };
-            assert_eq!(fake.run("charge", || Ok(vec![])), Err("side-effect-diverged".to_string()));
+            assert_eq!(
+                fake.run("charge", || Ok(vec![])),
+                Err("side-effect-diverged".to_string())
+            );
             assert_eq!(fake.ran.get(), 0);
             assert!(fake.journal.borrow().is_empty());
         }

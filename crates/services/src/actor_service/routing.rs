@@ -53,7 +53,9 @@ impl std::error::Error for PeerCode {}
 
 /// The code the peer answered with when `status` is a failed hop, `None` for any other status.
 pub(super) fn peer_code(status: &Status) -> Option<tonic::Code> {
-    std::error::Error::source(status)?.downcast_ref::<PeerCode>().map(|c| c.0)
+    std::error::Error::source(status)?
+        .downcast_ref::<PeerCode>()
+        .map(|c| c.0)
 }
 
 /// The status of a failed hop to the target's node: the fixed text of
@@ -160,13 +162,10 @@ pub(super) async fn remote_send(
     };
     let mut req = tonic::Request::new(send_req);
     plexspaces_actor::apply_request_context_to_grpc_metadata(target.ctx, req.metadata_mut());
-    transport
-        .send_message(node_id, req)
-        .await
-        .map_err(|e| {
-            let code = e.code();
-            remote_hop_status(target, "send", e, Some(code))
-        })?;
+    transport.send_message(node_id, req).await.map_err(|e| {
+        let code = e.code();
+        remote_hop_status(target, "send", e, Some(code))
+    })?;
     Ok(())
 }
 
@@ -246,7 +245,8 @@ impl ActorServiceImpl {
         // Try registered virtual type first (most common hot path).
         if let Some(type_metadata) = virtual_actor_manager
             .get_virtual_actor_type(ctx, ctx.namespace(), actor_type)
-            .await {
+            .await
+        {
             let target_actor_id = self.build_canonical_actor_id(
                 &actor_name,
                 actor_type,
@@ -264,8 +264,16 @@ impl ActorServiceImpl {
         // is "audit_log_test_wasm").  The bare name is used as both the instance name and
         // the lookup key, producing a stable singleton-style canonical ID.
         let namespace = ctx.namespace().to_string();
-        if let Some(def) = virtual_actor_manager.get_virtual_actor_definition(ctx, &namespace, actor_type).await {
-            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(actor_type);
+        if let Some(def) = virtual_actor_manager
+            .get_virtual_actor_definition(ctx, &namespace, actor_type)
+            .await
+        {
+            let real_actor_type = def
+                .spec
+                .identity
+                .as_ref()
+                .map(|id| id.actor_type.as_str())
+                .unwrap_or(actor_type);
             let target_actor_id = self.build_canonical_actor_id(
                 actor_type,
                 real_actor_type,
@@ -358,9 +366,12 @@ impl ActorServiceImpl {
         let namespace = ctx.namespace().to_string();
 
         // Step 1: O(1) — direct registry lookup for live actors.
-        if let Ok(candidate_id) =
-            self.build_canonical_actor_id(instance_name, actor_type, &namespace, &self.local_node_id)
-        {
+        if let Ok(candidate_id) = self.build_canonical_actor_id(
+            instance_name,
+            actor_type,
+            &namespace,
+            &self.local_node_id,
+        ) {
             if let Some(registry) = self.service_locator.actor_registry().await {
                 if registry.lookup_actor(ctx, &candidate_id).await.is_some() {
                     return Some(candidate_id.to_string());
@@ -414,7 +425,10 @@ impl ActorServiceImpl {
 
         // Step 2b: registered virtual type — prime the instance spec on-demand so the factory
         // has a per-instance entry with refreshed init args before the first activation.
-        if let Some(type_meta) = manager.get_virtual_actor_type(ctx, &namespace, actor_type).await {
+        if let Some(type_meta) = manager
+            .get_virtual_actor_type(ctx, &namespace, actor_type)
+            .await
+        {
             manager
                 .prime_instance_from_definition(ctx, candidate_id, &type_meta)
                 .await;
@@ -425,10 +439,25 @@ impl ActorServiceImpl {
         // Handles WASM apps where multiple named roles share one behavior class:
         // "alerts:channel" → instance_name="alerts", actor_type="channel"
         // "channel" is a named definition whose actor_type provides the real behavior.
-        if let Some(def) = manager.get_virtual_actor_definition(ctx, &namespace, actor_type).await {
-            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(actor_type);
-            if let Ok(real_id) = self.build_canonical_actor_id(instance_name, real_actor_type, &namespace, &self.local_node_id) {
-                manager.prime_instance_from_definition(ctx, &real_id, &def).await;
+        if let Some(def) = manager
+            .get_virtual_actor_definition(ctx, &namespace, actor_type)
+            .await
+        {
+            let real_actor_type = def
+                .spec
+                .identity
+                .as_ref()
+                .map(|id| id.actor_type.as_str())
+                .unwrap_or(actor_type);
+            if let Ok(real_id) = self.build_canonical_actor_id(
+                instance_name,
+                real_actor_type,
+                &namespace,
+                &self.local_node_id,
+            ) {
+                manager
+                    .prime_instance_from_definition(ctx, &real_id, &def)
+                    .await;
                 return Some(real_id.to_string());
             }
         }
@@ -437,10 +466,25 @@ impl ActorServiceImpl {
         // Handles the "definition_name:instance_id" pattern where the left side is the
         // definition name (e.g. "weather") and the right side is the specific instance
         // (e.g. "session-1"): "weather:session-1" → "session-1//weather_actor_wasm::ns@node"
-        if let Some(def) = manager.get_virtual_actor_definition(ctx, &namespace, instance_name).await {
-            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(instance_name);
-            if let Ok(real_id) = self.build_canonical_actor_id(actor_type, real_actor_type, &namespace, &self.local_node_id) {
-                manager.prime_instance_from_definition(ctx, &real_id, &def).await;
+        if let Some(def) = manager
+            .get_virtual_actor_definition(ctx, &namespace, instance_name)
+            .await
+        {
+            let real_actor_type = def
+                .spec
+                .identity
+                .as_ref()
+                .map(|id| id.actor_type.as_str())
+                .unwrap_or(instance_name);
+            if let Ok(real_id) = self.build_canonical_actor_id(
+                actor_type,
+                real_actor_type,
+                &namespace,
+                &self.local_node_id,
+            ) {
+                manager
+                    .prime_instance_from_definition(ctx, &real_id, &def)
+                    .await;
                 return Some(real_id.to_string());
             }
         }
@@ -532,30 +576,14 @@ impl ActorServiceImpl {
         };
         Self::set_message_receiver_id(&mut message, &requested_target);
 
-        self.route_message(
-            ctx,
-            &requested_target,
-            message,
-            wait_for_response,
-            timeout,
-        )
-        .await
-        .map(|(message_id, reply)| (requested_target, message_id, reply))
+        self.route_message(ctx, &requested_target, message, wait_for_response, timeout)
+            .await
+            .map(|(message_id, reply)| (requested_target, message_id, reply))
     }
 
-    /// Send a message to an actor (local or remote).
-    ///
-    /// All messages — including ask() replies — route through `ActorRegistry::tell()`/`ask()`,
-    /// which handles local delivery (virtual actor activation, temporary-sender reply routing
-    /// via `PendingAsks` oneshot channels) and gRPC for remote delivery.
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Canonical actor ID in format `name//actor_type::namespace@node_id`
-    /// * `message` - Message to send
-    /// * `routing_ctx` - Tenant and namespace the message is sent under
-    ///
-    /// ## Returns
-    /// Message ID if successful
+    /// Sends a message to a local or remote actor. Every message, ask replies included, goes
+    /// through `ActorRegistry::tell()`/`ask()`: local delivery handles virtual activation and
+    /// `PendingAsks` reply routing, remote delivery uses gRPC. Returns the message id.
     pub async fn send_message(
         &self,
         actor_id: &str,
@@ -586,7 +614,9 @@ impl ActorServiceImpl {
         let routed_actor_id = self
             .canonical_actor_id_for_runtime_target(&ctx, actor_id)
             .await
-            .map_err(|e| ActorSendError::NotFound(format!("Failed to resolve actor target: {}", e)))?;
+            .map_err(|e| {
+                ActorSendError::NotFound(format!("Failed to resolve actor target: {}", e))
+            })?;
         let (msg_id, _) = self
             .route_message(ctx, &routed_actor_id, message, false, None)
             .await
@@ -643,7 +673,8 @@ impl ActorServiceImpl {
         let node_id = target_actor_id.node_id().to_string();
 
         if node_id == self.local_node_id {
-            self.ask_local_actor(&ctx, &target_actor_id, message, timeout).await
+            self.ask_local_actor(&ctx, &target_actor_id, message, timeout)
+                .await
         } else {
             // REMOTE: Use route_message (which handles remote routing via gRPC)
             if tracing::enabled!(tracing::Level::TRACE) {
@@ -715,22 +746,8 @@ impl ActorServiceImpl {
         )
     }
 
-    /// Route message to local or remote actor.
-    ///
-    /// # Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace (required for proper isolation) - FIRST PARAMETER
-    /// * `actor_id` - Target canonical actor ID
-    /// * `message` - Message to send
-    /// * `wait_for_response` - Whether to wait for reply
-    /// * `timeout` - Optional timeout for request-reply
-    ///
-    /// # Returns
-    /// * `Ok(message_id, response)` - Message delivered successfully
-    /// * `Err(Status)` - Delivery failed
-    ///
-    /// ## Note
-    /// Made public for use by ActorService trait implementation.
-    /// Delegates to unified routing module.
+    /// Routes a message to a local or remote actor under `ctx`'s tenant and namespace. Returns the
+    /// message id and, when `wait_for_response`, the reply. Public for the `ActorService` trait impl.
     pub async fn route_message(
         &self,
         ctx: RequestContext,
@@ -820,41 +837,8 @@ impl ActorServiceImpl {
         }
     }
 
-    /// Send message to actor with location transparency
-    ///
-    /// ## Purpose
-    /// Public API for sending messages to local or remote actors.
-    /// Automatically routes to the correct node based on the canonical actor ID.
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Target canonical actor ID
-    /// * `message` - Message to send
-    /// * `wait_for_response` - Whether to wait for reply (ask pattern)
-    /// * `timeout` - Optional timeout for request-reply
-    ///
-    /// ## Returns
-    /// * `Ok((message_id, Some(reply)))` - For ask pattern with reply
-    /// * `Ok((message_id, None))` - For tell pattern (fire-and-forget)
-    /// * `Err(...)` - Delivery failed
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// // Fire-and-forget (tell)
-    /// let (msg_id, _) = actor_service.send(
-    ///     "payment//payment::default@node1",
-    ///     message,
-    ///     false,
-    ///     None
-    /// ).await?;
-    ///
-    /// // Request-reply (ask)
-    /// let (msg_id, Some(reply)) = actor_service.send(
-    ///     "inventory//inventory::default@node2",
-    ///     message,
-    ///     true,
-    ///     Some(Duration::from_secs(5))
-    /// ).await?;
-    /// ```
+    /// Sends to a local or remote actor by canonical id (location transparent). With
+    /// `wait_for_response` it is an ask and returns the reply; otherwise a tell and `None`.
     pub async fn send(
         &self,
         ctx: RequestContext,

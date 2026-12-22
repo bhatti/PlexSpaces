@@ -8,14 +8,9 @@
 use async_trait::async_trait;
 use plexspaces_actor::actor_context::ObjectRegistry;
 use plexspaces_actor::process_groups::ProcessGroupRegistry;
-use plexspaces_service_traits::JournalStorage;
-use plexspaces_actor::{
-    ChannelService, LockManager, RequestContext, RequestContextExt,
-};
+use plexspaces_actor::{ChannelService, LockManager, RequestContext, RequestContextExt};
 use plexspaces_common::channel_service::ChannelServiceError;
 use plexspaces_common::{AppGrant, KeyValueStore};
-use plexspaces_proto::channel::v1::ChannelErrorCode;
-use plexspaces_service_traits::elastic_pool::ElasticPoolService;
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, AllReduceShardGroupResponse, BarrierShardGroupRequest,
     BarrierShardGroupResponse, BroadcastShardGroupRequest, BroadcastShardGroupResponse,
@@ -25,8 +20,11 @@ use plexspaces_proto::actor::v1::{
     SpawnActorsResponse,
 };
 use plexspaces_proto::application::v1::{ApplicationInfo, ApplicationMetrics};
+use plexspaces_proto::channel::v1::ChannelErrorCode;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::wasm::v1::HttpFetchRequest;
+use plexspaces_service_traits::elastic_pool::ElasticPoolService;
+use plexspaces_service_traits::JournalStorage;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -66,7 +64,10 @@ pub struct GuestSendError {
 impl GuestSendError {
     /// An error of `kind` with `message`.
     pub fn new(kind: SendErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self {
+            kind,
+            message: message.into(),
+        }
     }
 }
 
@@ -93,7 +94,6 @@ impl From<&str> for GuestSendError {
 
 /// Trait for sending messages from WASM actors to other actors
 ///
-/// ## Purpose
 /// Enables WASM actors to send messages to other actors (local or remote).
 /// Implemented by the node/actor system to route messages.
 ///
@@ -104,15 +104,6 @@ impl From<&str> for GuestSendError {
 #[async_trait]
 pub trait GuestMessageSender: Send + Sync {
     /// Send a message to an actor
-    ///
-    /// ## Arguments
-    /// * `from` - Sender actor ID
-    /// * `to` - Recipient actor ID in canonical format `name//actor_type::namespace@node_id`
-    /// * `message_type` - Message type (handler name, e.g. "ping", "cleanup_expired")
-    /// * `message` - Message payload bytes
-    ///
-    /// ## Returns
-    /// Success or error
     async fn send_message(
         &self,
         from: &str,
@@ -147,7 +138,14 @@ pub trait GuestMessageSender: Send + Sync {
         idempotency_key: &str,
         conflict_resolution: i32,
     ) -> Result<(), String> {
-        let _ = (from, to, message_type, message, idempotency_key, conflict_resolution);
+        let _ = (
+            from,
+            to,
+            message_type,
+            message,
+            idempotency_key,
+            conflict_resolution,
+        );
         Err(OUTBOX_UNAVAILABLE.to_string())
     }
 
@@ -178,17 +176,7 @@ pub trait GuestMessageSender: Send + Sync {
         Err(TASKS_UNAVAILABLE.to_string())
     }
 
-    /// Send a message and wait for reply (request-reply pattern)
-    ///
-    /// ## Arguments
-    /// * `from` - Sender actor ID
-    /// * `to` - Recipient actor ID
-    /// * `message_type` - Message type for behavior routing
-    /// * `payload` - Request payload bytes
-    /// * `timeout_ms` - Maximum time to wait for reply (0 = default timeout)
-    ///
-    /// ## Returns
-    /// Reply payload bytes or error
+    /// Request-reply; `timeout_ms` 0 means the 5 s default.
     async fn ask(
         &self,
         from: &str,
@@ -198,17 +186,7 @@ pub trait GuestMessageSender: Send + Sync {
         timeout_ms: u64,
     ) -> Result<Vec<u8>, GuestSendError>;
 
-    /// Spawn a new actor from a WASM module
-    ///
-    /// ## Arguments
-    /// * `from` - Spawning actor ID
-    /// * `module_ref` - Module reference / actor_type name
-    /// * `role` - Role discriminator; non-empty only when multiple actors share the same module_ref
-    /// * `args` - Key-value init arguments forwarded to the new actor's Init()
-    /// * `actor_id` - Optional actor ID (if None, system generates a ULID)
-    ///
-    /// ## Returns
-    /// Canonical spawned actor ID or error
+    /// Spawns an actor from a WASM module; `role` comes from the guest's `role` label (empty if unset) and the returned id is canonical.
     async fn spawn_actor(
         &self,
         from: &str,
@@ -218,26 +196,10 @@ pub trait GuestMessageSender: Send + Sync {
         actor_name: Option<String>,
     ) -> Result<String, String>;
 
-    /// Stop an actor gracefully
-    ///
-    /// ## Arguments
-    /// * `from` - Actor requesting stop
-    /// * `actor_id` - Actor to stop
-    /// * `timeout_ms` - Maximum time to wait for graceful shutdown
-    ///
-    /// ## Returns
-    /// Success or error
+    /// Stops an actor gracefully; `timeout_ms` 0 means the 5 s default.
     async fn stop_actor(&self, from: &str, actor_id: &str, timeout_ms: u64) -> Result<(), String>;
 
     /// Link two actors (bidirectional death propagation)
-    ///
-    /// ## Arguments
-    /// * `from` - Actor requesting link
-    /// * `actor_id` - First actor ID
-    /// * `linked_actor_id` - Second actor ID
-    ///
-    /// ## Returns
-    /// Success or error
     async fn link_actor(
         &self,
         from: &str,
@@ -246,14 +208,6 @@ pub trait GuestMessageSender: Send + Sync {
     ) -> Result<(), String>;
 
     /// Unlink two actors
-    ///
-    /// ## Arguments
-    /// * `from` - Actor requesting unlink
-    /// * `actor_id` - First actor ID
-    /// * `linked_actor_id` - Second actor ID
-    ///
-    /// ## Returns
-    /// Success or error
     async fn unlink_actor(
         &self,
         from: &str,
@@ -262,24 +216,9 @@ pub trait GuestMessageSender: Send + Sync {
     ) -> Result<(), String>;
 
     /// Monitor an actor (one-way notification on termination)
-    ///
-    /// ## Arguments
-    /// * `from` - Actor doing the monitoring
-    /// * `actor_id` - Actor to monitor
-    ///
-    /// ## Returns
-    /// Monitor reference (u64) or error
     async fn monitor_actor(&self, from: &str, actor_id: &str) -> Result<u64, String>;
 
     /// Remove monitoring for an actor
-    ///
-    /// ## Arguments
-    /// * `from` - Actor doing the demonitoring
-    /// * `monitor_ref` - Monitor reference returned from monitor_actor; the sender knows which
-    ///   actor it watches
-    ///
-    /// ## Returns
-    /// Success or error; the reference stays valid after an error so the call can be retried
     async fn demonitor_actor(&self, from: &str, monitor_ref: u64) -> Result<(), String>;
 
     /// Drops every monitor reference `from` holds, called when that actor stops or is undeployed.
@@ -888,7 +827,14 @@ impl HostFunctions {
     ) -> Result<(), GuestSendError> {
         if let Some(sender) = &self.message_sender {
             sender
-                .send_message_ex(from, to, message_type, message, idempotency_key, conflict_resolution)
+                .send_message_ex(
+                    from,
+                    to,
+                    message_type,
+                    message,
+                    idempotency_key,
+                    conflict_resolution,
+                )
                 .await
         } else {
             tracing::warn!(
@@ -943,7 +889,9 @@ impl HostFunctions {
     ) -> Result<String, String> {
         match &self.message_sender {
             Some(sender) => {
-                sender.task_submit(from, queue, method, payload, idempotency_key, delay_ms).await
+                sender
+                    .task_submit(from, queue, method, payload, idempotency_key, delay_ms)
+                    .await
             }
             None => Err(TASKS_UNAVAILABLE.to_string()),
         }
@@ -1616,7 +1564,10 @@ impl HostFunctions {
         &self,
         topic_name: &str,
     ) -> Result<plexspaces_actor::actor_context::MessageStream, ChannelServiceError> {
-        let channel_service = self.channel_service.as_ref().ok_or_else(channel_not_configured)?;
+        let channel_service = self
+            .channel_service
+            .as_ref()
+            .ok_or_else(channel_not_configured)?;
         channel_service
             .subscribe_to_topic(self.request_context(), topic_name)
             .await
@@ -1625,7 +1576,10 @@ impl HostFunctions {
 
 /// The error of a channel call on a node without a channel service.
 fn channel_not_configured() -> ChannelServiceError {
-    ChannelServiceError::new(ChannelErrorCode::ChannelErrorNotSupported, "Channel service not configured")
+    ChannelServiceError::new(
+        ChannelErrorCode::ChannelErrorNotSupported,
+        "Channel service not configured",
+    )
 }
 
 impl Default for HostFunctions {
@@ -1658,9 +1612,18 @@ mod tests {
     #[tokio::test]
     async fn task_calls_fail_with_one_text_without_a_sender() {
         let host = HostFunctions::new();
-        assert_eq!(host.task_submit("a", "q", "m", b"", "", 0).await, Err(TASKS_UNAVAILABLE.into()));
-        assert_eq!(host.task_get("a", "id").await, Err(TASKS_UNAVAILABLE.into()));
-        assert_eq!(host.task_cancel("a", "id").await, Err(TASKS_UNAVAILABLE.into()));
+        assert_eq!(
+            host.task_submit("a", "q", "m", b"", "", 0).await,
+            Err(TASKS_UNAVAILABLE.into())
+        );
+        assert_eq!(
+            host.task_get("a", "id").await,
+            Err(TASKS_UNAVAILABLE.into())
+        );
+        assert_eq!(
+            host.task_cancel("a", "id").await,
+            Err(TASKS_UNAVAILABLE.into())
+        );
     }
 
     #[test]
@@ -1711,7 +1674,10 @@ mod tests {
             .send_to_queue("test-queue", "test-type", b"test payload".to_vec())
             .await;
 
-        assert_eq!(result.unwrap_err().message, "Channel service not configured");
+        assert_eq!(
+            result.unwrap_err().message,
+            "Channel service not configured"
+        );
     }
 
     #[tokio::test]
@@ -1742,7 +1708,10 @@ mod tests {
             .publish_to_topic("test-topic", "event-type", b"event data".to_vec())
             .await;
 
-        assert_eq!(result.unwrap_err().message, "Channel service not configured");
+        assert_eq!(
+            result.unwrap_err().message,
+            "Channel service not configured"
+        );
     }
 
     #[tokio::test]
@@ -1769,7 +1738,11 @@ mod tests {
         let service = Arc::new(ChannelServiceImpl::new());
         let host_functions = host_on(&service, TENANT);
         // Paused time auto-advances to the 100 ms deadline instead of really waiting.
-        assert!(host_functions.receive_from_queue("empty-queue", 100).await.unwrap().is_none());
+        assert!(host_functions
+            .receive_from_queue("empty-queue", 100)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1785,8 +1758,15 @@ mod tests {
         .expect("timeout-ms = 0 must not block");
         assert!(polled.unwrap().is_none());
 
-        host_functions.send_to_queue("empty-queue", "t", b"p".to_vec()).await.unwrap();
-        assert!(host_functions.receive_from_queue("empty-queue", 0).await.unwrap().is_some());
+        host_functions
+            .send_to_queue("empty-queue", "t", b"p".to_vec())
+            .await
+            .unwrap();
+        assert!(host_functions
+            .receive_from_queue("empty-queue", 0)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -1795,7 +1775,10 @@ mod tests {
 
         let result = host_functions.receive_from_queue("test-queue", 1000).await;
 
-        assert_eq!(result.unwrap_err().message, "Channel service not configured");
+        assert_eq!(
+            result.unwrap_err().message,
+            "Channel service not configured"
+        );
     }
 
     #[tokio::test]
@@ -1820,15 +1803,32 @@ mod tests {
             .await
             .unwrap();
 
-        actor_a.send_to_queue("jobs", "job", b"for-a".to_vec()).await.unwrap();
-        actor_a.publish_to_topic("events", "event", b"for-a".to_vec()).await.unwrap();
+        actor_a
+            .send_to_queue("jobs", "job", b"for-a".to_vec())
+            .await
+            .unwrap();
+        actor_a
+            .publish_to_topic("events", "event", b"for-a".to_vec())
+            .await
+            .unwrap();
 
         // Tenant B addresses the same names but a different scope: nothing is visible to it.
-        assert!(actor_b.receive_from_queue("jobs", 0).await.unwrap().is_none());
+        assert!(actor_b
+            .receive_from_queue("jobs", 0)
+            .await
+            .unwrap()
+            .is_none());
         assert!(futures::poll!(events_b.next()).is_pending());
         // Tenant A's message sits under tenant A's scope only.
-        let (message_type, payload) = actor_a.receive_from_queue("jobs", 0).await.unwrap().unwrap();
-        assert_eq!((message_type.as_str(), payload.as_slice()), ("job", &b"for-a"[..]));
+        let (message_type, payload) = actor_a
+            .receive_from_queue("jobs", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (message_type.as_str(), payload.as_slice()),
+            ("job", &b"for-a"[..])
+        );
     }
 
     #[tokio::test]
@@ -1838,7 +1838,11 @@ mod tests {
 
         let errors = [
             error_of(tenantless.send_to_queue("jobs", "job", b"x".to_vec()).await),
-            error_of(tenantless.publish_to_topic("events", "event", b"x".to_vec()).await),
+            error_of(
+                tenantless
+                    .publish_to_topic("events", "event", b"x".to_vec())
+                    .await,
+            ),
             error_of(tenantless.receive_from_queue("jobs", 0).await),
             error_of(tenantless.subscribe_to_topic("events").await),
         ];
@@ -1867,7 +1871,11 @@ mod tests {
         let host_functions = host_on(&service, TENANT);
         service.shutdown().await;
         // `ChannelError::ChannelClosed`: shutdown does not silently reopen channels.
-        let error = error_of(host_functions.send_to_queue("jobs", "job", b"x".to_vec()).await);
+        let error = error_of(
+            host_functions
+                .send_to_queue("jobs", "job", b"x".to_vec())
+                .await,
+        );
         assert_eq!(error, "Channel closed: channel service is shut down");
         assert_eq!(service.channel_count(), 0);
     }
@@ -1914,7 +1922,17 @@ mod tests {
                 .unwrap(),
         );
         HostFunctions::with_all_services(
-            None, None, None, None, None, None, Some(storage), None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(storage),
+            None,
+            None,
+            None,
+            None,
         )
         .with_tenant(TENANT.to_string(), NAMESPACE.to_string())
         .with_reminder_wake(wake)
@@ -1925,14 +1943,20 @@ mod tests {
         let wake = Arc::new(tokio::sync::Notify::new());
         let host_functions = alarm_host(Some(wake.clone())).await;
 
-        host_functions.alarm_set("actor-1", 4_102_444_800_123).await.unwrap();
+        host_functions
+            .alarm_set("actor-1", 4_102_444_800_123)
+            .await
+            .unwrap();
 
         // A wake raised before anyone waits is kept as a permit, so one poll sees it.
         assert!(
             futures::FutureExt::now_or_never(wake.notified()).is_some(),
             "alarm_set must wake the reminder service"
         );
-        assert_eq!(host_functions.alarm_get("actor-1").await.unwrap(), 4_102_444_800_123);
+        assert_eq!(
+            host_functions.alarm_get("actor-1").await.unwrap(),
+            4_102_444_800_123
+        );
         host_functions.alarm_delete("actor-1").await.unwrap();
         assert_eq!(host_functions.alarm_get("actor-1").await.unwrap(), 0);
     }
@@ -1944,7 +1968,10 @@ mod tests {
         let year_10000_ms = (plexspaces_journaling::MAX_FIRE_TIME_SECONDS as u64 + 1) * 1000;
 
         for timestamp_ms in [year_10000_ms, u64::MAX] {
-            let error = host_functions.alarm_set("actor-1", timestamp_ms).await.unwrap_err();
+            let error = host_functions
+                .alarm_set("actor-1", timestamp_ms)
+                .await
+                .unwrap_err();
             assert!(error.contains("alarm_set rejected"), "{error}");
         }
         assert_eq!(host_functions.alarm_get("actor-1").await.unwrap(), 0);
@@ -1962,7 +1989,9 @@ mod tests {
         let host_functions = HostFunctions::new();
 
         assert_eq!(
-            host_functions.reserve_timer(MAX_TIMER_DELAY_MS + 1).unwrap_err(),
+            host_functions
+                .reserve_timer(MAX_TIMER_DELAY_MS + 1)
+                .unwrap_err(),
             TimerError::DelayTooLong {
                 requested_ms: MAX_TIMER_DELAY_MS + 1,
                 max_ms: MAX_TIMER_DELAY_MS
@@ -1980,7 +2009,10 @@ mod tests {
         );
 
         drop(held);
-        assert!(host_functions.reserve_timer(0).is_ok(), "dropping the permits frees the slots");
+        assert!(
+            host_functions.reserve_timer(0).is_ok(),
+            "dropping the permits frees the slots"
+        );
     }
 
     #[test]
@@ -1993,9 +2025,14 @@ mod tests {
 
         assert_eq!(
             a.reserve_timer(0).unwrap_err(),
-            TimerError::TooManyPending { limit: MAX_PENDING_TIMERS_PER_ACTOR }
+            TimerError::TooManyPending {
+                limit: MAX_PENDING_TIMERS_PER_ACTOR
+            }
         );
-        assert!(b.reserve_timer(0).is_ok(), "another actor's timers are not affected");
+        assert!(
+            b.reserve_timer(0).is_ok(),
+            "another actor's timers are not affected"
+        );
     }
 
     #[test]
@@ -2037,7 +2074,10 @@ mod tests {
             .http_fetch("declared", "GET", "/", HttpFetchRequest::default())
             .await
             .unwrap_err();
-        assert_eq!(error, HttpFetchError::LinkNotDeclared("declared".to_string()));
+        assert_eq!(
+            error,
+            HttpFetchError::LinkNotDeclared("declared".to_string())
+        );
     }
 
     /// A client whose link `restricted` is open to tenant `acme` only.
@@ -2049,10 +2089,8 @@ mod tests {
             &self,
             _link_name: &str,
             request: plexspaces_actor::OutboundHttpRequest,
-        ) -> Result<
-            plexspaces_actor::OutboundHttpResponse,
-            plexspaces_actor::OutboundHttpClientError,
-        > {
+        ) -> Result<plexspaces_actor::OutboundHttpResponse, plexspaces_actor::OutboundHttpClientError>
+        {
             Ok(plexspaces_actor::OutboundHttpResponse {
                 request_id: request.request_id,
                 status: 200,
@@ -2092,7 +2130,10 @@ mod tests {
             .http_fetch("restricted", "GET", "/", HttpFetchRequest::default())
             .await
             .unwrap_err();
-        assert_eq!(error, HttpFetchError::TenantNotAllowed("restricted".to_string()));
+        assert_eq!(
+            error,
+            HttpFetchError::TenantNotAllowed("restricted".to_string())
+        );
         assert!(globex
             .http_fetch("open", "GET", "/", HttpFetchRequest::default())
             .await

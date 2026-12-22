@@ -58,7 +58,9 @@ mod tests {
 
     /// Starts the fixture actor `class` under `config`.
     async fn start_with(class: &str, config: WasmConfig) -> Arc<WasmInstance> {
-        let runtime = WasmRuntime::with_config(config.clone()).await.expect("runtime");
+        let runtime = WasmRuntime::with_config(config.clone())
+            .await
+            .expect("runtime");
         let module = timeout(
             HANG_GUARD,
             runtime.load_module("fuel-fixture", "1.0.0", dispatch_test_wasm_bytes()),
@@ -106,7 +108,11 @@ mod tests {
                 .await
                 .expect("echo timed out")
                 .unwrap_or_else(|e| panic!("echo {n} failed: {e}"));
-            assert!(reply.len() >= 256 * 1024, "echo {n} returned {} bytes", reply.len());
+            assert!(
+                reply.len() >= 256 * 1024,
+                "echo {n} returned {} bytes",
+                reply.len()
+            );
         }
     }
 
@@ -135,13 +141,19 @@ mod tests {
     #[tokio::test]
     async fn a_message_within_the_wall_clock_limit_is_answered() {
         let mut config = limited_config();
-        config.limits.max_execution_time = Some(prost_types::Duration { seconds: 60, nanos: 0 });
+        config.limits.max_execution_time = Some(prost_types::Duration {
+            seconds: 60,
+            nanos: 0,
+        });
         let instance = start_with("EchoActor", config).await;
         let payload = serde_json::json!({"op": "echo", "message": "hello"}).to_string();
-        let reply = timeout(HANG_GUARD, instance.handle_message("sender", "call", payload.into_bytes()))
-            .await
-            .expect("echo timed out")
-            .expect("a message within the limit succeeds");
+        let reply = timeout(
+            HANG_GUARD,
+            instance.handle_message("sender", "call", payload.into_bytes()),
+        )
+        .await
+        .expect("echo timed out")
+        .expect("a message within the limit succeeds");
         assert!(String::from_utf8_lossy(&reply).contains("hello"));
     }
 }

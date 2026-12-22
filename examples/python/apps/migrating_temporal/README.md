@@ -38,3 +38,7 @@ cd examples/python/apps/migrating_temporal
 ## References
 
 - [Temporal docs](https://docs.temporal.io)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md) · [Durability and workflows](../../../../docs/durability.md)

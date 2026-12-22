@@ -16,13 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Default Release Configuration Generator
+//! Default `ReleaseSpec` (see `proto/plexspaces/v1/node/release.proto`) and shutdown-limit rules.
 //!
-//! ## Purpose
-//! Generates default ReleaseSpec configuration based on proto/plexspaces/v1/node/release.proto.
-//! Provides sensible defaults for development and production deployments.
-//!
-//! ## Usage
 //! ```rust
 //! use plexspaces_common::release_config::create_default_release_config;
 //!
@@ -68,14 +63,17 @@ pub fn bounded_shutdown_limit(limit: std::time::Duration) -> std::time::Duration
 /// # Errors
 /// A message when a field is negative (the proto rule is one sign across both).
 pub fn shutdown_limit(limit: &prost_types::Duration) -> Result<std::time::Duration, String> {
-    let (Ok(seconds), Ok(nanos)) = (u64::try_from(limit.seconds), u32::try_from(limit.nanos)) else {
+    let (Ok(seconds), Ok(nanos)) = (u64::try_from(limit.seconds), u32::try_from(limit.nanos))
+    else {
         return Err(format!(
             "shutdown limit of {} s {} ns is negative or invalid",
             limit.seconds, limit.nanos
         ));
     };
     // `nanos` above a second carry into the seconds: at most 2 s on top of an `i64`, no overflow.
-    Ok(bounded_shutdown_limit(std::time::Duration::new(seconds, nanos)))
+    Ok(bounded_shutdown_limit(std::time::Duration::new(
+        seconds, nanos,
+    )))
 }
 
 /// The limit a proto `Duration` states: `None` when it is unset, zero, negative or has nanos of
@@ -121,7 +119,10 @@ pub fn normalize_shutdown_config(config: &ShutdownConfig) -> Result<ShutdownConf
     let limits = [
         ("global_timeout_seconds", normalized.global_timeout_seconds),
         ("grace_period_seconds", normalized.grace_period_seconds),
-        ("grpc_drain_timeout_seconds", normalized.grpc_drain_timeout_seconds),
+        (
+            "grpc_drain_timeout_seconds",
+            normalized.grpc_drain_timeout_seconds,
+        ),
     ];
     for (key, value) in limits {
         if value > MAX_SHUTDOWN_TIMEOUT_SECONDS {
@@ -142,26 +143,8 @@ pub fn normalize_shutdown_config(config: &ShutdownConfig) -> Result<ShutdownConf
     Ok(normalized)
 }
 
-/// Create default release configuration
-///
-/// ## Purpose
-/// Generates a ReleaseSpec with sensible defaults for development and production.
-/// Includes default security configuration with auto-generated mTLS certificates.
-///
-/// ## Arguments
-/// * `release_name` - Release name (e.g., "plexspaces-cluster")
-/// * `release_version` - Release version (e.g., "1.0.0")
-/// * `node_id` - Node ID (e.g., "node-1")
-/// * `listen_addr` - gRPC listen address (e.g., "0.0.0.0:8000")
-///
-/// ## Returns
-/// ReleaseSpec with default configuration
-///
-/// ## Defaults
-/// - JWT: Enabled (ES256); the private key comes from PLEXSPACES_JWT_PRIVATE_KEY(_FILE)
-/// - mTLS: Enabled with auto-generation for development
-/// - gRPC: Standard configuration
-/// - Health: Default heartbeat intervals
+/// A development-ready `ReleaseSpec`: JWT on (ES256 key from `PLEXSPACES_JWT_PRIVATE_KEY(_FILE)`),
+/// mTLS on with auto-generated certificates, default gRPC and heartbeat settings.
 ///
 /// Paths, database and providers are left unset for `config_manager::initialize()`, which
 /// resolves them from the environment.
@@ -303,7 +286,10 @@ mod tests {
         assert_eq!(node.heartbeat_interval_ms, 10000);
         assert!(!node.clustering_enabled);
         assert_eq!(node.grpc_connection_pool_size, 2);
-        assert_eq!(node.grpc_address, crate::dialable_node_address("0.0.0.0:8000"));
+        assert_eq!(
+            node.grpc_address,
+            crate::dialable_node_address("0.0.0.0:8000")
+        );
 
         let runtime = config.runtime.unwrap();
         let grpc = runtime.grpc.unwrap();
@@ -313,7 +299,10 @@ mod tests {
         assert!(grpc.compression.is_none(), "compression is opt-in");
         let health = runtime.health.unwrap();
         assert_eq!(
-            (health.heartbeat_interval_seconds, health.heartbeat_timeout_seconds),
+            (
+                health.heartbeat_interval_seconds,
+                health.heartbeat_timeout_seconds
+            ),
             (5, 30)
         );
         assert!(!runtime.save_wasm_apps);
@@ -342,7 +331,10 @@ mod tests {
         assert_eq!(positive_duration(None), None);
         assert_eq!(positive_duration(secs(0, 0).as_ref()), None);
         assert_eq!(positive_duration(secs(-3, 0).as_ref()), None);
-        assert_eq!(positive_duration(secs(7, 0).as_ref()), Some(std::time::Duration::from_secs(7)));
+        assert_eq!(
+            positive_duration(secs(7, 0).as_ref()),
+            Some(std::time::Duration::from_secs(7))
+        );
         assert_eq!(
             positive_duration(secs(0, 500_000_000).as_ref()),
             Some(std::time::Duration::from_millis(500))
@@ -357,7 +349,10 @@ mod tests {
     fn a_stated_shutdown_limit_is_exact_zero_stays_zero_and_a_huge_one_is_clamped() {
         let max = std::time::Duration::from_secs(MAX_SHUTDOWN_TIMEOUT_SECONDS);
         let limit = |seconds, nanos| shutdown_limit(&prost_types::Duration { seconds, nanos });
-        assert_eq!(limit(7, 500_000_000), Ok(std::time::Duration::new(7, 500_000_000)));
+        assert_eq!(
+            limit(7, 500_000_000),
+            Ok(std::time::Duration::new(7, 500_000_000))
+        );
         assert_eq!(limit(0, 0), Ok(std::time::Duration::ZERO));
         assert_eq!(limit(MAX_SHUTDOWN_TIMEOUT_SECONDS as i64, 0), Ok(max));
         assert_eq!(limit(1 << 61, 0), Ok(max));
@@ -370,8 +365,13 @@ mod tests {
     fn a_limit_is_bounded_so_it_can_be_added_to_an_instant() {
         let max = std::time::Duration::from_secs(MAX_SHUTDOWN_TIMEOUT_SECONDS);
         assert_eq!(bounded_shutdown_limit(std::time::Duration::MAX), max);
-        assert_eq!(bounded_shutdown_limit(std::time::Duration::from_secs(5)), std::time::Duration::from_secs(5));
-        assert!(std::time::Instant::now().checked_add(bounded_shutdown_limit(std::time::Duration::MAX)).is_some());
+        assert_eq!(
+            bounded_shutdown_limit(std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(5)
+        );
+        assert!(std::time::Instant::now()
+            .checked_add(bounded_shutdown_limit(std::time::Duration::MAX))
+            .is_some());
     }
 
     #[test]
@@ -379,7 +379,10 @@ mod tests {
         let limit = |seconds, nanos| shutdown_limit(&prost_types::Duration { seconds, nanos });
         for (seconds, nanos) in [(-1, 0), (i64::MIN, 0), (-1, 5), (0, -1), (1, -5)] {
             let message = limit(seconds, nanos).unwrap_err();
-            assert!(message.contains("negative or invalid"), "{seconds} {nanos}: {message}");
+            assert!(
+                message.contains("negative or invalid"),
+                "{seconds} {nanos}: {message}"
+            );
         }
     }
 
@@ -393,7 +396,10 @@ mod tests {
 
     #[test]
     fn zero_shutdown_limits_become_the_defaults() {
-        assert_eq!(normalize_shutdown_config(&shutdown(0, 0, 0)).unwrap(), shutdown(30, 25, 10));
+        assert_eq!(
+            normalize_shutdown_config(&shutdown(0, 0, 0)).unwrap(),
+            shutdown(30, 25, 10)
+        );
         assert_eq!(
             normalize_shutdown_config(&ShutdownConfig::default()).unwrap(),
             normalize_shutdown_config(&shutdown(30, 25, 10)).unwrap()
@@ -402,9 +408,15 @@ mod tests {
 
     #[test]
     fn explicit_shutdown_limits_are_kept() {
-        assert_eq!(normalize_shutdown_config(&shutdown(60, 40, 5)).unwrap(), shutdown(60, 40, 5));
+        assert_eq!(
+            normalize_shutdown_config(&shutdown(60, 40, 5)).unwrap(),
+            shutdown(60, 40, 5)
+        );
         // Equal to the global bound is allowed.
-        assert_eq!(normalize_shutdown_config(&shutdown(20, 20, 20)).unwrap(), shutdown(20, 20, 20));
+        assert_eq!(
+            normalize_shutdown_config(&shutdown(20, 20, 20)).unwrap(),
+            shutdown(20, 20, 20)
+        );
         // Drain plus grace above global only warns elsewhere.
         assert!(normalize_shutdown_config(&shutdown(30, 25, 25)).is_ok());
     }
@@ -412,13 +424,22 @@ mod tests {
     #[test]
     fn invalid_shutdown_limits_name_the_key() {
         let grace = normalize_shutdown_config(&shutdown(20, 21, 5)).unwrap_err();
-        assert!(grace.contains("grace_period_seconds") && grace.contains("global_timeout_seconds"), "{grace}");
+        assert!(
+            grace.contains("grace_period_seconds") && grace.contains("global_timeout_seconds"),
+            "{grace}"
+        );
         let drain = normalize_shutdown_config(&shutdown(20, 5, 21)).unwrap_err();
         assert!(drain.contains("grpc_drain_timeout_seconds"), "{drain}");
         let too_big = normalize_shutdown_config(&shutdown(3601, 5, 5)).unwrap_err();
-        assert!(too_big.contains("global_timeout_seconds") && too_big.contains("3600"), "{too_big}");
+        assert!(
+            too_big.contains("global_timeout_seconds") && too_big.contains("3600"),
+            "{too_big}"
+        );
         // Lowering only the global bound collides with the default grace.
         let alone = normalize_shutdown_config(&shutdown(20, 0, 0)).unwrap_err();
-        assert!(alone.contains("grace_period_seconds") && alone.contains("(25)"), "{alone}");
+        assert!(
+            alone.contains("grace_period_seconds") && alone.contains("(25)"),
+            "{alone}"
+        );
     }
 }

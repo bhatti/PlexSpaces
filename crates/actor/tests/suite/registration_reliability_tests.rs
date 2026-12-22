@@ -27,9 +27,7 @@
 
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
-use plexspaces_actor::{
-    ActorContext, ActorError, BehaviorError, Message,
-};
+use plexspaces_actor::{ActorContext, ActorError, BehaviorError, Message};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 use ulid::Ulid;
@@ -115,15 +113,23 @@ async fn test_registration_after_init_succeeds() {
     // This prevents memory leaks when init() fails
     let actor_impl = FailingInitActor::new(false);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     // Start should succeed (init() succeeds)
@@ -148,21 +154,32 @@ async fn test_no_registration_when_init_fails() {
     // This prevents memory leaks
     let actor_impl = FailingInitActor::new(true);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     // Start should fail (init() fails)
     let result = actor.start().await;
     let error = result.expect_err("Actor start should fail when init() fails");
-    assert!(matches!(&error, ActorError::InvalidState(m) if m == "init failed"), "{error:?}");
+    assert!(
+        matches!(&error, ActorError::InvalidState(m) if m == "init failed"),
+        "{error:?}"
+    );
 
     // Actor should be in Failed state
     let state = actor.state().await;
@@ -180,15 +197,23 @@ async fn test_unregister_on_stop() {
     // Test that unregistration happens when actor is stopped
     let actor_impl = FailingInitActor::new(false);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -212,15 +237,23 @@ async fn test_unregister_on_natural_termination() {
     // Test that unregistration happens when actor terminates naturally
     let actor_impl = NaturalTerminationActor::new(1);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -235,15 +268,23 @@ async fn test_idempotent_unregistration() {
     // Test that unregistration is idempotent (safe to call multiple times)
     let actor_impl = FailingInitActor::new(false);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -269,15 +310,23 @@ async fn test_no_memory_leak_on_init_failure() {
     // Actor should not be registered, so no cleanup needed
     let actor_impl = FailingInitActor::new(true);
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     // Start should fail

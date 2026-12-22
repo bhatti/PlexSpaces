@@ -109,13 +109,25 @@ pub trait TaskWorkerClient: Send + Sync {
 pub trait BackgroundTaskService: Send + Sync {
     /// Enqueue `spec` for the caller's scope and return the task id. With an `idempotency_key`
     /// that was already submitted to the same queue, returns the existing task id.
-    async fn submit(&self, ctx: &RequestContext, spec: TaskSpec) -> Result<String, TaskServiceError>;
+    async fn submit(
+        &self,
+        ctx: &RequestContext,
+        spec: TaskSpec,
+    ) -> Result<String, TaskServiceError>;
 
     /// The task's record. A task of another scope is `NotFound`.
-    async fn get(&self, ctx: &RequestContext, task_id: &str) -> Result<TaskRecord, TaskServiceError>;
+    async fn get(
+        &self,
+        ctx: &RequestContext,
+        task_id: &str,
+    ) -> Result<TaskRecord, TaskServiceError>;
 
     /// Cancel a PENDING task: it is never started. Returns the resulting status.
-    async fn cancel(&self, ctx: &RequestContext, task_id: &str) -> Result<TaskStatus, TaskServiceError>;
+    async fn cancel(
+        &self,
+        ctx: &RequestContext,
+        task_id: &str,
+    ) -> Result<TaskStatus, TaskServiceError>;
 
     /// The caller's tasks in task-id order, optionally of one status. Returns the page and whether
     /// more follow it.

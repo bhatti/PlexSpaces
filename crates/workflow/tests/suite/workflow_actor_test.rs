@@ -66,7 +66,10 @@ async fn start_and_finish(
     definition_id: &str,
 ) -> String {
     let reply = send(actor, start_request(definition_id)).await;
-    let id = reply["started"]["executionId"].as_str().expect("a started reply").to_string();
+    let id = reply["started"]["executionId"]
+        .as_str()
+        .expect("a started reply")
+        .to_string();
     let finished = wait_until(HANG_GUARD, || async { runner.live_runs() == 0 }).await;
     assert!(finished, "the run did not end");
     id
@@ -211,29 +214,50 @@ async fn test_workflow_actor_cancellation() -> Result<(), Box<dyn std::error::Er
 
     // A finished execution cannot be cancelled: its final status is never written again
     let refused = send(&actor, json!({"cancel": {"executionId": finished}})).await;
-    assert_eq!(refused["failure"]["code"], "WORKFLOW_ERROR_CONCURRENT_UPDATE", "{refused}");
+    assert_eq!(
+        refused["failure"]["code"], "WORKFLOW_ERROR_CONCURRENT_UPDATE",
+        "{refused}"
+    );
     let kept = storage.get_execution(&ctx, &finished).await?;
-    assert_eq!(kept.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        kept.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 
     // A live run is stopped and cancelled: the cancel waits for the task, so no step can be
     // written after it returns
     let started = send(&actor, start_request("long-workflow")).await;
-    let live = started["started"]["executionId"].as_str().unwrap().to_string();
+    let live = started["started"]["executionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(runner.live_runs(), 1);
     let cancelled = send(&actor, json!({"cancel": {"executionId": live}})).await;
     assert_eq!(cancelled, json!({"cancelled": {}}));
     assert_eq!(runner.live_runs(), 0);
     let stored = storage.get_execution(&ctx, &live).await?;
-    assert_eq!(stored.execution_status(), ExecutionStatus::ExecutionStatusCancelled);
+    assert_eq!(
+        stored.execution_status(),
+        ExecutionStatus::ExecutionStatusCancelled
+    );
 
     // So is an execution that no run exists for (it was created elsewhere)
     let waiting = storage
-        .create_execution(&ctx, "long-workflow", "1.0", json!({}), std::collections::HashMap::new())
+        .create_execution(
+            &ctx,
+            "long-workflow",
+            "1.0",
+            json!({}),
+            std::collections::HashMap::new(),
+        )
         .await?;
     let cancelled = send(&actor, json!({"cancel": {"executionId": waiting}})).await;
     assert_eq!(cancelled, json!({"cancelled": {}}));
     let stored = storage.get_execution(&ctx, &waiting).await?;
-    assert_eq!(stored.execution_status(), ExecutionStatus::ExecutionStatusCancelled);
+    assert_eq!(
+        stored.execution_status(),
+        ExecutionStatus::ExecutionStatusCancelled
+    );
 
     Ok(())
 }
@@ -318,7 +342,10 @@ async fn test_workflow_actor_with_signal() -> Result<(), Box<dyn std::error::Err
     runner.wait_until_idle().await;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 
     Ok(())
 }
@@ -332,8 +359,14 @@ async fn test_workflow_actor_failure_retry() -> Result<(), Box<dyn std::error::E
     let retry_config = RetryPolicy {
         max_attempts: 3,
         backoff_multiplier: 2.0,
-        initial_delay: Some(prost_types::Duration { seconds: 0, nanos: 10_000_000 }),
-        max_delay: Some(prost_types::Duration { seconds: 0, nanos: 100_000_000 }),
+        initial_delay: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 10_000_000,
+        }),
+        max_delay: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 100_000_000,
+        }),
         retryable_errors: vec![],
         ..Default::default()
     };
@@ -361,7 +394,10 @@ async fn test_workflow_actor_failure_retry() -> Result<(), Box<dyn std::error::E
     let id = run_in_virtual_time(start_and_finish(&actor, &runner, "flaky-workflow")).await;
 
     let execution = storage.get_execution(&ctx, &id).await?;
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     let history = full_history(&*storage, &ctx, &id).await?;
     assert_eq!(history.len(), 3); // 3 attempts (2 failures + 1 success)
 

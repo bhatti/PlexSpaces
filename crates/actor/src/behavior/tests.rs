@@ -116,7 +116,10 @@ fn a_query_reply_gets_a_response_id_unless_it_has_one() {
     let fresh = build_workflow_reply(&request, Message::default(), &ReplyKind::Query("status"));
     assert!(fresh.id.starts_with("res-"));
     let keep = |id: &str| {
-        let reply = Message { id: id.to_string(), ..Default::default() };
+        let reply = Message {
+            id: id.to_string(),
+            ..Default::default()
+        };
         build_workflow_reply(&request, reply, &ReplyKind::Query("status")).id
     };
     assert_eq!(keep("res-1"), "res-1");

@@ -46,11 +46,12 @@ cargo build --release
 ## Run
 
 ```bash
-# Default seed URLs
-./target/release/web_crawl
+# Build, run and check the crawler in one process (no node needed)
+./test.sh
 
-# Custom seed URLs
-./target/release/web_crawl https://docs.rs https://crates.io
+# Run it directly (shared workspace target dir, see .cargo/config.toml)
+cargo run --release                                   # default seed URLs
+cargo run --release -- https://docs.rs https://crates.io   # custom seed URLs
 ```
 
 ## Expected Output
@@ -114,7 +115,7 @@ plexspaces-actor = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.0
 - [Getting Started](../../../../docs/getting-started.md)
 - [Detailed Design — ElasticPool](../../../../docs/detailed-design.md#elastic-pool)
 - [Detailed Design — TupleSpace](../../../../docs/detailed-design.md#tuplespace)
-- [Detailed Design — ShardGroup](../../../../docs/detailed-design.md#shard-group)
+- [Detailed Design — ShardGroup](../../../../docs/detailed-design.md#shard-groups-and-collective-operations)
 - [SDK Guide](../../../../sdks/rust/plexspaces-sdk/README.md)
 - [Ray web-crawl example](https://docs.ray.io/en/latest/ray-core/examples/web_crawler.html)
 - [Ray map-reduce example](https://docs.ray.io/en/latest/ray-core/examples/map_reduce.html)

@@ -49,27 +49,27 @@ async fn test_genserver_handle_request() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -119,27 +119,27 @@ async fn test_genevent_handle_event() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -189,27 +189,27 @@ async fn test_genfsm_handle_transition() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -258,27 +258,27 @@ async fn test_fallback_to_handle_message() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -339,27 +339,27 @@ async fn test_channel_send_to_queue() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000,        // max_fuel
-        Some(channel_service), // channel_service
-        None,                  // message_sender
-        None,                  // tuplespace_provider
-        None,                  // keyvalue_store
-        None,                  // process_group_registry
-        None,                  // lock_manager
-        None,                  // object_registry
-        None,                  // journal_storage
-        None,                  // blob_service
-        None,                  // elastic_pool_service
-        None,                  // outbound_http_client
-        false,                 // durability_enabled
-        None,                  // global_reinstantiation_semaphore
-        None,                  // shared_timer_pool
-        "test-tenant".to_string(),         // tenant_id
-        String::new(),         // default_namespace
-        String::new(),         // node_id,
-        String::new(),         // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        Some(channel_service),     // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -403,27 +403,27 @@ async fn test_channel_publish_to_topic() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000,        // max_fuel
-        Some(channel_service), // channel_service
-        None,                  // message_sender
-        None,                  // tuplespace_provider
-        None,                  // keyvalue_store
-        None,                  // process_group_registry
-        None,                  // lock_manager
-        None,                  // object_registry
-        None,                  // journal_storage
-        None,                  // blob_service
-        None,                  // elastic_pool_service
-        None,                  // outbound_http_client
-        false,                 // durability_enabled
-        None,                  // global_reinstantiation_semaphore
-        None,                  // shared_timer_pool
-        "test-tenant".to_string(),         // tenant_id
-        String::new(),         // default_namespace
-        String::new(),         // node_id,
-        String::new(),         // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        Some(channel_service),     // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -469,27 +469,27 @@ async fn test_channel_service_optional() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -497,7 +497,6 @@ async fn test_channel_service_optional() {
     // Should still work
     assert_eq!(instance.actor_id(), "test-optional//wasm-actor::test@local");
 }
-
 
 /// An instance without a deploy-time tenant is refused when it is created, not at its first
 /// journal, channel or keyvalue call.
@@ -519,7 +518,17 @@ async fn test_instantiation_without_a_tenant_is_refused() {
         plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000,
-        None, None, None, None, None, None, None, None, None, None, None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
         false,
         None,
         None,
@@ -536,6 +545,9 @@ async fn test_instantiation_without_a_tenant_is_refused() {
         Err(plexspaces_wasm_runtime::WasmError::InstantiationError(message)) => {
             assert!(message.contains("tenant"), "{message}")
         }
-        other => panic!("expected an instantiation error, got {:?}", other.map(|_| ())),
+        other => panic!(
+            "expected an instantiation error, got {:?}",
+            other.map(|_| ())
+        ),
     }
 }

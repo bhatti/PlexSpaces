@@ -20,11 +20,9 @@
 //! `plexspaces_common::channel_service::ChannelService` on top of the `Channel` trait, so any provider
 //! (InMemory, SQL, Redis, …) can back actor and WASM messaging.
 //!
-//! ## Purpose
 //! Bridges the high-level `ChannelService` trait (used by ActorContext, WASM host, etc.)
 //! with the low-level `Channel` trait (pluggable transports defined in this crate).
 //!
-//! ## Architecture Context
 //! ```text
 //! ActorContext / WASM HostFunctions   (each call carries the caller's RequestContext)
 //!         │
@@ -83,19 +81,17 @@
 //! (the scope's channels, at most its quota; the whole registry only when it is full and the
 //! scope has nothing idle) and never a backend round trip.
 
-use crate::{
-    capabilities, Channel, ChannelError, ChannelResult, ChannelScope, InMemoryChannel,
-};
+use crate::{capabilities, Channel, ChannelError, ChannelResult, ChannelScope, InMemoryChannel};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use plexspaces_common::channel_service::{ChannelService, ChannelServiceError};
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::channel::v1::{
     channel_config, ChannelConfig, ChannelErrorCode, ChannelProvider, DeliveryGuarantee,
     InMemoryConfig,
 };
 use plexspaces_proto::common::v1::Message;
-use plexspaces_common::channel_service::{ChannelService, ChannelServiceError};
 use prost::Message as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,7 +130,10 @@ enum Provider {
 
 /// Factory that builds the backend [`Channel`] named `name` in `scope`.
 pub type ChannelFactory = Box<
-    dyn Fn(&ChannelScope, &str) -> futures::future::BoxFuture<'static, Result<Arc<dyn Channel>, ChannelError>>
+    dyn Fn(
+            &ChannelScope,
+            &str,
+        ) -> futures::future::BoxFuture<'static, Result<Arc<dyn Channel>, ChannelError>>
         + Send
         + Sync,
 >;
@@ -171,7 +170,9 @@ impl Entry {
         // here without having been counted.
         let _ = self
             .queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
     }
 
     /// `entry` is the registry's own `Arc`: a count of one means no caller, subscription
@@ -419,8 +420,16 @@ impl ChannelServiceImpl {
     /// The factory's error, [`ChannelError::ChannelFull`] when the scope or the registry is
     /// full of busy channels, [`ChannelError::ChannelClosed`] after shutdown, or
     /// [`ChannelError::InvalidConfiguration`] for an empty tenant id.
-    pub async fn channel_in_scope(&self, scope: &ChannelScope, name: &str) -> ChannelResult<Arc<dyn Channel>> {
-        Ok(self.entry(scope.tenant_id(), scope.namespace(), name).await?.channel.clone())
+    pub async fn channel_in_scope(
+        &self,
+        scope: &ChannelScope,
+        name: &str,
+    ) -> ChannelResult<Arc<dyn Channel>> {
+        Ok(self
+            .entry(scope.tenant_id(), scope.namespace(), name)
+            .await?
+            .channel
+            .clone())
     }
 
     async fn entry(&self, tenant: &str, namespace: &str, name: &str) -> ChannelResult<Arc<Entry>> {
@@ -530,7 +539,10 @@ impl ChannelServiceImpl {
         if size > self.max_message_bytes {
             return Err(ChannelServiceError::new(
                 ChannelErrorCode::ChannelErrorPayloadTooLarge,
-                format!("message of {size} bytes exceeds the limit of {} bytes", self.max_message_bytes),
+                format!(
+                    "message of {size} bytes exceeds the limit of {} bytes",
+                    self.max_message_bytes
+                ),
             ));
         }
         Ok(())
@@ -551,17 +563,31 @@ impl ChannelServiceImpl {
 
 #[async_trait]
 impl ChannelService for ChannelServiceImpl {
-    async fn send_to_queue(&self, ctx: &RequestContext, queue_name: &str, message: Message) -> Result<String, ChannelServiceError> {
+    async fn send_to_queue(
+        &self,
+        ctx: &RequestContext,
+        queue_name: &str,
+        message: Message,
+    ) -> Result<String, ChannelServiceError> {
         self.check_size(&message)?;
-        let entry = self.entry(ctx.tenant_id(), ctx.namespace(), queue_name).await?;
+        let entry = self
+            .entry(ctx.tenant_id(), ctx.namespace(), queue_name)
+            .await?;
         let id = entry.channel.send(message).await?;
         entry.enqueued();
         Ok(id)
     }
 
-    async fn publish_to_topic(&self, ctx: &RequestContext, topic_name: &str, message: Message) -> Result<String, ChannelServiceError> {
+    async fn publish_to_topic(
+        &self,
+        ctx: &RequestContext,
+        topic_name: &str,
+        message: Message,
+    ) -> Result<String, ChannelServiceError> {
         self.check_size(&message)?;
-        let entry = self.entry(ctx.tenant_id(), ctx.namespace(), topic_name).await?;
+        let entry = self
+            .entry(ctx.tenant_id(), ctx.namespace(), topic_name)
+            .await?;
         // The subscriber count is returned as the "message id"; callers that need an id use
         // `message.id`.
         Ok(entry.channel.publish(message).await?.to_string())
@@ -572,7 +598,9 @@ impl ChannelService for ChannelServiceImpl {
         ctx: &RequestContext,
         topic_name: &str,
     ) -> Result<BoxStream<'static, Message>, ChannelServiceError> {
-        let entry = self.entry(ctx.tenant_id(), ctx.namespace(), topic_name).await?;
+        let entry = self
+            .entry(ctx.tenant_id(), ctx.namespace(), topic_name)
+            .await?;
         let stream = entry.channel.subscribe(None).await?;
         // The stream keeps its entry referenced, so a subscribed channel is never idle.
         Ok(stream
@@ -589,7 +617,9 @@ impl ChannelService for ChannelServiceImpl {
         queue_name: &str,
         timeout: Option<Duration>,
     ) -> Result<Option<Message>, ChannelServiceError> {
-        let entry = self.entry(ctx.tenant_id(), ctx.namespace(), queue_name).await?;
+        let entry = self
+            .entry(ctx.tenant_id(), ctx.namespace(), queue_name)
+            .await?;
         let received = match timeout {
             // A zero timeout is a poll: never wait for a sender.
             Some(limit) if limit.is_zero() => entry.channel.try_receive(1).await?,
@@ -653,8 +683,14 @@ mod tests {
         }
     }
 
-    async fn receive(svc: &ChannelServiceImpl, ctx: &RequestContext, queue: &str) -> Option<Message> {
-        svc.receive_from_queue(ctx, queue, Some(Duration::from_secs(60))).await.unwrap()
+    async fn receive(
+        svc: &ChannelServiceImpl,
+        ctx: &RequestContext,
+        queue: &str,
+    ) -> Option<Message> {
+        svc.receive_from_queue(ctx, queue, Some(Duration::from_secs(60)))
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -690,7 +726,9 @@ mod tests {
     async fn fifo_order_is_preserved() {
         let (svc, c) = (ChannelServiceImpl::new(), ctx("tenant", "ns"));
         for i in 0u8..5 {
-            svc.send_to_queue(&c, "ordered", make_msg(&[i])).await.unwrap();
+            svc.send_to_queue(&c, "ordered", make_msg(&[i]))
+                .await
+                .unwrap();
         }
         for i in 0u8..5 {
             assert_eq!(receive(&svc, &c, "ordered").await.unwrap().payload[0], i);
@@ -702,7 +740,10 @@ mod tests {
         use futures::StreamExt;
         let (svc, c) = (ChannelServiceImpl::new(), ctx("tenant", "ns"));
         let mut stream = svc.subscribe_to_topic(&c, "events").await.unwrap();
-        let count = svc.publish_to_topic(&c, "events", make_msg(b"event")).await.unwrap();
+        let count = svc
+            .publish_to_topic(&c, "events", make_msg(b"event"))
+            .await
+            .unwrap();
         assert_eq!(count, "1");
         assert_eq!(stream.next().await.unwrap().payload, b"event");
     }
@@ -711,8 +752,12 @@ mod tests {
     async fn tenants_with_the_same_queue_name_do_not_share_messages() {
         let svc = ChannelServiceImpl::new();
         let (a, b) = (ctx("tenant-a", "ns"), ctx("tenant-b", "ns"));
-        svc.send_to_queue(&b, "q", make_msg(b"for-b")).await.unwrap();
-        svc.send_to_queue(&a, "q", make_msg(b"for-a")).await.unwrap();
+        svc.send_to_queue(&b, "q", make_msg(b"for-b"))
+            .await
+            .unwrap();
+        svc.send_to_queue(&a, "q", make_msg(b"for-a"))
+            .await
+            .unwrap();
         // A shared queue would hand tenant A the older message of tenant B.
         assert_eq!(receive(&svc, &a, "q").await.unwrap().payload, b"for-a");
         assert_eq!(receive(&svc, &b, "q").await.unwrap().payload, b"for-b");
@@ -723,8 +768,12 @@ mod tests {
     async fn namespaces_of_one_tenant_do_not_share_messages() {
         let svc = ChannelServiceImpl::new();
         let (one, two) = (ctx("tenant", "ns-1"), ctx("tenant", "ns-2"));
-        svc.send_to_queue(&two, "q", make_msg(b"for-2")).await.unwrap();
-        svc.send_to_queue(&one, "q", make_msg(b"for-1")).await.unwrap();
+        svc.send_to_queue(&two, "q", make_msg(b"for-2"))
+            .await
+            .unwrap();
+        svc.send_to_queue(&one, "q", make_msg(b"for-1"))
+            .await
+            .unwrap();
         assert_eq!(receive(&svc, &one, "q").await.unwrap().payload, b"for-1");
         assert_eq!(receive(&svc, &two, "q").await.unwrap().payload, b"for-2");
     }
@@ -736,8 +785,15 @@ mod tests {
         let (a, b) = (ctx("tenant-a", "ns"), ctx("tenant-b", "ns"));
         let mut stream_a = svc.subscribe_to_topic(&a, "events").await.unwrap();
         // Tenant B has no subscriber, and tenant A's subscriber must not see B's event.
-        assert_eq!(svc.publish_to_topic(&b, "events", make_msg(b"from-b")).await.unwrap(), "0");
-        svc.publish_to_topic(&a, "events", make_msg(b"from-a")).await.unwrap();
+        assert_eq!(
+            svc.publish_to_topic(&b, "events", make_msg(b"from-b"))
+                .await
+                .unwrap(),
+            "0"
+        );
+        svc.publish_to_topic(&a, "events", make_msg(b"from-a"))
+            .await
+            .unwrap();
         assert_eq!(stream_a.next().await.unwrap().payload, b"from-a");
     }
 
@@ -746,7 +802,10 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = seen.clone();
         let svc = ChannelServiceImpl::new_with_provider(Box::new(move |scope, name| {
-            recorded.lock().unwrap().push((scope.clone(), name.to_string()));
+            recorded
+                .lock()
+                .unwrap()
+                .push((scope.clone(), name.to_string()));
             let (scope, name) = (scope.clone(), name.to_string());
             Box::pin(async move {
                 let config = ChannelConfig {
@@ -760,7 +819,9 @@ mod tests {
         let c = ctx("t-1", "ns-1");
         svc.send_to_queue(&c, "q", make_msg(b"1")).await.unwrap();
         svc.send_to_queue(&c, "q", make_msg(b"2")).await.unwrap();
-        svc.send_to_queue(&ctx("t-2", "ns-1"), "q", make_msg(b"3")).await.unwrap();
+        svc.send_to_queue(&ctx("t-2", "ns-1"), "q", make_msg(b"3"))
+            .await
+            .unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             [
@@ -775,23 +836,35 @@ mod tests {
         let svc = ChannelServiceImpl::new_with_provider(Box::new(|_, _| {
             Box::pin(async { Err(ChannelError::BackendError("down".to_string())) })
         }));
-        let err = svc.send_to_queue(&ctx("t", "ns"), "q", make_msg(b"x")).await.unwrap_err();
+        let err = svc
+            .send_to_queue(&ctx("t", "ns"), "q", make_msg(b"x"))
+            .await
+            .unwrap_err();
         // Backend detail is logged, not returned to the caller.
-        assert_eq!(err, ChannelServiceError::new(ChannelErrorCode::ChannelErrorInternal, "Internal error"));
+        assert_eq!(
+            err,
+            ChannelServiceError::new(ChannelErrorCode::ChannelErrorInternal, "Internal error")
+        );
         assert_eq!(svc.channel_count(), 0);
     }
 
     #[tokio::test]
     async fn default_channels_are_bounded() {
         let svc = ChannelServiceImpl::new();
-        let channel = svc.channel_in_scope(&ChannelScope::new("t", "ns"), "q").await.unwrap();
+        let channel = svc
+            .channel_in_scope(&ChannelScope::new("t", "ns"), "q")
+            .await
+            .unwrap();
         assert_eq!(channel.get_config().capacity, DEFAULT_CHANNEL_CAPACITY);
     }
 
     #[tokio::test]
     async fn zero_capacity_is_raised_to_one() {
         let svc = ChannelServiceImpl::new().with_channel_limits(0, DEFAULT_SEND_TIMEOUT);
-        let channel = svc.channel_in_scope(&ChannelScope::new("t", "ns"), "q").await.unwrap();
+        let channel = svc
+            .channel_in_scope(&ChannelScope::new("t", "ns"), "q")
+            .await
+            .unwrap();
         assert_eq!(channel.get_config().capacity, 1);
     }
 
@@ -804,7 +877,10 @@ mod tests {
 
         let blocked = svc.send_to_queue(&c, "q", make_msg(b"3"));
         tokio::pin!(blocked);
-        assert!(futures::poll!(&mut blocked).is_pending(), "send must wait at capacity");
+        assert!(
+            futures::poll!(&mut blocked).is_pending(),
+            "send must wait at capacity"
+        );
 
         // Receiving frees capacity: the waiting sender completes, in order.
         assert_eq!(receive(&svc, &c, "q").await.unwrap().payload, b"1");
@@ -818,7 +894,10 @@ mod tests {
         let svc = ChannelServiceImpl::new().with_channel_limits(1, Duration::from_secs(5));
         let c = ctx("t", "ns");
         svc.send_to_queue(&c, "q", make_msg(b"1")).await.unwrap();
-        let err = svc.send_to_queue(&c, "q", make_msg(b"2")).await.unwrap_err();
+        let err = svc
+            .send_to_queue(&c, "q", make_msg(b"2"))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ChannelErrorCode::ChannelErrorTimeout, "{err}");
         // The rejected message was not queued and the queue still works.
         assert_eq!(receive(&svc, &c, "q").await.unwrap().payload, b"1");
@@ -844,18 +923,28 @@ mod tests {
         let mut slow = svc.subscribe_to_topic(&c, "events").await.unwrap();
         // Far more than any per-subscriber buffer, while the subscriber reads nothing.
         for i in 0..4096u32 {
-            svc.publish_to_topic(&c, "events", make_msg(&i.to_le_bytes())).await.unwrap();
+            svc.publish_to_topic(&c, "events", make_msg(&i.to_le_bytes()))
+                .await
+                .unwrap();
         }
-        assert!(slow.next().await.is_none(), "lagging subscriber must be disconnected");
+        assert!(
+            slow.next().await.is_none(),
+            "lagging subscriber must be disconnected"
+        );
         // Publishers were never blocked and a fresh subscription works.
         let mut fresh = svc.subscribe_to_topic(&c, "events").await.unwrap();
-        svc.publish_to_topic(&c, "events", make_msg(b"new")).await.unwrap();
+        svc.publish_to_topic(&c, "events", make_msg(b"new"))
+            .await
+            .unwrap();
         assert_eq!(fresh.next().await.unwrap().payload, b"new");
     }
 
     #[tokio::test]
     async fn full_registry_evicts_an_idle_channel() {
-        let (svc, c) = (ChannelServiceImpl::new().with_max_channels(1), ctx("t", "ns"));
+        let (svc, c) = (
+            ChannelServiceImpl::new().with_max_channels(1),
+            ctx("t", "ns"),
+        );
         svc.send_to_queue(&c, "q1", make_msg(b"x")).await.unwrap();
         receive(&svc, &c, "q1").await.unwrap();
         svc.send_to_queue(&c, "q2", make_msg(b"y")).await.unwrap();
@@ -865,20 +954,38 @@ mod tests {
 
     #[tokio::test]
     async fn full_registry_never_drops_pending_messages() {
-        let (svc, c) = (ChannelServiceImpl::new().with_max_channels(1), ctx("t", "ns"));
-        svc.send_to_queue(&c, "q1", make_msg(b"keep")).await.unwrap();
-        let err = svc.send_to_queue(&c, "q2", make_msg(b"y")).await.unwrap_err();
+        let (svc, c) = (
+            ChannelServiceImpl::new().with_max_channels(1),
+            ctx("t", "ns"),
+        );
+        svc.send_to_queue(&c, "q1", make_msg(b"keep"))
+            .await
+            .unwrap();
+        let err = svc
+            .send_to_queue(&c, "q2", make_msg(b"y"))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("busy channels"), "{err}");
         assert_eq!(receive(&svc, &c, "q1").await.unwrap().payload, b"keep");
     }
 
     #[tokio::test]
     async fn full_registry_never_evicts_a_subscribed_topic() {
-        let (svc, c) = (ChannelServiceImpl::new().with_max_channels(1), ctx("t", "ns"));
+        let (svc, c) = (
+            ChannelServiceImpl::new().with_max_channels(1),
+            ctx("t", "ns"),
+        );
         let stream = svc.subscribe_to_topic(&c, "events").await.unwrap();
-        let err = svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap_err();
+        let err = svc
+            .send_to_queue(&c, "q", make_msg(b"x"))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ChannelErrorCode::ChannelErrorFull, "{err}");
-        assert!(err.message.starts_with("Channel full: channel registry holds 1 busy"), "{err}");
+        assert!(
+            err.message
+                .starts_with("Channel full: channel registry holds 1 busy"),
+            "{err}"
+        );
         drop(stream);
         svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap();
         assert_eq!(svc.channel_count(), 1);
@@ -888,7 +995,10 @@ mod tests {
     async fn shutdown_closes_every_channel_and_empties_the_registry() {
         let svc = ChannelServiceImpl::new();
         let c = ctx("t", "ns");
-        let open = svc.channel_in_scope(&ChannelScope::new("t", "ns"), "q").await.unwrap();
+        let open = svc
+            .channel_in_scope(&ChannelScope::new("t", "ns"), "q")
+            .await
+            .unwrap();
         svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap();
         svc.shutdown().await;
         assert!(open.is_closed());
@@ -899,13 +1009,32 @@ mod tests {
     async fn calls_after_shutdown_fail_with_a_closed_error_and_open_no_channel() {
         let (svc, c) = (ChannelServiceImpl::new(), ctx("t", "ns"));
         svc.shutdown().await;
-        let is_closed = |err: &ChannelServiceError| err.code == ChannelErrorCode::ChannelErrorClosed;
-        assert!(is_closed(&svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap_err()));
-        assert!(is_closed(&svc.publish_to_topic(&c, "q", make_msg(b"x")).await.unwrap_err()));
-        assert!(is_closed(&svc.subscribe_to_topic(&c, "q").await.map(|_| ()).unwrap_err()));
-        assert!(is_closed(&svc.receive_from_queue(&c, "q", Some(Duration::ZERO)).await.unwrap_err()));
+        let is_closed =
+            |err: &ChannelServiceError| err.code == ChannelErrorCode::ChannelErrorClosed;
+        assert!(is_closed(
+            &svc.send_to_queue(&c, "q", make_msg(b"x"))
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_closed(
+            &svc.publish_to_topic(&c, "q", make_msg(b"x"))
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_closed(
+            &svc.subscribe_to_topic(&c, "q")
+                .await
+                .map(|_| ())
+                .unwrap_err()
+        ));
+        assert!(is_closed(
+            &svc.receive_from_queue(&c, "q", Some(Duration::ZERO))
+                .await
+                .unwrap_err()
+        ));
         assert!(matches!(
-            svc.channel_in_scope(&ChannelScope::new("t", "ns"), "q").await,
+            svc.channel_in_scope(&ChannelScope::new("t", "ns"), "q")
+                .await,
             Err(ChannelError::ChannelClosed(_))
         ));
         assert_eq!(svc.channel_count(), 0);
@@ -931,7 +1060,8 @@ mod tests {
             .await
             .expect("shutdown must wake a blocked receiver")
             .unwrap();
-        let err = outcome.expect_err("a receive interrupted by shutdown is an error, not a message");
+        let err =
+            outcome.expect_err("a receive interrupted by shutdown is an error, not a message");
         assert_eq!(err.code, ChannelErrorCode::ChannelErrorClosed, "{err}");
     }
 
@@ -939,20 +1069,32 @@ mod tests {
     async fn zero_timeout_polls_an_empty_queue_without_waiting() {
         let (svc, c) = (ChannelServiceImpl::new(), ctx("t", "ns"));
         // With paused time a blocking receive would let this outer timeout fire first.
-        let polled = tokio::time::timeout(Duration::from_secs(3600), svc.receive_from_queue(&c, "empty", Some(Duration::ZERO)))
-            .await
-            .expect("a zero timeout must not block")
-            .unwrap();
+        let polled = tokio::time::timeout(
+            Duration::from_secs(3600),
+            svc.receive_from_queue(&c, "empty", Some(Duration::ZERO)),
+        )
+        .await
+        .expect("a zero timeout must not block")
+        .unwrap();
         assert!(polled.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn zero_timeout_returns_a_queued_message() {
         let (svc, c) = (ChannelServiceImpl::new(), ctx("t", "ns"));
-        svc.send_to_queue(&c, "q", make_msg(b"ready")).await.unwrap();
-        let got = svc.receive_from_queue(&c, "q", Some(Duration::ZERO)).await.unwrap();
+        svc.send_to_queue(&c, "q", make_msg(b"ready"))
+            .await
+            .unwrap();
+        let got = svc
+            .receive_from_queue(&c, "q", Some(Duration::ZERO))
+            .await
+            .unwrap();
         assert_eq!(got.unwrap().payload, b"ready");
-        assert!(svc.receive_from_queue(&c, "q", Some(Duration::ZERO)).await.unwrap().is_none());
+        assert!(svc
+            .receive_from_queue(&c, "q", Some(Duration::ZERO))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -966,7 +1108,10 @@ mod tests {
                 svc.send_to_queue(&c, "q", make_msg(b"late")).await.unwrap();
             })
         };
-        let got = svc.receive_from_queue(&c, "q", Some(Duration::from_secs(5))).await.unwrap();
+        let got = svc
+            .receive_from_queue(&c, "q", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
         assert_eq!(got.unwrap().payload, b"late");
         sender.await.unwrap();
     }
@@ -982,12 +1127,17 @@ mod tests {
         // Busy channels: each holds a message, so none is evictable.
         svc.send_to_queue(&a, "q1", make_msg(b"1")).await.unwrap();
         svc.send_to_queue(&a, "q2", make_msg(b"2")).await.unwrap();
-        let err = svc.send_to_queue(&a, "q3", make_msg(b"3")).await.unwrap_err();
+        let err = svc
+            .send_to_queue(&a, "q3", make_msg(b"3"))
+            .await
+            .unwrap_err();
         assert!(is_full(&err), "{err}");
         assert!(err.to_string().contains("tenant-a/ns"), "{err}");
         // Tenant B, and tenant A's other namespace, are unaffected.
         svc.send_to_queue(&b, "q1", make_msg(b"b")).await.unwrap();
-        svc.send_to_queue(&ctx("tenant-a", "other"), "q1", make_msg(b"o")).await.unwrap();
+        svc.send_to_queue(&ctx("tenant-a", "other"), "q1", make_msg(b"o"))
+            .await
+            .unwrap();
         // Existing channels of the exhausted scope keep working.
         assert_eq!(receive(&svc, &a, "q1").await.unwrap().payload, b"1");
         // A drained channel is idle, so the scope can recycle it for a new name.
@@ -1000,10 +1150,15 @@ mod tests {
         let created = Arc::new(Mutex::new(Vec::new()));
         let log = created.clone();
         let svc = ChannelServiceImpl::new_with_provider(Box::new(move |scope, name| {
-            log.lock().unwrap().push((scope.tenant_id().to_string(), name.to_string()));
+            log.lock()
+                .unwrap()
+                .push((scope.tenant_id().to_string(), name.to_string()));
             let (scope, name) = (scope.clone(), name.to_string());
             Box::pin(async move {
-                let config = ChannelConfig { name, ..Default::default() };
+                let config = ChannelConfig {
+                    name,
+                    ..Default::default()
+                };
                 Ok(Arc::new(InMemoryChannel::new(&scope, config).await?) as Arc<dyn Channel>)
             })
         }))
@@ -1017,9 +1172,18 @@ mod tests {
         // Tenant A is at its quota of one: the new channel replaces A's own idle one, and the
         // registry (two channels) never needs to touch B.
         svc.send_to_queue(&a, "q2", make_msg(b"y")).await.unwrap();
-        svc.send_to_queue(&b, "q", make_msg(b"again")).await.unwrap();
+        svc.send_to_queue(&b, "q", make_msg(b"again"))
+            .await
+            .unwrap();
         let created = created.lock().unwrap();
-        assert_eq!(created.iter().filter(|(tenant, _)| tenant == "tenant-b").count(), 1, "{created:?}");
+        assert_eq!(
+            created
+                .iter()
+                .filter(|(tenant, _)| tenant == "tenant-b")
+                .count(),
+            1,
+            "{created:?}"
+        );
     }
 
     #[tokio::test]
@@ -1027,10 +1191,15 @@ mod tests {
         let created = Arc::new(Mutex::new(Vec::new()));
         let log = created.clone();
         let svc = ChannelServiceImpl::new_with_provider(Box::new(move |scope, name| {
-            log.lock().unwrap().push((scope.tenant_id().to_string(), name.to_string()));
+            log.lock()
+                .unwrap()
+                .push((scope.tenant_id().to_string(), name.to_string()));
             let (scope, name) = (scope.clone(), name.to_string());
             Box::pin(async move {
-                let config = ChannelConfig { name, ..Default::default() };
+                let config = ChannelConfig {
+                    name,
+                    ..Default::default()
+                };
                 Ok(Arc::new(InMemoryChannel::new(&scope, config).await?) as Arc<dyn Channel>)
             })
         }))
@@ -1041,9 +1210,18 @@ mod tests {
             receive(&svc, c, "q").await.unwrap();
         }
         svc.send_to_queue(&a, "q2", make_msg(b"y")).await.unwrap();
-        svc.send_to_queue(&b, "q", make_msg(b"again")).await.unwrap();
+        svc.send_to_queue(&b, "q", make_msg(b"again"))
+            .await
+            .unwrap();
         let created = created.lock().unwrap();
-        assert_eq!(created.iter().filter(|(tenant, _)| tenant == "tenant-b").count(), 1, "{created:?}");
+        assert_eq!(
+            created
+                .iter()
+                .filter(|(tenant, _)| tenant == "tenant-b")
+                .count(),
+            1,
+            "{created:?}"
+        );
     }
 
     #[tokio::test]
@@ -1054,27 +1232,49 @@ mod tests {
             *counter.lock().unwrap() += 1;
             let (scope, name) = (scope.clone(), name.to_string());
             Box::pin(async move {
-                let config = ChannelConfig { name, ..Default::default() };
+                let config = ChannelConfig {
+                    name,
+                    ..Default::default()
+                };
                 Ok(Arc::new(InMemoryChannel::new(&scope, config).await?) as Arc<dyn Channel>)
             })
         }))
         .with_scope_quota(1);
         let c = ctx("t", "ns");
         svc.send_to_queue(&c, "q1", make_msg(b"x")).await.unwrap();
-        let err = svc.send_to_queue(&c, "q2", make_msg(b"x")).await.unwrap_err();
+        let err = svc
+            .send_to_queue(&c, "q2", make_msg(b"x"))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ChannelErrorCode::ChannelErrorFull, "{err}");
         assert!(err.message.contains("scope t/ns holds 1 busy"), "{err}");
-        assert_eq!(*calls.lock().unwrap(), 1, "admission is checked before the backend is touched");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "admission is checked before the backend is touched"
+        );
     }
 
     #[tokio::test]
     async fn oversized_messages_are_rejected_with_a_typed_error() {
-        let (svc, c) = (ChannelServiceImpl::new().with_max_message_bytes(64), ctx("t", "ns"));
+        let (svc, c) = (
+            ChannelServiceImpl::new().with_max_message_bytes(64),
+            ctx("t", "ns"),
+        );
         let too_big = |err: ChannelServiceError| {
-            err.code == ChannelErrorCode::ChannelErrorPayloadTooLarge && err.message.contains("64 bytes")
+            err.code == ChannelErrorCode::ChannelErrorPayloadTooLarge
+                && err.message.contains("64 bytes")
         };
-        assert!(too_big(svc.send_to_queue(&c, "q", make_msg(&[0; 128])).await.unwrap_err()));
-        assert!(too_big(svc.publish_to_topic(&c, "q", make_msg(&[0; 128])).await.unwrap_err()));
+        assert!(too_big(
+            svc.send_to_queue(&c, "q", make_msg(&[0; 128]))
+                .await
+                .unwrap_err()
+        ));
+        assert!(too_big(
+            svc.publish_to_topic(&c, "q", make_msg(&[0; 128]))
+                .await
+                .unwrap_err()
+        ));
         // Rejection happens before a channel is opened, and a small message still passes.
         assert_eq!(svc.channel_count(), 0);
         svc.send_to_queue(&c, "q", make_msg(&[0; 8])).await.unwrap();
@@ -1084,10 +1284,24 @@ mod tests {
     async fn requests_without_a_tenant_are_rejected() {
         let svc = ChannelServiceImpl::new();
         let c = ctx("", "ns");
-        let err = svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap_err();
-        assert_eq!(err.code, ChannelErrorCode::ChannelErrorInvalidConfiguration, "{err}");
-        let err = svc.receive_from_queue(&c, "q", Some(Duration::ZERO)).await.unwrap_err();
-        assert_eq!(err.code, ChannelErrorCode::ChannelErrorInvalidConfiguration, "{err}");
+        let err = svc
+            .send_to_queue(&c, "q", make_msg(b"x"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ChannelErrorCode::ChannelErrorInvalidConfiguration,
+            "{err}"
+        );
+        let err = svc
+            .receive_from_queue(&c, "q", Some(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ChannelErrorCode::ChannelErrorInvalidConfiguration,
+            "{err}"
+        );
         assert!(matches!(
             svc.channel_in_scope(&ChannelScope::new("", "ns"), "q").await,
             Err(ChannelError::InvalidConfiguration(m))
@@ -1101,9 +1315,14 @@ mod tests {
     async fn tenants_do_not_share_messages_of_a_shared_sqlite_database() {
         use plexspaces_proto::channel::v1::{channel_config, SqliteConfig};
         let dir = tempfile::tempdir().unwrap();
-        let database_path = dir.path().join("channels.db").to_string_lossy().into_owned();
+        let database_path = dir
+            .path()
+            .join("channels.db")
+            .to_string_lossy()
+            .into_owned();
         let svc = ChannelServiceImpl::new_with_provider(Box::new(move |scope, name| {
-            let (scope, name, database_path) = (scope.clone(), name.to_string(), database_path.clone());
+            let (scope, name, database_path) =
+                (scope.clone(), name.to_string(), database_path.clone());
             Box::pin(async move {
                 let config = ChannelConfig {
                     name,
@@ -1114,12 +1333,19 @@ mod tests {
                     })),
                     ..Default::default()
                 };
-                Ok(Arc::new(crate::SqlChannel::open_sqlite(&scope, config).await?) as Arc<dyn Channel>)
+                Ok(
+                    Arc::new(crate::SqlChannel::open_sqlite(&scope, config).await?)
+                        as Arc<dyn Channel>,
+                )
             })
         }));
         let (a, b) = (ctx("tenant-a", "ns"), ctx("tenant-b", "ns"));
-        svc.send_to_queue(&b, "q", make_msg(b"for-b")).await.unwrap();
-        svc.send_to_queue(&a, "q", make_msg(b"for-a")).await.unwrap();
+        svc.send_to_queue(&b, "q", make_msg(b"for-b"))
+            .await
+            .unwrap();
+        svc.send_to_queue(&a, "q", make_msg(b"for-a"))
+            .await
+            .unwrap();
         assert_eq!(receive(&svc, &a, "q").await.unwrap().payload, b"for-a");
         assert_eq!(receive(&svc, &b, "q").await.unwrap().payload, b"for-b");
     }

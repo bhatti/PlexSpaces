@@ -62,7 +62,12 @@ impl Tables {
 
     /// All four table names.
     pub(super) fn all(&self) -> [&str; 4] {
-        [&self.entries, &self.checkpoints, &self.events, &self.reminders]
+        [
+            &self.entries,
+            &self.checkpoints,
+            &self.events,
+            &self.reminders,
+        ]
     }
 
     /// Create any missing table (each with the scope GSI); the reminders table also gets the
@@ -129,7 +134,10 @@ fn scope_index() -> JournalResult<GlobalSecondaryIndex> {
 async fn table_exists(client: &Client, name: &str) -> JournalResult<bool> {
     match client.describe_table().table_name(name).send().await {
         Ok(_) => Ok(true),
-        Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_not_found_exception()) => {
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|s| s.is_resource_not_found_exception()) =>
+        {
             Ok(false)
         }
         Err(e) => Err(sdk_err("describe_table")(e)),
@@ -163,7 +171,9 @@ async fn ensure_table(client: &Client, name: &str, with_due_index: bool) -> Jour
     match create.send().await {
         Ok(_) => {}
         // Another node created it first; fall through and wait for it.
-        Err(e) if e.as_service_error().is_some_and(|s| s.is_resource_in_use_exception()) => {}
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|s| s.is_resource_in_use_exception()) => {}
         Err(e) => return Err(sdk_err("create_table")(e)),
     }
     wait_until_active(client, name).await

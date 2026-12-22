@@ -48,10 +48,14 @@ mod ctx_run_tests {
                 "buy" => {
                     let runs = Arc::clone(&self.observed.effect_runs);
                     let quote = ctx
-                        .run("quote", SideEffectType::SideEffectTypeExternalCall, || async move {
-                            runs.fetch_add(1, Ordering::SeqCst);
-                            Ok::<_, std::io::Error>(b"5".to_vec())
-                        })
+                        .run(
+                            "quote",
+                            SideEffectType::SideEffectTypeExternalCall,
+                            || async move {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, std::io::Error>(b"5".to_vec())
+                            },
+                        )
                         .await
                         .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
                     self.total += String::from_utf8(quote).unwrap().parse::<u64>().unwrap();
@@ -118,9 +122,12 @@ mod ctx_run_tests {
     /// and a context whose self reference is set.
     async fn actor(observed: Observed) -> ActorInstance {
         let id = actor_id();
-        let locator = plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await;
+        let locator =
+            plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
+                .await;
         let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = locator;
-        let self_ref = plexspaces_service_traits::SpawnedActorRef::new(id.clone()).expect("self ref");
+        let self_ref =
+            plexspaces_service_traits::SpawnedActorRef::new(id.clone()).expect("self ref");
         let context = Arc::new(
             ActorContext::new(
                 id.node_id().to_string(),
@@ -131,9 +138,16 @@ mod ctx_run_tests {
             )
             .with_self_ref(self_ref),
         );
-        let mailbox = Mailbox::new(mailbox_config_default(), id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let mailbox = Mailbox::new(
+            mailbox_config_default(),
+            id.to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         ActorInstance::new(
             id,
             Box::new(BuyerActor { total: 0, observed }),
@@ -148,7 +162,11 @@ mod ctx_run_tests {
     ) -> mpsc::UnboundedReceiver<()> {
         let (tx, rx) = mpsc::unbounded_channel();
         actor
-            .attach_facet(Box::new(DurabilityFacet::new(Arc::clone(storage), serde_json::json!({}), 50)))
+            .attach_facet(Box::new(DurabilityFacet::new(
+                Arc::clone(storage),
+                serde_json::json!({}),
+                50,
+            )))
             .await
             .unwrap();
         actor.attach_facet(Box::new(DoneSignal(tx))).await.unwrap();
@@ -190,7 +208,11 @@ mod ctx_run_tests {
         let mut second = actor(observed.clone()).await;
         let _done = start_with_durability(&mut second, &storage).await;
 
-        assert_eq!(observed.total.load(Ordering::SeqCst), 15, "state rebuilt by replay");
+        assert_eq!(
+            observed.total.load(Ordering::SeqCst),
+            15,
+            "state rebuilt by replay"
+        );
         assert_eq!(
             observed.effect_runs.load(Ordering::SeqCst),
             3,
@@ -217,6 +239,10 @@ mod ctx_run_tests {
         let mut second = actor(observed.clone()).await;
         let _done = start_with_durability(&mut second, &storage).await;
 
-        assert_eq!(observed.total.load(Ordering::SeqCst), 10, "recovery skipped the failed message");
+        assert_eq!(
+            observed.total.load(Ordering::SeqCst),
+            10,
+            "recovery skipped the failed message"
+        );
     }
 }

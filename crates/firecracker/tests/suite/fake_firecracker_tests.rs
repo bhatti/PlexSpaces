@@ -11,9 +11,9 @@
 
 use async_trait::async_trait;
 use plexspaces_firecracker::{
-    network::validate_tap_name, tap_name_for, FirecrackerApiClient, FirecrackerError, FirecrackerVm,
-    HealthStatus, NetworkInterfaceConfig, RuntimeDir, TapDevices, VmConfig, VmHealthMonitor,
-    VmRegistry, VmState, VmTimeouts,
+    network::validate_tap_name, tap_name_for, FirecrackerApiClient, FirecrackerError,
+    FirecrackerVm, HealthStatus, NetworkInterfaceConfig, RuntimeDir, TapDevices, VmConfig,
+    VmHealthMonitor, VmRegistry, VmState, VmTimeouts,
 };
 use serde_json::{json, Value};
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -126,7 +126,11 @@ impl Harness {
         let read = timeout(HANG_GUARD, connection.read(&mut byte))
             .await
             .expect("the fake firecracker process exits");
-        assert_eq!(read.unwrap(), 0, "the process is still holding its connection");
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "the process is still holding its connection"
+        );
     }
 
     /// `(method, path, body)` of every request the fake has answered, in order.
@@ -137,7 +141,8 @@ impl Harness {
         log.lines()
             .map(|line| {
                 let entry: Value = serde_json::from_str(line).unwrap();
-                let body = serde_json::from_str(entry["body"].as_str().unwrap()).unwrap_or(Value::Null);
+                let body =
+                    serde_json::from_str(entry["body"].as_str().unwrap()).unwrap_or(Value::Null);
                 (
                     entry["method"].as_str().unwrap().to_string(),
                     entry["path"].as_str().unwrap().to_string(),
@@ -219,7 +224,9 @@ async fn a_full_lifecycle_sends_the_requests_in_order_and_cleans_up() {
     let start = requests.iter().position(|r| r.1 == "/actions").unwrap();
     assert_eq!(requests[start].2["action_type"], "InstanceStart");
     assert!(
-        requests[start + 1..].iter().any(|r| r.0 == "GET" && r.1 == "/"),
+        requests[start + 1..]
+            .iter()
+            .any(|r| r.0 == "GET" && r.1 == "/"),
         "boot polls the instance state"
     );
     let patches: Vec<&str> = requests
@@ -261,7 +268,11 @@ async fn files_live_in_a_private_runtime_directory_never_in_tmp() {
         0o700
     );
     assert_eq!(
-        std::fs::metadata(&paths.pid_file).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&paths.pid_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
     assert_eq!(
@@ -279,9 +290,15 @@ async fn a_guest_power_off_ends_the_vm_and_releases_its_files() {
     vm.boot().await.unwrap();
 
     let socket = vm.runtime_paths().unwrap().socket.clone();
-    FirecrackerApiClient::new(&socket).send_ctrl_alt_del().await.unwrap();
+    FirecrackerApiClient::new(&socket)
+        .send_ctrl_alt_del()
+        .await
+        .unwrap();
 
-    let status = timeout(HANG_GUARD, vm.wait_for_exit()).await.unwrap().unwrap();
+    let status = timeout(HANG_GUARD, vm.wait_for_exit())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(status.success());
     assert_eq!(vm.state(), VmState::Stopped);
     assert!(!h.vm_dir_exists("vm-1"));
@@ -367,7 +384,10 @@ async fn a_rejected_configuration_call_kills_the_process_and_removes_socket_and_
             "{failing}"
         );
         assert!(
-            !h.root().join(".taps").join(tap_name_for("vm-1", 0)).exists(),
+            !h.root()
+                .join(".taps")
+                .join(tap_name_for("vm-1", 0))
+                .exists(),
             "{failing}"
         );
     }
@@ -534,7 +554,10 @@ async fn a_socket_path_outside_the_runtime_directory_is_refused_and_nothing_is_d
     let mut vm = h.vm(config).await;
 
     let error = vm.start_firecracker().await.unwrap_err();
-    assert!(matches!(error, FirecrackerError::ConfigurationError(_)), "{error}");
+    assert!(
+        matches!(error, FirecrackerError::ConfigurationError(_)),
+        "{error}"
+    );
     assert!(outside.exists());
     assert!(h.requests().is_empty(), "no process was spawned");
     assert_eq!(vm.state(), VmState::Created);
@@ -566,7 +589,10 @@ async fn a_vm_directory_that_other_users_can_enter_is_refused() {
 
     let mut vm = h.vm(h.config("vm-1")).await;
     let error = vm.start_firecracker().await.unwrap_err();
-    assert!(matches!(error, FirecrackerError::InsecureRuntimeDir { .. }), "{error}");
+    assert!(
+        matches!(error, FirecrackerError::InsecureRuntimeDir { .. }),
+        "{error}"
+    );
     assert!(h.requests().is_empty(), "no process was spawned");
 }
 
@@ -580,7 +606,10 @@ async fn a_vm_directory_that_is_a_symlink_is_refused() {
 
     let mut vm = h.vm(h.config("vm-1")).await;
     let error = vm.start_firecracker().await.unwrap_err();
-    assert!(matches!(error, FirecrackerError::InsecureRuntimeDir { .. }), "{error}");
+    assert!(
+        matches!(error, FirecrackerError::InsecureRuntimeDir { .. }),
+        "{error}"
+    );
     assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
 }
 
@@ -660,7 +689,10 @@ async fn stop_vm_kills_by_recorded_pid_when_the_guest_ignores_ctrl_alt_del() {
 
     h.assert_exited(process).await;
     assert!(!h.vm_dir_exists("vm-1"));
-    let status = timeout(HANG_GUARD, vm.wait_for_exit()).await.unwrap().unwrap();
+    let status = timeout(HANG_GUARD, vm.wait_for_exit())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!status.success());
     assert_eq!(vm.state(), VmState::Failed);
 }
@@ -678,7 +710,10 @@ async fn the_health_monitor_sees_a_vm_whose_process_is_gone() {
 
     assert_eq!(monitor.check_health().await, HealthStatus::Healthy);
 
-    FirecrackerApiClient::new(&socket).send_ctrl_alt_del().await.unwrap();
+    FirecrackerApiClient::new(&socket)
+        .send_ctrl_alt_del()
+        .await
+        .unwrap();
     h.assert_exited(process).await;
 
     let status = monitor.check_health().await;

@@ -16,10 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Factory for `DurabilityFacet`.
 //!
-//! ## Why
 //! The facet registry creates facets from JSON config. The factory binds the injected
 //! `JournalStorage` to every facet it creates.
 
@@ -33,20 +31,14 @@ use std::sync::Arc;
 /// Priority used when the facet config does not set one.
 const DURABILITY_FACET_FACTORY_DEFAULT_PRIORITY: i32 = 90;
 
-/// Facet factory for DurabilityFacet
-///
-/// ## Purpose
-/// Creates DurabilityFacet instances backed by the injected JournalStorage.
-/// DurabilityFacet enables checkpoint-based state persistence (Restate-inspired).
+/// Creates `DurabilityFacet`s (checkpoint-based persistence, Restate-inspired) backed by the
+/// injected `JournalStorage`.
 pub struct DurabilityFacetFactory {
     journal_storage: Arc<dyn JournalStorage>,
 }
 
 impl DurabilityFacetFactory {
-    /// Create a new DurabilityFacetFactory
-    ///
-    /// ## Arguments
-    /// * `journal_storage` - JournalStorage handed to every created facet
+    /// Create the factory; `journal_storage` is handed to every created facet.
     pub fn new(journal_storage: Arc<dyn JournalStorage>) -> Self {
         Self { journal_storage }
     }
@@ -80,12 +72,18 @@ mod tests {
     use crate::SqliteJournalStorage;
 
     async fn factory() -> DurabilityFacetFactory {
-        DurabilityFacetFactory::new(Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap()))
+        DurabilityFacetFactory::new(Arc::new(
+            SqliteJournalStorage::new(":memory:").await.unwrap(),
+        ))
     }
 
     #[tokio::test]
     async fn creates_durability_facet_with_config_priority() {
-        let facet = factory().await.create(serde_json::json!({"priority": 120})).await.unwrap();
+        let facet = factory()
+            .await
+            .create(serde_json::json!({"priority": 120}))
+            .await
+            .unwrap();
         assert_eq!(facet.facet_type(), "durability");
         assert_eq!(facet.get_priority(), 120);
     }

@@ -48,7 +48,10 @@ fn test_locator() -> Arc<dyn crate::ServiceLocator> {
 
 #[tokio::test]
 async fn build_attaches_the_declared_facets() {
-    let facet = Box::new(plexspaces_facet::LoggingFacet::new(serde_json::json!({}), 100));
+    let facet = Box::new(plexspaces_facet::LoggingFacet::new(
+        serde_json::json!({}),
+        100,
+    ));
     let actor = ActorBuilder::new(Box::new(TestBehavior))
         .with_namespace("test".to_string())
         .with_facet(facet)

@@ -43,10 +43,10 @@ use super::tests::{
     alive_tasks, drive_until_the_tasks_wait, full_history, in_memory_storage, settled_task_count,
 };
 use super::*;
+use crate::simulated::SimulatedStepDispatcher;
 use crate::storage::definition_codec::{make_workflow_definition, MAX_STEP_WIDTH};
 use crate::storage::{ClaimDecision, CursorPageRequest, RecoveryScope};
 use plexspaces_common::paging::Page;
-use crate::simulated::SimulatedStepDispatcher;
 
 fn executor(storage: &Arc<dyn WorkflowStorage>) -> WorkflowExecutor {
     WorkflowExecutor::new(storage.clone(), Arc::new(SimulatedStepDispatcher))
@@ -211,12 +211,17 @@ async fn history(
 
 /// The rows of `step_id`, oldest first.
 fn rows_of<'a>(history: &'a [StepExecution], step_id: &str) -> Vec<&'a StepExecution> {
-    history.iter().filter(|row| row.step_id == step_id).collect()
+    history
+        .iter()
+        .filter(|row| row.step_id == step_id)
+        .collect()
 }
 
 /// `(attempt, status)` of each row.
 fn attempts(rows: &[&StepExecution]) -> Vec<(u32, StepStatus)> {
-    rows.iter().map(|row| (row.attempt, row.step_status())).collect()
+    rows.iter()
+        .map(|row| (row.attempt, row.step_status()))
+        .collect()
 }
 
 async fn execution(
@@ -303,7 +308,12 @@ impl Probe {
 
     /// The payload the next signal check returns.
     fn deliver_fake_signal(&self, payload: Value) {
-        self.fake_signal.lock().unwrap().as_mut().expect("fake signals on").1 = Some(payload);
+        self.fake_signal
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("fake signals on")
+            .1 = Some(payload);
     }
 
     fn signal_checks(&self) -> usize {
@@ -430,10 +440,16 @@ impl WorkflowStorage for Probe {
         // The cancel lands before the completion write, like a cancel racing the final write
         if self.cancel_before_output.swap(false, Ordering::SeqCst) {
             self.inner
-                .update_execution_status(ctx, execution_id, ExecutionStatus::ExecutionStatusCancelled)
+                .update_execution_status(
+                    ctx,
+                    execution_id,
+                    ExecutionStatus::ExecutionStatusCancelled,
+                )
                 .await?;
         }
-        self.inner.complete_execution(ctx, execution_id, output).await
+        self.inner
+            .complete_execution(ctx, execution_id, output)
+            .await
     }
 
     async fn update_heartbeat(
@@ -451,7 +467,9 @@ impl WorkflowStorage for Probe {
         let result = if self.fail_heartbeat.load(Ordering::SeqCst) {
             Err(WorkflowError::Storage("injected heartbeat failure".into()))
         } else {
-            self.inner.update_heartbeat(ctx, execution_id, node_id).await
+            self.inner
+                .update_heartbeat(ctx, execution_id, node_id)
+                .await
         };
         // Counted once the call is over, so a test that waits for a count never drops the
         // execution in the middle of a database call (which would discard the connection
@@ -531,7 +549,9 @@ impl WorkflowStorage for Probe {
         if self.fail_history.load(Ordering::SeqCst) {
             return Err(WorkflowError::Storage("injected history failure".into()));
         }
-        self.inner.get_step_execution_history(ctx, execution_id, page).await
+        self.inner
+            .get_step_execution_history(ctx, execution_id, page)
+            .await
     }
 
     async fn send_signal(
@@ -547,7 +567,11 @@ impl WorkflowStorage for Probe {
     }
 
     fn signal_bell(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.fake_signal.lock().unwrap().as_ref().map(|(bell, _)| bell.clone())
+        self.fake_signal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(bell, _)| bell.clone())
     }
 
     async fn check_signal(
@@ -560,7 +584,9 @@ impl WorkflowStorage for Probe {
             self.signal_checks.fetch_add(1, Ordering::SeqCst);
             return Ok(payload.take());
         }
-        self.inner.check_signal(ctx, execution_id, signal_name).await
+        self.inner
+            .check_signal(ctx, execution_id, signal_name)
+            .await
     }
 
     async fn list_executions_by_status(
@@ -598,7 +624,13 @@ impl WorkflowStorage for Probe {
         decision: ClaimDecision<'_>,
     ) -> Result<u32, WorkflowError> {
         self.inner
-            .claim_stale_execution(ctx, execution_id, new_node_id, stale_threshold_seconds, decision)
+            .claim_stale_execution(
+                ctx,
+                execution_id,
+                new_node_id,
+                stale_threshold_seconds,
+                decision,
+            )
             .await
     }
 }
@@ -689,7 +721,10 @@ async fn completed_top_level_steps_are_skipped_and_feed_the_next_step() {
     // The recorded output of the last skipped step was the input of the first one that ran
     assert_eq!(c[0].input_value(), Some(json!({"seeded": "b"})));
     let finished = execution(&storage, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     assert_eq!(finished.output_value(), Some(json!({"ran": "c"})));
 }
 
@@ -697,7 +732,11 @@ async fn completed_top_level_steps_are_skipped_and_feed_the_next_step() {
 async fn a_completed_signal_and_wait_are_skipped_not_waited_for() {
     let storage = in_memory_storage().await;
     let steps = vec![
-        step_of("w", StepType::StepTypeWait, json!({"duration_ms": 3_600_000})),
+        step_of(
+            "w",
+            StepType::StepTypeWait,
+            json!({"duration_ms": 3_600_000}),
+        ),
         step_of("s", StepType::StepTypeSignal, json!({"signal_name": "go"})),
         task("t", json!({"ran": "t"})),
     ];
@@ -728,9 +767,19 @@ async fn a_completed_signal_and_wait_are_skipped_not_waited_for() {
 #[tokio::test]
 async fn a_running_wait_restarts_its_full_duration() {
     let storage = in_memory_storage().await;
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 5_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 5_000}),
+    )];
     let (ctx, id) = setup(&storage, steps, json!({"n": 1})).await;
-    seed(&storage, &ctx, &id, vec![Row::running("w", json!({"n": 1}))]).await;
+    seed(
+        &storage,
+        &ctx,
+        &id,
+        vec![Row::running("w", json!({"n": 1}))],
+    )
+    .await;
     let started = Instant::now();
 
     run_in_virtual_time(executor(&storage).execute_from_state(&ctx, &id))
@@ -740,7 +789,10 @@ async fn a_running_wait_restarts_its_full_duration() {
     // Not shortened by the time the crashed attempt had already waited
     assert!(started.elapsed() >= Duration::from_millis(5_000));
     let history = history(&storage, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "w")), vec![(1, CANCELLED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "w")),
+        vec![(1, CANCELLED), (2, COMPLETED)]
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -750,8 +802,19 @@ async fn a_running_wait_restarts_its_full_duration() {
 #[tokio::test]
 async fn a_running_row_is_cancelled_and_the_next_attempt_completes() {
     let storage = in_memory_storage().await;
-    let (ctx, id) = setup(&storage, vec![task("a", json!({"ran": "a"}))], json!({"n": 1})).await;
-    seed(&storage, &ctx, &id, vec![Row::running("a", json!({"n": 1}))]).await;
+    let (ctx, id) = setup(
+        &storage,
+        vec![task("a", json!({"ran": "a"}))],
+        json!({"n": 1}),
+    )
+    .await;
+    seed(
+        &storage,
+        &ctx,
+        &id,
+        vec![Row::running("a", json!({"n": 1}))],
+    )
+    .await;
 
     resume(&storage, &ctx, &id).await.unwrap();
 
@@ -768,18 +831,31 @@ async fn a_failed_step_in_the_history_runs_again_as_the_next_attempt() {
     let mut step = task("a", json!({"ran": "a"}));
     step.retry = Some(retry(3));
     let (ctx, id) = setup(&storage, vec![step], json!({"n": 1})).await;
-    seed(&storage, &ctx, &id, vec![Row::failed("a", json!({"n": 1}), "boom")]).await;
+    seed(
+        &storage,
+        &ctx,
+        &id,
+        vec![Row::failed("a", json!({"n": 1}), "boom")],
+    )
+    .await;
 
     resume(&storage, &ctx, &id).await.unwrap();
 
     let history = history(&storage, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, FAILED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "a")),
+        vec![(1, FAILED), (2, COMPLETED)]
+    );
 }
 
 #[tokio::test]
 async fn an_interrupted_attempt_counts_against_max_attempts() {
     let storage = in_memory_storage().await;
-    let mut step = step_of("a", StepType::StepTypeTask, json!({"action": "fail", "error": "nope"}));
+    let mut step = step_of(
+        "a",
+        StepType::StepTypeTask,
+        json!({"action": "fail", "error": "nope"}),
+    );
     step.retry = Some(retry(3));
     let (ctx, id) = setup(&storage, vec![step], json!({"n": 1})).await;
     seed(
@@ -803,7 +879,10 @@ async fn an_interrupted_attempt_counts_against_max_attempts() {
     assert_eq!(attempts(&a), vec![(1, FAILED), (2, CANCELLED), (3, FAILED)]);
     assert_eq!(a[1].error, "interrupted; superseded by attempt 3");
     let finished = execution(&storage, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
 }
 
 #[tokio::test]
@@ -866,7 +945,10 @@ async fn an_unfinished_parallel_step_reruns_only_its_unfinished_branches() {
     resume(&storage, &ctx, &id).await.unwrap();
 
     let history = history(&storage, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "p")), vec![(1, CANCELLED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "p")),
+        vec![(1, CANCELLED), (2, COMPLETED)]
+    );
     assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, COMPLETED)]);
     assert_eq!(attempts(&rows_of(&history, "b")), vec![(1, COMPLETED)]);
     assert_eq!(attempts(&rows_of(&history, "c")), vec![(1, COMPLETED)]);
@@ -882,12 +964,21 @@ async fn a_completed_parallel_step_skips_all_its_branches() {
     let storage = in_memory_storage().await;
     let (ctx, id) = setup(&storage, vec![parallel_abc()], json!({"n": 1})).await;
     let recorded = json!({"branches": [{"seeded": 1}, {"seeded": 2}, {"seeded": 3}]});
-    seed(&storage, &ctx, &id, vec![Row::completed("p", json!({"n": 1}), recorded.clone())]).await;
+    seed(
+        &storage,
+        &ctx,
+        &id,
+        vec![Row::completed("p", json!({"n": 1}), recorded.clone())],
+    )
+    .await;
 
     resume(&storage, &ctx, &id).await.unwrap();
 
     assert_eq!(history(&storage, &ctx, &id).await.len(), 1);
-    assert_eq!(execution(&storage, &ctx, &id).await.output_value(), Some(recorded));
+    assert_eq!(
+        execution(&storage, &ctx, &id).await.output_value(),
+        Some(recorded)
+    );
 }
 
 #[tokio::test]
@@ -915,9 +1006,16 @@ async fn an_unfinished_map_step_reuses_its_completed_items_in_any_order() {
     resume(&storage, &ctx, &id).await.unwrap();
 
     let history = history(&storage, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "m")), vec![(1, CANCELLED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "m")),
+        vec![(1, CANCELLED), (2, COMPLETED)]
+    );
     for item in ["m-item-0", "m-item-1", "m-item-2"] {
-        assert_eq!(attempts(&rows_of(&history, item)), vec![(1, COMPLETED)], "{item}");
+        assert_eq!(
+            attempts(&rows_of(&history, item)),
+            vec![(1, COMPLETED)],
+            "{item}"
+        );
     }
     // Item order is the definition's, whatever the order they finished in
     let finished = execution(&storage, &ctx, &id).await;
@@ -939,7 +1037,12 @@ async fn a_skipped_choice_reads_its_decision_from_the_log() {
         StepType::StepTypeChoice,
         json!({"choices": [{"variable": "$.x", "operator": "equals", "value": 1, "next": "b"}]}),
     );
-    let steps = vec![task("a", json!({"x": 1})), choice, task("z", json!({"ran": "z"})), task("b", json!({"ran": "b"}))];
+    let steps = vec![
+        task("a", json!({"x": 1})),
+        choice,
+        task("z", json!({"ran": "z"})),
+        task("b", json!({"ran": "b"})),
+    ];
     let (ctx, id) = setup(&storage, steps, json!({})).await;
     // The recorded decision (z) differs from what the config would pick for this input (b),
     // which tells a decision read from the log from one computed again
@@ -949,7 +1052,11 @@ async fn a_skipped_choice_reads_its_decision_from_the_log() {
         &id,
         vec![
             Row::completed("a", json!({}), json!({"x": 1})),
-            Row::completed("c", json!({"x": 1}), json!({"choice_taken": "z", "condition": "default"})),
+            Row::completed(
+                "c",
+                json!({"x": 1}),
+                json!({"choice_taken": "z", "condition": "default"}),
+            ),
         ],
     )
     .await;
@@ -972,12 +1079,21 @@ async fn a_skipped_choice_reads_its_decision_from_the_log() {
 #[tokio::test]
 async fn a_recorded_input_that_differs_reruns_the_step_with_a_warning() {
     let storage = in_memory_storage().await;
-    let (ctx, id) = setup(&storage, vec![task("a", json!({"ran": "a"}))], json!({"n": 1})).await;
+    let (ctx, id) = setup(
+        &storage,
+        vec![task("a", json!({"ran": "a"}))],
+        json!({"n": 1}),
+    )
+    .await;
     seed(
         &storage,
         &ctx,
         &id,
-        vec![Row::completed("a", json!({"n": 999}), json!({"seeded": true}))],
+        vec![Row::completed(
+            "a",
+            json!({"n": 999}),
+            json!({"seeded": true}),
+        )],
     )
     .await;
 
@@ -985,13 +1101,18 @@ async fn a_recorded_input_that_differs_reruns_the_step_with_a_warning() {
 
     resumed.unwrap();
     let history = history(&storage, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, COMPLETED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "a")),
+        vec![(1, COMPLETED), (2, COMPLETED)]
+    );
     assert_eq!(
         execution(&storage, &ctx, &id).await.output_value(),
         Some(json!({"ran": "a"}))
     );
     assert!(
-        warnings.iter().any(|line| line.contains("step_id=a") && line.contains("differs")),
+        warnings
+            .iter()
+            .any(|line| line.contains("step_id=a") && line.contains("differs")),
         "no replay-guard warning in {warnings:?}"
     );
 }
@@ -1011,7 +1132,12 @@ async fn a_resume_reads_the_history_once() {
         StepType::StepTypeParallel,
         json!({"branches": [branch("pa"), branch("pb")]}),
     );
-    let steps = vec![task("a", json!({"x": 1})), choice, parallel, task("b", json!({"ran": "b"}))];
+    let steps = vec![
+        task("a", json!({"x": 1})),
+        choice,
+        parallel,
+        task("b", json!({"ran": "b"})),
+    ];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     seed(
         &dynamic,
@@ -1036,7 +1162,8 @@ async fn a_new_execution_reads_no_history() {
     let dynamic: Arc<dyn WorkflowStorage> = storage.clone();
     let (ctx, _) = setup(&dynamic, vec![task("a", json!({"ran": "a"}))], json!({})).await;
 
-    executor(&dynamic).start_execution(&ctx, "wf", "1.0", json!({}))
+    executor(&dynamic)
+        .start_execution(&ctx, "wf", "1.0", json!({}))
         .await
         .unwrap();
 
@@ -1047,33 +1174,56 @@ async fn a_new_execution_reads_no_history() {
 async fn an_unreadable_history_fails_the_resume_and_runs_nothing() {
     let storage = Probe::over(in_memory_storage().await);
     let dynamic: Arc<dyn WorkflowStorage> = storage.clone();
-    let (ctx, id) = setup(&dynamic, vec![task("a", json!({"ran": "a"}))], json!({"n": 1})).await;
+    let (ctx, id) = setup(
+        &dynamic,
+        vec![task("a", json!({"ran": "a"}))],
+        json!({"n": 1}),
+    )
+    .await;
     storage.fail_history.store(true, Ordering::SeqCst);
 
     let error = resume(&dynamic, &ctx, &id).await.unwrap_err();
 
     match error {
         WorkflowError::Storage(message) => {
-            assert!(message.contains(&id), "the error names the execution: {message}");
+            assert!(
+                message.contains(&id),
+                "the error names the execution: {message}"
+            );
             assert!(message.contains("injected history failure"), "{message}");
         }
         other => panic!("expected a Storage error, got {other:?}"),
     }
     // Nothing started over from step 0
-    assert!(full_history(&storage.inner, &ctx, &id).await.unwrap().is_empty());
+    assert!(full_history(&storage.inner, &ctx, &id)
+        .await
+        .unwrap()
+        .is_empty());
     let unfinished = execution(&dynamic, &ctx, &id).await;
-    assert_eq!(unfinished.execution_status(), ExecutionStatus::ExecutionStatusRunning);
+    assert_eq!(
+        unfinished.execution_status(),
+        ExecutionStatus::ExecutionStatusRunning
+    );
 }
 
 #[tokio::test]
 async fn another_tenant_cannot_resume_or_read_the_history_of_an_execution() {
     let storage = in_memory_storage().await;
-    let (ctx, id) = setup(&storage, vec![task("a", json!({"ran": "a"}))], json!({"n": 1})).await;
+    let (ctx, id) = setup(
+        &storage,
+        vec![task("a", json!({"ran": "a"}))],
+        json!({"n": 1}),
+    )
+    .await;
     seed(
         &storage,
         &ctx,
         &id,
-        vec![Row::completed("a", json!({"n": 1}), json!({"seeded": true}))],
+        vec![Row::completed(
+            "a",
+            json!({"n": 1}),
+            json!({"seeded": true}),
+        )],
     )
     .await;
     let foreign = RequestContext::new_without_auth("tenant-b".into(), "ns".into());
@@ -1081,12 +1231,18 @@ async fn another_tenant_cannot_resume_or_read_the_history_of_an_execution() {
     let resumed = resume(&storage, &foreign, &id).await;
     let loaded = ResumeLog::load(storage.as_ref(), &foreign, &id).await;
 
-    assert!(matches!(resumed, Err(WorkflowError::NotFound(_))), "{resumed:?}");
+    assert!(
+        matches!(resumed, Err(WorkflowError::NotFound(_))),
+        "{resumed:?}"
+    );
     assert!(matches!(loaded, Err(WorkflowError::NotFound(_))));
     // The owner's history is untouched and its execution unfinished
     assert_eq!(history(&storage, &ctx, &id).await.len(), 1);
     let unfinished = execution(&storage, &ctx, &id).await;
-    assert_eq!(unfinished.execution_status(), ExecutionStatus::ExecutionStatusRunning);
+    assert_eq!(
+        unfinished.execution_status(),
+        ExecutionStatus::ExecutionStatusRunning
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1101,36 +1257,49 @@ fn heartbeat_of(node: &str, clock: Arc<ManualClock>) -> ExecutionHeartbeat {
 async fn the_executor_heartbeats_while_the_steps_run() {
     let storage = Probe::over(in_memory_storage().await);
     let dynamic: Arc<dyn WorkflowStorage> = storage.clone();
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 10_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 10_000}),
+    )];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
-    run_in_virtual_time(executor(&dynamic).execute_from_state_with_heartbeat(
-        &ctx, &id, &heartbeat,
-    ))
+    run_in_virtual_time(
+        executor(&dynamic).execute_from_state_with_heartbeat(&ctx, &id, &heartbeat),
+    )
     .await
     .unwrap();
 
     // One beat per second of the ten-second wait
-    assert!(storage.heartbeats() >= 9, "only {} heartbeats", storage.heartbeats());
+    assert!(
+        storage.heartbeats() >= 9,
+        "only {} heartbeats",
+        storage.heartbeats()
+    );
     let finished = execution(&dynamic, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 }
 
 #[tokio::test]
 async fn dropping_the_execution_stops_its_heartbeat() {
     let storage = Probe::over(in_memory_storage().await);
     let dynamic: Arc<dyn WorkflowStorage> = storage.clone();
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 3_600_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 3_600_000}),
+    )];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
     run_in_virtual_time(async {
         let baseline = settled_task_count().await;
         let executor = executor(&dynamic);
-        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(
-            &ctx, &id, &heartbeat,
-        ));
+        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(&ctx, &id, &heartbeat));
         while storage.heartbeats() < 2 {
             tokio::select! {
                 biased;
@@ -1144,7 +1313,10 @@ async fn dropping_the_execution_stops_its_heartbeat() {
         // Ten more seconds of virtual time bring no further heartbeat, and no task is left
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(storage.heartbeats(), beats_when_dropped);
-        assert!(settled_task_count().await <= baseline, "a task outlived the execution");
+        assert!(
+            settled_task_count().await <= baseline,
+            "a task outlived the execution"
+        );
     })
     .await;
 
@@ -1165,16 +1337,25 @@ async fn a_node_that_does_not_own_the_execution_stops_before_its_first_step() {
     let (ctx, id) = setup_owned_by(&storage, steps, json!({}), "node-b").await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
-    let result = run_in_virtual_time(executor(&storage).execute_from_state_with_heartbeat(
-        &ctx, &id, &heartbeat,
-    ))
+    let result = run_in_virtual_time(
+        executor(&storage).execute_from_state_with_heartbeat(&ctx, &id, &heartbeat),
+    )
     .await;
 
     // The ownership proof (the first beat) refuses it before any row is written
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
-    assert!(history(&storage, &ctx, &id).await.is_empty(), "a step ran without the claim");
+    assert!(
+        matches!(result, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{result:?}"
+    );
+    assert!(
+        history(&storage, &ctx, &id).await.is_empty(),
+        "a step ran without the claim"
+    );
     let unfinished = execution(&storage, &ctx, &id).await;
-    assert_eq!(unfinished.execution_status(), ExecutionStatus::ExecutionStatusRunning);
+    assert_eq!(
+        unfinished.execution_status(),
+        ExecutionStatus::ExecutionStatusRunning
+    );
     assert_eq!(unfinished.node_id, "node-b");
 }
 
@@ -1185,9 +1366,9 @@ async fn the_first_beat_happens_before_the_first_step() {
     let (ctx, id) = setup(&dynamic, vec![task("a", json!({"ran": "a"}))], json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
-    run_in_virtual_time(executor(&dynamic).execute_from_state_with_heartbeat(
-        &ctx, &id, &heartbeat,
-    ))
+    run_in_virtual_time(
+        executor(&dynamic).execute_from_state_with_heartbeat(&ctx, &id, &heartbeat),
+    )
     .await
     .unwrap();
 
@@ -1209,18 +1390,27 @@ async fn a_claim_lost_during_the_run_stops_it_between_steps() {
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
-    let result = run_in_virtual_time(executor(&dynamic).execute_from_state_with_heartbeat(
-        &ctx, &id, &heartbeat,
-    ))
+    let result = run_in_virtual_time(
+        executor(&dynamic).execute_from_state_with_heartbeat(&ctx, &id, &heartbeat),
+    )
     .await;
 
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{result:?}"
+    );
     let history = history(&dynamic, &ctx, &id).await;
     assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, COMPLETED)]);
     assert_eq!(attempts(&rows_of(&history, "w")), vec![(1, RUNNING)]);
-    assert!(rows_of(&history, "c").is_empty(), "a step ran after the claim was lost");
+    assert!(
+        rows_of(&history, "c").is_empty(),
+        "a step ran after the claim was lost"
+    );
     let unfinished = execution(&dynamic, &ctx, &id).await;
-    assert_eq!(unfinished.execution_status(), ExecutionStatus::ExecutionStatusRunning);
+    assert_eq!(
+        unfinished.execution_status(),
+        ExecutionStatus::ExecutionStatusRunning
+    );
 }
 
 #[tokio::test]
@@ -1252,7 +1442,10 @@ async fn a_claim_lost_during_a_parallel_step_aborts_its_branches() {
     let (result, aborted) = result;
     match result {
         Err(WorkflowError::ConcurrentUpdate(message)) => {
-            assert!(message.contains(CRASHED_NODE), "names the node that lost it: {message}")
+            assert!(
+                message.contains(CRASHED_NODE),
+                "names the node that lost it: {message}"
+            )
         }
         other => panic!("expected ConcurrentUpdate, got {other:?}"),
     }
@@ -1275,15 +1468,9 @@ async fn a_lost_claim_at_start_names_the_execution() {
     dynamic.save_definition(&ctx, &definition).await.unwrap();
     let heartbeat = heartbeat_of("node-x", Arc::new(ManualClock::new()));
 
-    let result = executor(&dynamic).start_execution_with_heartbeat(
-        &ctx,
-        "wf",
-        "1.0",
-        json!({}),
-        HashMap::new(),
-        &heartbeat,
-    )
-    .await;
+    let result = executor(&dynamic)
+        .start_execution_with_heartbeat(&ctx, "wf", "1.0", json!({}), HashMap::new(), &heartbeat)
+        .await;
 
     // The start returned no id, so the error must carry the execution it is about
     let started = dynamic
@@ -1309,7 +1496,10 @@ async fn a_lost_claim_at_start_names_the_execution() {
 #[tokio::test]
 async fn of_two_nodes_resuming_one_execution_only_the_owner_runs_it() {
     let storage = in_memory_storage().await;
-    let steps = vec![task("a", json!({"ran": "a"})), task("b", json!({"ran": "b"}))];
+    let steps = vec![
+        task("a", json!({"ran": "a"})),
+        task("b", json!({"ran": "b"})),
+    ];
     let (ctx, id) = setup(&storage, steps, json!({})).await;
     let owner = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
     let rival = heartbeat_of("node-b", Arc::new(ManualClock::new()));
@@ -1325,14 +1515,20 @@ async fn of_two_nodes_resuming_one_execution_only_the_owner_runs_it() {
     .expect("the resumes hung");
 
     first.unwrap();
-    assert!(matches!(second, Err(WorkflowError::ConcurrentUpdate(_))), "{second:?}");
+    assert!(
+        matches!(second, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{second:?}"
+    );
     // One set of rows, written by the owner alone
     let history = history(&storage, &ctx, &id).await;
     assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, COMPLETED)]);
     assert_eq!(attempts(&rows_of(&history, "b")), vec![(1, COMPLETED)]);
     assert_eq!(history.len(), 2);
     let finished = execution(&storage, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 }
 
 #[tokio::test]
@@ -1345,7 +1541,11 @@ async fn a_failed_heartbeat_is_logged_and_retried_without_killing_the_run() {
     probe.fail_heartbeat.store(true, Ordering::SeqCst);
     let storage = Arc::new(probe);
     let dynamic: Arc<dyn WorkflowStorage> = storage.clone();
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 3_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 3_000}),
+    )];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, clock);
 
@@ -1357,39 +1557,62 @@ async fn a_failed_heartbeat_is_logged_and_retried_without_killing_the_run() {
     result.unwrap();
     assert!(storage.heartbeats() >= 2);
     let finished = execution(&dynamic, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     // Each warning carries the scope and how long the execution has been silent
-    let beat_warnings: Vec<_> = warnings.iter().filter(|l| l.contains("Heartbeat failed")).collect();
+    let beat_warnings: Vec<_> = warnings
+        .iter()
+        .filter(|l| l.contains("Heartbeat failed"))
+        .collect();
     assert!(beat_warnings.len() >= 2, "{warnings:?}");
-    assert!(beat_warnings[0].contains("tenant_id=tenant-a"), "{beat_warnings:?}");
-    assert!(beat_warnings[0].contains("namespace=ns"), "{beat_warnings:?}");
-    assert!(beat_warnings[0].contains(&format!("execution_id={id}")), "{beat_warnings:?}");
-    assert!(beat_warnings[0].contains("silent_ms=10000"), "{beat_warnings:?}");
-    assert!(beat_warnings[1].contains("silent_ms=20000"), "{beat_warnings:?}");
+    assert!(
+        beat_warnings[0].contains("tenant_id=tenant-a"),
+        "{beat_warnings:?}"
+    );
+    assert!(
+        beat_warnings[0].contains("namespace=ns"),
+        "{beat_warnings:?}"
+    );
+    assert!(
+        beat_warnings[0].contains(&format!("execution_id={id}")),
+        "{beat_warnings:?}"
+    );
+    assert!(
+        beat_warnings[0].contains("silent_ms=10000"),
+        "{beat_warnings:?}"
+    );
+    assert!(
+        beat_warnings[1].contains("silent_ms=20000"),
+        "{beat_warnings:?}"
+    );
 }
 
 #[tokio::test]
 async fn an_execution_started_with_a_heartbeat_is_owned_by_its_node() {
     let storage = in_memory_storage().await;
     let ctx = RequestContext::new_without_auth("tenant-a".into(), "ns".into());
-    let definition = make_workflow_definition("wf", "Workflow", "1.0", vec![task("a", json!({"ran": "a"}))]);
+    let definition = make_workflow_definition(
+        "wf",
+        "Workflow",
+        "1.0",
+        vec![task("a", json!({"ran": "a"}))],
+    );
     storage.save_definition(&ctx, &definition).await.unwrap();
     let heartbeat = heartbeat_of("node-x", Arc::new(ManualClock::new()));
 
-    let id = executor(&storage).start_execution_with_heartbeat(
-        &ctx,
-        "wf",
-        "1.0",
-        json!({}),
-        HashMap::new(),
-        &heartbeat,
-    )
-    .await
-    .unwrap();
+    let id = executor(&storage)
+        .start_execution_with_heartbeat(&ctx, "wf", "1.0", json!({}), HashMap::new(), &heartbeat)
+        .await
+        .unwrap();
 
     let finished = execution(&storage, &ctx, &id).await;
     assert_eq!(finished.node_id, "node-x");
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1399,7 +1622,15 @@ async fn an_execution_started_with_a_heartbeat_is_owned_by_its_node() {
 #[tokio::test]
 async fn a_released_execution_is_claimed_at_once_and_resumed_by_the_new_owner() {
     let storage = in_memory_storage().await;
-    let (ctx, id) = setup(&storage, vec![task("a", json!({"ran": "a"})), task("b", json!({"ran": "b"}))], json!({"n": 1})).await;
+    let (ctx, id) = setup(
+        &storage,
+        vec![
+            task("a", json!({"ran": "a"})),
+            task("b", json!({"ran": "b"})),
+        ],
+        json!({"n": 1}),
+    )
+    .await;
     seed(
         &storage,
         &ctx,
@@ -1412,7 +1643,10 @@ async fn a_released_execution_is_claimed_at_once_and_resumed_by_the_new_owner() 
     .await;
 
     // Graceful shutdown of the first node
-    assert_eq!(storage.release_ownership(&ctx, CRASHED_NODE).await.unwrap(), 1);
+    assert_eq!(
+        storage.release_ownership(&ctx, CRASHED_NODE).await.unwrap(),
+        1
+    );
 
     // A second node finds it stale under any threshold, claims it and resumes it
     let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
@@ -1429,8 +1663,14 @@ async fn a_released_execution_is_claimed_at_once_and_resumed_by_the_new_owner() 
         .items;
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].1.execution_id, id);
-    let resume = ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 60 };
-    storage.claim_stale_execution(&stale[0].0, &id, "node-b", 3_600, resume).await.unwrap();
+    let resume = ClaimDecision::Resume {
+        expected_attempts: 0,
+        retry_delay_secs: 60,
+    };
+    storage
+        .claim_stale_execution(&stale[0].0, &id, "node-b", 3_600, resume)
+        .await
+        .unwrap();
     let heartbeat = heartbeat_of("node-b", Arc::new(ManualClock::new()));
     executor(&storage)
         .execute_from_state_with_heartbeat(&stale[0].0, &id, &heartbeat)
@@ -1439,9 +1679,15 @@ async fn a_released_execution_is_claimed_at_once_and_resumed_by_the_new_owner() 
 
     let history = history(&storage, &ctx, &id).await;
     assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, COMPLETED)]);
-    assert_eq!(attempts(&rows_of(&history, "b")), vec![(1, CANCELLED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "b")),
+        vec![(1, CANCELLED), (2, COMPLETED)]
+    );
     let finished = execution(&storage, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     assert_eq!(finished.node_id, "node-b");
 }
 
@@ -1458,7 +1704,10 @@ async fn a_final_execution_is_refused_by_both_resumes_and_left_untouched() {
     ] {
         let storage = in_memory_storage().await;
         let (ctx, id) = setup(&storage, vec![task("a", json!({"ran": "a"}))], json!({})).await;
-        storage.update_execution_status(&ctx, &id, final_status.clone()).await.unwrap();
+        storage
+            .update_execution_status(&ctx, &id, final_status.clone())
+            .await
+            .unwrap();
         let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
         let plain = resume(&storage, &ctx, &id).await;
@@ -1475,7 +1724,10 @@ async fn a_final_execution_is_refused_by_both_resumes_and_left_untouched() {
                 other => panic!("{final_status:?}: expected an Execution error, got {other:?}"),
             }
         }
-        assert!(history(&storage, &ctx, &id).await.is_empty(), "{final_status:?}: a step ran");
+        assert!(
+            history(&storage, &ctx, &id).await.is_empty(),
+            "{final_status:?}: a step ran"
+        );
         let untouched = execution(&storage, &ctx, &id).await;
         assert_eq!(untouched.execution_status(), final_status);
     }
@@ -1484,30 +1736,69 @@ async fn a_final_execution_is_refused_by_both_resumes_and_left_untouched() {
 #[tokio::test]
 async fn a_zombies_late_completion_of_a_superseded_step_is_refused() {
     let storage = in_memory_storage().await;
-    let (ctx, id) = setup(&storage, vec![task("a", json!({"ran": "a"}))], json!({"n": 1})).await;
-    seed(&storage, &ctx, &id, vec![Row::running("a", json!({"n": 1}))]).await;
-    let zombie_row = history(&storage, &ctx, &id).await[0].step_execution_id.clone();
+    let (ctx, id) = setup(
+        &storage,
+        vec![task("a", json!({"ran": "a"}))],
+        json!({"n": 1}),
+    )
+    .await;
+    seed(
+        &storage,
+        &ctx,
+        &id,
+        vec![Row::running("a", json!({"n": 1}))],
+    )
+    .await;
+    let zombie_row = history(&storage, &ctx, &id).await[0]
+        .step_execution_id
+        .clone();
     resume(&storage, &ctx, &id).await.unwrap();
 
     // The crashed node was only slow: it now reports its attempt as completed
     let late = storage
-        .complete_step_execution(&ctx, &zombie_row, COMPLETED, Some(json!({"zombie": true})), None)
+        .complete_step_execution(
+            &ctx,
+            &zombie_row,
+            COMPLETED,
+            Some(json!({"zombie": true})),
+            None,
+        )
         .await;
 
-    assert!(matches!(late, Err(WorkflowError::ConcurrentUpdate(_))), "{late:?}");
+    assert!(
+        matches!(late, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{late:?}"
+    );
     let history = history(&storage, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, CANCELLED), (2, COMPLETED)]);
+    assert_eq!(
+        attempts(&rows_of(&history, "a")),
+        vec![(1, CANCELLED), (2, COMPLETED)]
+    );
     let superseded = &rows_of(&history, "a")[0];
     assert_eq!(superseded.error, "interrupted; superseded by attempt 2");
-    assert!(superseded.output_value().is_none(), "the zombie's output was written");
+    assert!(
+        superseded.output_value().is_none(),
+        "the zombie's output was written"
+    );
 }
 
 #[tokio::test]
 async fn a_refused_close_of_an_interrupted_row_leaves_it_as_it_is_and_the_resume_goes_on() {
     let probe = Probe::over(in_memory_storage().await);
     let dynamic: Arc<dyn WorkflowStorage> = probe.clone();
-    let (ctx, id) = setup(&dynamic, vec![task("a", json!({"ran": "a"}))], json!({"n": 1})).await;
-    seed(&dynamic, &ctx, &id, vec![Row::running("a", json!({"n": 1}))]).await;
+    let (ctx, id) = setup(
+        &dynamic,
+        vec![task("a", json!({"ran": "a"}))],
+        json!({"n": 1}),
+    )
+    .await;
+    seed(
+        &dynamic,
+        &ctx,
+        &id,
+        vec![Row::running("a", json!({"n": 1}))],
+    )
+    .await;
     // The row looked RUNNING when the history was read; it is completed before the close
     probe.finish_before_close.store(true, Ordering::SeqCst);
 
@@ -1516,10 +1807,19 @@ async fn a_refused_close_of_an_interrupted_row_leaves_it_as_it_is_and_the_resume
     // Never overwritten: the row keeps the completion that beat the close, and the step ran
     // again as the next attempt
     let history = history(&dynamic, &ctx, &id).await;
-    assert_eq!(attempts(&rows_of(&history, "a")), vec![(1, COMPLETED), (2, COMPLETED)]);
-    assert_eq!(rows_of(&history, "a")[0].output_value(), Some(json!({"finished": "late"})));
+    assert_eq!(
+        attempts(&rows_of(&history, "a")),
+        vec![(1, COMPLETED), (2, COMPLETED)]
+    );
+    assert_eq!(
+        rows_of(&history, "a")[0].output_value(),
+        Some(json!({"finished": "late"}))
+    );
     let finished = execution(&dynamic, &ctx, &id).await;
-    assert_eq!(finished.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        finished.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 }
 
 #[tokio::test]
@@ -1532,10 +1832,19 @@ async fn the_final_write_of_a_run_cannot_overwrite_a_cancelled_execution() {
 
     let result = resume(&dynamic, &ctx, &id).await;
 
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{result:?}"
+    );
     let cancelled = execution(&dynamic, &ctx, &id).await;
-    assert_eq!(cancelled.execution_status(), ExecutionStatus::ExecutionStatusCancelled);
-    assert!(cancelled.output_value().is_none(), "the run's output replaced the cancelled state");
+    assert_eq!(
+        cancelled.execution_status(),
+        ExecutionStatus::ExecutionStatusCancelled
+    );
+    assert!(
+        cancelled.output_value().is_none(),
+        "the run's output replaced the cancelled state"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1554,7 +1863,10 @@ async fn definitions_with_repeated_ids_are_refused_on_save() {
         )
     };
     let invalid = [
-        ("duplicate step ids", vec![task("a", json!({})), task("a", json!({}))]),
+        (
+            "duplicate step ids",
+            vec![task("a", json!({})), task("a", json!({}))],
+        ),
         (
             "duplicate branch ids",
             vec![step_of(
@@ -1567,15 +1879,26 @@ async fn definitions_with_repeated_ids_are_refused_on_save() {
             "a branch named like a step",
             vec![
                 task("x", json!({})),
-                step_of("p", StepType::StepTypeParallel, json!({"branches": [branch("x")]})),
+                step_of(
+                    "p",
+                    StepType::StepTypeParallel,
+                    json!({"branches": [branch("x")]}),
+                ),
             ],
         ),
-        ("a step named like a map item", vec![map(2), task("m-item-1", json!({}))]),
+        (
+            "a step named like a map item",
+            vec![map(2), task("m-item-1", json!({}))],
+        ),
         (
             "a branch named like a map item",
             vec![
                 map(2),
-                step_of("p", StepType::StepTypeParallel, json!({"branches": [branch("m-item-0")]})),
+                step_of(
+                    "p",
+                    StepType::StepTypeParallel,
+                    json!({"branches": [branch("m-item-0")]}),
+                ),
             ],
         ),
     ];
@@ -1599,7 +1922,10 @@ async fn definitions_with_repeated_ids_are_refused_on_save() {
     // A near miss is fine: a step named like an item index the map does not have
     let fine = vec![map(2), task("m-item-2", json!({}))];
     storage
-        .save_definition(&ctx, &make_workflow_definition("wf", "Workflow", "1.0", fine))
+        .save_definition(
+            &ctx,
+            &make_workflow_definition("wf", "Workflow", "1.0", fine),
+        )
         .await
         .unwrap();
 }
@@ -1610,9 +1936,16 @@ async fn a_stored_step_wider_than_the_limit_is_refused_when_an_execution_starts_
     let dynamic: Arc<dyn WorkflowStorage> = probe.clone();
     let (ctx, id) = setup(&dynamic, vec![task("a", json!({}))], json!({})).await;
     let wide = |step_type, config| {
-        make_workflow_definition("wf", "Workflow", "1.0", vec![step_of("wide", step_type, config)])
+        make_workflow_definition(
+            "wf",
+            "Workflow",
+            "1.0",
+            vec![step_of("wide", step_type, config)],
+        )
     };
-    let branches: Vec<_> = (0..=MAX_STEP_WIDTH).map(|i| json!({"id": format!("b{i}")})).collect();
+    let branches: Vec<_> = (0..=MAX_STEP_WIDTH)
+        .map(|i| json!({"id": format!("b{i}")}))
+        .collect();
     let items = json!({"items": vec![1; MAX_STEP_WIDTH + 1], "iterator": {"action": "succeed"}});
     for definition in [
         wide(StepType::StepTypeParallel, json!({ "branches": branches })),
@@ -1621,8 +1954,9 @@ async fn a_stored_step_wider_than_the_limit_is_refused_when_an_execution_starts_
         // Stored by an older build: it never went through `save_definition`
         *probe.definition_override.lock().unwrap() = Some(definition);
 
-        let started =
-            executor(&dynamic).start_execution(&ctx, "wf", "1.0", json!({})).await;
+        let started = executor(&dynamic)
+            .start_execution(&ctx, "wf", "1.0", json!({}))
+            .await;
         let resumed = resume(&dynamic, &ctx, &id).await;
 
         for refused in [started.map(|_| ()), resumed] {
@@ -1642,15 +1976,17 @@ async fn a_stored_step_wider_than_the_limit_is_refused_when_an_execution_starts_
 async fn the_heartbeat_ticks_on_its_own_task_while_the_run_future_is_not_polled() {
     let probe = Probe::over(in_memory_storage().await);
     let dynamic: Arc<dyn WorkflowStorage> = probe.clone();
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 3_600_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 3_600_000}),
+    )];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
     run_in_virtual_time(async {
         let executor = executor(&dynamic);
-        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(
-            &ctx, &id, &heartbeat,
-        ));
+        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(&ctx, &id, &heartbeat));
         drive_until_the_tasks_wait(&mut run, &dynamic, &ctx, &id).await;
         let beats = probe.heartbeats();
 
@@ -1664,7 +2000,11 @@ async fn the_heartbeat_ticks_on_its_own_task_while_the_run_future_is_not_polled(
                 }
                 tokio::task::yield_now().await;
             }
-            assert_eq!(probe.heartbeats(), beats + round, "no beat in round {round}");
+            assert_eq!(
+                probe.heartbeats(),
+                beats + round,
+                "no beat in round {round}"
+            );
         }
         drop(run);
     })
@@ -1677,16 +2017,18 @@ async fn a_claim_lost_while_the_run_is_not_polled_stops_it_at_its_next_poll() {
     // The proof is beat 1; the first beat of the heartbeat task (beat 2) finds the claim gone
     probe.lose_claim_at_beat.store(2, Ordering::SeqCst);
     let dynamic: Arc<dyn WorkflowStorage> = probe.clone();
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 3_600_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 3_600_000}),
+    )];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
     let heartbeat = heartbeat_of(CRASHED_NODE, Arc::new(ManualClock::new()));
 
     let result = run_in_virtual_time(async {
         let baseline = settled_task_count().await;
         let executor = executor(&dynamic);
-        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(
-            &ctx, &id, &heartbeat,
-        ));
+        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(&ctx, &id, &heartbeat));
         drive_until_the_tasks_wait(&mut run, &dynamic, &ctx, &id).await;
         tokio::time::advance(Duration::from_secs(1)).await;
         for _ in 0..200_000 {
@@ -1699,14 +2041,20 @@ async fn a_claim_lost_while_the_run_is_not_polled_stops_it_at_its_next_poll() {
 
         // The run learns of it at its next poll, through the channel of the heartbeat task
         let result = run.await;
-        assert!(settled_task_count().await <= baseline, "the heartbeat task was left behind");
+        assert!(
+            settled_task_count().await <= baseline,
+            "the heartbeat task was left behind"
+        );
         result
     })
     .await;
 
     match result {
         Err(WorkflowError::ConcurrentUpdate(message)) => {
-            assert!(message.contains(CRASHED_NODE), "names the node that lost it: {message}")
+            assert!(
+                message.contains(CRASHED_NODE),
+                "names the node that lost it: {message}"
+            )
         }
         other => panic!("expected ConcurrentUpdate, got {other:?}"),
     }
@@ -1726,27 +2074,40 @@ async fn the_lease_of_a_heartbeat_is_held_until_its_task_has_ended() {
     // A finished run has awaited its heartbeat task: the task's clone is gone on return
     let steps = vec![task("a", json!({"ran": "a"}))];
     let (ctx, id) = setup(&dynamic, steps, json!({})).await;
-    run_in_virtual_time(executor(&dynamic).execute_from_state_with_heartbeat(
-        &ctx, &id, &heartbeat,
-    ))
+    run_in_virtual_time(
+        executor(&dynamic).execute_from_state_with_heartbeat(&ctx, &id, &heartbeat),
+    )
     .await
     .unwrap();
-    assert_eq!(Arc::strong_count(&lease), 2, "the heartbeat task still holds the lease");
+    assert_eq!(
+        Arc::strong_count(&lease),
+        2,
+        "the heartbeat task still holds the lease"
+    );
 
     // A dropped run aborts the task: the lease is released once the runtime has dropped it
     let waiting = in_memory_storage().await;
-    let steps = vec![step_of("w", StepType::StepTypeWait, json!({"duration_ms": 3_600_000}))];
+    let steps = vec![step_of(
+        "w",
+        StepType::StepTypeWait,
+        json!({"duration_ms": 3_600_000}),
+    )];
     let (ctx, id) = setup(&waiting, steps, json!({})).await;
     run_in_virtual_time(async {
         let executor = executor(&waiting);
-        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(
-            &ctx, &id, &heartbeat,
-        ));
+        let mut run = Box::pin(executor.execute_from_state_with_heartbeat(&ctx, &id, &heartbeat));
         drive_until_the_tasks_wait(&mut run, &waiting, &ctx, &id).await;
-        assert_eq!(Arc::strong_count(&lease), 3, "the heartbeat task holds a clone while it lives");
+        assert_eq!(
+            Arc::strong_count(&lease),
+            3,
+            "the heartbeat task holds a clone while it lives"
+        );
         drop(run);
         let released = wait_until(HANG_GUARD, || async { Arc::strong_count(&lease) == 2 }).await;
-        assert!(released, "the aborted heartbeat task never dropped its lease");
+        assert!(
+            released,
+            "the aborted heartbeat task never dropped its lease"
+        );
     })
     .await;
 }
@@ -1777,11 +2138,19 @@ async fn a_stored_definition_with_repeated_ids_is_refused_when_an_execution_star
         .items
         .len();
 
-    let started = executor(&dynamic).start_execution(&ctx, "wf", "1.0", json!({})).await;
+    let started = executor(&dynamic)
+        .start_execution(&ctx, "wf", "1.0", json!({}))
+        .await;
     let resumed = resume(&dynamic, &ctx, &id).await;
 
-    assert!(matches!(started, Err(WorkflowError::InvalidDefinition(_))), "{started:?}");
-    assert!(matches!(resumed, Err(WorkflowError::InvalidDefinition(_))), "{resumed:?}");
+    assert!(
+        matches!(started, Err(WorkflowError::InvalidDefinition(_))),
+        "{started:?}"
+    );
+    assert!(
+        matches!(resumed, Err(WorkflowError::InvalidDefinition(_))),
+        "{resumed:?}"
+    );
     // The refused start created no execution, and nothing ran
     let after = dynamic
         .list_executions_by_status(
@@ -1808,7 +2177,11 @@ async fn a_stored_definition_with_repeated_ids_is_refused_when_an_execution_star
 async fn resume_delayed_branch(recorded_input: Value) -> (Duration, Vec<(u32, StepStatus)>) {
     let storage = in_memory_storage().await;
     let delayed = json!({"id": "x", "action": "succeed", "delay_ms": 20_000});
-    let parallel = step_of("p", StepType::StepTypeParallel, json!({"branches": [delayed]}));
+    let parallel = step_of(
+        "p",
+        StepType::StepTypeParallel,
+        json!({"branches": [delayed]}),
+    );
     let (ctx, id) = setup(&storage, vec![parallel], json!({"n": 1})).await;
     seed(
         &storage,
@@ -1824,7 +2197,10 @@ async fn resume_delayed_branch(recorded_input: Value) -> (Duration, Vec<(u32, St
     // The clock is read inside the paused-clock future, so `took` is virtual time
     let took = run_in_virtual_time(async {
         let started = Instant::now();
-        executor(&storage).execute_from_state(&ctx, &id).await.unwrap();
+        executor(&storage)
+            .execute_from_state(&ctx, &id)
+            .await
+            .unwrap();
         started.elapsed()
     })
     .await;
@@ -1836,7 +2212,10 @@ async fn resume_delayed_branch(recorded_input: Value) -> (Duration, Vec<(u32, St
 async fn a_reused_branch_skips_its_delay_but_one_that_must_rerun_waits_it_out() {
     // The recorded input matches: the row is reused and the 20 s delay is skipped
     let (took, rows) = resume_delayed_branch(json!({"n": 1})).await;
-    assert!(took < Duration::from_secs(10), "waited {took:?} for a branch that was skipped");
+    assert!(
+        took < Duration::from_secs(10),
+        "waited {took:?} for a branch that was skipped"
+    );
     assert_eq!(rows, vec![(1, COMPLETED)]);
 
     // A COMPLETED row for another input is not reusable: the branch runs again, delay included
@@ -1870,12 +2249,18 @@ async fn a_signal_wait_is_woken_by_the_bell_and_not_by_a_poll() {
         let executor = executor(&storage);
         async move { executor.wait_for_signal(&ctx, "e1", "go", None).await }
     });
-    assert!(yield_until(|| probe.signal_checks() == 1).await, "the wait never checked");
+    assert!(
+        yield_until(|| probe.signal_checks() == 1).await,
+        "the wait never checked"
+    );
 
     probe.deliver_fake_signal(json!({"ok": true}));
     bell.notify_waiters();
 
-    assert!(yield_until(|| waiter.is_finished()).await, "the bell did not wake the wait");
+    assert!(
+        yield_until(|| waiter.is_finished()).await,
+        "the bell did not wake the wait"
+    );
     assert_eq!(waiter.await.unwrap().unwrap(), Some(json!({"ok": true})));
     assert_eq!(probe.signal_checks(), 2);
     assert_eq!(started.elapsed(), Duration::ZERO);

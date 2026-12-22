@@ -85,7 +85,11 @@ mod tests {
             ("", None),
         ];
         for (content_type, kind) in cases {
-            assert_eq!(GrpcKind::of_content_type(content_type), kind, "{content_type}");
+            assert_eq!(
+                GrpcKind::of_content_type(content_type),
+                kind,
+                "{content_type}"
+            );
         }
     }
 
@@ -99,7 +103,10 @@ mod tests {
     fn the_header_is_read_and_a_missing_one_is_not_grpc() {
         let mut headers = HeaderMap::new();
         assert_eq!(GrpcKind::of_headers(&headers), None);
-        headers.insert(header::CONTENT_TYPE, "application/grpc-web+proto".parse().unwrap());
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/grpc-web+proto".parse().unwrap(),
+        );
         assert_eq!(GrpcKind::of_headers(&headers), Some(GrpcKind::Web));
     }
 }

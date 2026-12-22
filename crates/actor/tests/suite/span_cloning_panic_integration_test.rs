@@ -100,16 +100,24 @@ async fn test_span_cloning_panic_reproduction() {
     let _guard = span.enter();
 
     // Spawn actor from within the span (simulating actor spawned from gRPC handler)
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let mut actor = actor_with_default_service_locator(
         format!("test-actor-{}", Ulid::new()),
         Box::new(actor_impl),
         mailbox_pair,
         "test-tenant".to_string(),
-        "test-namespace".to_string())
+        "test-namespace".to_string(),
+    )
     .await;
 
     // Start actor (this spawns a tokio task that inherits the tracing context)
@@ -189,7 +197,12 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
         let actor_impl = TestActor::new(processed.clone());
 
         let mailbox_pair = Mailbox::new(
-            MailboxConfig::default(), format!("mailbox-{}-{}", i, Ulid::new()), String::new(), String::new(), None, None,
+            MailboxConfig::default(),
+            format!("mailbox-{}-{}", i, Ulid::new()),
+            String::new(),
+            String::new(),
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -199,7 +212,8 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
             Box::new(actor_impl),
             mailbox_pair,
             "test-tenant".to_string(),
-            "test-namespace".to_string())
+            "test-namespace".to_string(),
+        )
         .await;
 
         let handle = actor.start().await.expect("Actor should start");
@@ -235,5 +249,4 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
             }
         }
     }
-
 }

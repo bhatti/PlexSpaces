@@ -23,14 +23,13 @@ use plexspaces_proto::workflow::v1::{
     workflow_service_server::WorkflowService, CancelExecutionRequest, CreateDefinitionRequest,
     DeleteDefinitionRequest, GetDefinitionRequest, GetExecutionRequest, GetStepExecutionsRequest,
     ListDefinitionsRequest, ListExecutionsRequest, QueryExecutionRequest, SignalExecutionRequest,
-    StartExecutionRequest, UpdateDefinitionRequest,
-    WorkflowDefinition as ProtoWorkflowDefinition,
+    StartExecutionRequest, UpdateDefinitionRequest, WorkflowDefinition as ProtoWorkflowDefinition,
 };
 use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 use plexspaces_workflow::storage::{SqlWorkflowStorage, WorkflowStorage};
-use plexspaces_workflow::{RunnerConfig, RunnerError, SystemClock, WorkflowRunner};
 use plexspaces_workflow::types::WorkflowError;
 use plexspaces_workflow::types::{ExecutionStatus, WorkflowExecutionExt};
+use plexspaces_workflow::{RunnerConfig, RunnerError, SystemClock, WorkflowRunner};
 use prost_types::value::Kind;
 use serde_json::json;
 use std::sync::Arc;
@@ -81,7 +80,9 @@ fn as_tenant<T>(body: T, tenant: &str, namespace: &str) -> Request<T> {
     request
         .metadata_mut()
         .insert("x-allowed-namespaces", "*".parse().unwrap());
-    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
     request
 }
 
@@ -167,7 +168,13 @@ async fn pending_execution_as(
     let owner = RequestContext::new_without_auth(tenant.into(), namespace.into());
     service
         .storage
-        .create_execution(&owner, "test-workflow", "1.0", json!({}), std::collections::HashMap::new())
+        .create_execution(
+            &owner,
+            "test-workflow",
+            "1.0",
+            json!({}),
+            std::collections::HashMap::new(),
+        )
         .await
         .unwrap()
 }
@@ -388,18 +395,25 @@ fn runner_refusals_map_to_retryable_grpc_statuses() {
     let at_capacity =
         WorkflowServiceImpl::runner_error_to_status(RunnerError::AtCapacity { limit: 2 });
     assert_eq!(at_capacity.code(), tonic::Code::ResourceExhausted);
-    assert!(at_capacity.message().contains("limit of 2"), "{}", at_capacity.message());
+    assert!(
+        at_capacity.message().contains("limit of 2"),
+        "{}",
+        at_capacity.message()
+    );
     // The same codes through the WorkflowError mapping (one mapping, no second copy)
-    let direct = WorkflowServiceImpl::workflow_error_to_status(WorkflowError::AtCapacity("x".into()));
+    let direct =
+        WorkflowServiceImpl::workflow_error_to_status(WorkflowError::AtCapacity("x".into()));
     assert_eq!(direct.code(), tonic::Code::ResourceExhausted);
 }
 
 #[test]
 fn a_transient_storage_failure_is_unavailable_and_a_permanent_one_is_internal() {
-    let transient =
-        WorkflowServiceImpl::workflow_error_to_status(WorkflowError::StorageUnavailable("busy".into()));
+    let transient = WorkflowServiceImpl::workflow_error_to_status(
+        WorkflowError::StorageUnavailable("busy".into()),
+    );
     assert_eq!(transient.code(), tonic::Code::Unavailable);
-    let permanent = WorkflowServiceImpl::workflow_error_to_status(WorkflowError::Storage("bad".into()));
+    let permanent =
+        WorkflowServiceImpl::workflow_error_to_status(WorkflowError::Storage("bad".into()));
     assert_eq!(permanent.code(), tonic::Code::Internal);
 }
 
@@ -430,7 +444,10 @@ async fn a_start_at_the_runners_limit_is_resource_exhausted() {
     });
     let storage: Arc<dyn WorkflowStorage> =
         Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-    let config = RunnerConfig { max_concurrent_runs: 1, ..RunnerConfig::default() };
+    let config = RunnerConfig {
+        max_concurrent_runs: 1,
+        ..RunnerConfig::default()
+    };
     let runner = WorkflowRunner::new(
         storage,
         dispatcher.clone(),
@@ -457,11 +474,21 @@ async fn a_start_at_the_runners_limit_is_resource_exhausted() {
         .await
         .unwrap();
 
-    service.start_execution(test_request(start_request(None))).await.unwrap();
+    service
+        .start_execution(test_request(start_request(None)))
+        .await
+        .unwrap();
     // The first run is inside its step, so the runner is full.
     dispatcher.started.notified().await;
-    let refused = service.start_execution(test_request(start_request(None))).await.unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
+    let refused = service
+        .start_execution(test_request(start_request(None)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        tonic::Code::ResourceExhausted,
+        "{refused:?}"
+    );
     assert!(refused.message().contains("limit"), "{}", refused.message());
 
     dispatcher.release.notify_one();
@@ -483,7 +510,10 @@ async fn test_get_execution() {
     let execution = response.execution.unwrap();
     assert_eq!(execution.execution_id, execution_id);
     assert_eq!(execution.definition_id, "test-workflow");
-    assert_eq!(execution.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        execution.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
 }
 
 #[tokio::test]
@@ -497,7 +527,9 @@ async fn test_start_execution_labels_are_returned_by_get_execution() {
         .await
         .unwrap();
     let mut request = start_request(None);
-    request.labels = [("team".to_string(), "payments".to_string())].into_iter().collect();
+    request.labels = [("team".to_string(), "payments".to_string())]
+        .into_iter()
+        .collect();
 
     let execution_id = service
         .start_execution(test_request(request.clone()))
@@ -528,20 +560,28 @@ async fn test_start_execution_input_is_any_json_value() {
             Some(prost_types::Value {
                 kind: Some(Kind::ListValue(prost_types::ListValue {
                     values: vec![
-                        prost_types::Value { kind: Some(Kind::NumberValue(1.0)) },
-                        prost_types::Value { kind: Some(Kind::StringValue("x".to_string())) },
+                        prost_types::Value {
+                            kind: Some(Kind::NumberValue(1.0)),
+                        },
+                        prost_types::Value {
+                            kind: Some(Kind::StringValue("x".to_string())),
+                        },
                     ],
                 })),
             }),
             Some(json!([1, "x"])),
         ),
         (
-            Some(prost_types::Value { kind: Some(Kind::NumberValue(7.0)) }),
+            Some(prost_types::Value {
+                kind: Some(Kind::NumberValue(7.0)),
+            }),
             Some(json!(7)),
         ),
         (
             // An explicit null is kept, not turned into the default {}
-            Some(prost_types::Value { kind: Some(Kind::NullValue(0)) }),
+            Some(prost_types::Value {
+                kind: Some(Kind::NullValue(0)),
+            }),
             Some(serde_json::Value::Null),
         ),
     ];
@@ -594,7 +634,11 @@ async fn test_list_executions() {
         request_id: ulid::Ulid::new().to_string(),
     });
 
-    let response = service.list_executions(list_req).await.unwrap().into_inner();
+    let response = service
+        .list_executions(list_req)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(response.executions.len(), 3);
     assert!(response
         .executions
@@ -704,7 +748,11 @@ async fn test_query_execution() {
         request_id: ulid::Ulid::new().to_string(),
     });
 
-    let response = service.query_execution(query_req).await.unwrap().into_inner();
+    let response = service
+        .query_execution(query_req)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         response.result,
         Some(prost_types::Value {
@@ -719,7 +767,11 @@ async fn test_query_execution() {
         request_id: ulid::Ulid::new().to_string(),
     });
 
-    let response = service.query_execution(query_req).await.unwrap().into_inner();
+    let response = service
+        .query_execution(query_req)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         response.result,
         Some(prost_types::Value {
@@ -803,7 +855,10 @@ async fn test_request_without_namespace_is_permission_denied() {
             "",
         ))
         .await;
-    assert_eq!(definition.unwrap_err().code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        definition.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
 
     let definitions = service
         .list_definitions(as_tenant(
@@ -818,7 +873,10 @@ async fn test_request_without_namespace_is_permission_denied() {
             "",
         ))
         .await;
-    assert_eq!(definitions.unwrap_err().code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        definitions.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
 
     let executions = service
         .list_executions(as_tenant(
@@ -836,10 +894,17 @@ async fn test_request_without_namespace_is_permission_denied() {
             "",
         ))
         .await;
-    assert_eq!(executions.unwrap_err().code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        executions.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
 
     let execution = service
-        .get_execution(as_tenant(get_execution_request(&execution_id), "tenant-a", ""))
+        .get_execution(as_tenant(
+            get_execution_request(&execution_id),
+            "tenant-a",
+            "",
+        ))
         .await;
     assert_eq!(execution.unwrap_err().code(), tonic::Code::PermissionDenied);
 }
@@ -851,7 +916,11 @@ async fn test_tenants_cannot_see_each_others_workflows() {
 
     // Tenant A sees both.
     service
-        .get_execution(as_tenant(get_execution_request(&execution_id), "tenant-a", "ns"))
+        .get_execution(as_tenant(
+            get_execution_request(&execution_id),
+            "tenant-a",
+            "ns",
+        ))
         .await
         .unwrap();
 
@@ -870,14 +939,25 @@ async fn test_tenants_cannot_see_each_others_workflows() {
     assert_eq!(get_definition.unwrap_err().code(), tonic::Code::NotFound);
 
     let get_execution = service
-        .get_execution(as_tenant(get_execution_request(&execution_id), "tenant-b", "ns"))
+        .get_execution(as_tenant(
+            get_execution_request(&execution_id),
+            "tenant-b",
+            "ns",
+        ))
         .await;
     assert_eq!(get_execution.unwrap_err().code(), tonic::Code::NotFound);
 
-    assert!(listed_definitions(&service, "tenant-b", "ns").await.is_empty());
-    assert!(listed_executions(&service, "tenant-b", "ns").await.is_empty());
+    assert!(listed_definitions(&service, "tenant-b", "ns")
+        .await
+        .is_empty());
+    assert!(listed_executions(&service, "tenant-b", "ns")
+        .await
+        .is_empty());
     // Tenant A's own listings still show its workflow
-    assert_eq!(listed_definitions(&service, "tenant-a", "ns").await.len(), 1);
+    assert_eq!(
+        listed_definitions(&service, "tenant-a", "ns").await.len(),
+        1
+    );
     assert_eq!(listed_executions(&service, "tenant-a", "ns").await.len(), 1);
 }
 
@@ -1028,7 +1108,11 @@ async fn test_execution_rpcs_reject_other_tenants_and_namespaces() {
 
     // The rejected cancellations left the owner's execution untouched.
     let execution = service
-        .get_execution(as_tenant(get_execution_request(&execution_id), "tenant-a", "ns"))
+        .get_execution(as_tenant(
+            get_execution_request(&execution_id),
+            "tenant-a",
+            "ns",
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1063,7 +1147,11 @@ async fn test_execution_rpcs_succeed_for_owner() {
         .unwrap();
 
     let execution = service
-        .get_execution(as_tenant(get_execution_request(&execution_id), "tenant-a", "ns"))
+        .get_execution(as_tenant(
+            get_execution_request(&execution_id),
+            "tenant-a",
+            "ns",
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1302,7 +1390,11 @@ fn list_definitions_page(page_size: i32, page_token: &str) -> ListDefinitionsReq
     }
 }
 
-fn list_executions_page(definition_id: &str, page_size: i32, page_token: &str) -> ListExecutionsRequest {
+fn list_executions_page(
+    definition_id: &str,
+    page_size: i32,
+    page_token: &str,
+) -> ListExecutionsRequest {
     ListExecutionsRequest {
         page_size,
         page_token: page_token.to_string(),
@@ -1319,7 +1411,14 @@ fn list_executions_page(definition_id: &str, page_size: i32, page_token: &str) -
 async fn test_list_definitions_pages_with_next_page_token() {
     let service = create_test_service().await;
     for index in 0..5 {
-        define_version(&service, "test-tenant", "test-ns", &format!("wf-{index}"), "1.0").await;
+        define_version(
+            &service,
+            "test-tenant",
+            "test-ns",
+            &format!("wf-{index}"),
+            "1.0",
+        )
+        .await;
     }
 
     let mut ids = Vec::new();
@@ -1347,7 +1446,10 @@ async fn test_list_definitions_pages_with_next_page_token() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((all.definitions.len(), all.next_page_token.as_str()), (5, ""));
+    assert_eq!(
+        (all.definitions.len(), all.next_page_token.as_str()),
+        (5, "")
+    );
 }
 
 #[tokio::test]
@@ -1360,13 +1462,21 @@ async fn test_page_size_is_clamped_and_a_negative_one_is_refused() {
         let response = service
             .list_definitions(test_request(list_definitions_page(page_size, "")))
             .await;
-        assert_eq!(response.unwrap().into_inner().definitions.len(), 1, "page_size {page_size}");
+        assert_eq!(
+            response.unwrap().into_inner().definitions.len(),
+            1,
+            "page_size {page_size}"
+        );
     }
     for page_size in [-1, i32::MIN] {
         let refused = service
             .list_definitions(test_request(list_definitions_page(page_size, "")))
             .await;
-        assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument, "{page_size}");
+        assert_eq!(
+            refused.unwrap_err().code(),
+            tonic::Code::InvalidArgument,
+            "{page_size}"
+        );
     }
 }
 
@@ -1388,16 +1498,32 @@ async fn test_a_bad_page_token_is_invalid_argument_and_a_foreign_one_too() {
         let refused = service
             .list_definitions(as_tenant(list_definitions_page(1, bad), "tenant-a", "ns"))
             .await;
-        assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument, "{bad}");
+        assert_eq!(
+            refused.unwrap_err().code(),
+            tonic::Code::InvalidArgument,
+            "{bad}"
+        );
     }
     // The token of tenant A, presented by tenant B or by another namespace of A
     for (tenant, namespace) in [("tenant-b", "ns"), ("tenant-a", "other")] {
         let refused = service
-            .list_definitions(as_tenant(list_definitions_page(1, &token), tenant, namespace))
+            .list_definitions(as_tenant(
+                list_definitions_page(1, &token),
+                tenant,
+                namespace,
+            ))
             .await
             .unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{tenant}/{namespace}");
-        assert!(refused.message().contains("another"), "{}", refused.message());
+        assert_eq!(
+            refused.code(),
+            tonic::Code::InvalidArgument,
+            "{tenant}/{namespace}"
+        );
+        assert!(
+            refused.message().contains("another"),
+            "{}",
+            refused.message()
+        );
     }
 }
 
@@ -1411,7 +1537,13 @@ async fn test_list_executions_pages_and_filters_by_definition_in_the_query() {
     for definition in ["wf-a", "wf-b", "wf-a", "wf-b", "wf-a", "wf-a"] {
         let id = service
             .storage
-            .create_execution(&owner, definition, "1.0", json!({}), std::collections::HashMap::new())
+            .create_execution(
+                &owner,
+                definition,
+                "1.0",
+                json!({}),
+                std::collections::HashMap::new(),
+            )
             .await
             .unwrap();
         created.push((definition, id));
@@ -1436,7 +1568,10 @@ async fn test_list_executions_pages_and_filters_by_definition_in_the_query() {
         tokens += 1;
     }
     assert_eq!(tokens, 2);
-    assert_eq!(seen, created.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        seen,
+        created.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>()
+    );
 
     // Filtered by definition: the filter is part of the storage query, so every page but the
     // last is full and a token never accompanies a page the filter emptied. wf-a has four
@@ -1452,7 +1587,10 @@ async fn test_list_executions_pages_and_filters_by_definition_in_the_query() {
                 .await
                 .unwrap()
                 .into_inner();
-            assert!(response.executions.iter().all(|e| e.definition_id == definition));
+            assert!(response
+                .executions
+                .iter()
+                .all(|e| e.definition_id == definition));
             seen_sizes.push(response.executions.len());
             matches.extend(response.executions.into_iter().map(|e| e.execution_id));
             token = response.next_page_token;
@@ -1460,8 +1598,11 @@ async fn test_list_executions_pages_and_filters_by_definition_in_the_query() {
                 break;
             }
         }
-        let expected: Vec<String> =
-            created.iter().filter(|(d, _)| *d == definition).map(|(_, id)| id.clone()).collect();
+        let expected: Vec<String> = created
+            .iter()
+            .filter(|(d, _)| *d == definition)
+            .map(|(_, id)| id.clone())
+            .collect();
         assert_eq!(matches, expected, "{definition}");
         assert_eq!(seen_sizes, sizes, "{definition}: full pages, then the rest");
     }
@@ -1495,7 +1636,12 @@ async fn test_get_step_executions_pages_oldest_first() {
             .await
             .unwrap()
             .into_inner();
-        seen.extend(response.step_executions.into_iter().map(|s| s.step_execution_id));
+        seen.extend(
+            response
+                .step_executions
+                .into_iter()
+                .map(|s| s.step_execution_id),
+        );
         token = response.next_page_token;
         if token.is_empty() {
             break;
@@ -1510,7 +1656,14 @@ async fn test_the_latest_version_is_found_across_storage_pages() {
     // 1001 versions: more than one storage page of the maximum size (1000). In byte order the
     // last version is "1.999", in version order it is "1.1000".
     for minor in 0..=1000 {
-        define_version(&service, "test-tenant", "test-ns", "wf", &format!("1.{minor}")).await;
+        define_version(
+            &service,
+            "test-tenant",
+            "test-ns",
+            "wf",
+            &format!("1.{minor}"),
+        )
+        .await;
     }
     assert_eq!(latest_version(&service, "wf").await, "1.1000");
 }
@@ -1533,15 +1686,24 @@ mod namespace_auth {
                 // The storage refuses an empty namespace for everyone with its own
                 // `PermissionDenied` ("Permission denied"); past the grant check the call may
                 // end there, with a message other than the grant's fixed one.
-                assert_outcome(&label, result, caller.is_denied(case), &[Code::Ok, Code::PermissionDenied]);
+                assert_outcome(
+                    &label,
+                    result,
+                    caller.is_denied(case),
+                    &[Code::Ok, Code::PermissionDenied],
+                );
             }
         }
     }
 
     /// `message` from `caller` with the `x-namespace` header `OTHER`.
-    fn in_other<T>(caller: &plexspaces_actor::namespace_test_callers::Caller, message: T) -> Request<T> {
+    fn in_other<T>(
+        caller: &plexspaces_actor::namespace_test_callers::Caller,
+        message: T,
+    ) -> Request<T> {
         let mut call = request(caller, Case::Own, message);
-        call.metadata_mut().insert("x-namespace", OTHER.parse().unwrap());
+        call.metadata_mut()
+            .insert("x-namespace", OTHER.parse().unwrap());
         call
     }
 
@@ -1550,23 +1712,34 @@ mod namespace_auth {
         let service = create_test_service().await;
         let (restricted, wildcard) = (&CALLERS[0], &CALLERS[1]);
         service
-            .create_definition(in_other(wildcard, CreateDefinitionRequest {
-                definition: Some(proto_definition()),
-                request_id: ulid::Ulid::new().to_string(),
-            }))
+            .create_definition(in_other(
+                wildcard,
+                CreateDefinitionRequest {
+                    definition: Some(proto_definition()),
+                    request_id: ulid::Ulid::new().to_string(),
+                },
+            ))
             .await
             .unwrap();
 
         // A second definition and an execution of the first, both refused for the restricted caller.
-        let refused_definition = ProtoWorkflowDefinition { id: "intruder".to_string(), ..proto_definition() };
+        let refused_definition = ProtoWorkflowDefinition {
+            id: "intruder".to_string(),
+            ..proto_definition()
+        };
         let created = service
-            .create_definition(in_other(restricted, CreateDefinitionRequest {
-                definition: Some(refused_definition),
-                request_id: ulid::Ulid::new().to_string(),
-            }))
+            .create_definition(in_other(
+                restricted,
+                CreateDefinitionRequest {
+                    definition: Some(refused_definition),
+                    request_id: ulid::Ulid::new().to_string(),
+                },
+            ))
             .await;
         assert_outcome("create", created, true, &[]);
-        let started = service.start_execution(in_other(restricted, start_request(None))).await;
+        let started = service
+            .start_execution(in_other(restricted, start_request(None)))
+            .await;
         assert_outcome("start", started, true, &[]);
 
         let definitions = service
@@ -1576,14 +1749,21 @@ mod namespace_auth {
             .into_inner()
             .definitions;
         let ids: Vec<_> = definitions.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["test-workflow"], "the refused definition was not stored");
+        assert_eq!(
+            ids,
+            ["test-workflow"],
+            "the refused definition was not stored"
+        );
         let executions = service
             .list_executions(in_other(wildcard, list_executions_page("", 10, "")))
             .await
             .unwrap()
             .into_inner()
             .executions;
-        assert!(executions.is_empty(), "the refused execution was not started");
+        assert!(
+            executions.is_empty(),
+            "the refused execution was not started"
+        );
     }
 
     #[tokio::test]
@@ -1591,9 +1771,15 @@ mod namespace_auth {
         for caller in CALLERS.iter() {
             let service = create_test_service().await;
             let mut call = request(caller, Case::Own, list_definitions_page(10, ""));
-            call.metadata_mut().insert("x-namespace", OTHER.parse().unwrap());
+            call.metadata_mut()
+                .insert("x-namespace", OTHER.parse().unwrap());
             let denied = matches!(caller.name, "restricted" | "no claim");
-            assert_outcome(caller.name, service.list_definitions(call).await, denied, &[Code::Ok]);
+            assert_outcome(
+                caller.name,
+                service.list_definitions(call).await,
+                denied,
+                &[Code::Ok],
+            );
         }
     }
 }
@@ -1602,14 +1788,25 @@ mod namespace_auth {
 async fn list_executions_refuses_filters_the_storage_cannot_apply() {
     let service = create_test_service().await;
     let mut request = ListExecutionsRequest::default();
-    request.label_filter.insert("team".to_string(), "a".to_string());
-    let status = service.list_executions(test_request(request)).await.unwrap_err();
+    request
+        .label_filter
+        .insert("team".to_string(), "a".to_string());
+    let status = service
+        .list_executions(test_request(request))
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
     let request = ListExecutionsRequest {
-        started_after: Some(prost_types::Timestamp { seconds: 1, nanos: 0 }),
+        started_after: Some(prost_types::Timestamp {
+            seconds: 1,
+            nanos: 0,
+        }),
         ..Default::default()
     };
-    let status = service.list_executions(test_request(request)).await.unwrap_err();
+    let status = service
+        .list_executions(test_request(request))
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }

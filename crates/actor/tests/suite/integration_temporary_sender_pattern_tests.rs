@@ -6,8 +6,8 @@
 
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{
-    Actor, ActorContext, ActorId, ActorRegistrationParams, ActorRegistry,
-    BehaviorError, BehaviorType, Message, RequestContextExt,
+    Actor, ActorContext, ActorId, ActorRegistrationParams, ActorRegistry, BehaviorError,
+    BehaviorType, Message, RequestContextExt,
 };
 use plexspaces_actor::{ActorBuilder, ActorRef};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
@@ -208,13 +208,17 @@ impl GenServer for ForwarderActor {
         // Use ActorRegistry.ask() — it routes locally for actors registered on this node and
         // via gRPC for genuinely remote actors.  This avoids the ActorRef::remote restriction
         // that rejects refs pointing at the local node.
-        let registry = ctx
-            .service_locator
-            .actor_registry()
-            .await
-            .ok_or_else(|| BehaviorError::ProcessingError("ActorRegistry unavailable".into()))?;
+        let registry =
+            ctx.service_locator.actor_registry().await.ok_or_else(|| {
+                BehaviorError::ProcessingError("ActorRegistry unavailable".into())
+            })?;
         let reply = registry
-            .ask(&routing_ctx, &target_id, forward_msg, Duration::from_secs(5))
+            .ask(
+                &routing_ctx,
+                &target_id,
+                forward_msg,
+                Duration::from_secs(5),
+            )
             .await
             .map_err(|e| BehaviorError::ProcessingError(format!("Forward ask failed: {}", e)))?;
 
@@ -361,17 +365,26 @@ async fn test_local_actor_calling_ask_of_remote_actor() {
     let counter_id = genserver_actor_id("counter", &local_node_id, "default");
     let mut mailbox_config = MailboxConfig::default();
     mailbox_config.capacity = 1000;
-    let (mailbox_counter_inner, mut mailbox_counter_receiver) =
-        Mailbox::new(mailbox_config, counter_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mailbox_counter_inner, mut mailbox_counter_receiver) = Mailbox::new(
+        mailbox_config,
+        counter_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox_counter = Arc::new(mailbox_counter_inner);
     let sender_counter: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
         counter_id.clone(),
         "default".to_string(),
         "default".to_string(),
         Arc::clone(&mailbox_counter),
-        node1_service_locator.actor_registry().await.expect("actor registry"),
+        node1_service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -390,7 +403,8 @@ async fn test_local_actor_calling_ask_of_remote_actor() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Spawn task to handle messages and reply via ActorRegistry (simpler and more robust)
     let actor_registry1_clone = actor_registry1.clone();
@@ -511,17 +525,26 @@ async fn test_chained_asks_multi_node() {
     let counter_id = genserver_actor_id("counter", &local_node_id, "default");
     let mut mailbox_config = MailboxConfig::default();
     mailbox_config.capacity = 1000;
-    let (mailbox_counter_inner, mut mailbox_counter_receiver) =
-        Mailbox::new(mailbox_config, counter_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mailbox_counter_inner, mut mailbox_counter_receiver) = Mailbox::new(
+        mailbox_config,
+        counter_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox_counter = Arc::new(mailbox_counter_inner);
     let sender_counter: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
         counter_id.clone(),
         "default".to_string(),
         "default".to_string(),
         Arc::clone(&mailbox_counter),
-        node1_service_locator.actor_registry().await.expect("actor registry"),
+        node1_service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -540,7 +563,8 @@ async fn test_chained_asks_multi_node() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Spawn task to handle messages and reply via ActorRegistry (simpler and more robust)
     let actor_registry1_clone = actor_registry1.clone();
@@ -659,17 +683,26 @@ async fn test_concurrent_asks_multi_node() {
     let counter_id = genserver_actor_id("counter", &local_node_id, "default");
     let mut mailbox_config = MailboxConfig::default();
     mailbox_config.capacity = 1000;
-    let (mailbox_counter_inner, mut mailbox_counter_receiver) =
-        Mailbox::new(mailbox_config, counter_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mailbox_counter_inner, mut mailbox_counter_receiver) = Mailbox::new(
+        mailbox_config,
+        counter_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox_counter = Arc::new(mailbox_counter_inner);
     let sender_counter: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
         counter_id.clone(),
         "default".to_string(),
         "default".to_string(),
         Arc::clone(&mailbox_counter),
-        node1_service_locator.actor_registry().await.expect("actor registry"),
+        node1_service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -688,7 +721,8 @@ async fn test_concurrent_asks_multi_node() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Spawn task to handle messages and reply via ActorRegistry (simpler and more robust)
     let actor_registry1_clone = actor_registry1.clone();

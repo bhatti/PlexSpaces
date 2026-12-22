@@ -63,6 +63,8 @@ impl ActorFactoryImpl {
         ))
     }
 
+    /// Refuses a caller whose tenant or namespace differs from the actor's; an empty caller
+    /// namespace skips the namespace check.
     pub(super) fn validate_actor_scope(
         ctx: &RequestContext,
         actor_id: &ActorId,
@@ -114,7 +116,12 @@ impl ActorFactoryImpl {
         // scope.
         if let Some(manager) = self.service_locator.virtual_actor_manager().await {
             if let Some(metadata) = manager.resolve_metadata(ctx, actor_id).await {
-                Self::validate_actor_scope(ctx, actor_id, metadata.tenant_id(), metadata.namespace())?;
+                Self::validate_actor_scope(
+                    ctx,
+                    actor_id,
+                    metadata.tenant_id(),
+                    metadata.namespace(),
+                )?;
                 return Ok(StopTarget {
                     namespace: metadata.namespace().to_string(),
                     running: false,

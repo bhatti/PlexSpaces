@@ -16,53 +16,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! HealthService helper functions for unified creation and registration
-//!
-//! ## Purpose
-//! Provides unified helper functions to create and register HealthService
-//! in ServiceLocator, ensuring consistent shutdown behavior across Node
-//! and test/example code.
+//! Builds the health reporter so Node and tests share one shutdown path: the reporter's
+//! `begin_shutdown` raises the `ServiceLocator` shutdown flag.
 
 use plexspaces_actor::PlexSpacesHealthReporter;
 use plexspaces_proto::system::v1::HealthProbeConfig;
 use plexspaces_services::ServiceLocatorImpl;
 use std::sync::Arc;
 
-/// Create and register HealthService in ServiceLocator
+/// Creates the health reporter plus its gRPC service (register the latter on the server).
+/// `config` of `None` uses `HealthProbeConfig::default()`.
 ///
-/// ## Purpose
-/// Creates a HealthService (PlexSpacesHealthReporter) and registers it in
-/// ServiceLocator as the source of truth for shutdown. This ensures consistent
-/// shutdown behavior across all components.
-///
-/// ## Arguments
-/// * `service_locator` - ServiceLocatorImpl to register HealthService in
-/// * `config` - Optional HealthProbeConfig (uses default if None)
-///
-/// ## Returns
-/// Tuple of:
-/// - `Arc<PlexSpacesHealthReporter>`: HealthService instance
-/// - gRPC health service for server registration
-///
-/// ## Behavior
-/// 1. Creates HealthService with ServiceLocator reference
-/// 2. Registers HealthService in ServiceLocator
-/// 3. HealthService.begin_shutdown() will update ServiceLocator.shutdown_flag
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_node::health_service_helpers::create_and_register_health_service;
-///
-/// let (health_reporter, health_service) = create_and_register_health_service(
-///     service_locator_impl.clone(),
-///     None
-/// ).await;
-///
-/// // Register with gRPC server
-/// Server::builder()
-///     .add_service(health_service)
-///     .serve(addr).await?;
-/// ```
+/// The reporter is the source of truth for shutdown: its hook raises the locator's flag.
 pub async fn create_and_register_health_service(
     service_locator_impl: Arc<ServiceLocatorImpl>,
     config: Option<HealthProbeConfig>,
@@ -85,16 +50,7 @@ pub async fn create_and_register_health_service(
     (health_reporter, health_service)
 }
 
-/// Create HealthService with default configuration
-///
-/// ## Purpose
-/// Convenience function to create HealthService with default config.
-///
-/// ## Arguments
-/// * `service_locator_impl` - ServiceLocatorImpl to register HealthService in
-///
-/// ## Returns
-/// Tuple of HealthService and gRPC service
+/// [`create_and_register_health_service`] with the default probe config.
 pub async fn create_default_health_service(
     service_locator_impl: Arc<ServiceLocatorImpl>,
 ) -> (

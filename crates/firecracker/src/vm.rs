@@ -18,18 +18,8 @@
 
 //! # Firecracker VM Lifecycle Management
 //!
-//! ## Purpose
-//! Provides high-level VM lifecycle management wrapping the Firecracker API client.
-//!
-//! ## Architecture Context
-//! This module implements the VM abstraction for PlexSpaces, managing the full
-//! lifecycle of Firecracker microVMs from creation through shutdown.
-//!
-//! ## Why This Exists
-//! - Higher-level API than FirecrackerApiClient (config → running VM)
-//! - Manages Firecracker process lifecycle (spawn, monitor, kill)
-//! - Tracks VM state transitions (Created → Ready → Booting → Running → Stopped)
-//! - Provides error recovery and cleanup
+//! Owns one Firecracker process and takes it from config to a running VM over the REST API
+//! client. State goes Created → Ready → Booting → Running → Stopped (or Failed).
 //!
 //! ## Design Decisions
 //! - Each `FirecrackerVm` instance manages ONE microVM
@@ -41,31 +31,6 @@
 //!   detached task when a Tokio runtime is available
 //! - Waiting is event driven where the OS allows it (process exit, socket connect) and
 //!   bounded by [`VmTimeouts`]
-//!
-//! ## Usage
-//! ```rust,no_run
-//! use plexspaces_firecracker::{FirecrackerVm, VmConfig, VmState};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = VmConfig::default();
-//! let mut vm = FirecrackerVm::create(config).await?;
-//!
-//! // Spawn Firecracker and configure machine, kernel, drives and interfaces
-//! vm.start_firecracker().await?;
-//!
-//! // Boot VM (< 200ms target)
-//! vm.boot().await?;
-//! assert_eq!(vm.state(), VmState::Running);
-//!
-//! // Pause/resume
-//! vm.pause().await?;
-//! vm.resume().await?;
-//!
-//! // Stop VM
-//! vm.stop().await?;
-//! # Ok(())
-//! # }
-//! ```
 
 use crate::api_client::FirecrackerApiClient;
 use crate::config::VmConfig;
@@ -83,7 +48,6 @@ use tokio::time::{sleep, timeout, Duration};
 
 /// VM state enumeration
 ///
-/// ## Purpose
 /// Tracks the lifecycle state of a Firecracker microVM.
 ///
 /// ## State Transitions
@@ -126,7 +90,6 @@ pub enum VmState {
 
 /// Bounds on every wait of the VM lifecycle.
 ///
-/// ## Purpose
 /// Each wait ends when its event happens (process exit, socket accepting connections,
 /// instance reporting `Running`) or when its bound elapses; the poll interval only says how
 /// often the conditions that have no event are re-checked.
@@ -164,7 +127,6 @@ struct ActiveRuntime {
 
 /// Firecracker VM instance
 ///
-/// ## Purpose
 /// High-level abstraction for managing a single Firecracker microVM.
 ///
 /// ## Why This Exists
@@ -177,24 +139,6 @@ struct ActiveRuntime {
 /// - One instance = one microVM
 /// - The runtime directory defaults to [`crate::runtime_dir::default_root`]
 /// - Firecracker binary path configurable (default: /usr/bin/firecracker)
-///
-/// ## Example
-/// ```rust,no_run
-/// # use plexspaces_firecracker::{FirecrackerVm, VmConfig};
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let config = VmConfig {
-///     vm_id: ulid::Ulid::new().to_string(),
-///     vcpu_count: 2,
-///     mem_size_mib: 512,
-///     ..Default::default()
-/// };
-///
-/// let mut vm = FirecrackerVm::create(config).await?;
-/// vm.start_firecracker().await?;
-/// vm.boot().await?;
-/// # Ok(())
-/// # }
-/// ```
 pub struct FirecrackerVm {
     /// VM configuration
     config: VmConfig,
@@ -247,27 +191,11 @@ impl std::fmt::Debug for FirecrackerVm {
 impl FirecrackerVm {
     /// Create new VM instance (but don't start Firecracker yet)
     ///
-    /// ## Arguments
-    /// * `config` - VM configuration
-    ///
-    /// ## Returns
-    /// New VM in Created state
-    ///
     /// ## Errors
     /// Those of [`VmConfig::validate`]: a bad VM id, vCPU count or memory size.
     ///
     /// ## Design Notes
     /// This is async but returns immediately. No I/O happens until `start_firecracker()`.
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerVm, VmConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let config = VmConfig::default();
-    /// let vm = FirecrackerVm::create(config).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn create(config: VmConfig) -> FirecrackerResult<Self> {
         config.validate()?;
 
@@ -295,9 +223,6 @@ impl FirecrackerVm {
 
     /// Start Firecracker process and configure VM
     ///
-    /// ## Returns
-    /// `Ok(())` on success, VM state transitions to Ready
-    ///
     /// ## Errors
     /// - [`FirecrackerError::VmCreationFailed`]: Firecracker binary not found, exited, or did
     ///   not open its API socket in time
@@ -312,16 +237,6 @@ impl FirecrackerVm {
     ///
     /// On any error the process is killed and the files and TAP devices created so far are
     /// removed; the VM stays in `Created`.
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerVm, VmConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let mut vm = FirecrackerVm::create(VmConfig::default()).await?;
-    /// vm.start_firecracker().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn start_firecracker(&mut self) -> FirecrackerResult<()> {
         if self.state != VmState::Created {
             return Err(FirecrackerError::VmOperationFailed(format!(
@@ -551,28 +466,11 @@ impl FirecrackerVm {
 
     /// Boot VM (start kernel execution)
     ///
-    /// ## Returns
-    /// `Ok(())` on success, VM state transitions to Running
-    ///
     /// ## Errors
     /// - [`FirecrackerError::VmBootFailed`]: Kernel failed to boot, the process exited, or
     ///   the instance did not report `Running` within [`VmTimeouts::boot`]. The VM is then
     ///   `Failed`; call [`FirecrackerVm::stop`] to release it.
     /// - [`FirecrackerError::VmOperationFailed`]: VM not in Ready state
-    ///
-    /// ## Performance
-    /// Target: < 200ms (goal: < 125ms)
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerVm, VmConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let mut vm = FirecrackerVm::create(VmConfig::default()).await?;
-    /// # vm.start_firecracker().await?;
-    /// vm.boot().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn boot(&mut self) -> FirecrackerResult<()> {
         if self.state != VmState::Ready {
             return Err(FirecrackerError::VmOperationFailed(format!(
@@ -635,9 +533,6 @@ impl FirecrackerVm {
 
     /// Pause VM execution
     ///
-    /// ## Returns
-    /// `Ok(())` on success, VM state transitions to Paused
-    ///
     /// ## Errors
     /// - [`FirecrackerError::VmOperationFailed`]: VM not in Running state
     pub async fn pause(&mut self) -> FirecrackerResult<()> {
@@ -659,9 +554,6 @@ impl FirecrackerVm {
 
     /// Resume paused VM execution
     ///
-    /// ## Returns
-    /// `Ok(())` on success, VM state transitions to Running
-    ///
     /// ## Errors
     /// - [`FirecrackerError::VmOperationFailed`]: VM not in Paused state
     pub async fn resume(&mut self) -> FirecrackerResult<()> {
@@ -682,9 +574,6 @@ impl FirecrackerVm {
     }
 
     /// Stop VM (graceful shutdown)
-    ///
-    /// ## Returns
-    /// `Ok(())` on success, VM state transitions to Stopped
     ///
     /// ## Side Effects
     /// - A booted VM gets Ctrl+Alt+Del and up to [`VmTimeouts::stop_grace`] to exit
@@ -720,9 +609,6 @@ impl FirecrackerVm {
 
     /// Waits for the Firecracker process to exit (the guest powered off, or it crashed), then
     /// releases the VM's host resources.
-    ///
-    /// ## Returns
-    /// The exit status; the VM is `Stopped` for a clean exit and `Failed` otherwise.
     ///
     /// ## Errors
     /// [`FirecrackerError::VmOperationFailed`] when no process was started.
@@ -773,17 +659,6 @@ impl FirecrackerVm {
     }
 
     /// Set Firecracker binary path (default: /usr/bin/firecracker)
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerVm, VmConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut vm = FirecrackerVm::create(VmConfig::default()).await?;
-    /// vm.set_firecracker_binary("/usr/local/bin/firecracker");
-    /// vm.start_firecracker().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn set_firecracker_binary<P: Into<PathBuf>>(&mut self, path: P) {
         self.firecracker_binary = path.into();
     }
@@ -805,17 +680,6 @@ impl FirecrackerVm {
     }
 
     /// Disable seccomp filtering (useful in Docker/emulated environments)
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerVm, VmConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut vm = FirecrackerVm::create(VmConfig::default()).await?;
-    /// vm.disable_seccomp();
-    /// vm.start_firecracker().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn disable_seccomp(&mut self) {
         self.no_seccomp = true;
     }

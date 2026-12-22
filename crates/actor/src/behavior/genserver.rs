@@ -24,144 +24,62 @@ use plexspaces_proto::common::v1::Message;
 use super::message_type::{MessageType, MessageTypeExt};
 use crate::{Actor, BehaviorError};
 
-/// GenServer-like behavior trait for request/reply patterns
+/// Request/reply behavior (Erlang `gen_server:call`): the caller waits for an answer.
 ///
-/// ## Design Philosophy
-/// GenServer handles ONLY synchronous requests (request-reply pattern).
-/// For fire-and-forget events, use GenEvent instead.
+/// Implement [`Actor::handle_message`] to call [`Self::route_message`], and put your logic in
+/// [`Self::handle_request`]. A `call` message expects a reply; a `cast` message is
+/// fire-and-forget. For events with no reply use `GenEvent`. In application code the SDK macro
+/// `#[gen_server_actor]` writes this boilerplate for you.
 ///
-/// ## Single Handler
-/// - `handle_request`: Synchronous request-reply (expects response)
+/// # Examples
+/// ```rust,no_run
+/// use async_trait::async_trait;
+/// use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, GenServer};
+/// use plexspaces_proto::common::v1::Message;
 ///
-/// ## Why Only One Handler?
-/// - **Separation of concerns**: GenServer = requests, GenEvent = events
-/// - **Simpler mental model**: "GenServer handles calls, GenEvent handles events"
-/// - **Type-safe**: Return type enforces semantics (Message = must reply)
-/// - **Matches Erlang/OTP**: gen_server:call vs gen_event:notify
+/// struct Echo;
 ///
-/// ## Inspiration from Multiple Frameworks
-/// - **Erlang/OTP**: gen_server:call (request only)
-/// - **Orleans**: Grain methods returning `Task<T>` (request)
-/// - **Restate**: Exclusive handlers with return value
-/// - **Cloudflare Durable Objects**: fetch() HTTP request handler
-///
-/// ## Proto-First Design
-/// This trait implements the contract defined in proto/plexspaces/v1/behaviors.proto:
-/// ```protobuf
-/// service GenServerService {
-///   rpc HandleRequest(HandleRequestRequest) returns (HandleRequestResponse);
-/// }
-/// ```
-///
-/// ## Note
-/// For event handling (fire-and-forget), use GenEvent instead.
-///
-/// ## Example
-/// ```rust,ignore
-/// struct MyGenServer {
-///     state: MyState,
-/// }
-///
-/// impl ActorBehavior for MyGenServer {
-///     async fn handle_message(&mut self, ctx: BehaviorContext) -> Result<(), BehaviorError> {
-///         self.route_message(ctx).await
+/// #[async_trait]
+/// impl Actor for Echo {
+///     async fn handle_message(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
+///         self.route_message(ctx, msg).await
 ///     }
-///
 ///     fn behavior_type(&self) -> BehaviorType {
 ///         BehaviorType::GenServer
 ///     }
 /// }
 ///
-/// impl GenServer for MyGenServer {
-///     async fn handle_request(&mut self, msg: Message, ctx: &BehaviorContext) -> Result<Message, BehaviorError> {
-///         // Synchronous - MUST return a reply
-///         // Like: gen_server:call, Orleans Task<T>, Cloudflare fetch()
-///     }
-/// }
-///
-/// // For events, use GenEvent instead:
-/// impl ActorBehavior for MyGenEvent {
-///     async fn handle_message(&mut self, ctx: BehaviorContext) -> Result<(), BehaviorError> {
-///         // Handle events (fire-and-forget)
+/// #[async_trait]
+/// impl GenServer for Echo {
+///     async fn handle_request(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
+///         let reply = Message { payload: msg.payload.clone(), ..Default::default() };
+///         let correlation = (!msg.correlation_id.is_empty()).then_some(msg.correlation_id.as_str());
+///         ctx.send_reply(correlation, &msg.sender_id, ctx.actor_id().clone(), reply)
+///             .await
+///             .map_err(|e| BehaviorError::ProcessingError(e.to_string()))
 ///     }
 /// }
 /// ```
 #[async_trait]
-/// GenServer trait - OTP-inspired request/reply behavior
-///
-/// ## Purpose
-/// Trait for implementing GenServer-style actors that handle request/reply patterns.
-/// This is what you implement to create a GenServer actor.
-///
-/// ## Note
-/// Previously called `GenServerBehavior` - renamed to `GenServer` for consistency
-/// with the Actor trait (removed Behavior suffix).
 pub trait GenServer: Actor {
-    /// Handle synchronous request (expects reply)
+    /// Handles one `call` or `cast` message.
     ///
-    /// ## Semantics
-    /// - Handler uses ActorRef::send_reply() to send reply (Erlang-style)
-    /// - No need to return Message - reply is sent via ActorRef::send_reply()
-    /// - Blocks caller until reply is sent
-    ///
-    /// ## Similar To
-    /// - Erlang: `gen_server:handle_call(Message, From, State)` - `From` is sender PID, use `gen_server:reply(From, Reply)`
-    /// - Akka: `receive { case msg => sender() ! reply }` - `sender()` is ActorRef, reply goes directly
-    /// - Orleans: Grain method returning `Task<T>`
-    /// - Restate: Exclusive handler with return value
-    /// - Cloudflare: `fetch()` HTTP request handler
-    ///
-    /// ## Proto Definition
-    /// Maps to: `rpc HandleRequest(HandleRequestRequest) returns (HandleRequestResponse)`
-    ///
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by the message.
-    ///
-    /// ## Note
-    /// For fire-and-forget events, use GenEvent instead of GenServer.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// async fn handle_request(
-    ///     &mut self,
-    ///     ctx: &ActorContext,
-    ///     msg: Message,
-    /// ) -> Result<(), BehaviorError> {
-    ///     if !msg.sender_id.is_empty() {
-    ///         let mut reply = Message { payload: b"response".to_vec(), ..Default::default() };
-    ///         reply.receiver_id = msg.sender_id.clone();
-    ///         reply.sender_id = msg.receiver_id.clone();
-    ///         if !msg.correlation_id.is_empty() {
-    ///             reply.correlation_id = msg.correlation_id.clone();
-    ///         }
-    ///         let actor_service = ctx.service_locator.get_actor_service().await?;
-    ///         actor_service.send(&msg.sender_id, reply).await?;
-    ///     }
-    ///     Ok(())
-    /// }
-    /// ```
+    /// The reply is not returned: send it with `ctx.send_reply(...)`, addressed to
+    /// `msg.sender_id` with `msg.correlation_id` so the caller can match it. Return `Err` to
+    /// fail the request: a waiting caller then gets an error reply and the actor keeps
+    /// running (see [`Self::route_message`]).
     async fn handle_request(
         &mut self,
         ctx: &crate::ActorContext,
         msg: Message,
     ) -> Result<(), BehaviorError>;
 
-    /// Route message to appropriate handler based on MessageType
+    /// Routes a message by its type; call it from [`Actor::handle_message`].
     ///
-    /// This is a convenience method that Actor::handle_message can delegate to.
-    /// It examines the message type and calls the appropriate handler.
-    ///
-    /// ## Default Implementation
-    /// Routes based on MessageType:
-    /// - `MessageType::Call` → `handle_request()` (the reply is sent for the caller)
-    /// - `MessageType::Cast` → `handle_request()` (fire-and-forget: the result is ignored)
-    /// - `MessageType::Info` → `UnsupportedMessage` (use GenEvent for events)
-    ///
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by the message.
-    ///
-    /// ## Note
-    /// GenServer handles Call and Cast messages. For events (Info), use GenEvent instead.
+    /// - `call`: runs `handle_request`; if it fails, a waiting caller gets an error reply.
+    /// - `cast`: runs `handle_request` and ignores its result.
+    /// - `info`: `UnsupportedMessage` (events belong to `GenEvent`).
+    /// - A message whose sender is the actor itself is rejected with `ProcessingError`.
     async fn route_message(
         &mut self,
         ctx: &crate::ActorContext,
@@ -172,7 +90,7 @@ pub trait GenServer: Actor {
 
         match msg_type {
             MessageType::Call => {
-                // Capture what the reply needs before the message moves into the handler.
+                // The message moves into the handler, so keep the ids the error reply needs.
                 let call = CallInfo::of(&msg);
                 let result = self.handle_request(ctx, msg).await;
                 settle_call(ctx, &call, result).await

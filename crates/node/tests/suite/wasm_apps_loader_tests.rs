@@ -7,12 +7,12 @@
 //! for WASM applications and deploys them automatically on startup.
 
 use plexspaces_node::wasm_apps_loader::scan_wasm_apps_directory;
-use std::fs;
-use std::path::Path;
-use tempfile::TempDir;
 use plexspaces_test_utils::env::EnvGuard;
 use plexspaces_test_utils::test_db::TestDb;
 use serial_test::serial;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
 
 /// Create a valid minimal WASM file (just magic number + version)
 fn create_minimal_wasm() -> Vec<u8> {
@@ -30,7 +30,7 @@ max_restarts = 10
 max_restart_window_seconds = 60
 
 [[supervisor.children]]
-id = "worker-1"
+name = "worker-1"
 actor_type = "sample_worker_wasm"
 role = "worker"
 restart = "permanent"
@@ -75,7 +75,7 @@ fn test_scan_single_app_with_config() {
     fs::create_dir_all(&app_dir).unwrap();
     fs::write(app_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
     fs::write(
-        app_dir.join("application-spec.toml"),
+        app_dir.join("app-config.toml"),
         create_sample_config("2.0.0"),
     )
     .unwrap();
@@ -104,7 +104,7 @@ fn test_scan_multiple_apps() {
     fs::create_dir_all(&app_beta_dir).unwrap();
     fs::write(app_beta_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
     fs::write(
-        app_beta_dir.join("application-spec.toml"),
+        app_beta_dir.join("app-config.toml"),
         create_sample_config("3.0.0"),
     )
     .unwrap();
@@ -213,7 +213,10 @@ fn test_wasm_magic_number_validation() {
     ];
 
     for (idx, content) in invalid_contents.iter().enumerate() {
-        let invalid_dir = temp_dir.path().join("acme").join(format!("invalid_{}", idx));
+        let invalid_dir = temp_dir
+            .path()
+            .join("acme")
+            .join(format!("invalid_{}", idx));
         fs::create_dir_all(&invalid_dir).unwrap();
         fs::write(invalid_dir.join("app.wasm"), content).unwrap();
         let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
@@ -254,7 +257,7 @@ max_restarts = 5
 "#,
             strategy
         );
-        fs::write(app_dir.join("application-spec.toml"), config).unwrap();
+        fs::write(app_dir.join("app-config.toml"), config).unwrap();
     }
 
     let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
@@ -275,24 +278,24 @@ strategy = "one_for_one"
 max_restarts = 10
 
 [[supervisor.children]]
-id = "permanent-worker"
+name = "permanent-worker"
 actor_type = "restart_policy_demo"
 role = "worker"
 restart = "permanent"
 
 [[supervisor.children]]
-id = "transient-worker"
+name = "transient-worker"
 actor_type = "restart_policy_demo"
 role = "worker"
 restart = "transient"
 
 [[supervisor.children]]
-id = "temporary-worker"
+name = "temporary-worker"
 actor_type = "restart_policy_demo"
 role = "worker"
 restart = "temporary"
 "#;
-    fs::write(app_dir.join("application-spec.toml"), config).unwrap();
+    fs::write(app_dir.join("app-config.toml"), config).unwrap();
 
     let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
@@ -513,7 +516,10 @@ async fn test_node_startup_with_nonexistent_wasm_apps_dir() {
 
     // Set env var to nonexistent directory
     let mut env = EnvGuard::new();
-    env.set("PLEXSPACES_WASM_APPS_DIR", "/nonexistent/path/that/does/not/exist");
+    env.set(
+        "PLEXSPACES_WASM_APPS_DIR",
+        "/nonexistent/path/that/does/not/exist",
+    );
 
     // Create and start node - should not fail, just log warning
     let node = Arc::new(
@@ -571,5 +577,8 @@ fn test_webapps_directory_structure() {
         "WASM file should have correct magic number"
     );
 
-    eprintln!("✅ webapps calculator structure verified: calculator/app.wasm ({} bytes), application-spec.toml", wasm_bytes.len());
+    eprintln!(
+        "✅ webapps calculator structure verified: calculator/app.wasm ({} bytes), app-config.toml",
+        wasm_bytes.len()
+    );
 }

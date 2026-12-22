@@ -152,7 +152,10 @@ pub(super) fn start_order_error(error: OrderError<AppKey>) -> ApplicationError {
         OrderError::Cycle(path) => {
             ApplicationError::DependencyCycle(path.into_iter().map(|key| key.name).collect())
         }
-        OrderError::Unknown { from: Some(from), target } => ApplicationError::MissingDependency {
+        OrderError::Unknown {
+            from: Some(from),
+            target,
+        } => ApplicationError::MissingDependency {
             application: from.name,
             dependency: target.name,
         },
@@ -256,7 +259,8 @@ impl ApplicationManagerImpl {
     /// State and start timeout of `key`, or `None` if it is not registered.
     async fn state_and_start_timeout(&self, key: &AppKey) -> Option<(ApplicationState, Duration)> {
         let apps = self.applications.read().await;
-        apps.get(key).map(|instance| (instance.state.clone(), instance.start_timeout))
+        apps.get(key)
+            .map(|instance| (instance.state.clone(), instance.start_timeout))
     }
 
     /// Waits, for at most `limit`, until no application that depends on `key` is `Stopping`.
@@ -301,7 +305,10 @@ impl ApplicationManagerImpl {
         if !apps.contains_key(key) {
             return Err(not_found(requested));
         }
-        Ok(dependents_first(std::slice::from_ref(key), &live_dependents(&apps)))
+        Ok(dependents_first(
+            std::slice::from_ref(key),
+            &live_dependents(&apps),
+        ))
     }
 
     /// The names [`Self::stop`] would stop for `name`, in stop order (the live dependents first,
@@ -350,7 +357,10 @@ impl ApplicationManagerImpl {
     /// kept in place. The node uses it to order the stop plan it built from its release config
     /// and from the running applications.
     pub async fn order_for_stop(&self, keys: &[(String, String)]) -> Vec<(String, String)> {
-        let roots: Vec<AppKey> = keys.iter().map(|(tenant, name)| AppKey::new(tenant, name)).collect();
+        let roots: Vec<AppKey> = keys
+            .iter()
+            .map(|(tenant, name)| AppKey::new(tenant, name))
+            .collect();
         let dependents = live_dependents(&*self.applications.read().await);
         stop_order_within(roots, &dependents)
             .into_iter()

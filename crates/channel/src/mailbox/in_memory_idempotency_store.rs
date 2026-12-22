@@ -36,7 +36,9 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
-use plexspaces_service_traits::{IdempotencyClaim, IdempotencyResult, IdempotencyStatus, IdempotencyStore};
+use plexspaces_service_traits::{
+    IdempotencyClaim, IdempotencyResult, IdempotencyStatus, IdempotencyStore,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -89,13 +91,22 @@ impl Bucket {
     /// Insert `key` as the newest entry, evicting the oldest ones while the bucket is full.
     fn insert(&mut self, key: &str, state: State) {
         while self.entries.len() >= self.capacity {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
             self.entries.remove(&oldest);
         }
         let seq = self.next_seq;
         self.next_seq += 1;
         self.order.insert(seq, key.to_string());
-        self.entries.insert(key.to_string(), Entry { seq, written_at: Instant::now(), state });
+        self.entries.insert(
+            key.to_string(),
+            Entry {
+                seq,
+                written_at: Instant::now(),
+                state,
+            },
+        );
     }
 
     fn claim(&mut self, key: &str) -> IdempotencyClaim {
@@ -132,7 +143,11 @@ impl Bucket {
     }
 
     fn abort(&mut self, key: &str) {
-        if self.entries.get(key).is_some_and(|e| matches!(e.state, State::InFlight)) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|e| matches!(e.state, State::InFlight))
+        {
             self.remove(key);
         }
     }
@@ -178,11 +193,20 @@ impl InMemoryIdempotencyStore {
     ///   evicted when a new one does not fit.
     /// - `ttl`: how long an entry is remembered after it was last written.
     pub fn new(capacity_per_bucket: usize, ttl: Duration) -> Self {
-        Self { buckets: DashMap::new(), capacity_per_bucket, ttl }
+        Self {
+            buckets: DashMap::new(),
+            capacity_per_bucket,
+            ttl,
+        }
     }
 
     /// Run `f` on the bucket for the scope, creating it on first use.
-    fn with_bucket<R>(&self, tenant_id: &str, namespace: &str, f: impl FnOnce(&mut Bucket) -> R) -> R {
+    fn with_bucket<R>(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        f: impl FnOnce(&mut Bucket) -> R,
+    ) -> R {
         let scope = (tenant_id.to_string(), namespace.to_string());
         let bucket = match self.buckets.get(&scope) {
             Some(existing) => Arc::clone(&existing),
@@ -205,11 +229,21 @@ fn lock(bucket: &Mutex<Bucket>) -> MutexGuard<'_, Bucket> {
 
 #[async_trait]
 impl IdempotencyStore for InMemoryIdempotencyStore {
-    async fn claim(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<IdempotencyClaim> {
+    async fn claim(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<IdempotencyClaim> {
         Ok(self.with_bucket(tenant_id, namespace, |b| b.claim(key)))
     }
 
-    async fn peek(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<Option<IdempotencyStatus>> {
+    async fn peek(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<Option<IdempotencyStatus>> {
         Ok(self.with_bucket(tenant_id, namespace, |b| b.peek(key)))
     }
 
@@ -224,7 +258,12 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         Ok(())
     }
 
-    async fn abort_record(&self, tenant_id: &str, namespace: &str, key: &str) -> IdempotencyResult<()> {
+    async fn abort_record(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<()> {
         self.with_bucket(tenant_id, namespace, |b| b.abort(key));
         Ok(())
     }
@@ -261,7 +300,10 @@ mod tests {
             s.complete_record("t", "ns", &key, None).await.unwrap();
         }
         s.claim("t", "ns", "key_new").await.unwrap();
-        assert!(is_new(s.claim("t", "ns", "key0").await.unwrap()), "evicted key is new again");
+        assert!(
+            is_new(s.claim("t", "ns", "key0").await.unwrap()),
+            "evicted key is new again"
+        );
     }
 
     #[tokio::test]
@@ -312,7 +354,10 @@ mod tests {
         tokio::time::advance(Duration::from_secs(6)).await;
         // `late` (written at 0) is expired; `early` (rewritten at 6) is still live.
         assert_eq!(s.cleanup_expired().await.unwrap(), 1);
-        assert!(matches!(s.claim("t", "ns", "early").await.unwrap(), IdempotencyClaim::Completed(None)));
+        assert!(matches!(
+            s.claim("t", "ns", "early").await.unwrap(),
+            IdempotencyClaim::Completed(None)
+        ));
     }
 
     #[tokio::test(start_paused = true)]

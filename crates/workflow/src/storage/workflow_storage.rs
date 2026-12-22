@@ -18,13 +18,11 @@
 
 //! The workflow storage contract
 //!
-//! ## Purpose
 //! [`WorkflowStorage`] is the single contract between the workflow engine (the executor, the
 //! workflow actor, the gRPC and dashboard services, crash recovery) and the place workflow
 //! definitions, executions, step history and signals are kept. Consumers hold an
 //! `Arc<dyn WorkflowStorage>` and never name a backend.
 //!
-//! ## Architecture Context
 //! - [`SqlWorkflowStorage`](super::sql::SqlWorkflowStorage) (SQLite or PostgreSQL) and
 //!   `DynamoDBWorkflowStorage` (feature `ddb-backend`) implement it.
 //! - Which backend a node uses is chosen by configuration:
@@ -44,12 +42,9 @@
 //!   insert, a takeover). The four convenience wrappers (`create_execution`,
 //!   `update_execution_status`, `update_execution_output`, `create_step_execution`) are provided
 //!   once here on top of them, so they cannot drift between backends.
-//! - **`async_trait` and dynamic dispatch.** A storage call costs a database or network round
-//!   trip (microseconds to milliseconds); the boxed future and the vtable call of
-//!   `async_trait` are nanoseconds on top of that. Dynamic dispatch buys one executor, one
-//!   actor and one service for every backend without generics spreading through the crate.
-//!   `Arc<dyn WorkflowStorage>` is cloned (one atomic increment) where the executor hands the
-//!   storage to spawned tasks.
+//! - **`async_trait` and dynamic dispatch.** The boxed future and vtable call are nanoseconds
+//!   on top of a database or network round trip, and dynamic dispatch gives one executor, actor
+//!   and service for every backend without generics spreading through the crate.
 //! - **Tenant isolation is part of the contract.** Every method but the recovery scan takes a
 //!   [`RequestContext`] and must refuse an incomplete scope with `PermissionDenied` and report
 //!   an entity of another scope as `NotFound`. The one cross-tenant read,
@@ -57,7 +52,8 @@
 //!   [`RecoveryScope`] proof.
 //! - **Every list is a keyset page.** `list_definition_versions`, `list_definitions`,
 //!   `get_step_execution_history`, `list_executions_by_status` and `list_stale_executions` take
-//!   a [`CursorPageRequest`] and return a [`Page`]; an unbounded read is a defect. The contract, the same for all five and both backends:
+//!   a [`CursorPageRequest`] and return a [`Page`]; an unbounded read is a defect.
+//!   The contract, the same for all five and both backends:
 //!   - *Limit.* `limit` is `1..=MAX_PAGE_SIZE` (1000). The storage REJECTS 0 and anything above
 //!     with `InvalidDefinition`; it does not clamp. The services clamp what a client sends
 //!     (`clamp_page_size`) before they call.

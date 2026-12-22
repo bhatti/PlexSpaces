@@ -18,7 +18,6 @@
 
 //! Node-level service helpers.
 //!
-//! ## Purpose
 //! Holds the scope of the node-internal scheduling channels.
 //! The channel service itself is `plexspaces_channel::ChannelServiceImpl`, owned by the node.
 

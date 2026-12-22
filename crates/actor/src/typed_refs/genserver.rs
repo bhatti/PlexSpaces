@@ -25,57 +25,35 @@ use super::errors::GenServerError;
 use super::timeouts::DEFAULT_CALL_TIMEOUT;
 use crate::{ActorRef, Message, RequestContext};
 
-/// High-level GenServer actor handle with typed call/cast methods.
+/// Typed handle for a GenServer actor: `call` waits for a reply, `cast` does not.
+/// `message_type` is the operation name; payloads are JSON.
 ///
-/// Provides a clean API for request-reply (call) and fire-and-forget (cast)
-/// operations on GenServer actors. Eliminates manual Message construction.
-///
-/// ## Design Philosophy
-/// - **Typed API**: Generic methods with automatic serialization
-/// - **Clean Syntax**: `server.call("op", &req)` instead of manual Message
-/// - **Per-operation timeouts**: Each method has sensible defaults
-///
-/// ## Example
 /// ```ignore
-/// use plexspaces_actor::GenServerRef;
-///
-/// // Create from ActorRef
 /// let server = GenServerRef::new(actor_ref);
-///
-/// // Request-reply (call)
-/// let result: Response = server.call("process", &request).await?;
-///
-/// // Fire-and-forget (cast)
-/// server.cast("log", &log_data).await?;
+/// let result: Response = server.call(&ctx, "process", &request).await?;
+/// server.cast(&ctx, "log", &log_data).await?;
 /// ```
 pub struct GenServerRef {
     inner: ActorRef,
 }
 
 impl GenServerRef {
-    /// Create a new GenServerRef from an ActorRef.
+    /// Wraps `actor_ref`.
     pub fn new(actor_ref: ActorRef) -> Self {
         Self { inner: actor_ref }
     }
 
-    /// Get the actor ID.
+    /// The actor's id.
     pub fn id(&self) -> &str {
         self.inner.id()
     }
 
-    /// Get the underlying ActorRef for advanced use cases.
+    /// The underlying `ActorRef`.
     pub fn actor_ref(&self) -> &ActorRef {
         &self.inner
     }
 
-    /// Call the GenServer (request-reply).
-    ///
-    /// Sends a request and waits for a response. Uses `DEFAULT_CALL_TIMEOUT`.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let result: ExtractResult = extractor.call("extract", &document).await?;
-    /// ```
+    /// Sends `request` and waits for the reply, using `DEFAULT_CALL_TIMEOUT`.
     pub async fn call<I, O>(
         &self,
         ctx: &RequestContext,
@@ -90,7 +68,7 @@ impl GenServerRef {
             .await
     }
 
-    /// Call the GenServer with custom timeout.
+    /// Like [`call`](Self::call) with a custom timeout.
     pub async fn call_with_timeout<I, O>(
         &self,
         ctx: &RequestContext,
@@ -122,14 +100,7 @@ impl GenServerRef {
         })
     }
 
-    /// Cast to the GenServer (fire-and-forget).
-    ///
-    /// Sends a message without waiting for a response.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// server.cast("update_config", &new_config).await?;
-    /// ```
+    /// Sends `data` without waiting for a reply.
     pub async fn cast<T: Serialize>(
         &self,
         ctx: &RequestContext,

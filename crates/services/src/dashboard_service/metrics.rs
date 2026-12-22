@@ -101,17 +101,19 @@ impl DashboardMetricsQuery {
     /// samples and the renderer for text (two reads of the recorder that can disagree, and two
     /// answer builders to keep identical).
     fn answer(&self, exposition: &str) -> GetDashboardMetricsResponse {
-        let metrics = self.visibility.filter_metrics(
-            crate::metrics_service::parse_prometheus_text(
-                exposition,
-                &self.name_pattern,
-                &self.label_filter,
-            ),
-        );
+        let metrics =
+            self.visibility
+                .filter_metrics(crate::metrics_service::parse_prometheus_text(
+                    exposition,
+                    &self.name_pattern,
+                    &self.label_filter,
+                ));
         let definitions = if self.include_definitions {
             crate::metrics_service::unified_metric_definitions()
                 .into_iter()
-                .filter(|d| crate::metrics_service::metric_name_matches(&self.name_pattern, &d.name))
+                .filter(|d| {
+                    crate::metrics_service::metric_name_matches(&self.name_pattern, &d.name)
+                })
                 .collect()
         } else {
             vec![]
@@ -205,8 +207,10 @@ impl DashboardServiceImpl {
                 plexspaces_actor::grpc_connection_manager::ServiceType::ServiceNameMetricsService,
             )
             .await?;
-        let mut client =
-            plexspaces_actor::grpc_client!(plexspaces_proto::metrics::v1::metrics_service_client::MetricsServiceClient, channel);
+        let mut client = plexspaces_actor::grpc_client!(
+            plexspaces_proto::metrics::v1::metrics_service_client::MetricsServiceClient,
+            channel
+        );
         let get_req = plexspaces_proto::metrics::v1::GetMetricsRequest {
             request_id: ulid::Ulid::new().to_string(),
             name_pattern: req.name_pattern,
@@ -214,12 +218,13 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(get_req);
         *remote_req.metadata_mut() = Self::remote_metadata(&scope.caller);
-        let resp = self.peer_call(
-            "Remote metrics",
-            &req.node_id,
-            client.get_metrics(remote_req),
-        )
-        .await?;
+        let resp = self
+            .peer_call(
+                "Remote metrics",
+                &req.node_id,
+                client.get_metrics(remote_req),
+            )
+            .await?;
         Ok(Response::new(peer_metrics_table(
             &visibility,
             req.request_id,

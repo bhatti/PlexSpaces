@@ -18,7 +18,7 @@
 
 //! Error types of the typed references.
 
-/// Error type for GenServer operations.
+/// Errors from `GenServerRef`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum GenServerError {
     /// Serialization/deserialization error
@@ -51,7 +51,7 @@ impl GenServerError {
     }
 }
 
-/// Error type for FSM operations.
+/// Errors from `FsmRef`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum FsmError {
     /// Serialization/deserialization error
@@ -84,7 +84,7 @@ impl FsmError {
     }
 }
 
-/// Error type for event operations.
+/// Errors from `EventRef`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum EventError {
     /// Serialization error
@@ -112,9 +112,7 @@ impl EventError {
     }
 }
 
-/// Error type for workflow operations.
-///
-/// Provides detailed error categorization for workflow execution.
+/// Errors from `WorkflowRef`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WorkflowRefError {
     /// Serialization/deserialization error

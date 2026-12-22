@@ -18,13 +18,11 @@
 
 //! The step history an interrupted execution is resumed from
 //!
-//! ## Purpose
 //! [`ResumeLog`] is the snapshot of an execution's step history that the executor consults
 //! while it replays the walk of a resumed execution: which steps already finished (and what
 //! they produced), which rows a crashed node left RUNNING, and which attempt number the next
 //! run of a step gets.
 //!
-//! ## Architecture Context
 //! The executor reads the history ONCE, when a resume starts, with the
 //! [`RequestContext`] of the execution, so the tenant scope is the execution's own and a
 //! foreign tenant's history can never be read or skipped on. A fresh start uses
@@ -138,7 +136,14 @@ impl ResumeLog {
         ctx: &RequestContext,
         execution_id: &str,
     ) -> Result<Self, WorkflowError> {
-        Self::load_bounded(storage, ctx, execution_id, RESUME_PAGE_SIZE, MAX_RESUME_ROWS).await
+        Self::load_bounded(
+            storage,
+            ctx,
+            execution_id,
+            RESUME_PAGE_SIZE,
+            MAX_RESUME_ROWS,
+        )
+        .await
     }
 
     /// [`Self::load`] with the page size and the row cap as parameters, so that the paging and
@@ -159,9 +164,11 @@ impl ResumeLog {
             WorkflowError::Storage(message) => WorkflowError::Storage(format!(
                 "Cannot read the step history of execution '{execution_id}' to resume it: {message}"
             )),
-            WorkflowError::StorageUnavailable(message) => WorkflowError::StorageUnavailable(format!(
+            WorkflowError::StorageUnavailable(message) => {
+                WorkflowError::StorageUnavailable(format!(
                 "Cannot read the step history of execution '{execution_id}' to resume it: {message}"
-            )),
+            ))
+            }
             other => other,
         };
         let mut history = Vec::new();
@@ -222,9 +229,9 @@ impl ResumeLog {
         // Stable: rows of equal attempt keep their reversed list order (later first)
         completed.sort_by_key(|row| std::cmp::Reverse(row.attempt));
         let saw_completed = !completed.is_empty();
-        let reusable = completed.into_iter().find(|row| {
-            json_equivalent(&row.input_value().unwrap_or(Value::Null), input)
-        });
+        let reusable = completed
+            .into_iter()
+            .find(|row| json_equivalent(&row.input_value().unwrap_or(Value::Null), input));
         (saw_completed, reusable)
     }
 
@@ -279,7 +286,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn row(step: &str, status: StepStatus, attempt: u32, input: Value, output: Value) -> StepExecution {
+    fn row(
+        step: &str,
+        status: StepStatus,
+        attempt: u32,
+        input: Value,
+        output: Value,
+    ) -> StepExecution {
         StepExecution {
             step_id: step.to_string(),
             status: status as i32,
@@ -292,7 +305,10 @@ mod tests {
 
     #[test]
     fn numbers_are_compared_by_value_not_by_representation() {
-        assert!(json_equivalent(&json!({"n": 1, "l": [2, 3]}), &json!({"n": 1.0, "l": [2.0, 3]})));
+        assert!(json_equivalent(
+            &json!({"n": 1, "l": [2, 3]}),
+            &json!({"n": 1.0, "l": [2.0, 3]})
+        ));
         assert!(!json_equivalent(&json!({"n": 1}), &json!({"n": 2})));
         assert!(!json_equivalent(&json!({"n": 1}), &json!({"n": 1, "m": 1})));
         assert!(!json_equivalent(&json!([1]), &json!([1, 2])));
@@ -304,19 +320,46 @@ mod tests {
         let log = ResumeLog::from_history(
             "e",
             vec![
-                row("s", StepStatus::StepStatusCompleted, 1, json!({"a": 1}), json!("old")),
-                row("s", StepStatus::StepStatusCompleted, 2, json!({"a": 2}), json!("new")),
-                row("s", StepStatus::StepStatusFailed, 3, json!({"a": 2}), Value::Null),
+                row(
+                    "s",
+                    StepStatus::StepStatusCompleted,
+                    1,
+                    json!({"a": 1}),
+                    json!("old"),
+                ),
+                row(
+                    "s",
+                    StepStatus::StepStatusCompleted,
+                    2,
+                    json!({"a": 2}),
+                    json!("new"),
+                ),
+                row(
+                    "s",
+                    StepStatus::StepStatusFailed,
+                    3,
+                    json!({"a": 2}),
+                    Value::Null,
+                ),
             ],
         );
-        assert_eq!(log.reusable_output("s", &json!({"a": 2.0})), Some(json!("new")));
-        assert_eq!(log.reusable_output("s", &json!({"a": 1})), Some(json!("old")));
+        assert_eq!(
+            log.reusable_output("s", &json!({"a": 2.0})),
+            Some(json!("new"))
+        );
+        assert_eq!(
+            log.reusable_output("s", &json!({"a": 1})),
+            Some(json!("old"))
+        );
         // A mismatching input, an unknown step and a step with no completed row run again
         assert_eq!(log.reusable_output("s", &json!({"a": 3})), None);
         assert_eq!(log.reusable_output("other", &json!({})), None);
         // The delay-skip predicate of the executor is the same one, and logs nothing
         assert!(log.is_reusable("s", &json!({"a": 2})));
-        assert!(!log.is_reusable("s", &json!({"a": 3})), "completed, but for another input");
+        assert!(
+            !log.is_reusable("s", &json!({"a": 3})),
+            "completed, but for another input"
+        );
         assert!(!log.is_reusable("other", &json!({})));
     }
 
@@ -326,8 +369,20 @@ mod tests {
         let log = ResumeLog::from_history(
             "e",
             vec![
-                row("s", StepStatus::StepStatusCompleted, 2, json!({}), json!("second")),
-                row("s", StepStatus::StepStatusCompleted, 1, json!({}), json!("first")),
+                row(
+                    "s",
+                    StepStatus::StepStatusCompleted,
+                    2,
+                    json!({}),
+                    json!("second"),
+                ),
+                row(
+                    "s",
+                    StepStatus::StepStatusCompleted,
+                    1,
+                    json!({}),
+                    json!("first"),
+                ),
             ],
         );
         assert_eq!(log.reusable_output("s", &json!({})), Some(json!("second")));
@@ -337,7 +392,10 @@ mod tests {
     #[test]
     fn large_integers_are_compared_exactly() {
         // Equal as f64 (2^53 + 1 rounds to 2^53), different as integers
-        let (a, b) = (json!(9_007_199_254_740_992_i64), json!(9_007_199_254_740_993_i64));
+        let (a, b) = (
+            json!(9_007_199_254_740_992_i64),
+            json!(9_007_199_254_740_993_i64),
+        );
         assert!(!json_equivalent(&a, &b));
         assert!(json_equivalent(&a, &json!(9_007_199_254_740_992_u64)));
         assert!(!json_equivalent(&json!(u64::MAX), &json!(u64::MAX - 1)));
@@ -352,7 +410,13 @@ mod tests {
             "e",
             vec![
                 row("s", StepStatus::StepStatusFailed, 1, json!({}), Value::Null),
-                row("s", StepStatus::StepStatusRunning, 2, json!({}), Value::Null),
+                row(
+                    "s",
+                    StepStatus::StepStatusRunning,
+                    2,
+                    json!({}),
+                    Value::Null,
+                ),
             ],
         );
         assert_eq!(log.next_attempt("s"), 3);
@@ -364,14 +428,21 @@ mod tests {
 
     #[test]
     fn the_interruption_message_names_the_superseding_attempt() {
-        assert_eq!(interrupted_message(3), "interrupted; superseded by attempt 3");
+        assert_eq!(
+            interrupted_message(3),
+            "interrupted; superseded by attempt 3"
+        );
     }
 
     /// An in-memory storage with an execution that has `steps` step rows named `s0`, `s1`, ...
-    async fn storage_with_steps(steps: usize) -> (crate::storage::SqlWorkflowStorage, RequestContext, String) {
+    async fn storage_with_steps(
+        steps: usize,
+    ) -> (crate::storage::SqlWorkflowStorage, RequestContext, String) {
         use crate::storage::definition_codec::make_workflow_definition;
         use plexspaces_actor::RequestContextExt;
-        let storage = crate::storage::SqlWorkflowStorage::new_in_memory().await.unwrap();
+        let storage = crate::storage::SqlWorkflowStorage::new_in_memory()
+            .await
+            .unwrap();
         let ctx = RequestContext::new_without_auth("tenant".into(), "ns".into());
         let definition = make_workflow_definition("wf", "Workflow", "1.0", vec![]);
         storage.save_definition(&ctx, &definition).await.unwrap();
@@ -381,7 +452,10 @@ mod tests {
             .unwrap();
         for index in 0..steps {
             let step = format!("s{index}");
-            storage.create_step_execution(&ctx, &id, &step, json!({})).await.unwrap();
+            storage
+                .create_step_execution(&ctx, &id, &step, json!({}))
+                .await
+                .unwrap();
         }
         (storage, ctx, id)
     }
@@ -390,7 +464,9 @@ mod tests {
     async fn a_history_longer_than_a_page_is_loaded_whole_and_in_order() {
         let (storage, ctx, id) = storage_with_steps(7).await;
         // Three rows per page: pages of 3, 3 and 1
-        let log = ResumeLog::load_bounded(&storage, &ctx, &id, 3, 100).await.unwrap();
+        let log = ResumeLog::load_bounded(&storage, &ctx, &id, 3, 100)
+            .await
+            .unwrap();
         for index in 0..7 {
             assert_eq!(log.rows(&format!("s{index}")).len(), 1, "s{index}");
         }
@@ -398,20 +474,31 @@ mod tests {
         assert_eq!(all.by_step.len(), 7);
         // A history of exactly a page, and an empty one, are one page each
         let (storage, ctx, id) = storage_with_steps(3).await;
-        let exact = ResumeLog::load_bounded(&storage, &ctx, &id, 3, 100).await.unwrap();
+        let exact = ResumeLog::load_bounded(&storage, &ctx, &id, 3, 100)
+            .await
+            .unwrap();
         assert_eq!(exact.by_step.len(), 3);
         let (storage, ctx, id) = storage_with_steps(0).await;
-        assert!(ResumeLog::load_bounded(&storage, &ctx, &id, 3, 100).await.unwrap().by_step.is_empty());
+        assert!(ResumeLog::load_bounded(&storage, &ctx, &id, 3, 100)
+            .await
+            .unwrap()
+            .by_step
+            .is_empty());
     }
 
     #[tokio::test]
     async fn a_history_over_the_row_cap_fails_the_load_naming_the_execution() {
         let (storage, ctx, id) = storage_with_steps(5).await;
         // At the cap the load succeeds, one row over it fails
-        assert!(ResumeLog::load_bounded(&storage, &ctx, &id, 2, 5).await.is_ok());
+        assert!(ResumeLog::load_bounded(&storage, &ctx, &id, 2, 5)
+            .await
+            .is_ok());
         match ResumeLog::load_bounded(&storage, &ctx, &id, 2, 4).await {
             Err(WorkflowError::Storage(message)) => {
-                assert!(message.contains(&id), "the error names the execution: {message}");
+                assert!(
+                    message.contains(&id),
+                    "the error names the execution: {message}"
+                );
                 assert!(message.contains("more than 4 rows"), "{message}");
             }
             Ok(_) => panic!("a history over the cap must not load"),

@@ -266,14 +266,31 @@ mod tests {
     #[test]
     fn the_table_lists_exactly_the_registered_routes() {
         let scan = RouteScan::of_file(&parse_source(SOURCE));
-        assert!(scan.unreadable_macros.is_empty(), "{SOURCE}: unreadable macro registers a route");
-        assert_eq!(scan.dynamic_paths().count(), 0, "{SOURCE}: a route path is not a literal");
-        let other: Vec<_> = scan.outside(&[RegistrationKind::Route]).map(|r| r.kind).collect();
-        assert!(other.is_empty(), "{SOURCE}: registrations the table cannot list: {other:?}");
+        assert!(
+            scan.unreadable_macros.is_empty(),
+            "{SOURCE}: unreadable macro registers a route"
+        );
+        assert_eq!(
+            scan.dynamic_paths().count(),
+            0,
+            "{SOURCE}: a route path is not a literal"
+        );
+        let other: Vec<_> = scan
+            .outside(&[RegistrationKind::Route])
+            .map(|r| r.kind)
+            .collect();
+        assert!(
+            other.is_empty(),
+            "{SOURCE}: registrations the table cannot list: {other:?}"
+        );
         let mut registered: Vec<(String, String, String)> = scan
             .routes()
             .flat_map(|route| {
-                let path = route.path.as_ref().and_then(|p| p.literal()).expect("a literal path");
+                let path = route
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.literal())
+                    .expect("a literal path");
                 route.handlers.iter().map(move |h| {
                     let method = h.method.clone().expect("a known method");
                     (method, path.to_string(), h.handler.clone())
@@ -282,7 +299,13 @@ mod tests {
             .collect();
         let mut declared: Vec<(String, String, String)> = BLOB_HTTP_ROUTES
             .iter()
-            .map(|r| (r.method.to_string(), r.path.to_string(), r.handler.to_string()))
+            .map(|r| {
+                (
+                    r.method.to_string(),
+                    r.path.to_string(),
+                    r.handler.to_string(),
+                )
+            })
             .collect();
         registered.sort();
         declared.sort();

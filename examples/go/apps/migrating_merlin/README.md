@@ -2,6 +2,8 @@
 
 > **Note:** worker pools (`pool_checkout`/`pool_checkin`) are not available on a node yet: the calls fail with "Elastic pool service not configured" and this example runs through its fallback (process-group broadcast and the tuple space). See the project tracker TODO "Elastic pool".
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 **Single actor type**: coordinator (`Run`) and **worker pool** workers (`Handle` with `work_available`). Uses **elastic pool API** (`host.PoolCheckout` / `host.PoolCheckin`) when the pool is configured, with **tuple space** (`host.TS()`) as the work queue. Falls back to **process group** broadcast when the pool is not available.
 
 ## Abstractions
@@ -39,3 +41,7 @@ cd examples/go/apps/migrating_merlin
 
 - [Python migrating_merlin](../../../python/apps/migrating_merlin/README.md) for full comparison and metrics.
 - [Go SDK](../../../../sdks/go/README.md)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

@@ -41,7 +41,11 @@ async fn test_spawn_actor_creates_and_returns_ref() {
     // Register a BehaviorRegistry so spawn_actor can create "test" actors
     {
         use plexspaces_actor::ServiceLocator;
-        let registry = node.service_locator().get_behavior_registry().await.unwrap();
+        let registry = node
+            .service_locator()
+            .get_behavior_registry()
+            .await
+            .unwrap();
         let scope = plexspaces_actor::RequestContext::new_without_auth(
             "test-tenant".to_string(),
             "default".to_string(),
@@ -91,7 +95,10 @@ async fn test_spawn_actor_creates_and_returns_ref() {
     // Verify actor registered in ActorRegistry — lookup by canonical ActorId
     let actor_registry = get_actor_registry(&node).await;
     assert!(
-        actor_registry.lookup_actor(&spawn_ctx, &actor_id).await.is_some(),
+        actor_registry
+            .lookup_actor(&spawn_ctx, &actor_id)
+            .await
+            .is_some(),
         "spawned actor must appear in registry"
     );
 }
@@ -131,7 +138,11 @@ async fn test_spawn_actor_detects_panic() {
     // Register a BehaviorRegistry so spawn_actor can create "test" actors
     {
         use plexspaces_actor::ServiceLocator;
-        let registry = node.service_locator().get_behavior_registry().await.unwrap();
+        let registry = node
+            .service_locator()
+            .get_behavior_registry()
+            .await
+            .unwrap();
         let scope = plexspaces_actor::RequestContext::new_without_auth(
             "test-tenant".to_string(),
             "default".to_string(),
@@ -182,12 +193,16 @@ async fn test_spawn_actor_detects_panic() {
     // Establish monitoring link — supervisor just needs to be registered to receive __DOWN__.
     let supervisor_id = test_runtime_actor_id("supervisor", "test-node");
     register_actor_for_test(node.as_ref(), &supervisor_id, {
-        let (mbox, _receiver) =
-            Mailbox::new(
-                mailbox_config_default(), format!("sup-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-            )
-            .await
-            .unwrap();
+        let (mbox, _receiver) = Mailbox::new(
+            mailbox_config_default(),
+            format!("sup-{}", ulid::Ulid::new()),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         Arc::new(mbox)
     })
     .await;
@@ -198,7 +213,10 @@ async fn test_spawn_actor_detects_panic() {
     // Verify the spawned actor is in the registry (monitoring only works on activated actors)
     let actor_registry = get_actor_registry(node.as_ref()).await;
     assert!(
-        actor_registry.lookup_actor(&spawn_ctx, &actor_id).await.is_some(),
+        actor_registry
+            .lookup_actor(&spawn_ctx, &actor_id)
+            .await
+            .is_some(),
         "spawned actor must appear in registry before monitoring"
     );
 }
@@ -228,12 +246,16 @@ async fn test_tell_to_remote_node() {
     // The registration happens below via ObjectRegistry.register()
 
     // Register actor on node2
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let remote_actor_id = test_runtime_actor_id("test-actor", "node2");
     let actor_ref = ActorRef::remote(
@@ -241,7 +263,11 @@ async fn test_tell_to_remote_node() {
         "".to_string(),
         "".to_string(),
         "node2",
-        node2.service_locator().actor_registry().await.expect("actor registry"),
+        node2
+            .service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -266,7 +292,8 @@ async fn test_tell_to_remote_node() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Register node2 in ObjectRegistry on node1 (so node1 can find it)
     use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
@@ -310,7 +337,11 @@ async fn test_tell_to_remote_node() {
     // The lookup yields a remote ref (the id names another node) and the tell fails (no server
     // listening); the mapping above turns that failure into DeliveryFailed.
     let err = result.unwrap_err();
-    assert!(matches!(err, NodeError::DeliveryFailed(_)), "got: {:?}", err);
+    assert!(
+        matches!(err, NodeError::DeliveryFailed(_)),
+        "got: {:?}",
+        err
+    );
 }
 
 #[tokio::test]
@@ -380,12 +411,16 @@ async fn test_find_actor_via_tuplespace() {
         .await;
 
     // Register actor on node2 (this writes to node2's TupleSpace)
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let remote_actor_id = test_runtime_actor_id("test-actor", "node2");
     let actor_ref = ActorRef::remote(
@@ -393,7 +428,11 @@ async fn test_find_actor_via_tuplespace() {
         "".to_string(),
         "".to_string(),
         "node2",
-        node2.service_locator().actor_registry().await.expect("actor registry"),
+        node2
+            .service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -418,7 +457,8 @@ async fn test_find_actor_via_tuplespace() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Register node2 in NodeRegistry on node1 so remote node resolution can succeed
     // (lookup_node checks the in-memory cache, populated by register_node).
@@ -485,7 +525,10 @@ async fn test_send_to_remote_node_not_found() {
         .await;
     let send_result = actor_ref.unwrap().tell(&tell_ctx, message).await;
     assert!(
-        matches!(&send_result, Err(plexspaces_actor::ActorRefError::SendFailed(_))),
+        matches!(
+            &send_result,
+            Err(plexspaces_actor::ActorRefError::SendFailed(_))
+        ),
         "tell to unknown node should fail: {send_result:?}"
     );
 }

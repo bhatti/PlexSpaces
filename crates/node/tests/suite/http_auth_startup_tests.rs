@@ -49,7 +49,11 @@ async fn open_node(name: &str) -> OpenNode {
     let running = start_node_until_listening(node)
         .await
         .expect("an auth-disabled node starts");
-    OpenNode { port, _running: running, _db: db }
+    OpenNode {
+        port,
+        _running: running,
+        _db: db,
+    }
 }
 
 fn claims(expires_in_secs: i64) -> JwtClaims {
@@ -73,12 +77,19 @@ fn claims(expires_in_secs: i64) -> JwtClaims {
 #[serial]
 async fn test_jwt_http_auth() {
     let auth = auth_node("http-jwt", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
     let http = reqwest::Client::new();
     let token = user_token(&auth.key, false);
 
-    let me = http.get(format!("{base}{WHO_AM_I}")).bearer_auth(&token).send().await.unwrap();
+    let me = http
+        .get(format!("{base}{WHO_AM_I}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(me.status(), StatusCode::OK);
     let me: serde_json::Value = me.json().await.unwrap();
     assert_eq!(me["user_id"], "user-1");
@@ -104,17 +115,31 @@ async fn test_jwt_http_auth() {
 #[serial]
 async fn a_restricted_token_reaches_the_actor_service_through_the_bridge_only_in_its_namespaces() {
     let auth = auth_node("http-namespace-grant", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
     let http = reqwest::Client::new();
     let restricted = user_token_holding(&auth.key, false, &["team-a"]);
 
-    for route in ["/api/v1/actors/team-a/test", "/api/v1/actors/team-a/test/ask"] {
-        let inside = http.get(format!("{base}{route}")).bearer_auth(&restricted).send().await.unwrap();
+    for route in [
+        "/api/v1/actors/team-a/test",
+        "/api/v1/actors/team-a/test/ask",
+    ] {
+        let inside = http
+            .get(format!("{base}{route}"))
+            .bearer_auth(&restricted)
+            .send()
+            .await
+            .unwrap();
         let status = inside.status();
         assert!(
-            ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE]
-                .contains(&status),
+            ![
+                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
+                StatusCode::SERVICE_UNAVAILABLE
+            ]
+            .contains(&status),
             "{route}: a namespace of the grant reaches the service, got {status}"
         );
     }
@@ -164,7 +189,11 @@ async fn test_http_auth_disabled_no_jwt_succeeds() {
         .send()
         .await
         .unwrap();
-    assert_ne!(actor.status(), StatusCode::UNAUTHORIZED, "auth disabled: no 401 without a JWT");
+    assert_ne!(
+        actor.status(),
+        StatusCode::UNAUTHORIZED,
+        "auth disabled: no 401 without a JWT"
+    );
     assert_ne!(actor.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -174,7 +203,9 @@ async fn test_http_auth_disabled_no_jwt_succeeds() {
 #[serial]
 async fn test_http_auth_enabled_no_jwt_fails() {
     let auth = auth_node("http-auth-enabled", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
     let http = reqwest::Client::new();
 
@@ -184,7 +215,10 @@ async fn test_http_auth_enabled_no_jwt_fails() {
         let body = response.text().await.unwrap_or_default();
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{route}: {body}");
         assert!(body.contains("missing credential"), "{route}: {body}");
-        assert!(!body.contains("PLEXSPACES"), "{route}: no environment hint: {body}");
+        assert!(
+            !body.contains("PLEXSPACES"),
+            "{route}: no environment hint: {body}"
+        );
     }
 }
 
@@ -193,7 +227,9 @@ async fn test_http_auth_enabled_no_jwt_fails() {
 #[serial]
 async fn test_http_auth_invalid_token_rejected() {
     let auth = auth_node("http-invalid-token", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
     let http = reqwest::Client::new();
 
@@ -204,8 +240,14 @@ async fn test_http_auth_invalid_token_rejected() {
     tampered.push(if valid.ends_with('A') { 'B' } else { 'A' });
     let candidates = [
         ("not a jwt", "garbage".to_string()),
-        ("signed by another key", sign_jwt_with_keypair(&stranger, &claims(600)).unwrap()),
-        ("expired", sign_jwt_with_keypair(&auth.key, &claims(-600)).unwrap()),
+        (
+            "signed by another key",
+            sign_jwt_with_keypair(&stranger, &claims(600)).unwrap(),
+        ),
+        (
+            "expired",
+            sign_jwt_with_keypair(&auth.key, &claims(-600)).unwrap(),
+        ),
         ("tampered signature", tampered),
     ];
     for (what, token) in candidates {
@@ -219,7 +261,12 @@ async fn test_http_auth_invalid_token_rejected() {
     }
 
     // The same route accepts the valid token, so the refusals above are about the tokens.
-    let accepted = http.get(format!("{base}{WHO_AM_I}")).bearer_auth(valid).send().await.unwrap();
+    let accepted = http
+        .get(format!("{base}{WHO_AM_I}"))
+        .bearer_auth(valid)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(accepted.status(), StatusCode::OK);
 }
 
@@ -228,7 +275,9 @@ async fn test_http_auth_invalid_token_rejected() {
 #[serial]
 async fn test_http_auth_revoked_token_rejected() {
     let auth = auth_node("http-revoked-token", true, true).await;
-    let _running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let _running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let base = format!("http://127.0.0.1:{}", auth.port);
     let http = reqwest::Client::new();
     // An API token belongs to a stored user.
@@ -247,7 +296,10 @@ async fn test_http_auth_revoked_token_rejected() {
         .unwrap();
     let user = sign_jwt_with_keypair(
         &auth.key,
-        &JwtClaims { sub: stored_user.user_id, ..claims(600) },
+        &JwtClaims {
+            sub: stored_user.user_id,
+            ..claims(600)
+        },
     )
     .unwrap();
 
@@ -258,13 +310,33 @@ async fn test_http_auth_revoked_token_rejected() {
         .send()
         .await
         .unwrap();
-    assert_eq!(created.status(), StatusCode::OK, "{:?}", created.text().await);
+    assert_eq!(
+        created.status(),
+        StatusCode::OK,
+        "{:?}",
+        created.text().await
+    );
     let created: serde_json::Value = created.json().await.unwrap();
-    let api_token = created["token"].as_str().expect("the new token").to_string();
-    let token_id = created["token_id"].as_str().expect("the new token's id").to_string();
+    let api_token = created["token"]
+        .as_str()
+        .expect("the new token")
+        .to_string();
+    let token_id = created["token_id"]
+        .as_str()
+        .expect("the new token's id")
+        .to_string();
 
-    let before = http.get(format!("{base}{WHO_AM_I}")).bearer_auth(&api_token).send().await.unwrap();
-    assert_eq!(before.status(), StatusCode::OK, "an unrevoked API token is accepted");
+    let before = http
+        .get(format!("{base}{WHO_AM_I}"))
+        .bearer_auth(&api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        before.status(),
+        StatusCode::OK,
+        "an unrevoked API token is accepted"
+    );
 
     let revoked = http
         .delete(format!("{base}/api/v1/auth/tokens/{token_id}"))
@@ -274,7 +346,12 @@ async fn test_http_auth_revoked_token_rejected() {
         .unwrap();
     assert_eq!(revoked.status(), StatusCode::OK);
 
-    let after = http.get(format!("{base}{WHO_AM_I}")).bearer_auth(&api_token).send().await.unwrap();
+    let after = http
+        .get(format!("{base}{WHO_AM_I}"))
+        .bearer_auth(&api_token)
+        .send()
+        .await
+        .unwrap();
     let status = after.status();
     let body = after.text().await.unwrap_or_default();
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");

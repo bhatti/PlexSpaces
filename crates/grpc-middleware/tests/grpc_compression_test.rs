@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Request, State};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
-use plexspaces_actor::{grpc_client, grpc_server, GrpcCompression, GrpcConnectionManager, ServiceType};
+use plexspaces_actor::{
+    grpc_client, grpc_server, GrpcCompression, GrpcConnectionManager, ServiceType,
+};
 use plexspaces_grpc_middleware::GrpcHttpServerBuilder;
 use plexspaces_proto::node::v1::{
     GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode,
@@ -74,7 +76,10 @@ async fn serve(server: &GrpcCompression) -> (String, Recorded) {
 }
 
 /// One health check from a node whose manager uses `client`.
-async fn check(server: GrpcCompression, client: GrpcCompression) -> (Result<(), tonic::Code>, Wire) {
+async fn check(
+    server: GrpcCompression,
+    client: GrpcCompression,
+) -> (Result<(), tonic::Code>, Wire) {
     let (address, recorded) = serve(&server).await;
     let manager = GrpcConnectionManager::new(Some(1)).with_compression(client);
     let channel = manager
@@ -89,7 +94,11 @@ async fn check(server: GrpcCompression, client: GrpcCompression) -> (Result<(), 
         .await
         .map(|_| ())
         .map_err(|status| status.code());
-    let wire = recorded.lock().unwrap().pop().expect("the call reached the server");
+    let wire = recorded
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the call reached the server");
     (result, wire)
 }
 
@@ -116,7 +125,10 @@ async fn enabled_on_both_sides_compresses_the_request_and_the_response() {
     )
     .await;
     assert_eq!(result, Ok(()));
-    assert_eq!(seen, wire(Some("gzip"), Some("gzip,zstd,identity"), Some("gzip")));
+    assert_eq!(
+        seen,
+        wire(Some("gzip"), Some("gzip,zstd,identity"), Some("gzip"))
+    );
 }
 
 #[tokio::test]

@@ -16,10 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! MailboxBuilder for fluent mailbox configuration
-//!
-//! Provides a builder pattern for creating mailboxes with different channel backends.
-//! Simplifies selection of InMemory, Redis, Kafka, SQLite, or other backends.
+//! Fluent construction of a mailbox with a chosen channel backend.
 
 use crate::mailbox::{
     mailbox_config_default, BackpressureStrategy, Mailbox, MailboxConfig, MailboxError,
@@ -29,13 +26,9 @@ use plexspaces_proto::channel::v1::{
     ChannelConfig, ChannelProvider, KafkaConfig, RedisConfig, SqliteConfig,
 };
 
-/// Builder for creating mailboxes with fluent API
+/// Builds a mailbox and its receiver; entry point for choosing a backend.
 ///
-/// ## Purpose
-/// Simplifies mailbox creation with different channel backends.
-/// Provides convenience methods for common configurations.
-///
-/// ## Examples
+/// # Examples
 /// ```rust,no_run
 /// # use plexspaces_channel::mailbox::MailboxBuilder;
 /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -66,13 +59,7 @@ pub struct MailboxBuilder {
 }
 
 impl MailboxBuilder {
-    /// Create a new mailbox builder with default configuration
-    ///
-    /// ## Defaults
-    /// - Channel backend: InMemory
-    /// - Capacity: 10000
-    /// - Ordering: FIFO
-    /// - Backpressure: Error (reject with `MailboxError::Full`)
+    /// Defaults: in-memory backend, capacity 10,000, FIFO, `Error` backpressure (`MailboxError::Full`).
     pub fn new() -> Self {
         MailboxBuilder {
             config: mailbox_config_default(),
@@ -89,7 +76,11 @@ impl MailboxBuilder {
     /// They scope the mailbox's metrics and idempotency keys and, for a durable backend the
     /// builder creates, the channel's storage. A durable backend refuses an empty tenant, so a
     /// builder without this call can only build in-memory mailboxes.
-    pub fn with_scope(mut self, tenant_id: impl Into<String>, namespace: impl Into<String>) -> Self {
+    pub fn with_scope(
+        mut self,
+        tenant_id: impl Into<String>,
+        namespace: impl Into<String>,
+    ) -> Self {
         self.tenant_id = tenant_id.into();
         self.namespace = namespace.into();
         self
@@ -106,18 +97,13 @@ impl MailboxBuilder {
         self
     }
 
-    /// Use in-memory channel backend (default)
-    ///
-    /// Fast, non-persistent mailbox. Messages lost on restart.
+    /// In-memory backend (default): fast, messages are lost on restart.
     pub fn with_in_memory(mut self) -> Self {
         self.channel_provider = Some(ChannelProvider::ChannelProviderInMemory);
         self
     }
 
-    /// Use Redis channel backend (durable, distributed)
-    ///
-    /// ## Arguments
-    /// * `url` - Redis connection URL (e.g., "redis://localhost:6379")
+    /// Redis backend (durable, distributed). `url` e.g. "redis://localhost:6379".
     pub fn with_redis(mut self, url: String) -> Self {
         self.channel_provider = Some(ChannelProvider::ChannelProviderRedis);
 
@@ -144,10 +130,7 @@ impl MailboxBuilder {
         self
     }
 
-    /// Use Kafka channel backend (durable, high-throughput)
-    ///
-    /// ## Arguments
-    /// * `brokers` - Kafka broker addresses (e.g., vec!["localhost:9092"])
+    /// Kafka backend (durable, high-throughput). `brokers` e.g. `vec!["localhost:9092"]`.
     pub fn with_kafka(mut self, brokers: Vec<String>) -> Self {
         self.channel_provider = Some(ChannelProvider::ChannelProviderKafka);
 
@@ -178,10 +161,7 @@ impl MailboxBuilder {
         self
     }
 
-    /// Use SQLite channel backend (durable, for testing)
-    ///
-    /// ## Arguments
-    /// * `database_path` - SQLite database path (":memory:" for in-memory, file path for persistent)
+    /// SQLite backend (durable). `database_path` is ":memory:" or a file path.
     pub fn with_sqlite(mut self, database_path: String) -> Self {
         self.channel_provider = Some(ChannelProvider::ChannelProviderSqlite);
 
@@ -206,10 +186,7 @@ impl MailboxBuilder {
         self
     }
 
-    /// Set mailbox capacity
-    ///
-    /// ## Arguments
-    /// * `capacity` - Maximum number of queued data messages (0 = use the default, 10,000)
+    /// Maximum queued data messages (0 = the default, 10,000).
     pub fn with_capacity(mut self, capacity: u32) -> Self {
         self.config.capacity = capacity;
         // Update channel_config capacity if it exists
@@ -219,28 +196,19 @@ impl MailboxBuilder {
         self
     }
 
-    /// Set ordering strategy
-    ///
-    /// ## Arguments
-    /// * `strategy` - OrderingStrategy enum value
+    /// Dequeue order for data messages.
     pub fn with_ordering(mut self, strategy: OrderingStrategy) -> Self {
         self.config.ordering_strategy = strategy as i32;
         self
     }
 
-    /// Set backpressure strategy
-    ///
-    /// ## Arguments
-    /// * `strategy` - BackpressureStrategy enum value
+    /// What to do when the queue is full.
     pub fn with_backpressure(mut self, strategy: BackpressureStrategy) -> Self {
         self.config.backpressure_strategy = strategy as i32;
         self
     }
 
-    /// Set custom channel configuration
-    ///
-    /// ## Arguments
-    /// * `config` - ChannelConfig for advanced configuration
+    /// Replace the channel configuration wholesale (also sets the backend from it).
     pub fn with_channel_config(mut self, config: ChannelConfig) -> Self {
         self.channel_config = Some(config);
         // Update backend from channel config
@@ -252,20 +220,17 @@ impl MailboxBuilder {
         self
     }
 
-    /// Build the mailbox
+    /// Build the mailbox; `mailbox_id` must be unique and is used as the channel name.
     ///
-    /// ## Arguments
-    /// * `mailbox_id` - Unique identifier for this mailbox (used as channel name)
-    ///
-    /// ## Returns
-    /// `Ok(Mailbox)` on success, `Err(MailboxError)` if channel backend is unavailable
-    ///
-    /// ## Errors
-    /// - `MailboxError::InvalidConfig`: Invalid channel backend or configuration
+    /// # Errors
+    /// - `MailboxError::InvalidConfig`: invalid backend or configuration.
     /// - `MailboxError::PersistenceUnavailable`: durability requested from a backend that cannot
-    ///   provide it
-    /// - `MailboxError::StorageError`: Channel backend initialization failed
-    pub async fn build(self, mailbox_id: String) -> Result<(Mailbox, MailboxReceiver), MailboxError> {
+    ///   provide it.
+    /// - `MailboxError::StorageError`: backend initialization failed.
+    pub async fn build(
+        self,
+        mailbox_id: String,
+    ) -> Result<(Mailbox, MailboxReceiver), MailboxError> {
         // Set channel backend in config if specified
         let mut config = self.config;
         if let Some(backend) = self.channel_provider {
@@ -302,7 +267,15 @@ impl MailboxBuilder {
         }
 
         // Create mailbox (injected_channel overrides DB-backed channel creation when set)
-        Mailbox::new(config, mailbox_id, self.tenant_id, self.namespace, None, self.injected_channel).await
+        Mailbox::new(
+            config,
+            mailbox_id,
+            self.tenant_id,
+            self.namespace,
+            None,
+            self.injected_channel,
+        )
+        .await
     }
 }
 

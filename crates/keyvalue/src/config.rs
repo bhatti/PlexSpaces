@@ -92,12 +92,16 @@ pub enum BackendType {
 
 fn backend_from_shared_db(config: &SharedDbConfig) -> KeyValueStoreResult<BackendType> {
     match resolve_shared_db_backend(config).map_err(config_error)? {
-        SharedDbBackend::Sqlite { database_path, .. } => {
-            Ok(BackendType::Sqlite { path: database_path })
-        }
+        SharedDbBackend::Sqlite { database_path, .. } => Ok(BackendType::Sqlite {
+            path: database_path,
+        }),
         SharedDbBackend::Postgres { connection_string } => Ok(BackendType::PostgreSQL {
             connection_string,
-            pool_size: if config.pool_size == 0 { 10 } else { config.pool_size },
+            pool_size: if config.pool_size == 0 {
+                10
+            } else {
+                config.pool_size
+            },
         }),
     }
 }
@@ -108,7 +112,8 @@ fn backend_from_storage_provider(
 ) -> KeyValueStoreResult<BackendType> {
     use storage_provider_config::Config;
 
-    let missing = |kind: &str| config_error(format!("{kind} keyvalue provider requires {kind} config"));
+    let missing =
+        |kind: &str| config_error(format!("{kind} keyvalue provider requires {kind} config"));
     match plexspaces_common::effective_storage_provider(provider) {
         StorageProvider::StorageProviderSqlite => match provider.config.as_ref() {
             Some(Config::Sqlite(sqlite)) => Ok(BackendType::Sqlite {
@@ -213,27 +218,40 @@ async fn sql_store(url: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
 
 #[cfg(feature = "sql-backend")]
 async fn postgres_store(url: &str, pool_size: u32) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Ok(Arc::new(crate::sql::SqlKVStore::new_postgres(url, pool_size).await?))
+    Ok(Arc::new(
+        crate::sql::SqlKVStore::new_postgres(url, pool_size).await?,
+    ))
 }
 
 #[cfg(not(feature = "sql-backend"))]
 async fn sql_store(_url: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Err(config_error("the SQLite backend requires the 'sql-backend' feature"))
+    Err(config_error(
+        "the SQLite backend requires the 'sql-backend' feature",
+    ))
 }
 
 #[cfg(not(feature = "sql-backend"))]
-async fn postgres_store(_url: &str, _pool_size: u32) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Err(config_error("the PostgreSQL backend requires the 'sql-backend' feature"))
+async fn postgres_store(
+    _url: &str,
+    _pool_size: u32,
+) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Err(config_error(
+        "the PostgreSQL backend requires the 'sql-backend' feature",
+    ))
 }
 
 #[cfg(feature = "redis-backend")]
 async fn redis_store(url: &str, prefix: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Ok(Arc::new(crate::redis::RedisKVStore::new(url, prefix).await?))
+    Ok(Arc::new(
+        crate::redis::RedisKVStore::new(url, prefix).await?,
+    ))
 }
 
 #[cfg(not(feature = "redis-backend"))]
 async fn redis_store(_url: &str, _prefix: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Err(config_error("the Redis backend requires the 'redis-backend' feature"))
+    Err(config_error(
+        "the Redis backend requires the 'redis-backend' feature",
+    ))
 }
 
 #[cfg(feature = "ddb-backend")]
@@ -242,7 +260,9 @@ async fn dynamodb_store(
     table: String,
     endpoint: Option<String>,
 ) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Ok(Arc::new(crate::ddb::DynamoDBKVStore::new(region, table, endpoint).await?))
+    Ok(Arc::new(
+        crate::ddb::DynamoDBKVStore::new(region, table, endpoint).await?,
+    ))
 }
 
 #[cfg(not(feature = "ddb-backend"))]
@@ -251,7 +271,9 @@ async fn dynamodb_store(
     _table: String,
     _endpoint: Option<String>,
 ) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
-    Err(config_error("the DynamoDB backend requires the 'ddb-backend' feature"))
+    Err(config_error(
+        "the DynamoDB backend requires the 'ddb-backend' feature",
+    ))
 }
 
 #[cfg(test)]
@@ -273,7 +295,10 @@ mod tests {
             BackendType::Sqlite { path } if path == "/tmp/x.db"
         ));
         let postgres = backend_from_shared_db(&shared("postgres://u@h/db")).unwrap();
-        assert!(matches!(postgres, BackendType::PostgreSQL { pool_size: 10, .. }));
+        assert!(matches!(
+            postgres,
+            BackendType::PostgreSQL { pool_size: 10, .. }
+        ));
         assert!(matches!(
             backend_from_shared_db(&shared("mysql://nope")),
             Err(plexspaces_common::KeyValueStoreError::StorageError(m)) if m == "configuration: unsupported shared database \

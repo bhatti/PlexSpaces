@@ -20,7 +20,9 @@ const EXIT_TYPE: &str = "__EXIT__";
 
 /// Create a message with a fresh ULID id, the current timestamp, and Normal priority.
 pub fn new_message(payload: Vec<u8>) -> Message {
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     Message {
         id: Ulid::new().to_string(),
         payload,
@@ -46,16 +48,24 @@ pub fn try_parse_exit(msg: &Message) -> Option<(String, String)> {
     if !is_exit(msg) {
         return None;
     }
-    let from = if msg.sender_id.is_empty() { "unknown".to_string() } else { msg.sender_id.clone() };
-    let reason = msg.headers.get("exit_reason").cloned().unwrap_or_else(|| "Normal".to_string());
+    let from = if msg.sender_id.is_empty() {
+        "unknown".to_string()
+    } else {
+        msg.sender_id.clone()
+    };
+    let reason = msg
+        .headers
+        .get("exit_reason")
+        .cloned()
+        .unwrap_or_else(|| "Normal".to_string());
     Some((from, reason))
 }
 
 /// The TTL attached to `msg`, if any.
 pub fn get_ttl(msg: &Message) -> Option<Duration> {
-    msg.ttl
-        .as_ref()
-        .map(|d| Duration::from_secs(d.seconds.max(0) as u64) + Duration::from_nanos(d.nanos.max(0) as u64))
+    msg.ttl.as_ref().map(|d| {
+        Duration::from_secs(d.seconds.max(0) as u64) + Duration::from_nanos(d.nanos.max(0) as u64)
+    })
 }
 
 /// True if `msg` has both a TTL and a timestamp and the TTL has elapsed since that timestamp.
@@ -64,7 +74,9 @@ pub fn is_expired(msg: &Message) -> bool {
         return false;
     };
     let created = UNIX_EPOCH + Duration::from_secs(timestamp.seconds.max(0) as u64);
-    SystemTime::now().duration_since(created).is_ok_and(|elapsed| elapsed >= ttl)
+    SystemTime::now()
+        .duration_since(created)
+        .is_ok_and(|elapsed| elapsed >= ttl)
 }
 
 #[cfg(test)]

@@ -23,17 +23,16 @@ use super::*;
 impl WorkflowExecutor {
     /// Execute parallel step - run all branches concurrently
     ///
-    /// ## Implementation
     /// - Builds every branch step from the config before any branch runs, so a malformed
     ///   branch fails the step without leaving earlier branches running
     /// - Runs the branches concurrently (see [`Self::run_tasks`])
     /// - If any branch fails, the parallel step fails
     /// - Aggregates outputs from all successful branches
     ///
-    /// ## Returns
+    /// # Returns
     /// Aggregated output from all branches
     ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if the config is invalid or any branch fails
     pub(super) async fn execute_parallel_step(
         &self,
@@ -45,21 +44,24 @@ impl WorkflowExecutor {
     ) -> Result<Value, WorkflowError> {
         // A COMPLETED parent skips all its branches; an unfinished one reuses the COMPLETED
         // branches (see `execute_task_step`) and runs only the others
-        let parent_step_exec_id =
-            match self.begin_step(ctx, execution_id, step, &input, log).await? {
-                Begun::Reused(output) => return Ok(output),
-                Begun::Started(id) => id,
-            };
-
-        let branches = match Self::prepare_branches(step, &input, self.fan_out.max_parallel_branches) {
-            Ok(branches) => branches,
-            Err(error) => {
-                let message = error.to_string();
-                return self
-                    .fail_step(ctx, &parent_step_exec_id, &message, error)
-                    .await;
-            }
+        let parent_step_exec_id = match self
+            .begin_step(ctx, execution_id, step, &input, log)
+            .await?
+        {
+            Begun::Reused(output) => return Ok(output),
+            Begun::Started(id) => id,
         };
+
+        let branches =
+            match Self::prepare_branches(step, &input, self.fan_out.max_parallel_branches) {
+                Ok(branches) => branches,
+                Err(error) => {
+                    let message = error.to_string();
+                    return self
+                        .fail_step(ctx, &parent_step_exec_id, &message, error)
+                        .await;
+                }
+            };
 
         match self.run_tasks(ctx, execution_id, branches, log).await {
             Ok(outputs) => {
@@ -123,17 +125,16 @@ impl WorkflowExecutor {
 
     /// Execute map step - apply iterator to each item in array
     ///
-    /// ## Implementation
     /// - Builds every item step from the config before any item runs
     /// - Applies iterator operation to each item
     /// - Respects max_concurrency limit (processes in batches)
     /// - Preserves item order in results
     /// - If any item fails, the map step fails
     ///
-    /// ## Returns
+    /// # Returns
     /// Array of results (one per item)
     ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if the config is invalid or any item processing fails
     pub(super) async fn execute_map_step(
         &self,
@@ -145,11 +146,13 @@ impl WorkflowExecutor {
     ) -> Result<Value, WorkflowError> {
         // A COMPLETED parent skips all its items; an unfinished one reuses the COMPLETED
         // items (`{step}-item-{i}`, see `execute_task_step`) and runs only the others
-        let parent_step_exec_id =
-            match self.begin_step(ctx, execution_id, step, &input, log).await? {
-                Begun::Reused(output) => return Ok(output),
-                Begun::Started(id) => id,
-            };
+        let parent_step_exec_id = match self
+            .begin_step(ctx, execution_id, step, &input, log)
+            .await?
+        {
+            Begun::Reused(output) => return Ok(output),
+            Begun::Started(id) => id,
+        };
 
         let plan = match Self::plan_map(step, self.fan_out) {
             Ok(plan) => plan,
@@ -270,5 +273,4 @@ impl WorkflowExecutor {
         }
         Ok(outputs)
     }
-
 }

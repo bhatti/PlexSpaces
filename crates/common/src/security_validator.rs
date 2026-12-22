@@ -16,20 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Security Configuration Validator
-//!
-//! ## Purpose
-//! Validates security configuration:
-//! - An ES256 private key is provided when JWT auth is enabled (HS256 secrets are rejected)
-//! - mTLS keys are available when mTLS is enabled
-//! - Supports environment variables for secrets
-//! - Supports auto-generation of mTLS keys for development
-//!
-//! ## Security Best Practices
-//! - Key material must come from environment variables or key files, never hardcoded
-//! - Fatal errors if auth is enabled but keys are missing
-//! - Auto-generation only for development/testing
-//! - Production must use proper key management
+//! Startup validation of the security config: an ES256 key when JWT auth is on (HS256 secrets
+//! are rejected), mTLS files when mTLS is on. Missing material is fatal; mTLS certificates are
+//! auto-generated for development only. Key material comes from env vars or key files, never
+//! from inline defaults.
 
 use plexspaces_proto::node::v1::SecurityConfig;
 use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig};
@@ -90,20 +80,9 @@ pub enum SecurityValidationError {
     AutoGenerationFailed(String),
 }
 
-/// Validate security configuration
+/// Fails startup when authentication is on but required keys or certificates are missing.
 ///
-/// ## Purpose
-/// Ensures that when authentication is enabled, all required keys/secrets are available.
-/// Throws fatal errors if auth is enabled but keys are missing.
-///
-/// ## Arguments
-/// * `config` - SecurityConfig to validate
-///
-/// ## Returns
-/// * `Ok(())` - Configuration is valid
-/// * `Err(SecurityValidationError)` - Configuration is invalid (fatal)
-///
-/// ## Behavior
+/// Rules:
 /// - A `trusted_proxies` entry that is neither an IP address nor a CIDR range is rejected
 /// - If auth is disabled (via PLEXSPACES_DISABLE_AUTH or disable_auth=true), validation is skipped
 /// - With auth enabled, a leftover `PLEXSPACES_JWT_SECRET` is rejected whether or not JWT is
@@ -118,18 +97,23 @@ pub async fn validate_security_config(
     // A malformed proxy list is a configuration error whether or not auth is on.
     crate::trusted_proxies::TrustedProxies::parse(&config.trusted_proxies)?;
     for entry in &config.application_seed_node_allowlist {
-        let valid = entry
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0));
+        let valid = entry.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
+        });
         if !valid {
-            return Err(SecurityValidationError::InvalidSeedNodeAllowlistEntry(entry.clone()));
+            return Err(SecurityValidationError::InvalidSeedNodeAllowlistEntry(
+                entry.clone(),
+            ));
         }
     }
 
     // Check if auth is disabled via env variable (for testing)
     // `debug!` is level-filtered by the subscriber; messages carry no interpolation.
     if get_env_bool(ENV_DISABLE_AUTH) {
-        tracing::debug!(env = ENV_DISABLE_AUTH, "Auth disabled via environment - skipping security validation");
+        tracing::debug!(
+            env = ENV_DISABLE_AUTH,
+            "Auth disabled via environment - skipping security validation"
+        );
         return Ok(());
     }
 
@@ -199,8 +183,7 @@ fn is_set_and_not_blank(name: &str) -> bool {
 ///   during one startup, and a warning here was logged two or three times. The one loader
 ///   that builds the key, [`resolve_jwt_key_source_warning_on_conflict`], logs it once.
 ///
-/// ## Returns
-/// `(pem, file)`; at most one is non-empty.
+/// Returns `(pem, file)`; at most one is non-empty.
 pub fn resolve_jwt_key_source(private_key_pem: &str, private_key_file: &str) -> (String, String) {
     let (pem, file, _) = select_jwt_key_source(private_key_pem, private_key_file);
     (pem, file)
@@ -230,7 +213,11 @@ fn select_jwt_key_source(private_key_pem: &str, private_key_file: &str) -> (Stri
             get_env(ENV_JWT_PRIVATE_KEY_FILE).unwrap_or_default(),
         )
     };
-    let pem = if pem.trim().is_empty() { String::new() } else { pem };
+    let pem = if pem.trim().is_empty() {
+        String::new()
+    } else {
+        pem
+    };
     let file = file.trim().to_string();
 
     if !pem.is_empty() && !file.is_empty() {
@@ -282,10 +269,8 @@ async fn validate_mtls_config(mtls: &MtlsConfig) -> Result<(), SecurityValidatio
         paths.certificate,
         SecurityValidationError::MissingServerCertificate,
     )?;
-    let server_key_path = require_existing_file(
-        paths.private_key,
-        SecurityValidationError::MissingServerKey,
-    )?;
+    let server_key_path =
+        require_existing_file(paths.private_key, SecurityValidationError::MissingServerKey)?;
 
     tracing::debug!(
         ca_cert = %ca_cert_path,
@@ -414,9 +399,14 @@ impl CertPaths {
     }
 
     fn all_exist(&self) -> bool {
-        [&self.ca_cert, &self.ca_key, &self.server_cert, &self.server_key]
-            .iter()
-            .all(|path| Path::new(path.as_str()).exists())
+        [
+            &self.ca_cert,
+            &self.ca_key,
+            &self.server_cert,
+            &self.server_key,
+        ]
+        .iter()
+        .all(|path| Path::new(path.as_str()).exists())
     }
 }
 
@@ -570,9 +560,9 @@ fn generate_server_certificate(
 
 #[cfg(test)]
 mod tests {
-    use serial_test::serial;
     use super::*;
     use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig};
+    use serial_test::serial;
     use tempfile::TempDir;
 
     fn clear_jwt_env() {
@@ -765,7 +755,10 @@ mod tests {
 
         assert_eq!(trimmed_env, (String::new(), "/env/key.pem".to_string()));
         assert_eq!(blank_env, (String::new(), String::new()));
-        assert_eq!(trimmed_config, (String::new(), "/config/key.pem".to_string()));
+        assert_eq!(
+            trimmed_config,
+            (String::new(), "/config/key.pem".to_string())
+        );
     }
 
     #[tokio::test]
@@ -783,7 +776,8 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn a_trusted_proxy_that_is_neither_an_address_nor_a_range_is_rejected_even_with_auth_off() {
+    async fn a_trusted_proxy_that_is_neither_an_address_nor_a_range_is_rejected_even_with_auth_off()
+    {
         for disable_auth in [false, true] {
             let config = SecurityConfig {
                 disable_auth,
@@ -802,7 +796,10 @@ mod tests {
     async fn a_seed_node_allowlist_entry_must_be_host_and_port() {
         let ok = SecurityConfig {
             disable_auth: true,
-            application_seed_node_allowlist: vec!["localhost:8091".to_string(), "10.0.0.2:8094".to_string()],
+            application_seed_node_allowlist: vec![
+                "localhost:8091".to_string(),
+                "10.0.0.2:8094".to_string(),
+            ],
             ..Default::default()
         };
         assert!(validate_security_config(&ok).await.is_ok());
@@ -812,10 +809,13 @@ mod tests {
                 application_seed_node_allowlist: vec![bad.to_string()],
                 ..Default::default()
             };
-            assert!(matches!(
-                validate_security_config(&config).await.unwrap_err(),
-                SecurityValidationError::InvalidSeedNodeAllowlistEntry(_)
-            ), "{bad}");
+            assert!(
+                matches!(
+                    validate_security_config(&config).await.unwrap_err(),
+                    SecurityValidationError::InvalidSeedNodeAllowlistEntry(_)
+                ),
+                "{bad}"
+            );
         }
     }
 
@@ -1188,7 +1188,8 @@ mod tests {
     fn mtls_paths_come_from_the_config_alone() {
         let _env = MtlsEnv::unset();
 
-        let resolved = MtlsFilePaths::resolve(&mtls_with_paths(" /c/ca.crt ", "/c/s.crt", "/c/s.key"));
+        let resolved =
+            MtlsFilePaths::resolve(&mtls_with_paths(" /c/ca.crt ", "/c/s.crt", "/c/s.key"));
 
         assert_eq!(resolved, paths("/c/ca.crt", "/c/s.crt", "/c/s.key"));
     }
@@ -1200,7 +1201,10 @@ mod tests {
 
         let resolved = MtlsFilePaths::resolve(&mtls_with_paths("", "  ", ""));
 
-        assert_eq!(resolved, paths("/env/ca.crt", "/env/server.crt", "/env/server.key"));
+        assert_eq!(
+            resolved,
+            paths("/env/ca.crt", "/env/server.crt", "/env/server.key")
+        );
     }
 
     #[test]
@@ -1210,7 +1214,10 @@ mod tests {
 
         let resolved = MtlsFilePaths::resolve(&mtls_with_paths("/cfg/ca.crt", "", ""));
 
-        assert_eq!(resolved, paths("/cfg/ca.crt", "/env/server.crt", "/env/server.key"));
+        assert_eq!(
+            resolved,
+            paths("/cfg/ca.crt", "/env/server.crt", "/env/server.key")
+        );
     }
 
     #[test]

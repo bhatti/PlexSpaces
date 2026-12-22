@@ -75,7 +75,10 @@ async fn test_05_facet_storage_access() {
         .facet_manager()
         .await
         .expect("facet manager registered")
-        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
+        .facet_container_for_actor(
+            &super::test_helpers::helper_ctx(&actor_id),
+            actor_id.as_str(),
+        )
         .await;
     assert!(facets.is_none()); // No facets stored yet
 }
@@ -115,7 +118,10 @@ async fn test_06_spawn_actor_no_facets() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 

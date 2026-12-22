@@ -22,25 +22,21 @@ use plexspaces_proto::actor::v1::ActorSpawnSpec;
 
 use crate::ActorId;
 
-/// Compute the WASM init payload bytes for a virtual actor activation.
+/// Builds the JSON init payload bytes for one activation.
 ///
-/// ## Purpose
-/// Replaces `materialize_init_config_template` for the new `ActorSpawnSpec`-first world.
-/// The payload is always fresh (actor_id injected at call time) so the spec can be stored
-/// without a placeholder actor_id.
+/// The actor id is injected here, so the stored spec needs no placeholder id.
 pub fn wasm_init_payload(spec: &ActorSpawnSpec, actor_id: &ActorId) -> Vec<u8> {
     let identity = spec.identity.as_ref();
     let actor_type = identity.map(|id| id.actor_type.as_str()).unwrap_or("");
-    // For named virtual actors, spec.identity.name is the instance name (e.g. "session-1"),
-    // but BehaviorRegistry dispatch requires the role (e.g. "ephemeral"), which spec.role
-    // carries from registration time. Type-level actors fall back to identity.name.
+    // For named virtual actors identity.name is the instance name ("session-1"), but behavior
+    // dispatch needs the role ("ephemeral") that spec.role keeps. Type-level actors use identity.name.
     let role = if spec.role.is_empty() {
         identity.map(|id| id.name.as_str()).unwrap_or("")
     } else {
         spec.role.as_str()
     };
 
-    // Meta-fields plus a nested "args" map (WASM SDK canonical form).
+    // Meta-fields plus a nested "args" map (the form the WASM SDKs read).
     let mut payload = serde_json::json!({
         "actor_id": actor_id.to_string(),
         "actor_type": actor_type,
@@ -52,8 +48,7 @@ pub fn wasm_init_payload(spec: &ActorSpawnSpec, actor_id: &ActorId) -> Vec<u8> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect::<std::collections::HashMap<_, _>>(),
     });
-    // Args are also merged flat so non-WASM behavior factories that read top-level fields
-    // (e.g. `initial_count`) work without modification.
+    // Args are also merged flat for non-WASM factories that read top-level fields.
     if let serde_json::Value::Object(obj) = &mut payload {
         for (key, value) in &spec.args {
             if !is_reserved_key(key) {

@@ -24,15 +24,15 @@
 //!   results and re-run the checkers themselves when the cache is older than twice the
 //!   evaluation interval; the evaluator only keeps the cache fresh (max age 0). Correctness
 //!   therefore never depends on the evaluator task being alive: if it dies or stalls, probes
-//!   heal the cache, and a reporter without an evaluator (tests, embedded use) behaves as
-//!   before. Rejected: probes that only read what the evaluator published (stale forever when
+//!   heal the cache, and a reporter without an evaluator (tests, embedded use) still
+//!   works. Rejected: probes that only read what the evaluator published (stale forever when
 //!   the evaluator stops, and unusable without one).
 //! - **Single flight in a detached task.** The checkers run in one task that the reporter
 //!   owns, and every caller (probe, evaluator, startup) awaits that run's shared result. A
 //!   caller that is cancelled (a probe whose client went away) therefore never discards the
 //!   run: the cache is still filled and the statuses are still published. N concurrent probes
-//!   cause one run of the checkers; `Check` is unauthenticated, and before this cache every
-//!   call ran live dependency I/O. The task is aborted when the reporter is dropped. Rejected:
+//!   cause one run of the checkers; `Check` is unauthenticated, so without the cache every
+//!   call would run live dependency I/O. The task is aborted when the reporter is dropped. Rejected:
 //!   the first caller runs the checkers inline while the others wait on a lock (cancelling the
 //!   first caller loses the work and the publish).
 //! - **Bounded, contained checkers.** All checkers run concurrently, each in a child task, so a
@@ -340,7 +340,10 @@ impl Core {
 
     /// The readiness rule over the given dependency results: `(ready, reason when not)`, or
     /// the degraded-mode reason when ready.
-    pub(super) async fn evaluate_readiness_with(&self, checks: &[DependencyCheck]) -> (bool, String) {
+    pub(super) async fn evaluate_readiness_with(
+        &self,
+        checks: &[DependencyCheck],
+    ) -> (bool, String) {
         let degraded = match dependency_failures(checks) {
             Ok(degraded) => degraded,
             Err(reason) => return (false, reason),
@@ -451,7 +454,8 @@ impl Core {
         for (index, checker) in checkers.iter().enumerate() {
             let checker = Arc::clone(checker);
             let ctx = ctx.clone();
-            let task = tasks.spawn(async move { (index, check_with_backstop(checker.as_ref(), &ctx).await) });
+            let task = tasks
+                .spawn(async move { (index, check_with_backstop(checker.as_ref(), &ctx).await) });
             index_of_task.insert(task.id(), index);
         }
 
@@ -462,7 +466,10 @@ impl Core {
                 Err(error) => {
                     tracing::error!(error = %error, "Dependency check task did not complete");
                     if let Some(&index) = index_of_task.get(&error.id()) {
-                        results[index] = Some(failed_check(checkers[index].as_ref(), EVALUATION_FAILED.to_string()));
+                        results[index] = Some(failed_check(
+                            checkers[index].as_ref(),
+                            EVALUATION_FAILED.to_string(),
+                        ));
                     }
                 }
             }
@@ -470,7 +477,11 @@ impl Core {
         results
             .into_iter()
             .zip(&checkers)
-            .map(|(result, checker)| result.unwrap_or_else(|| failed_check(checker.as_ref(), EVALUATION_FAILED.to_string())))
+            .map(|(result, checker)| {
+                result.unwrap_or_else(|| {
+                    failed_check(checker.as_ref(), EVALUATION_FAILED.to_string())
+                })
+            })
             .collect()
     }
 
@@ -554,7 +565,10 @@ impl PlexSpacesHealthReporter {
 
     /// The readiness checkers' results, re-running them unless the cache is younger than
     /// `max_age`. Concurrent callers share one run. Publishes the statuses when it ran.
-    pub(super) async fn refresh_dependencies(&self, max_age: Duration) -> Arc<Vec<DependencyCheck>> {
+    pub(super) async fn refresh_dependencies(
+        &self,
+        max_age: Duration,
+    ) -> Arc<Vec<DependencyCheck>> {
         self.evaluation.refresh(max_age).await
     }
 
@@ -566,12 +580,17 @@ impl PlexSpacesHealthReporter {
 
 /// Runs one checker through [`run_health_check`], cutting it off [`BACKSTOP_GRACE`] after the
 /// context's timeout if the checker did not enforce the timeout itself.
-async fn check_with_backstop(checker: &dyn HealthChecker, ctx: &HealthCheckContext) -> DependencyCheck {
+async fn check_with_backstop(
+    checker: &dyn HealthChecker,
+    ctx: &HealthCheckContext,
+) -> DependencyCheck {
     let check = run_health_check(checker, ctx);
     match ctx.timeout {
         Some(limit) => tokio::time::timeout(limit + BACKSTOP_GRACE, check)
             .await
-            .unwrap_or_else(|_| failed_check(checker, format!("health check timed out after {limit:?}"))),
+            .unwrap_or_else(|_| {
+                failed_check(checker, format!("health check timed out after {limit:?}"))
+            }),
         None => check.await,
     }
 }

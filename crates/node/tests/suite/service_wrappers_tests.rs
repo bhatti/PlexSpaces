@@ -24,8 +24,8 @@
 use plexspaces_actor::RequestContextExt;
 use plexspaces_node::NodeBuilder;
 use plexspaces_test_utils::messages::create_test_message;
-use std::sync::Arc;
 use plexspaces_test_utils::test_db::TestDb;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn test_actor_service_wrapper_send_message_remote_not_implemented() {
@@ -142,8 +142,14 @@ async fn test_node_registers_a_tenant_scoped_channel_service() {
         .unwrap();
 
     let timeout = Some(std::time::Duration::from_secs(30));
-    let got_a = channels.receive_from_queue(&tenant_a, "jobs", timeout).await.unwrap();
-    let got_b = channels.receive_from_queue(&tenant_b, "jobs", timeout).await.unwrap();
+    let got_a = channels
+        .receive_from_queue(&tenant_a, "jobs", timeout)
+        .await
+        .unwrap();
+    let got_b = channels
+        .receive_from_queue(&tenant_b, "jobs", timeout)
+        .await
+        .unwrap();
     assert_eq!(got_a.unwrap().payload, b"for-a");
     assert_eq!(got_b.unwrap().payload, b"for-b");
 }
@@ -161,11 +167,17 @@ async fn test_node_has_one_event_bus_over_its_channel_service() {
         .await;
     let bus = node.service_locator().event_bus();
     let again = node.service_locator().event_bus();
-    assert!(std::sync::Arc::ptr_eq(&bus, &again), "exactly one bus per node");
+    assert!(
+        std::sync::Arc::ptr_eq(&bus, &again),
+        "exactly one bus per node"
+    );
 
     let mut events = bus.subscribe_system::<NodeReachableEvent>().await.unwrap();
-    bus.publish_system(&NodeReachableEvent { node_id: "peer".into(), ..Default::default() })
-        .await
-        .unwrap();
+    bus.publish_system(&NodeReachableEvent {
+        node_id: "peer".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     assert_eq!(events.next().await.unwrap().node_id, "peer");
 }

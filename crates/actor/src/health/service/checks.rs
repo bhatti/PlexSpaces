@@ -25,49 +25,28 @@ use plexspaces_proto::system::v1::{
     ServingStatus,
 };
 
-use super::evaluation::{
-    queue_depth_threshold, LIVENESS_PROBE, READINESS_PROBE, STARTUP_PROBE,
-};
+use super::evaluation::{queue_depth_threshold, LIVENESS_PROBE, READINESS_PROBE, STARTUP_PROBE};
 use super::reporter::PlexSpacesHealthReporter;
 use crate::health_checker::{check_within_timeout, HealthCheckContext, HealthChecker};
 
 impl PlexSpacesHealthReporter {
-    /// Register a readiness checker
-    ///
-    /// ## Purpose
-    /// Adds a checker for readiness probes. Readiness checks verify critical
-    /// dependencies are healthy. Non-critical dependencies can fail without
-    /// blocking readiness.
-    ///
-    /// ## Arguments
-    /// * `checker` - Health checker to register
+    /// Adds a readiness checker. A failing critical one makes the node not ready; a failing
+    /// non-critical one only degrades it.
     pub async fn register_readiness_checker(&self, checker: Arc<dyn HealthChecker>) {
         self.add_readiness_checker(checker).await;
     }
 
-    /// Register a startup checker
-    ///
-    /// ## Purpose
-    /// Adds a checker for startup probes. Startup checks verify critical
-    /// dependencies required for initialization are healthy.
-    ///
-    /// ## Arguments
-    /// * `checker` - Health checker to register
+    /// Adds a startup checker; failing critical ones keep startup from counting as complete.
     pub async fn register_startup_checker(&self, checker: Arc<dyn HealthChecker>) {
         let mut checkers = self.startup_checkers.write().await;
         checkers.push(checker);
     }
 
-    /// Run readiness checks
+    /// Runs the readiness rule over the cached dependency results (see the `evaluation`
+    /// module). Returns `(is_ready, reason_if_not_ready)`.
     ///
-    /// ## Returns
-    /// Tuple of (is_ready, reason_if_not_ready)
-    ///
-    /// ## Design Notes
-    /// - Critical dependencies must be healthy for readiness
-    /// - Non-critical dependencies can fail (degraded mode) but readiness remains true
-    /// - Circuit breakers track dependency state transitions
-    /// - Dependencies come from the shared cache (see the `evaluation` module)
+    /// A failing critical dependency means not ready. A failing non-critical one leaves the node
+    /// ready (degraded) and only appears in the reason.
     pub async fn check_readiness(&self) -> (bool, String) {
         record_probe(Probe::Readiness, Source::Probe);
         self.evaluate_readiness().await
@@ -79,14 +58,10 @@ impl PlexSpacesHealthReporter {
         self.evaluation.core.evaluate_readiness_with(&checks).await
     }
 
-    /// Run startup checks
+    /// Runs the critical startup checkers. Returns `(is_complete, reason_if_not)`.
     ///
-    /// ## Returns
-    /// Tuple of (is_complete, reason_if_not_complete)
-    ///
-    /// ## Design Notes
-    /// Holds no lock while a checker runs (each is cut off at the context's timeout), so a
-    /// slow startup dependency cannot block state updates or registration of checkers.
+    /// No lock is held while a checker runs (each is cut off at the context's timeout), so a
+    /// slow dependency cannot block state updates or registering checkers.
     pub async fn check_startup(&self) -> (bool, String) {
         let reason = {
             let state = self.state.read().await;
@@ -114,17 +89,10 @@ impl PlexSpacesHealthReporter {
         (false, reason)
     }
 
-    /// Get detailed health with dependency checks
+    /// Dependency and component health, from the shared cache; each check carries its
+    /// `checked_at`. Non-critical dependencies are listed only if `include_non_critical`.
     ///
-    /// ## Arguments
-    /// * `include_non_critical` - Whether to include non-critical dependency checks
-    ///
-    /// ## Returns
-    /// `DetailedHealthCheck` with all dependency checks, served from the shared cache; each
-    /// check carries the time it was taken (`checked_at`).
-    ///
-    /// Counts as one readiness probe (`source="probe"`). `check_startup` and `get_readiness`
-    /// (the startup probe and the node readiness diagnostics) count nothing.
+    /// Counts as one readiness probe (`source="probe"`).
     pub async fn get_detailed_health(&self, include_non_critical: bool) -> DetailedHealthCheck {
         record_probe(Probe::Readiness, Source::Probe);
         let dependency_checks: Vec<DependencyCheck> = self
@@ -157,22 +125,7 @@ impl PlexSpacesHealthReporter {
         }
     }
 
-    /// Get current node readiness status (detailed diagnostics)
-    ///
-    /// ## Purpose
-    /// Returns detailed readiness information beyond simple SERVING/NOT_SERVING.
-    /// Useful for debugging why a node is not ready.
-    ///
-    /// ## Returns
-    /// `NodeReadinessStatus` with detailed checks
-    ///
-    /// ## Examples
-    /// ```rust,ignore
-    /// let status = reporter.get_readiness().await;
-    /// if !status.is_ready {
-    ///     tracing::warn!("Not ready: {}", status.not_ready_reason);
-    /// }
-    /// ```
+    /// Readiness diagnostics beyond SERVING / NOT_SERVING, to see why a node is not ready.
     pub async fn get_readiness(&self) -> NodeReadinessStatus {
         let state = self.state.read().await;
         let is_ready = state.serving_status == ServingStatus::ServingStatusServing as i32
@@ -202,15 +155,8 @@ impl PlexSpacesHealthReporter {
         }
     }
 
-    /// Check if node is alive (liveness probe)
-    ///
-    /// ## Purpose
-    /// Liveness check for Kubernetes. Returns false if node should be restarted.
-    ///
-    /// ## Checks
-    /// - gRPC server responsive
-    /// - Not deadlocked (internal watchdog)
-    /// - Core services not crashed
+    /// Liveness probe: false when the node is shutting down or was marked not alive, so
+    /// Kubernetes may restart it.
     pub async fn is_alive(&self) -> bool {
         record_probe(Probe::Liveness, Source::Probe);
         self.evaluate_alive().await
@@ -254,29 +200,20 @@ impl PlexSpacesHealthReporter {
             STARTUP_PROBE => {}
             service => return self.get_service_status(service).await,
         }
-        self.evaluation.core.current_snapshot().await.status_of(name)
+        self.evaluation
+            .core
+            .current_snapshot()
+            .await
+            .status_of(name)
     }
 
-    /// Check if node is ready (readiness probe)
-    ///
-    /// ## Purpose
-    /// Readiness check for Kubernetes. Returns false if node should not receive requests.
-    ///
-    /// ## Checks
-    /// - Liveness checks pass
-    /// - Not overloaded (queue depth < threshold)
-    /// - Critical dependencies healthy (via readiness checkers)
-    /// - TupleSpace backend healthy
-    /// - Required nodes connected
-    ///
-    /// An internal convenience: it does not count as a probe.
+    /// Whether the node is alive and ready (queue depth under the threshold, critical
+    /// dependencies healthy). An internal convenience: it does not count as a probe.
     pub async fn is_ready(&self) -> bool {
-        // Must be alive first
         if !self.evaluate_alive().await {
             return false;
         }
 
-        // Check readiness (includes critical dependencies)
         let (is_ready, _reason) = self.evaluate_readiness().await;
         is_ready
     }

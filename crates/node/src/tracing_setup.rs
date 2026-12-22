@@ -16,41 +16,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # OpenTelemetry Tracing Setup
-//!
-//! ## Purpose
-//! Provides OpenTelemetry integration for distributed tracing.
-//!
-//! ## Architecture Context
-//! This module sets up OpenTelemetry tracing for PlexSpaces nodes, enabling
-//! distributed tracing across services and nodes.
-//!
-//! ## Design Notes
-//! - Uses `tracing` crate for structured logging
-//! - OpenTelemetry integration is optional (can be enabled via feature flags)
-//! - Supports multiple exporters (OTLP, Jaeger, Zipkin)
+//! Console tracing setup for a node (`RUST_LOG` filter). No exporter is wired; runtime tracing
+//! control is `TracingControlService`.
 
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-/// Initialize tracing with OpenTelemetry support
+/// Installs the global console subscriber; `RUST_LOG` sets the filter (default `info`).
 ///
-/// ## Purpose
-/// Sets up structured logging and optional OpenTelemetry tracing.
-///
-/// ## Configuration
-/// - `RUST_LOG`: Log level filter (e.g., "info", "debug", "plexspaces_node=debug")
-/// - `OTEL_SERVICE_NAME`: Service name for OpenTelemetry (default: "plexspaces-node")
-/// - `OTEL_EXPORTER_OTLP_ENDPOINT`: OTLP endpoint URL (optional)
-///
-/// ## Examples
-/// ```rust,ignore
-/// // Initialize with default settings
-/// init_tracing().await?;
-///
-/// // Initialize with custom log level
-/// std::env::set_var("RUST_LOG", "debug");
-/// init_tracing().await?;
-/// ```
+/// Spans go to the fmt layer only. No OpenTelemetry exporter is wired, so `OTEL_*` variables
+/// are not read.
 pub async fn init_tracing() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Get log level from environment or use default
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -65,40 +39,9 @@ pub async fn init_tracing() -> Result<(), Box<dyn std::error::Error + Send + Syn
 
     tracing::info!("Tracing initialized");
 
-    // Note: OpenTelemetry integration can be added here when needed
-    // For now, we use basic tracing with structured logging
-    // To add OpenTelemetry:
-    // 1. Add opentelemetry and opentelemetry-otlp dependencies
-    // 2. Create OpenTelemetry tracer
-    // 3. Add OpenTelemetry layer to subscriber
+    // Spans go to the fmt layer only; runtime tracing control is TracingControlService.
 
     Ok(())
-}
-
-/// Initialize tracing with OpenTelemetry OTLP exporter
-///
-/// ## Purpose
-/// Sets up tracing with OpenTelemetry OTLP exporter for distributed tracing.
-///
-/// ## Arguments
-/// * `service_name` - Service name for traces
-/// * `otlp_endpoint` - OTLP endpoint URL (e.g., "http://localhost:4317")
-///
-/// ## Returns
-/// Error if initialization fails
-///
-/// ## Note
-/// This function requires OpenTelemetry dependencies. For now, it's a placeholder
-/// that uses basic tracing. To enable full OpenTelemetry support:
-/// 1. Add `opentelemetry = "0.21"` and `opentelemetry-otlp = "0.14"` to Cargo.toml
-/// 2. Implement OTLP exporter setup
-pub async fn init_tracing_with_otlp(
-    _service_name: &str,
-    _otlp_endpoint: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // For now, use basic tracing
-    // Full OpenTelemetry integration can be added when dependencies are available
-    init_tracing().await
 }
 
 #[cfg(test)]

@@ -55,7 +55,11 @@ struct NullSender;
 
 #[async_trait]
 impl MessageSender for NullSender {
-    async fn tell(&self, _ctx: &RequestContext, _message: Message) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    async fn tell(
+        &self,
+        _ctx: &RequestContext,
+        _message: Message,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
 
@@ -85,13 +89,23 @@ fn params(id: ActorId) -> ActorRegistrationParams {
 
 /// A registry holding `count` actors of one tenant, with a tenant cap above the largest size.
 async fn registry_with(count: usize) -> Arc<ActorRegistry> {
-    let quota = ActorQuota { default_max_actors: 1_000_000, ..Default::default() };
-    let registry = ActorRegistry::new(NODE.to_string(), in_memory_object_registry().await, Arc::new(NoMetricScopes))
-        .with_actor_quota(ActorQuotaLimits::from_config(Some(&quota)).expect("quota"));
+    let quota = ActorQuota {
+        default_max_actors: 1_000_000,
+        ..Default::default()
+    };
+    let registry = ActorRegistry::new(
+        NODE.to_string(),
+        in_memory_object_registry().await,
+        Arc::new(NoMetricScopes),
+    )
+    .with_actor_quota(ActorQuotaLimits::from_config(Some(&quota)).expect("quota"));
     let registry = Arc::new(registry);
     let ctx = ctx();
     for i in 0..count {
-        registry.register_actor(&ctx, params(actor_id(i))).await.expect("register");
+        registry
+            .register_actor(&ctx, params(actor_id(i)))
+            .await
+            .expect("register");
     }
     registry
 }
@@ -107,43 +121,59 @@ fn bench_registry(c: &mut Criterion) {
 
         group.throughput(Throughput::Elements(1));
         group.bench_with_input(BenchmarkId::new("lookup_hit", size), &size, |b, _| {
-            b.to_async(&runtime).iter(|| async { black_box(registry.lookup_actor(&ctx, black_box(&hit)).await) });
+            b.to_async(&runtime)
+                .iter(|| async { black_box(registry.lookup_actor(&ctx, black_box(&hit)).await) });
         });
         group.bench_with_input(BenchmarkId::new("lookup_miss", size), &size, |b, _| {
-            b.to_async(&runtime).iter(|| async { black_box(registry.lookup_actor(&ctx, black_box(&miss)).await) });
+            b.to_async(&runtime)
+                .iter(|| async { black_box(registry.lookup_actor(&ctx, black_box(&miss)).await) });
         });
 
         // Read-lock contention: TASKS tasks look up at once, as concurrent requests do.
         group.throughput(Throughput::Elements((TASKS * LOOKUPS_PER_TASK) as u64));
-        group.bench_with_input(BenchmarkId::new("lookup_concurrent", size), &size, |b, _| {
-            b.to_async(&runtime).iter(|| async {
-                let tasks: Vec<_> = (0..TASKS)
-                    .map(|t| {
-                        let (registry, ctx) = (Arc::clone(&registry), ctx.clone());
-                        let id = actor_id((size / TASKS) * t);
-                        tokio::spawn(async move {
-                            for _ in 0..LOOKUPS_PER_TASK {
-                                black_box(registry.lookup_actor(&ctx, &id).await);
-                            }
+        group.bench_with_input(
+            BenchmarkId::new("lookup_concurrent", size),
+            &size,
+            |b, _| {
+                b.to_async(&runtime).iter(|| async {
+                    let tasks: Vec<_> = (0..TASKS)
+                        .map(|t| {
+                            let (registry, ctx) = (Arc::clone(&registry), ctx.clone());
+                            let id = actor_id((size / TASKS) * t);
+                            tokio::spawn(async move {
+                                for _ in 0..LOOKUPS_PER_TASK {
+                                    black_box(registry.lookup_actor(&ctx, &id).await);
+                                }
+                            })
                         })
-                    })
-                    .collect();
-                for task in tasks {
-                    task.await.expect("lookup task");
-                }
-            });
-        });
+                        .collect();
+                    for task in tasks {
+                        task.await.expect("lookup task");
+                    }
+                });
+            },
+        );
         group.throughput(Throughput::Elements(1));
 
         // The spawn path's registry cost at this population: one register plus one unregister.
         let next = AtomicU64::new(size as u64);
-        group.bench_with_input(BenchmarkId::new("register_unregister", size), &size, |b, _| {
-            b.to_async(&runtime).iter(|| async {
-                let id = actor_id(next.fetch_add(1, Ordering::Relaxed) as usize);
-                registry.register_actor(&ctx, params(id.clone())).await.expect("register");
-                registry.unregister_with_cleanup(&ctx, &id).await.expect("unregister");
-            });
-        });
+        group.bench_with_input(
+            BenchmarkId::new("register_unregister", size),
+            &size,
+            |b, _| {
+                b.to_async(&runtime).iter(|| async {
+                    let id = actor_id(next.fetch_add(1, Ordering::Relaxed) as usize);
+                    registry
+                        .register_actor(&ctx, params(id.clone()))
+                        .await
+                        .expect("register");
+                    registry
+                        .unregister_with_cleanup(&ctx, &id)
+                        .await
+                        .expect("unregister");
+                });
+            },
+        );
     }
     group.finish();
 }

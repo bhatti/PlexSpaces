@@ -27,19 +27,13 @@ use serde_json::Value;
 use super::config::{config_priority, default_metadata};
 use plexspaces_keyvalue::locks::LockManager;
 
-/// Factory for creating LockFacet instances
-///
-/// ## Purpose
-/// Creates LockFacet instances over the node's LockManager (configured in the runtime config).
+/// Builds `LockFacet`s over the node's `LockManager`, shared by every lock facet.
 pub struct LockFacetFactory {
     lock_manager: Arc<dyn LockManager>,
 }
 
 impl LockFacetFactory {
-    /// Create a new LockFacetFactory
-    ///
-    /// ## Arguments
-    /// * `lock_manager` - The node's lock manager, shared by every lock facet
+    /// Creates the factory over `lock_manager`.
     pub fn new(lock_manager: Arc<dyn LockManager>) -> Self {
         Self { lock_manager }
     }

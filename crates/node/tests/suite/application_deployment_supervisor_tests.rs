@@ -28,7 +28,6 @@
 //! - Rollback on deployment failure
 //! - All scenarios with production-grade observability
 
-
 /// Test: Application deployment creates and starts supervisor hierarchy
 #[tokio::test]
 async fn test_deployment_starts_supervisor_hierarchy() {

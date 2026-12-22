@@ -18,12 +18,10 @@
 
 //! WASM Application Implementation
 //!
-//! ## Purpose
 //! Implements Application trait for WASM-based applications. WASM applications
 //! contain supervisor trees and actors compiled to WebAssembly, enabling
 //! polyglot actor deployment.
 //!
-//! ## Architecture
 //! - WASM module contains application code (supervisors + actors)
 //! - Framework (Rust) provides services, runtime, infrastructure
 //! - Actors (WASM) provide business logic
@@ -47,16 +45,16 @@ use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::supervision::v1::SupervisorSpec;
 use plexspaces_proto::v1::application::HealthStatus;
-use plexspaces_wasm_runtime::{deployment_service::WasmDeploymentService, WasmInstance, WasmRuntime};
+use plexspaces_wasm_runtime::{
+    deployment_service::WasmDeploymentService, WasmInstance, WasmRuntime,
+};
 use prost::Message as ProstMessage;
 
 use crate::child_spec_util::{
     child_build_spec, child_spawn_spec, collect_child_specs, register_virtual_definitions,
 };
 use plexspaces_actor::child_spec::ProtoRestartPolicy;
-use plexspaces_actor::{
-    ChildSpec as ActorChildSpec, StartedChild, Supervisor,
-};
+use plexspaces_actor::{ChildSpec as ActorChildSpec, StartedChild, Supervisor};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -129,7 +127,11 @@ fn dispatch_message_type(message: &Message, is_alarm: bool) -> String {
             })
             .unwrap_or_else(|| message.message_type.clone())
     };
-    if message_type.is_empty() { "cast".to_string() } else { message_type }
+    if message_type.is_empty() {
+        "cast".to_string()
+    } else {
+        message_type
+    }
 }
 
 /// The actor id replies are sent from: the context's own ref, else the message receiver.
@@ -271,7 +273,11 @@ fn group_spawn_specs_by_class(
         .iter()
         .filter_map(|child| child_spawn_spec(child, namespace, tenant_id))
     {
-        let class = spawn_spec.identity.as_ref().map(|i| i.actor_type.clone()).unwrap_or_default();
+        let class = spawn_spec
+            .identity
+            .as_ref()
+            .map(|i| i.actor_type.clone())
+            .unwrap_or_default();
         by_class.entry(class).or_default().push(spawn_spec);
     }
     by_class
@@ -317,7 +323,10 @@ fn select_spawn_spec(
             if !s.role.is_empty() {
                 s.role == role
             } else {
-                s.identity.as_ref().map(|id| id.name == role).unwrap_or(false)
+                s.identity
+                    .as_ref()
+                    .map(|id| id.name == role)
+                    .unwrap_or(false)
             }
         })
         .cloned()
@@ -493,7 +502,6 @@ fn decode_supervisor_spec(spec_bytes: &[u8]) -> Result<Option<SupervisorSpec>, A
 
 /// WASM actor behavior that wraps a WasmInstance
 ///
-/// ## Purpose
 /// Bridges between the actor system and WASM instances, forwarding messages
 /// to the WASM module's handle_message function.
 ///
@@ -537,7 +545,11 @@ impl Actor for WasmActorBehavior {
         let message_type = dispatch_message_type(&message, is_alarm);
 
         // Use message payload directly (an alarm carries none)
-        let payload = if is_alarm { Vec::new() } else { message.payload.clone() };
+        let payload = if is_alarm {
+            Vec::new()
+        } else {
+            message.payload.clone()
+        };
 
         // Clone Arc before await to ensure Send
         let instance = self.instance.clone();
@@ -557,7 +569,9 @@ impl Actor for WasmActorBehavior {
         // The guest's side-effect calls journal through this message's recorder until the scope
         // ends (the facet's recorder is per actor, the open message is per call).
         let host_functions = instance.host_functions().await;
-        let _effects = host_functions.guest_journal().enter_message(ctx.side_effect_recorder());
+        let _effects = host_functions
+            .guest_journal()
+            .enter_message(ctx.side_effect_recorder());
         match instance
             .handle_message_with_id(from, message_type.as_str(), payload, &message_id)
             .await
@@ -679,13 +693,6 @@ pub struct WasmApplication {
 
 impl WasmApplication {
     /// Create new WASM application from deployed module
-    ///
-    /// ## Arguments
-    /// * `application_id` - The application's identity (its name)
-    /// * `version` - Application version
-    /// * `module_hash` - Deployed WASM module hash
-    /// * `runtime` - WASM runtime instance
-    /// * `spec` - Optional application specification
     pub fn new(
         application_id: String,
         version: String,
@@ -737,8 +744,10 @@ impl WasmApplication {
 
     /// Installs the abort handle of the running fan-out task (or none), aborting the previous one.
     fn replace_fan_out(&self, next: Option<tokio::task::AbortHandle>) {
-        let mut task =
-            self.supervisor_events_task.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut task = self
+            .supervisor_events_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::mem::replace(&mut *task, next);
         if let Some(previous) = previous {
             previous.abort();
@@ -770,7 +779,6 @@ impl WasmApplication {
 
     /// Names of the service links the application declared in `required_service_links`.
     ///
-    /// ## Purpose
     /// The only links its actors' `http-fetch` may use; an application without a spec, or one
     /// that declares none, may use no link.
     fn allowed_service_links(&self) -> std::collections::HashSet<String> {
@@ -787,7 +795,6 @@ impl WasmApplication {
 
     /// The extra namespaces the application declared in `allowed_namespaces`.
     ///
-    /// ## Purpose
     /// Besides its own namespace, the only namespaces its actors may address; an application
     /// without a spec, or one that declares none, is confined to its own namespace.
     pub fn allowed_namespaces(&self) -> Vec<String> {
@@ -808,12 +815,8 @@ impl WasmApplication {
 
     /// Get environment variables from application spec
     ///
-    /// ## Purpose
     /// Returns the environment variables defined in the ApplicationSpec (if available).
     /// Applications can use these during start() to configure themselves.
-    ///
-    /// ## Returns
-    /// Clone of the environment variables map, or empty map if spec not available
     pub fn env(&self) -> std::collections::HashMap<String, String> {
         self.spec
             .as_ref()
@@ -889,12 +892,8 @@ impl WasmApplication {
 
     /// Create a WASM instance for behavior registration
     ///
-    /// ## Purpose
     /// Extracts WASM instance creation logic for reuse in behavior registration.
     /// Creates a WASM instance with all required services wired up.
-    ///
-    /// ## Returns
-    /// WasmInstance ready for use in WasmActorBehavior
     async fn create_wasm_instance_for_behavior(
         node: Arc<dyn ApplicationNode>,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
@@ -913,11 +912,9 @@ impl WasmApplication {
         } = scope;
         let module_hash = module_hash.as_str();
         // Get ServiceLocator from node
-        let service_locator = node
-            .service_locator()
-            .ok_or_else(|| {
-                ApplicationError::StartupFailed("ServiceLocator not available".to_string())
-            })?;
+        let service_locator = node.service_locator().ok_or_else(|| {
+            ApplicationError::StartupFailed("ServiceLocator not available".to_string())
+        })?;
 
         let module = Self::resolve_behavior_module(&runtime, module_hash).await?;
 
@@ -1065,23 +1062,24 @@ impl WasmApplication {
         grant: AppGrant,
     ) -> Option<Arc<dyn plexspaces_wasm_runtime::GuestMessageSender>> {
         let actor_service = service_locator.get_actor_service().await?;
-        Some(Arc::new(crate::wasm_message_sender::ActorServiceMessageSender::new(
+        Some(Arc::new(
+            crate::wasm_message_sender::ActorServiceMessageSender::new(
                 actor_service,
                 service_locator.clone(),
                 tenant_id,
                 grant,
-            )))
+            ),
+        ))
     }
 
     /// Register behaviors from supervisor tree in BehaviorRegistry
     ///
-    /// ## Purpose
-    /// Registers one [`BehaviorRegistry`] entry per distinct **behavior class** taken from
+    /// Registers one `BehaviorRegistry` entry per distinct **behavior class** taken from
     /// `ChildSpec.actor_identity.actor_type` (proto field name; same string becomes the
     /// `actor_type` segment in the child’s deterministic [`ActorId`] and the factory lookup key).
     /// This is **not** OTP `behavior_kind` (`GenServer`, `GenEvent`, …); that lives in
     /// `behavior_kind`
-    /// and is only for logging / spans inside [`WasmActorBehavior`].
+    /// and is only for logging / spans inside `WasmActorBehavior`.
     ///
     /// ## Design
     /// - Walks the supervisor tree and collects `ChildSpec` entries for behavior registration
@@ -1089,9 +1087,6 @@ impl WasmApplication {
     /// - Behavior constructor creates WasmActorBehavior wrapping WASM instance
     /// - Works for both embedded (explicit registration) and WASM (auto-registration) apps
     /// - Reuses `create_wasm_instance_for_behavior` helper to avoid code duplication
-    ///
-    /// ## Returns
-    /// Ok(()) if registration succeeds, ApplicationError otherwise
     pub async fn register_behaviors_from_supervisor_tree(
         &self,
         node: Arc<dyn ApplicationNode>,
@@ -1135,7 +1130,8 @@ impl WasmApplication {
         let spawn_specs_by_behavior_class =
             group_spawn_specs_by_class(&child_specs, &namespace, &tenant_id);
 
-        register_virtual_definitions(&service_locator, &child_specs, &namespace, &tenant_id).await?;
+        register_virtual_definitions(&service_locator, &child_specs, &namespace, &tenant_id)
+            .await?;
         self.register_behavior_classes(
             &registry,
             node,
@@ -1212,7 +1208,9 @@ impl WasmApplication {
                 .await;
             if let Err(e) = registered {
                 // Leave no half-registered application behind.
-                registry.unregister_owner(&registry_scope, &self.application_id).await;
+                registry
+                    .unregister_owner(&registry_scope, &self.application_id)
+                    .await;
                 return Err(ApplicationError::Other(format!(
                     "Cannot register behavior class '{}' of application '{}': {}",
                     behavior_class, self.application_id, e
@@ -1286,13 +1284,9 @@ impl WasmApplication {
 
     /// Load supervisor tree OR spawn a simple actor
     ///
-    /// ## Purpose
     /// Supervisors are OPTIONAL. This method:
     /// 1. If spec.supervisor is defined, use supervisor tree approach
     /// 2. Otherwise, spawn a simple WASM actor directly (no supervisor)
-    ///
-    /// ## Returns
-    /// Vector of actor IDs that were instantiated
     async fn load_supervisor_tree_or_simple_actor(
         &self,
         node: Arc<dyn ApplicationNode>,
@@ -1376,7 +1370,6 @@ impl WasmApplication {
 
     /// Load supervisor tree from WASM module (internal method)
     ///
-    /// ## Purpose
     /// Extracts supervisor tree definition from WASM module and initializes
     /// actors according to the tree structure.
     ///
@@ -1384,9 +1377,6 @@ impl WasmApplication {
     /// 1. First, try to use `spec.supervisor` if available (config-based)
     /// 2. Otherwise, try to call WASM function `get_supervisor_tree()` to get tree from WASM
     /// 3. Parse SupervisorSpec and initialize actors recursively
-    ///
-    /// ## Returns
-    /// Vector of actor IDs that were instantiated
     async fn load_supervisor_tree(
         &self,
         node: Arc<dyn ApplicationNode>,
@@ -1445,7 +1435,6 @@ impl WasmApplication {
 
     /// Initialize actors from supervisor tree specification
     ///
-    /// ## Purpose
     /// Creates a Supervisor with the specified strategy and adds all children
     /// using `supervisor.add_child()` with proper factory functions for restart support.
     ///
@@ -1455,13 +1444,6 @@ impl WasmApplication {
     /// - Factory function captures all context needed to recreate WASM actors
     /// - Calls `supervisor.add_child(spec)` for each child
     /// - Calls `supervisor.start()` to begin monitoring
-    ///
-    /// ## Arguments
-    /// * `node` - Application node for spawning actors
-    /// * `supervisor_spec` - Supervisor tree specification
-    ///
-    /// ## Returns
-    /// Vector of actor IDs that were instantiated
     async fn initialize_supervisor_tree(
         &self,
         node: Arc<dyn ApplicationNode>,
@@ -1472,7 +1454,11 @@ impl WasmApplication {
         })?;
         // The same shape and facet checks as a spec application, before any child starts.
         let limits = crate::child_spec_util::TreeLimits::from_config(
-            service_locator.get_node_config().await.and_then(|c| c.supervision_limits).as_ref(),
+            service_locator
+                .get_node_config()
+                .await
+                .and_then(|c| c.supervision_limits)
+                .as_ref(),
         );
         crate::child_spec_util::validate_tree_shape(
             &self.application_id,
@@ -1519,8 +1505,13 @@ impl WasmApplication {
         self.install_root_supervisor(root.clone(), event_rx).await;
 
         let mut actor_ids = Vec::new();
-        let outcome = assembly.add_children(&root, supervisor_spec, &mut actor_ids).await;
-        self.spawned_actor_ids.write().await.extend(actor_ids.iter().cloned());
+        let outcome = assembly
+            .add_children(&root, supervisor_spec, &mut actor_ids)
+            .await;
+        self.spawned_actor_ids
+            .write()
+            .await
+            .extend(actor_ids.iter().cloned());
         outcome?;
 
         tracing::debug!(
@@ -1569,7 +1560,6 @@ impl WasmApplication {
 
     /// Create a ChildSpec with factory function for WASM actor
     ///
-    /// ## Purpose
     /// Creates an actor [`ActorChildSpec`] using `ChildSpec::worker(child_actor_id, start_fn)`
     /// with a factory function that can recreate WASM actors on restart.
     ///
@@ -1587,13 +1577,12 @@ impl WasmApplication {
         let identity = crate::child_spec_util::require_child_identity(proto_child_spec)?;
         let instance_name = identity.name.as_str();
         let behavior_class = identity.actor_type.as_str();
-        let actor_id_string =
-            Self::build_supervised_actor_id(
-                instance_name,
-                behavior_class,
-                &scope.namespace,
-                &node_id,
-            )?;
+        let actor_id_string = Self::build_supervised_actor_id(
+            instance_name,
+            behavior_class,
+            &scope.namespace,
+            &node_id,
+        )?;
         let child_actor_id = ActorId::from_canonical(&actor_id_string).map_err(|e| {
             ApplicationError::ConfigError(format!(
                 "Invalid supervised actor id '{}': {}",
@@ -1637,7 +1626,9 @@ impl WasmApplication {
                     .await
                     .map_err(|e| ActorError::BehaviorError(format!("Factory failed: {}", e)))?;
 
-                Ok(StartedChild::Worker { actor: Box::new(actor) })
+                Ok(StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         })
     }
@@ -1718,12 +1709,7 @@ impl WasmApplication {
         let actor_id = actor.id().to_string();
 
         register_child_definition(service_locator, actor, child_spec, scope.0, scope.1).await;
-        log_child_initialized(
-            &actor_id,
-            identity,
-            child_spec,
-            module_hash,
-        );
+        log_child_initialized(&actor_id, identity, child_spec, module_hash);
     }
 
     /// Builds the (unstarted) actor around `behavior` in the request's scope and returns it with
@@ -1736,15 +1722,17 @@ impl WasmApplication {
         tenant_id: String,
         requested_actor_id: &str,
     ) -> Result<
-        (plexspaces_actor::ActorInstance, Arc<plexspaces_actor::ActorRegistry>),
+        (
+            plexspaces_actor::ActorInstance,
+            Arc<plexspaces_actor::ActorRegistry>,
+        ),
         ApplicationError,
     > {
         use plexspaces_actor::ActorBuilder;
 
-        let registry = service_locator
-            .actor_registry()
-            .await
-            .ok_or_else(|| ApplicationError::StartupFailed("ActorRegistry not found".to_string()))?;
+        let registry = service_locator.actor_registry().await.ok_or_else(|| {
+            ApplicationError::StartupFailed("ActorRegistry not found".to_string())
+        })?;
         let local_node_id = registry.local_node_id();
 
         let spawn_spec = plexspaces_proto::actor::v1::ActorSpawnSpec {
@@ -1767,7 +1755,6 @@ impl WasmApplication {
 
     /// Build a WASM actor with all services (unified helper)
     ///
-    /// ## Purpose
     /// Single entry point for building WASM actors with full service wiring.
     /// Returns unstarted (Actor, ActorRef) that can be:
     /// - Started immediately (spawn_worker_actor_internal)
@@ -1789,11 +1776,9 @@ impl WasmApplication {
         let identity = crate::child_spec_util::require_child_identity(child_spec)?;
 
         // Get ServiceLocator from node
-        let service_locator = node
-            .service_locator()
-            .ok_or_else(|| {
-                ApplicationError::StartupFailed("ServiceLocator not available".to_string())
-            })?;
+        let service_locator = node.service_locator().ok_or_else(|| {
+            ApplicationError::StartupFailed("ServiceLocator not available".to_string())
+        })?;
 
         // Build ActorSpawnSpec from child_spec so create_wasm_instance_for_behavior has the
         // unified form.
@@ -1849,7 +1834,6 @@ impl WasmApplication {
 
     /// Internal helper to spawn worker actor directly (without supervisor)
     ///
-    /// ## Purpose
     /// Spawns a WASM actor immediately using the unified `build_wasm_actor` helper.
     /// Used when deploying without explicit supervisor management.
     async fn spawn_worker_actor_internal(
@@ -1919,19 +1903,12 @@ impl WasmApplication {
 
     /// Call get_supervisor_tree() function from WASM module
     ///
-    /// ## Purpose
     /// Creates a temporary WASM instance and calls the exported `get_supervisor_tree()`
     /// function to retrieve the supervisor tree definition as protobuf.
     ///
     /// ## Function Signature
     /// `get_supervisor_tree() -> (ptr: i32, len: i32)`
     /// - Returns pointer and length to protobuf-encoded SupervisorSpec in WASM memory
-    ///
-    /// ## Arguments
-    /// * `module` - WASM module to call function from
-    ///
-    /// ## Returns
-    /// Parsed SupervisorSpec from WASM module
     async fn call_get_supervisor_tree(
         &self,
         module: &plexspaces_wasm_runtime::WasmModule,
@@ -1943,9 +1920,10 @@ impl WasmApplication {
         let config = WasmConfig::default();
 
         let temp_actor_id = self.temp_loader_actor_id().await?;
-        let temp_actor_id = plexspaces_actor::ActorId::from_canonical(&temp_actor_id).map_err(|e| {
-            ApplicationError::StartupFailed(format!("invalid loader actor id: {e}"))
-        })?;
+        let temp_actor_id =
+            plexspaces_actor::ActorId::from_canonical(&temp_actor_id).map_err(|e| {
+                ApplicationError::StartupFailed(format!("invalid loader actor id: {e}"))
+            })?;
         let instance = self
             .runtime
             .instantiate(
@@ -2032,7 +2010,10 @@ impl WasmApplication {
                 error = %e,
                 "Actor stop failed"
             );
-            Err(ApplicationError::ActorStopFailed(actor_id.to_string(), e.to_string()))
+            Err(ApplicationError::ActorStopFailed(
+                actor_id.to_string(),
+                e.to_string(),
+            ))
         }
     }
 
@@ -2090,24 +2071,24 @@ impl WasmApplication {
     async fn undeploy_scope(
         &self,
     ) -> Result<
-        (Arc<dyn plexspaces_actor::ServiceLocator>, plexspaces_actor::RequestContext, String),
+        (
+            Arc<dyn plexspaces_actor::ServiceLocator>,
+            plexspaces_actor::RequestContext,
+            String,
+        ),
         ApplicationError,
     > {
         // These three lookups come first because the owner key needs the scope and the registry
         // needs the node: without them nothing was deployed, so there is nothing to unregister.
         let node = {
             let node_opt = self.node.read().await;
-            node_opt
-                .clone()
-                .ok_or_else(|| {
-                    ApplicationError::StartupFailed("Node reference not set".to_string())
-                })?
+            node_opt.clone().ok_or_else(|| {
+                ApplicationError::StartupFailed("Node reference not set".to_string())
+            })?
         };
-        let service_locator = node
-            .service_locator()
-            .ok_or_else(|| {
-                ApplicationError::StartupFailed("ServiceLocator not available".to_string())
-            })?;
+        let service_locator = node.service_locator().ok_or_else(|| {
+            ApplicationError::StartupFailed("ServiceLocator not available".to_string())
+        })?;
         let (tenant_id, namespace) = self.deploy_scope().await?;
         // tenant-source: the application's deploy scope; cleanup of its own state, no caller.
         let ctx = plexspaces_actor::RequestContext::new_without_auth(tenant_id, namespace.clone());
@@ -2357,15 +2338,6 @@ impl WasmApplication {
 
     /// Stops an actor through the actor factory within `budget`.
     ///
-    /// ## Arguments
-    /// * `actor_id` - canonical ID of the actor to stop
-    /// * `progress_index` - 1-based position of this actor in the shutdown, for the log
-    /// * `total_actors` - number of actors being stopped, for the log
-    /// * `budget` - time this actor may take, from [`per_actor_budget`]
-    ///
-    /// ## Returns
-    /// Ok(()) if the actor stopped or was already gone, an error otherwise
-    ///
     /// ## Timeout Handling
     /// - If `budget` is reached, the stop fails (the actor may still run); the caller goes on
     ///   with the next actor
@@ -2431,7 +2403,9 @@ impl Application for WasmApplication {
     }
 
     fn settings(&self) -> crate::ApplicationSettings<'_> {
-        self.spec().map(crate::ApplicationSettings::from_spec).unwrap_or_default()
+        self.spec()
+            .map(crate::ApplicationSettings::from_spec)
+            .unwrap_or_default()
     }
 
     fn version(&self) -> &str {
@@ -2514,8 +2488,8 @@ impl Application for WasmApplication {
         let deadline = started + plexspaces_common::release_config::bounded_shutdown_limit(limit);
         let mut is_running = self.is_running.write().await;
         // A start that failed part-way leaves actors and a supervisor behind; stop cleans them.
-        let left_by_failed_start = !self.spawned_actor_ids.read().await.is_empty()
-            || self.root_supervisor.is_installed();
+        let left_by_failed_start =
+            !self.spawned_actor_ids.read().await.is_empty() || self.root_supervisor.is_installed();
         if !*is_running && !left_by_failed_start {
             return Err(ApplicationError::InvalidState {
                 application: self.application_id.clone(),
@@ -2539,7 +2513,8 @@ impl Application for WasmApplication {
             "Starting graceful shutdown with timeout"
         );
 
-        self.shutdown_root_supervisor(root_supervisor, deadline).await;
+        self.shutdown_root_supervisor(root_supervisor, deadline)
+            .await;
 
         let (errors, stopped_count) = self.stop_actors_by_budget(&actor_ids, deadline).await;
 
@@ -2582,7 +2557,8 @@ impl Application for WasmApplication {
     }
 
     async fn bind_registration(&self, tenant_id: &str, name: &str) -> Result<(), ApplicationError> {
-        self.set_tenant_namespace(tenant_id.to_string(), name.to_string()).await
+        self.set_tenant_namespace(tenant_id.to_string(), name.to_string())
+            .await
     }
 
     fn declared_spec(&self) -> Option<&ApplicationSpec> {
@@ -2605,7 +2581,9 @@ impl Application for WasmApplication {
         // Its behavior classes go with the application, so a later application may take the
         // key and no restart can rebuild the removed module.
         if let Some(behavior_registry) = service_locator.get_behavior_registry().await {
-            behavior_registry.unregister_owner(&ctx, &self.application_id).await;
+            behavior_registry
+                .unregister_owner(&ctx, &self.application_id)
+                .await;
         }
 
         let mut actor_ids = {
@@ -2630,7 +2608,9 @@ impl Application for WasmApplication {
         );
 
         let virtual_cleanup = if let Some(manager) = service_locator.virtual_actor_manager().await {
-            manager.unregister_namespace(ctx.tenant_id(), &namespace).await
+            manager
+                .unregister_namespace(ctx.tenant_id(), &namespace)
+                .await
         } else {
             plexspaces_actor::virtual_actor_manager::VirtualActorNamespaceCleanup::default()
         };
@@ -2685,7 +2665,10 @@ async fn bounded_purge<T, E: std::fmt::Display>(
     match tokio::time::timeout(PURGE_STEP_LIMIT, purge).await {
         Ok(Ok(done)) => Ok(done),
         Ok(Err(e)) => Err(format!("{step}: {e}")),
-        Err(_) => Err(format!("{step}: not finished in {}s", PURGE_STEP_LIMIT.as_secs())),
+        Err(_) => Err(format!(
+            "{step}: not finished in {}s",
+            PURGE_STEP_LIMIT.as_secs()
+        )),
     }
 }
 
@@ -2704,7 +2687,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_purge_step_reports_its_count_or_its_failure() {
-        assert_eq!(bounded_purge::<u64, String>("s", async { Ok(3) }).await, Ok(3));
+        assert_eq!(
+            bounded_purge::<u64, String>("s", async { Ok(3) }).await,
+            Ok(3)
+        );
         assert_eq!(
             bounded_purge::<u64, String>("s", async { Err("boom".to_string()) }).await,
             Err("s: boom".to_string())
@@ -2847,8 +2833,8 @@ mod tests {
 
     #[test]
     fn an_empty_namespace_is_a_config_error_not_a_panic() {
-        let err = WasmApplication::build_supervised_actor_id("leader", "leader", "", "n1")
-            .unwrap_err();
+        let err =
+            WasmApplication::build_supervised_actor_id("leader", "leader", "", "n1").unwrap_err();
         assert!(matches!(err, ApplicationError::ConfigError(_)), "{err:?}");
     }
 
@@ -2899,7 +2885,10 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(app(Some(with_dependencies)).settings().dependencies, ["db", "cache"]);
+        assert_eq!(
+            app(Some(with_dependencies)).settings().dependencies,
+            ["db", "cache"]
+        );
         assert!(
             app(None).settings().dependencies.is_empty(),
             "an application without a spec depends on nothing"
@@ -2940,7 +2929,9 @@ mod tests {
                 .into_iter()
                 .collect()
         );
-        assert!(app(Some(ApplicationSpec::default())).allowed_service_links().is_empty());
+        assert!(app(Some(ApplicationSpec::default()))
+            .allowed_service_links()
+            .is_empty());
         assert!(app(None).allowed_service_links().is_empty());
     }
 
@@ -2967,11 +2958,20 @@ mod tests {
         };
 
         let grant = app(Some(declaring)).grant();
-        assert_eq!(grant.allowed_service_links, ["weather-api".to_string()].into());
-        assert_eq!(grant.allowed_namespaces, ["shared".to_string(), "audit".to_string()]);
+        assert_eq!(
+            grant.allowed_service_links,
+            ["weather-api".to_string()].into()
+        );
+        assert_eq!(
+            grant.allowed_namespaces,
+            ["shared".to_string(), "audit".to_string()]
+        );
         // No spec, or a spec that declares nothing, grants nothing.
         assert_eq!(app(None).grant(), AppGrant::default());
-        assert_eq!(app(Some(ApplicationSpec::default())).grant(), AppGrant::default());
+        assert_eq!(
+            app(Some(ApplicationSpec::default())).grant(),
+            AppGrant::default()
+        );
         assert!(app(None).allowed_namespaces().is_empty());
     }
 
@@ -2987,12 +2987,18 @@ mod tests {
         );
 
         let error = app.deploy_scope().await.unwrap_err();
-        assert!(matches!(error, ApplicationError::ConfigError(_)), "{error:?}");
+        assert!(
+            matches!(error, ApplicationError::ConfigError(_)),
+            "{error:?}"
+        );
         let error = app
             .set_tenant_namespace(String::new(), "test-app".to_string())
             .await
             .unwrap_err();
-        assert!(matches!(error, ApplicationError::ConfigError(_)), "{error:?}");
+        assert!(
+            matches!(error, ApplicationError::ConfigError(_)),
+            "{error:?}"
+        );
         let unrecorded = app.deploy_scope().await.unwrap_err();
         assert!(
             matches!(unrecorded, ApplicationError::ConfigError(_)),
@@ -3127,7 +3133,9 @@ mod tests {
         // Stop without starting should fail
         let result = app.stop(STOP_LIMIT).await;
         match result {
-            Err(ApplicationError::InvalidState { state, expected, .. }) => {
+            Err(ApplicationError::InvalidState {
+                state, expected, ..
+            }) => {
                 assert_eq!(state, ApplicationState::ApplicationStateStopped);
                 assert_eq!(expected, ApplicationState::ApplicationStateRunning);
             }
@@ -3228,11 +3236,16 @@ mod tests {
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator));
         let app = fixture_app("fixture-tree", None).await;
 
-        let mut actor_ids = app.load_supervisor_tree(node).await.expect("the tree loads");
+        let mut actor_ids = app
+            .load_supervisor_tree(node)
+            .await
+            .expect("the tree loads");
 
         actor_ids.sort();
         let expected = |name: &str, class: &str| {
-            ActorId::new(name, class, "fixture-tree", "test-node").unwrap().to_string()
+            ActorId::new(name, class, "fixture-tree", "test-node")
+                .unwrap()
+                .to_string()
         };
         let mut want = vec![expected("ping", "PingActor"), expected("echo", "EchoActor")];
         want.sort();
@@ -3243,7 +3256,9 @@ mod tests {
     async fn a_node_without_a_service_locator_cannot_load_the_tree() {
         let app = fixture_app("fixture-no-locator", None).await;
 
-        let refused = app.load_supervisor_tree(Arc::new(MockApplicationNode)).await;
+        let refused = app
+            .load_supervisor_tree(Arc::new(MockApplicationNode))
+            .await;
 
         assert!(
             matches!(&refused, Err(ApplicationError::StartupFailed(reason))
@@ -3271,7 +3286,10 @@ mod tests {
         let node: Arc<dyn ApplicationNode> = Arc::new(MockApplicationNode);
 
         let result = app.load_supervisor_tree(node).await;
-        assert!(matches!(result, Err(ApplicationError::StartupFailed(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(ApplicationError::StartupFailed(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -3300,13 +3318,22 @@ mod tests {
 
     #[test]
     fn the_remaining_time_is_split_evenly_over_the_running_actors() {
-        assert_eq!(per_actor_budget(Duration::from_secs(30), 3), Duration::from_secs(10));
-        assert_eq!(per_actor_budget(Duration::from_secs(1), 4), Duration::from_millis(250));
+        assert_eq!(
+            per_actor_budget(Duration::from_secs(30), 3),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            per_actor_budget(Duration::from_secs(1), 4),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]
     fn one_running_actor_gets_all_the_remaining_time() {
-        assert_eq!(per_actor_budget(Duration::from_secs(7), 1), Duration::from_secs(7));
+        assert_eq!(
+            per_actor_budget(Duration::from_secs(7), 1),
+            Duration::from_secs(7)
+        );
     }
 
     #[test]
@@ -3372,7 +3399,10 @@ mod tests {
             _ctx: &plexspaces_actor::RequestContext,
             actor_id: &ActorId,
         ) -> Result<(), plexspaces_actor::ActorFactoryError> {
-            self.stops.lock().unwrap().push((actor_id.to_string(), tokio::time::Instant::now()));
+            self.stops
+                .lock()
+                .unwrap()
+                .push((actor_id.to_string(), tokio::time::Instant::now()));
             std::future::pending().await
         }
     }
@@ -3380,7 +3410,12 @@ mod tests {
     impl HangingStopFactory {
         /// The stops begun so far: actor id and time since `t0`, in call order.
         fn stops_since(&self, t0: tokio::time::Instant) -> Vec<(String, Duration)> {
-            self.stops.lock().unwrap().iter().map(|(id, at)| (id.clone(), *at - t0)).collect()
+            self.stops
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, at)| (id.clone(), *at - t0))
+                .collect()
         }
     }
 
@@ -3396,15 +3431,25 @@ mod tests {
             create_test_runtime().await,
             None,
         );
-        app.set_tenant_namespace("t".into(), "hung-app".into()).await.unwrap();
+        app.set_tenant_namespace("t".into(), "hung-app".into())
+            .await
+            .unwrap();
         *app.node.write().await = Some(Arc::new(LocatorNode(locator)));
-        let first = ActorId::new("first", "Worker", "hung-app", "test-node").unwrap().to_string();
-        let second = ActorId::new("second", "Worker", "hung-app", "test-node").unwrap().to_string();
+        let first = ActorId::new("first", "Worker", "hung-app", "test-node")
+            .unwrap()
+            .to_string();
+        let second = ActorId::new("second", "Worker", "hung-app", "test-node")
+            .unwrap()
+            .to_string();
         *app.spawned_actor_ids.write().await = vec![first.clone(), second.clone()];
         *app.is_running.write().await = true;
         let t0 = tokio::time::Instant::now();
 
-        let failed = app.stop(Duration::from_secs(20)).await.unwrap_err().to_string();
+        let failed = app
+            .stop(Duration::from_secs(20))
+            .await
+            .unwrap_err()
+            .to_string();
 
         assert!(failed.contains("not stopped within 10 s"), "{failed}");
         assert_eq!(
@@ -3449,7 +3494,9 @@ mod tests {
                     mailbox,
                     context,
                 );
-                Ok(plexspaces_actor::StartedChild::Worker { actor: Box::new(actor) })
+                Ok(plexspaces_actor::StartedChild::Worker {
+                    actor: Box::new(actor),
+                })
             })
         });
         plexspaces_actor::ChildSpec::worker(id, start_fn)
@@ -3460,19 +3507,30 @@ mod tests {
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let mut app = fixture_app("fixture-hung-tree", None).await;
-        app.start(node).await.expect("the fixture application starts");
+        app.start(node)
+            .await
+            .expect("the fixture application starts");
         let factory = Arc::new(HangingStopFactory::default());
         locator.register_actor_factory(factory.clone()).await;
-        let supervisor = app.root_supervisor.get().expect("a started tree has a supervisor");
+        let supervisor = app
+            .root_supervisor
+            .get()
+            .expect("a started tree has a supervisor");
         // A child whose stop never ends: the tree phase lasts until the limit, then force-stops it.
-        supervisor.add_child(hung_worker_spec("hung", "fixture-hung-tree")).await.unwrap();
+        supervisor
+            .add_child(hung_worker_spec("hung", "fixture-hung-tree"))
+            .await
+            .unwrap();
         // Real time: the registry teardown does I/O, which a paused clock would skip over.
         let limit = Duration::from_secs(1);
         let t0 = tokio::time::Instant::now();
 
         let failed = app.stop(limit).await.unwrap_err();
 
-        assert!(matches!(failed, ApplicationError::ShutdownFailed(_)), "{failed:?}");
+        assert!(
+            matches!(failed, ApplicationError::ShutdownFailed(_)),
+            "{failed:?}"
+        );
         let stops = factory.stops_since(t0);
         assert_eq!(stops.len(), 2, "the fallback still tries every actor");
         assert!(
@@ -3506,17 +3564,21 @@ mod tests {
             plexspaces_actor::RequestContext::new_without_auth("t".into(), "shared-ns".into());
         registry
             .register_simple(&scope, "mine", "worker", || async {
-                Err(plexspaces_actor::behavior_factory::BehaviorFactoryError::UnknownModule(
-                    "unused".into(),
-                ))
+                Err(
+                    plexspaces_actor::behavior_factory::BehaviorFactoryError::UnknownModule(
+                        "unused".into(),
+                    ),
+                )
             })
             .await
             .unwrap();
         registry
             .register_simple(&scope, "another-app", "other", || async {
-                Err(plexspaces_actor::behavior_factory::BehaviorFactoryError::UnknownModule(
-                    "unused".into(),
-                ))
+                Err(
+                    plexspaces_actor::behavior_factory::BehaviorFactoryError::UnknownModule(
+                        "unused".into(),
+                    ),
+                )
             })
             .await
             .unwrap();
@@ -3527,13 +3589,18 @@ mod tests {
             create_test_runtime().await,
             None,
         );
-        app.set_tenant_namespace("t".into(), "shared-ns".into()).await.unwrap();
+        app.set_tenant_namespace("t".into(), "shared-ns".into())
+            .await
+            .unwrap();
         *app.node.write().await = Some(Arc::new(LocatorNode(locator)));
 
         app.cleanup_for_undeploy().await.unwrap();
 
         assert!(!registry.is_registered(&scope, "worker").await);
-        assert!(registry.is_registered(&scope, "other").await, "another owner's class stays");
+        assert!(
+            registry.is_registered(&scope, "other").await,
+            "another owner's class stays"
+        );
     }
 
     #[test]
@@ -3542,7 +3609,10 @@ mod tests {
         let poisoned = WasmError::GuestTrapped("handle-message: unreachable".into());
         let plain = WasmError::ActorFunctionError("handler raised".into());
 
-        assert!(matches!(behavior_error_of(&poisoned), BehaviorError::InstancePoisoned(_)));
+        assert!(matches!(
+            behavior_error_of(&poisoned),
+            BehaviorError::InstancePoisoned(_)
+        ));
         let BehaviorError::ProcessingError(text) = behavior_error_of(&plain) else {
             panic!("a failure that leaves the instance usable must not restart it");
         };
@@ -3556,9 +3626,15 @@ mod tests {
         )));
         let app = app_declaring_class("no-registry", "class-a").await;
 
-        let error = app.register_behaviors_from_supervisor_tree(node).await.unwrap_err();
+        let error = app
+            .register_behaviors_from_supervisor_tree(node)
+            .await
+            .unwrap_err();
 
-        assert!(error.to_string().contains("no behavior registry"), "{error}");
+        assert!(
+            error.to_string().contains("no behavior registry"),
+            "{error}"
+        );
         assert!(error.to_string().contains("no-registry"), "{error}");
     }
 
@@ -3568,15 +3644,21 @@ mod tests {
         use plexspaces_test_utils::faulty_object_registry::{
             FaultyObjectRegistry, NullObjectRegistry,
         };
-        use plexspaces_test_utils::purge_failures::{PurgeFailingActorService, PurgeFailingJournal};
+        use plexspaces_test_utils::purge_failures::{
+            PurgeFailingActorService, PurgeFailingJournal,
+        };
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
-        locator.register_scoped_purge(Arc::new(PurgeFailingJournal)).await;
+        locator
+            .register_scoped_purge(Arc::new(PurgeFailingJournal))
+            .await;
         locator
             .register_object_registry(Arc::new(
                 FaultyObjectRegistry::over(Arc::new(NullObjectRegistry)).failing_unregister_all(),
             ))
             .await;
-        locator.register_actor_service(Arc::new(PurgeFailingActorService)).await;
+        locator
+            .register_actor_service(Arc::new(PurgeFailingActorService))
+            .await;
         let locator: Arc<dyn ServiceLocator> = locator;
         let ctx = plexspaces_actor::RequestContext::new_without_auth("t".into(), "ns".into());
         let mut errors = Vec::new();
@@ -3585,9 +3667,15 @@ mod tests {
 
         assert_eq!(purged, (0, 0, 0));
         assert_eq!(errors.len(), 3, "{errors:?}");
-        assert!(errors[0].contains("purge journal namespace: "), "{errors:?}");
+        assert!(
+            errors[0].contains("purge journal namespace: "),
+            "{errors:?}"
+        );
         assert!(errors[0].contains("journal unavailable"), "{errors:?}");
-        assert!(errors[1].contains("unregister object registry entries: "), "{errors:?}");
+        assert!(
+            errors[1].contains("unregister object registry entries: "),
+            "{errors:?}"
+        );
         assert!(errors[1].contains("registry unavailable"), "{errors:?}");
         assert!(errors[2].contains("purge shard groups: "), "{errors:?}");
         assert!(errors[2].contains("shard groups unavailable"), "{errors:?}");
@@ -3617,7 +3705,9 @@ mod tests {
             create_test_runtime().await,
             Some(spec),
         );
-        app.set_tenant_namespace("t".into(), id.into()).await.unwrap();
+        app.set_tenant_namespace("t".into(), id.into())
+            .await
+            .unwrap();
         app
     }
 
@@ -3677,7 +3767,11 @@ mod tests {
     ) -> WasmApplication {
         let runtime = WasmRuntime::new().await.expect("runtime");
         let loaded = runtime
-            .load_module(id, "1.0.0", plexspaces_test_utils::fixtures::dispatch_test_wasm_bytes())
+            .load_module(
+                id,
+                "1.0.0",
+                plexspaces_test_utils::fixtures::dispatch_test_wasm_bytes(),
+            )
             .await
             .expect("the committed fixture compiles");
         let spec = ApplicationSpec {
@@ -3698,7 +3792,9 @@ mod tests {
             Arc::new(runtime),
             Some(spec),
         );
-        app.set_tenant_namespace(FIXTURE_TENANT.into(), id.into()).await.unwrap();
+        app.set_tenant_namespace(FIXTURE_TENANT.into(), id.into())
+            .await
+            .unwrap();
         app
     }
 
@@ -3733,7 +3829,9 @@ mod tests {
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let mut app = fixture_app("fixture-ask", None).await;
-        app.start(node).await.expect("the fixture application starts");
+        app.start(node)
+            .await
+            .expect("the fixture application starts");
 
         let registry = locator.actor_registry().await.expect("actor registry");
         let ctx = RequestContext::new_without_auth(FIXTURE_TENANT.into(), "fixture-ask".into());
@@ -3772,7 +3870,10 @@ mod tests {
         SupervisorSpec {
             strategy: Strategy::SupervisionStrategyOneForOne.into(),
             max_restarts,
-            max_restart_window: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            max_restart_window: Some(prost_types::Duration {
+                seconds: 60,
+                nanos: 0,
+            }),
             ..Default::default()
         }
     }
@@ -3787,7 +3888,10 @@ mod tests {
         let wanted = kind as i32;
         let wait = async {
             loop {
-                let event = events.recv().await.expect("the supervisor event stream is open");
+                let event = events
+                    .recv()
+                    .await
+                    .expect("the supervisor event stream is open");
                 if event.event_type == wanted {
                     return event;
                 }
@@ -3806,7 +3910,9 @@ mod tests {
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let mut app = fixture_app_with("fixture-restart", None, one_for_one(5)).await;
         let mut events = app.subscribe_supervisor_events();
-        app.start(node).await.expect("the fixture application starts");
+        app.start(node)
+            .await
+            .expect("the fixture application starts");
         let registry = locator.actor_registry().await.expect("actor registry");
         let ctx = RequestContext::new_without_auth(FIXTURE_TENANT.into(), "fixture-restart".into());
         let ping = ActorId::new("ping", "PingActor", "fixture-restart", "test-node").unwrap();
@@ -3815,8 +3921,10 @@ mod tests {
             async move {
                 let message =
                     plexspaces_test_utils::messages::create_call_message(r#"{"op":"ping"}"#);
-                let reply =
-                    registry.ask(&ctx, &ping, message, Duration::from_secs(60)).await.unwrap();
+                let reply = registry
+                    .ask(&ctx, &ping, message, Duration::from_secs(60))
+                    .await
+                    .unwrap();
                 serde_json::from_slice::<serde_json::Value>(&reply.payload).unwrap()["count"]
                     .clone()
             }
@@ -3824,8 +3932,14 @@ mod tests {
         assert_eq!(count().await, serde_json::json!(1));
         assert_eq!(count().await, serde_json::json!(2));
 
-        let supervisor = app.root_supervisor.get().expect("a started tree has a supervisor");
-        supervisor.handle_failure(&ping, "boom".to_string(), None).await.expect("restarted");
+        let supervisor = app
+            .root_supervisor
+            .get()
+            .expect("a started tree has a supervisor");
+        supervisor
+            .handle_failure(&ping, "boom".to_string(), None)
+            .await
+            .expect("restarted");
 
         let restarted = next_event(&mut events, Event::SupervisorEventChildRestarted).await;
         assert_eq!(restarted.actor_id, ping.to_string());
@@ -3852,7 +3966,11 @@ mod tests {
         app: &mut WasmApplication,
         children: Vec<plexspaces_proto::supervision::v1::ChildSpec>,
     ) {
-        let supervisor = app.spec.as_mut().and_then(|s| s.supervisor.as_mut()).expect("a tree");
+        let supervisor = app
+            .spec
+            .as_mut()
+            .and_then(|s| s.supervisor.as_mut())
+            .expect("a tree");
         supervisor.children = children;
     }
 
@@ -3863,7 +3981,10 @@ mod tests {
         plexspaces_proto::supervision::v1::ChildSpec {
             role: "supervisor".to_string(),
             behavior_kind: None,
-            supervisor: Some(SupervisorSpec { children, ..one_for_one(5) }),
+            supervisor: Some(SupervisorSpec {
+                children,
+                ..one_for_one(5)
+            }),
             ..fixture_child(name, "Supervisor")
         }
     }
@@ -3885,7 +4006,11 @@ mod tests {
         let root = app.root_supervisor.get().expect("a root supervisor");
         let count = root.count_children().await;
         assert_eq!((count.actors, count.supervisors), (1, 1));
-        assert_eq!(app.spawned_actor_ids.read().await.len(), 2, "both workers run");
+        assert_eq!(
+            app.spawned_actor_ids.read().await.len(),
+            2,
+            "both workers run"
+        );
         app.stop(STOP_LIMIT).await.expect("stop");
     }
 
@@ -3896,7 +4021,10 @@ mod tests {
         let mut app = fixture_app("fixture-twice", None).await;
         declare_children(
             &mut app,
-            vec![fixture_child("ping", "PingActor"), fixture_child("ping", "PingActor")],
+            vec![
+                fixture_child("ping", "PingActor"),
+                fixture_child("ping", "PingActor"),
+            ],
         );
 
         let refused = app.start(node).await.unwrap_err().to_string();
@@ -3918,7 +4046,10 @@ mod tests {
 
         let refused = app.start(node).await.unwrap_err().to_string();
 
-        assert!(refused.contains("nests supervisors deeper than"), "{refused}");
+        assert!(
+            refused.contains("nests supervisors deeper than"),
+            "{refused}"
+        );
         assert!(app.spawned_actor_ids.read().await.is_empty());
     }
 
@@ -3930,7 +4061,10 @@ mod tests {
         assert!(app.tree_failure().await.is_none(), "no tree before start");
         app.start(node).await.expect("start");
 
-        let failure = app.tree_failure().await.expect("a started tree has a latch");
+        let failure = app
+            .tree_failure()
+            .await
+            .expect("a started tree has a latch");
 
         assert!(!*failure.borrow());
         assert_eq!(app.health_check().await, HealthStatus::HealthStatusHealthy);
@@ -3944,26 +4078,44 @@ mod tests {
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator));
         let mut app = fixture_app_with("fixture-budget", None, one_for_one(1)).await;
         let mut events = app.subscribe_supervisor_events();
-        app.start(node).await.expect("the fixture application starts");
+        app.start(node)
+            .await
+            .expect("the fixture application starts");
         let echo = ActorId::new("echo", "EchoActor", "fixture-budget", "test-node").unwrap();
-        let supervisor = app.root_supervisor.get().expect("a started tree has a supervisor");
+        let supervisor = app
+            .root_supervisor
+            .get()
+            .expect("a started tree has a supervisor");
 
         supervisor
             .handle_failure(&echo, "first".to_string(), None)
             .await
             .expect("within the budget");
-        let outcome = supervisor.handle_failure(&echo, "second".to_string(), None).await;
+        let outcome = supervisor
+            .handle_failure(&echo, "second".to_string(), None)
+            .await;
 
         assert!(
-            matches!(outcome, Err(plexspaces_actor::SupervisorError::MaxRestartsExceeded)),
+            matches!(
+                outcome,
+                Err(plexspaces_actor::SupervisorError::MaxRestartsExceeded)
+            ),
             "{outcome:?}"
         );
         assert_eq!(
-            next_event(&mut events, Event::SupervisorEventMaxRestartsExceeded).await.actor_id,
+            next_event(&mut events, Event::SupervisorEventMaxRestartsExceeded)
+                .await
+                .actor_id,
             echo.to_string()
         );
-        assert!(*app.tree_failure().await.expect("latch").borrow(), "the spent budget latches");
-        assert_eq!(app.health_check().await, HealthStatus::HealthStatusUnhealthy);
+        assert!(
+            *app.tree_failure().await.expect("latch").borrow(),
+            "the spent budget latches"
+        );
+        assert_eq!(
+            app.health_check().await,
+            HealthStatus::HealthStatusUnhealthy
+        );
         app.stop(STOP_LIMIT).await.expect("stop");
     }
 
@@ -3981,19 +4133,29 @@ mod tests {
 
     #[tokio::test]
     async fn the_class_factory_builds_each_fixture_class() {
-        use plexspaces_actor::{BehaviorFactory, RequestContext, RequestContextExt, ServiceLocator};
+        use plexspaces_actor::{
+            BehaviorFactory, RequestContext, RequestContextExt, ServiceLocator,
+        };
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let app = fixture_app("fixture-factory", None).await;
-        app.register_behaviors_from_supervisor_tree(node).await.unwrap();
+        app.register_behaviors_from_supervisor_tree(node)
+            .await
+            .unwrap();
         let registry = locator.get_behavior_registry().await.unwrap();
         let scope =
             RequestContext::new_without_auth(FIXTURE_TENANT.into(), "fixture-factory".into());
 
         for (name, class) in [("ping", "PingActor"), ("echo", "EchoActor")] {
             let payload = fixture_init_payload("fixture-factory", name, class);
-            let actor = registry.create(&scope, class, &payload).await.expect("class builds");
-            assert_eq!(actor.behavior_type(), BehaviorType::Custom(class.to_string()));
+            let actor = registry
+                .create(&scope, class, &payload)
+                .await
+                .expect("class builds");
+            assert_eq!(
+                actor.behavior_type(),
+                BehaviorType::Custom(class.to_string())
+            );
             assert_eq!(actor.behavior_kind(), BehaviorType::GenServer);
         }
     }
@@ -4025,13 +4187,22 @@ mod tests {
         let mut app = fixture_app("fixture-failed-start", None).await;
 
         app.start(node).await.unwrap_err();
-        assert_eq!(app.spawned_actor_ids.read().await.len(), 1, "ping started before the failure");
+        assert_eq!(
+            app.spawned_actor_ids.read().await.len(),
+            1,
+            "ping started before the failure"
+        );
 
-        app.stop(STOP_LIMIT).await.expect("stop cleans up the failed start");
+        app.stop(STOP_LIMIT)
+            .await
+            .expect("stop cleans up the failed start");
 
         assert!(app.spawned_actor_ids.read().await.is_empty());
         let again = app.stop(STOP_LIMIT).await.unwrap_err();
-        assert!(matches!(again, ApplicationError::InvalidState { .. }), "{again}");
+        assert!(
+            matches!(again, ApplicationError::InvalidState { .. }),
+            "{again}"
+        );
     }
 
     #[tokio::test]
@@ -4043,7 +4214,9 @@ mod tests {
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let app = fixture_app("fixture-unknown", None).await;
-        app.register_behaviors_from_supervisor_tree(node).await.unwrap();
+        app.register_behaviors_from_supervisor_tree(node)
+            .await
+            .unwrap();
         let registry = locator.get_behavior_registry().await.unwrap();
         let scope =
             RequestContext::new_without_auth(FIXTURE_TENANT.into(), "fixture-unknown".into());
@@ -4068,7 +4241,9 @@ mod tests {
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let app = fixture_app("fixture-missing", Some("missing-hash")).await;
-        app.register_behaviors_from_supervisor_tree(node).await.unwrap();
+        app.register_behaviors_from_supervisor_tree(node)
+            .await
+            .unwrap();
         let registry = locator.get_behavior_registry().await.unwrap();
         let scope =
             RequestContext::new_without_auth(FIXTURE_TENANT.into(), "fixture-missing".into());
@@ -4080,7 +4255,10 @@ mod tests {
             panic!("expected CreationFailed, got {refused:?}");
         };
         assert_eq!(class, "PingActor");
-        assert!(reason.ends_with("WASM module not found: missing-hash"), "{reason}");
+        assert!(
+            reason.ends_with("WASM module not found: missing-hash"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
@@ -4089,7 +4267,9 @@ mod tests {
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let mut app = fixture_app("fixture-monitors", None).await;
-        app.start(node.clone()).await.expect("the fixture application starts");
+        app.start(node.clone())
+            .await
+            .expect("the fixture application starts");
         // Two started children; the watcher must be registered, so a second instance of the
         // fixture borrows the first child's identity.
         let target = ActorId::new("echo", "EchoActor", "fixture-monitors", "test-node").unwrap();
@@ -4113,8 +4293,14 @@ mod tests {
         .await
         .expect("the watcher instance builds");
         let host = instance.host_functions().await;
-        let first = host.monitor_actor(&watcher.to_string(), &target.to_string()).await.unwrap();
-        let second = host.monitor_actor(&watcher.to_string(), &target.to_string()).await.unwrap();
+        let first = host
+            .monitor_actor(&watcher.to_string(), &target.to_string())
+            .await
+            .unwrap();
+        let second = host
+            .monitor_actor(&watcher.to_string(), &target.to_string())
+            .await
+            .unwrap();
         assert_eq!((first, second), (1, 2));
         let mut behavior = WasmActorBehavior {
             instance: instance.clone(),
@@ -4134,7 +4320,8 @@ mod tests {
 
         for monitor_ref in [first, second] {
             assert_eq!(
-                host.demonitor_actor(&watcher.to_string(), monitor_ref).await,
+                host.demonitor_actor(&watcher.to_string(), monitor_ref)
+                    .await,
                 Err(format!("Monitor reference {monitor_ref} not found"))
             );
         }
@@ -4146,7 +4333,10 @@ mod tests {
         let runtime = WasmRuntime::new().await.expect("runtime");
         let bytes = plexspaces_test_utils::fixtures::dispatch_test_wasm_bytes();
 
-        let refused = runtime.load_module("corrupt", "1.0.0", &bytes[..64]).await.err();
+        let refused = runtime
+            .load_module("corrupt", "1.0.0", &bytes[..64])
+            .await
+            .err();
 
         assert!(
             matches!(&refused, Some(plexspaces_wasm_runtime::WasmError::CompilationError(msg))
@@ -4159,7 +4349,10 @@ mod tests {
         Message {
             message_type: message_type.to_string(),
             payload: payload.to_vec(),
-            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             ..Default::default()
         }
     }
@@ -4168,7 +4361,10 @@ mod tests {
     fn the_dispatch_type_is_the_alarm_marker_for_an_alarm() {
         let message = message_with("call", &[], br#"{"op":"ping"}"#);
 
-        assert_eq!(dispatch_message_type(&message, true), plexspaces_wasm_runtime::ALARM);
+        assert_eq!(
+            dispatch_message_type(&message, true),
+            plexspaces_wasm_runtime::ALARM
+        );
     }
 
     #[test]
@@ -4186,7 +4382,10 @@ mod tests {
 
     #[test]
     fn an_empty_dispatch_type_is_a_cast() {
-        assert_eq!(dispatch_message_type(&message_with("", &[], b""), false), "cast");
+        assert_eq!(
+            dispatch_message_type(&message_with("", &[], b""), false),
+            "cast"
+        );
     }
 
     #[test]
@@ -4198,9 +4397,15 @@ mod tests {
     fn a_garbage_supervisor_spec_reply_is_refused() {
         let refused = decode_supervisor_spec(&[0xff, 0xff, 0xff]).unwrap_err();
 
-        assert!(matches!(refused, ApplicationError::ConfigError(_)), "{refused}");
+        assert!(
+            matches!(refused, ApplicationError::ConfigError(_)),
+            "{refused}"
+        );
         let text = refused.to_string();
-        assert!(text.contains("Failed to parse SupervisorSpec protobuf"), "{text}");
+        assert!(
+            text.contains("Failed to parse SupervisorSpec protobuf"),
+            "{text}"
+        );
     }
 
     fn spawn_spec_with_role(role: &str, name: &str) -> plexspaces_proto::actor::v1::ActorSpawnSpec {
@@ -4216,7 +4421,10 @@ mod tests {
 
     #[test]
     fn a_class_with_several_specs_is_resolved_by_the_role_of_the_init_payload() {
-        let specs = [spawn_spec_with_role("a", "one"), spawn_spec_with_role("b", "two")];
+        let specs = [
+            spawn_spec_with_role("a", "one"),
+            spawn_spec_with_role("b", "two"),
+        ];
 
         let chosen = select_spawn_spec(&specs, br#"{"role":"b"}"#, "Shared").unwrap();
 
@@ -4225,19 +4433,31 @@ mod tests {
 
     #[test]
     fn a_class_with_several_specs_and_no_role_is_ambiguous() {
-        let specs = [spawn_spec_with_role("a", "one"), spawn_spec_with_role("b", "two")];
+        let specs = [
+            spawn_spec_with_role("a", "one"),
+            spawn_spec_with_role("b", "two"),
+        ];
 
-        let refused = select_spawn_spec(&specs, b"{}", "Shared").unwrap_err().to_string();
+        let refused = select_spawn_spec(&specs, b"{}", "Shared")
+            .unwrap_err()
+            .to_string();
 
-        assert!(refused.contains("Ambiguous behavior class 'Shared' across 2 specs"), "{refused}");
+        assert!(
+            refused.contains("Ambiguous behavior class 'Shared' across 2 specs"),
+            "{refused}"
+        );
     }
 
     #[test]
     fn a_role_that_no_spec_of_the_class_has_is_refused() {
-        let specs = [spawn_spec_with_role("a", "one"), spawn_spec_with_role("b", "two")];
+        let specs = [
+            spawn_spec_with_role("a", "one"),
+            spawn_spec_with_role("b", "two"),
+        ];
 
-        let refused =
-            select_spawn_spec(&specs, br#"{"role":"c"}"#, "Shared").unwrap_err().to_string();
+        let refused = select_spawn_spec(&specs, br#"{"role":"c"}"#, "Shared")
+            .unwrap_err()
+            .to_string();
 
         let expected = "No spec for behavior class 'Shared' matches role 'c'";
         assert!(refused.contains(expected), "{refused}");
@@ -4247,7 +4467,9 @@ mod tests {
     async fn a_node_without_a_service_locator_registers_no_behaviors() {
         let app = app_declaring_class("app-no-locator", "class-x").await;
 
-        app.register_behaviors_from_supervisor_tree(Arc::new(MockApplicationNode)).await.unwrap();
+        app.register_behaviors_from_supervisor_tree(Arc::new(MockApplicationNode))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -4262,9 +4484,13 @@ mod tests {
             create_test_runtime().await,
             None,
         );
-        app.set_tenant_namespace("t".into(), "no-tree".into()).await.unwrap();
+        app.set_tenant_namespace("t".into(), "no-tree".into())
+            .await
+            .unwrap();
 
-        app.register_behaviors_from_supervisor_tree(node).await.unwrap();
+        app.register_behaviors_from_supervisor_tree(node)
+            .await
+            .unwrap();
 
         let registry = locator.get_behavior_registry().await.unwrap();
         let scope =
@@ -4278,19 +4504,34 @@ mod tests {
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let owner = app_declaring_class("owner-app", "taken").await;
-        owner.register_behaviors_from_supervisor_tree(node.clone()).await.unwrap();
+        owner
+            .register_behaviors_from_supervisor_tree(node.clone())
+            .await
+            .unwrap();
         // The same scope as the owner, so the class "taken" is refused as owned by another.
         let rival = app_declaring_class("rival-app", "taken").await;
-        rival.set_tenant_namespace("t".into(), "owner-app".into()).await.unwrap();
+        rival
+            .set_tenant_namespace("t".into(), "owner-app".into())
+            .await
+            .unwrap();
 
-        let refused = rival.register_behaviors_from_supervisor_tree(node).await.unwrap_err();
+        let refused = rival
+            .register_behaviors_from_supervisor_tree(node)
+            .await
+            .unwrap_err();
 
         let text = refused.to_string();
-        assert!(text.contains("Cannot register behavior class 'taken'"), "{text}");
+        assert!(
+            text.contains("Cannot register behavior class 'taken'"),
+            "{text}"
+        );
         let registry = locator.get_behavior_registry().await.unwrap();
         let scope =
             plexspaces_actor::RequestContext::new_without_auth("t".into(), "owner-app".into());
-        assert!(registry.is_registered(&scope, "taken").await, "the owner keeps its class");
+        assert!(
+            registry.is_registered(&scope, "taken").await,
+            "the owner keeps its class"
+        );
     }
 
     /// An application with no node, for the failures of `stop` that need none.
@@ -4319,25 +4560,52 @@ mod tests {
     #[tokio::test]
     async fn stopping_an_actor_needs_the_node_the_factory_and_a_canonical_id() {
         let app = running_app_with_actors(&[]).await;
-        let id = ActorId::new("w", "Worker", "stop-app", "test-node").unwrap().to_string();
-        let no_node = app.stop_actor_gracefully(&id, 1, 1, STOP_LIMIT).await.unwrap_err();
-        assert!(no_node.to_string().contains("Node reference not available"), "{no_node}");
+        let id = ActorId::new("w", "Worker", "stop-app", "test-node")
+            .unwrap()
+            .to_string();
+        let no_node = app
+            .stop_actor_gracefully(&id, 1, 1, STOP_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(
+            no_node.to_string().contains("Node reference not available"),
+            "{no_node}"
+        );
 
         *app.node.write().await = Some(Arc::new(MockApplicationNode));
-        let no_locator = app.stop_actor_gracefully(&id, 1, 1, STOP_LIMIT).await.unwrap_err();
+        let no_locator = app
+            .stop_actor_gracefully(&id, 1, 1, STOP_LIMIT)
+            .await
+            .unwrap_err();
         let text = no_locator.to_string();
-        assert!(text.contains("ServiceLocator not available from node"), "{text}");
+        assert!(
+            text.contains("ServiceLocator not available from node"),
+            "{text}"
+        );
 
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         *app.node.write().await = Some(Arc::new(LocatorNode(locator.clone())));
-        let no_factory = app.stop_actor_gracefully(&id, 1, 1, STOP_LIMIT).await.unwrap_err();
-        assert!(no_factory.to_string().contains("ActorFactory not available"), "{no_factory}");
+        let no_factory = app
+            .stop_actor_gracefully(&id, 1, 1, STOP_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(
+            no_factory
+                .to_string()
+                .contains("ActorFactory not available"),
+            "{no_factory}"
+        );
 
         let factory = crate::test_stop_factory::RecordingStopFactory::default();
         locator.register_actor_factory(Arc::new(factory)).await;
-        let bad_id =
-            app.stop_actor_gracefully("not-canonical", 1, 1, STOP_LIMIT).await.unwrap_err();
-        assert!(bad_id.to_string().contains("Invalid canonical actor ID"), "{bad_id}");
+        let bad_id = app
+            .stop_actor_gracefully("not-canonical", 1, 1, STOP_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(
+            bad_id.to_string().contains("Invalid canonical actor ID"),
+            "{bad_id}"
+        );
     }
 
     #[tokio::test]
@@ -4349,7 +4617,10 @@ mod tests {
         assert!(failed.contains("Errors during shutdown: "), "{failed}");
         assert!(failed.contains("Failed to stop actor 'second'"), "{failed}");
         assert!(failed.contains("Failed to stop actor 'first'"), "{failed}");
-        assert_eq!(app.health_check().await, HealthStatus::HealthStatusUnhealthy);
+        assert_eq!(
+            app.health_check().await,
+            HealthStatus::HealthStatusUnhealthy
+        );
         assert!(app.spawned_actor_ids.read().await.is_empty());
     }
 
@@ -4357,11 +4628,19 @@ mod tests {
     async fn undeploy_cleanup_needs_the_node_its_locator_and_a_tenant() {
         let mut app = app_declaring_class("undeploy-app", "class-x").await;
         let no_node = app.cleanup_for_undeploy().await.unwrap_err();
-        assert!(no_node.to_string().contains("Node reference not set"), "{no_node}");
+        assert!(
+            no_node.to_string().contains("Node reference not set"),
+            "{no_node}"
+        );
 
         *app.node.write().await = Some(Arc::new(MockApplicationNode));
         let no_locator = app.cleanup_for_undeploy().await.unwrap_err();
-        assert!(no_locator.to_string().contains("ServiceLocator not available"), "{no_locator}");
+        assert!(
+            no_locator
+                .to_string()
+                .contains("ServiceLocator not available"),
+            "{no_locator}"
+        );
 
         let mut untenanted = WasmApplication::new(
             "untenanted".into(),
@@ -4373,7 +4652,10 @@ mod tests {
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         *untenanted.node.write().await = Some(Arc::new(LocatorNode(locator)));
         let no_tenant = untenanted.cleanup_for_undeploy().await.unwrap_err();
-        assert!(matches!(no_tenant, ApplicationError::ConfigError(_)), "{no_tenant:?}");
+        assert!(
+            matches!(no_tenant, ApplicationError::ConfigError(_)),
+            "{no_tenant:?}"
+        );
     }
 
     #[tokio::test]
@@ -4407,7 +4689,9 @@ mod tests {
         let live = [ActorId::new("w", "Worker", "live-app", "test-node").unwrap()];
         let mut errors = Vec::new();
 
-        let stopped = app.stop_live_actors(&locator, &ctx, "live-app", &live, &mut errors).await;
+        let stopped = app
+            .stop_live_actors(&locator, &ctx, "live-app", &live, &mut errors)
+            .await;
 
         assert_eq!(stopped, 0);
         assert_eq!(errors, ["ActorFactory not available from ServiceLocator"]);
@@ -4418,8 +4702,12 @@ mod tests {
         let locator = fixture_locator().await;
         let node: Arc<dyn ApplicationNode> = Arc::new(LocatorNode(locator.clone()));
         let mut app = fixture_app("fixture-undeploy", None).await;
-        app.start(node).await.expect("the fixture application starts");
-        let factory = Arc::new(crate::test_stop_factory::RecordingStopFactory::refusing("boom"));
+        app.start(node)
+            .await
+            .expect("the fixture application starts");
+        let factory = Arc::new(crate::test_stop_factory::RecordingStopFactory::refusing(
+            "boom",
+        ));
         locator.register_actor_factory(factory.clone()).await;
 
         let failed = app.cleanup_for_undeploy().await.unwrap_err();
@@ -4429,7 +4717,11 @@ mod tests {
         };
         assert!(text.contains("had 2 failed step(s)"), "{text}");
         assert_eq!(text.matches(": boom").count(), 2, "{text}");
-        assert_eq!(factory.stopped().len(), 2, "a failed stop does not end the cleanup");
+        assert_eq!(
+            factory.stopped().len(),
+            2,
+            "a failed stop does not end the cleanup"
+        );
     }
 
     #[tokio::test]
@@ -4467,7 +4759,10 @@ mod tests {
         )
         .await;
 
-        assert!(actor.list_facets().await.is_empty(), "the supervisor attaches declared facets");
+        assert!(
+            actor.list_facets().await.is_empty(),
+            "the supervisor attaches declared facets"
+        );
     }
 
     #[tokio::test]
@@ -4477,7 +4772,10 @@ mod tests {
         let mut app = fixture_app("simple-worker", None).await;
         *app.node.write().await = Some(node.clone());
 
-        let ids = app.spawn_simple_worker(node).await.expect("the worker is spawned");
+        let ids = app
+            .spawn_simple_worker(node)
+            .await
+            .expect("the worker is spawned");
 
         assert_eq!(ids.len(), 1);
         assert_eq!(*app.spawned_actor_ids.read().await, ids);
@@ -4498,14 +4796,23 @@ mod tests {
     #[test]
     fn replies_are_sent_from_the_canonical_receiver_of_the_message() {
         let receiver = ActorId::new("w", "Worker", "reply-app", "test-node").unwrap();
-        let message = Message { receiver_id: receiver.to_string(), ..Default::default() };
+        let message = Message {
+            receiver_id: receiver.to_string(),
+            ..Default::default()
+        };
 
-        assert_eq!(reply_actor_id(&reply_context(), &message).unwrap(), receiver);
+        assert_eq!(
+            reply_actor_id(&reply_context(), &message).unwrap(),
+            receiver
+        );
     }
 
     #[test]
     fn a_reply_without_a_canonical_receiver_is_a_processing_error() {
-        let message = Message { receiver_id: "not-canonical".to_string(), ..Default::default() };
+        let message = Message {
+            receiver_id: "not-canonical".to_string(),
+            ..Default::default()
+        };
 
         let refused = reply_actor_id(&reply_context(), &message).unwrap_err();
 
@@ -4518,7 +4825,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_reply_to_a_tell_or_an_unresolvable_actor_is_dropped_quietly() {
-        let tell = Message { receiver_id: "not-canonical".to_string(), ..Default::default() };
+        let tell = Message {
+            receiver_id: "not-canonical".to_string(),
+            ..Default::default()
+        };
         let ask = Message {
             sender_id: "asker".to_string(),
             correlation_id: "c".to_string(),

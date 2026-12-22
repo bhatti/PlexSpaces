@@ -6,7 +6,8 @@ OTLP span ingestion → trace assembly (out-of-order) → tail-based sampling �
 
 ## Architecture
 
-- **LeaderActor**: Generates spans, partitions by traceId hash, scatter/gather to workers, merges results
+- **LeaderActor**: Scatters a small query (`span_count`, `seed`) to every worker per batch, merges results (service edges are merged from per-edge call counts and total latency). Wall time is the slowest shard's compute per batch plus coordination.
+- **WorkerActor**: Generates its own share of whole traces (so a trace's spans are always on one shard, as tail sampling needs), assembles, samples and builds the service graph
 - **WorkerActor**: Assembles traces from out-of-order spans, tail-based sampling, service graph edges
 
 ## Features
@@ -22,8 +23,8 @@ OTLP span ingestion → trace assembly (out-of-order) → tail-based sampling �
 
 | Primitive | Usage |
 |-----------|-------|
-| Shard Groups | Partition spans by traceId hash |
-| Scatter/Gather | Parallel span processing across workers |
+| Shard Groups | One worker per shard; each owns the traces it generates |
+| Scatter/Gather | Broadcast a batch query to all workers (it does not split a payload), collect results |
 | GenServer | Request-reply for assembly + sampling |
 | Virtual Actor | Lazy activation for workers |
 | Application Metrics | Compute/coordination tracking |

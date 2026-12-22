@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! A behavior whose cleanup never finishes, for tests of bounded and forced stops.
 
 use tokio::sync::mpsc::UnboundedSender;

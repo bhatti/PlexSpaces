@@ -18,38 +18,13 @@
 
 //! # Firecracker API Client
 //!
-//! ## Purpose
-//! Provides HTTP client for Firecracker's REST API over Unix socket.
+//! Typed HTTP client for Firecracker's REST API, which listens on a Unix socket (not TCP).
+//! HTTP errors map to [`FirecrackerError`]. API reference:
+//! <https://github.com/firecracker-microvm/firecracker/blob/main/src/firecracker/swagger/firecracker.yaml>
 //!
-//! ## Architecture Context
-//! This module implements the low-level HTTP client for communicating with
-//! Firecracker microVMs via their Unix socket API. It wraps Firecracker's
-//! REST API endpoints with type-safe Rust functions.
-//!
-//! ## Why This Exists
-//! - Firecracker exposes a REST API over Unix socket (not TCP)
-//! - Need to convert PlexSpaces types to Firecracker JSON format
-//! - Need to handle HTTP errors and map them to FirecrackerError
-//! - Enable VM lifecycle management (create, boot, pause, stop)
-//!
-//! ## Firecracker API Overview
-//! Firecracker API is documented at:
-//! https://github.com/firecracker-microvm/firecracker/blob/main/src/api_server/swagger/firecracker.yaml
-//!
-//! Key endpoints:
-//! - PUT /machine-config - Set vCPU and memory
-//! - PUT /boot-source - Set kernel and boot args
-//! - PUT /drives/{drive_id} - Attach disk drives
-//! - PUT /network-interfaces/{iface_id} - Attach network interfaces
-//! - PUT /actions - Control VM (InstanceStart, SendCtrlAltDel, etc.)
-//! - GET / - Get instance info
-//! - PATCH /machine-config - Update VM config
-//!
-//! ## Design Notes
-//! - Uses hyper + hyperlocal for Unix socket HTTP
-//! - All requests are synchronous (Firecracker API is fast < 10ms)
-//! - Errors mapped from HTTP status codes to FirecrackerError
-//! - Socket path is required for all operations
+//! Endpoints used: `PUT /machine-config`, `/boot-source`, `/drives/{id}`,
+//! `/network-interfaces/{id}`, `PUT /actions` (InstanceStart, SendCtrlAltDel, pause/resume),
+//! `GET /` (instance info).
 
 use crate::config::{BootSource, Drive, MachineConfig, NetworkInterface};
 use crate::error::{FirecrackerError, FirecrackerResult};
@@ -64,30 +39,7 @@ use std::time::Duration;
 
 /// Firecracker API client for managing microVMs via Unix socket
 ///
-/// ## Purpose
 /// Provides type-safe wrapper around Firecracker's HTTP REST API.
-///
-/// ## Usage
-/// ```rust,no_run
-/// use plexspaces_firecracker::{FirecrackerApiClient, MachineConfig};
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-///
-/// // Configure VM
-/// let machine_config = MachineConfig {
-///     vcpu_count: 2,
-///     mem_size_mib: 512,
-///     smt: false,
-///     track_dirty_pages: false,
-/// };
-/// client.set_machine_config(machine_config).await?;
-///
-/// // Start VM
-/// client.start_instance().await?;
-/// # Ok(())
-/// # }
-/// ```
 ///
 /// ## Design Notes
 /// - Socket path must exist before creating client
@@ -114,22 +66,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 impl FirecrackerApiClient {
     /// Create new API client connected to Firecracker Unix socket
     ///
-    /// ## Arguments
-    /// * `socket_path` - Path to Firecracker API socket (e.g., "/tmp/firecracker.sock")
-    ///
-    /// ## Returns
-    /// New API client ready for use
-    ///
     /// ## Design Notes
     /// Does NOT check if socket exists - Firecracker may not be started yet.
     /// Socket check happens on first API call.
-    ///
-    /// ## Example
-    /// ```rust
-    /// use plexspaces_firecracker::FirecrackerApiClient;
-    ///
-    /// let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-    /// ```
     pub fn new<P: AsRef<Path>>(socket_path: P) -> Self {
         Self {
             socket_path: socket_path.as_ref().to_string_lossy().to_string(),
@@ -147,12 +86,6 @@ impl FirecrackerApiClient {
 
     /// Set machine configuration (vCPU count, memory size)
     ///
-    /// ## Arguments
-    /// * `config` - Machine configuration
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
-    ///
     /// ## Errors
     /// - [`FirecrackerError::ConfigurationError`]: Invalid config (e.g., vcpu_count = 0)
     /// - [`FirecrackerError::ApiError`]: Firecracker rejected config
@@ -169,34 +102,12 @@ impl FirecrackerApiClient {
     ///   "track_dirty_pages": false
     /// }
     /// ```
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerApiClient, MachineConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-    /// let config = MachineConfig {
-    ///     vcpu_count: 2,
-    ///     mem_size_mib: 512,
-    ///     smt: false,
-    ///     track_dirty_pages: false,
-    /// };
-    /// client.set_machine_config(config).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn set_machine_config(&self, config: MachineConfig) -> FirecrackerResult<()> {
         let body = serde_json::to_string(&config)?;
         self.put("/machine-config", body).await
     }
 
     /// Set boot source (kernel image and boot arguments)
-    ///
-    /// ## Arguments
-    /// * `boot_source` - Kernel image path and boot arguments
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Errors
     /// - [`FirecrackerError::ConfigurationError`]: Kernel image not found
@@ -213,33 +124,12 @@ impl FirecrackerApiClient {
     ///   "initrd_path": null
     /// }
     /// ```
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerApiClient, BootSource};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-    /// let boot_source = BootSource {
-    ///     kernel_image_path: "/var/lib/firecracker/vmlinux".to_string(),
-    ///     boot_args: Some("console=ttyS0 reboot=k panic=1 pci=off".to_string()),
-    ///     initrd_path: None,
-    /// };
-    /// client.set_boot_source(boot_source).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn set_boot_source(&self, boot_source: BootSource) -> FirecrackerResult<()> {
         let body = serde_json::to_string(&boot_source)?;
         self.put("/boot-source", body).await
     }
 
     /// Attach drive (rootfs or data drive) to VM
-    ///
-    /// ## Arguments
-    /// * `drive` - Drive configuration
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Errors
     /// - [`FirecrackerError::ConfigurationError`]: Drive image not found
@@ -257,23 +147,6 @@ impl FirecrackerApiClient {
     ///   "is_read_only": false
     /// }
     /// ```
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerApiClient, Drive};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-    /// let drive = Drive {
-    ///     drive_id: "rootfs".to_string(),
-    ///     path_on_host: "/var/lib/firecracker/rootfs.ext4".to_string(),
-    ///     is_root_device: true,
-    ///     is_read_only: false,
-    ///     rate_limiter: None,
-    /// };
-    /// client.attach_drive(drive).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn attach_drive(&self, drive: Drive) -> FirecrackerResult<()> {
         let path = format!("/drives/{}", drive.drive_id);
         let body = serde_json::to_string(&drive)?;
@@ -281,12 +154,6 @@ impl FirecrackerApiClient {
     }
 
     /// Attach network interface (TAP device) to VM
-    ///
-    /// ## Arguments
-    /// * `iface` - Network interface configuration
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Errors
     /// - [`FirecrackerError::NetworkSetupFailed`]: TAP device doesn't exist
@@ -303,23 +170,6 @@ impl FirecrackerApiClient {
     ///   "guest_mac": "AA:FC:00:00:00:01"
     /// }
     /// ```
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::{FirecrackerApiClient, NetworkInterface};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-    /// let iface = NetworkInterface {
-    ///     iface_id: "eth0".to_string(),
-    ///     host_dev_name: "tap-vm001".to_string(),
-    ///     guest_mac: Some("AA:FC:00:00:00:01".to_string()),
-    ///     rx_rate_limiter: None,
-    ///     tx_rate_limiter: None,
-    /// };
-    /// client.attach_network_interface(iface).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn attach_network_interface(&self, iface: NetworkInterface) -> FirecrackerResult<()> {
         let path = format!("/network-interfaces/{}", iface.iface_id);
         let body = serde_json::to_string(&iface)?;
@@ -327,9 +177,6 @@ impl FirecrackerApiClient {
     }
 
     /// Start VM instance (boot kernel)
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Errors
     /// - [`FirecrackerError::VmBootFailed`]: VM failed to boot (kernel panic, missing rootfs, etc.)
@@ -348,16 +195,6 @@ impl FirecrackerApiClient {
     /// ## Design Notes
     /// This is async but returns quickly (< 10ms). Actual boot happens in background.
     /// Use `get_instance_info()` to check if boot succeeded.
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_firecracker::FirecrackerApiClient;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-    /// client.start_instance().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn start_instance(&self) -> FirecrackerResult<()> {
         let action = ActionRequest {
             action_type: "InstanceStart".to_string(),
@@ -367,9 +204,6 @@ impl FirecrackerApiClient {
     }
 
     /// Pause VM execution
-    ///
-    /// ## Returns
-    /// `Ok(())` on success
     ///
     /// ## Errors
     /// - [`FirecrackerError::VmOperationFailed`]: VM not in running state
@@ -393,9 +227,6 @@ impl FirecrackerApiClient {
 
     /// Resume paused VM execution
     ///
-    /// ## Returns
-    /// `Ok(())` on success
-    ///
     /// ## Errors
     /// - [`FirecrackerError::VmOperationFailed`]: VM not in paused state
     ///
@@ -418,9 +249,6 @@ impl FirecrackerApiClient {
 
     /// Send Ctrl+Alt+Del to VM (graceful shutdown)
     ///
-    /// ## Returns
-    /// `Ok(())` on success
-    ///
     /// ## Firecracker API
     /// ```text
     /// PUT /actions
@@ -439,9 +267,6 @@ impl FirecrackerApiClient {
     }
 
     /// Get instance information (state, ID, etc.)
-    ///
-    /// ## Returns
-    /// Instance information JSON string
     ///
     /// ## Firecracker API
     /// ```text
@@ -477,11 +302,10 @@ impl FirecrackerApiClient {
         request: Request<Full<Bytes>>,
     ) -> FirecrackerResult<(StatusCode, Bytes)> {
         let exchange = async {
-            let response = self
-                .client
-                .request(request)
-                .await
-                .map_err(|e| FirecrackerError::ApiError(format!("HTTP request failed: {}", e)))?;
+            let response =
+                self.client.request(request).await.map_err(|e| {
+                    FirecrackerError::ApiError(format!("HTTP request failed: {}", e))
+                })?;
             let status = response.status();
             let body = response
                 .into_body()
@@ -491,17 +315,26 @@ impl FirecrackerApiClient {
                 .to_bytes();
             Ok((status, body))
         };
-        tokio::time::timeout(self.request_timeout, exchange).await.map_err(|_| {
-            FirecrackerError::ApiError(format!(
-                "request timed out after {:?}",
-                self.request_timeout
-            ))
-        })?
+        tokio::time::timeout(self.request_timeout, exchange)
+            .await
+            .map_err(|_| {
+                FirecrackerError::ApiError(format!(
+                    "request timed out after {:?}",
+                    self.request_timeout
+                ))
+            })?
     }
 
     /// Builds a request with an optional JSON body for `path` on the VM's socket.
-    fn build(&self, method: Method, path: &str, body: Option<String>) -> FirecrackerResult<Request<Full<Bytes>>> {
-        let builder = Request::builder().method(method).uri(UnixUri::new(&self.socket_path, path));
+    fn build(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+    ) -> FirecrackerResult<Request<Full<Bytes>>> {
+        let builder = Request::builder()
+            .method(method)
+            .uri(UnixUri::new(&self.socket_path, path));
         let request = match body {
             Some(body) => builder
                 .header("Content-Type", "application/json")
@@ -522,9 +355,9 @@ impl FirecrackerApiClient {
                 "Invalid configuration: {detail}"
             ))),
             StatusCode::NOT_FOUND => Err(FirecrackerError::VmNotFound(path.to_string())),
-            StatusCode::INTERNAL_SERVER_ERROR => Err(FirecrackerError::VmOperationFailed(
-                format!("Firecracker internal error: {detail}"),
-            )),
+            StatusCode::INTERNAL_SERVER_ERROR => Err(FirecrackerError::VmOperationFailed(format!(
+                "Firecracker internal error: {detail}"
+            ))),
             code => Err(FirecrackerError::ApiError(format!(
                 "Unexpected status code: {code} - {detail}"
             ))),
@@ -616,7 +449,8 @@ mod tests {
                 held.push(stream);
             }
         });
-        let client = FirecrackerApiClient::new(&socket).with_request_timeout(Duration::from_secs(3));
+        let client =
+            FirecrackerApiClient::new(&socket).with_request_timeout(Duration::from_secs(3));
 
         let error = client.get_instance_info().await.unwrap_err();
 
@@ -627,7 +461,6 @@ mod tests {
             other => panic!("expected a timeout ApiError, got {other:?}"),
         }
     }
-
 
     #[test]
     fn test_api_client_creation() {

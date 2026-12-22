@@ -4,12 +4,12 @@
 //! Tests for get_or_activate_actor (automatic activation pattern)
 
 use plexspaces_actor::behavior::MockBehavior;
-use plexspaces_actor::ActorInstance as Actor;
 use plexspaces_actor::ActorId;
+use plexspaces_actor::ActorInstance as Actor;
 use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
 use plexspaces_node::NodeBuilder;
-use std::sync::Arc;
 use plexspaces_test_utils::test_db::TestDb;
+use std::sync::Arc;
 
 use super::test_helpers::{find_actor_helper, lookup_actor_ref, spawn_actor_helper};
 
@@ -28,7 +28,12 @@ async fn test_get_or_activate_actor_new_actor() {
     // Create and spawn actor
     let behavior = Box::new(MockBehavior::new());
     let mailbox_pair = Mailbox::new(
-        mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -61,12 +66,13 @@ async fn test_get_or_activate_actor_new_actor() {
     }
 
     // Additional verification: Check ActorRegistry registration
-    
+
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     assert!(
         actor_registry
             .lookup_actor(&super::test_helpers::helper_ctx(&actor_id), &actor_id)
-            .await.is_some(),
+            .await
+            .is_some(),
         "Actor should be registered in ActorRegistry"
     );
 }
@@ -86,7 +92,12 @@ async fn test_get_or_activate_actor_existing_actor() {
     // First, spawn an actor
     let behavior1 = Box::new(MockBehavior::new());
     let mailbox1_pair = Mailbox::new(
-        mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -128,7 +139,12 @@ async fn test_get_or_activate_actor_concurrent_activation() {
     // Spawn the actor once
     let behavior = Box::new(MockBehavior::new());
     let mailbox_pair = Mailbox::new(
-        mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
     )
     .await
     .unwrap();

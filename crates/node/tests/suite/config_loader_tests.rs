@@ -369,8 +369,8 @@ const RELEASE_YAML_DIRS: &[&str] = &[".", "config"];
 fn shipped_release_yamls(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for dir in RELEASE_YAML_DIRS {
-        let entries = std::fs::read_dir(root.join(dir))
-            .unwrap_or_else(|e| panic!("cannot read {dir}: {e}"));
+        let entries =
+            std::fs::read_dir(root.join(dir)).unwrap_or_else(|e| panic!("cannot read {dir}: {e}"));
         for entry in entries {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -392,7 +392,11 @@ fn embedded_release_yaml(manifest: &str) -> Option<String> {
     serde_yaml::Deserializer::from_str(manifest)
         .filter_map(|document| serde_yaml::Value::deserialize(document).ok())
         .filter(|document| document["kind"].as_str() == Some("ConfigMap"))
-        .find_map(|document| document["data"]["release.yaml"].as_str().map(str::to_string))
+        .find_map(|document| {
+            document["data"]["release.yaml"]
+                .as_str()
+                .map(str::to_string)
+        })
 }
 
 /// Every shipped release YAML must load (unknown keys are rejected), so a schema change cannot
@@ -471,7 +475,13 @@ async fn test_statefulset_release_yaml_allows_the_plaintext_node_transport_it_ne
         .unwrap();
 
     assert!(!spec.node.as_ref().unwrap().cluster_seed_nodes.is_empty());
-    assert!(spec.runtime.unwrap().security.unwrap().allow_insecure_node_transport);
+    assert!(
+        spec.runtime
+            .unwrap()
+            .security
+            .unwrap()
+            .allow_insecure_node_transport
+    );
 }
 
 /// The default image config selects real providers (not the `*_backend` blocks it used to
@@ -508,7 +518,10 @@ async fn test_default_config_selects_the_documented_providers() {
         &runtime.tuplespace_provider,
     ] {
         let provider = provider.as_ref().expect("provider block");
-        assert_eq!(provider.provider, StorageProvider::StorageProviderSqlite as i32);
+        assert_eq!(
+            provider.provider,
+            StorageProvider::StorageProviderSqlite as i32
+        );
     }
     assert_eq!(
         runtime.channel_provider,
@@ -523,7 +536,10 @@ async fn test_default_config_selects_the_documented_providers() {
         .set("LOCKS_DATABASE_URL", "postgres://u:p@db:5432/px");
     let locks = load().await.locks_provider.expect("locks provider");
 
-    assert_eq!(locks.provider, StorageProvider::StorageProviderPostgres as i32);
+    assert_eq!(
+        locks.provider,
+        StorageProvider::StorageProviderPostgres as i32
+    );
     assert!(matches!(
         locks.config,
         Some(plexspaces_proto::storage::v1::storage_provider_config::Config::Postgres(db))
@@ -620,7 +636,10 @@ async fn test_unknown_keys_are_rejected_by_name_at_every_level() {
             .await
             .expect_err(key)
             .to_string();
-        assert!(err.contains(&format!("unknown field `{key}`")), "{key}: {err}");
+        assert!(
+            err.contains(&format!("unknown field `{key}`")),
+            "{key}: {err}"
+        );
     }
 }
 
@@ -742,7 +761,10 @@ invalid: [unclosed
 }
 
 /// A release whose shared database is a server database while locks stay on a SQLite file.
-fn release_with_node_local_locks(seed_nodes: &[&str], base_dir: &std::path::Path) -> plexspaces_proto::node::v1::ReleaseSpec {
+fn release_with_node_local_locks(
+    seed_nodes: &[&str],
+    base_dir: &std::path::Path,
+) -> plexspaces_proto::node::v1::ReleaseSpec {
     use plexspaces_proto::node::v1::{NodeConfig, ReleaseSpec, RuntimeConfig};
     use plexspaces_proto::storage::v1::{
         storage_provider_config::Config, SharedDbConfig, SqliteBackendConfig, StorageProvider,
@@ -775,7 +797,11 @@ fn release_with_node_local_locks(seed_nodes: &[&str], base_dir: &std::path::Path
 /// Runs `initialize` on `spec` with the storage environment cleared and returns what it logged.
 fn initialize_capturing_logs(mut spec: plexspaces_proto::node::v1::ReleaseSpec) -> String {
     let mut env = EnvGuard::new();
-    for var in ["PLEXSPACES_BASE_DIR", "PLEXSPACES_DATABASE_URL", "PLEXSPACES_WASM_APPS_DIR"] {
+    for var in [
+        "PLEXSPACES_BASE_DIR",
+        "PLEXSPACES_DATABASE_URL",
+        "PLEXSPACES_WASM_APPS_DIR",
+    ] {
         env.unset(var);
     }
     let (logs, _subscriber) = super::test_helpers::capture_logs();
@@ -788,10 +814,14 @@ fn initialize_capturing_logs(mut spec: plexspaces_proto::node::v1::ReleaseSpec) 
 fn a_clustered_node_with_node_local_stores_next_to_a_server_database_is_warned() {
     let dir = tempfile::tempdir().unwrap();
 
-    let output = initialize_capturing_logs(release_with_node_local_locks(&["seed:8000"], dir.path()));
+    let output =
+        initialize_capturing_logs(release_with_node_local_locks(&["seed:8000"], dir.path()));
 
     assert!(output.contains("WARN"), "{output}");
-    assert!(output.contains("not shared with the other nodes of the cluster"), "{output}");
+    assert!(
+        output.contains("not shared with the other nodes of the cluster"),
+        "{output}"
+    );
     assert!(output.contains("locks"), "{output}");
 }
 
@@ -802,8 +832,14 @@ fn a_node_without_seed_nodes_only_gets_a_neutral_note_about_node_local_stores() 
 
     let output = initialize_capturing_logs(release_with_node_local_locks(&[], dir.path()));
 
-    assert!(!output.contains("WARN"), "a single node is a supported layout: {output}");
-    assert!(output.contains("will not be shared if more nodes join"), "{output}");
+    assert!(
+        !output.contains("WARN"),
+        "a single node is a supported layout: {output}"
+    );
+    assert!(
+        output.contains("will not be shared if more nodes join"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -838,7 +874,11 @@ fn an_explicit_node_id_wins_over_the_environment_without_leaking_into_it() {
     let mut spec = plexspaces_proto::node::v1::ReleaseSpec::default();
     spec.node = Some(plexspaces_proto::node::v1::NodeConfig::default());
     plexspaces_common::initialize(&mut spec);
-    assert_eq!(spec.node.unwrap().id, "operator-id", "plain initialize still honours the environment");
+    assert_eq!(
+        spec.node.unwrap().id,
+        "operator-id",
+        "plain initialize still honours the environment"
+    );
 }
 
 /// A release file with the given `shutdown:` block (empty for none) and one application.
@@ -875,7 +915,9 @@ async fn shutdown_limits_of_node(spec: plexspaces_proto::node::v1::ReleaseSpec) 
 #[tokio::test]
 #[serial]
 async fn a_release_without_a_shutdown_block_reaches_the_node_with_the_default_limits() {
-    let spec = load_release(&release_yaml_with_shutdown("", "")).await.unwrap();
+    let spec = load_release(&release_yaml_with_shutdown("", ""))
+        .await
+        .unwrap();
 
     assert_eq!(shutdown_limits_of_node(spec).await, (30, 25, 10));
 }
@@ -884,7 +926,9 @@ async fn a_release_without_a_shutdown_block_reaches_the_node_with_the_default_li
 #[serial]
 async fn the_shutdown_block_of_a_release_reaches_the_node() {
     let block = "shutdown:\n  global_timeout_seconds: 90\n  grace_period_seconds: 60\n  grpc_drain_timeout_seconds: 15\n";
-    let spec = load_release(&release_yaml_with_shutdown(block, "")).await.unwrap();
+    let spec = load_release(&release_yaml_with_shutdown(block, ""))
+        .await
+        .unwrap();
 
     assert_eq!(shutdown_limits_of_node(spec).await, (90, 60, 15));
 }
@@ -892,41 +936,79 @@ async fn the_shutdown_block_of_a_release_reaches_the_node() {
 #[tokio::test]
 #[serial]
 async fn an_application_without_a_shutdown_timeout_keeps_it_unset() {
-    let unset = load_release(&release_yaml_with_shutdown("", "")).await.unwrap();
-    assert!(unset.applications[0].shutdown_timeout.is_none(), "unset means the rest of the grace period");
-
-    let set = load_release(&release_yaml_with_shutdown("", "    shutdown_timeout_seconds: 12\n"))
+    let unset = load_release(&release_yaml_with_shutdown("", ""))
         .await
         .unwrap();
-    assert_eq!(set.applications[0].shutdown_timeout.as_ref().unwrap().seconds, 12);
+    assert!(
+        unset.applications[0].shutdown_timeout.is_none(),
+        "unset means the rest of the grace period"
+    );
+
+    let set = load_release(&release_yaml_with_shutdown(
+        "",
+        "    shutdown_timeout_seconds: 12\n",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        set.applications[0]
+            .shutdown_timeout
+            .as_ref()
+            .unwrap()
+            .seconds,
+        12
+    );
 }
 
 #[tokio::test]
 #[serial]
 async fn inconsistent_shutdown_limits_fail_the_load_naming_the_keys() {
-    let grace_above_global = "shutdown:\n  global_timeout_seconds: 20\n  grace_period_seconds: 25\n";
-    let error = load_release(&release_yaml_with_shutdown(grace_above_global, "")).await.unwrap_err();
-    assert!(error.contains("grace_period_seconds") && error.contains("global_timeout_seconds"), "{error}");
+    let grace_above_global =
+        "shutdown:\n  global_timeout_seconds: 20\n  grace_period_seconds: 25\n";
+    let error = load_release(&release_yaml_with_shutdown(grace_above_global, ""))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("grace_period_seconds") && error.contains("global_timeout_seconds"),
+        "{error}"
+    );
 
     let drain_above_global = "shutdown:\n  global_timeout_seconds: 20\n  grace_period_seconds: 10\n  grpc_drain_timeout_seconds: 21\n";
-    let error = load_release(&release_yaml_with_shutdown(drain_above_global, "")).await.unwrap_err();
+    let error = load_release(&release_yaml_with_shutdown(drain_above_global, ""))
+        .await
+        .unwrap_err();
     assert!(error.contains("grpc_drain_timeout_seconds"), "{error}");
 
     let too_large = "shutdown:\n  global_timeout_seconds: 3601\n  grace_period_seconds: 10\n";
-    let error = load_release(&release_yaml_with_shutdown(too_large, "")).await.unwrap_err();
-    assert!(error.contains("global_timeout_seconds") && error.contains("3600"), "{error}");
+    let error = load_release(&release_yaml_with_shutdown(too_large, ""))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("global_timeout_seconds") && error.contains("3600"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
 #[serial]
 async fn every_shipped_release_yaml_loads_with_the_default_shutdown_limits() {
     for path in ["release.yaml", "release-auth.yaml", "config/release.yaml"] {
-        let content = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path))
+        let content = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path),
+        )
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+        let spec = load_release(&content)
+            .await
             .unwrap_or_else(|e| panic!("{path}: {e}"));
-        let spec = load_release(&content).await.unwrap_or_else(|e| panic!("{path}: {e}"));
         let shutdown = spec.shutdown.unwrap();
         assert_eq!(
-            (shutdown.global_timeout_seconds, shutdown.grace_period_seconds, shutdown.grpc_drain_timeout_seconds),
+            (
+                shutdown.global_timeout_seconds,
+                shutdown.grace_period_seconds,
+                shutdown.grpc_drain_timeout_seconds
+            ),
             (30, 25, 10),
             "{path}"
         );

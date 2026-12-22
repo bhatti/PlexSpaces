@@ -67,7 +67,11 @@ mod tests {
     use super::*;
 
     fn enabled(capacity: u32) -> IdempotencyConfig {
-        IdempotencyConfig { enabled: true, capacity_per_bucket: capacity, ..Default::default() }
+        IdempotencyConfig {
+            enabled: true,
+            capacity_per_bucket: capacity,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -93,7 +97,9 @@ mod tests {
         let provider = IdempotencyStoreProvider::default();
         assert!(matches!(
             provider.get(Some(&enabled(5))).await,
-            Err(plexspaces_service_traits::IdempotencyError::Configuration(_))
+            Err(plexspaces_service_traits::IdempotencyError::Configuration(
+                _
+            ))
         ));
     }
 }

@@ -94,7 +94,8 @@ impl ChannelService for ErrorProneChannelService {
         &self,
         ctx: &RequestContext,
         topic_name: &str,
-    ) -> Result<BoxStream<'static, Message>, plexspaces_common::channel_service::ChannelServiceError> {
+    ) -> Result<BoxStream<'static, Message>, plexspaces_common::channel_service::ChannelServiceError>
+    {
         self.inner.subscribe_to_topic(ctx, topic_name).await
     }
 
@@ -107,7 +108,9 @@ impl ChannelService for ErrorProneChannelService {
         if self.should_fail_receive {
             return Err(simulated("Simulated receive error"));
         }
-        self.inner.receive_from_queue(ctx, queue_name, timeout).await
+        self.inner
+            .receive_from_queue(ctx, queue_name, timeout)
+            .await
     }
 
     async fn shutdown(&self) {
@@ -157,7 +160,10 @@ async fn test_host_functions_send_to_queue_no_service() {
     let result = host_functions
         .send_to_queue("test-queue", "test", b"payload".to_vec())
         .await;
-    assert_eq!(result.unwrap_err().message, "Channel service not configured");
+    assert_eq!(
+        result.unwrap_err().message,
+        "Channel service not configured"
+    );
 }
 
 /// Test HostFunctions::publish_to_topic() without channel service
@@ -169,7 +175,10 @@ async fn test_host_functions_publish_to_topic_no_service() {
     let result = host_functions
         .publish_to_topic("test-topic", "test", b"payload".to_vec())
         .await;
-    assert_eq!(result.unwrap_err().message, "Channel service not configured");
+    assert_eq!(
+        result.unwrap_err().message,
+        "Channel service not configured"
+    );
 }
 
 /// Test HostFunctions::receive_from_queue() without channel service
@@ -179,7 +188,10 @@ async fn test_host_functions_receive_from_queue_no_service() {
     let host_functions = HostFunctions::new();
 
     let result = host_functions.receive_from_queue("test-queue", 1000).await;
-    assert_eq!(result.unwrap_err().message, "Channel service not configured");
+    assert_eq!(
+        result.unwrap_err().message,
+        "Channel service not configured"
+    );
 }
 
 /// Test HostFunctions::receive_from_queue() with timeout
@@ -325,27 +337,27 @@ async fn test_handle_request_error() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -397,27 +409,27 @@ async fn test_handle_event_error() {
         &[],
         plexspaces_common::AppGrant::default(),
         limits,
-        10_000_000_000, // max_fuel
-        None,           // channel_service
-        None,           // message_sender
-        None,           // tuplespace_provider
-        None,           // keyvalue_store
-        None,           // process_group_registry
-        None,           // lock_manager
-        None,           // object_registry
-        None,           // journal_storage
-        None,           // blob_service
-        None,           // elastic_pool_service
-        None,           // outbound_http_client
-        false,          // durability_enabled
-        None,           // global_reinstantiation_semaphore
-        None,           // shared_timer_pool
-        "test-tenant".to_string(),  // tenant_id
-        String::new(),  // default_namespace
-        String::new(),  // node_id,
-        String::new(),  // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        10_000_000_000,            // max_fuel
+        None,                      // channel_service
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
+        "test-tenant".to_string(), // tenant_id
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -494,25 +506,25 @@ async fn test_channel_host_function_error_handling() {
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),
-        None,          // message_sender
-        None,          // tuplespace_provider
-        None,          // keyvalue_store
-        None,          // process_group_registry
-        None,          // lock_manager
-        None,          // object_registry
-        None,          // journal_storage
-        None,          // blob_service
-        None,          // elastic_pool_service
-        None,          // outbound_http_client
-        false,         // durability_enabled
-        None,          // global_reinstantiation_semaphore
-        None,          // shared_timer_pool
+        None,                      // message_sender
+        None,                      // tuplespace_provider
+        None,                      // keyvalue_store
+        None,                      // process_group_registry
+        None,                      // lock_manager
+        None,                      // object_registry
+        None,                      // journal_storage
+        None,                      // blob_service
+        None,                      // elastic_pool_service
+        None,                      // outbound_http_client
+        false,                     // durability_enabled
+        None,                      // global_reinstantiation_semaphore
+        None,                      // shared_timer_pool
         "test-tenant".to_string(), // tenant_id
-        String::new(), // default_namespace
-        String::new(), // node_id,
-        String::new(), // node_grpc_address,
-        Default::default(), // outbox_scopes
-        None, // reminder_wake
+        String::new(),             // default_namespace
+        String::new(),             // node_id,
+        String::new(),             // node_grpc_address,
+        Default::default(),        // outbox_scopes
+        None,                      // reminder_wake
     )
     .await
     .expect("Failed to create instance");

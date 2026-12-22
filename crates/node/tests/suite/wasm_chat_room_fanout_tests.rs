@@ -4,11 +4,11 @@
 // Integration tests for process-group fan-out via TypeScript chat_room WASM.
 // Verifies that pg_join + pg_broadcast delivers messages through the Rust host to SessionActors.
 
+use super::test_helpers::deployer;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, AskReplyRequest,
 };
-use super::test_helpers::deployer;
 use plexspaces_proto::application::v1::{
     application_deploy_service_server::ApplicationDeployService, DeployApplicationRequest,
 };
@@ -192,7 +192,6 @@ async fn deploy_chat_room_app(
         "deployment should succeed for {}",
         app_id
     );
-
 }
 
 async fn run_chat_room_fanout_test(
@@ -318,7 +317,8 @@ async fn test_typescript_chat_room_pg_broadcast_fanout() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -346,7 +346,8 @@ async fn test_go_chat_room_pg_broadcast_fanout() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());

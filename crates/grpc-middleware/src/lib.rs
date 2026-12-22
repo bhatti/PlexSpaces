@@ -18,11 +18,9 @@
 
 //! # PlexSpaces gRPC Middleware
 //!
-//! ## Purpose
 //! The authentication building blocks shared by the node's HTTP and gRPC surfaces, and the
 //! single-port gRPC + HTTP server builder.
 //!
-//! ## Architecture Context
 //! - [`jwt`] / [`jwt_keys`]: user-token signing, validation and the one implementation that
 //!   stamps verified identity headers (`JwtClaims::stamp_identity_headers`).
 //! - [`node_token`]: the short-lived credential nodes present to each other.
@@ -58,8 +56,8 @@ pub use http_server::{
 };
 pub use jwt::{
     cap_requested_namespaces, sign_jwt_with_keypair, validate_bearer_token_with_keypair,
-    validate_jwt_token_with_keypair, JwtClaims, JwtClaimsExt, JwtRejection, JwtSignError, NamespaceGrantDenied,
-    RejectionKind, USER_TOKEN_LEEWAY_SECS,
+    validate_jwt_token_with_keypair, JwtClaims, JwtClaimsExt, JwtRejection, JwtSignError,
+    NamespaceGrantDenied, RejectionKind, USER_TOKEN_LEEWAY_SECS,
 };
 pub use jwt_keys::{JwtKeyError, JwtKeyPair};
 pub use node_token::{
@@ -75,8 +73,10 @@ mod tests {
 
     /// The registrations this crate may make, by file: `http_server.rs` merges the routes of
     /// other crates (`http_routes`) and serves gRPC through the one `fallback_service`.
-    const ALLOWED: [(&str, [RegistrationKind; 2]); 1] =
-        [("http_server.rs", [RegistrationKind::Merge, RegistrationKind::FallbackService])];
+    const ALLOWED: [(&str, [RegistrationKind; 2]); 1] = [(
+        "http_server.rs",
+        [RegistrationKind::Merge, RegistrationKind::FallbackService],
+    )];
 
     /// This crate registers no route of its own, so it has no route table; any registration of
     /// any kind outside `ALLOWED` needs a table first (docs/security.md, "Route tables").
@@ -108,7 +108,10 @@ mod tests {
         let scan = RouteScan::of_path(&file);
         for (_, kinds) in &ALLOWED {
             for kind in kinds {
-                assert!(scan.registrations.iter().any(|r| r.kind == *kind), "{kind:?} is not used");
+                assert!(
+                    scan.registrations.iter().any(|r| r.kind == *kind),
+                    "{kind:?} is not used"
+                );
             }
         }
     }

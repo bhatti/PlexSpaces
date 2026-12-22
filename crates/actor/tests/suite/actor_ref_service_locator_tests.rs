@@ -4,10 +4,7 @@
 // Tests for ActorRef integration with ServiceLocator (TDD)
 
 use plexspaces_actor::ActorRef;
-use plexspaces_actor::{
-    ActorId, ActorRegistry,
-    RequestContextExt,
-};
+use plexspaces_actor::{ActorId, ActorRegistry, RequestContextExt};
 use plexspaces_channel::mailbox::Mailbox;
 use plexspaces_proto::actor::v1::ActorVisibility;
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
@@ -29,7 +26,11 @@ async fn test_actor_ref_remote_uses_service_locator() {
     // Test: Remote ActorRef should use ServiceLocator for gRPC client caching
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Register ActorRegistry in ServiceLocator
     service_locator
@@ -43,7 +44,10 @@ async fn test_actor_ref_remote_uses_service_locator() {
         "test",
         "default",
         "remote-node",
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -57,15 +61,20 @@ async fn test_actor_ref_remote_tell_uses_service_locator() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     let object_repo = Arc::new(
-        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-            .await
-            .unwrap(),
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
+            ":memory:",
+            Arc::new(plexspaces_common::SystemClock),
+        )
+        .await
+        .unwrap(),
     );
-    let object_registry_impl =
-        Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo));
+    let object_registry_impl = Arc::new(
+        plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo),
+    );
 
     // Register node address in ObjectRegistry (node rows belong to the system scope)
-    let ctx = plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
+    let ctx =
+        plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
     let node_registration = ObjectRegistration {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
@@ -78,7 +87,11 @@ async fn test_actor_ref_remote_tell_uses_service_locator() {
         .await
         .unwrap();
 
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Register ActorRegistry in ServiceLocator
     service_locator
@@ -91,20 +104,27 @@ async fn test_actor_ref_remote_tell_uses_service_locator() {
         "test",
         "default",
         "remote-node",
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
     // No ActorService reaches the node, so the hop fails at once (nothing to wait for).
     let message = create_test_message(b"test".to_vec());
-    let tell_ctx =
-        plexspaces_actor::RequestContext::new_without_auth("test".to_string(), "default".to_string());
+    let tell_ctx = plexspaces_actor::RequestContext::new_without_auth(
+        "test".to_string(),
+        "default".to_string(),
+    );
     let result = actor_ref.tell(&tell_ctx, message).await;
     assert_remote_hop_failed(result);
 }
 
 /// The caller sees the one fixed remote-hop failure, never the transport or node detail.
-fn assert_remote_hop_failed<T: std::fmt::Debug>(result: Result<T, plexspaces_actor::ActorRefError>) {
+fn assert_remote_hop_failed<T: std::fmt::Debug>(
+    result: Result<T, plexspaces_actor::ActorRefError>,
+) {
     match result {
         Err(plexspaces_actor::ActorRefError::SendFailed(text)) => {
             assert_eq!(text, "Send failed: remote node is unavailable")
@@ -115,7 +135,10 @@ fn assert_remote_hop_failed<T: std::fmt::Debug>(result: Result<T, plexspaces_act
 
 /// Address of a node nobody listens on: a port that was free a moment ago (never a fixed port).
 fn unreachable_node_address() -> String {
-    format!("http://127.0.0.1:{}", plexspaces_test_utils::net::reserve_free_port())
+    format!(
+        "http://127.0.0.1:{}",
+        plexspaces_test_utils::net::reserve_free_port()
+    )
 }
 
 #[tokio::test]
@@ -124,15 +147,20 @@ async fn test_actor_ref_remote_ask_uses_service_locator() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     let object_repo = Arc::new(
-        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-            .await
-            .unwrap(),
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
+            ":memory:",
+            Arc::new(plexspaces_common::SystemClock),
+        )
+        .await
+        .unwrap(),
     );
-    let object_registry_impl =
-        Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo));
+    let object_registry_impl = Arc::new(
+        plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo),
+    );
 
     // Register node address in ObjectRegistry (node rows belong to the system scope)
-    let ctx = plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
+    let ctx =
+        plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
     let node_registration = ObjectRegistration {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
@@ -145,7 +173,11 @@ async fn test_actor_ref_remote_ask_uses_service_locator() {
         .await
         .unwrap();
 
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Register ActorRegistry in ServiceLocator
     service_locator
@@ -158,14 +190,19 @@ async fn test_actor_ref_remote_ask_uses_service_locator() {
         "test",
         "default",
         "remote-node",
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
     // No ActorService reaches the node: the ask fails at once with the fixed remote-hop failure,
     // it does not wait for its 1 s timeout.
     let message = create_test_message(b"test".to_vec());
-    let result = actor_ref.ask(&ctx, message, std::time::Duration::from_secs(1)).await;
+    let result = actor_ref
+        .ask(&ctx, message, std::time::Duration::from_secs(1))
+        .await;
     assert_remote_hop_failed(result);
 }
 
@@ -174,7 +211,12 @@ async fn test_actor_ref_local_unchanged() {
     // Test: Local ActorRef should work the same (no ServiceLocator needed)
     use plexspaces_channel::mailbox::mailbox_config_default;
     let (mailbox_inner, mut mailbox_receiver) = Mailbox::new(
-        mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -187,7 +229,10 @@ async fn test_actor_ref_local_unchanged() {
         "test",
         "test",
         mailbox.clone(),
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -212,7 +257,8 @@ async fn test_actor_ref_local_unchanged() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Send message should work

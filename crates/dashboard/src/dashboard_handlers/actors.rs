@@ -274,7 +274,10 @@ mod tests {
 
     #[test]
     fn list_and_detail_share_the_identity_fields() {
-        let (list, detail) = (actor_info_to_json(&actor("running")), actor_detail_to_json(&actor("running")));
+        let (list, detail) = (
+            actor_info_to_json(&actor("running")),
+            actor_detail_to_json(&actor("running")),
+        );
         for key in [
             "actor_id",
             "actor_type",
@@ -293,10 +296,22 @@ mod tests {
     #[test]
     fn list_row_reports_exit_status_only_for_finished_actors() {
         assert_eq!(actor_info_to_json(&actor("running"))["exit_status"], "");
-        assert_eq!(actor_info_to_json(&actor("failed"))["exit_status"], "failed");
-        assert_eq!(actor_info_to_json(&actor("terminated"))["exit_status"], "terminated");
-        assert_eq!(actor_info_to_json(&actor("running"))["current_status"], "running");
-        assert_eq!(actor_info_to_json(&actor("running"))["journal_size_bytes"], 7);
+        assert_eq!(
+            actor_info_to_json(&actor("failed"))["exit_status"],
+            "failed"
+        );
+        assert_eq!(
+            actor_info_to_json(&actor("terminated"))["exit_status"],
+            "terminated"
+        );
+        assert_eq!(
+            actor_info_to_json(&actor("running"))["current_status"],
+            "running"
+        );
+        assert_eq!(
+            actor_info_to_json(&actor("running"))["journal_size_bytes"],
+            7
+        );
     }
 
     #[test]

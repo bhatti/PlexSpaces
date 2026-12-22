@@ -48,11 +48,17 @@ pub async fn create_channel_repository_from_shared_db(
     let backend = resolve_shared_db_backend(shared_db)
         .map_err(|e| ChannelError::BackendError(format!("Invalid shared DB config: {e}")))?;
     let repository = match backend {
-        SharedDbBackend::Sqlite { connection_string, .. } => {
-            let open_error =
-                |e: &dyn std::fmt::Display| ChannelError::BackendError(format!("Failed to open SQLite pool: {e}"));
-            let options = SqliteConnectOptions::from_str(&connection_string).map_err(|e| open_error(&e))?;
-            let pool = plexspaces_db::connect_sqlite_pool(options, 4).await.map_err(|e| open_error(&e))?;
+        SharedDbBackend::Sqlite {
+            connection_string, ..
+        } => {
+            let open_error = |e: &dyn std::fmt::Display| {
+                ChannelError::BackendError(format!("Failed to open SQLite pool: {e}"))
+            };
+            let options =
+                SqliteConnectOptions::from_str(&connection_string).map_err(|e| open_error(&e))?;
+            let pool = plexspaces_db::connect_sqlite_pool(options, 4)
+                .await
+                .map_err(|e| open_error(&e))?;
             SqlChannelRepository::from_sqlite_pool(pool).await?
         }
         SharedDbBackend::Postgres { connection_string } => {

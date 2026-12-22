@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Every `app-config.toml` / `application-spec.toml` shipped in the repository must pass the
+//! Every `app-config.toml` shipped in the repository must pass the
 //! strict API parser: the examples are deployed through the HTTP route and the CLI, which reject
 //! unknown keys and a `tenant_id`.
 
 use plexspaces_node::wasm_apps_loader::load_app_spec_file;
 use std::path::{Path, PathBuf};
 
-const SPEC_FILE_NAMES: [&str; 2] = ["app-config.toml", "application-spec.toml"];
+const SPEC_FILE_NAMES: [&str; 1] = ["app-config.toml"];
 
 /// Directories that hold shipped application files, relative to the workspace root.
 const ROOTS: [&str; 3] = ["examples", "load-test", "crates/wasm-runtime/tests"];
@@ -18,7 +18,10 @@ fn collect_spec_files(dir: &Path, found: &mut Vec<PathBuf>) {
         .collect();
     entries.sort();
     for path in entries {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         // `symlink_metadata` does not follow links, so a symlink cycle cannot recurse forever.
         let is_real_dir = std::fs::symlink_metadata(&path)
             .unwrap_or_else(|e| panic!("cannot stat {}: {e}", path.display()))
@@ -40,7 +43,11 @@ fn every_shipped_application_file_passes_the_strict_api_parser() {
     for root in ROOTS {
         collect_spec_files(&workspace.join(root), &mut files);
     }
-    assert!(files.len() > 100, "the walk must find the shipped files, found {}", files.len());
+    assert!(
+        files.len() > 100,
+        "the walk must find the shipped files, found {}",
+        files.len()
+    );
 
     let failures: Vec<String> = files
         .iter()
@@ -51,5 +58,10 @@ fn every_shipped_application_file_passes_the_strict_api_parser() {
         })
         .collect();
 
-    assert!(failures.is_empty(), "{} file(s) fail:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} file(s) fail:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

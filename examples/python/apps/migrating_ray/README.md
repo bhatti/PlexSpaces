@@ -84,3 +84,7 @@ The framework passes `{"actor_id": "parameter-server", "args": {...}}` in init c
 | `build.sh` | Build WASM module |
 | `test.sh` | Deploy + run training + benchmarks |
 | `native/parameter_server.py` | Native Ray reference |
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

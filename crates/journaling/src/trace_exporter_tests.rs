@@ -98,7 +98,11 @@ fn golden_trace() -> ExecutionTrace {
         started_at_ms: 10,
         completed_at_ms: 25,
         success,
-        error: if success { String::new() } else { "boom".to_string() },
+        error: if success {
+            String::new()
+        } else {
+            "boom".to_string()
+        },
         metadata: HashMap::from([("model".to_string(), "m1".to_string())]),
     };
     ExecutionTrace {
@@ -131,7 +135,10 @@ fn the_stored_json_of_a_trace_has_the_published_keys() {
         "metadata": {"eval_run_id": "r-9"}
     });
     assert_eq!(serde_json::to_value(golden_trace()).unwrap(), expected);
-    assert_eq!(serde_json::from_value::<ExecutionTrace>(expected).unwrap(), golden_trace());
+    assert_eq!(
+        serde_json::from_value::<ExecutionTrace>(expected).unwrap(),
+        golden_trace()
+    );
 }
 
 #[test]
@@ -330,7 +337,11 @@ async fn test_kv_exporter_index_read_error_keeps_existing_index() {
         Err(FacetError::InterceptionFailed(m)) if m.contains("reading index for 'actor-x' failed")
     ));
     let index: Vec<String> = kv.get_json("trace_index:actor-x").unwrap();
-    assert_eq!(index, vec!["t1"], "a failed read must not overwrite the index");
+    assert_eq!(
+        index,
+        vec!["t1"],
+        "a failed read must not overwrite the index"
+    );
 }
 
 #[tokio::test]

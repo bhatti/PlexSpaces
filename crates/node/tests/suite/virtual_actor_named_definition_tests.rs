@@ -148,7 +148,11 @@ impl GenServer for CounterActor {
 /// Register CounterActor — constructor parses initial_count from wasm_init_payload args.
 async fn register_counter_behavior(node: &plexspaces_node::Node, actor_type: &str) {
     use plexspaces_actor::{RequestContextExt, ServiceLocator};
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     let scope = plexspaces_actor::RequestContext::new_without_auth(
         TENANT.to_string(),
         NAMESPACE.to_string(),
@@ -166,10 +170,9 @@ async fn register_counter_behavior(node: &plexspaces_node::Node, actor_type: &st
 }
 
 fn virtual_facet() -> Box<VirtualActorFacet> {
-    Box::new(VirtualActorFacet::new(
-        serde_json::json!({ "activation_strategy": "lazy" }),
-        100,
-    ).unwrap())
+    Box::new(
+        VirtualActorFacet::new(serde_json::json!({ "activation_strategy": "lazy" }), 100).unwrap(),
+    )
 }
 
 /// Named definition spec (name != actor_type) with initial_count in args.
@@ -238,7 +241,10 @@ async fn test_non_durable_named_actor_reactivates_with_definition_args() {
 
     let actor_struct = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     actor_struct.attach_facet(virtual_facet()).await.unwrap();
@@ -458,7 +464,10 @@ async fn test_durable_actor_instance_retained_after_stop() {
 
     let actor_struct = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     actor_struct.attach_facet(virtual_facet()).await.unwrap();

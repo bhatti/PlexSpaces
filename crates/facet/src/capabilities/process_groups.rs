@@ -16,37 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Process Group Capability Facet
+//! Process-group facet: pub/sub to named groups through messages the facet answers itself
+//! (no actor call), so Rust and WASM actors use it the same way.
 //!
-//! ## Purpose
-//! Provides distributed pub/sub capabilities to actors as a runtime-attachable facet.
-//! This follows the same pattern as KeyValueFacet and LockFacet - actors send messages
-//! with specific message types, and the facet intercepts and handles them using the
-//! real ProcessGroupRegistry backend.
+//! Message types: `create_group`, `join_group` (optional topics), `leave_group`, `get_members`
+//! (cluster-wide), `get_local_members`, `list_groups`, `publish_to_group`. Every operation runs
+//! under the tenant and namespace injected at attach as `_tenant_id` / `_namespace`; attaching
+//! without them fails.
 //!
-//! ## Design Pattern
-//! - **Message Interception**: Facet intercepts messages with types like `"create_group"`, `"join_group"`, etc.
-//! - **Short-Circuit Handling**: Facet handles the operation and returns result without calling the actor
-//! - **Works for Rust and WASM**: Both Rust and WASM actors send messages, facet handles them uniformly
-//! - **Uses Real Backend**: Wraps ProcessGroupRegistry from ServiceLocator (based on node config)
-//!
-//! ## Message Types
-//! - `"create_group"`: Create a new process group
-//! - `"join_group"`: Join a process group (with optional topics)
-//! - `"leave_group"`: Leave a process group
-//! - `"get_members"`: Get all members (cluster-wide)
-//! - `"get_local_members"`: Get local members only
-//! - `"list_groups"`: List all groups
-//! - `"publish_to_group"`: Publish message to group members
-//!
-//! ## Tenant scope
-//! Every operation runs under the tenant and namespace of the actor the facet is attached to.
-//! They arrive in the `on_attach` config as `_tenant_id` / `_namespace` (injected by the
-//! actor); attaching without them is rejected.
-//!
-//! ## Metrics
-//! `plexspaces_facet_process_groups_operations_total{operation, outcome, tenant_id, namespace}`
-//! where `operation` is one of the seven message types above and `outcome` is `ok` or `error`.
+//! Metric: `plexspaces_facet_process_groups_operations_total{operation, outcome, tenant_id,
+//! namespace}`, `outcome` is `ok` or `error`.
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -279,7 +258,9 @@ impl ProcessGroupFacet {
                 .get_local_members(ctx, &group_name)
                 .await
         } else {
-            self.process_group_registry.get_members(ctx, &group_name).await
+            self.process_group_registry
+                .get_members(ctx, &group_name)
+                .await
         }
         .map_err(Self::backend_error)?;
         debug!(group_name = %group_name, member_count = members.len(), local_only, "Retrieved process group members");
@@ -433,11 +414,7 @@ mod tests {
 
     #[async_trait]
     impl ProcessGroupBackend for TestProcessGroupRegistry {
-        async fn create_group(
-            &self,
-            ctx: &RequestContext,
-            group_name: &str,
-        ) -> Result<(), String> {
+        async fn create_group(&self, ctx: &RequestContext, group_name: &str) -> Result<(), String> {
             *self.last_tenant.lock().unwrap() =
                 Some((ctx.tenant_id().to_string(), ctx.namespace().to_string()));
             let mut groups = self.groups.write().await;
@@ -553,7 +530,12 @@ mod tests {
 
         let members = call(&facet, "get_members", serde_json::json!("test-group-1")).await;
         assert_eq!(members["members"], serde_json::json!(["actor-1"]));
-        let local = call(&facet, "get_local_members", serde_json::json!("test-group-1")).await;
+        let local = call(
+            &facet,
+            "get_local_members",
+            serde_json::json!("test-group-1"),
+        )
+        .await;
         assert_eq!(local["members"], serde_json::json!(["actor-1"]));
     }
 

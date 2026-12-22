@@ -18,7 +18,6 @@
 
 //! `ChannelRepository` trait — tenant-isolated durable channel lifecycle.
 //!
-//! ## Purpose
 //! Abstracts over how durable `Channel` instances are obtained. The actor
 //! factory calls `get_or_create()` with a `RequestContext`; the repository
 //! returns an `Arc<dyn Channel>` without the factory needing to know anything
@@ -107,5 +106,9 @@ pub trait ChannelRepository: Send + Sync {
     /// No cursor is needed: a channel leaves the result once its due messages are claimed (a claim
     /// moves `visible_at` to the lease expiry) or deferred (a nack sets a future `visible_at`), so
     /// repeated sweeps drain the set. A result of `limit` rows means "more may be due".
-    async fn pending_channels(&self, prefix: &str, limit: u32) -> ChannelResult<Vec<PendingChannel>>;
+    async fn pending_channels(
+        &self,
+        prefix: &str,
+        limit: u32,
+    ) -> ChannelResult<Vec<PendingChannel>>;
 }

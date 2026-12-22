@@ -6,8 +6,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::common::v1::Message;
@@ -44,8 +44,14 @@ mod sqlite_tests {
             &self,
             _message: Message,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let quote = self.recorder.run("quote", CALL, effect(&self.runs, "live-quote")).await?;
-            let tax = self.recorder.run("tax", CALL, effect(&self.runs, "live-tax")).await?;
+            let quote = self
+                .recorder
+                .run("quote", CALL, effect(&self.runs, "live-quote"))
+                .await?;
+            let tax = self
+                .recorder
+                .run("tax", CALL, effect(&self.runs, "live-tax"))
+                .await?;
             self.seen.lock().unwrap().push((
                 String::from_utf8(quote).unwrap(),
                 String::from_utf8(tax).unwrap(),
@@ -59,10 +65,19 @@ mod sqlite_tests {
         let recorder = facet.side_effect_recorder();
         let runs = Arc::new(AtomicU32::new(0));
         let headers = HashMap::new();
-        facet.before_method("price", b"order", &headers).await.unwrap();
-        recorder.run("quote", CALL, effect(&runs, quote)).await.unwrap();
+        facet
+            .before_method("price", b"order", &headers)
+            .await
+            .unwrap();
+        recorder
+            .run("quote", CALL, effect(&runs, quote))
+            .await
+            .unwrap();
         recorder.run("tax", CALL, effect(&runs, tax)).await.unwrap();
-        facet.after_method("price", b"order", &[], &headers).await.unwrap();
+        facet
+            .after_method("price", b"order", &[], &headers)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -73,7 +88,10 @@ mod sqlite_tests {
             serde_json::json!({"replay_on_activation": false}),
             50,
         );
-        facet.on_attach(ACTOR, crate::suite::attach_config()).await.unwrap();
+        facet
+            .on_attach(ACTOR, crate::suite::attach_config())
+            .await
+            .unwrap();
 
         run_message(&facet, "q1", "t1").await;
 
@@ -98,22 +116,35 @@ mod sqlite_tests {
             serde_json::json!({"replay_on_activation": false}),
             50,
         );
-        first.on_attach(ACTOR, crate::suite::attach_config()).await.unwrap();
+        first
+            .on_attach(ACTOR, crate::suite::attach_config())
+            .await
+            .unwrap();
         run_message(&first, "q1", "t1").await;
         run_message(&first, "q2", "t2").await;
         first.on_detach(ACTOR).await.unwrap();
 
         let mut second = DurabilityFacet::new(storage.clone(), serde_json::json!({}), 50);
-        let (runs, seen) = (Arc::new(AtomicU32::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let (runs, seen) = (
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        );
         let handler = PriceHandler {
             recorder: second.side_effect_recorder(),
             runs: Arc::clone(&runs),
             seen: Arc::clone(&seen),
         };
         second.set_replay_handler(Box::new(handler)).await;
-        second.on_attach(ACTOR, crate::suite::attach_config()).await.unwrap();
+        second
+            .on_attach(ACTOR, crate::suite::attach_config())
+            .await
+            .unwrap();
 
-        assert_eq!(runs.load(Ordering::SeqCst), 0, "no effect runs again on replay");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "no effect runs again on replay"
+        );
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -131,27 +162,42 @@ mod sqlite_tests {
             serde_json::json!({"replay_on_activation": false}),
             50,
         );
-        first.on_attach(ACTOR, crate::suite::attach_config()).await.unwrap();
+        first
+            .on_attach(ACTOR, crate::suite::attach_config())
+            .await
+            .unwrap();
         for i in 0..20 {
-            let (quote, tax) = (Box::leak(format!("q{i}").into_boxed_str()), Box::leak(format!("t{i}").into_boxed_str()));
+            let (quote, tax) = (
+                Box::leak(format!("q{i}").into_boxed_str()),
+                Box::leak(format!("t{i}").into_boxed_str()),
+            );
             run_message(&first, quote, tax).await;
         }
         first.on_detach(ACTOR).await.unwrap();
 
         let mut second = DurabilityFacet::new(storage, serde_json::json!({}), 50);
-        let (runs, seen) = (Arc::new(AtomicU32::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let (runs, seen) = (
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        );
         let handler = PriceHandler {
             recorder: second.side_effect_recorder(),
             runs: Arc::clone(&runs),
             seen: Arc::clone(&seen),
         };
         second.set_replay_handler(Box::new(handler)).await;
-        second.on_attach(ACTOR, crate::suite::attach_config()).await.unwrap();
+        second
+            .on_attach(ACTOR, crate::suite::attach_config())
+            .await
+            .unwrap();
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 20);
         for (i, (quote, tax)) in seen.iter().enumerate() {
-            assert_eq!((quote.as_str(), tax.as_str()), (format!("q{i}").as_str(), format!("t{i}").as_str()));
+            assert_eq!(
+                (quote.as_str(), tax.as_str()),
+                (format!("q{i}").as_str(), format!("t{i}").as_str())
+            );
         }
     }
 }

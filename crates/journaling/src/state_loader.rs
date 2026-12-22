@@ -16,25 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! StateLoader trait for automatic checkpoint state deserialization
+//! `StateLoader`: optional trait that lets the framework deserialize and restore an actor's
+//! checkpoint automatically. Actors that skip it call `get_latest_checkpoint()` and restore by
+//! hand, which suits state with schema migrations. The framework validates the checkpoint's
+//! schema version against [`StateLoader::schema_version`] before restoring.
 //!
-//! ## Purpose
-//! Provides automatic checkpoint state loading and deserialization for actors
-//! that support it. This enables Azure Durable Functions-style automatic state
-//! restoration, while still allowing manual override (Restate-style) for
-//! complex actors with schema migrations.
-//!
-//! ## Architecture Context
-//! Part of Phase 9.1: Deterministic Replay. The StateLoader trait enables
-//! hybrid state loading: automatic by default, manual override available.
-//!
-//! ## Design
-//! - Optional trait (actors can implement for automatic loading)
-//! - If not implemented, actor must manually call `get_latest_checkpoint()`
-//! - Schema version validation happens automatically (framework-level)
-//! - Actor controls deserialization format (flexible)
-//!
-//! ## Example
 //! ```rust,no_run
 //! use plexspaces_journaling::{JournalError, JournalResult, StateLoader};
 //! use serde_json::Value;
@@ -77,63 +63,17 @@ use crate::JournalResult;
 use async_trait::async_trait;
 use serde_json::Value;
 
-/// Trait for automatic checkpoint state loading
-///
-/// ## Purpose
-/// Enables automatic state deserialization and restoration for actors that
-/// support it. This provides Azure Durable Functions-style simplicity while
-/// maintaining Restate-style flexibility (manual override available).
-///
-/// ## Thread Safety
-/// Must be Send + Sync for use in async contexts with Arc<RwLock<>>.
-///
-/// ## Design
-/// - Optional trait (actors can implement for automatic loading)
-/// - If not implemented, actor must manually call `get_latest_checkpoint()`
-/// - Schema version validation happens automatically (framework-level)
-/// - Actor controls deserialization format (flexible)
+/// Optional hook for automatic checkpoint restore. Must be `Send + Sync`.
 #[async_trait]
 pub trait StateLoader: Send + Sync {
-    /// Deserialize checkpoint state data
-    ///
-    /// ## Arguments
-    /// * `state_data` - Serialized state bytes from checkpoint
-    ///
-    /// ## Returns
-    /// Deserialized state as JSON Value (flexible format)
-    ///
-    /// ## Errors
-    /// - Deserialization errors (e.g., invalid format)
-    /// - Corrupted state data
+    /// Decode checkpoint bytes into JSON; errors on invalid or corrupted data.
     fn deserialize(&self, state_data: &[u8]) -> JournalResult<Value>;
 
-    /// Restore state to actor
-    ///
-    /// ## Arguments
-    /// * `state` - Deserialized state (from `deserialize()`)
-    ///
-    /// ## Returns
-    /// `Ok(())` if restoration succeeded, error otherwise
-    ///
-    /// ## Errors
-    /// - State restoration errors (e.g., invalid state)
-    /// - Type conversion errors
-    ///
-    /// ## Notes
-    /// - Called after `deserialize()` during checkpoint loading
-    /// - Actor should restore its internal state from the Value
-    /// - This happens BEFORE delta replay starts
+    /// Restore the actor from the decoded state, before delta replay starts.
     async fn restore_state(&self, state: &Value) -> JournalResult<()>;
 
-    /// Get current state schema version
-    ///
-    /// ## Returns
-    /// Current schema version number (used for validation)
-    ///
-    /// ## Notes
-    /// - Framework validates checkpoint schema version against this
-    /// - Prevents loading incompatible checkpoints
-    /// - Increment when making breaking state format changes
+    /// Current state schema version; bump it on breaking state-format changes so incompatible
+    /// checkpoints are refused.
     fn schema_version(&self) -> u32;
 }
 

@@ -102,7 +102,11 @@ impl Caller {
         match self.grant {
             _ if self.admin => existing.to_vec(),
             Some("*") => existing.to_vec(),
-            Some(held) => existing.iter().copied().filter(|namespace| *namespace == held).collect(),
+            Some(held) => existing
+                .iter()
+                .copied()
+                .filter(|namespace| *namespace == held)
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -111,11 +115,41 @@ impl Caller {
 /// Restricted token, wildcard token, tenant admin, token without a grant, delegated node
 /// call (carries `*`, no user). The system scope has no wire form; tests build it in process.
 pub static CALLERS: [Caller; 5] = [
-    Caller { name: "restricted", admin: false, user: true, grant: Some(OWN), denied: [false, true, true] },
-    Caller { name: "wildcard", admin: false, user: true, grant: Some("*"), denied: [false; 3] },
-    Caller { name: "tenant admin", admin: true, user: true, grant: Some("*"), denied: [false; 3] },
-    Caller { name: "no claim", admin: false, user: true, grant: None, denied: [true; 3] },
-    Caller { name: "delegated", admin: false, user: false, grant: Some("*"), denied: [false; 3] },
+    Caller {
+        name: "restricted",
+        admin: false,
+        user: true,
+        grant: Some(OWN),
+        denied: [false, true, true],
+    },
+    Caller {
+        name: "wildcard",
+        admin: false,
+        user: true,
+        grant: Some("*"),
+        denied: [false; 3],
+    },
+    Caller {
+        name: "tenant admin",
+        admin: true,
+        user: true,
+        grant: Some("*"),
+        denied: [false; 3],
+    },
+    Caller {
+        name: "no claim",
+        admin: false,
+        user: true,
+        grant: None,
+        denied: [true; 3],
+    },
+    Caller {
+        name: "delegated",
+        admin: false,
+        user: false,
+        grant: Some("*"),
+        denied: [false; 3],
+    },
 ];
 
 /// `message` as `caller` sends it in `case`: the identity headers and the marker the layer stamps.
@@ -128,7 +162,9 @@ pub fn request<T>(caller: &Caller, case: Case, message: T) -> Request<T> {
 pub fn request_in<T>(caller: &Caller, namespace: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);
     // The auth layer marks every request it processes; a service that authenticates reads it.
-    request.extensions_mut().insert(crate::AuthLayerApplied::new(true));
+    request
+        .extensions_mut()
+        .insert(crate::AuthLayerApplied::new(true));
     let metadata = request.metadata_mut();
     let mut put = |name: &'static str, value: &str| {
         metadata.insert(name, MetadataValue::try_from(value).expect("ascii header"));
@@ -165,7 +201,10 @@ pub fn assert_outcome<T: std::fmt::Debug>(
         }
         (Ok(value), true) => panic!("{label}: expected a denial, got {value:?}"),
         (Err(status), false) => {
-            assert!(reached.contains(&status.code()), "{label}: unexpected {status}");
+            assert!(
+                reached.contains(&status.code()),
+                "{label}: unexpected {status}"
+            );
             assert_ne!(status.message(), denial, "{label}: refused");
         }
         (Ok(_), false) => assert!(reached.contains(&Code::Ok), "{label}: unexpected success"),

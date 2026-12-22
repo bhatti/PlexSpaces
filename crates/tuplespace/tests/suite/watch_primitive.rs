@@ -165,7 +165,10 @@ async fn test_watch_pattern_matching() {
     // Events are delivered in write order, so nothing else is queued: the non-matching tuple
     // (written first) produced no event.
     assert!(
-        matches!(watcher.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
+        matches!(
+            watcher.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
         "Should not receive event for non-matching tuple"
     );
 }
@@ -214,7 +217,10 @@ async fn test_watch_multiple_tuples() {
 async fn test_watch_concurrent_writes() {
     use std::sync::Arc;
 
-    let space = Arc::new(TupleSpace::with_tenant_namespace("test-tenant", "test-namespace"));
+    let space = Arc::new(TupleSpace::with_tenant_namespace(
+        "test-tenant",
+        "test-namespace",
+    ));
 
     let pattern = Pattern::new(vec![
         PatternField::Exact(TupleField::String("concurrent".to_string())),

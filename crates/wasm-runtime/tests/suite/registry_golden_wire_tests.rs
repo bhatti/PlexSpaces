@@ -45,7 +45,7 @@ fn object_type(name: &str) -> i32 {
 
 fn health_status(name: &str) -> i32 {
     let parsed = match name {
-        "unknown" =>HealthStatus::HealthStatusUnknown,
+        "unknown" => HealthStatus::HealthStatusUnknown,
         "healthy" => HealthStatus::HealthStatusHealthy,
         "degraded" => HealthStatus::HealthStatusDegraded,
         "dead" => HealthStatus::HealthStatusDead,
@@ -73,11 +73,17 @@ fn texts(fields: &Value, key: &str) -> Vec<String> {
 }
 
 fn object_type_of(fields: &Value) -> i32 {
-    fields["object_type"].as_str().map(object_type).unwrap_or_default()
+    fields["object_type"]
+        .as_str()
+        .map(object_type)
+        .unwrap_or_default()
 }
 
 fn health_of(fields: &Value) -> i32 {
-    fields["health_status"].as_str().map(health_status).unwrap_or_default()
+    fields["health_status"]
+        .as_str()
+        .map(health_status)
+        .unwrap_or_default()
 }
 
 /// The timestamp `key` (Unix epoch milliseconds) of `fields` holds, if it is set.
@@ -214,7 +220,11 @@ fn registry_golden_requests_encode_to_the_sdk_bytes() {
         // byte comparison covers every other vector.
         let has_repeated_enum = vector["fields"]["health_statuses"].is_array();
         if !has_repeated_enum {
-            assert_eq!(hex::encode(&encoded), hex::encode(&expected), "{name}: encoding");
+            assert_eq!(
+                hex::encode(&encoded),
+                hex::encode(&expected),
+                "{name}: encoding"
+            );
         }
         checked += 1;
     }
@@ -224,21 +234,35 @@ fn registry_golden_requests_encode_to_the_sdk_bytes() {
 #[test]
 fn registry_golden_lookup_requests_decode_to_the_fields() {
     let vectors = load_vectors();
-    let by_id = vectors.iter().find(|v| v["name"] == "lookup_request_by_id").unwrap();
-    let decoded =
-        LookupRequest::decode(hex::decode(by_id["hex"].as_str().unwrap()).unwrap().as_slice())
-            .unwrap();
+    let by_id = vectors
+        .iter()
+        .find(|v| v["name"] == "lookup_request_by_id")
+        .unwrap();
+    let decoded = LookupRequest::decode(
+        hex::decode(by_id["hex"].as_str().unwrap())
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
     assert_eq!(decoded.object_id, "a");
     assert_eq!(decoded.object_type, ObjectType::ObjectTypeService as i32);
     assert_eq!(decoded.alias, "z");
 
-    let alias_only = vectors.iter().find(|v| v["name"] == "lookup_request_alias_only").unwrap();
+    let alias_only = vectors
+        .iter()
+        .find(|v| v["name"] == "lookup_request_alias_only")
+        .unwrap();
     let decoded = LookupRequest::decode(
-        hex::decode(alias_only["hex"].as_str().unwrap()).unwrap().as_slice(),
+        hex::decode(alias_only["hex"].as_str().unwrap())
+            .unwrap()
+            .as_slice(),
     )
     .unwrap();
     assert!(decoded.object_id.is_empty());
-    assert_eq!(decoded.object_type, ObjectType::ObjectTypeUnspecified as i32);
+    assert_eq!(
+        decoded.object_type,
+        ObjectType::ObjectTypeUnspecified as i32
+    );
     assert_eq!(decoded.alias, "z");
 }
 
@@ -253,7 +277,11 @@ fn registry_golden_responses_decode_to_the_fields() {
         match vector["message"].as_str().unwrap() {
             "LookupResponse" => {
                 let decoded = LookupResponse::decode(wire.as_slice()).unwrap();
-                assert_eq!(decoded.found, fields["found"].as_bool().unwrap_or_default(), "{name}");
+                assert_eq!(
+                    decoded.found,
+                    fields["found"].as_bool().unwrap_or_default(),
+                    "{name}"
+                );
                 assert_eq!(
                     decoded.registration.map(truncated_to_millis),
                     fields.get("registration").map(registration),
@@ -266,15 +294,22 @@ fn registry_golden_responses_decode_to_the_fields() {
             }
             "DiscoverResponse" => {
                 let decoded = DiscoverResponse::decode(wire.as_slice()).unwrap();
-                let shown: Vec<_> =
-                    decoded.registrations.into_iter().map(truncated_to_millis).collect();
+                let shown: Vec<_> = decoded
+                    .registrations
+                    .into_iter()
+                    .map(truncated_to_millis)
+                    .collect();
                 assert_eq!(shown, registrations(fields), "{name}: registrations");
                 assert_eq!(
                     decoded.total_count,
                     fields["total_count"].as_i64().unwrap_or_default(),
                     "{name}: total_count"
                 );
-                assert_eq!(decoded.next_page_token, text(fields, "next_page_token"), "{name}");
+                assert_eq!(
+                    decoded.next_page_token,
+                    text(fields, "next_page_token"),
+                    "{name}"
+                );
                 assert_eq!(
                     decoded.has_more,
                     fields["has_more"].as_bool().unwrap_or_default(),

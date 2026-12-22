@@ -3,7 +3,6 @@
 
 //! Short-lived cache of API token revocation status.
 //!
-//! ## Purpose
 //! Every authenticated request that carries an API token (a `jti` claim) asks the repository
 //! whether the token is revoked. [`RevocationCachingTokenRepository`] wraps the real repository
 //! and answers repeated questions about the same token from memory for a few seconds, so the
@@ -207,7 +206,11 @@ mod tests {
 
     fn cache(
         capacity: usize,
-    ) -> (Arc<FakeRepository>, Arc<ManualClock>, RevocationCachingTokenRepository) {
+    ) -> (
+        Arc<FakeRepository>,
+        Arc<ManualClock>,
+        RevocationCachingTokenRepository,
+    ) {
         let inner = Arc::new(FakeRepository::default());
         let clock = Arc::new(ManualClock::new());
         let cache = RevocationCachingTokenRepository::new(
@@ -240,7 +243,10 @@ mod tests {
         let (inner, clock, cache) = cache(10);
         assert!(!cache.is_revoked("t1").await.unwrap());
         inner.revoked.store(true, Ordering::SeqCst);
-        assert!(!cache.is_revoked("t1").await.unwrap(), "stale within the TTL");
+        assert!(
+            !cache.is_revoked("t1").await.unwrap(),
+            "stale within the TTL"
+        );
         clock.advance(Duration::from_secs(5));
         assert!(cache.is_revoked("t1").await.unwrap());
     }
@@ -269,7 +275,10 @@ mod tests {
         let ctx = RequestContext::new_without_auth("tenant".into(), "ns".into());
         cache.revoke(&ctx, "t1").await.unwrap();
         inner.release.notify_one();
-        assert!(!reader.await.unwrap().unwrap(), "the stale read returns what it read");
+        assert!(
+            !reader.await.unwrap().unwrap(),
+            "the stale read returns what it read"
+        );
 
         assert_eq!(
             cache.lookup("t1", clock.now_ms()),
@@ -290,7 +299,10 @@ mod tests {
         }
         inner.failing.store(false, Ordering::SeqCst);
         inner.revoked.store(true, Ordering::SeqCst);
-        assert!(cache.is_revoked("t1").await.unwrap(), "no stale 'not revoked' from the outage");
+        assert!(
+            cache.is_revoked("t1").await.unwrap(),
+            "no stale 'not revoked' from the outage"
+        );
     }
 
     #[tokio::test]

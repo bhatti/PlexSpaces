@@ -89,7 +89,9 @@ impl VirtualActorManager {
         );
         forgettable.sort();
         forgettable.dedup();
-        self.actor_registry.forget_virtual_entries(tenant_id, &forgettable).await;
+        self.actor_registry
+            .forget_virtual_entries(tenant_id, &forgettable)
+            .await;
         VirtualActorNamespaceCleanup {
             actor_ids,
             actor_types: type_keys.into_iter().map(|key| key.actor_type).collect(),

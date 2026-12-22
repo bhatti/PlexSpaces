@@ -16,30 +16,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Configuration Manager (Viper-style)
+//! `PLEXSPACES_*` environment names and the one place they are applied to a `ReleaseSpec`.
 //!
-//! ## Purpose
-//! Centralized configuration management with environment variable overrides.
-//! Follows Go's Viper pattern: file config + env var precedence.
+//! Design decision: [`initialize`] is the only reader of these variables for configuration, so
+//! precedence is decided once. Runtime settings: a non-empty env value replaces the file value.
+//! Security inputs (JWT key, mTLS paths): the file wins and the environment only fills blanks
+//! (see [`config_then_env`]). Other modules read the processed `ReleaseSpec`, never the
+//! environment.
 //!
-//! ## Design Principles
-//! 1. **Single source of truth**: ALL env var handling for config is done HERE
-//! 2. **Env var precedence**: Environment variables always override file config
-//! 3. **Type-safe helpers**: Strongly typed accessors for common config values
-//! 4. **Security-first**: Secrets must come from env vars, not config files
-//!
-//! ## IMPORTANT
-//! No other module should read PLEXSPACES_* env vars for configuration.
-//! All env var handling is centralized in `initialize()` to ensure consistent
-//! precedence and behavior. Other modules should only read from the
-//! ReleaseSpec that has been processed by `initialize()`.
-//!
-//! ## Usage
 //! ```rust,ignore
-//! use plexspaces_common::config_manager::{get_env, initialize, ENV_NODE_ID};
-//!
-//! let node_id = get_env(ENV_NODE_ID);
-//! initialize(&mut release_spec); // applies env overrides and defaults
+//! use plexspaces_common::config_manager::initialize;
+//! initialize(&mut release_spec); // env overrides, then defaults
 //! ```
 
 use std::env;
@@ -95,7 +82,8 @@ pub const ENV_DISABLE_AUTH: &str = "PLEXSPACES_DISABLE_AUTH";
 
 /// Allow disabled authentication on a non-loopback bind (isolated development networks and
 /// containers only) - "1", "true", or "yes"
-pub const ENV_ALLOW_UNAUTHENTICATED_PUBLIC_BIND: &str = "PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND";
+pub const ENV_ALLOW_UNAUTHENTICATED_PUBLIC_BIND: &str =
+    "PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND";
 
 /// mTLS CA certificate path
 pub const ENV_MTLS_CA_CERT: &str = "PLEXSPACES_MTLS_CA_CERT";
@@ -249,39 +237,12 @@ pub const ENV_EMBEDDED_OBJECT_STORE_BIN: &str = "EMBEDDED_OBJECT_STORE_BIN";
 // Helper Functions
 // ============================================================================
 
-/// Get environment variable value, returning None if not set or empty
-///
-/// ## Arguments
-/// * `key` - Environment variable name
-///
-/// ## Returns
-/// `Some(value)` if set and non-empty, `None` otherwise
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_common::config_manager::{get_env, ENV_NODE_ID};
-/// if let Some(node_id) = get_env(ENV_NODE_ID) {
-///     println!("Node ID: {}", node_id);
-/// }
-/// ```
+/// Value of `key`, or `None` when unset or empty (an empty variable counts as unset).
 pub fn get_env(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
 
-/// Get environment variable value with default
-///
-/// ## Arguments
-/// * `key` - Environment variable name
-/// * `default` - Default value if not set or empty
-///
-/// ## Returns
-/// Environment variable value if set and non-empty, default otherwise
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_common::config_manager::{get_env_or, ENV_LISTEN_ADDR};
-/// let addr = get_env_or(ENV_LISTEN_ADDR, "0.0.0.0:8000");
-/// ```
+/// Value of `key`, or `default` when unset or empty.
 pub(crate) fn get_env_or(key: &str, default: &str) -> String {
     get_env(key).unwrap_or_else(|| default.to_string())
 }
@@ -314,27 +275,14 @@ fn first_non_blank(config_value: &str, env_value: Option<&str>) -> String {
         .to_string()
 }
 
-/// Get environment variable as bool (accepts "1", "true", "yes")
-///
-/// ## Arguments
-/// * `key` - Environment variable name
-///
-/// ## Returns
-/// `true` if set to "1", "true", or "yes" (case-insensitive), `false` otherwise
+/// `true` for "1", "true" or "yes" (case-insensitive); anything else, including unset, is `false`.
 pub(crate) fn get_env_bool(key: &str) -> bool {
     get_env(key)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
         .unwrap_or(false)
 }
 
-/// Get environment variable as u64
-///
-/// ## Arguments
-/// * `key` - Environment variable name
-/// * `default` - Default value if not set or not parseable
-///
-/// ## Returns
-/// Parsed u64 value, or default if not set/parseable
+/// `key` parsed as `u64`, or `default` when unset or not a number.
 pub(crate) fn get_env_u64(key: &str, default: u64) -> u64 {
     get_env(key)
         .and_then(|v| v.parse::<u64>().ok())
@@ -426,10 +374,12 @@ impl EnvConfig {
             mtls_server_cert: get_env(ENV_MTLS_SERVER_CERT),
             mtls_server_key: get_env(ENV_MTLS_SERVER_KEY),
             static_dirs: parse_static_dirs_env(get_env(ENV_STATIC_DIRS).as_deref()),
-            heartbeat_interval_ms: get_env_u64(ENV_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_INTERVAL_MS),
+            heartbeat_interval_ms: get_env_u64(
+                ENV_HEARTBEAT_INTERVAL_MS,
+                DEFAULT_HEARTBEAT_INTERVAL_MS,
+            ),
         }
     }
-
 }
 
 impl Default for EnvConfig {
@@ -475,26 +425,13 @@ pub fn mask_db_url(url: &str) -> String {
     url.to_string()
 }
 
-/// Initialize and validate ReleaseSpec configuration
+/// Applies environment overrides, then fills defaults (base dir, wasm apps dir, shared db,
+/// lock and channel providers), then logs the resolved config.
 ///
-/// ## Purpose
-/// This is the ONLY place where PLEXSPACES_* environment variables are read
-/// for configuration. All other modules should read from the ReleaseSpec
-/// that has been processed by this function.
+/// Precedence for runtime settings: non-empty env value, file value, default. The mTLS paths
+/// follow the security-input rule, like the JWT key: the file wins and the environment only fills blanks.
 ///
-/// ## Priority (highest to lowest)
-/// 1. Environment variables (always override)
-/// 2. Config file values
-/// 3. Defaults
-///
-/// ## What it does
-/// 1. Apply environment variable overrides (env vars take precedence)
-/// 2. Set defaults for base_dir, wasm_apps_directory
-/// 3. Set defaults for db (shared database config)
-/// 4. Set defaults for channel_provider and mailbox_provider
-/// 5. Log the resolved configuration
-///
-/// ## Environment Variable Overrides
+/// Overrides:
 /// - `PLEXSPACES_NODE_ID` → `spec.node.id`
 /// - `PLEXSPACES_LISTEN_ADDR` → `spec.node.listen_addr`
 /// - `PLEXSPACES_CLUSTER_NAME` → `spec.node.cluster_name` (if non-empty)
@@ -507,9 +444,6 @@ pub fn mask_db_url(url: &str) -> String {
 /// - `PLEXSPACES_MTLS_*` → mTLS certificate paths, only where the release config leaves them
 ///   blank (config first, like the JWT key)
 /// - `PLEXSPACES_STATIC_DIRS` → `spec.runtime.static_dirs` (format: `<mount>:<path>[:<mount2>:<path2>...]`)
-///
-/// ## Arguments
-/// * `spec` - ReleaseSpec to initialize in-place
 pub fn initialize(spec: &mut plexspaces_proto::node::v1::ReleaseSpec) {
     initialize_with(spec, EnvConfig::from_env());
 }
@@ -669,28 +603,31 @@ fn apply_runtime_overrides(
 /// "shared Postgres, one node" layout.
 ///
 /// Empty when the shared database is itself a SQLite file (everything is node-local anyway).
-fn node_local_store_families(runtime: &plexspaces_proto::node::v1::RuntimeConfig) -> Vec<&'static str> {
+fn node_local_store_families(
+    runtime: &plexspaces_proto::node::v1::RuntimeConfig,
+) -> Vec<&'static str> {
     use plexspaces_proto::storage::v1::storage_provider_config::Config;
 
-    let shared_is_server_db = runtime
-        .db
-        .as_ref()
-        .is_some_and(|db| !db.connection_string.is_empty() && !db.connection_string.starts_with("sqlite"));
+    let shared_is_server_db = runtime.db.as_ref().is_some_and(|db| {
+        !db.connection_string.is_empty() && !db.connection_string.starts_with("sqlite")
+    });
     if !shared_is_server_db {
         return Vec::new();
     }
     let is_file = |location: &str| !location.is_empty() && !location.contains(":memory:");
     // The shipped config/release.yaml writes SQLite locations under the `postgres:` key (the
     // connection-string form, whose scheme picks the engine), so both shapes count.
-    let sqlite_file = |provider: &Option<plexspaces_proto::storage::v1::StorageProviderConfig>| {
-        match provider.as_ref().and_then(|p| p.config.as_ref()) {
+    let sqlite_file =
+        |provider: &Option<plexspaces_proto::storage::v1::StorageProviderConfig>| match provider
+            .as_ref()
+            .and_then(|p| p.config.as_ref())
+        {
             Some(Config::Sqlite(sqlite)) => is_file(&sqlite.database_path),
             Some(Config::Postgres(db)) => {
                 db.connection_string.starts_with("sqlite") && is_file(&db.connection_string)
             }
             _ => false,
-        }
-    };
+        };
     [
         ("locks", &runtime.locks_provider),
         ("keyvalue", &runtime.keyvalue_provider),
@@ -737,8 +674,7 @@ fn apply_provider_defaults(
 ) {
     use plexspaces_proto::channel::v1::ChannelProvider;
     use plexspaces_proto::storage::v1::{
-        storage_provider_config::Config, RedisBackendConfig, StorageProvider,
-        StorageProviderConfig,
+        storage_provider_config::Config, RedisBackendConfig, StorageProvider, StorageProviderConfig,
     };
 
     if runtime.locks_provider.is_none() {
@@ -926,11 +862,17 @@ mod tests {
 
         let mut n = node(7_000);
         apply_node_overrides(&mut n, &env_config(DEFAULT_HEARTBEAT_INTERVAL_MS));
-        assert_eq!(n.heartbeat_interval_ms, 7_000, "file value kept when env is default");
+        assert_eq!(
+            n.heartbeat_interval_ms, 7_000,
+            "file value kept when env is default"
+        );
 
         let mut n = node(0);
         apply_node_overrides(&mut n, &env_config(DEFAULT_HEARTBEAT_INTERVAL_MS));
-        assert_eq!(n.heartbeat_interval_ms, DEFAULT_HEARTBEAT_INTERVAL_MS, "zero gets default");
+        assert_eq!(
+            n.heartbeat_interval_ms, DEFAULT_HEARTBEAT_INTERVAL_MS,
+            "zero gets default"
+        );
     }
 
     #[test]
@@ -945,7 +887,11 @@ mod tests {
         };
         apply_node_overrides(&mut n, &config);
         assert_eq!(
-            (n.id.as_str(), n.listen_addr.as_str(), n.grpc_address.as_str()),
+            (
+                n.id.as_str(),
+                n.listen_addr.as_str(),
+                n.grpc_address.as_str()
+            ),
             ("env-node", "0.0.0.0:9", "grpc:9")
         );
         assert_eq!(n.cluster_name, DEFAULT_CLUSTER_NAME);
@@ -961,8 +907,14 @@ mod tests {
     #[test]
     fn mailbox_provider_name_reports_other_for_unlisted_providers() {
         use plexspaces_proto::channel::v1::ChannelProvider;
-        assert_eq!(mailbox_provider_name(ChannelProvider::ChannelProviderKafka as i32), "OTHER");
-        assert_eq!(mailbox_provider_name(ChannelProvider::ChannelProviderRedis as i32), "REDIS");
+        assert_eq!(
+            mailbox_provider_name(ChannelProvider::ChannelProviderKafka as i32),
+            "OTHER"
+        );
+        assert_eq!(
+            mailbox_provider_name(ChannelProvider::ChannelProviderRedis as i32),
+            "REDIS"
+        );
         assert_eq!(mailbox_provider_name(9_999), "UNKNOWN");
     }
 
@@ -1097,8 +1049,7 @@ mod tests {
     #[test]
     fn a_sqlite_connection_string_under_the_postgres_key_counts_as_a_file() {
         use plexspaces_proto::storage::v1::{
-            storage_provider_config::Config, SharedDbConfig, StorageProvider,
-            StorageProviderConfig,
+            storage_provider_config::Config, SharedDbConfig, StorageProvider, StorageProviderConfig,
         };
         let by_url = |url: &str| StorageProviderConfig {
             provider: StorageProvider::StorageProviderSqlite as i32,

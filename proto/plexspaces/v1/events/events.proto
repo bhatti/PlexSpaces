@@ -17,13 +17,11 @@
 
 // PlexSpaces Typed Event Bodies
 //
-// ## Purpose
 // Typed payloads published on the node-local event bus (decision D11): the bus sends the
 // existing `plexspaces.common.v1.Message` with `message_type` = topic and the encoded event
 // here in `payload`. There is deliberately no envelope message, because `Message` already
 // carries id, type, payload, timestamp, headers and correlation id.
 //
-// ## Architecture Context
 // Publishers: WebSocket registry and SWIM probe (reachability), outbox enqueue (pending).
 // Subscriber: the node outbox relay, which expedites retries when a node becomes reachable.
 // Adding an event later means adding one message here and one `BusEvent` impl in Rust.
@@ -50,22 +48,34 @@ enum NodeReachableSource {
 
 // A node became reachable; pending messages for it should retry now instead of at backoff.
 message NodeReachableEvent {
-  string node_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string node_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
   NodeReachableSource source = 2;
   google.protobuf.Timestamp observed_at = 3;
 }
 
 // A node became unreachable. Informational: the relay only expedites on reachability.
 message NodeUnreachableEvent {
-  string node_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string node_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
   google.protobuf.Timestamp observed_at = 2;
 }
 
 // Published after a message is durably enqueued. Carries only addressing: the relay re-reads
 // the channel, so a stale or duplicated event costs one empty claim at most.
 message OutboxPendingEvent {
-  string destination_node_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
-  string tenant_id = 2 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string destination_node_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
+  string tenant_id = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
   string namespace = 3 [(buf.validate.field).string.max_len = 255];
 }
 
@@ -73,7 +83,10 @@ message OutboxPendingEvent {
 // `actor-events` in the actor's own tenant and namespace (never on a `sys/` topic).
 message ActorEvent {
   // Application-defined type, e.g. "method.order_completed".
-  string event_type = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string event_type = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
   // JSON-encoded event data.
   bytes data = 2 [(buf.validate.field).bytes.max_len = 65536];
   // Canonical id of the emitting actor.

@@ -38,8 +38,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Fixed texts of the create failures whose cause is internal; the cause is logged at debug level
 /// because a store or transport error would name addresses and services to the caller.
-pub(in crate::actor_service) const NODE_LIST_FAILED: &str = "Failed to list the nodes of the cluster";
-pub(in crate::actor_service) const SERVICE_UNAVAILABLE: &str = "A service needed to create the ShardGroup is not available";
+pub(in crate::actor_service) const NODE_LIST_FAILED: &str =
+    "Failed to list the nodes of the cluster";
+pub(in crate::actor_service) const SERVICE_UNAVAILABLE: &str =
+    "A service needed to create the ShardGroup is not available";
 const SHARD_ID_FAILED: &str = "Failed to build the id of a shard";
 const SHARD_SPAWN_FAILED: &str = "Failed to spawn a shard on this node";
 
@@ -60,7 +62,9 @@ async fn bounded_stop(
     stop: impl std::future::Future<Output = Result<(), String>>,
     limit: std::time::Duration,
 ) -> Result<(), String> {
-    tokio::time::timeout(limit, stop).await.unwrap_or_else(|_| Err(STOP_TIMED_OUT.to_string()))
+    tokio::time::timeout(limit, stop)
+        .await
+        .unwrap_or_else(|_| Err(STOP_TIMED_OUT.to_string()))
 }
 
 /// Whether a stop failed because the actor is not registered: it is already stopped.
@@ -108,7 +112,8 @@ fn registry_nodes_bound_message() -> String {
 
 /// The refusal text of an explicit placement naming a node outside the cluster. It names no node,
 /// so it does not say which ids exist.
-pub(in crate::actor_service) const PLACEMENT_NODE_NOT_IN_CLUSTER: &str = "config.placement.node_ids must name nodes of this cluster";
+pub(in crate::actor_service) const PLACEMENT_NODE_NOT_IN_CLUSTER: &str =
+    "config.placement.node_ids must name nodes of this cluster";
 
 /// The refusal text of a placement that resolved to no node.
 pub(in crate::actor_service) const NO_TARGET_NODES: &str =
@@ -151,7 +156,10 @@ struct LocalStopEntry {
 
 impl Drop for LocalStopEntry {
     fn drop(&mut self) {
-        self.stops.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.key);
+        self.stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -165,7 +173,12 @@ struct ShardSpawnPlan {
 
 impl ShardSpawnPlan {
     /// The spawn spec of the shard named `name`, with the shard's actor config.
-    fn spec_for(&self, ctx: &RequestContext, name: String, shard_config: ActorConfig) -> ActorSpawnSpec {
+    fn spec_for(
+        &self,
+        ctx: &RequestContext,
+        name: String,
+        shard_config: ActorConfig,
+    ) -> ActorSpawnSpec {
         ActorSpawnSpec {
             identity: Some(ActorIdentity {
                 name,
@@ -220,10 +233,12 @@ impl ActorServiceImpl {
             Some(placement)
                 if strategy == NodePlacementStrategy::NodePlacementStrategyFromRegistry =>
             {
-                self.registry_node_ids(ctx, placement, local_node_id).await?
+                self.registry_node_ids(ctx, placement, local_node_id)
+                    .await?
             }
             Some(placement) if strategy == NodePlacementStrategy::NodePlacementStrategyNodeIds => {
-                self.explicit_node_ids(ctx, placement, local_node_id).await?
+                self.explicit_node_ids(ctx, placement, local_node_id)
+                    .await?
             }
             _ => vec![local_node_id.to_string()],
         };
@@ -246,9 +261,16 @@ impl ActorServiceImpl {
         if placement.node_ids.iter().all(|id| id == local_node_id) {
             return Ok(placement.node_ids.clone());
         }
-        let known: std::collections::HashSet<String> =
-            self.registry_node_ids(ctx, placement, local_node_id).await?.into_iter().collect();
-        if placement.node_ids.iter().any(|id| id != local_node_id && !known.contains(id)) {
+        let known: std::collections::HashSet<String> = self
+            .registry_node_ids(ctx, placement, local_node_id)
+            .await?
+            .into_iter()
+            .collect();
+        if placement
+            .node_ids
+            .iter()
+            .any(|id| id != local_node_id && !known.contains(id))
+        {
             return Err(invalid_argument(PLACEMENT_NODE_NOT_IN_CLUSTER));
         }
         Ok(placement.node_ids.clone())
@@ -265,7 +287,10 @@ impl ActorServiceImpl {
 
     /// The ids of the nodes the registry lists for this node's cluster, or `None` when it cannot
     /// be read (a stop then dials every node: an unreadable registry says nothing about a node).
-    async fn listed_node_ids(&self, ctx: &RequestContext) -> Option<std::collections::HashSet<String>> {
+    async fn listed_node_ids(
+        &self,
+        ctx: &RequestContext,
+    ) -> Option<std::collections::HashSet<String>> {
         let node_registry = self.service_locator.get_node_registry().await?;
         let local_cluster = self.local_cluster_name().await;
         let cluster = (!local_cluster.is_empty()).then_some(local_cluster.as_str());
@@ -298,7 +323,9 @@ impl ActorServiceImpl {
         let local_cluster = self.local_cluster_name().await;
         // A guest chooses the placement, so it may place shards only in this node's own cluster.
         if !placement.cluster.is_empty() && placement.cluster != local_cluster {
-            return Err(invalid_argument("placement.cluster must be the cluster of this node"));
+            return Err(invalid_argument(
+                "placement.cluster must be the cluster of this node",
+            ));
         }
         let cluster = (!local_cluster.is_empty()).then_some(local_cluster.as_str());
         let registrations = plexspaces_actor::list_all_nodes(node_registry.as_ref(), ctx, cluster)
@@ -337,7 +364,8 @@ impl ActorServiceImpl {
         let shard_actor_ids = self.spawn_shards(ctx, &req, config).await?;
         let group = Self::new_shard_group(&req, config, shard_actor_ids);
 
-        self.register_shard_group(ctx, &config.group_id, &group).await;
+        self.register_shard_group(ctx, &config.group_id, &group)
+            .await;
 
         record_node_shard_groups_created(ctx, self.local_node_id.as_str());
 
@@ -359,7 +387,10 @@ impl ActorServiceImpl {
     fn validate_create_request(
         req: &CreateShardGroupRequest,
     ) -> Result<&plexspaces_proto::actor::v1::DataParallelConfig, BoxError> {
-        let config = req.config.as_ref().ok_or_else(|| invalid_argument("config is required"))?;
+        let config = req
+            .config
+            .as_ref()
+            .ok_or_else(|| invalid_argument("config is required"))?;
         if config.shard_count == 0 {
             return Err(invalid_argument("config.shard_count must be >= 1"));
         }
@@ -368,7 +399,10 @@ impl ActorServiceImpl {
                 "config.shard_count must be <= {MAX_SHARD_COUNT}"
             )));
         }
-        let node_ids = config.placement.as_ref().map_or(0, |placement| placement.node_ids.len());
+        let node_ids = config
+            .placement
+            .as_ref()
+            .map_or(0, |placement| placement.node_ids.len());
         if node_ids > MAX_PLACEMENT_NODE_IDS {
             return Err(invalid_argument(placement_nodes_bound_message()));
         }
@@ -400,7 +434,10 @@ impl ActorServiceImpl {
             let message = format!("ShardGroup {group_id} is already being created");
             return Err(tonic::Status::aborted(message).into());
         }
-        let reservation = GroupReservation { being_created: self.groups_being_created.clone(), key };
+        let reservation = GroupReservation {
+            being_created: self.groups_being_created.clone(),
+            key,
+        };
         if let Some(existing) = self.shard_groups.read().await.get(&reservation.key) {
             return Err(if is_stopping(existing) {
                 shard_group_stopping().into()
@@ -422,11 +459,10 @@ impl ActorServiceImpl {
     ) -> Result<Vec<String>, BoxError> {
         let group_id = config.group_id.as_str();
         let shard_count = config.shard_count;
-        let registry = self
-            .service_locator
-            .actor_registry()
-            .await
-            .ok_or_else(|| internal_failure(SERVICE_UNAVAILABLE, "ActorRegistry not available"))?;
+        let registry =
+            self.service_locator.actor_registry().await.ok_or_else(|| {
+                internal_failure(SERVICE_UNAVAILABLE, "ActorRegistry not available")
+            })?;
         let local_node_id = registry.local_node_id();
 
         let target_nodes = self
@@ -468,14 +504,21 @@ impl ActorServiceImpl {
                 )
                 .await
             } else {
-                self.spawn_remote_shard(ctx, &plan, &actor_id_base, target_node, shard_config).await
+                self.spawn_remote_shard(ctx, &plan, &actor_id_base, target_node, shard_config)
+                    .await
             };
             match spawned {
                 Ok(shard_actor_id) => shard_actor_ids.push(shard_actor_id),
                 Err(error) => {
-                    let running = self.stop_spawned_shards(ctx, &actor_factory, &shard_actor_ids).await;
+                    let running = self
+                        .stop_spawned_shards(ctx, &actor_factory, &shard_actor_ids)
+                        .await;
                     if !running.is_empty() {
-                        tracing::warn!(group_id, shards_running = running.len(), "A failed create left shards running");
+                        tracing::warn!(
+                            group_id,
+                            shards_running = running.len(),
+                            "A failed create left shards running"
+                        );
                     }
                     return Err(error);
                 }
@@ -570,15 +613,26 @@ impl ActorServiceImpl {
                 failed[index] = true;
                 continue;
             };
-            match by_node.iter_mut().find(|shards| shards[0].1.node_id() == shard_id.node_id()) {
+            match by_node
+                .iter_mut()
+                .find(|shards| shards[0].1.node_id() == shard_id.node_id())
+            {
                 Some(shards) => shards.push((index, shard_id)),
                 None => by_node.push(vec![(index, shard_id)]),
             }
         }
-        let any_remote = by_node.iter().any(|shards| shards[0].1.node_id() != self.local_node_id.as_str());
-        let listed = if any_remote { self.listed_node_ids(ctx).await } else { None };
+        let any_remote = by_node
+            .iter()
+            .any(|shards| shards[0].1.node_id() != self.local_node_id.as_str());
+        let listed = if any_remote {
+            self.listed_node_ids(ctx).await
+        } else {
+            None
+        };
         let results = futures::future::join_all(
-            by_node.into_iter().map(|shards| self.stop_node_shards(ctx, actor_factory, listed.as_ref(), shards)),
+            by_node
+                .into_iter()
+                .map(|shards| self.stop_node_shards(ctx, actor_factory, listed.as_ref(), shards)),
         )
         .await;
         for index in results.into_iter().flatten() {
@@ -604,14 +658,22 @@ impl ActorServiceImpl {
         let node_id = shards[0].1.node_id();
         let local = node_id == self.local_node_id.as_str();
         if !local && listed.is_some_and(|nodes| !nodes.contains(node_id)) {
-            tracing::debug!(node_id, shards = shards.len(), "Shards of a node the registry does not list count as stopped");
+            tracing::debug!(
+                node_id,
+                shards = shards.len(),
+                "Shards of a node the registry does not list count as stopped"
+            );
             return Vec::new();
         }
         let mut not_stopped = Vec::new();
         let mut untried = shards.into_iter();
         for (index, shard_id) in untried.by_ref() {
             let stopped = if local {
-                bounded_stop(self.local_stop(ctx, actor_factory, &shard_id), SHARD_STOP_TIMEOUT).await
+                bounded_stop(
+                    self.local_stop(ctx, actor_factory, &shard_id),
+                    SHARD_STOP_TIMEOUT,
+                )
+                .await
             } else {
                 bounded_stop(self.stop_remote_shard(ctx, &shard_id), SHARD_STOP_TIMEOUT).await
             };
@@ -636,13 +698,19 @@ impl ActorServiceImpl {
     ) -> SharedStop {
         use futures::FutureExt as _;
         let key = (ctx.tenant_id().to_string(), shard_id.to_string());
-        let mut stops = self.local_stops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stops = self
+            .local_stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(running) = stops.get(&key) {
             return running.clone();
         }
         let task = tokio::spawn({
             let (factory, ctx, shard_id) = (actor_factory.clone(), ctx.clone(), shard_id.clone());
-            let entry = LocalStopEntry { stops: self.local_stops.clone(), key: key.clone() };
+            let entry = LocalStopEntry {
+                stops: self.local_stops.clone(),
+                key: key.clone(),
+            };
             async move {
                 let _entry = entry;
                 match factory.stop_actor(&ctx, &shard_id).await {
@@ -651,14 +719,20 @@ impl ActorServiceImpl {
                 }
             }
         });
-        let stop = async move { task.await.unwrap_or_else(|error| Err(error.to_string())) }.boxed().shared();
+        let stop = async move { task.await.unwrap_or_else(|error| Err(error.to_string())) }
+            .boxed()
+            .shared();
         stops.insert(key, stop.clone());
         stop
     }
 
     /// Stops the shard `shard_id` on the node that runs it; a node that does not know the shard
     /// has already stopped it.
-    async fn stop_remote_shard(&self, ctx: &RequestContext, shard_id: &plexspaces_actor::ActorId) -> Result<(), String> {
+    async fn stop_remote_shard(
+        &self,
+        ctx: &RequestContext,
+        shard_id: &plexspaces_actor::ActorId,
+    ) -> Result<(), String> {
         let clients = self
             .service_locator
             .get_clients_manager()
@@ -668,7 +742,8 @@ impl ActorServiceImpl {
             .actor_service_client(shard_id.node_id())
             .await
             .map_err(|e| e.to_string())?;
-        let mut client = plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
+        let mut client =
+            plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
         let mut request = tonic::Request::new(DeleteActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: shard_id.to_string(),
@@ -729,7 +804,8 @@ impl ActorServiceImpl {
                 target_node,
             )
             .map_err(|e| internal_failure(SHARD_ID_FAILED, e))?;
-        let remote_spawn_spec = plan.spec_for(ctx, remote_actor_id.name().to_string(), shard_config);
+        let remote_spawn_spec =
+            plan.spec_for(ctx, remote_actor_id.name().to_string(), shard_config);
         let hop_failed = |detail: String| -> BoxError {
             Box::new(ActorRegistry::remote_hop_error(&remote_actor_id, detail))
         };
@@ -742,7 +818,8 @@ impl ActorServiceImpl {
             .actor_service_client(target_node)
             .await
             .map_err(|e| hop_failed(format!("Failed to get client for node {target_node}: {e}")))?;
-        let mut client = plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
+        let mut client =
+            plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
         let spawn_req = SpawnActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             spec: Some(remote_spawn_spec),
@@ -757,7 +834,9 @@ impl ActorServiceImpl {
             .map_err(|e| hop_failed(format!("Remote spawn to {target_node} failed: {e}")))?;
         let actor_ref = spawn_response.into_inner().actor_ref;
         if actor_ref.is_empty() {
-            return Err(hop_failed(format!("Remote spawn to {target_node} returned empty actor_ref")));
+            return Err(hop_failed(format!(
+                "Remote spawn to {target_node} returned empty actor_ref"
+            )));
         }
         Ok(actor_ref)
     }
@@ -819,14 +898,26 @@ mod tests {
 
     #[test]
     fn a_request_needs_a_config_a_bounded_shard_count_a_group_id_and_an_actor_type() {
-        assert_eq!(refusal(&CreateShardGroupRequest::default()), invalid("config is required"));
-        assert_eq!(refusal(&request("g", 0, "worker")), invalid("config.shard_count must be >= 1"));
+        assert_eq!(
+            refusal(&CreateShardGroupRequest::default()),
+            invalid("config is required")
+        );
+        assert_eq!(
+            refusal(&request("g", 0, "worker")),
+            invalid("config.shard_count must be >= 1")
+        );
         assert_eq!(
             refusal(&request("g", MAX_SHARD_COUNT + 1, "worker")),
             invalid(format!("config.shard_count must be <= {MAX_SHARD_COUNT}"))
         );
-        assert_eq!(refusal(&request("", 1, "worker")), invalid("config.group_id is required"));
-        assert_eq!(refusal(&request("g", 1, "")), invalid("actor_type is required"));
+        assert_eq!(
+            refusal(&request("", 1, "worker")),
+            invalid("config.group_id is required")
+        );
+        assert_eq!(
+            refusal(&request("g", 1, "")),
+            invalid("actor_type is required")
+        );
     }
 
     #[test]
@@ -854,7 +945,10 @@ mod tests {
         for shard_count in [1, MAX_SHARD_COUNT] {
             let req = request("g", shard_count, "worker");
             let config = ActorServiceImpl::validate_create_request(&req).unwrap();
-            assert_eq!((config.group_id.as_str(), config.shard_count), ("g", shard_count));
+            assert_eq!(
+                (config.group_id.as_str(), config.shard_count),
+                ("g", shard_count)
+            );
         }
     }
 
@@ -891,9 +985,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_remote_stop_that_never_answers_fails_at_the_bound_and_a_prompt_one_passes() {
-        let hung = bounded_stop(std::future::pending::<Result<(), String>>(), SHARD_STOP_TIMEOUT).await;
+        let hung = bounded_stop(
+            std::future::pending::<Result<(), String>>(),
+            SHARD_STOP_TIMEOUT,
+        )
+        .await;
         assert_eq!(hung, Err("timed out".to_string()));
-        assert_eq!(bounded_stop(async { Ok(()) }, SHARD_STOP_TIMEOUT).await, Ok(()));
+        assert_eq!(
+            bounded_stop(async { Ok(()) }, SHARD_STOP_TIMEOUT).await,
+            Ok(())
+        );
         assert_eq!(
             bounded_stop(async { Err("refused".to_string()) }, SHARD_STOP_TIMEOUT).await,
             Err("refused".to_string())

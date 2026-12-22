@@ -18,13 +18,9 @@
 
 //! UDP backend for multicast pub/sub channels
 //!
-//! ## Purpose
-//! Provides lightweight, high-performance distributed channel implementation
-//! using UDP multicast for pub/sub messaging within a cluster.
+//! Lightweight distributed channel implementation using UDP multicast for pub/sub messaging within a cluster.
 //!
-//! ## Architecture Context
 //! UDP backend enables:
-//! - **Very Low Latency**: < 100μs latency for local network
 //! - **Pub/Sub**: Broadcast messages to all subscribers via multicast
 //! - **Cluster-Based**: Nodes sharing a multicast address and port can communicate
 //! - **Best-Effort**: No persistence, messages may be lost
@@ -37,18 +33,15 @@
 //!   every datagram carries [`ChannelScope::key`] of its channel in `Message.channel`.
 //!   Receivers drop datagrams for any other scope or channel and restore the plain channel
 //!   name on the messages they deliver.
-//!
-//! ## Performance
-//! - Latency: < 100μs for send/receive (local network)
-//! - Throughput: > 1M messages/second (limited by network)
-//! - Persistence: None (messages lost on restart)
 
 use crate::observability::{ChannelOperation, ChannelTelemetry};
 use crate::scope::ChannelScope;
 use crate::{Channel, ChannelError, ChannelResult};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelProvider, ChannelStats, UdpConfig};
+use plexspaces_proto::channel::v1::{
+    channel_config, ChannelConfig, ChannelProvider, ChannelStats, UdpConfig,
+};
 use plexspaces_proto::common::v1::Message;
 use prost::Message as _;
 use std::collections::HashMap;
@@ -80,8 +73,7 @@ struct Shared {
 
 /// UDP channel implementation using UDP multicast
 ///
-/// ## Purpose
-/// Lightweight distributed channel backend using UDP multicast for high-performance
+/// Lightweight distributed channel backend using UDP multicast for
 /// pub/sub messaging within a cluster.
 ///
 /// ## Invariants
@@ -109,13 +101,17 @@ fn parse_ipv4(value: &str, what: &str, default: Ipv4Addr) -> ChannelResult<Ipv4A
     if value.is_empty() {
         return Ok(default);
     }
-    value.parse().map_err(|e| {
-        ChannelError::InvalidConfiguration(format!("Invalid {what} '{value}': {e}"))
-    })
+    value
+        .parse()
+        .map_err(|e| ChannelError::InvalidConfiguration(format!("Invalid {what} '{value}': {e}")))
 }
 
 fn resolve_endpoint(cfg: &UdpConfig) -> ChannelResult<Endpoint> {
-    let multicast_ip = parse_ipv4(&cfg.multicast_address, "multicast address", DEFAULT_MULTICAST)?;
+    let multicast_ip = parse_ipv4(
+        &cfg.multicast_address,
+        "multicast address",
+        DEFAULT_MULTICAST,
+    )?;
     if !multicast_ip.is_multicast() {
         return Err(ChannelError::InvalidConfiguration(format!(
             "Address {multicast_ip} is not a multicast address (must be in 224.0.0.0-239.255.255.255)"
@@ -125,11 +121,18 @@ fn resolve_endpoint(cfg: &UdpConfig) -> ChannelResult<Endpoint> {
         DEFAULT_PORT
     } else {
         u16::try_from(cfg.multicast_port).map_err(|_| {
-            ChannelError::InvalidConfiguration(format!("Invalid multicast port {}", cfg.multicast_port))
+            ChannelError::InvalidConfiguration(format!(
+                "Invalid multicast port {}",
+                cfg.multicast_port
+            ))
         })?
     };
     let bind_ip = parse_ipv4(&cfg.bind_address, "bind address", Ipv4Addr::UNSPECIFIED)?;
-    Ok(Endpoint { multicast_ip, port, bind_ip })
+    Ok(Endpoint {
+        multicast_ip,
+        port,
+        bind_ip,
+    })
 }
 
 /// Binds a non-blocking socket that shares the multicast port and joins the group.
@@ -167,10 +170,6 @@ fn decode_for_channel(data: &[u8], wire_name: &str, name: &str) -> Option<Messag
 impl UdpChannel {
     /// Create a new UDP channel
     ///
-    /// ## Arguments
-    /// * `scope` - Tenant and namespace the channel belongs to
-    /// * `config` - Channel configuration with UDP backend config
-    ///
     /// ## Errors
     /// - [`ChannelError::InvalidConfiguration`]: Missing UDP config or invalid multicast address
     /// - [`ChannelError::BackendError`]: Failed to bind socket or join multicast group
@@ -182,17 +181,19 @@ impl UdpChannel {
             )));
         }
         let Some(channel_config::BackendConfig::Udp(udp_config)) = &config.backend_config else {
-            return Err(ChannelError::InvalidConfiguration("Missing UDP configuration".to_string()));
+            return Err(ChannelError::InvalidConfiguration(
+                "Missing UDP configuration".to_string(),
+            ));
         };
         let endpoint = resolve_endpoint(udp_config)?;
         let std_socket = tokio::task::spawn_blocking(move || bind_multicast(&endpoint))
             .await
             .map_err(|e| ChannelError::BackendError(format!("Socket task failed: {e}")))?
             .map_err(|e| ChannelError::BackendError(format!("Failed to create UDP socket: {e}")))?;
-        let socket = Arc::new(
-            TokioUdpSocket::from_std(std_socket)
-                .map_err(|e| ChannelError::BackendError(format!("Failed to convert socket: {e}")))?,
-        );
+        let socket =
+            Arc::new(TokioUdpSocket::from_std(std_socket).map_err(|e| {
+                ChannelError::BackendError(format!("Failed to convert socket: {e}"))
+            })?);
         let shared = Arc::new(Shared {
             wire_name: scope.key(&config.name),
             name: config.name.clone(),
@@ -201,7 +202,11 @@ impl UdpChannel {
             close_signal: Notify::new(),
         });
         let (broadcast_tx, _) = broadcast::channel(1024);
-        tokio::spawn(Self::receive_loop(socket.clone(), broadcast_tx.clone(), shared.clone()));
+        tokio::spawn(Self::receive_loop(
+            socket.clone(),
+            broadcast_tx.clone(),
+            shared.clone(),
+        ));
         Ok(UdpChannel {
             multicast_addr: SocketAddr::new(IpAddr::V4(endpoint.multicast_ip), endpoint.port),
             config,
@@ -268,7 +273,9 @@ impl Channel for UdpChannel {
         }
         if let Err(e) = self.socket.send_to(&payload, self.multicast_addr).await {
             self.shared.telemetry.failed(ChannelOperation::Send);
-            return Err(ChannelError::BackendError(format!("Failed to send UDP message: {e}")));
+            return Err(ChannelError::BackendError(format!(
+                "Failed to send UDP message: {e}"
+            )));
         }
         self.shared.telemetry.sent(ChannelOperation::Send, start);
         Ok(id)
@@ -338,11 +345,20 @@ impl Channel for UdpChannel {
     }
 
     async fn ack(&self, _message_id: &str) -> ChannelResult<()> {
-        Err(ChannelError::NotSupported("UDP delivery is best-effort; there is nothing to acknowledge".to_string()))
+        Err(ChannelError::NotSupported(
+            "UDP delivery is best-effort; there is nothing to acknowledge".to_string(),
+        ))
     }
 
-    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
-        Err(ChannelError::NotSupported("UDP delivery is best-effort; messages cannot be redelivered".to_string()))
+    async fn nack(
+        &self,
+        _message_id: &str,
+        _requeue: bool,
+        _delay: Option<Duration>,
+    ) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported(
+            "UDP delivery is best-effort; messages cannot be redelivered".to_string(),
+        ))
     }
 
     /// This backend has no deferral to clear.
@@ -397,7 +413,12 @@ mod tests {
     }
 
     fn encoded(channel: &str) -> Vec<u8> {
-        Message { id: "m".to_string(), channel: channel.to_string(), ..Default::default() }.encode_to_vec()
+        Message {
+            id: "m".to_string(),
+            channel: channel.to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec()
     }
 
     #[test]
@@ -405,7 +426,12 @@ mod tests {
         let mine = ChannelScope::new("t", "n:x").key("q");
         let other_scope = ChannelScope::new("t:n", "x").key("q");
         let other_channel = ChannelScope::new("t", "n:x").key("r");
-        assert_eq!(decode_for_channel(&encoded(&mine), &mine, "q").unwrap().channel, "q");
+        assert_eq!(
+            decode_for_channel(&encoded(&mine), &mine, "q")
+                .unwrap()
+                .channel,
+            "q"
+        );
         assert!(decode_for_channel(&encoded(&other_scope), &mine, "q").is_none());
         assert!(decode_for_channel(&encoded(&other_channel), &mine, "q").is_none());
         assert!(decode_for_channel(b"\xff\xff garbage", &mine, "q").is_none());
@@ -433,7 +459,10 @@ mod tests {
             Err(ChannelError::InvalidConfiguration(m)) if m == "Invalid multicast port 70000"
         ));
         let defaults = resolve_endpoint(&cfg("", 0)).unwrap();
-        assert_eq!((defaults.multicast_ip, defaults.port), (DEFAULT_MULTICAST, DEFAULT_PORT));
+        assert_eq!(
+            (defaults.multicast_ip, defaults.port),
+            (DEFAULT_MULTICAST, DEFAULT_PORT)
+        );
     }
 
     #[tokio::test]
@@ -441,10 +470,16 @@ mod tests {
         let scope = ChannelScope::new("t", "n");
         let mut missing = config("q", 22000);
         missing.backend_config = None;
-        assert!(matches!(UdpChannel::new(&scope, missing).await, Err(ChannelError::InvalidConfiguration(_))));
+        assert!(matches!(
+            UdpChannel::new(&scope, missing).await,
+            Err(ChannelError::InvalidConfiguration(_))
+        ));
         let mut wrong = config("q", 22000);
         wrong.provider = ChannelProvider::ChannelProviderRedis as i32;
-        assert!(matches!(UdpChannel::new(&scope, wrong).await, Err(ChannelError::InvalidConfiguration(_))));
+        assert!(matches!(
+            UdpChannel::new(&scope, wrong).await,
+            Err(ChannelError::InvalidConfiguration(_))
+        ));
     }
 
     struct UdpFixture {
@@ -457,8 +492,17 @@ mod tests {
             ChannelProvider::ChannelProviderUdp
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, _options: &Options) -> Arc<dyn Channel> {
-            Arc::new(UdpChannel::new(scope, config(name, self.port)).await.expect("udp channel"))
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            _options: &Options,
+        ) -> Arc<dyn Channel> {
+            Arc::new(
+                UdpChannel::new(scope, config(name, self.port))
+                    .await
+                    .expect("udp channel"),
+            )
         }
 
         async fn dead_lettered(&self, _: &ChannelScope, _: &str, _: &dyn Channel) -> usize {
@@ -470,6 +514,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires loopback multicast"]
     async fn conformance() {
-        run_all(&UdpFixture { port: PORTS.fetch_add(1, Ordering::Relaxed) }).await;
+        run_all(&UdpFixture {
+            port: PORTS.fetch_add(1, Ordering::Relaxed),
+        })
+        .await;
     }
 }

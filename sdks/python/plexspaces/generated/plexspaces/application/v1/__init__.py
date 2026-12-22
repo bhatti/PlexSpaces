@@ -50,74 +50,31 @@ class ApplicationType(betterproto.Enum):
 
 class HealthStatus(betterproto.Enum):
     """
-    Health status for application.
-
-     ## Purpose
-     Represents the health state of an application for monitoring and orchestration.
-     Used for Kubernetes liveness/readiness probes and load balancing decisions.
-
-     ## States
-     - HEALTHY: Application functioning normally (ready to accept traffic)
-     - DEGRADED: Running but reduced capacity (e.g., some workers down, still accepts traffic)
-     - UNHEALTHY: Not functioning (should trigger restart/failover, do not route traffic)
-
-     ## Design Notes
-     - Maps to Kubernetes probe states (healthy = ready, unhealthy = not ready)
-     - DEGRADED allows partial operation (some failures tolerated)
+    Application health for probes and routing. Maps to Kubernetes states: healthy = ready, unhealthy = not
+     ready; DEGRADED still takes traffic at reduced capacity.
     """
 
     UNSPECIFIED = 0
-    """Unspecified (should not be used, defaults to UNHEALTHY for safety)"""
+    """Unspecified; treat as UNHEALTHY."""
 
     HEALTHY = 1
-    """
-    Application is functioning normally
-    
-     - All critical components running
-     - Can accept full workload
-     - Ready for traffic
-    """
+    """All critical components run; ready for traffic."""
 
     DEGRADED = 2
     """
-    Application is running but with reduced capacity
-    
-     - Some non-critical components failed
-     - Still accepting work but at reduced rate
-     - Example: 2 of 5 workers down (still functional)
+    Some non-critical components failed (e.g. 2 of 5 workers); still accepts work at a reduced rate.
     """
 
     UNHEALTHY = 3
     """
-    Application is not functioning
-    
-     - Critical components failed
-     - Cannot process work reliably
-     - Should trigger restart or failover
+    Critical components failed; do not route traffic, restart or fail over.
     """
 
 
 class ApplicationState(betterproto.Enum):
     """
-    Application state in lifecycle.
-
-     ## Purpose
-     Track application lifecycle state for management and monitoring.
-
-     ## State Transitions
-     ```
-     CREATED -> STARTING -> RUNNING -> STOPPING -> STOPPED
-                              |
-                              +-> FAILED (restart or stop)
-     ```
-
-     ## Design Notes
-     - CREATED: Config loaded, not yet started
-     - STARTING: start() called, spawning resources
-     - RUNNING: Fully operational
-     - STOPPING: stop() called, draining work
-     - STOPPED: Cleanly shut down
-     - FAILED: Crashed or failed health checks
+    Lifecycle: CREATED -> STARTING -> RUNNING -> STOPPING -> STOPPED; a running application can go to
+     FAILED (restart policy decides what happens next).
     """
 
     UNSPECIFIED = 0
@@ -192,18 +149,8 @@ class ApplicationErrorCode(betterproto.Enum):
 @dataclass(eq=False, repr=False)
 class ApplicationSpec(betterproto.Message):
     """
-    Application specification (Erlang/OTP .app file equivalent)
-
-     ## Purpose
-     Complete definition of a PlexSpaces application. Analogous to
-     Erlang .app files, defines metadata, dependencies, supervision tree,
-     and deployment configuration (enabled, auto_start, shutdown settings).
-
-     ## Why This Exists
-     - Reusable components with clear boundaries
-     - Dependency management (start in correct order)
-     - Declarative supervision tree
-     - Supports both library and active applications
+    Complete definition of an application, like an Erlang .app file: metadata, dependencies, a declarative
+     supervision tree and deployment settings (enabled, auto_start, shutdown). Supports library and active apps.
 
      ## Configuration keys
      The release YAML (`applications:` entries) reads name, version, description, enabled,
@@ -382,17 +329,7 @@ class ApplicationServiceLinkRequirement(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class Application(betterproto.Message):
     """
-    Application instance (runtime representation).
-
-     ## Purpose
-     Runtime state of a running application instance.
-
-     ## Design Notes
-     - config: Static configuration from TOML
-     - state: Current lifecycle state
-     - health: Current health status
-     - started_at: When application started
-     - statistics: Runtime metrics (messages processed, actors spawned, etc.)
+    Runtime view of an application instance: its spec, lifecycle state, health and statistics.
     """
 
     spec: "ApplicationSpec" = betterproto.message_field(1)
@@ -414,14 +351,7 @@ class Application(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ApplicationStatistics(betterproto.Message):
     """
-    Application runtime statistics.
-
-     ## Purpose
-     Track runtime metrics for monitoring and debugging.
-
-     ## Design Notes
-     - Counters are cumulative since application start
-     - Gauges represent current state
+    Runtime statistics. Counters are cumulative since application start; gauges are current values.
     """
 
     actors_spawned: int = betterproto.uint64_field(1)
@@ -443,10 +373,7 @@ class ApplicationStatistics(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ApplicationRuntimeState(betterproto.Message):
     """
-    Application state (runtime) - for deployment service
-
-     ## Purpose
-     Represents runtime state of a running application.
+    Runtime state of a deployed application, as reported by the deployment service.
     """
 
     name: str = betterproto.string_field(1)

@@ -18,7 +18,6 @@
 
 //! The metrics the [`WorkflowRunner`](super::WorkflowRunner) reports
 //!
-//! ## Purpose
 //! A sink ([`RunnerMetrics`]) the runner calls at each event, with closed label sets
 //! ([`RunOutcome`], [`ScanResult`], [`ClaimResult`]) and tenant/namespace labels that are
 //! ALREADY BOUNDED (`plexspaces_actor::BoundedScopes`): the runner admits a scope where trusted
@@ -158,14 +157,28 @@ mod tests {
             RunOutcome::Aborted,
         ]
         .map(RunOutcome::label);
-        assert_eq!(outcomes, ["completed", "failed", "cancelled", "ownership_lost", "aborted"]);
+        assert_eq!(
+            outcomes,
+            [
+                "completed",
+                "failed",
+                "cancelled",
+                "ownership_lost",
+                "aborted"
+            ]
+        );
         assert_eq!(
             [ScanResult::Ok, ScanResult::Error, ScanResult::NoCapacity].map(ScanResult::label),
             ["ok", "error", "no_capacity"]
         );
         assert_eq!(
-            [ClaimResult::Won, ClaimResult::Lost, ClaimResult::Error, ClaimResult::Exhausted]
-                .map(ClaimResult::label),
+            [
+                ClaimResult::Won,
+                ClaimResult::Lost,
+                ClaimResult::Error,
+                ClaimResult::Exhausted
+            ]
+            .map(ClaimResult::label),
             ["won", "lost", "error", "exhausted"]
         );
     }

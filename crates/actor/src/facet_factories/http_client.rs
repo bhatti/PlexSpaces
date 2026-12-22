@@ -98,11 +98,8 @@ impl OutboundHttpClient for LocatorOutboundHttpClient {
     }
 }
 
-/// Factory for creating HttpClientFacet instances
-///
-/// ## Purpose
-/// Creates HttpClientFacet instances over the node's outbound HTTP client (pass a
-/// [`LocatorOutboundHttpClient`] so link changes are seen).
+/// Builds `HttpClientFacet`s over the node's outbound HTTP client. Pass a
+/// [`LocatorOutboundHttpClient`] so service-link changes are seen.
 pub struct HttpClientFacetFactory {
     client: Arc<dyn OutboundHttpClient>,
 }

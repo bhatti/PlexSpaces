@@ -23,7 +23,10 @@ fn fifo(capacity: u32, backpressure: BackpressureStrategy) -> MessageQueue {
 }
 
 fn msg(payload: &str) -> ProtoMessage {
-    ProtoMessage { payload: payload.as_bytes().to_vec(), ..Default::default() }
+    ProtoMessage {
+        payload: payload.as_bytes().to_vec(),
+        ..Default::default()
+    }
 }
 
 fn overwrite_msg(payload: &str, key: &str, seq: Option<i64>) -> ProtoMessage {
@@ -31,7 +34,8 @@ fn overwrite_msg(payload: &str, key: &str, seq: Option<i64>) -> ProtoMessage {
     m.idempotency_key = key.to_string();
     m.conflict_resolution = ConflictResolutionPolicy::ConflictResolutionPolicyOverwrite as i32;
     if let Some(seq) = seq {
-        m.headers.insert("sequence_number".to_string(), seq.to_string());
+        m.headers
+            .insert("sequence_number".to_string(), seq.to_string());
     }
     m
 }
@@ -57,7 +61,13 @@ const DROP_NEWEST: BackpressureStrategy = BackpressureStrategy::BackpressureStra
 fn accepted_messages_are_counted_and_consumed_in_order() {
     let q = fifo(10, ERROR);
     for p in ["a", "b", "c"] {
-        assert_eq!(q.offer(msg(p)).unwrap(), Offered::Accepted { evicted: None, superseded: 0 });
+        assert_eq!(
+            q.offer(msg(p)).unwrap(),
+            Offered::Accepted {
+                evicted: None,
+                superseded: 0
+            }
+        );
     }
     assert_eq!(q.depth(), 3);
     assert_eq!(drain(&q), ["a", "b", "c"]);
@@ -70,7 +80,11 @@ fn error_policy_rejects_at_capacity_with_depth_capacity_and_retry_hint() {
     q.offer(msg("a")).unwrap();
     q.offer(msg("b")).unwrap();
     match q.offer(msg("c")) {
-        Err(MailboxError::Full { depth, capacity, retry_after_ms }) => {
+        Err(MailboxError::Full {
+            depth,
+            capacity,
+            retry_after_ms,
+        }) => {
             assert_eq!((depth, capacity, retry_after_ms), (2, 2, 100));
         }
         other => panic!("expected Full, got {other:?}"),
@@ -93,7 +107,13 @@ fn drop_oldest_evicts_the_oldest_queued_message_and_accepts_the_incoming_one() {
     let q = fifo(2, DROP_OLDEST);
     q.offer(msg("a")).unwrap();
     q.offer(msg("b")).unwrap();
-    assert_eq!(q.offer(msg("c")).unwrap(), Offered::Accepted { evicted: Some(Box::new(msg("a"))), superseded: 0 });
+    assert_eq!(
+        q.offer(msg("c")).unwrap(),
+        Offered::Accepted {
+            evicted: Some(Box::new(msg("a"))),
+            superseded: 0
+        }
+    );
     assert_eq!(q.depth(), 2);
     assert_eq!(drain(&q), ["b", "c"]);
 }
@@ -129,7 +149,13 @@ fn overwrite_replaces_the_queued_message_with_the_same_key() {
     let q = fifo(10, ERROR);
     q.offer(overwrite_msg("v1", "hb", None)).unwrap();
     let outcome = q.offer(overwrite_msg("v2", "hb", None)).unwrap();
-    assert_eq!(outcome, Offered::Accepted { evicted: None, superseded: 1 });
+    assert_eq!(
+        outcome,
+        Offered::Accepted {
+            evicted: None,
+            superseded: 1
+        }
+    );
     assert_eq!(q.depth(), 1);
     assert_eq!(drain(&q), ["v2"]);
 }
@@ -138,7 +164,10 @@ fn overwrite_replaces_the_queued_message_with_the_same_key() {
 fn overwrite_with_a_stale_sequence_is_discarded() {
     let q = fifo(10, ERROR);
     q.offer(overwrite_msg("v10", "hb", Some(10))).unwrap();
-    assert_eq!(q.offer(overwrite_msg("v3", "hb", Some(3))).unwrap(), Offered::StaleOverwrite);
+    assert_eq!(
+        q.offer(overwrite_msg("v3", "hb", Some(3))).unwrap(),
+        Offered::StaleOverwrite
+    );
     assert_eq!(drain(&q), ["v10"]);
 }
 
@@ -178,13 +207,18 @@ fn concurrent_enqueuers_never_exceed_capacity_under_error_policy() {
             .map(|_| {
                 let q = Arc::clone(&q);
                 scope.spawn(move || {
-                    (0..PER_THREAD).filter(|_| q.offer(msg("x")).is_ok()).count()
+                    (0..PER_THREAD)
+                        .filter(|_| q.offer(msg("x")).is_ok())
+                        .count()
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).sum()
     });
-    assert_eq!(accepted, CAPACITY as usize, "exactly capacity admissions, no overshoot");
+    assert_eq!(
+        accepted, CAPACITY as usize,
+        "exactly capacity admissions, no overshoot"
+    );
     assert_eq!(q.depth(), CAPACITY as usize);
 }
 
@@ -203,7 +237,13 @@ fn concurrent_enqueuers_keep_depth_at_capacity_under_drop_oldest() {
                         .filter(|_| {
                             let outcome = q.offer(msg("x")).unwrap();
                             assert!(q.depth() <= CAPACITY as usize);
-                            matches!(outcome, Offered::Accepted { evicted: Some(_), .. })
+                            matches!(
+                                outcome,
+                                Offered::Accepted {
+                                    evicted: Some(_),
+                                    ..
+                                }
+                            )
                         })
                         .count()
                 })
@@ -293,7 +333,11 @@ async fn persistence_handoff_tracks_in_flight_messages_until_finished() {
     q.offer(msg("a")).unwrap();
     let taken = q.next_for_persistence().await.unwrap();
     assert_eq!(taken.payload, b"a");
-    assert_eq!(q.depth(), 1, "a message being persisted keeps its depth slot");
+    assert_eq!(
+        q.depth(),
+        1,
+        "a message being persisted keeps its depth slot"
+    );
     assert!(!q.is_closed_and_drained());
 
     let mut drained = tokio_test::task::spawn({
@@ -304,7 +348,11 @@ async fn persistence_handoff_tracks_in_flight_messages_until_finished() {
     q.finish_persistence();
     assert!(drained.is_woken());
     tokio_test::assert_ready!(drained.poll());
-    assert_eq!(q.depth(), 0, "a persisted message leaves memory, so it releases its depth slot");
+    assert_eq!(
+        q.depth(),
+        0,
+        "a persisted message leaves memory, so it releases its depth slot"
+    );
 }
 
 #[tokio::test]

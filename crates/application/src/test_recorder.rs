@@ -54,22 +54,60 @@ fn series_id(key: &metrics::Key) -> SeriesId {
         "unbounded label on {}",
         key.name()
     );
-    (key.name().to_string(), label("tenant_id"), label("namespace"))
+    (
+        key.name().to_string(),
+        label("tenant_id"),
+        label("namespace"),
+    )
 }
 
 impl metrics::Recorder for GaugeRecorder {
-    fn describe_counter(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
-    fn describe_gauge(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
-    fn describe_histogram(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
     fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
-        let counter = Arc::clone(self.counters.lock().unwrap().entry(series_id(key)).or_default());
+        let counter = Arc::clone(
+            self.counters
+                .lock()
+                .unwrap()
+                .entry(series_id(key))
+                .or_default(),
+        );
         metrics::Counter::from_arc(counter)
     }
     fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
-        let gauge = Arc::clone(self.gauges.lock().unwrap().entry(series_id(key)).or_default());
+        let gauge = Arc::clone(
+            self.gauges
+                .lock()
+                .unwrap()
+                .entry(series_id(key))
+                .or_default(),
+        );
         metrics::Gauge::from_arc(gauge)
     }
-    fn register_histogram(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Histogram {
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
         series_id(key);
         metrics::Histogram::noop()
     }
@@ -78,13 +116,21 @@ impl metrics::Recorder for GaugeRecorder {
 impl GaugeRecorder {
     pub(crate) fn value(&self, name: &str, tenant: &str, namespace: &str) -> Option<f64> {
         let id = (name.to_string(), tenant.to_string(), namespace.to_string());
-        self.gauges.lock().unwrap().get(&id).map(|g| *g.0.lock().unwrap())
+        self.gauges
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|g| *g.0.lock().unwrap())
     }
 
     /// Sum over all `error_type` values of the counter in one scope.
     pub(crate) fn counter(&self, name: &str, tenant: &str, namespace: &str) -> Option<f64> {
         let id = (name.to_string(), tenant.to_string(), namespace.to_string());
-        self.counters.lock().unwrap().get(&id).map(|c| *c.0.lock().unwrap())
+        self.counters
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|c| *c.0.lock().unwrap())
     }
 
     pub(crate) fn scopes_of(&self, name: &str) -> Vec<(String, String)> {

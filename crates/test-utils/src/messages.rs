@@ -3,10 +3,7 @@
 //
 // This file is part of PlexSpaces.
 
-//! # Message test helpers
-//!
-//! Canonical implementations of message construction helpers that were previously
-//! duplicated in 38+ locations across the workspace.
+//! The one set of message constructors tests share.
 
 use plexspaces_proto::common::v1::Message;
 use ulid::Ulid;

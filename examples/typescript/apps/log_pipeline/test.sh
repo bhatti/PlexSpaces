@@ -501,36 +501,7 @@ echo -e "${GREEN}Step 5 passed${NC}"
 
 echo -e "\n${BOLD}Step 6: Application metrics check${NC}"
 
-APP_STATUS=$(curl -s --max-time 10 \
-  "http://${ENTRY_HOST}:${ENTRY_PORT}/api/v1/applications/${APP_ID}/status" \
-  ${AUTH_HEADER:+-H "$AUTH_HEADER"} 2>/dev/null || echo '{}')
-
-python3 - "$APP_STATUS" <<'STATUS_PY'
-import json
-import sys
-
-raw = sys.argv[1]
-try:
-    r = json.loads(raw)
-except Exception:
-    print("WARNING: could not parse application status")
-    sys.exit(0)
-
-print(f"  Application: {r.get('application_id', 'unknown')}")
-print(f"  Status:      {r.get('status', 'unknown')}")
-metrics = r.get("metrics", {})
-if metrics:
-    msg_count = metrics.get("message_count", 0)
-    counters = metrics.get("counter_metrics", {})
-    latencies = metrics.get("latency_totals_ms", {})
-    print(f"  Messages:    {msg_count}")
-    if counters:
-        for k, v in sorted(counters.items())[:10]:
-            print(f"    {k}: {v}")
-    if latencies:
-        for k, v in sorted(latencies.items())[:10]:
-            print(f"    {k}: {v}ms")
-STATUS_PY
+assert_node_metrics "${ENTRY_HOST}" "${ENTRY_PORT}" || exit 1
 
 echo -e "${GREEN}Step 6 passed${NC}"
 

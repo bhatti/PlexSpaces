@@ -172,7 +172,12 @@ impl ActorLabels {
 
     /// Per-message-type counter: shared labels plus `message_type` and, for the processed
     /// counter, `outcome`.
-    fn message_counter(&self, name: &'static str, message_type: &str, outcome: Option<&'static str>) -> Counter {
+    fn message_counter(
+        &self,
+        name: &'static str,
+        message_type: &str,
+        outcome: Option<&'static str>,
+    ) -> Counter {
         match outcome {
             Some(outcome) => metrics::counter!(name,
                 "tenant_id" => self.tenant_id.clone(),
@@ -210,7 +215,11 @@ impl MessageTypeMetrics {
     fn new(labels: &ActorLabels, label: &str) -> Self {
         Self {
             label: label.to_string(),
-            received: labels.message_counter("plexspaces_actor_messages_received_total", label, None),
+            received: labels.message_counter(
+                "plexspaces_actor_messages_received_total",
+                label,
+                None,
+            ),
             processed_ok: None,
             processed_err: None,
             short_circuited: None,
@@ -265,7 +274,8 @@ impl ActorHotMetrics {
         }
         if self.admission.admit(message_type) {
             let index = self.types.len();
-            self.types.push(MessageTypeMetrics::new(&self.labels, message_type));
+            self.types
+                .push(MessageTypeMetrics::new(&self.labels, message_type));
             self.slots.insert(message_type.to_string(), index);
             return MessageSlot(index);
         }
@@ -305,7 +315,13 @@ impl ActorHotMetrics {
         let label = entry.label.as_str();
         entry
             .processed_ok
-            .get_or_insert_with(|| labels.message_counter("plexspaces_actor_messages_processed_total", label, Some("success")))
+            .get_or_insert_with(|| {
+                labels.message_counter(
+                    "plexspaces_actor_messages_processed_total",
+                    label,
+                    Some("success"),
+                )
+            })
             .increment(1);
         self.processing.record(elapsed.as_secs_f64());
     }
@@ -317,7 +333,13 @@ impl ActorHotMetrics {
         let label = entry.label.as_str();
         entry
             .processed_err
-            .get_or_insert_with(|| labels.message_counter("plexspaces_actor_messages_processed_total", label, Some("error")))
+            .get_or_insert_with(|| {
+                labels.message_counter(
+                    "plexspaces_actor_messages_processed_total",
+                    label,
+                    Some("error"),
+                )
+            })
             .increment(1);
     }
 
@@ -329,7 +351,13 @@ impl ActorHotMetrics {
         let label = entry.label.as_str();
         entry
             .short_circuited
-            .get_or_insert_with(|| labels.message_counter("plexspaces_actor_messages_short_circuited_total", label, None))
+            .get_or_insert_with(|| {
+                labels.message_counter(
+                    "plexspaces_actor_messages_short_circuited_total",
+                    label,
+                    None,
+                )
+            })
             .increment(1);
     }
 
@@ -343,7 +371,11 @@ impl ActorHotMetrics {
         entry
             .processed_rejected
             .get_or_insert_with(|| {
-                labels.message_counter("plexspaces_actor_messages_processed_total", label, Some("rejected"))
+                labels.message_counter(
+                    "plexspaces_actor_messages_processed_total",
+                    label,
+                    Some("rejected"),
+                )
             })
             .increment(1);
         labels
@@ -369,7 +401,11 @@ impl ActorHotMetrics {
     /// Counts a facet failure raised before the handler ran.
     pub(super) fn record_intercept_error(&self, error: &FacetError) {
         self.labels
-            .counter_with("plexspaces_actor_facet_intercept_errors_total", "reason", facet_error_kind(error))
+            .counter_with(
+                "plexspaces_actor_facet_intercept_errors_total",
+                "reason",
+                facet_error_kind(error),
+            )
             .increment(1);
     }
 
@@ -384,6 +420,10 @@ impl ActorHotMetrics {
     #[cfg(test)]
     pub(super) fn registered_outcomes(&self, slot: MessageSlot) -> (bool, bool, bool) {
         let entry = &self.types[slot.0];
-        (entry.processed_ok.is_some(), entry.processed_err.is_some(), entry.short_circuited.is_some())
+        (
+            entry.processed_ok.is_some(),
+            entry.processed_err.is_some(),
+            entry.short_circuited.is_some(),
+        )
     }
 }

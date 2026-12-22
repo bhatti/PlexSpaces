@@ -36,12 +36,11 @@ use plexspaces_services::ServiceLocatorImpl;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// Node in the distributed system
+/// One PlexSpaces process: owns the service locator, the gRPC/HTTP servers, background tasks and
+/// the startup and shutdown sequences. Built with [`Node::new`], populated and served by `start`.
 #[derive(Clone)]
 pub struct Node {
-    /// Node identifier
     pub(super) id: NodeId,
-    /// Node configuration
     pub(super) config: plexspaces_proto::node::v1::NodeConfig,
     /// Node metrics (combined resource and operational metrics)
     pub(super) metrics: Arc<RwLock<NodeMetrics>>,
@@ -50,39 +49,34 @@ pub struct Node {
     /// Host-wide CPU, memory, disk and network sampler, created once here and handed to both the
     /// system and the dashboard service so the host is read once per cache TTL.
     pub(super) host_metrics: Arc<HostMetricsSampler>,
-    /// Start time for uptime calculation
+    /// Set at start; uptime is measured from it.
     pub(super) start_time: Arc<RwLock<Option<tokio::time::Instant>>>,
-    /// Background scheduler (Phase 4: Resource-aware scheduling)
-    /// Processes scheduling requests asynchronously with lease-based coordination
+    /// Processes scheduling requests asynchronously with lease-based coordination between nodes.
     pub(super) background_scheduler:
         Arc<RwLock<Option<Arc<plexspaces_scheduler::background::BackgroundScheduler>>>>,
-    /// Task router (Phase 5: Task routing)
-    /// Routes tasks to shard groups using channels
+    /// Routes tasks to shard groups through channels.
     pub(super) task_router: Arc<RwLock<Option<Arc<plexspaces_scheduler::TaskRouter>>>>,
     /// Channels of the scheduler's own scope (one per shard group), owned by the node so that
     /// `shutdown` closes them. Kept apart from the locator's tenant-scoped channel service:
     /// actors cannot reach these node-internal queues through it.
     pub(super) scheduler_channels: Arc<plexspaces_channel::ChannelServiceImpl>,
-    /// WASM runtime for dynamic actor deployment (created in `initialize_services`)
+    /// Created in `initialize_services`; hosts WASM actors deployed at runtime.
     pub(super) wasm_runtime: Arc<RwLock<Option<Arc<plexspaces_wasm_runtime::WasmRuntime>>>>,
-    /// Blob storage service (S3-compatible object storage)
-    /// Created in start() if blob config is provided
+    /// S3-compatible blob storage; created in `start` only when blob config is present.
     pub(super) blob_service: Arc<RwLock<Option<Arc<plexspaces_blob::BlobService>>>>,
-    /// Embedded object store process (kept alive for node's lifetime when using embedded backend)
+    /// Embedded object store process, held so it lives as long as the node.
     pub(super) _embedded_object_store:
         Arc<RwLock<Option<plexspaces_blob::embedded_object_store::EmbeddedObjectStore>>>,
-    /// Shutdown trigger for programmatic shutdown (allows shutdown() to stop gRPC server)
+    /// Lets `shutdown` stop the gRPC server programmatically.
     pub(super) shutdown_tx: Arc<RwLock<Option<tokio::sync::oneshot::Sender<()>>>>,
-    /// ServiceLocator for centralized service registration and gRPC client caching
+    /// Central registry of services and cached gRPC clients; populated in `start`.
     pub(super) service_locator: Arc<ServiceLocatorImpl>,
-    /// Health reporter for health checks and graceful shutdown
-    /// Set in Node::start(), None before start
-    pub(super) health_reporter: Arc<RwLock<Option<Arc<plexspaces_actor::PlexSpacesHealthReporter>>>>,
-    /// ReleaseSpec configuration (optional, loaded from release config files)
-    /// If provided, NodeConfig will be extracted from release_spec.node in start()
+    /// `None` until `start`.
+    pub(super) health_reporter:
+        Arc<RwLock<Option<Arc<plexspaces_actor::PlexSpacesHealthReporter>>>>,
+    /// Loaded from the release config; when present, `start` takes `NodeConfig` from `release_spec.node`.
     pub(super) release_spec: Arc<RwLock<Option<plexspaces_proto::node::v1::ReleaseSpec>>>,
-    /// ApplicationManager for managing application lifecycle
-    /// NOT registered in ServiceLocator - managed directly by Node
+    /// Deliberately not in the service locator: the node owns the application lifecycle directly.
     pub(super) application_manager: Arc<ApplicationManager>,
     /// The running idle-passivation loop, so `shutdown` can stop it before applications stop.
     pub(super) idle_passivation: Arc<std::sync::Mutex<Option<super::background::StoppableTask>>>,
@@ -110,27 +104,20 @@ pub struct Node {
 }
 
 impl Node {
-    /// Create a new node
-    ///
-    /// ## Note
-    /// This creates a Node with a ServiceLocator that will be populated in `start()`.
-    /// For tests/examples, use `create_default_service_locator()` directly.
+    /// Creates a node whose service locator is still empty; `start` populates it. Tests and
+    /// examples that skip `start` can use `create_default_service_locator()`.
     pub fn new(id: NodeId, config: plexspaces_proto::node::v1::NodeConfig) -> Self {
         Self::new_with_clock(id, config, Arc::new(plexspaces_common::SystemClock))
     }
 
-    /// Create a new node whose services read the time from `clock`.
-    ///
-    /// ## Purpose
-    /// Lets tests move time (virtual actor idle passivation) with a `ManualClock` instead of
-    /// waiting; production uses [`Node::new`], which injects the system clock.
+    /// Like [`Node::new`] but services read time from `clock`, so tests can move it (idle
+    /// passivation) with a `ManualClock` instead of waiting.
     pub fn new_with_clock(
         id: NodeId,
         config: plexspaces_proto::node::v1::NodeConfig,
         clock: Arc<dyn plexspaces_common::Clock>,
     ) -> Self {
-        // Create ServiceLocator - services will be registered in start() using create_default_service_locator
-        // This ensures production-ready service initialization
+        // Services are registered in `start` via `create_default_service_locator`.
         let service_locator = Arc::new(ServiceLocatorImpl::with_clock(clock));
         let node_id_str = id.as_str().to_string();
 
@@ -143,8 +130,8 @@ impl Node {
             host_metrics: Arc::new(HostMetricsSampler::new()),
             start_time: Arc::new(RwLock::new(None)), // Set in start()
             shutdown_tx: Arc::new(RwLock::new(None)), // Shutdown trigger (set in start())
-            background_scheduler: Arc::new(RwLock::new(None)), // Phase 4: Background scheduler (created in start())
-            task_router: Arc::new(RwLock::new(None)), // Phase 5: Task router (created in start())
+            background_scheduler: Arc::new(RwLock::new(None)), // created in start()
+            task_router: Arc::new(RwLock::new(None)), // created in start()
             scheduler_channels: Arc::new(plexspaces_channel::ChannelServiceImpl::new()),
             wasm_runtime: Arc::new(RwLock::new(None)), // WASM runtime (created in initialize_services())
             blob_service: Arc::new(RwLock::new(None)), // Blob service (created in start())
@@ -176,38 +163,19 @@ impl Node {
         &self.config
     }
 
-    /// Get ServiceLocator (returns concrete ServiceLocatorImpl type)
-    ///
-    /// ## Purpose
-    /// Returns the concrete ServiceLocatorImpl type. ServiceLocatorImpl implements
-    /// the ServiceLocator trait, so it can be used wherever a trait object is needed.
-    ///
-    /// ## Design
-    /// ServiceLocatorImpl is the only production implementation, so returning the concrete
-    /// type is safe and production-grade. Cast to trait object when needed:
-    /// `service_locator.clone() as Arc<dyn ServiceLocator>`
+    /// The concrete service locator. It is the only production implementation of `ServiceLocator`,
+    /// so the concrete type is returned; cast with `clone() as Arc<dyn ServiceLocator>` where a
+    /// trait object is needed.
     pub fn service_locator(&self) -> Arc<plexspaces_services::ServiceLocatorImpl> {
         self.service_locator.clone()
     }
 
-    /// Spawn an actor on this node
+    /// Spawns an actor on this node by delegating to `ActorFactory::spawn_actor` with the same
+    /// parameters. `ctx` is required and scopes the actor to its tenant and namespace; `actor_id`
+    /// is canonical (`name//actor_type::namespace@node_id`). Prefer the SDK `spawn*` helpers in
+    /// application code.
     ///
-    /// Delegates to `ActorFactory::spawn_actor()` - same parameters.
-    /// This is a convenience method that avoids getting ActorFactory from ServiceLocator.
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext for tenant/namespace isolation (REQUIRED, explicit)
-    /// * `actor_id` - Canonical actor ID (`name//actor_type::namespace@node_id`)
-    /// * `actor_type` - Type of actor (e.g., "GenServer")
-    /// * `initial_state` - Initial state bytes
-    /// * `config` - Optional actor configuration
-    /// * `labels` - Optional labels
-    /// * `facets` - Optional facets to attach
-    ///
-    /// ## Returns
-    /// `Arc<dyn MessageSender>` for the spawned actor
-    ///
-    /// ## Example
+    /// # Example
     /// ```rust,ignore
     /// let ctx = RequestContext::new_without_auth("tenant".to_string(), "namespace".to_string());
     /// let actor_id = ActorId::from_canonical("counter//gen_server::default@my-node")?;
@@ -257,17 +225,8 @@ impl Node {
             .map_err(|e| NodeError::ActorSpawnFailed(e.to_string()))
     }
 
-    /// Register proto NodeConfig in ServiceLocator
-    ///
-    /// ## Purpose
-    /// Registers the proto NodeConfig (from ReleaseSpec.node) in ServiceLocator
-    /// so that services can access node configuration.
-    ///
-    /// ## Arguments
-    /// * `node_config` - Proto NodeConfig from ReleaseSpec.node
-    ///
-    /// ## Note
-    /// This should be called after Node creation if ReleaseSpec is available.
+    /// Makes `ReleaseSpec.node` visible to services through the service locator. Call it after
+    /// creating the node when a release spec exists.
     pub async fn register_node_config(&self, node_config: plexspaces_proto::node::v1::NodeConfig) {
         self.service_locator.register_node_config(node_config).await;
     }
@@ -288,19 +247,13 @@ impl Node {
         guard.clone()
     }
 
-    /// Get task router (Phase 5: Task routing)
-    ///
-    /// ## Returns
-    /// Some(TaskRouter) if initialized, None otherwise
+    /// The task router, or `None` before it is initialized.
     pub async fn task_router(&self) -> Option<Arc<plexspaces_scheduler::TaskRouter>> {
         let router = self.task_router.read().await;
         router.clone()
     }
 
-    /// Get background scheduler (Phase 4: Resource-aware scheduling)
-    ///
-    /// ## Returns
-    /// Some(BackgroundScheduler) if initialized, None otherwise
+    /// The background scheduler, or `None` before it is initialized.
     pub async fn background_scheduler(
         &self,
     ) -> Option<Arc<plexspaces_scheduler::background::BackgroundScheduler>> {
@@ -308,14 +261,7 @@ impl Node {
         scheduler.clone()
     }
 
-    /// Get ApplicationManager
-    ///
-    /// ## Purpose
-    /// Returns the ApplicationManager for this node.
-    /// ApplicationManager is NOT registered in ServiceLocator - it's managed directly by Node.
-    ///
-    /// ## Returns
-    /// Arc<ApplicationManager> for this node
+    /// The node's application manager (not in the service locator).
     pub fn application_manager(&self) -> Arc<ApplicationManager> {
         self.application_manager.clone()
     }

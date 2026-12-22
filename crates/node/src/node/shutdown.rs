@@ -83,10 +83,10 @@
 
 use super::definition::Node;
 use super::shutdown_budget::ShutdownBudget;
-use plexspaces_actor::{ApplicationManager as ApplicationManagerTrait, ServiceLocator as _};
-use plexspaces_application::ApplicationError;
-use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_actor::list_all_nodes;
+use plexspaces_actor::{ApplicationManager as ApplicationManagerTrait, ServiceLocator as _};
+use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_application::ApplicationError;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -136,7 +136,8 @@ async fn run_stage<T>(
     let started = Instant::now();
     let outcome = timeout_at(deadline, work).await;
     let elapsed = started.elapsed();
-    metrics::histogram!(STAGE_DURATION_SECONDS, "stage" => stage.label()).record(elapsed.as_secs_f64());
+    metrics::histogram!(STAGE_DURATION_SECONDS, "stage" => stage.label())
+        .record(elapsed.as_secs_f64());
     let cut_off = outcome.is_err();
     if cut_off {
         count_stage_timeout(stage);
@@ -184,9 +185,9 @@ struct PlannedStop {
 /// of that application still counts as a timeout of the stage.
 fn stop_failure<'a>(error: &'a ApplicationError, planned: &'a str) -> (&'a str, bool) {
     match error {
-        ApplicationError::StopAborted { application, cause, .. } => {
-            (application.as_str(), stop_failure(cause, application).1)
-        }
+        ApplicationError::StopAborted {
+            application, cause, ..
+        } => (application.as_str(), stop_failure(cause, application).1),
         ApplicationError::ShutdownTimeout(_) => (planned, true),
         _ => (planned, false),
     }
@@ -220,8 +221,10 @@ impl StopProgress {
                 "Application not stopped: the grace period ended"
             );
             self.unfinished.push(planned.name.clone());
-            self.failures
-                .push(format!("{}: not stopped, the grace period ended", planned.name));
+            self.failures.push(format!(
+                "{}: not stopped, the grace period ended",
+                planned.name
+            ));
         }
         self.next = self.plan.len();
     }
@@ -238,27 +241,24 @@ fn pool_holder_wait(left: Duration) -> Duration {
 }
 
 impl Node {
-    /// Gracefully shutdown the node and all applications
+    /// Gracefully shuts the node and all its applications down.
     ///
-    /// ## Purpose
     /// Runs the shutdown stages (see the module documentation): stop accepting work, stop
     /// background tasks, drain in-flight requests, stop the applications within the grace
     /// period, unregister this node (and only this node) from the node registry, close channels.
     ///
-    /// ## Arguments
-    /// * `timeout` - Hard bound of the whole shutdown. It replaces the release config's
-    ///   `global_timeout_seconds`; the configured grace period and drain cap are lowered to it
-    ///   when they exceed it.
-    ///
-    /// ## Returns
-    /// * `Ok(())` - Shutdown completed successfully
-    /// * `Err(ApplicationError)` - An application failed to stop, or the bound expired (the
-    ///   error then names the stage and the applications that did not finish)
+    /// `timeout` is the hard bound of the whole shutdown. It replaces the release config's
+    /// `global_timeout_seconds`, and the configured grace period and drain cap are lowered to it
+    /// when they exceed it.
     ///
     /// Only the first call runs the sequence; concurrent and later calls wait for it and return
     /// its result.
     ///
-    /// ## Signal Handling
+    /// # Errors
+    /// `ApplicationError` when an application failed to stop or the bound expired; the error
+    /// names the stage and the applications that did not finish.
+    ///
+    /// # Signal handling
     /// SIGTERM/SIGINT end in the same sequence with the limits of the release config. See
     /// `start()` for the signal handler registration.
     ///
@@ -313,7 +313,9 @@ impl Node {
             .map_err(|_| ApplicationError::Other("The shutdown state was dropped".to_string()))?;
         match &*finished {
             ShutdownState::Done(result) => result.clone().map_err(ApplicationError::Other),
-            _ => Err(ApplicationError::Other("The shutdown has not finished".to_string())),
+            _ => Err(ApplicationError::Other(
+                "The shutdown has not finished".to_string(),
+            )),
         }
     }
 
@@ -328,12 +330,15 @@ impl Node {
                 .await
                 .as_ref()
                 .and_then(|spec| spec.shutdown.clone());
-            runner.run_shutdown(ShutdownBudget::start(config.as_ref(), timeout)).await
+            runner
+                .run_shutdown(ShutdownBudget::start(config.as_ref(), timeout))
+                .await
         });
         let result = sequence
             .await
             .unwrap_or_else(|error| Err(format!("The shutdown task failed: {error}")));
-        self.shutdown_state.send_replace(ShutdownState::Done(result));
+        self.shutdown_state
+            .send_replace(ShutdownState::Done(result));
     }
 
     /// The hard bound of a shutdown that a signal starts: the release config's
@@ -391,7 +396,8 @@ impl Node {
             drain = ?budget.drain,
             "Starting graceful shutdown"
         );
-        let Ok(initial) = run_stage(Stage::Prepare, budget.deadline(), self.prepare_shutdown()).await
+        let Ok(initial) =
+            run_stage(Stage::Prepare, budget.deadline(), self.prepare_shutdown()).await
         else {
             return Err(self.abandon_shutdown(&budget, Stage::Prepare, None));
         };
@@ -405,7 +411,10 @@ impl Node {
             "Shutdown initial state"
         );
 
-        if run_stage(Stage::Quiesce, budget.deadline(), self.quiesce()).await.is_err() {
+        if run_stage(Stage::Quiesce, budget.deadline(), self.quiesce())
+            .await
+            .is_err()
+        {
             return Err(self.abandon_shutdown(&budget, Stage::Quiesce, None));
         }
         self.drain_stage(&budget).await?;
@@ -443,14 +452,10 @@ impl Node {
         let grace_deadline = budget.stage(budget.grace);
         let mut progress = StopProgress::default();
         let started = Instant::now();
-        let cut_off = run_stage(
-            Stage::Applications,
-            grace_deadline,
-            async {
-                self.stop_applications(grace_deadline, &mut progress).await;
-                self.stop_pools(grace_deadline).await;
-            },
-        )
+        let cut_off = run_stage(Stage::Applications, grace_deadline, async {
+            self.stop_applications(grace_deadline, &mut progress).await;
+            self.stop_pools(grace_deadline).await;
+        })
         .await
         .is_err();
         if cut_off {
@@ -491,7 +496,10 @@ impl Node {
         if progress.failures.is_empty() {
             Ok(())
         } else {
-            Err(format!("Failed to stop applications: {}", progress.failures.join(", ")))
+            Err(format!(
+                "Failed to stop applications: {}",
+                progress.failures.join(", ")
+            ))
         }
     }
 
@@ -646,7 +654,9 @@ impl Node {
             }
             let planned = &progress.plan[progress.next];
             let (ctx, name) = (planned.ctx.clone(), planned.name.clone());
-            let limit = planned.own_limit.map_or(remaining, |own| own.min(remaining));
+            let limit = planned
+                .own_limit
+                .map_or(remaining, |own| own.min(remaining));
 
             match self.application_manager.stop(&ctx, &name, limit).await {
                 Ok(stopped) => progress.stopped += stopped.len(),
@@ -672,13 +682,15 @@ impl Node {
     /// while they stop; holders still out when the grace period ends are cut off.
     async fn stop_pools(&self, grace_deadline: Instant) {
         // Before the pools: a running task holds one of their workers.
-        self.stop_tasks(grace_deadline.saturating_duration_since(Instant::now())).await;
+        self.stop_tasks(grace_deadline.saturating_duration_since(Instant::now()))
+            .await;
         if let Some(pools) = self.service_locator.get_elastic_pool_service().await {
             let left = grace_deadline.saturating_duration_since(Instant::now());
             pools.shutdown(pool_holder_wait(left)).await;
         }
         // After the pools: their holders may enqueue while they stop. Before the channels close.
-        self.stop_outbox(grace_deadline.saturating_duration_since(Instant::now())).await;
+        self.stop_outbox(grace_deadline.saturating_duration_since(Instant::now()))
+            .await;
     }
 
     /// The enabled, running applications of the release in reverse order, each in the tenant its
@@ -704,12 +716,18 @@ impl Node {
             )
             .await;
             if app_state
-                != Some(plexspaces_proto::v1::application::ApplicationState::ApplicationStateRunning)
+                != Some(
+                    plexspaces_proto::v1::application::ApplicationState::ApplicationStateRunning,
+                )
             {
                 continue;
             }
             let own_limit = self.declared_stop_limit(&ctx, &app_config.name).await;
-            plan.push(PlannedStop { ctx, name: app_config.name.clone(), own_limit });
+            plan.push(PlannedStop {
+                ctx,
+                name: app_config.name.clone(),
+                own_limit,
+            });
         }
         plan
     }
@@ -719,14 +737,19 @@ impl Node {
     /// so node shutdown and undeploy cannot disagree. Rejected: reading the release spec, which
     /// does not list applications deployed through the API.
     async fn declared_stop_limit(&self, ctx: &RequestContext, name: &str) -> Option<Duration> {
-        self.application_manager.declared_shutdown_timeout(ctx, name).await
+        self.application_manager
+            .declared_shutdown_timeout(ctx, name)
+            .await
     }
 
     /// Appends the running applications the plan does not contain, newest first, each with the
     /// limit it declared (if any), in the tenant that registered it.
     async fn add_unlisted_applications(&self, plan: &mut Vec<PlannedStop>) {
         for (tenant_id, name) in self.application_manager.running_application_keys().await {
-            if plan.iter().any(|planned| planned.ctx.tenant_id == tenant_id && planned.name == name) {
+            if plan
+                .iter()
+                .any(|planned| planned.ctx.tenant_id == tenant_id && planned.name == name)
+            {
                 continue;
             }
             // tenant-source: the tenant the application registered under; an application id
@@ -734,7 +757,11 @@ impl Node {
             // namespace. Shutdown serves no request.
             let ctx = RequestContext::new_without_auth(tenant_id, name.clone());
             let own_limit = self.declared_stop_limit(&ctx, &name).await;
-            plan.push(PlannedStop { ctx, name, own_limit });
+            plan.push(PlannedStop {
+                ctx,
+                name,
+                own_limit,
+            });
         }
     }
 
@@ -746,7 +773,8 @@ impl Node {
             .map(|planned| (planned.ctx.tenant_id.clone(), planned.name.clone()))
             .collect();
         let ordered = self.application_manager.order_for_stop(&keys).await;
-        let mut by_key: HashMap<(String, String), PlannedStop> = keys.into_iter().zip(plan.drain(..)).collect();
+        let mut by_key: HashMap<(String, String), PlannedStop> =
+            keys.into_iter().zip(plan.drain(..)).collect();
         plan.extend(ordered.iter().filter_map(|key| by_key.remove(key)));
     }
 
@@ -851,7 +879,10 @@ mod tests {
     #[test]
     fn pool_holders_wait_leaves_the_force_stop_reserve_and_never_underflows() {
         let reserve = POOL_FORCE_STOP_RESERVE;
-        assert_eq!(pool_holder_wait(Duration::from_secs(30)), Duration::from_secs(30) - reserve);
+        assert_eq!(
+            pool_holder_wait(Duration::from_secs(30)),
+            Duration::from_secs(30) - reserve
+        );
         assert_eq!(pool_holder_wait(reserve), Duration::ZERO);
         assert_eq!(pool_holder_wait(Duration::ZERO), Duration::ZERO);
     }
@@ -874,7 +905,10 @@ mod tests {
     #[test]
     fn a_stage_counts_a_timeout_only_when_the_deadline_cut_it_off() {
         let limit = Duration::from_secs(5);
-        assert_eq!(stage_timeouts(Stage::Prepare, limit, Some(Duration::from_secs(1))), 0);
+        assert_eq!(
+            stage_timeouts(Stage::Prepare, limit, Some(Duration::from_secs(1))),
+            0
+        );
         assert_eq!(
             stage_timeouts(Stage::Prepare, limit, Some(limit)),
             0,
@@ -885,7 +919,10 @@ mod tests {
 
     #[test]
     fn a_cascaded_timeout_is_a_timeout_of_the_dependent_that_exceeded_its_limit() {
-        let timeout = ApplicationError::ShutdownTimeout(prost_types::Duration { seconds: 5, nanos: 0 });
+        let timeout = ApplicationError::ShutdownTimeout(prost_types::Duration {
+            seconds: 5,
+            nanos: 0,
+        });
         assert_eq!(stop_failure(&timeout, "planned"), ("planned", true));
 
         let refused = ApplicationError::ShutdownFailed("refused".to_string());
@@ -893,7 +930,10 @@ mod tests {
 
         let cascaded = ApplicationError::StopAborted {
             application: "dependent".to_string(),
-            cause: Box::new(ApplicationError::ShutdownTimeout(prost_types::Duration { seconds: 5, nanos: 0 })),
+            cause: Box::new(ApplicationError::ShutdownTimeout(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            })),
             stopped: vec![],
         };
         assert_eq!(stop_failure(&cascaded, "planned"), ("dependent", true));
@@ -903,7 +943,10 @@ mod tests {
             cause: Box::new(refused),
             stopped: vec![],
         };
-        assert_eq!(stop_failure(&cascaded_failure, "planned"), ("dependent", false));
+        assert_eq!(
+            stop_failure(&cascaded_failure, "planned"),
+            ("dependent", false)
+        );
     }
 
     /// An application that only declares dependencies.

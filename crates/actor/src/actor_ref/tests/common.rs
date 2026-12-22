@@ -67,7 +67,11 @@ pub(super) async fn create_test_mailbox() -> (Arc<Mailbox>, MailboxReceiver) {
 
 /// Helper to create the node registry that routes a test reference's traffic
 pub(super) async fn create_test_registry() -> Arc<ActorRegistry> {
-    Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)))
+    Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        crate::in_memory_object_registry().await,
+        Arc::new(crate::NoMetricScopes),
+    ))
 }
 
 pub(super) fn test_actor_id(name: &str, node_id: &str) -> ActorId {

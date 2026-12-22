@@ -2,6 +2,8 @@
 
 Demonstrates actor-model **monitor** and **link** primitives for building fault-tolerant AI pipelines, using FLP impossibility and Byzantine fault detection as a realistic motivating scenario.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Overview
 
 In distributed AI systems, inference workers can fail silently (crash), return inconsistent outputs (Byzantine mode), or become unreachable (network partition). This example shows how PlexSpaces monitor/link primitives — inspired by Erlang/OTP and Akka Death Watch — let supervisors detect these failures and respond appropriately.

@@ -27,19 +27,9 @@ use plexspaces_proto::supervision::v1::{
 
 /// Create a default ApplicationSpec with a single worker actor supervisor tree.
 ///
-/// This ensures consistent behavior between HTTP and gRPC deployment paths.
-/// When no ApplicationSpec is provided, we create a minimal spec with:
-/// - Application type: ACTIVE
-/// - One-for-one supervision strategy
-/// - Single worker actor with the application name as ID
-///
-/// ## Arguments
-/// * `name` - Application/actor name
-/// * `version` - Application version
-/// * `behavior_kind` - Optional OTP-style behavior for logging (e.g. "GenEvent" for event-handler actors)
-///
-/// ## Returns
-/// ApplicationSpec with default supervisor tree
+/// Shared by the HTTP and gRPC deploy paths so both build the same spec when none is given:
+/// an ACTIVE application, one-for-one supervision and a single worker named after the
+/// application. `behavior_kind` (for example "GenEvent") only labels logs.
 pub fn create_default_application_spec(
     name: &str,
     version: &str,

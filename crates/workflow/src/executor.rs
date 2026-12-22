@@ -18,9 +18,7 @@
 
 //! Workflow execution engine
 //!
-//! ## Purpose
-//! Orchestrates multi-step workflow execution with retry logic.
-//! Following TDD principles - GREEN phase implementation.
+//! Runs the steps of a workflow with retries and records every attempt.
 //!
 //! ## Resume and heartbeat
 //! `execute_from_state` resumes an interrupted execution by replaying the walk from step 0
@@ -31,9 +29,9 @@
 //! points refresh the heartbeat while the steps run and stop the steps if another node
 //! took the execution over (see [`crate::heartbeat`]).
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use plexspaces_actor::RequestContext;
 use plexspaces_common::compute_backoff;
-use futures::stream::{FuturesUnordered, StreamExt};
 use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -42,8 +40,8 @@ use tokio::time::{sleep, Duration, Instant};
 
 use crate::dispatch::{StepCall, StepDispatchError, StepDispatcher};
 use crate::heartbeat::{ExecutionHeartbeat, HeartbeatTask};
-use crate::runner::RunnerConfig;
 use crate::resume::{interrupted_message, ResumeLog};
+use crate::runner::RunnerConfig;
 use crate::storage::definition_codec::{
     make_step, map_item_id, step_config_value, step_next, step_type, validate_definition,
     DEFAULT_MAP_CONCURRENCY,
@@ -136,21 +134,12 @@ struct StepCursor {
     after_choice: bool,
 }
 
-/// Workflow executor - orchestrates workflow execution
+/// Runs workflow executions step by step.
 ///
 /// An executor holds its storage and its step dispatcher, so one executor serves one backend
 /// and one way of running task steps. The `Arc` (not a plain `&dyn`) lets the heartbeat
 /// variants and the runner share one storage with the run; the tasks of a parallel or map step
 /// borrow the executor, they are not spawned (see `run_tasks`).
-///
-/// ## TDD Implementation
-/// Implements multi-step orchestration to pass all tests:
-/// - Sequential step execution
-/// - Data flow between steps
-/// - Failure handling
-/// - Retry with exponential backoff
-/// - Empty workflows
-/// - Custom step ordering
 pub struct WorkflowExecutor {
     storage: Arc<dyn WorkflowStorage>,
     // Decision: the executor owns the dispatcher, a task step never reaches an actor itself,
@@ -199,14 +188,8 @@ impl WorkflowExecutor {
         self
     }
 
-    /// Start workflow execution
-    ///
-    /// ## Implementation
-    /// 1. Create execution in PENDING state
-    /// 2. Update to RUNNING
-    /// 3. Execute steps sequentially (or per custom ordering)
-    /// 4. Handle failures and retries
-    /// 5. Update final status (COMPLETED or FAILED)
+    /// Starts an execution: creates it PENDING, marks it RUNNING, runs the steps (sequentially or
+    /// per `next`) with retries and writes the final status (COMPLETED or FAILED).
     pub async fn start_execution(
         &self,
         ctx: &RequestContext,
@@ -416,18 +399,15 @@ impl WorkflowExecutor {
         }
     }
 
-    /// Resume an existing workflow execution
-    ///
-    /// ## Purpose
-    /// Continue an execution that was interrupted (a node crashed or shut down mid-run) or
-    /// that is paused, from the step history in the storage. The walk is replayed from the
+    /// Resumes an execution that was interrupted (a node crashed or shut down mid-run) or is
+    /// paused, from the step history in the storage. The walk is replayed from the
     /// first step: every step with a COMPLETED row is skipped and its recorded output feeds
     /// the next step, so only unfinished steps run. A completed step is reused only if its
     /// recorded input equals the input the replay computes; otherwise it runs again and a
     /// warning is logged (a definition changed under the same version is caught only by this
     /// guard). The rules live in the `resume` module.
     ///
-    /// ## Crash semantics
+    /// # Crash semantics
     /// - A row a crashed attempt left RUNNING is closed as CANCELLED ("interrupted;
     ///   superseded by attempt N") and the step runs again as attempt N, the highest
     ///   recorded attempt plus one. The interrupted attempt counts against the step's
@@ -437,7 +417,7 @@ impl WorkflowExecutor {
     /// - The history is read once. If it cannot be read the resume fails with a `Storage`
     ///   error; it never starts over from step 0.
     ///
-    /// ## Single caller only
+    /// # Single caller only
     /// This function does not heartbeat and takes no claim. It is for a caller that already
     /// knows nobody else runs the execution (a single-node embedding, a test, or a recovery
     /// service that just claimed it). It is NOT safe to run concurrently with another resume
@@ -451,16 +431,10 @@ impl WorkflowExecutor {
     /// An execution that is already final (COMPLETED, FAILED, CANCELLED, TIMED_OUT) is
     /// refused with `WorkflowError::Execution` and left untouched.
     ///
-    /// ## Arguments
-    /// * `storage` - Workflow storage
-    /// * `ctx` - Tenant/namespace context of the execution (a foreign tenant's execution is
-    ///   `NotFound`)
-    /// * `execution_id` - Existing execution ID
+    /// `ctx` is the execution's tenant and namespace (a foreign tenant's execution is `NotFound`).
+    /// Returns `Ok` once the walk ended: the execution is COMPLETED, or FAILED if a step failed.
     ///
-    /// ## Returns
-    /// Ok if the walk ended (the execution is COMPLETED, or FAILED if a step failed)
-    ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if the execution, its definition or its history cannot be read or a
     /// storage write fails; `Execution` if the execution is already final; `InvalidDefinition`
     /// for a definition with repeated step ids; `ConcurrentUpdate` if a final write of this
@@ -523,7 +497,8 @@ impl WorkflowExecutor {
         let Some((heartbeat, last_beat_ms)) = heartbeat else {
             return steps.await;
         };
-        let mut beating = HeartbeatTask::spawn(heartbeat, &self.storage, ctx, execution_id, last_beat_ms);
+        let mut beating =
+            HeartbeatTask::spawn(heartbeat, &self.storage, ctx, execution_id, last_beat_ms);
         let result = tokio::select! {
             // A run that finished at the same moment wins: its records are already written
             biased;
@@ -581,38 +556,18 @@ impl WorkflowExecutor {
         let initial_input = execution.input_value().unwrap_or(json!({}));
         // The one read of the history; a failure fails the resume (see `ResumeLog::load`)
         let log = Arc::new(ResumeLog::load(self.storage.as_ref(), ctx, execution_id).await?);
-        let steps =
-            self.execute_workflow_loop(ctx, execution_id, &definition, initial_input, log);
+        let steps = self.execute_workflow_loop(ctx, execution_id, &definition, initial_input, log);
         self.supervised(steps, ctx, execution_id, heartbeat.zip(last_beat))
             .await
     }
 
-    /// Execute the workflow step-by-step loop
+    /// The step loop shared by `start_execution()` and `execute_from_state()`: walks the steps
+    /// in `next` order (else definition order), follows choice branches, and guards against a
+    /// cycle by tracking visited steps. Steps `log` records as completed are skipped (the log is
+    /// empty for a new execution).
     ///
-    /// ## Purpose
-    /// Extracted common logic for executing workflow steps sequentially or via custom ordering.
-    /// Used by both `start_execution()` and `execute_from_state()`.
-    ///
-    /// ## Implementation
-    /// - Builds step lookup map for fast access by ID
-    /// - Tracks visited steps to prevent infinite loops
-    /// - Handles Choice step branching
-    /// - Supports custom ordering via `step.next` field
-    /// - Falls back to sequential ordering
-    ///
-    /// ## Arguments
-    /// * `ctx` - Tenant/namespace context that owns the execution
-    /// * `execution_id` - Workflow execution ID
-    /// * `definition` - Workflow definition
-    /// * `initial_input` - Starting input for workflow
-    /// * `log` - The history to resume from (empty for a new execution); steps it records as
-    ///   completed are skipped
-    ///
-    /// ## Returns
-    /// Ok if workflow completes successfully
-    ///
-    /// ## Errors
-    /// WorkflowError if step execution fails
+    /// # Errors
+    /// `WorkflowError` if step execution fails.
     async fn execute_workflow_loop(
         &self,
         ctx: &RequestContext,
@@ -681,7 +636,9 @@ impl WorkflowExecutor {
         output: Value,
     ) -> Result<(), WorkflowError> {
         // One write: a crash cannot leave an output without its COMPLETED status
-        self.storage.complete_execution(ctx, execution_id, output).await
+        self.storage
+            .complete_execution(ctx, execution_id, output)
+            .await
     }
 
     /// Mark the execution failed because `step` failed; the step's own record holds the error.
@@ -793,7 +750,6 @@ impl WorkflowExecutor {
         }
         Ok(attempt)
     }
-
 }
 
 mod choice;

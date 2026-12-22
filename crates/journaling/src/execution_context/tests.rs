@@ -61,16 +61,28 @@ async fn a_live_step_runs_once_and_is_journaled_with_the_next_sequence() {
     ctx.begin_message(1);
     ctx.restore_sequence(1);
 
-    let result = ctx.run("fetch", SideEffectType::SideEffectTypeFileIo, op(&runs, b"data")).await.unwrap();
+    let result = ctx
+        .run(
+            "fetch",
+            SideEffectType::SideEffectTypeFileIo,
+            op(&runs, b"data"),
+        )
+        .await
+        .unwrap();
 
     assert_eq!(result, b"data");
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let entries = storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].sequence, 2);
-    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else { panic!() };
+    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else {
+        panic!()
+    };
     assert_eq!(effect.effect_id, "fetch");
-    assert_eq!(effect.effect_type, SideEffectType::SideEffectTypeFileIo as i32);
+    assert_eq!(
+        effect.effect_type,
+        SideEffectType::SideEffectTypeFileIo as i32
+    );
     assert_eq!(effect.response, b"data");
 }
 
@@ -84,17 +96,34 @@ async fn a_replayed_step_returns_the_journaled_value_without_running() {
 
     assert_eq!(result, b"journaled");
     assert_eq!(runs.load(Ordering::SeqCst), 0);
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty(), "replay writes nothing");
+    assert!(
+        storage
+            .replay_from(&req_ctx(), "actor-1", 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "replay writes nothing"
+    );
 }
 
 #[tokio::test]
 async fn reused_names_resolve_by_position_within_the_message() {
     let (ctx, _) = context(true).await;
     let runs = Arc::new(AtomicU32::new(0));
-    ctx.begin_replayed_message(7, vec![step("poll", b"first"), step("poll", b"second")], false);
+    ctx.begin_replayed_message(
+        7,
+        vec![step("poll", b"first"), step("poll", b"second")],
+        false,
+    );
 
-    assert_eq!(ctx.run("poll", CALL, op(&runs, b"x")).await.unwrap(), b"first");
-    assert_eq!(ctx.run("poll", CALL, op(&runs, b"x")).await.unwrap(), b"second");
+    assert_eq!(
+        ctx.run("poll", CALL, op(&runs, b"x")).await.unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        ctx.run("poll", CALL, op(&runs, b"x")).await.unwrap(),
+        b"second"
+    );
 }
 
 #[tokio::test]
@@ -102,32 +131,78 @@ async fn replaying_a_different_name_is_a_divergence() {
     let (ctx, _) = context(true).await;
     ctx.begin_replayed_message(7, vec![step("a", b"1")], false);
 
-    let err = ctx.run("b", CALL, op(&Arc::new(AtomicU32::new(0)), b"x")).await.unwrap_err();
+    let err = ctx
+        .run("b", CALL, op(&Arc::new(AtomicU32::new(0)), b"x"))
+        .await
+        .unwrap_err();
 
-    assert!(matches!(err, SideEffectError::Diverged { sequence: 7, step: 0, .. }), "{err}");
+    assert!(
+        matches!(
+            err,
+            SideEffectError::Diverged {
+                sequence: 7,
+                step: 0,
+                ..
+            }
+        ),
+        "{err}"
+    );
 }
 
 #[tokio::test]
 async fn running_past_the_journaled_steps_depends_on_whether_the_message_finished() {
     let (finished, _) = context(true).await;
     finished.begin_replayed_message(7, vec![], false);
-    let err = finished.run("extra", CALL, op(&Arc::new(AtomicU32::new(0)), b"x")).await.unwrap_err();
-    assert!(matches!(err, SideEffectError::NotJournaled { sequence: 7, step: 0, .. }), "{err}");
+    let err = finished
+        .run("extra", CALL, op(&Arc::new(AtomicU32::new(0)), b"x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SideEffectError::NotJournaled {
+                sequence: 7,
+                step: 0,
+                ..
+            }
+        ),
+        "{err}"
+    );
 
     let (unfinished, storage) = context(true).await;
     let runs = Arc::new(AtomicU32::new(0));
     unfinished.begin_replayed_message(7, vec![step("done", b"1")], true);
-    assert_eq!(unfinished.run("done", CALL, op(&runs, b"x")).await.unwrap(), b"1");
-    assert_eq!(unfinished.run("new", CALL, op(&runs, b"2")).await.unwrap(), b"2");
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "only the step past the journal ran");
-    assert_eq!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().len(), 1);
+    assert_eq!(
+        unfinished.run("done", CALL, op(&runs, b"x")).await.unwrap(),
+        b"1"
+    );
+    assert_eq!(
+        unfinished.run("new", CALL, op(&runs, b"2")).await.unwrap(),
+        b"2"
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "only the step past the journal ran"
+    );
+    assert_eq!(
+        storage
+            .replay_from(&req_ctx(), "actor-1", 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
 async fn a_step_outside_a_message_is_rejected() {
     let (ctx, _) = context(true).await;
 
-    let err = ctx.run("early", CALL, op(&Arc::new(AtomicU32::new(0)), b"x")).await.unwrap_err();
+    let err = ctx
+        .run("early", CALL, op(&Arc::new(AtomicU32::new(0)), b"x"))
+        .await
+        .unwrap_err();
 
     assert!(matches!(err, SideEffectError::OutsideMessage(name) if name == "early"));
 }
@@ -142,15 +217,23 @@ async fn a_failed_step_is_journaled_and_replays_as_the_same_failure() {
 
     assert!(matches!(&err, SideEffectError::Failed { message, .. } if message == "no route"));
     let entries = storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap();
-    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else { panic!() };
+    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else {
+        panic!()
+    };
     assert_eq!(effect.error, "no route");
 
     ctx.begin_replayed_message(
         1,
-        vec![ReplayedStep { name: "call".to_string(), outcome: Err("no route".to_string()) }],
+        vec![ReplayedStep {
+            name: "call".to_string(),
+            outcome: Err("no route".to_string()),
+        }],
         false,
     );
-    let replayed = ctx.run("call", CALL, op(&Arc::new(AtomicU32::new(0)), b"x")).await.unwrap_err();
+    let replayed = ctx
+        .run("call", CALL, op(&Arc::new(AtomicU32::new(0)), b"x"))
+        .await
+        .unwrap_err();
     assert!(matches!(&replayed, SideEffectError::Failed { message, .. } if message == "no route"));
 }
 
@@ -160,21 +243,33 @@ async fn with_caching_disabled_steps_run_every_time_and_nothing_is_journaled() {
     let runs = Arc::new(AtomicU32::new(0));
     ctx.begin_replayed_message(1, vec![step("a", b"journaled")], false);
 
-    assert_eq!(ctx.run("a", CALL, op(&runs, b"live")).await.unwrap(), b"live");
+    assert_eq!(
+        ctx.run("a", CALL, op(&runs, b"live")).await.unwrap(),
+        b"live"
+    );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+    assert!(storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn step_state_is_dropped_when_the_message_ends() {
     let (ctx, _) = context(true).await;
-    let steps = (0..1_000).map(|i| step(&format!("s{i}"), &[0u8; 64])).collect();
+    let steps = (0..1_000)
+        .map(|i| step(&format!("s{i}"), &[0u8; 64]))
+        .collect();
 
     ctx.begin_replayed_message(1, steps, false);
     assert_eq!(ctx.state().message.as_ref().unwrap().replayed.len(), 1_000);
     ctx.end_message();
 
-    assert!(ctx.state().message.is_none(), "no per-message state outlives the message");
+    assert!(
+        ctx.state().message.is_none(),
+        "no per-message state outlives the message"
+    );
 }
 
 #[tokio::test]
@@ -182,7 +277,9 @@ async fn consumed_steps_are_released_as_replay_advances() {
     let (ctx, _) = context(true).await;
     ctx.begin_replayed_message(1, vec![step("a", b"1"), step("b", b"2")], false);
 
-    ctx.run("a", CALL, op(&Arc::new(AtomicU32::new(0)), b"x")).await.unwrap();
+    ctx.run("a", CALL, op(&Arc::new(AtomicU32::new(0)), b"x"))
+        .await
+        .unwrap();
 
     assert_eq!(ctx.state().message.as_ref().unwrap().replayed.len(), 1);
 }
@@ -193,10 +290,15 @@ async fn the_sequence_allocator_continues_from_a_restored_value() {
     ctx.restore_sequence(41);
     ctx.begin_message(42);
 
-    ctx.run("a", CALL, op(&Arc::new(AtomicU32::new(0)), b"x")).await.unwrap();
+    ctx.run("a", CALL, op(&Arc::new(AtomicU32::new(0)), b"x"))
+        .await
+        .unwrap();
 
     assert_eq!(ctx.current_sequence(), 42);
-    assert_eq!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap()[0].sequence, 42);
+    assert_eq!(
+        storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap()[0].sequence,
+        42
+    );
 }
 
 #[tokio::test]
@@ -223,13 +325,20 @@ async fn a_live_claim_then_record_journals_the_outcome_at_the_next_sequence() {
     let SideEffectClaim::Live(step) = ctx.claim("fetch").await.unwrap() else {
         panic!("a live message claims a live step");
     };
-    ctx.record(step, "fetch", CALL, Ok(b"data".to_vec())).await.unwrap();
+    ctx.record(step, "fetch", CALL, Ok(b"data".to_vec()))
+        .await
+        .unwrap();
 
     let entries = storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].sequence, 2);
-    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else { panic!() };
-    assert_eq!((effect.effect_id.as_str(), effect.response.as_slice()), ("fetch", &b"data"[..]));
+    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else {
+        panic!()
+    };
+    assert_eq!(
+        (effect.effect_id.as_str(), effect.response.as_slice()),
+        ("fetch", &b"data"[..])
+    );
 }
 
 #[tokio::test]
@@ -240,22 +349,39 @@ async fn a_replayed_claim_serves_the_journaled_outcome_and_writes_nothing() {
     let claim = ctx.claim("fetch").await.unwrap();
 
     assert!(matches!(claim, SideEffectClaim::Replayed(Ok(ref v)) if v == b"journaled"));
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+    assert!(storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn a_recorded_failure_replays_as_the_same_failure() {
     let (ctx, _) = context(true).await;
     ctx.begin_message(1);
-    let SideEffectClaim::Live(step) = ctx.claim("call").await.unwrap() else { panic!() };
-    ctx.record(step, "call", CALL, Err("no route".to_string())).await.unwrap();
+    let SideEffectClaim::Live(step) = ctx.claim("call").await.unwrap() else {
+        panic!()
+    };
+    ctx.record(step, "call", CALL, Err("no route".to_string()))
+        .await
+        .unwrap();
     ctx.end_message();
 
-    let entries = ctx.storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap();
-    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else { panic!() };
+    let entries = ctx
+        .storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap();
+    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else {
+        panic!()
+    };
     ctx.begin_replayed_message(
         1,
-        vec![ReplayedStep { name: "call".into(), outcome: Err(effect.error.clone()) }],
+        vec![ReplayedStep {
+            name: "call".into(),
+            outcome: Err(effect.error.clone()),
+        }],
         false,
     );
 
@@ -268,51 +394,103 @@ async fn a_recorded_failure_replays_as_the_same_failure() {
 async fn a_record_after_its_message_ended_is_rejected() {
     let (ctx, storage) = context(true).await;
     ctx.begin_message(1);
-    let SideEffectClaim::Live(step) = ctx.claim("late").await.unwrap() else { panic!() };
+    let SideEffectClaim::Live(step) = ctx.claim("late").await.unwrap() else {
+        panic!()
+    };
     ctx.end_message();
 
-    let err = ctx.record(step, "late", CALL, Ok(Vec::new())).await.unwrap_err();
+    let err = ctx
+        .record(step, "late", CALL, Ok(Vec::new()))
+        .await
+        .unwrap_err();
 
     assert!(matches!(err, SideEffectError::OutsideMessage(name) if name == "late"));
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+    assert!(storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn a_record_with_a_step_of_another_message_is_rejected() {
     let (ctx, storage) = context(true).await;
     ctx.begin_message(1);
-    let SideEffectClaim::Live(old) = ctx.claim("a").await.unwrap() else { panic!() };
+    let SideEffectClaim::Live(old) = ctx.claim("a").await.unwrap() else {
+        panic!()
+    };
     ctx.end_message();
     ctx.begin_message(2);
 
-    let err = ctx.record(old, "a", CALL, Ok(Vec::new())).await.unwrap_err();
+    let err = ctx
+        .record(old, "a", CALL, Ok(Vec::new()))
+        .await
+        .unwrap_err();
 
-    assert!(matches!(err, SideEffectError::StaleStep { sequence: 1, step: 0, .. }), "{err}");
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+    assert!(
+        matches!(
+            err,
+            SideEffectError::StaleStep {
+                sequence: 1,
+                step: 0,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert!(storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn without_caching_a_claim_is_live_and_a_record_writes_nothing() {
     let (ctx, storage) = context(false).await;
 
-    let SideEffectClaim::Live(step) = ctx.claim("x").await.unwrap() else { panic!() };
-    ctx.record(step, "x", CALL, Ok(b"v".to_vec())).await.unwrap();
+    let SideEffectClaim::Live(step) = ctx.claim("x").await.unwrap() else {
+        panic!()
+    };
+    ctx.record(step, "x", CALL, Ok(b"v".to_vec()))
+        .await
+        .unwrap();
 
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+    assert!(storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn records_must_follow_the_claim_order_and_each_step_records_once() {
     let (ctx, storage) = context(true).await;
     ctx.begin_message(1);
-    let SideEffectClaim::Live(first) = ctx.claim("a").await.unwrap() else { panic!() };
-    let SideEffectClaim::Live(second) = ctx.claim("b").await.unwrap() else { panic!() };
+    let SideEffectClaim::Live(first) = ctx.claim("a").await.unwrap() else {
+        panic!()
+    };
+    let SideEffectClaim::Live(second) = ctx.claim("b").await.unwrap() else {
+        panic!()
+    };
 
-    let early = ctx.record(second, "b", CALL, Ok(Vec::new())).await.unwrap_err();
-    assert!(matches!(early, SideEffectError::OutOfOrder { step: 1, .. }), "{early}");
+    let early = ctx
+        .record(second, "b", CALL, Ok(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(early, SideEffectError::OutOfOrder { step: 1, .. }),
+        "{early}"
+    );
     ctx.record(first, "a", CALL, Ok(Vec::new())).await.unwrap();
-    let twice = ctx.record(first, "a", CALL, Ok(Vec::new())).await.unwrap_err();
-    assert!(matches!(twice, SideEffectError::OutOfOrder { step: 0, .. }), "{twice}");
+    let twice = ctx
+        .record(first, "a", CALL, Ok(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(twice, SideEffectError::OutOfOrder { step: 0, .. }),
+        "{twice}"
+    );
     ctx.record(second, "b", CALL, Ok(Vec::new())).await.unwrap();
 
     let names: Vec<_> = storage
@@ -325,17 +503,33 @@ async fn records_must_follow_the_claim_order_and_each_step_records_once() {
             _ => None,
         })
         .collect();
-    assert_eq!(names, ["a", "b"], "the journal holds each step once, in claim order");
+    assert_eq!(
+        names,
+        ["a", "b"],
+        "the journal holds each step once, in claim order"
+    );
 }
 
 #[tokio::test]
 async fn a_record_for_a_different_name_than_the_claim_is_rejected() {
     let (ctx, storage) = context(true).await;
     ctx.begin_message(1);
-    let SideEffectClaim::Live(step) = ctx.claim("a").await.unwrap() else { panic!() };
+    let SideEffectClaim::Live(step) = ctx.claim("a").await.unwrap() else {
+        panic!()
+    };
 
-    let err = ctx.record(step, "other", CALL, Ok(Vec::new())).await.unwrap_err();
+    let err = ctx
+        .record(step, "other", CALL, Ok(Vec::new()))
+        .await
+        .unwrap_err();
 
-    assert!(matches!(err, SideEffectError::OutOfOrder { step: 0, .. }), "{err}");
-    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+    assert!(
+        matches!(err, SideEffectError::OutOfOrder { step: 0, .. }),
+        "{err}"
+    );
+    assert!(storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .is_empty());
 }

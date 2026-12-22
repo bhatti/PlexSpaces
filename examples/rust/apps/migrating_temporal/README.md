@@ -67,3 +67,7 @@ cd examples/rust/apps/migrating_temporal
 ## References
 
 - [Rust embedded example](../../embedded/migrating_temporal) (in-process Node + WorkflowBehavior)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md) · [Durability and workflows](../../../../docs/durability.md)

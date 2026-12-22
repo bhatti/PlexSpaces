@@ -2,6 +2,8 @@
 
 Production-grade observability pipeline built with PlexSpaces — Go WASM implementation.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 Ingests syslog/HTTP/security/infra events, applies configurable pipeline functions (parse, mask PII, enrich, rename, drop, sample), routes by rules, and formats for sinks (Splunk HEC, Datadog, S3 Parquet).
 
 ## Architecture

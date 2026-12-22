@@ -18,16 +18,12 @@
 
 //! Backend-neutral helpers for building and reading workflow definitions
 //!
-//! ## Purpose
 //! Constructors and accessors for [`WorkflowDefinition`] and [`Step`] that convert between the
 //! protobuf representation (a step's config is a protobuf `Value`, its successor is the first
 //! `depends_on` entry) and the `serde_json` values the executor and tests work with.
 //!
-//! ## Architecture Context
-//! These functions know nothing about persistence. They lived in the SQL backend until the
-//! storage became a trait ([`WorkflowStorage`](super::WorkflowStorage)); the executor, the
-//! services, the SQL and DynamoDB backends and the tests all use them from here, so no
-//! consumer depends on a particular backend to build a definition.
+//! These functions know nothing about persistence: the executor, the services, both backends
+//! and the tests all build definitions through them, so none depends on a particular backend.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -95,7 +91,7 @@ pub const MAX_STEP_WIDTH: usize = 1_000;
 
 /// How many items of a map step run at once when the step sets no `max_concurrency`. Decision:
 /// a bounded default instead of "all items", so a map over many items does not open that many
-/// storage writes at once. A step that wants more sets `max_concurrency` (up to the width).
+/// storage writes at once. A step that wants more sets `max_concurrency` (up to the runner's `max_map_concurrency`).
 pub const DEFAULT_MAP_CONCURRENCY: usize = 64;
 
 /// Refuses a definition in which two steps would be recorded under one id, or in which a
@@ -153,7 +149,10 @@ pub fn validate_definition(def: &WorkflowDefinition) -> Result<(), WorkflowError
                 }
             }
             StepType::StepTypeMap => {
-                let items = config.get("items").and_then(Value::as_array).map_or(0, Vec::len);
+                let items = config
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
                 check_width(def, step, "items", items)?;
                 for index in 0..items {
                     claim(
@@ -226,7 +225,10 @@ mod tests {
     fn assert_too_wide(result: Result<(), WorkflowError>, what: &str) {
         match result {
             Err(WorkflowError::InvalidDefinition(message)) => {
-                assert!(message.contains(what) && message.contains("'wide'"), "{message}");
+                assert!(
+                    message.contains(what) && message.contains("'wide'"),
+                    "{message}"
+                );
                 assert!(message.contains(&MAX_STEP_WIDTH.to_string()), "{message}");
             }
             other => panic!("expected InvalidDefinition, got {other:?}"),

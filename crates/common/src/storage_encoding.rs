@@ -88,7 +88,10 @@ mod tests {
 
     #[test]
     fn placeholders_are_numbered_in_order() {
-        assert_eq!(numbered_placeholders("a = ? AND b = ?"), "a = $1 AND b = $2");
+        assert_eq!(
+            numbered_placeholders("a = ? AND b = ?"),
+            "a = $1 AND b = $2"
+        );
         assert_eq!(numbered_placeholders("no params"), "no params");
     }
 }

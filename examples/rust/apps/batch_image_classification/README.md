@@ -119,3 +119,7 @@ The example prints:
 - This is a synthetic inference benchmark, not a model-serving integration.
 - The goal is to validate parallel distribution, metrics, and SDK/WIT usage without host-only ML runtimes.
 - The example uses the shared workspace `target/` directory and debug builds by default.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

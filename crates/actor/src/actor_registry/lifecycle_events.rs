@@ -121,7 +121,10 @@ impl ActorRegistry {
             return Err(TooManyLifecycleSubscribers);
         }
         let (sender, events) = mpsc::channel(LIFECYCLE_SUBSCRIBER_CAPACITY);
-        let id = self.lifecycle_subscribers.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .lifecycle_subscribers
+            .next_id
+            .fetch_add(1, Ordering::Relaxed);
         subscribers.push(LifecycleSubscriber {
             id,
             tenant_id,
@@ -169,7 +172,8 @@ impl ActorRegistry {
                     // Deliberately without tenant or namespace labels: the drop is a property
                     // of one slow subscriber (a system-scope subscriber receives every
                     // tenant's events), not of the tenant that produced the event.
-                    metrics::counter!("plexspaces_actor_lifecycle_events_dropped_total").increment(1);
+                    metrics::counter!("plexspaces_actor_lifecycle_events_dropped_total")
+                        .increment(1);
                     true
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -194,7 +198,11 @@ mod tests {
     use plexspaces_proto::v1::actor::ActorCreated;
 
     async fn registry() -> ActorRegistry {
-        ActorRegistry::new("node".to_string(), crate::in_memory_object_registry().await, std::sync::Arc::new(crate::NoMetricScopes))
+        ActorRegistry::new(
+            "node".to_string(),
+            crate::in_memory_object_registry().await,
+            std::sync::Arc::new(crate::NoMetricScopes),
+        )
     }
 
     fn scope(tenant: &str) -> RequestContext {
@@ -209,8 +217,12 @@ mod tests {
     #[tokio::test]
     async fn a_subscriber_receives_only_the_events_of_its_tenant() {
         let registry = registry().await;
-        let mut a = registry.subscribe_lifecycle_events(&scope("tenant-a")).unwrap();
-        let mut system = registry.subscribe_lifecycle_events(&RequestContext::system_admin()).unwrap();
+        let mut a = registry
+            .subscribe_lifecycle_events(&scope("tenant-a"))
+            .unwrap();
+        let mut system = registry
+            .subscribe_lifecycle_events(&RequestContext::system_admin())
+            .unwrap();
 
         registry.publish_lifecycle_event(created("tenant-b", "b1"));
         registry.publish_lifecycle_event(created("tenant-a", "a1"));
@@ -246,7 +258,11 @@ mod tests {
         let dropped = registry.subscribe_lifecycle_events(&scope("t")).unwrap();
         let _kept = registry.subscribe_lifecycle_events(&scope("t")).unwrap();
         drop(dropped);
-        assert_eq!(registry.lifecycle_subscriber_count(), 2, "nothing prunes it yet");
+        assert_eq!(
+            registry.lifecycle_subscriber_count(),
+            2,
+            "nothing prunes it yet"
+        );
 
         // An event of another tenant would not have reached the dropped subscriber.
         registry.publish_lifecycle_event(created("other-tenant", "x"));
@@ -263,7 +279,9 @@ mod tests {
         }
 
         assert_eq!(
-            registry.subscribe_lifecycle_events(&scope("t")).unwrap_err(),
+            registry
+                .subscribe_lifecycle_events(&scope("t"))
+                .unwrap_err(),
             TooManyLifecycleSubscribers
         );
 
@@ -274,7 +292,9 @@ mod tests {
         let second = registry.subscribe_lifecycle_events(&scope("t"));
         assert!(first.is_ok() && second.is_ok());
         assert_eq!(
-            registry.subscribe_lifecycle_events(&scope("t")).unwrap_err(),
+            registry
+                .subscribe_lifecycle_events(&scope("t"))
+                .unwrap_err(),
             TooManyLifecycleSubscribers
         );
     }
@@ -293,6 +313,10 @@ mod tests {
             received += 1;
         }
         assert_eq!(received, LIFECYCLE_SUBSCRIBER_CAPACITY);
-        assert_eq!(registry.lifecycle_subscriber_count(), 1, "a full queue is not a closed one");
+        assert_eq!(
+            registry.lifecycle_subscriber_count(),
+            1,
+            "a full queue is not a closed one"
+        );
     }
 }

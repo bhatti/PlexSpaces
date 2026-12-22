@@ -45,16 +45,11 @@ use crate::grpc_request_context::{
 use crate::service_locator_trait::ServiceLocator as ServiceLocatorTrait;
 use crate::{ActorId, RequestContext, RequestContextError, RequestContextExt};
 
-/// `PermissionDenied` unless the caller's grant covers `namespace`.
-///
-/// # Purpose
-/// The one decision "may this caller name this namespace", as a gRPC status.
-///
-/// # Architecture Context
-/// Called by every service for each namespace a request names besides its context's own; see the
-/// module documentation for the rule and the rejected alternative.
+/// `PermissionDenied` unless the caller's grant covers `namespace`. Services call it for each
+/// namespace a request names besides its context's own.
 pub fn authorize(ctx: &RequestContext, namespace: &str) -> Result<(), Status> {
-    ctx.authorize_namespace(namespace).map_err(|e| refusal(ctx, namespace, &e))
+    ctx.authorize_namespace(namespace)
+        .map_err(|e| refusal(ctx, namespace, &e))
 }
 
 /// Authorizes the namespace a service's own request context ended up with (the chokepoint of a
@@ -73,7 +68,8 @@ pub fn authorize_context(ctx: &RequestContext) -> Result<(), Status> {
 /// The context for work in `namespace` on behalf of the caller `ctx`: authorizes, then keeps the
 /// caller's `auth_enabled` and grant (see `RequestContextExt::derive_in_namespace`).
 pub fn derive(ctx: &RequestContext, namespace: &str) -> Result<RequestContext, Status> {
-    ctx.derive_in_namespace(namespace).map_err(|e| refusal(ctx, namespace, &e))
+    ctx.derive_in_namespace(namespace)
+        .map_err(|e| refusal(ctx, namespace, &e))
 }
 
 fn refusal(ctx: &RequestContext, namespace: &str, error: &RequestContextError) -> Status {
@@ -172,7 +168,10 @@ pub fn listable_namespaces(caller: &RequestContext) -> Option<Vec<String>> {
 /// somewhere downstream would then route it into a namespace nobody authorized).
 pub fn authorize_embedded(ctx: &RequestContext, target: &str) -> Result<(), Status> {
     authorize_parsed(ctx, target, |target| {
-        if ["//", "::", "@"].iter().any(|separator| target.contains(separator)) {
+        if ["//", "::", "@"]
+            .iter()
+            .any(|separator| target.contains(separator))
+        {
             Err(Status::invalid_argument("not a valid canonical actor id"))
         } else {
             Ok(())
@@ -217,16 +216,22 @@ mod tests {
         let restricted = caller("a", &["a"]);
         assert!(authorize_if_canonical(&restricted, "x//t::a@node1").is_ok());
         assert_eq!(
-            authorize_if_canonical(&restricted, "x//t::b@node1").unwrap_err().code(),
+            authorize_if_canonical(&restricted, "x//t::b@node1")
+                .unwrap_err()
+                .code(),
             tonic::Code::PermissionDenied
         );
         for arbitrary in ["worker@host", "a::b", "x//t@node1", "plain"] {
-            assert!(authorize_if_canonical(&restricted, arbitrary).is_ok(), "{arbitrary}");
+            assert!(
+                authorize_if_canonical(&restricted, arbitrary).is_ok(),
+                "{arbitrary}"
+            );
         }
     }
 
     fn caller(namespace: &str, held: &[&str]) -> RequestContext {
-        let mut skeleton = RequestContext::new_without_auth("t1".to_string(), namespace.to_string());
+        let mut skeleton =
+            RequestContext::new_without_auth("t1".to_string(), namespace.to_string());
         skeleton.allowed_namespaces = held.iter().map(|n| n.to_string()).collect();
         RequestContext::from_auth(skeleton, true, None).unwrap()
     }
@@ -252,10 +257,16 @@ mod tests {
     #[test]
     fn a_list_shows_whoever_may_name_the_empty_namespace_everything_and_the_rest_their_grant() {
         assert_eq!(listable_namespaces(&caller("a", &["*"])), None);
-        assert_eq!(listable_namespaces(&caller("a", &["a"]).with_admin(true)), None);
+        assert_eq!(
+            listable_namespaces(&caller("a", &["a"]).with_admin(true)),
+            None
+        );
         assert_eq!(listable_namespaces(&RequestContext::system_admin()), None);
         assert_eq!(
-            listable_namespaces(&RequestContext::new_without_auth("t1".to_string(), String::new())),
+            listable_namespaces(&RequestContext::new_without_auth(
+                "t1".to_string(),
+                String::new()
+            )),
             None
         );
         assert_eq!(
@@ -267,7 +278,10 @@ mod tests {
     #[test]
     fn a_grant_that_lists_nothing_filters_to_the_empty_set_which_is_not_all() {
         assert_eq!(listable_namespaces(&caller("", &[])), Some(Vec::new()));
-        assert_eq!(listable_namespaces(&caller("", &["a", "b"])).map(|s| s.len()), Some(2));
+        assert_eq!(
+            listable_namespaces(&caller("", &["a", "b"])).map(|s| s.len()),
+            Some(2)
+        );
     }
 
     #[test]
@@ -275,7 +289,10 @@ mod tests {
         let derived = derive(&caller("a", &["a", "b"]), "b").unwrap();
         assert_eq!(derived.namespace(), "b");
         assert_eq!(derived.allowed_namespaces, ["a", "b"]);
-        assert_eq!(derive(&caller("a", &["a"]), "b").unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            derive(&caller("a", &["a"]), "b").unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
 
         assert!(authorize_context(&caller("a", &["a"])).is_ok());
         assert_eq!(
@@ -290,7 +307,9 @@ mod tests {
         let restricted = caller("a", &["a"]);
         assert!(authorize_embedded(&restricted, "x//t::a@node1").is_ok());
         assert_eq!(
-            authorize_embedded(&restricted, "x//t::b@node1").unwrap_err().code(),
+            authorize_embedded(&restricted, "x//t::b@node1")
+                .unwrap_err()
+                .code(),
             tonic::Code::PermissionDenied
         );
         // Names free of every separator carry no namespace of their own.
@@ -301,9 +320,17 @@ mod tests {
     #[test]
     fn a_name_with_a_separator_that_does_not_parse_is_invalid_not_bare() {
         let restricted = caller("a", &["a"]);
-        for malformed in ["x//t::b", "x//t@node1", "t::b@node1", "worker@node1", "a::b"] {
+        for malformed in [
+            "x//t::b",
+            "x//t@node1",
+            "t::b@node1",
+            "worker@node1",
+            "a::b",
+        ] {
             assert_eq!(
-                authorize_embedded(&restricted, malformed).unwrap_err().code(),
+                authorize_embedded(&restricted, malformed)
+                    .unwrap_err()
+                    .code(),
                 tonic::Code::InvalidArgument,
                 "{malformed}"
             );
@@ -325,10 +352,22 @@ mod tests {
         let build = |md: &MetadataMap, fallback| {
             authorized_context_from_metadata(md, &layered, &Default::default(), fallback, "ctx: ")
         };
-        let own = md(&[("x-tenant-id", "t1"), ("x-namespace", "a"), (crate::ALLOWED_NAMESPACES_HEADER, "a")]);
-        assert_eq!(build(&own, FallbackStatus::InvalidArgument).unwrap().namespace(), "a");
+        let own = md(&[
+            ("x-tenant-id", "t1"),
+            ("x-namespace", "a"),
+            (crate::ALLOWED_NAMESPACES_HEADER, "a"),
+        ]);
+        assert_eq!(
+            build(&own, FallbackStatus::InvalidArgument)
+                .unwrap()
+                .namespace(),
+            "a"
+        );
 
-        let no_namespace = md(&[("x-tenant-id", "t1"), (crate::ALLOWED_NAMESPACES_HEADER, "a")]);
+        let no_namespace = md(&[
+            ("x-tenant-id", "t1"),
+            (crate::ALLOWED_NAMESPACES_HEADER, "a"),
+        ]);
         let denied = build(&no_namespace, FallbackStatus::InvalidArgument).unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
 
@@ -339,7 +378,10 @@ mod tests {
 
         // A request that skipped the layer carries no marker: unauthenticated whatever it sends,
         // and whatever fallback the service uses for other failures.
-        for fallback in [FallbackStatus::InvalidArgument, FallbackStatus::Unauthenticated] {
+        for fallback in [
+            FallbackStatus::InvalidArgument,
+            FallbackStatus::Unauthenticated,
+        ] {
             let bypassed = authorized_context_from_metadata(
                 &own,
                 &tonic::codegen::http::Extensions::new(),

@@ -25,10 +25,10 @@
 //! - Application lifecycle (start/stop/health)
 //! - Error handling (invalid modules, missing runtime, etc.)
 
+use super::test_helpers::deployer;
 use super::test_helpers::{app_request_with_tenant, app_tenant_ctx};
 use plexspaces_actor::{
-    ActorId, ApplicationManager, RequestContext, RequestContextExt,
-    ServiceLocator,
+    ActorId, ApplicationManager, RequestContext, RequestContextExt, ServiceLocator,
 };
 use plexspaces_journaling::{virtual_actor_facet_to_lifecycle_facet, VirtualActorFacet};
 use plexspaces_node::Node;
@@ -36,7 +36,6 @@ use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, AskReplyRequest,
 };
-use super::test_helpers::deployer;
 use plexspaces_proto::application::v1::{
     application_deploy_service_server::ApplicationDeployService,
     application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
@@ -224,7 +223,8 @@ async fn test_deploy_wasm_application_success() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -275,7 +275,8 @@ async fn test_deploy_wasm_application_invalid_module() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -323,7 +324,8 @@ async fn test_deploy_wasm_application_missing_fields() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -370,7 +372,8 @@ async fn test_get_wasm_application_status() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -407,7 +410,8 @@ async fn test_get_wasm_application_status() {
     let status_service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -436,9 +440,10 @@ async fn test_get_wasm_application_status() {
             request_id: ulid::Ulid::new().to_string(),
             application_id: "test-app-003".to_string(),
         });
-        request
-            .metadata_mut()
-            .insert("x-tenant-id", MetadataValue::try_from("other-tenant").unwrap());
+        request.metadata_mut().insert(
+            "x-tenant-id",
+            MetadataValue::try_from("other-tenant").unwrap(),
+        );
         request
     };
     let other = status_service
@@ -446,7 +451,10 @@ async fn test_get_wasm_application_status() {
         .await
         .expect("status of an unknown application is a response, not an error")
         .into_inner();
-    assert!(other.application.is_none(), "another tenant must not see the application");
+    assert!(
+        other.application.is_none(),
+        "another tenant must not see the application"
+    );
 }
 
 #[tokio::test]
@@ -457,7 +465,8 @@ async fn test_list_wasm_applications() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -519,7 +528,8 @@ async fn test_get_nonexistent_wasm_application_status() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -554,7 +564,8 @@ async fn test_deploy_wasm_application_with_supervisor_tree() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -605,7 +616,8 @@ async fn test_undeploy_wasm_application_with_supervisor_tree() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -646,8 +658,9 @@ async fn test_undeploy_wasm_application_with_supervisor_tree() {
 
     // Verify application is unregistered (undeploy stops then unregisters)
     let app_manager = node.application_manager();
-    let app_state: Option<plexspaces_proto::v1::application::ApplicationState> =
-        app_manager.get_state(&app_tenant_ctx(), "shutdown-app-001").await;
+    let app_state: Option<plexspaces_proto::v1::application::ApplicationState> = app_manager
+        .get_state(&app_tenant_ctx(), "shutdown-app-001")
+        .await;
     assert!(
         app_state.is_none(),
         "Application should be unregistered after undeploy"
@@ -676,7 +689,8 @@ async fn test_wasm_undeploy_cleanup_instances_and_module() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -891,7 +905,8 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -908,14 +923,21 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
         .await
         .expect("VirtualActorManager should be registered");
     virtual_actor_manager
-        .register_virtual_actor_definition(
-            plexspaces_test_utils::actors::virtual_actor_type_spec(
-                &actor_type.to_string(),
-                &namespace.to_string(),
-                &"test-tenant".to_string(),
-                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "10m"), ("activation_strategy", "lazy")]), plexspaces_test_utils::actors::proto_facet("durability", &[("checkpoint_interval", "5")])],
-            ),
-        )
+        .register_virtual_actor_definition(plexspaces_test_utils::actors::virtual_actor_type_spec(
+            &actor_type.to_string(),
+            &namespace.to_string(),
+            &"test-tenant".to_string(),
+            vec![
+                plexspaces_test_utils::actors::proto_facet(
+                    "virtual_actor",
+                    &[("idle_timeout", "10m"), ("activation_strategy", "lazy")],
+                ),
+                plexspaces_test_utils::actors::proto_facet(
+                    "durability",
+                    &[("checkpoint_interval", "5")],
+                ),
+            ],
+        ))
         .await
         .expect("type registration should succeed");
     virtual_actor_manager
@@ -923,13 +945,16 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
             &RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string()),
             actor_id.clone(),
             Arc::new(tokio::sync::RwLock::new(
-                virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(
-                    serde_json::json!({
-                        "idle_timeout": "10m",
-                        "activation_strategy": "lazy"
-                    }),
-                    100,
-                ).unwrap()),
+                virtual_actor_facet_to_lifecycle_facet(
+                    VirtualActorFacet::new(
+                        serde_json::json!({
+                            "idle_timeout": "10m",
+                            "activation_strategy": "lazy"
+                        }),
+                        100,
+                    )
+                    .unwrap(),
+                ),
             )),
             ActorSpawnSpec {
                 identity: Some(ActorIdentity {
@@ -1027,7 +1052,8 @@ async fn test_go_wasm_role_dispatch_virtual_actor_reactivation() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -1176,7 +1202,8 @@ async fn test_go_wasm_web_crawl_reactivation() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -1396,7 +1423,8 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -1545,8 +1573,10 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
         });
     let session_actor_id = plexspaces_actor::ActorId::from_canonical(&session_id_str)
         .expect("self_id must be a valid canonical actor ID");
-    let stop_ctx =
-        plexspaces_actor::RequestContext::new_without_auth(tenant_id.to_string(), app_id.to_string());
+    let stop_ctx = plexspaces_actor::RequestContext::new_without_auth(
+        tenant_id.to_string(),
+        app_id.to_string(),
+    );
     node.service_locator()
         .get_actor_factory()
         .await
@@ -1584,7 +1614,8 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -1715,8 +1746,10 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
         });
     let session_actor_id = plexspaces_actor::ActorId::from_canonical(&session_id_str)
         .expect("self_id must be a valid canonical actor ID");
-    let stop_ctx =
-        plexspaces_actor::RequestContext::new_without_auth(tenant_id.to_string(), app_id.to_string());
+    let stop_ctx = plexspaces_actor::RequestContext::new_without_auth(
+        tenant_id.to_string(),
+        app_id.to_string(),
+    );
     node.service_locator()
         .get_actor_factory()
         .await
@@ -1753,7 +1786,8 @@ async fn test_multi_actor_dispatch_by_actor_type() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());
@@ -1914,4 +1948,3 @@ async fn test_multi_actor_dispatch_by_actor_type() {
         echo_reply
     );
 }
-

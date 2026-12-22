@@ -13,10 +13,10 @@
 
 #[cfg(feature = "postgres-backend")]
 mod postgres_integration_tests {
+    use crate::suite::test_ctx;
     use async_trait::async_trait;
     use plexspaces_actor::Message;
     use plexspaces_facet::Facet;
-    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::PostgresJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -225,13 +225,19 @@ mod postgres_integration_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+                storage
+                    .save_checkpoint(&test_ctx(), &checkpoint)
+                    .await
+                    .unwrap();
             }
         }
 
         storage.flush().await.unwrap();
 
-        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert!(
             checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100"
@@ -283,7 +289,10 @@ mod postgres_integration_tests {
             metadata: Default::default(),
             state_schema_version: 2,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         facet.on_detach(actor_id).await.unwrap();
 
@@ -292,7 +301,10 @@ mod postgres_integration_tests {
             .on_attach(actor_id, crate::suite::attach_config())
             .await;
 
-        let error_msg = format!("{}", result.expect_err("Should fail with schema version mismatch"));
+        let error_msg = format!(
+            "{}",
+            result.expect_err("Should fail with schema version mismatch")
+        );
         assert!(
             error_msg.contains("Incompatible checkpoint schema version"),
             "Error should mention schema version"
@@ -322,7 +334,10 @@ mod postgres_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         facet.on_detach(actor_id).await.unwrap();
 

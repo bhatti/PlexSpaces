@@ -70,9 +70,7 @@ impl ApplicationManagerImpl {
     fn proto_status(
         state: &ApplicationState,
     ) -> plexspaces_proto::application::v1::ApplicationStatus {
-        // Convert ApplicationState to ApplicationStatus
-        // Note: Applications are considered "Active" (Running) when created since we haven't implemented activate/deactivate
-        // Once an application is registered, it's in active state
+        // Created and Running both map to RUNNING: there is no separate activate/deactivate state.
         use plexspaces_proto::application::v1::ApplicationStatus as ProtoApplicationStatus;
         match state {
             ApplicationState::ApplicationStateUnspecified => {
@@ -249,18 +247,43 @@ mod tests {
     #[test]
     fn every_lifecycle_state_maps_to_its_proto_status() {
         let table = [
-            (ApplicationState::ApplicationStateUnspecified, Status::ApplicationStatusUnspecified),
+            (
+                ApplicationState::ApplicationStateUnspecified,
+                Status::ApplicationStatusUnspecified,
+            ),
             // Created reads as running: a registered application is active by default.
-            (ApplicationState::ApplicationStateCreated, Status::ApplicationStatusRunning),
-            (ApplicationState::ApplicationStateStarting, Status::ApplicationStatusStarting),
-            (ApplicationState::ApplicationStateRunning, Status::ApplicationStatusRunning),
-            (ApplicationState::ApplicationStateStopping, Status::ApplicationStatusStopping),
-            (ApplicationState::ApplicationStateStopped, Status::ApplicationStatusStopped),
-            (ApplicationState::ApplicationStateFailed, Status::ApplicationStatusFailed),
+            (
+                ApplicationState::ApplicationStateCreated,
+                Status::ApplicationStatusRunning,
+            ),
+            (
+                ApplicationState::ApplicationStateStarting,
+                Status::ApplicationStatusStarting,
+            ),
+            (
+                ApplicationState::ApplicationStateRunning,
+                Status::ApplicationStatusRunning,
+            ),
+            (
+                ApplicationState::ApplicationStateStopping,
+                Status::ApplicationStatusStopping,
+            ),
+            (
+                ApplicationState::ApplicationStateStopped,
+                Status::ApplicationStatusStopped,
+            ),
+            (
+                ApplicationState::ApplicationStateFailed,
+                Status::ApplicationStatusFailed,
+            ),
         ];
 
         for (state, status) in table {
-            assert_eq!(ApplicationManagerImpl::proto_status(&state), status, "{state:?}");
+            assert_eq!(
+                ApplicationManagerImpl::proto_status(&state),
+                status,
+                "{state:?}"
+            );
         }
     }
 }

@@ -31,13 +31,13 @@
 
 use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_test_utils::wait::{run_in_virtual_time, wait_until, HANG_GUARD};
+use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 use plexspaces_workflow::*;
 use serde_json::json;
-use plexspaces_test_utils::wait::{run_in_virtual_time, wait_until, HANG_GUARD};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 
 fn executor(storage: &Arc<dyn WorkflowStorage>) -> WorkflowExecutor {
     WorkflowExecutor::new(storage.clone(), Arc::new(SimulatedStepDispatcher))
@@ -124,7 +124,9 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
+    executor(&storage)
+        .execute_from_state(&ctx, &execution_id)
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -248,10 +250,7 @@ async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Erro
     // The step's poll delays elapse in virtual time, and the run is bounded by it
     let executor = executor(&storage);
     let (result, sent) = run_in_virtual_time(async {
-        tokio::join!(
-            executor.execute_from_state(&ctx, &execution_id),
-            sender
-        )
+        tokio::join!(executor.execute_from_state(&ctx, &execution_id), sender)
     })
     .await;
 
@@ -264,7 +263,9 @@ async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Erro
         ExecutionStatus::ExecutionStatusCompleted
     );
     let history = full_history(&*storage, &ctx, &execution_id).await?;
-    let output = history[0].output_value().expect("the signal step has output");
+    let output = history[0]
+        .output_value()
+        .expect("the signal step has output");
     assert_eq!(output.get("amount").and_then(|v| v.as_u64()), Some(100));
 
     Ok(())
@@ -328,7 +329,9 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
+    executor(&storage)
+        .execute_from_state(&ctx, &execution_id)
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -418,7 +421,9 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
+    executor(&storage)
+        .execute_from_state(&ctx, &execution_id)
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -467,13 +472,20 @@ async fn test_signal_no_timeout() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     storage
-        .send_signal(&ctx, &execution_id, "notification", json!({"message": "done"}))
+        .send_signal(
+            &ctx,
+            &execution_id,
+            "notification",
+            json!({"message": "done"}),
+        )
         .await?;
 
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
+    executor(&storage)
+        .execute_from_state(&ctx, &execution_id)
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -538,7 +550,9 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
+    executor(&storage)
+        .execute_from_state(&ctx, &execution_id)
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -597,13 +611,9 @@ async fn test_simple_single_step_workflow() -> Result<(), Box<dyn std::error::Er
 
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = executor(&storage).start_execution(
-        &ctx,
-        "hello-world",
-        "1.0",
-        json!({"name": "World"}),
-    )
-    .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "hello-world", "1.0", json!({"name": "World"}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -671,7 +681,11 @@ async fn test_execution_status_transitions() -> Result<(), Box<dyn std::error::E
     );
 
     storage
-        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusCompleted)
+        .update_execution_status(
+            &ctx,
+            &execution_id,
+            ExecutionStatus::ExecutionStatusCompleted,
+        )
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -727,7 +741,11 @@ async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>>
         .await?;
 
     storage
-        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusCancelled)
+        .update_execution_status(
+            &ctx,
+            &execution_id,
+            ExecutionStatus::ExecutionStatusCancelled,
+        )
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -747,7 +765,11 @@ async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>>
         .await?;
 
     storage
-        .update_execution_status(&ctx, &execution_id2, ExecutionStatus::ExecutionStatusTimedOut)
+        .update_execution_status(
+            &ctx,
+            &execution_id2,
+            ExecutionStatus::ExecutionStatusTimedOut,
+        )
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id2).await?;
     assert_eq!(
@@ -817,8 +839,9 @@ async fn test_map_over_array() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "map-test", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "map-test", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -864,8 +887,9 @@ async fn test_map_empty_array() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "map-empty", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "map-empty", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -906,8 +930,9 @@ async fn test_map_with_failure() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "map-fail", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "map-fail", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -939,8 +964,9 @@ async fn test_map_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "map-order", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "map-order", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -994,7 +1020,10 @@ async fn test_map_max_concurrency() -> Result<(), Box<dyn std::error::Error>> {
     );
     // 10 items in batches of 3 are four waves of 50 ms: with no limit it would take one wave.
     // (The peak of three at a time is proven by `a_map_step_runs_at_most_max_concurrency_items_at_once`.)
-    assert!(took >= Duration::from_millis(200), "10 items in batches of 3 took only {took:?}");
+    assert!(
+        took >= Duration::from_millis(200),
+        "10 items in batches of 3 took only {took:?}"
+    );
 
     Ok(())
 }
@@ -1020,8 +1049,9 @@ async fn test_map_item_as_input() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "map-input", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "map-input", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1060,9 +1090,9 @@ async fn test_parallel_three_branches() -> Result<(), Box<dyn std::error::Error>
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "parallel-test", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "parallel-test", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1107,9 +1137,9 @@ async fn test_parallel_with_one_failure() -> Result<(), Box<dyn std::error::Erro
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "parallel-fail", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "parallel-fail", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1155,9 +1185,9 @@ async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Er
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "parallel-aggregate", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "parallel-aggregate", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1199,9 +1229,9 @@ async fn test_parallel_empty_branches() -> Result<(), Box<dyn std::error::Error>
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "parallel-empty", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "parallel-empty", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1242,7 +1272,10 @@ async fn test_parallel_concurrent_execution() -> Result<(), Box<dyn std::error::
     );
     // Every branch waits its 100 ms before it writes. (That the three run AT THE SAME TIME is
     // proven by `the_branches_of_a_parallel_step_are_in_flight_together`, which parks them.)
-    assert!(took >= Duration::from_millis(100), "the branches took only {took:?}");
+    assert!(
+        took >= Duration::from_millis(100),
+        "the branches took only {took:?}"
+    );
 
     Ok(())
 }
@@ -1310,9 +1343,9 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-simple", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-simple", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1381,9 +1414,9 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-default", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-default", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1458,9 +1491,9 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-numeric", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-numeric", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1527,9 +1560,9 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-boolean", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-boolean", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1586,9 +1619,9 @@ async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "choice-no-default", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "choice-no-default", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1808,8 +1841,9 @@ async fn test_wait_until_past_timestamp() -> Result<(), Box<dyn std::error::Erro
 
     // A timestamp in the past waits for nothing: the execution completes without any timer
     // being involved (the zero wait itself is covered by the executor's unit tests)
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "wait-past", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "wait-past", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1843,8 +1877,9 @@ async fn test_wait_zero_duration() -> Result<(), Box<dyn std::error::Error>> {
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "wait-zero", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "wait-zero", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1985,13 +2020,9 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = executor(&storage).start_execution(
-        &ctx,
-        "three-step",
-        "1.0",
-        json!({"user_id": 123}),
-    )
-    .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "three-step", "1.0", json!({"user_id": 123}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -2043,8 +2074,9 @@ async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Err
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "data-flow", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "data-flow", "1.0", json!({}))
+        .await?;
 
     let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 2);
@@ -2095,9 +2127,9 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "failing-workflow", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "failing-workflow", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -2121,8 +2153,14 @@ async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> 
     let retry_config = RetryPolicy {
         max_attempts: 3,
         backoff_multiplier: 2.0,
-        initial_delay: Some(prost_types::Duration { seconds: 0, nanos: 10_000_000 }),
-        max_delay: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+        initial_delay: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 10_000_000,
+        }),
+        max_delay: Some(prost_types::Duration {
+            seconds: 1,
+            nanos: 0,
+        }),
         retryable_errors: vec![],
         ..Default::default()
     };
@@ -2143,9 +2181,9 @@ async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> 
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "retry-workflow", "1.0", json!({}))
-            .await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "retry-workflow", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -2171,8 +2209,9 @@ async fn test_empty_workflow() -> Result<(), Box<dyn std::error::Error>> {
     let definition = make_workflow_definition("empty", "Empty Workflow", "1.0", vec![]);
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "empty", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "empty", "1.0", json!({}))
+        .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -2227,8 +2266,9 @@ async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>>
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        executor(&storage).start_execution(&ctx, "ordered", "1.0", json!({})).await?;
+    let execution_id = executor(&storage)
+        .start_execution(&ctx, "ordered", "1.0", json!({}))
+        .await?;
 
     let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 3);

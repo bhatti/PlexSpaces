@@ -23,17 +23,15 @@ use futures::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tonic::{Request, Response, Status};
 
+use plexspaces_actor::grpc_request_context::listable_namespaces;
 use plexspaces_actor::{
     max_histogram_bucket_upper_bound_for_labels, sum_counter_for_labels,
     sum_sample_values_for_labels, DiscoverOptions, RequestContextExt,
 };
-use plexspaces_actor::grpc_request_context::listable_namespaces;
 use plexspaces_proto::application::v1::application_service_client::ApplicationServiceClient;
 use plexspaces_proto::application::v1::{ApplicationInfo, ApplicationMetrics};
 use plexspaces_proto::common::v1::PageResponse;
-use plexspaces_proto::dashboard::v1::{
-    GetApplicationsRequest, GetApplicationsResponse,
-};
+use plexspaces_proto::dashboard::v1::{GetApplicationsRequest, GetApplicationsResponse};
 use plexspaces_proto::node::v1::NodeRegistration;
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 
@@ -209,11 +207,7 @@ fn application_row(registration: &ObjectRegistration) -> ApplicationInfo {
 
 /// Adds the routing latency of the application's namespace (`ns`) to `metrics`, using the same
 /// histogram as `record_message_routing_red` / `record_message_routing_metrics`.
-fn merge_routing_latency(
-    metrics: &mut ApplicationMetrics,
-    exposition: &str,
-    ns: &[(&str, &str)],
-) {
+fn merge_routing_latency(metrics: &mut ApplicationMetrics, exposition: &str, ns: &[(&str, &str)]) {
     let route_sum_sec = sum_sample_values_for_labels(
         exposition,
         "plexspaces_actor_message_routing_duration_seconds_sum",
@@ -350,7 +344,10 @@ impl DashboardServiceImpl {
 
         loop {
             // One row past the cap is enough to tell that the registry holds more than it.
-            let size = pager.window.batch_size.min(MAX_SCANNED_ROWS + 1 - registry_offset);
+            let size = pager
+                .window
+                .batch_size
+                .min(MAX_SCANNED_ROWS + 1 - registry_offset);
             let registrations = Self::discover_applications(
                 object_registry.as_ref(),
                 &ctx,
@@ -393,8 +390,7 @@ impl DashboardServiceImpl {
             if !req.node_id.is_empty() && registration.node_id != req.node_id {
                 continue;
             }
-            if !Self::application_matches_filters(&registration, req, tenant_id, &scope.caller)
-            {
+            if !Self::application_matches_filters(&registration, req, tenant_id, &scope.caller) {
                 continue;
             }
             pager.note_tenant(&registration.tenant_id);
@@ -456,12 +452,15 @@ impl DashboardServiceImpl {
                 continue;
             }
             if let Some(address) = self.peer_address(registration, live).await {
-                by_node.entry(registration.node_id.clone()).or_default().push(PeerQuery {
-                    index,
-                    address,
-                    name: registration.object_name.clone(),
-                    scope: row_scope(registration),
-                });
+                by_node
+                    .entry(registration.node_id.clone())
+                    .or_default()
+                    .push(PeerQuery {
+                        index,
+                        address,
+                        name: registration.object_name.clone(),
+                        scope: row_scope(registration),
+                    });
             }
         }
         let mut answers = self.query_peers(by_node, live).await;
@@ -551,15 +550,20 @@ impl DashboardServiceImpl {
         let results: Vec<PeerAnswers> = futures::stream::iter(by_node)
             .map(|(node_id, queries)| async move {
                 let mut answered = Vec::new();
-                let outcome = self.within_node_budget(
-                    "Remote application status",
-                    &node_id,
-                    PEER_CALL_TIMEOUT,
-                    self.ask_node(&node_id, &queries, &mut answered),
-                )
-                .await;
+                let outcome = self
+                    .within_node_budget(
+                        "Remote application status",
+                        &node_id,
+                        PEER_CALL_TIMEOUT,
+                        self.ask_node(&node_id, &queries, &mut answered),
+                    )
+                    .await;
                 let failure = outcome.err().map(|error| error.message().to_string());
-                PeerAnswers { node_id, answered, failure }
+                PeerAnswers {
+                    node_id,
+                    answered,
+                    failure,
+                }
             })
             .buffer_unordered(PEER_CALL_CONCURRENCY)
             .collect()
@@ -622,7 +626,10 @@ impl DashboardServiceImpl {
             .await?;
         let mut client = plexspaces_actor::grpc_client!(ApplicationServiceClient, channel);
         for query in queries {
-            match self.remote_application_status(&mut client, node_id, query).await {
+            match self
+                .remote_application_status(&mut client, node_id, query)
+                .await
+            {
                 Ok(status) => answered.push((query.index, status)),
                 // The peer answered for this row only: it keeps its registry status and the
                 // node's other rows are still asked.
@@ -652,12 +659,13 @@ impl DashboardServiceImpl {
             },
         );
         *request.metadata_mut() = Self::remote_metadata(&query.scope);
-        let response = self.peer_call(
-            "Remote application status",
-            node_id,
-            client.get_application_status(request),
-        )
-        .await?;
+        let response = self
+            .peer_call(
+                "Remote application status",
+                node_id,
+                client.get_application_status(request),
+            )
+            .await?;
         response
             .into_inner()
             .application
@@ -792,15 +800,14 @@ mod tests {
             batch_size: 100,
         });
         let admitted: Vec<bool> = (0..10).map(|_| pager.admit()).collect();
-        assert_eq!(admitted, [false, false, true, true, true, false, false, false, false, false]);
+        assert_eq!(
+            admitted,
+            [false, false, true, true, true, false, false, false, false, false]
+        );
     }
 
     /// Feeds `ids` (the matching rows, in scan order) through a pager over the window.
-    fn page_of(
-        offset: usize,
-        limit: usize,
-        ids: &[&str],
-    ) -> (Vec<String>, PageResponse) {
+    fn page_of(offset: usize, limit: usize, ids: &[&str]) -> (Vec<String>, PageResponse) {
         let mut pager = ApplicationPager::new(ApplicationWindow {
             offset,
             limit,
@@ -812,7 +819,10 @@ mod tests {
             }
         }
         let (applications, page) = pager.finish();
-        (applications.into_iter().map(|a| a.application_id).collect(), page)
+        (
+            applications.into_iter().map(|a| a.application_id).collect(),
+            page,
+        )
     }
 
     #[test]
@@ -901,7 +911,10 @@ mod tests {
         let matches = |caller: &plexspaces_actor::RequestContext| {
             DashboardServiceImpl::application_matches_filters(&app, &req, None, caller)
         };
-        assert!(matches(&holds_a), "the registered namespace decides, not the name");
+        assert!(
+            matches(&holds_a),
+            "the registered namespace decides, not the name"
+        );
         assert!(!matches(&holds_b), "the name is not the namespace");
         assert!(!matches(&none));
         assert!(matches(&wildcard));
@@ -925,7 +938,10 @@ mod tests {
 
     #[test]
     fn the_row_carries_the_registered_namespace() {
-        assert_eq!(application_row(&registration("ns-b", "ns-a")).namespace, "ns-a");
+        assert_eq!(
+            application_row(&registration("ns-b", "ns-a")).namespace,
+            "ns-a"
+        );
     }
 
     const EXPOSITION: &str = "\
@@ -951,8 +967,10 @@ plexspaces_actor_messages_routed_total{tenant_id=\"acme\",namespace=\"ns-b\"} 50
             (
                 tenant.to_string(),
                 namespace.to_string(),
-                plexspaces_actor::ActorId::from_canonical(&format!("actor//{name}::{namespace}@n1"))
-                    .expect("canonical actor id"),
+                plexspaces_actor::ActorId::from_canonical(&format!(
+                    "actor//{name}::{namespace}@n1"
+                ))
+                .expect("canonical actor id"),
             )
         };
         let actors = [

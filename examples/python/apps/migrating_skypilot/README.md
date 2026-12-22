@@ -42,3 +42,7 @@ SkyPilot uses spot VMs and user scripts that checkpoint to object storage; relau
 ## References
 
 - [SkyPilot](https://github.com/skypilot-org/skypilot)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

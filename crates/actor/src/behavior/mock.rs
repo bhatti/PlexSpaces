@@ -23,9 +23,9 @@ use plexspaces_proto::common::v1::Message;
 
 use crate::{Actor, BehaviorError, BehaviorType};
 
-/// Mock behavior for testing
+/// Test behavior that stores every message it receives and replies to none.
 pub struct MockBehavior {
-    /// List of all messages received by this behavior
+    /// Messages received so far, in arrival order.
     pub messages_received: Vec<Message>,
 }
 
@@ -36,7 +36,7 @@ impl Default for MockBehavior {
 }
 
 impl MockBehavior {
-    /// Creates a new MockBehavior instance
+    /// Creates a behavior with no messages recorded.
     pub fn new() -> Self {
         MockBehavior {
             messages_received: Vec::new(),

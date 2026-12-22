@@ -3,8 +3,6 @@
 //
 // This file is part of PlexSpaces.
 
-//! # Environment helpers for tests
-//!
 //! The AWS local environment setup (`setup_aws_local_env`) and [`EnvGuard`], the drop guard
 //! for tests that set process environment variables.
 
@@ -123,7 +121,10 @@ mod tests {
         }
 
         assert_eq!(std::env::var("ENV_GUARD_TEST_KEPT").unwrap(), "original");
-        assert_eq!(std::env::var("ENV_GUARD_TEST_NEW"), Err(std::env::VarError::NotPresent));
+        assert_eq!(
+            std::env::var("ENV_GUARD_TEST_NEW"),
+            Err(std::env::VarError::NotPresent)
+        );
         std::env::remove_var("ENV_GUARD_TEST_KEPT");
     }
 
@@ -133,11 +134,17 @@ mod tests {
         let outcome = std::panic::catch_unwind(|| {
             let mut guard = EnvGuard::new();
             guard.unset("ENV_GUARD_TEST_PANIC");
-            assert_eq!(std::env::var("ENV_GUARD_TEST_PANIC"), Err(std::env::VarError::NotPresent));
+            assert_eq!(
+                std::env::var("ENV_GUARD_TEST_PANIC"),
+                Err(std::env::VarError::NotPresent)
+            );
             panic!("failed assertion");
         });
 
-        assert_eq!(outcome.unwrap_err().downcast_ref::<&str>(), Some(&"failed assertion"));
+        assert_eq!(
+            outcome.unwrap_err().downcast_ref::<&str>(),
+            Some(&"failed assertion")
+        );
         assert_eq!(std::env::var("ENV_GUARD_TEST_PANIC").unwrap(), "original");
         std::env::remove_var("ENV_GUARD_TEST_PANIC");
     }

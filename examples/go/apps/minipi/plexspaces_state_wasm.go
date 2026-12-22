@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AdvisorActor after each message.
+// MarshalStateWASM snapshots AdvisorActor for a checkpoint.
 func (a *AdvisorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":              a.ActorID,
@@ -40,7 +40,7 @@ func (a *AdvisorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots AgentActor after each message.
+// MarshalStateWASM snapshots AgentActor for a checkpoint.
 func (a *AgentActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":         a.ActorID,
@@ -67,7 +67,7 @@ func (a *AgentActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ApprovalGateActor after each message.
+// MarshalStateWASM snapshots ApprovalGateActor for a checkpoint.
 func (a *ApprovalGateActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":         a.ActorID,
@@ -92,7 +92,7 @@ func (a *ApprovalGateActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots BenchmarkActor after each message.
+// MarshalStateWASM snapshots BenchmarkActor for a checkpoint.
 func (a *BenchmarkActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":     a.ActorID,
@@ -117,7 +117,7 @@ func (a *BenchmarkActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots DashboardActor after each message.
+// MarshalStateWASM snapshots DashboardActor for a checkpoint.
 func (a *DashboardActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id": a.ActorID,
@@ -134,7 +134,7 @@ func (a *DashboardActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots EvalRunnerActor after each message.
+// MarshalStateWASM snapshots EvalRunnerActor for a checkpoint.
 func (a *EvalRunnerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":            a.ActorID,
@@ -175,7 +175,7 @@ func (a *EvalRunnerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots LLMGatewayActor after each message.
+// MarshalStateWASM snapshots LLMGatewayActor for a checkpoint.
 func (a *LLMGatewayActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":             a.ActorID,
@@ -210,7 +210,7 @@ func (a *LLMGatewayActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots RegressionDetectorActor after each message.
+// MarshalStateWASM snapshots RegressionDetectorActor for a checkpoint.
 func (a *RegressionDetectorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":          a.ActorID,
@@ -229,7 +229,7 @@ func (a *RegressionDetectorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ScenarioStoreActor after each message.
+// MarshalStateWASM snapshots ScenarioStoreActor for a checkpoint.
 func (a *ScenarioStoreActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":       a.ActorID,
@@ -248,7 +248,7 @@ func (a *ScenarioStoreActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ScorerActor after each message.
+// MarshalStateWASM snapshots ScorerActor for a checkpoint.
 func (a *ScorerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":     a.ActorID,
@@ -267,7 +267,7 @@ func (a *ScorerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ToolRegistryActor after each message.
+// MarshalStateWASM snapshots ToolRegistryActor for a checkpoint.
 func (a *ToolRegistryActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":         a.ActorID,
@@ -288,7 +288,7 @@ func (a *ToolRegistryActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots TrajectoryStoreActor after each message.
+// MarshalStateWASM snapshots TrajectoryStoreActor for a checkpoint.
 func (a *TrajectoryStoreActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":     a.ActorID,

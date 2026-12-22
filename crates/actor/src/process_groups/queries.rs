@@ -18,28 +18,19 @@
 
 //! Read side of process groups: membership queries and publish recipient resolution.
 
-use prost::Message as ProstMessage;
 use plexspaces_proto::processgroups::v1::GroupMembership;
+use prost::Message as ProstMessage;
 use tracing::{debug, trace, warn};
 
 use super::{authorize_namespaces, count, count_error, ProcessGroupError, ProcessGroupRegistry};
 use crate::{ActorId, RequestContext, RequestContextExt};
 
 impl ProcessGroupRegistry {
-    /// Get all group members (cluster-wide)
+    /// Members of the group on all nodes. Costs one store read per member.
+    /// Records with an unparsable actor id are skipped with a warning.
     ///
-    /// ## Arguments
-    /// - `group_name`: Group to query
-    /// - `tenant_id`: Tenant for isolation
-    ///
-    /// ## Returns
-    /// List of actor IDs in this group across all nodes
-    ///
-    /// ## Performance
-    /// O(n) where n = total members across cluster
-    ///
-    /// ## Errors
-    /// - `GroupNotFound`: Group doesn't exist
+    /// # Errors
+    /// `GroupNotFound` if the group does not exist.
     pub async fn get_members(
         &self,
         ctx: &RequestContext,
@@ -48,13 +39,11 @@ impl ProcessGroupRegistry {
         let tenant_id = ctx.tenant_id();
         authorize_namespaces(ctx, &[ctx.namespace()])?;
 
-        // Verify group exists
         let group_key = Self::group_key(tenant_id, group_name)?;
         if self.storage.get(ctx, &group_key).await?.is_none() {
             return Err(ProcessGroupError::GroupNotFound(group_name.to_string()));
         }
 
-        // List all memberships
         let membership_prefix = Self::membership_prefix(tenant_id, group_name)?;
         let keys = self.storage.list(ctx, &membership_prefix).await?;
 
@@ -80,20 +69,10 @@ impl ProcessGroupRegistry {
         Ok(members)
     }
 
-    /// Get local group members (this node only)
+    /// Members that joined through this node. Reads every member record, then filters by node id.
     ///
-    /// ## Arguments
-    /// - `group_name`: Group to query
-    /// - `tenant_id`: Tenant for isolation
-    ///
-    /// ## Returns
-    /// List of actor IDs in this group on current node
-    ///
-    /// ## Performance
-    /// O(n) where n = local members only (faster than get_members)
-    ///
-    /// ## Errors
-    /// - `GroupNotFound`: Group doesn't exist
+    /// # Errors
+    /// `GroupNotFound` if the group does not exist.
     pub async fn get_local_members(
         &self,
         ctx: &RequestContext,
@@ -102,13 +81,11 @@ impl ProcessGroupRegistry {
         let tenant_id = ctx.tenant_id();
         authorize_namespaces(ctx, &[ctx.namespace()])?;
 
-        // Verify group exists
         let group_key = Self::group_key(tenant_id, group_name)?;
         if self.storage.get(ctx, &group_key).await?.is_none() {
             return Err(ProcessGroupError::GroupNotFound(group_name.to_string()));
         }
 
-        // List all memberships and filter by node_id
         let membership_prefix = Self::membership_prefix(tenant_id, group_name)?;
         let keys = self.storage.list(ctx, &membership_prefix).await?;
 
@@ -136,17 +113,7 @@ impl ProcessGroupRegistry {
         Ok(local_members)
     }
 
-    /// List all groups (optionally filtered)
-    ///
-    /// ## Arguments
-    /// - `ctx`: RequestContext with tenant_id and namespace
-    ///
-    /// ## Returns
-    /// List of group names in the specified namespace
-    ///
-    /// ## Note
-    /// For admin operations to list groups across all namespaces, use admin context
-    /// and call this method multiple times with different namespaces.
+    /// Names of the groups in the tenant and namespace of `ctx`.
     pub async fn list_groups(
         &self,
         ctx: &RequestContext,
@@ -159,10 +126,8 @@ impl ProcessGroupRegistry {
         let keys = self.storage.list(ctx, &prefix).await?;
 
         for key in keys {
-            // Extract group name from key
-            // Format: tenant:{tenant_id}:group:{group_name}
             if let Some(group_name) = key.strip_prefix(&prefix) {
-                // Skip member keys (they have :member: in them)
+                // Member keys also match the prefix; group names cannot contain ":member:".
                 if !group_name.contains(":member:") {
                     all_groups.push(group_name.to_string());
                 }
@@ -172,21 +137,13 @@ impl ProcessGroupRegistry {
         Ok(all_groups)
     }
 
-    /// Resolves the members a published message goes to.
+    /// Returns the actors a message published to the group should be sent to. It sends nothing
+    /// itself, and a returned actor may be offline.
     ///
-    /// ## Arguments
-    /// - `ctx`: Tenant and namespace of the group
-    /// - `group_name`: Group to publish to
-    /// - `topic`: Only members subscribed to it (or to everything) are returned
+    /// With `topic`, only members subscribed to it (or to all topics) are returned.
     ///
-    /// ## Returns
-    /// Actor IDs of the current recipients, best effort (an actor may be offline)
-    ///
-    /// ## Errors
-    /// - `GroupNotFound`: Group doesn't exist
-    ///
-    /// ## Performance
-    /// O(n) where n = total members across cluster
+    /// # Errors
+    /// `GroupNotFound` if the group does not exist.
     pub async fn recipients_for_publish(
         &self,
         ctx: &RequestContext,
@@ -202,7 +159,11 @@ impl ProcessGroupRegistry {
 
         let group_key = Self::group_key(tenant_id, group_name)?;
         if self.storage.get(ctx, &group_key).await?.is_none() {
-            count_error(ctx, "plexspaces_process_groups_publish_errors_total", "group_not_found");
+            count_error(
+                ctx,
+                "plexspaces_process_groups_publish_errors_total",
+                "group_not_found",
+            );
             warn!("Group not found: {}", group_name);
             return Err(ProcessGroupError::GroupNotFound(group_name.to_string()));
         }
@@ -250,9 +211,7 @@ impl ProcessGroupRegistry {
 /// member without subscriptions receives every topic.
 fn subscribed_to(membership: &GroupMembership, topic: Option<&str>) -> bool {
     match topic {
-        Some(topic) => {
-            membership.topics.is_empty() || membership.topics.iter().any(|t| t == topic)
-        }
+        Some(topic) => membership.topics.is_empty() || membership.topics.iter().any(|t| t == topic),
         None => true,
     }
 }

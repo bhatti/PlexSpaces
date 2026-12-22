@@ -16,22 +16,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # Actor runtime container
+//! The runtime container of one actor: identity, lifecycle state, behavior (`dyn Actor`),
+//! mailbox, facets and the message loop task.
 //!
-//! ## Purpose
-//! [`ActorInstance`] is the runtime container of one actor: identity, lifecycle state, the
-//! behavior (`dyn Actor`), the mailbox, dynamically attached facets, and the message loop task.
-//! It is what the node, factory and supervisors start, stop and register. The behavior trait
-//! itself ([`Actor`](crate::Actor)) and the OTP-style behaviors live in `actor_types` and
-//! `behavior`.
-//!
-//! ## Architecture Context
-//! The container composes sibling crates: `plexspaces_channel::mailbox` (message queue, ack and
-//! nack), `plexspaces_facet` (interceptors and lifecycle hooks), `plexspaces_journaling` (the
-//! durability facet wired in by `facets`), and `plexspaces_proto` (`ActorState`, `Message`).
-//! The node spawns actors through the actor factory, which builds the mailbox, attaches
-//! facets and calls [`ActorInstance::start`]; supervisors and the registry stop actors through
-//! [`ActorInstance::stop`] or the registered `ActorStateHandle`.
+//! The node's actor factory builds the mailbox, attaches facets and calls [`ActorInstance::start`];
+//! supervisors and the registry later stop the actor through [`ActorInstance::stop`] or the
+//! registered `ActorStateHandle`. It composes `plexspaces_channel::mailbox` (queue, ack/nack),
+//! `plexspaces_facet` (interceptors, lifecycle hooks) and `plexspaces_journaling` (durability,
+//! wired in by `facets`). Define actors with the SDK annotations and spawn them through the
+//! node's service locator; do not build an `ActorInstance` by hand.
 //!
 //! ## Lifecycle
 //! ```text
@@ -40,60 +33,29 @@
 //!                  +--> Failed   (Actor::init returned an error; the cause is in error_message)
 //! ```
 //! `start` runs init, the facet `on_init_complete` hooks and the behavior's `on_facets_ready`
-//! before the actor becomes `Active`. Every way of ending an actor goes through one teardown:
-//! an explicit `stop`, an EXIT signal from a linked actor, a failing `handle_exit` and a
-//! poisoned runtime instance (`BehaviorError::InstancePoisoned`). It stops the loop, flushes a
-//! durable mailbox, runs the facet `on_terminate_start` hooks, the behavior's
-//! `on_facets_detaching` and `terminate`, detaches all facets and only then writes
-//! `Terminated`, so an observer never sees a terminal state while hooks still run. A stop that
-//! finds the actor starting or already stopping does nothing.
+//! before the actor becomes `Active`.
+//!
+//! ## Invariants
+//! - Every way of ending an actor (explicit `stop`, EXIT signal from a linked actor, failing
+//!   `handle_exit`, poisoned runtime instance) goes through one teardown in `shutdown`. It stops
+//!   the loop, flushes a durable mailbox, runs the termination hooks, detaches the facets and
+//!   only then writes `Terminated`, so an observer never sees a terminal state while hooks run.
+//! - A stop that finds the actor starting or already stopping does nothing.
 //!
 //! ## Module map
 //! - `instance`: the struct, constructor, builders, accessors, registry registration.
 //! - `startup`: [`ActorInstance::start`] and its steps.
-//! - `shutdown`: the single teardown sequence behind [`ActorInstance::stop`], the registry
-//!   handle and the loop's own exit paths.
+//! - `shutdown`: the teardown behind [`ActorInstance::stop`], the registry handle and the loop's own exit paths.
 //! - `lifecycle`: activation and deactivation transitions, `become`/`unbecome`.
 //! - `facets`: attach and detach facets, durability wiring.
 //! - `message_loop`: the spawned task, control messages, mailbox settlement.
 //! - `process_message`: the per-message pipeline (facet hooks, handler, outcome metrics).
-//! - `exit_signal`: EXIT handling for linked actors; ends the actor through the teardown.
+//! - `exit_signal`: EXIT handling for linked actors.
 //! - `metrics`: label sets and the per-message metric handle cache.
 //! - `state`: diagnostics, loop handle, registry runtime handle.
 //! - `replay`: journal replay and checkpoint adapters for the durability facet.
 //!
-//! ## Examples
-//! Actors are defined with the SDK annotations and spawned through the node's service locator,
-//! which builds the mailbox, attaches the declared facets and registers the actor:
-//!
-//! ```rust,ignore
-//! use plexspaces_sdk::{gen_server_actor, handler, json, plexspaces_handlers, spawn, RequestContext, RequestContextExt};
-//!
-//! #[gen_server_actor(facets = ["durability"])]
-//! struct Counter { count: i32 }
-//!
-//! #[plexspaces_handlers]
-//! impl Counter {
-//!     #[handler("increment")]
-//!     async fn increment(&mut self, _ctx: &ActorContext, _msg: &Message)
-//!         -> Result<serde_json::Value, BehaviorError> {
-//!         self.count += 1;
-//!         Ok(json!({ "count": self.count }))
-//!     }
-//! }
-//!
-//! let ctx = RequestContext::new_without_auth("tenant".into(), "namespace".into());
-//! let counter = spawn(&ctx, service_locator, "counter-1", "namespace", Counter { count: 0 }).await?;
-//! ```
-//!
-//! ## Performance
-//! The message path takes no lock for activity tracking (atomic timestamp), resolves metric
-//! handles once per message type, clones the message once for the handler, and skips facet
-//! hooks entirely when no facet is attached. `ActorInstance` is guarded by a size test.
-//!
-//! ## Testing
-//! Unit and lifecycle tests are in the `tests` directory of this module:
-//! `cargo test -p plexspaces-actor --lib actor_instance`.
+//! Tests: `cargo test -p plexspaces-actor --lib actor_instance`.
 
 mod exit_signal;
 mod facets;
@@ -110,8 +72,8 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use shutdown::MAX_GRACEFUL_STOP;
 pub use instance::ActorInstance;
+pub(crate) use shutdown::MAX_GRACEFUL_STOP;
 
 /// Lifecycle state; the proto enum is the single definition. The failure message of an
 /// `ActorStateFailed` actor is available through [`ActorInstance::error_message`].

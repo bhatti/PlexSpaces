@@ -29,7 +29,8 @@ pub mod calculator {
     use plexspaces_test_utils::fixtures::calculator_wasm_bytes;
     use plexspaces_test_utils::wait::HANG_GUARD;
     use plexspaces_wasm_runtime::{
-        GuestMessageSender, GuestSendError, ResourceLimits, WasmConfig, WasmInstance, WasmModule, WasmRuntime,
+        GuestMessageSender, GuestSendError, ResourceLimits, WasmConfig, WasmInstance, WasmModule,
+        WasmRuntime,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -80,7 +81,13 @@ pub mod calculator {
             Ok(metrics)
         }
 
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
+        async fn send_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), GuestSendError> {
             Err("send_message is not used by these tests".into())
         }
 
@@ -202,7 +209,10 @@ pub mod calculator {
     pub fn assert_sum(response: &str, a: u64, b: u64) {
         let reply: serde_json::Value = serde_json::from_str(response)
             .unwrap_or_else(|e| panic!("add({a}, {b}) reply is not JSON ({e}): {response}"));
-        assert!(reply.get("error").is_none(), "add({a}, {b}) answered an error: {response}");
+        assert!(
+            reply.get("error").is_none(),
+            "add({a}, {b}) answered an error: {response}"
+        );
         assert_eq!(
             reply["result"].as_f64(),
             Some((a + b) as f64),

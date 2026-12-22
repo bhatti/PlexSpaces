@@ -18,10 +18,8 @@
 
 //! ServiceLinkAccess — thin trait for dashboard access to live service links.
 //!
-//! # Purpose
-//! Allows `DashboardServiceImpl` to query all service links (static + dynamically
-//! added via gRPC) without depending on the `plexspaces-services` crate directly,
-//! which would create a circular dependency.
+//! Lets the dashboard list all service links (static and added over gRPC) without depending on
+//! `plexspaces-services`, which would be a cycle.
 
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;

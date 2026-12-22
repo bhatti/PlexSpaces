@@ -118,7 +118,11 @@ impl MessageQueue {
     }
 
     fn full(&self, depth: usize) -> MailboxError {
-        MailboxError::Full { depth, capacity: self.capacity, retry_after_ms: self.retry_after_ms }
+        MailboxError::Full {
+            depth,
+            capacity: self.capacity,
+            retry_after_ms: self.retry_after_ms,
+        }
     }
 
     /// Admit `message` according to capacity, backpressure, and (for an `Overwrite` message)
@@ -137,7 +141,9 @@ impl MessageQueue {
         }
         let mut superseded = 0;
         if overwrite_key(&message).is_some() {
-            let result = state.items.supersede(&message.idempotency_key, header_sequence(&message));
+            let result = state
+                .items
+                .supersede(&message.idempotency_key, header_sequence(&message));
             superseded = result.removed;
             self.depth.fetch_sub(superseded, Ordering::Relaxed);
             if result.incoming_is_stale {
@@ -152,7 +158,9 @@ impl MessageQueue {
                 // Nothing to evict means every admitted message already left the queue for a
                 // durable backend; failing the enqueue is safer than silently dropping the
                 // incoming message under a policy that promised to drop an older one.
-                evicted = Some(Box::new(state.items.evict_oldest().ok_or_else(|| self.full(depth))?));
+                evicted = Some(Box::new(
+                    state.items.evict_oldest().ok_or_else(|| self.full(depth))?,
+                ));
                 self.depth.fetch_sub(1, Ordering::Relaxed);
             }
             Verdict::DropIncoming => return Ok(Offered::DroppedIncoming),
@@ -162,7 +170,10 @@ impl MessageQueue {
         self.depth.fetch_add(1, Ordering::Relaxed);
         drop(state);
         self.available.notify_one();
-        Ok(Offered::Accepted { evicted, superseded })
+        Ok(Offered::Accepted {
+            evicted,
+            superseded,
+        })
     }
 
     /// Await the next message for the actor. `None` once the queue is closed and empty.

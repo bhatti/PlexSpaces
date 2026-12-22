@@ -31,7 +31,9 @@ async fn shared_db_sqlite_memory_creates_a_repository() {
         ..Default::default()
     };
 
-    let repo = create_repository_from_shared_db(&config, Arc::new(plexspaces_common::SystemClock)).await.unwrap();
+    let repo = create_repository_from_shared_db(&config, Arc::new(plexspaces_common::SystemClock))
+        .await
+        .unwrap();
     assert!(Arc::strong_count(&repo) >= 1);
 }
 
@@ -47,19 +49,27 @@ async fn storage_config_sqlite_creates_a_repository() {
         )),
     };
 
-    let repo = create_repository_from_storage_config(&provider, None, Arc::new(plexspaces_common::SystemClock))
-        .await
-        .unwrap();
+    let repo = create_repository_from_storage_config(
+        &provider,
+        None,
+        Arc::new(plexspaces_common::SystemClock),
+    )
+    .await
+    .unwrap();
     assert!(Arc::strong_count(&repo) >= 1);
 }
 
 #[tokio::test]
 async fn storage_config_unspecified_provider_requires_shared_db() {
     let provider = StorageProviderConfig::default();
-    let err = create_repository_from_storage_config(&provider, None, Arc::new(plexspaces_common::SystemClock))
-        .await
-        .err()
-        .unwrap();
+    let err = create_repository_from_storage_config(
+        &provider,
+        None,
+        Arc::new(plexspaces_common::SystemClock),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(matches!(err, RepositoryError::InvalidInput(_)));
 }
 
@@ -69,10 +79,14 @@ async fn storage_config_sqlite_provider_requires_sqlite_config() {
         provider: StorageProvider::StorageProviderSqlite as i32,
         config: None,
     };
-    let err = create_repository_from_storage_config(&provider, None, Arc::new(plexspaces_common::SystemClock))
-        .await
-        .err()
-        .unwrap();
+    let err = create_repository_from_storage_config(
+        &provider,
+        None,
+        Arc::new(plexspaces_common::SystemClock),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(matches!(err, RepositoryError::InvalidInput(_)));
 }
 
@@ -82,10 +96,14 @@ async fn storage_config_postgres_provider_requires_postgres_config() {
         provider: StorageProvider::StorageProviderPostgres as i32,
         config: None,
     };
-    let err = create_repository_from_storage_config(&provider, None, Arc::new(plexspaces_common::SystemClock))
-        .await
-        .err()
-        .unwrap();
+    let err = create_repository_from_storage_config(
+        &provider,
+        None,
+        Arc::new(plexspaces_common::SystemClock),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(matches!(err, RepositoryError::InvalidInput(_)));
 }
 
@@ -95,9 +113,13 @@ async fn storage_config_dynamodb_provider_requires_dynamodb_config() {
         provider: StorageProvider::StorageProviderDynamodb as i32,
         config: None,
     };
-    let err = create_repository_from_storage_config(&provider, None, Arc::new(plexspaces_common::SystemClock))
-        .await
-        .err()
-        .unwrap();
+    let err = create_repository_from_storage_config(
+        &provider,
+        None,
+        Arc::new(plexspaces_common::SystemClock),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(matches!(err, RepositoryError::InvalidInput(_)));
 }

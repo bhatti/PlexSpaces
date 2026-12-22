@@ -18,7 +18,6 @@
 
 //! WASM Applications Auto-Deploy Loader
 //!
-//! ## Purpose
 //! Provides Tomcat-style auto-deployment for WASM applications. On node startup,
 //! scans a configured directory and automatically deploys all valid WASM applications.
 //!
@@ -28,10 +27,10 @@
 //!   acme/                       # Tenant directory (the tenant that owns the apps below)
 //!     bank_account/             # Application directory (name = application id)
 //!       app.wasm                # Required: WASM module
-//!       application-spec.toml   # Optional: ApplicationSpec (supervisor tree, tenant_id, etc.)
+//!       app-config.toml         # Optional: ApplicationSpec (supervisor tree, tenant_id, etc.)
 //!     feature_flags/
 //!       app.wasm
-//!       application-spec.toml
+//!       app-config.toml
 //! ```
 //!
 //! **Note**: Only `<tenant>/<application>/` directories with an `app.wasm` are supported.
@@ -39,7 +38,6 @@
 //! existing applications into their tenant directory or redeploy them. A spec whose
 //! `tenant_id` differs from its tenant directory is rejected.
 //!
-//! ## Architecture Context
 //! - Called during `Node::start()` after WASM runtime is initialized
 //! - Uses `WasmDeploymentService` to deploy modules
 //! - Uses `ApplicationManager` to register and start applications
@@ -66,7 +64,7 @@ pub struct WasmAppInfo {
     pub version: String,
     /// WASM module bytes
     pub wasm_bytes: Vec<u8>,
-    /// Parsed ApplicationSpec (if application-spec.toml or app-config.toml exists)
+    /// Parsed ApplicationSpec (if app-config.toml exists)
     pub config: Option<ApplicationSpec>,
 }
 
@@ -89,7 +87,7 @@ pub enum WasmAppsLoaderError {
 
 /// Scan the wasm_apps_directory for applications
 ///
-/// Supports `apps/<tenant>/<app-name>/app.wasm` + `apps/<tenant>/<app-name>/application-spec.toml`.
+/// Supports `apps/<tenant>/<app-name>/app.wasm` + `apps/<tenant>/<app-name>/app-config.toml`.
 /// Entries with invalid tenant or application names, and symlinked directories, are skipped.
 /// `auth_enabled` is the node's authentication mode: with it off a `default` tenant directory is
 /// usable.
@@ -205,7 +203,7 @@ fn visible_subdirectories(
 ///
 /// Directory structure:
 /// - app.wasm (required)
-/// - application-spec.toml (optional, also accepts app-config.toml for backward compatibility)
+/// - app-config.toml (optional; hand-written, and also the file the node persists on deploy)
 ///
 /// A spec naming a `tenant_id` other than the directory's tenant is rejected; a spec without one
 /// takes the directory's tenant.
@@ -215,9 +213,7 @@ fn load_wasm_app(
     app_name: &str,
 ) -> Result<WasmAppInfo, WasmAppsLoaderError> {
     let wasm_path = app_dir.join("app.wasm");
-    // Try application-spec.toml first (new format), then app-config.toml (backward compatibility)
-    let config_path = app_dir.join("application-spec.toml");
-    let legacy_config_path = app_dir.join("app-config.toml");
+    let config_path = app_dir.join("app-config.toml");
 
     // Check for app.wasm
     if !wasm_path.exists() {
@@ -238,11 +234,7 @@ fn load_wasm_app(
         )));
     }
 
-    // Try to read config (prefer application-spec.toml, fallback to app-config.toml)
-    let spec_path = [&config_path, &legacy_config_path]
-        .into_iter()
-        .find(|path| path.exists());
-    let (config, version) = match spec_path {
+    let (config, version) = match config_path.exists().then_some(&config_path) {
         Some(path) => {
             let config_str = read_app_file_text(path)?;
             let mut parsed = parse_app_config_toml(&config_str, app_name)?;
@@ -296,12 +288,15 @@ const APP_KEYS: &[&str] = &[
     "required_service_links",
     "allowed_namespaces",
 ];
-const SUPERVISOR_KEYS: &[&str] =
-    &["strategy", "max_restarts", "max_restart_window_seconds", "children"];
+const SUPERVISOR_KEYS: &[&str] = &[
+    "strategy",
+    "max_restarts",
+    "max_restart_window_seconds",
+    "children",
+];
 const RESTART_POLICY_KEYS: &[&str] = &["max_restarts", "window_seconds", "backoff_seconds"];
 const CHILD_KEYS: &[&str] = &[
     "name",
-    "id",
     "actor_type",
     "role",
     "restart",
@@ -337,7 +332,7 @@ enum TenantKey {
 ///
 /// The directory loader honours the file's `tenant_id` and defaults an absent version to
 /// `1.0.0`. API deploys use [`load_app_spec_file`] or the HTTP route's text variant instead.
-/// Unknown keys and invalid values are errors; see [`APP_KEYS`] and the key table of
+/// Unknown keys and invalid values are errors; see `APP_KEYS` and the key table of
 /// docs/wasm-deployment.md.
 pub fn parse_app_config_toml(
     toml_str: &str,
@@ -432,8 +427,12 @@ fn parse_app_spec(
 
     Ok(ApplicationSpec {
         name: app_name.to_string(),
-        version: optional_str(table, "version", &location)?.unwrap_or_default().to_string(),
-        tenant_id: optional_str(table, "tenant_id", &location)?.unwrap_or_default().to_string(),
+        version: optional_str(table, "version", &location)?
+            .unwrap_or_default()
+            .to_string(),
+        tenant_id: optional_str(table, "tenant_id", &location)?
+            .unwrap_or_default()
+            .to_string(),
         description: optional_str(table, "description", &location)?
             .unwrap_or_default()
             .to_string(),
@@ -442,7 +441,10 @@ fn parse_app_spec(
         start_timeout: parse_seconds(table, "start_timeout_seconds", app_name)?,
         shutdown_timeout: parse_seconds(table, "shutdown_timeout_seconds", app_name)?,
         env: parse_env(table, &location)?,
-        supervisor: table.get("supervisor").map(parse_supervisor_spec).transpose()?,
+        supervisor: table
+            .get("supervisor")
+            .map(parse_supervisor_spec)
+            .transpose()?,
         restart_policy: table
             .get("restart_policy")
             .map(|value| parse_restart_policy_table(value, app_name))
@@ -529,7 +531,12 @@ fn string_list(
     };
     value
         .as_array()
-        .and_then(|values| values.iter().map(|v| v.as_str().map(str::to_string)).collect())
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .ok_or_else(|| invalid(location, &format!("`{key}` must be an array of strings")))
 }
 
@@ -559,7 +566,9 @@ fn parse_static_mount(table: &Table) -> Result<String, WasmAppsLoaderError> {
         return Ok(String::new());
     };
     let table = checked_table(value, STATIC_KEYS, "[static]")?;
-    Ok(optional_str(table, "mount", "[static]")?.unwrap_or_default().to_string())
+    Ok(optional_str(table, "mount", "[static]")?
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// `dependencies = ["db"]`: registered applications of the same tenant that must run first.
@@ -569,9 +578,12 @@ fn parse_dependencies(table: &Table, app_name: &str) -> Result<Vec<String>, Wasm
     let Some(value) = table.get("dependencies") else {
         return Ok(Vec::new());
     };
-    let names: Option<Vec<String>> = value
-        .as_array()
-        .and_then(|values| values.iter().map(|v| v.as_str().map(str::to_string)).collect());
+    let names: Option<Vec<String>> = value.as_array().and_then(|values| {
+        values
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect()
+    });
     names.ok_or_else(|| {
         WasmAppsLoaderError::Deployment(format!(
             "application '{app_name}': `dependencies` must be an array of application names"
@@ -663,15 +675,8 @@ fn parse_required_service_links(
 
 /// Parse supervisor specification from TOML
 ///
-/// ## Purpose
 /// Converts a TOML supervisor table to proto `SupervisorSpec`, including parsing children with facets.
 /// Follows proto-first design: TOML → Proto structures directly.
-///
-/// ## Arguments
-/// * `value` - The supervisor table from TOML (`[supervisor]`)
-///
-/// ## Returns
-/// `Ok(SupervisorSpec)` with parsed children and their facets, `Err(WasmAppsLoaderError)` if parsing fails
 fn parse_supervisor_spec(value: &toml::Value) -> Result<SupervisorSpec, WasmAppsLoaderError> {
     use plexspaces_proto::supervision::v1::SupervisionStrategy;
 
@@ -682,11 +687,23 @@ fn parse_supervisor_spec(value: &toml::Value) -> Result<SupervisorSpec, WasmApps
         "one_for_one" => SupervisionStrategy::SupervisionStrategyOneForOne,
         "one_for_all" => SupervisionStrategy::SupervisionStrategyOneForAll,
         "rest_for_one" => SupervisionStrategy::SupervisionStrategyRestForOne,
-        _ => return Err(unknown_choice("[supervisor]", "strategy", strategy_str, STRATEGIES)),
+        _ => {
+            return Err(unknown_choice(
+                "[supervisor]",
+                "strategy",
+                strategy_str,
+                STRATEGIES,
+            ))
+        }
     };
 
-    let max_restarts =
-        optional_int(table, "max_restarts", "[supervisor]", 0..=i64::from(u32::MAX))?.unwrap_or(10);
+    let max_restarts = optional_int(
+        table,
+        "max_restarts",
+        "[supervisor]",
+        0..=i64::from(u32::MAX),
+    )?
+    .unwrap_or(10);
 
     let max_restart_window_secs = optional_int(
         table,
@@ -724,7 +741,7 @@ fn parse_children(
         .map(|(idx, child)| {
             parse_child_spec(child).map_err(|e| {
                 WasmAppsLoaderError::Deployment(format!(
-                    "Failed to parse supervisor.children[{}]: {}. ChildSpec requires `name` (or legacy `id`) and explicit `actor_type`.",
+                    "Failed to parse supervisor.children[{}]: {}. ChildSpec requires `name` and explicit `actor_type`.",
                     idx, e
                 ))
             })
@@ -736,22 +753,24 @@ fn parse_children(
 fn unknown_choice(location: &str, key: &str, got: &str, accepted: &[&str]) -> WasmAppsLoaderError {
     invalid(
         location,
-        &format!("unknown {key} `{got}`; accepted values: {}", accepted.join(", ")),
+        &format!(
+            "unknown {key} `{got}`; accepted values: {}",
+            accepted.join(", ")
+        ),
     )
 }
 
-/// The instance name (`name`, or the legacy `id`) and the behavior class (`actor_type`) of a
+/// The instance name (`name`) and the behavior class (`actor_type`) of a
 /// child. Both are required and non-empty; the actor type is never defaulted to the name.
 fn parse_child_identity(value: &toml::Value) -> Result<(String, String), WasmAppsLoaderError> {
     let instance_name = value
         .get("name")
-        .or_else(|| value.get("id"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             WasmAppsLoaderError::Deployment(format!(
-                "ChildSpec requires `name` (or legacy `id`) in supervisor.children[]. Found in child: {:?}",
+                "ChildSpec requires `name` in supervisor.children[]. Found in child: {:?}",
                 value
             ))
         })?
@@ -787,21 +806,19 @@ fn parse_restart_policy(
         "permanent" => Ok(RestartPolicy::RestartPolicyPermanent),
         "transient" => Ok(RestartPolicy::RestartPolicyTransient),
         "temporary" => Ok(RestartPolicy::RestartPolicyTemporary),
-        _ => Err(unknown_choice(CHILD_LOCATION, "restart", name, RESTART_POLICIES)),
+        _ => Err(unknown_choice(
+            CHILD_LOCATION,
+            "restart",
+            name,
+            RESTART_POLICIES,
+        )),
     }
 }
 
 /// Parse a child spec from TOML
 ///
-/// ## Purpose
 /// Converts a TOML child table to proto `ChildSpec`, including parsing facets array.
 /// Follows proto-first design: TOML → Proto structures directly.
-///
-/// ## Arguments
-/// * `value` - TOML value representing a child (table from `[[supervisor.children]]`)
-///
-/// ## Returns
-/// `Ok(ChildSpec)` with parsed facets, `Err(WasmAppsLoaderError)` if parsing fails
 ///
 /// ## TOML Structure
 /// ```toml
@@ -826,7 +843,9 @@ fn parse_child_spec(
 
     // `role` is the child's declaration name within the application.
     // Default to "worker" when the config does not specify a role explicitly.
-    let role = optional_str(table, "role", CHILD_LOCATION)?.unwrap_or("worker").to_string();
+    let role = optional_str(table, "role", CHILD_LOCATION)?
+        .unwrap_or("worker")
+        .to_string();
 
     let restart = parse_restart_policy(table)?;
 
@@ -909,15 +928,8 @@ fn parse_child_args(
 
 /// Parse a facet from TOML inline table
 ///
-/// ## Purpose
 /// Converts a TOML inline table to proto `Facet` structure, matching the proto-first design.
 /// This function handles the conversion from TOML's rich value types to proto's `map<string, string>` config.
-///
-/// ## Arguments
-/// * `value` - TOML value representing a facet (inline table)
-///
-/// ## Returns
-/// `Ok(Facet)` if parsing succeeds, `Err(WasmAppsLoaderError)` if required fields are missing
 ///
 /// ## TOML Structure
 /// ```toml
@@ -943,9 +955,13 @@ fn parse_facet_from_toml(
         .to_string();
 
     // Priority defaults to 50 if not specified
-    let priority =
-        optional_int(table, "priority", "facet", i64::from(i32::MIN)..=i64::from(i32::MAX))?
-            .unwrap_or(50) as i32; // within the i32 range, checked above
+    let priority = optional_int(
+        table,
+        "priority",
+        "facet",
+        i64::from(i32::MIN)..=i64::from(i32::MAX),
+    )?
+    .unwrap_or(50) as i32; // within the i32 range, checked above
 
     // Parse config map: convert TOML table to proto map<string, string>
     // Proto requires all config values to be strings, so we convert TOML values to strings
@@ -1142,7 +1158,8 @@ fn load_outcome(
         StartOutcome::NotAttempted(NotAttempted::InvalidGroup) => {
             LoadOutcome::NotAttempted(match &group.invalid {
                 Some(ApplicationError::MissingDependency { dependency, .. })
-                    if failed_to_register.contains_key(&(app.tenant_id.as_str(), dependency.as_str())) =>
+                    if failed_to_register
+                        .contains_key(&(app.tenant_id.as_str(), dependency.as_str())) =>
                 {
                     format!(
                         "dependency '{dependency}' failed to register: {}",
@@ -1162,8 +1179,10 @@ fn add_unreported_as_not_attempted(
     targets: &[(String, String)],
     message: &str,
 ) {
-    let reported: std::collections::HashSet<(String, String)> =
-        apps.iter().map(|app| (app.tenant_id.clone(), app.name.clone())).collect();
+    let reported: std::collections::HashSet<(String, String)> = apps
+        .iter()
+        .map(|app| (app.tenant_id.clone(), app.name.clone()))
+        .collect();
     for (tenant_id, name) in targets {
         if !reported.contains(&(tenant_id.clone(), name.clone())) {
             apps.push(LoadedApp {
@@ -1204,10 +1223,15 @@ pub async fn deploy_all_from_directory(
         return Ok(LoaderReport::default());
     }
 
-    let app_service = ApplicationServiceImpl::new(service_locator, node_connectivity, shutdown_grace, metric_admission)
-        .with_application_manager(application_manager)
-        .with_durability(durability)
-        .with_wasm_runtime(wasm_runtime);
+    let app_service = ApplicationServiceImpl::new(
+        service_locator,
+        node_connectivity,
+        shutdown_grace,
+        metric_admission,
+    )
+    .with_application_manager(application_manager)
+    .with_durability(durability)
+    .with_wasm_runtime(wasm_runtime);
     let mut targets = Vec::new();
     let mut register_failures = Vec::new();
     for app in apps {
@@ -1237,8 +1261,10 @@ pub async fn deploy_all_from_directory(
                 .map_err(|status| WasmAppsLoaderError::Deployment(status.message().to_string()))?,
         )
     };
-    let target_keys: Vec<(String, String)> =
-        targets.iter().map(|(ctx, name)| (ctx.tenant_id.to_string(), name.clone())).collect();
+    let target_keys: Vec<(String, String)> = targets
+        .iter()
+        .map(|(ctx, name)| (ctx.tenant_id.to_string(), name.clone()))
+        .collect();
     let report = loader_report(register_failures, &target_keys, start.as_ref());
     if let Some(message) = start.as_ref().and_then(|start| start.abnormal.as_ref()) {
         tracing::error!(error = %message, "The start of the WASM applications ended abnormally");
@@ -1251,7 +1277,11 @@ pub async fn deploy_all_from_directory(
     }
     tracing::info!(
         applications = report.apps.len(),
-        running = report.apps.iter().filter(|app| app.outcome.is_running()).count(),
+        running = report
+            .apps
+            .iter()
+            .filter(|app| app.outcome.is_running())
+            .count(),
         "Auto-deploy of WASM applications complete"
     );
     Ok(report)
@@ -1271,7 +1301,8 @@ async fn register_wasm_app(
     // tenant-source: the tenant of the application's own deploy configuration; an application id
     // is a namespace (`application_service/context.rs`), so the name is the namespace. The
     // startup loader serves no request.
-    let existing = plexspaces_actor::RequestContext::new_without_auth(app.tenant_id.clone(), app.name.clone());
+    let existing =
+        plexspaces_actor::RequestContext::new_without_auth(app.tenant_id.clone(), app.name.clone());
     if app_service
         .is_registered(&existing, &app.name)
         .await
@@ -1339,24 +1370,30 @@ mod tests {
             assert_eq!(child.restart, expected as i32, "restart = {restart:?}");
         }
 
-        let bad = toml::from_str::<toml::Value>("name = \"w\"\nactor_type = \"t\"\nrestart = \"sometimes\"")
-            .unwrap();
+        let bad = toml::from_str::<toml::Value>(
+            "name = \"w\"\nactor_type = \"t\"\nrestart = \"sometimes\"",
+        )
+        .unwrap();
         let Err(WasmAppsLoaderError::Deployment(message)) = parse_child_spec(&bad) else {
             panic!("expected a Deployment error");
         };
         assert!(message.contains("unknown restart `sometimes`"), "{message}");
-        assert!(message.contains("permanent, transient, temporary"), "{message}");
+        assert!(
+            message.contains("permanent, transient, temporary"),
+            "{message}"
+        );
     }
 
     #[test]
-    fn child_name_falls_back_to_legacy_id_and_actor_type_is_required() {
+    fn child_requires_name_and_actor_type() {
         let parse = |toml: &str| parse_child_spec(&toml::from_str::<toml::Value>(toml).unwrap());
 
-        let child = parse("id = \"legacy\"\nactor_type = \"t\"").unwrap();
-        assert_eq!(child.actor_identity.unwrap().name, "legacy");
+        let child = parse("name = \"w\"\nactor_type = \"t\"").unwrap();
+        assert_eq!(child.actor_identity.unwrap().name, "w");
 
         for (toml, expected) in [
             ("actor_type = \"t\"", "requires `name`"),
+            ("id = \"legacy\"\nactor_type = \"t\"", "unknown key `id`"),
             ("name = \"w\"", "requires non-empty `actor_type`"),
         ] {
             let Err(WasmAppsLoaderError::Deployment(message)) = parse(toml) else {
@@ -1384,7 +1421,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("app.wasm"), b"\0asm\x01\0\0\0").unwrap();
         if let Some(spec) = spec {
-            std::fs::write(dir.join("application-spec.toml"), spec).unwrap();
+            std::fs::write(dir.join("app-config.toml"), spec).unwrap();
         }
     }
 
@@ -1392,14 +1429,25 @@ mod tests {
     fn scan_tags_each_app_with_its_tenant_directory() {
         let temp_dir = TempDir::new().unwrap();
         write_app(temp_dir.path(), "acme", "chat", None);
-        write_app(temp_dir.path(), "globex", "chat", Some("version = \"2.0.0\""));
+        write_app(
+            temp_dir.path(),
+            "globex",
+            "chat",
+            Some("version = \"2.0.0\""),
+        );
 
         let mut apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
         apps.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
 
         assert_eq!(apps.len(), 2);
-        assert_eq!((apps[0].tenant_id.as_str(), apps[0].name.as_str()), ("acme", "chat"));
-        assert_eq!((apps[1].tenant_id.as_str(), apps[1].name.as_str()), ("globex", "chat"));
+        assert_eq!(
+            (apps[0].tenant_id.as_str(), apps[0].name.as_str()),
+            ("acme", "chat")
+        );
+        assert_eq!(
+            (apps[1].tenant_id.as_str(), apps[1].name.as_str()),
+            ("globex", "chat")
+        );
         assert_eq!(
             apps[1].config.as_ref().unwrap().tenant_id,
             "globex",
@@ -1408,9 +1456,33 @@ mod tests {
     }
 
     #[test]
+    fn scan_reads_only_app_config_toml() {
+        let temp_dir = TempDir::new().unwrap();
+        write_app(temp_dir.path(), "acme", "chat", Some("version = \"2.0.0\""));
+        let other = temp_dir.path().join("acme").join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("app.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(other.join("application-spec.toml"), "version = \"9.9.9\"").unwrap();
+
+        let mut apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
+        apps.sort_by(|a, b| a.name.cmp(&b.name));
+
+        assert_eq!(apps[0].version, "2.0.0");
+        assert!(
+            apps[1].config.is_none(),
+            "any other spec file name is ignored"
+        );
+    }
+
+    #[test]
     fn scan_rejects_a_spec_whose_tenant_disagrees_with_its_directory() {
         let temp_dir = TempDir::new().unwrap();
-        write_app(temp_dir.path(), "acme", "chat", Some("tenant_id = \"victim\""));
+        write_app(
+            temp_dir.path(),
+            "acme",
+            "chat",
+            Some("tenant_id = \"victim\""),
+        );
         write_app(temp_dir.path(), "acme", "ok", Some("tenant_id = \"acme\""));
 
         let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
@@ -1435,7 +1507,10 @@ mod tests {
         else {
             panic!("an oversize spec must be refused");
         };
-        assert!(message.contains("is larger than 1048576 bytes"), "{message}");
+        assert!(
+            message.contains("is larger than 1048576 bytes"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1448,7 +1523,9 @@ mod tests {
         write_app(temp_dir.path(), "acme", "bad name", None);
         write_app(temp_dir.path(), "has space", "chat", None);
 
-        assert!(scan_wasm_apps_directory(temp_dir.path(), true).unwrap().is_empty());
+        assert!(scan_wasm_apps_directory(temp_dir.path(), true)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1457,7 +1534,9 @@ mod tests {
         write_app(temp_dir.path(), "SYSTEM", "chat", None);
         write_app(temp_dir.path(), "default", "chat", None);
 
-        assert!(scan_wasm_apps_directory(temp_dir.path(), true).unwrap().is_empty());
+        assert!(scan_wasm_apps_directory(temp_dir.path(), true)
+            .unwrap()
+            .is_empty());
         let apps = scan_wasm_apps_directory(temp_dir.path(), false).unwrap();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].tenant_id, "default");
@@ -1474,7 +1553,7 @@ max_restarts = 10
 max_restart_window_seconds = 60
 
 [[supervisor.children]]
-id = "worker-1"
+name = "worker-1"
 actor_type = "spec_test_worker"
 role = "worker"
 restart = "permanent"
@@ -1529,7 +1608,7 @@ max_restarts = 10
 max_restart_window_seconds = 60
 
 [[supervisor.children]]
-id = "task-queue"
+name = "task-queue"
 actor_type = "task_queue_worker"
 role = "worker"
 restart = "permanent"
@@ -1580,7 +1659,7 @@ max_restarts = 10
 max_restart_window_seconds = 60
 
 [[supervisor.children]]
-id = "leader"
+name = "leader"
 actor_type = "leader"
 role = "leader"
 restart = "permanent"
@@ -1588,7 +1667,7 @@ shutdown_timeout_seconds = 10
 args = { role = "leader" }
 
 [[supervisor.children]]
-id = "worker"
+name = "worker"
 actor_type = "worker"
 role = "worker"
 restart = "permanent"
@@ -1682,10 +1761,16 @@ policy_template = "strict"
 
     #[test]
     fn allowed_namespaces_are_read_and_default_to_none() {
-        let spec =
-            parse_app_config_toml("allowed_namespaces = [\"shared\", \"audit.v1\"]", "app").unwrap();
-        assert_eq!(spec.allowed_namespaces, vec!["shared".to_string(), "audit.v1".to_string()]);
-        assert!(parse_app_config_toml("version = \"1\"", "app").unwrap().allowed_namespaces.is_empty());
+        let spec = parse_app_config_toml("allowed_namespaces = [\"shared\", \"audit.v1\"]", "app")
+            .unwrap();
+        assert_eq!(
+            spec.allowed_namespaces,
+            vec!["shared".to_string(), "audit.v1".to_string()]
+        );
+        assert!(parse_app_config_toml("version = \"1\"", "app")
+            .unwrap()
+            .allowed_namespaces
+            .is_empty());
         let api = parse_api_app_config_toml("allowed_namespaces = [\"shared\"]", "app").unwrap();
         assert_eq!(api.allowed_namespaces, vec!["shared".to_string()]);
     }
@@ -1709,8 +1794,9 @@ policy_template = "strict"
         )
         .unwrap();
 
-        let saved = dir.path().join("acme").join("app").join("application-spec.toml");
-        let loaded = parse_app_config_toml(&std::fs::read_to_string(saved).unwrap(), "app").unwrap();
+        let saved = dir.path().join("acme").join("app").join("app-config.toml");
+        let loaded =
+            parse_app_config_toml(&std::fs::read_to_string(saved).unwrap(), "app").unwrap();
 
         assert_eq!(loaded.allowed_namespaces, spec.allowed_namespaces);
     }
@@ -1785,9 +1871,15 @@ max_restarts = 1
             dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
             ..Default::default()
         };
-        let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".to_string(), name.to_string());
+        let ctx = plexspaces_actor::RequestContext::new_without_auth(
+            "acme".to_string(),
+            name.to_string(),
+        );
         manager
-            .register(&ctx, Box::new(plexspaces_application::SpecApplication::new(spec)))
+            .register(
+                &ctx,
+                Box::new(plexspaces_application::SpecApplication::new(spec)),
+            )
             .await
             .unwrap();
     }
@@ -1795,7 +1887,11 @@ max_restarts = 1
     /// `acme/` holds a dependency pair (`db`, `web`), a cycle (`cyc-a`, `cyc-b`), an application
     /// that cannot be registered (`bad`: no WASM runtime on this node) and one that depends on it
     /// (`needs-bad`). Returns the directory, the service locator's manager and the locator.
-    async fn boot_fixture() -> (TempDir, Arc<plexspaces_application::ApplicationManagerImpl>, Arc<dyn ServiceLocator>) {
+    async fn boot_fixture() -> (
+        TempDir,
+        Arc<plexspaces_application::ApplicationManagerImpl>,
+        Arc<dyn ServiceLocator>,
+    ) {
         let dir = TempDir::new().unwrap();
         for app in ["db", "web", "cyc-a", "cyc-b", "bad", "needs-bad"] {
             write_app(dir.path(), "acme", app, None);
@@ -1805,7 +1901,9 @@ max_restarts = 1
         std::fs::write(dir.path().join("acme/bad/app.wasm"), b"\0asm\x01\0\0\0\xff").unwrap();
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         let manager = Arc::new(plexspaces_application::ApplicationManagerImpl::new());
-        manager.set_node_context(Arc::new(BootNode(locator.clone()))).await;
+        manager
+            .set_node_context(Arc::new(BootNode(locator.clone())))
+            .await;
         locator.register_application_manager(manager.clone()).await;
         pre_register(&manager, "db", &[]).await;
         pre_register(&manager, "web", &["db"]).await;
@@ -1816,19 +1914,38 @@ max_restarts = 1
     }
 
     fn outcome_of<'a>(report: &'a LoaderReport, name: &str) -> &'a LoadOutcome {
-        &report.apps.iter().find(|app| app.name == name).unwrap_or_else(|| panic!("{name} is reported")).outcome
+        &report
+            .apps
+            .iter()
+            .find(|app| app.name == name)
+            .unwrap_or_else(|| panic!("{name} is reported"))
+            .outcome
     }
 
     #[tokio::test]
     async fn a_run_starts_the_healthy_group_and_a_second_run_changes_nothing() {
         let (dir, manager, locator) = boot_fixture().await;
 
-        let first = deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
+        let first = deploy_all_from_directory(
+            dir.path(),
+            locator.clone(),
+            None,
+            GRACE,
+            Arc::new(plexspaces_actor::NoMetricScopes),
+            Default::default(),
+            Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()),
+            manager.clone(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome_of(&first, "db"), &LoadOutcome::Started);
         assert_eq!(outcome_of(&first, "web"), &LoadOutcome::Started);
         // A registration failure removes only its own group, with its cause as the reason.
-        assert!(matches!(outcome_of(&first, "bad"), LoadOutcome::RegisterFailed(_)));
+        assert!(matches!(
+            outcome_of(&first, "bad"),
+            LoadOutcome::RegisterFailed(_)
+        ));
         assert!(
             matches!(outcome_of(&first, "needs-bad"), LoadOutcome::NotAttempted(reason)
                 if reason.contains("dependency 'bad' failed to register")),
@@ -1846,15 +1963,33 @@ max_restarts = 1
         assert!(!first.is_success());
         assert_eq!(first.failed_apps().len(), 4, "{:?}", first.failed_apps());
 
-        let second = deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
+        let second = deploy_all_from_directory(
+            dir.path(),
+            locator,
+            None,
+            GRACE,
+            Arc::new(plexspaces_actor::NoMetricScopes),
+            Default::default(),
+            Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()),
+            manager.clone(),
+        )
+        .await
+        .unwrap();
 
         // Already registered applications are start candidates, not registered again: the
         // running ones are left alone, the failing ones fail the same way.
         assert_eq!(outcome_of(&second, "db"), &LoadOutcome::SkippedRunning);
         assert_eq!(outcome_of(&second, "web"), &LoadOutcome::SkippedRunning);
-        assert!(matches!(outcome_of(&second, "bad"), LoadOutcome::RegisterFailed(_)));
+        assert!(matches!(
+            outcome_of(&second, "bad"),
+            LoadOutcome::RegisterFailed(_)
+        ));
         assert_eq!(second.failed_apps(), first.failed_apps());
-        assert_eq!(manager.application_count().await, 5, "no application was registered twice");
+        assert_eq!(
+            manager.application_count().await,
+            5,
+            "no application was registered twice"
+        );
     }
 
     /// Run on its own runtime, where the metrics recorder is installed.
@@ -1863,11 +1998,38 @@ max_restarts = 1
         use plexspaces_actor::test_metrics::{counter_sum, counter_totals_async};
         let totals = counter_totals_async(async {
             let (dir, manager, locator) = boot_fixture().await;
-            deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
-            deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default(), Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()), manager.clone()).await.unwrap();
+            deploy_all_from_directory(
+                dir.path(),
+                locator.clone(),
+                None,
+                GRACE,
+                Arc::new(plexspaces_actor::NoMetricScopes),
+                Default::default(),
+                Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()),
+                manager.clone(),
+            )
+            .await
+            .unwrap();
+            deploy_all_from_directory(
+                dir.path(),
+                locator,
+                None,
+                GRACE,
+                Arc::new(plexspaces_actor::NoMetricScopes),
+                Default::default(),
+                Arc::new(plexspaces_wasm_runtime::WasmRuntime::new().await.unwrap()),
+                manager.clone(),
+            )
+            .await
+            .unwrap();
         });
         let count = |outcome: &str| {
-            counter_sum(&totals, "plexspaces_node_wasm_apps_loader_apps_total", "outcome", outcome)
+            counter_sum(
+                &totals,
+                "plexspaces_node_wasm_apps_loader_apps_total",
+                "outcome",
+                outcome,
+            )
         };
 
         assert_eq!(count("started"), 2);
@@ -1880,25 +2042,43 @@ max_restarts = 1
     fn a_batch_that_ended_abnormally_leaves_the_unreported_applications_not_attempted() {
         use plexspaces_application::application_manager::{GroupReport, StartOutcome, StartReport};
         let report = StartReport {
-            groups: vec![GroupReport { apps: vec![started("t", "a", StartOutcome::Started)], invalid: None }],
+            groups: vec![GroupReport {
+                apps: vec![started("t", "a", StartOutcome::Started)],
+                invalid: None,
+            }],
             abnormal: Some("panicked".to_string()),
         };
-        let targets = [("t".to_string(), "a".to_string()), ("t".to_string(), "b".to_string())];
+        let targets = [
+            ("t".to_string(), "a".to_string()),
+            ("t".to_string(), "b".to_string()),
+        ];
 
         let loaded = loader_report(vec![], &targets, Some(&report));
 
         assert_eq!(
             loaded.apps,
             [
-                LoadedApp { tenant_id: "t".into(), name: "a".into(), outcome: LoadOutcome::Started },
-                LoadedApp { tenant_id: "t".into(), name: "b".into(), outcome: LoadOutcome::NotAttempted("panicked".into()) },
+                LoadedApp {
+                    tenant_id: "t".into(),
+                    name: "a".into(),
+                    outcome: LoadOutcome::Started
+                },
+                LoadedApp {
+                    tenant_id: "t".into(),
+                    name: "b".into(),
+                    outcome: LoadOutcome::NotAttempted("panicked".into())
+                },
             ]
         );
         assert_eq!(loaded.failed_apps(), ["t/b"], "the names carry no cause");
         assert_eq!(loaded.failures(), ["t/b: panicked"]);
     }
 
-    fn started(tenant: &str, name: &str, outcome: plexspaces_application::application_manager::StartOutcome) -> plexspaces_application::application_manager::AppStart {
+    fn started(
+        tenant: &str,
+        name: &str,
+        outcome: plexspaces_application::application_manager::StartOutcome,
+    ) -> plexspaces_application::application_manager::AppStart {
         plexspaces_application::application_manager::AppStart {
             tenant_id: tenant.to_string(),
             name: name.to_string(),
@@ -1915,78 +2095,147 @@ max_restarts = 1
         let report = StartReport {
             groups: vec![
                 GroupReport {
-                    apps: vec![started("t", "web", StartOutcome::NotAttempted(NotAttempted::InvalidGroup))],
+                    apps: vec![started(
+                        "t",
+                        "web",
+                        StartOutcome::NotAttempted(NotAttempted::InvalidGroup),
+                    )],
                     invalid: Some(ApplicationError::MissingDependency {
                         application: "web".to_string(),
                         dependency: "db".to_string(),
                     }),
                 },
-                GroupReport { apps: vec![started("t", "ok", StartOutcome::Started)], invalid: None },
+                GroupReport {
+                    apps: vec![started("t", "ok", StartOutcome::Started)],
+                    invalid: None,
+                },
             ],
             ..Default::default()
         };
 
-        let loaded = loader_report(vec![("t".into(), "db".into(), "bad module".into())], &[], Some(&report));
+        let loaded = loader_report(
+            vec![("t".into(), "db".into(), "bad module".into())],
+            &[],
+            Some(&report),
+        );
 
         assert_eq!(
             loaded.apps,
             [
-                LoadedApp { tenant_id: "t".into(), name: "db".into(), outcome: LoadOutcome::RegisterFailed("bad module".into()) },
+                LoadedApp {
+                    tenant_id: "t".into(),
+                    name: "db".into(),
+                    outcome: LoadOutcome::RegisterFailed("bad module".into())
+                },
                 LoadedApp {
                     tenant_id: "t".into(),
                     name: "web".into(),
-                    outcome: LoadOutcome::NotAttempted("dependency 'db' failed to register: bad module".into())
+                    outcome: LoadOutcome::NotAttempted(
+                        "dependency 'db' failed to register: bad module".into()
+                    )
                 },
-                LoadedApp { tenant_id: "t".into(), name: "ok".into(), outcome: LoadOutcome::Started },
+                LoadedApp {
+                    tenant_id: "t".into(),
+                    name: "ok".into(),
+                    outcome: LoadOutcome::Started
+                },
             ]
         );
         assert!(!loaded.is_success());
         assert_eq!(
             loaded.failures(),
-            ["t/db: bad module", "t/web: dependency 'db' failed to register: bad module"]
+            [
+                "t/db: bad module",
+                "t/web: dependency 'db' failed to register: bad module"
+            ]
         );
     }
 
     #[test]
     fn every_start_outcome_maps_to_a_loader_outcome_with_a_closed_label() {
-        use plexspaces_application::application_manager::{GroupReport, NotAttempted, StartOutcome, StartReport};
+        use plexspaces_application::application_manager::{
+            GroupReport, NotAttempted, StartOutcome, StartReport,
+        };
         use plexspaces_application::ApplicationError;
         let apps = vec![
             started("t", "a", StartOutcome::Started),
             started("t", "b", StartOutcome::SkippedRunning),
-            started("t", "c", StartOutcome::Failed(ApplicationError::StartupFailed("x".into()))),
+            started(
+                "t",
+                "c",
+                StartOutcome::Failed(ApplicationError::StartupFailed("x".into())),
+            ),
             started("t", "d", StartOutcome::RolledBack),
             started("t", "e", StartOutcome::RollbackFailed("busy".into())),
-            started("t", "f", StartOutcome::NotAttempted(NotAttempted::GroupFailed { failed: "c".into() })),
-            started("t", "g", StartOutcome::NotAttempted(NotAttempted::ShuttingDown)),
+            started(
+                "t",
+                "f",
+                StartOutcome::NotAttempted(NotAttempted::GroupFailed { failed: "c".into() }),
+            ),
+            started(
+                "t",
+                "g",
+                StartOutcome::NotAttempted(NotAttempted::ShuttingDown),
+            ),
         ];
-        let report = StartReport { groups: vec![GroupReport { apps, invalid: None }], ..Default::default() };
+        let report = StartReport {
+            groups: vec![GroupReport {
+                apps,
+                invalid: None,
+            }],
+            ..Default::default()
+        };
 
         let loaded = loader_report(vec![], &[], Some(&report));
 
         let labels: Vec<&str> = loaded.apps.iter().map(|app| app.outcome.label()).collect();
         assert_eq!(
             labels,
-            ["started", "skipped_running", "start_failed", "rolled_back", "rollback_failed", "not_attempted", "not_attempted"]
+            [
+                "started",
+                "skipped_running",
+                "start_failed",
+                "rolled_back",
+                "rollback_failed",
+                "not_attempted",
+                "not_attempted"
+            ]
         );
         assert!(!loaded.is_success());
-        assert!(LoaderReport { apps: vec![loaded.apps[0].clone(), loaded.apps[1].clone()] }.is_success());
+        assert!(LoaderReport {
+            apps: vec![loaded.apps[0].clone(), loaded.apps[1].clone()]
+        }
+        .is_success());
     }
 
     #[test]
     fn load_outcome_explains_each_application_that_was_not_attempted() {
-        use plexspaces_application::application_manager::{GroupReport, NotAttempted, StartOutcome};
+        use plexspaces_application::application_manager::{
+            GroupReport, NotAttempted, StartOutcome,
+        };
         use plexspaces_application::ApplicationError;
         use std::collections::HashMap;
 
-        let group = |invalid| GroupReport { apps: vec![], invalid };
+        let group = |invalid| GroupReport {
+            apps: vec![],
+            invalid,
+        };
         let failed: HashMap<(&str, &str), &str> = HashMap::from([(("t", "db"), "bad module")]);
         let not_attempted = |reason: NotAttempted, group: &GroupReport| {
-            load_outcome(&started("t", "web", StartOutcome::NotAttempted(reason)), group, &failed)
+            load_outcome(
+                &started("t", "web", StartOutcome::NotAttempted(reason)),
+                group,
+                &failed,
+            )
         };
 
         assert_eq!(
-            not_attempted(NotAttempted::GroupFailed { failed: "db".into() }, &group(None)),
+            not_attempted(
+                NotAttempted::GroupFailed {
+                    failed: "db".into()
+                },
+                &group(None)
+            ),
             LoadOutcome::NotAttempted("its dependency group failed at 'db'".into())
         );
         assert_eq!(
@@ -2017,7 +2266,11 @@ max_restarts = 1
         );
         // The tenant is part of the key: the same name in another tenant is not explained.
         let foreign = load_outcome(
-            &started("other", "web", StartOutcome::NotAttempted(NotAttempted::InvalidGroup)),
+            &started(
+                "other",
+                "web",
+                StartOutcome::NotAttempted(NotAttempted::InvalidGroup),
+            ),
             &missing("db"),
             &failed,
         );
@@ -2026,7 +2279,11 @@ max_restarts = 1
             LoadOutcome::NotAttempted("dependency 'db' failed to register: bad module".into())
         );
         assert_eq!(
-            load_outcome(&started("t", "web", StartOutcome::RollbackFailed("busy".into())), &group(None), &failed),
+            load_outcome(
+                &started("t", "web", StartOutcome::RollbackFailed("busy".into())),
+                &group(None),
+                &failed
+            ),
             LoadOutcome::RollbackFailed("busy".into())
         );
     }
@@ -2055,7 +2312,11 @@ max_restarts = 1
 
         // The tenant is part of the identity: the same name in another tenant is still missing.
         let mut other_tenant = vec![reported("a")];
-        add_unreported_as_not_attempted(&mut other_tenant, &[("u".to_string(), "a".to_string())], "why");
+        add_unreported_as_not_attempted(
+            &mut other_tenant,
+            &[("u".to_string(), "a".to_string())],
+            "why",
+        );
         assert_eq!(other_tenant.len(), 2);
         assert_eq!(other_tenant[1].tenant_id, "u");
     }
@@ -2077,29 +2338,44 @@ max_restarts = 1
                 "{toml}: {result:?}"
             );
         }
-        let spec = parse_app_config_toml("start_timeout_seconds = 0\ndependencies = []\n", "web").unwrap();
+        let spec =
+            parse_app_config_toml("start_timeout_seconds = 0\ndependencies = []\n", "web").unwrap();
         assert_eq!(spec.start_timeout.map(|limit| limit.seconds), Some(0));
         assert!(spec.dependencies.is_empty());
     }
 
     #[test]
     fn a_restart_policy_table_is_read_and_its_absence_stays_unset() {
-        let toml = "[restart_policy]\nmax_restarts = 3\nwindow_seconds = 120\nbackoff_seconds = 2\n";
+        let toml =
+            "[restart_policy]\nmax_restarts = 3\nwindow_seconds = 120\nbackoff_seconds = 2\n";
         let spec = parse_app_config_toml(toml, "web").unwrap();
         let policy = spec.restart_policy.expect("declared");
         assert_eq!(
-            (policy.max_restarts, policy.window.map(|d| d.seconds), policy.backoff.map(|d| d.seconds)),
+            (
+                policy.max_restarts,
+                policy.window.map(|d| d.seconds),
+                policy.backoff.map(|d| d.seconds)
+            ),
             (3, Some(120), Some(2))
         );
-        assert!(parse_app_config_toml("version = \"1.0.0\"\n", "web").unwrap().restart_policy.is_none());
+        assert!(parse_app_config_toml("version = \"1.0.0\"\n", "web")
+            .unwrap()
+            .restart_policy
+            .is_none());
     }
 
     #[test]
     fn a_malformed_restart_policy_is_an_error_naming_the_application_and_key() {
         for (toml, key) in [
             ("[restart_policy]\nmax_restarts = -1\n", "max_restarts"),
-            ("[restart_policy]\nwindow_seconds = \"60\"\n", "window_seconds"),
-            ("[restart_policy]\nbackoff_seconds = -2\n", "backoff_seconds"),
+            (
+                "[restart_policy]\nwindow_seconds = \"60\"\n",
+                "window_seconds",
+            ),
+            (
+                "[restart_policy]\nbackoff_seconds = -2\n",
+                "backoff_seconds",
+            ),
             ("[restart_policy]\nmax_restart = 3\n", "max_restart"),
         ] {
             let result = parse_app_config_toml(toml, "web");
@@ -2194,23 +2470,51 @@ config = { key1 = "value1", key2 = "value2" }
         .unwrap();
 
         assert_eq!(unset.supervisor.unwrap().children[0].shutdown_timeout, None);
-        let zero_timeout = zero.supervisor.unwrap().children[0].shutdown_timeout.clone();
-        assert_eq!(zero_timeout, Some(prost_types::Duration { seconds: 0, nanos: 0 }));
+        let zero_timeout = zero.supervisor.unwrap().children[0]
+            .shutdown_timeout
+            .clone();
+        assert_eq!(
+            zero_timeout,
+            Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0
+            })
+        );
     }
 
     #[test]
     fn an_unknown_key_is_an_error_naming_the_key_and_its_table() {
         for (toml, key, table) in [
-            ("max_restart = 3\n".to_string(), "max_restart", "application 'web'"),
-            ("enabled = true\n".to_string(), "enabled", "application 'web'"),
-            ("[supervisor]\nmax_restart = 3\n".to_string(), "max_restart", "[supervisor]"),
-            (format!("[supervisor]\n{CHILD}restarts = 1\n"), "restarts", "[[supervisor.children]]"),
+            (
+                "max_restart = 3\n".to_string(),
+                "max_restart",
+                "application 'web'",
+            ),
+            (
+                "enabled = true\n".to_string(),
+                "enabled",
+                "application 'web'",
+            ),
+            (
+                "[supervisor]\nmax_restart = 3\n".to_string(),
+                "max_restart",
+                "[supervisor]",
+            ),
+            (
+                format!("[supervisor]\n{CHILD}restarts = 1\n"),
+                "restarts",
+                "[[supervisor.children]]",
+            ),
             (
                 format!("[supervisor]\n{CHILD}facets = [{{ type = \"a\", prio = 1 }}]\n"),
                 "prio",
                 "facet",
             ),
-            ("[static]\nmounts = \"x\"\n".to_string(), "mounts", "[static]"),
+            (
+                "[static]\nmounts = \"x\"\n".to_string(),
+                "mounts",
+                "[static]",
+            ),
             (
                 "[[required_service_links]]\nlink_name = \"a\"\nname = \"b\"\n".to_string(),
                 "name",
@@ -2218,7 +2522,10 @@ config = { key1 = "value1", key2 = "value2" }
             ),
         ] {
             let message = error_of(&toml);
-            assert!(message.contains(&format!("unknown key `{key}`")), "{message}");
+            assert!(
+                message.contains(&format!("unknown key `{key}`")),
+                "{message}"
+            );
             assert!(message.contains(table), "{message}");
             assert!(message.contains("accepted keys:"), "{message}");
         }
@@ -2228,12 +2535,18 @@ config = { key1 = "value1", key2 = "value2" }
     fn an_unknown_strategy_or_restart_is_an_error_listing_the_accepted_values() {
         let message = error_of("[supervisor]\nstrategy = \"all\"\n");
         assert!(message.contains("unknown strategy `all`"), "{message}");
-        assert!(message.contains("one_for_one, one_for_all, rest_for_one"), "{message}");
+        assert!(
+            message.contains("one_for_one, one_for_all, rest_for_one"),
+            "{message}"
+        );
 
         let message = error_of(&format!("[supervisor]\n{CHILD}restart = \"never\"\n"));
         assert!(message.contains("supervisor.children[0]"), "{message}");
         assert!(message.contains("unknown restart `never`"), "{message}");
-        assert!(message.contains("permanent, transient, temporary"), "{message}");
+        assert!(
+            message.contains("permanent, transient, temporary"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -2246,30 +2559,56 @@ config = { key1 = "value1", key2 = "value2" }
             "[\"locks\"]",
         ] {
             let message = error_of(&format!("[supervisor]\n{CHILD}facets = {facets}\n"));
-            assert!(message.contains("supervisor.children[0]"), "{facets}: {message}");
+            assert!(
+                message.contains("supervisor.children[0]"),
+                "{facets}: {message}"
+            );
             assert!(message.contains("facet"), "{facets}: {message}");
         }
-        let message = error_of(&format!("[supervisor]\n{CHILD}facets = [{{ type = \"a\" }}, {{ priority = 5 }}]\n"));
+        let message = error_of(&format!(
+            "[supervisor]\n{CHILD}facets = [{{ type = \"a\" }}, {{ priority = 5 }}]\n"
+        ));
         assert!(message.contains("facets[1]"), "{message}");
     }
 
     #[test]
     fn restart_numbers_are_range_checked_not_cast() {
         for (toml, key) in [
-            ("[supervisor]\nmax_restarts = -1\n".to_string(), "max_restarts"),
-            ("[supervisor]\nmax_restarts = 4294967296\n".to_string(), "max_restarts"),
-            ("[supervisor]\nmax_restarts = \"3\"\n".to_string(), "max_restarts"),
-            ("[supervisor]\nmax_restart_window_seconds = -5\n".to_string(), "max_restart_window_seconds"),
-            (format!("[supervisor]\n{CHILD}shutdown_timeout_seconds = -1\n"), "shutdown_timeout_seconds"),
             (
-                format!("[supervisor]\n{CHILD}facets = [{{ type = \"a\", priority = 3000000000 }}]\n"),
+                "[supervisor]\nmax_restarts = -1\n".to_string(),
+                "max_restarts",
+            ),
+            (
+                "[supervisor]\nmax_restarts = 4294967296\n".to_string(),
+                "max_restarts",
+            ),
+            (
+                "[supervisor]\nmax_restarts = \"3\"\n".to_string(),
+                "max_restarts",
+            ),
+            (
+                "[supervisor]\nmax_restart_window_seconds = -5\n".to_string(),
+                "max_restart_window_seconds",
+            ),
+            (
+                format!("[supervisor]\n{CHILD}shutdown_timeout_seconds = -1\n"),
+                "shutdown_timeout_seconds",
+            ),
+            (
+                format!(
+                    "[supervisor]\n{CHILD}facets = [{{ type = \"a\", priority = 3000000000 }}]\n"
+                ),
                 "priority",
             ),
         ] {
             let message = error_of(&toml);
-            assert!(message.contains(key) && message.contains("must be an integer between"), "{toml}: {message}");
+            assert!(
+                message.contains(key) && message.contains("must be an integer between"),
+                "{toml}: {message}"
+            );
         }
-        let edge = parse_app_config_toml("[supervisor]\nmax_restarts = 4294967295\n", "web").unwrap();
+        let edge =
+            parse_app_config_toml("[supervisor]\nmax_restarts = 4294967295\n", "web").unwrap();
         assert_eq!(edge.supervisor.unwrap().max_restarts, u32::MAX);
     }
 
@@ -2286,7 +2625,8 @@ config = { key1 = "value1", key2 = "value2" }
         ] {
             error_of(toml);
         }
-        let spec = parse_app_config_toml("shutdown_timeout_seconds = 0\nenv = {}\n", "web").unwrap();
+        let spec =
+            parse_app_config_toml("shutdown_timeout_seconds = 0\nenv = {}\n", "web").unwrap();
         assert_eq!(spec.shutdown_timeout.map(|d| d.seconds), Some(0));
         assert!(spec.env.is_empty());
     }
@@ -2298,13 +2638,22 @@ config = { key1 = "value1", key2 = "value2" }
         let path = dir.path().join("app-config.toml");
         std::fs::write(&path, toml).unwrap();
 
-        for result in [parse_api_app_config_toml(toml, "web"), load_app_spec_file(&path, "web")] {
+        for result in [
+            parse_api_app_config_toml(toml, "web"),
+            load_app_spec_file(&path, "web"),
+        ] {
             let Err(WasmAppsLoaderError::Deployment(message)) = result else {
                 panic!("tenant_id must be rejected");
             };
-            assert!(message.contains("`tenant_id` is not accepted here"), "{message}");
+            assert!(
+                message.contains("`tenant_id` is not accepted here"),
+                "{message}"
+            );
         }
-        assert_eq!(parse_app_config_toml(toml, "web").unwrap().tenant_id, "acme");
+        assert_eq!(
+            parse_app_config_toml(toml, "web").unwrap().tenant_id,
+            "acme"
+        );
     }
 
     #[test]
@@ -2314,12 +2663,23 @@ config = { key1 = "value1", key2 = "value2" }
 
         std::fs::write(&path, "version = \"1.2.3\"\n").unwrap();
         let versioned = load_app_spec_file(&path, "web").unwrap();
-        assert_eq!((versioned.tenant_id.as_str(), versioned.version.as_str()), ("", "1.2.3"));
+        assert_eq!(
+            (versioned.tenant_id.as_str(), versioned.version.as_str()),
+            ("", "1.2.3")
+        );
 
         std::fs::write(&path, "description = \"x\"\n").unwrap();
         let unversioned = load_app_spec_file(&path, "web").unwrap();
-        assert_eq!(unversioned.version, "", "absent is empty so a caller can tell");
-        assert_eq!(parse_app_config_toml("description = \"x\"\n", "web").unwrap().version, "1.0.0");
+        assert_eq!(
+            unversioned.version, "",
+            "absent is empty so a caller can tell"
+        );
+        assert_eq!(
+            parse_app_config_toml("description = \"x\"\n", "web")
+                .unwrap()
+                .version,
+            "1.0.0"
+        );
     }
 
     #[test]
@@ -2332,13 +2692,22 @@ config = { key1 = "value1", key2 = "value2" }
         let Err(WasmAppsLoaderError::Deployment(message)) = load_app_spec_file(&path, "web") else {
             panic!("an oversize file must be refused");
         };
-        assert!(message.contains("is larger than 1048576 bytes"), "{message}");
+        assert!(
+            message.contains("is larger than 1048576 bytes"),
+            "{message}"
+        );
 
         std::fs::write(&path, "#".repeat(MAX_APP_FILE_BYTES as usize)).unwrap();
-        assert!(load_app_spec_file(&path, "web").is_ok(), "exactly the limit is accepted");
+        assert!(
+            load_app_spec_file(&path, "web").is_ok(),
+            "exactly the limit is accepted"
+        );
 
         let missing = load_app_spec_file(&dir.path().join("absent.toml"), "web");
-        assert!(matches!(missing, Err(WasmAppsLoaderError::Io(_))), "{missing:?}");
+        assert!(
+            matches!(missing, Err(WasmAppsLoaderError::Io(_))),
+            "{missing:?}"
+        );
     }
 
     #[test]
@@ -2357,13 +2726,19 @@ config = { key1 = "value1", key2 = "value2" }
                 all.insert((*key).to_string(), toml::Value::Boolean(true));
             }
             let valid = toml::Value::Table(all.clone());
-            assert!(checked_table(&valid, keys, table).is_ok(), "{table} refused its own key");
+            assert!(
+                checked_table(&valid, keys, table).is_ok(),
+                "{table} refused its own key"
+            );
 
             all.insert("not_a_key".to_string(), toml::Value::Boolean(true));
             let invalid = toml::Value::Table(all);
             let refused = checked_table(&invalid, keys, table);
             let message = format!("{:?}", refused.expect_err("an unknown key must be refused"));
-            assert!(message.contains("unknown key `not_a_key`"), "{table}: {message}");
+            assert!(
+                message.contains("unknown key `not_a_key`"),
+                "{table}: {message}"
+            );
         }
     }
 
@@ -2391,6 +2766,9 @@ config = { key1 = "value1", key2 = "value2" }
         let Err(WasmAppsLoaderError::Deployment(message)) = load_app_spec_file(&path, "web") else {
             panic!("an oversize file must be refused");
         };
-        assert!(message.contains("is larger than 1048576 bytes"), "{message}");
+        assert!(
+            message.contains("is larger than 1048576 bytes"),
+            "{message}"
+        );
     }
 }

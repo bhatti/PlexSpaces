@@ -16,15 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ActorFactory implementation
+//! `ActorFactoryImpl`: builds, starts, activates and stops actors on this node.
 //!
-//! ## Purpose
-//! Provides an ActorFactory implementation that spawns actors using ActorRegistry
-//! and other services from ServiceLocator. This decouples ActorFactory from Node directly.
-//!
-//! ## Design
-//! ActorFactoryImpl depends only on ServiceLocator, not Node directly.
-//! It uses ActorRegistry, VirtualActorManager, and other services to spawn actors.
+//! It depends on the `ServiceLocator` (registry, virtual actor manager, facet manager,
+//! behavior registry), never on `Node`, to avoid a dependency cycle. Invariants: the tenant
+//! and namespace are fixed from the caller's scope before any behavior is created, and an
+//! actor is registered only after it reached `Active`.
 //!
 //! ## Module map
 //! - `factory`: the type, service lookups and the `ActorFactory` trait implementation.

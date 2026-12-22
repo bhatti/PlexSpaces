@@ -12,7 +12,10 @@ fn with_ttl(mut msg: Message, seconds: i64, nanos: i32) -> Message {
 /// Backdate the message so its age is deterministic without waiting.
 fn aged(mut msg: Message, age_secs: i64) -> Message {
     let now = msg.timestamp.as_ref().unwrap().seconds;
-    msg.timestamp = Some(Timestamp { seconds: now - age_secs, nanos: 0 });
+    msg.timestamp = Some(Timestamp {
+        seconds: now - age_secs,
+        nanos: 0,
+    });
     msg
 }
 
@@ -46,11 +49,17 @@ fn exit_is_recognised_by_message_type_only() {
 fn try_parse_exit_extracts_sender_and_reason_with_defaults() {
     let mut exit = new_message(vec![]);
     exit.message_type = "__EXIT__".into();
-    assert_eq!(try_parse_exit(&exit), Some(("unknown".into(), "Normal".into())));
+    assert_eq!(
+        try_parse_exit(&exit),
+        Some(("unknown".into(), "Normal".into()))
+    );
 
     exit.sender_id = "actor-1".into();
     exit.headers.insert("exit_reason".into(), "Killed".into());
-    assert_eq!(try_parse_exit(&exit), Some(("actor-1".into(), "Killed".into())));
+    assert_eq!(
+        try_parse_exit(&exit),
+        Some(("actor-1".into(), "Killed".into()))
+    );
 
     assert_eq!(try_parse_exit(&new_message(b"x".to_vec())), None);
 }

@@ -174,13 +174,19 @@ mod ddb_tests {
         storage.append_entry(&test_ctx(), &entry2).await.unwrap();
 
         // Replay from sequence 1
-        let replayed = storage.replay_from(&test_ctx(), &actor_id, 1).await.unwrap();
+        let replayed = storage
+            .replay_from(&test_ctx(), &actor_id, 1)
+            .await
+            .unwrap();
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].sequence, 1);
         assert_eq!(replayed[1].sequence, 2);
 
         // Replay from sequence 2
-        let replayed = storage.replay_from(&test_ctx(), &actor_id, 2).await.unwrap();
+        let replayed = storage
+            .replay_from(&test_ctx(), &actor_id, 2)
+            .await
+            .unwrap();
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].sequence, 2);
     }
@@ -208,8 +214,14 @@ mod ddb_tests {
         };
 
         let actor_id = checkpoint.actor_id.clone();
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
-        let retrieved = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
+        let retrieved = storage
+            .get_latest_checkpoint(&test_ctx(), &actor_id)
+            .await
+            .unwrap();
         assert_eq!(retrieved.actor_id, actor_id);
         assert_eq!(retrieved.sequence, 100);
         assert_eq!(retrieved.state_data, b"state");
@@ -220,7 +232,9 @@ mod ddb_tests {
     async fn test_ddb_get_checkpoint_not_found() {
         let storage = create_ddb_storage().await;
 
-        let result = storage.get_latest_checkpoint(&test_ctx(), "nonexistent").await;
+        let result = storage
+            .get_latest_checkpoint(&test_ctx(), "nonexistent")
+            .await;
         assert!(matches!(result, Err(JournalError::CheckpointNotFound(id)) if id == "nonexistent"));
     }
 
@@ -271,11 +285,17 @@ mod ddb_tests {
             };
             storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
-        let deleted = storage.truncate_to(&test_ctx(), &actor_id, 5).await.unwrap();
+        let deleted = storage
+            .truncate_to(&test_ctx(), &actor_id, 5)
+            .await
+            .unwrap();
         assert_eq!(deleted, 5);
 
         // Replay should only return entries after sequence 5
-        let replayed = storage.replay_from(&test_ctx(), &actor_id, 1).await.unwrap();
+        let replayed = storage
+            .replay_from(&test_ctx(), &actor_id, 1)
+            .await
+            .unwrap();
         assert_eq!(replayed.len(), 5);
         assert_eq!(replayed[0].sequence, 6);
     }
@@ -338,7 +358,10 @@ mod ddb_tests {
         }
 
         // Replay from sequence 3
-        let entries = storage.replay_from(&test_ctx(), &actor_id, 3).await.unwrap();
+        let entries = storage
+            .replay_from(&test_ctx(), &actor_id, 3)
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].sequence, 3);
     }
@@ -373,7 +396,10 @@ mod ddb_tests {
             };
             storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
-        let stats = storage.get_stats(&test_ctx(), Some(&actor_id)).await.unwrap();
+        let stats = storage
+            .get_stats(&test_ctx(), Some(&actor_id))
+            .await
+            .unwrap();
         assert!(stats.total_entries >= 5);
     }
 

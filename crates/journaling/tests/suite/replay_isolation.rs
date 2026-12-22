@@ -6,8 +6,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -164,7 +164,10 @@ mod sqlite_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+                storage
+                    .save_checkpoint(&test_ctx(), &checkpoint)
+                    .await
+                    .unwrap();
             }
         }
 
@@ -172,7 +175,10 @@ mod sqlite_tests {
 
         // Verify checkpoint exists
         // Note: Automatic checkpointing at sequence 200 (checkpoint_interval=50) will create a checkpoint
-        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert!(
             checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100"
@@ -207,7 +213,10 @@ mod sqlite_tests {
         );
 
         // Verify checkpoint still exists
-        let checkpoint_after_restart = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let checkpoint_after_restart = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(
             checkpoint_after_restart.sequence, checkpoint.sequence,
             "Checkpoint should persist after restart"

@@ -1,90 +1,54 @@
 # PlexSpaces SDKs
 
-Language SDKs for building PlexSpaces actors with minimal boilerplate.
+An SDK is the thin layer that lets you write an actor in your language with a few annotations instead of wiring messages, state and host calls by hand. SDKs add no runtime features: registry, routing, supervision and durability live in the framework crates.
 
-## Available SDKs
+| Language | Runs as | Guide |
+|---|---|---|
+| Rust | Native (next to a `Node`) or WASM | [rust/plexspaces-sdk](rust/plexspaces-sdk/README.md), macros in [rust/plexspaces-sdk-macros](rust/plexspaces-sdk-macros/README.md) |
+| Go | Deployed WASM component (TinyGo) | [go](go/README.md) |
+| Python | Deployed WASM component (componentize-py) | [python](python/README.md) |
+| TypeScript | Deployed WASM component (jco) | [typescript](typescript/README.md) |
 
-| Language | Status | Documentation |
-|----------|--------|---------------|
-| **Python** | ✅ Available | [sdks/python/README.md](python/README.md) |
-| **TypeScript** | ✅ Available | [sdks/typescript/README.md](typescript/README.md) |
-| **Rust** | ✅ Available | [sdks/rust/plexspaces-sdk/README.md](rust/plexspaces-sdk/README.md) (workspace crate; native + WASM) |
-| **Go** | ✅ Available | [sdks/go/README.md](go/README.md) |
+```mermaid
+flowchart TD
+    A["Your actor"] --> B["Rust SDK macros (native)"]
+    A --> C["Go / Python / TypeScript SDK (WASM)"]
+    B --> D["Framework crates"]
+    C --> E["WIT host functions (actor-world)"]
+    E --> D
+```
 
-## Cross-SDK Tier 1 Helpers
+Python and TypeScript share the same decorator vocabulary: `actor`, `gen_server_actor`, `event_actor`, `fsm_actor`, `workflow_actor`, `handler`, `init_handler`, `run_handler`, `signal_handler`, `query_handler`. Go expresses the same metadata with `DefineActor`, `GenServerActor`, `EventActor`, `FSMActor`, `WorkflowActorDefinition`, registered on an `ActorRouter`. A WASM actor is uploaded to a running node; see [polyglot](../docs/polyglot.md) and [wasm-deployment](../docs/wasm-deployment.md).
 
-All four SDKs expose the same ergonomics helpers over the WIT host functions:
+## Same helpers in every SDK
 
 | Helper | Python | TypeScript | Go | Rust WASM |
-|--------|--------|------------|----|-----------|
+|---|---|---|---|---|
 | First group member | `host.process_groups.first(g)` | `host.processGroups.first(g)` | `host.PG().First(g)` | `pg_first(g)` |
 | KV read JSON | `host.kv.get_json(key)` | `host.kv.getJson<T>(key)` | `host.KV().GetJSON(key, &v)` | `kv_get_json(key)` |
 | KV write JSON | `host.kv.put_json(key, v)` | `host.kv.putJson(key, v)` | `host.KV().PutJSON(key, v)` | `kv_put_json(key, &v)` |
-| Increment one counter | `host.incr_counter(app, name)` | `host.incrCounter(app, name)` | `b.IncrCounter(host, name)` | `incr_counter(app, name)` |
-| Increment N counters | `host.incr_counters(app, {…})` | `host.incrCounters(app, {…})` | `b.IncrCounters(host, map)` | `incr_counters(app, &[…])` |
-| EventLog append | `log.append(host, prefix, e)` | `log.append(host, prefix, e)` | `log.Append(host, prefix, e)` | `log.append(prefix, &e)` |
-| EventLog poll | `log.poll(host, prefix, id)` | `log.poll(host, prefix, id)` | `log.Poll(host, prefix, id, n)` | `log.poll(prefix, id, n)` |
+| Increment a counter | `host.incr_counter(app, name)` | `host.incrCounter(app, name)` | `b.IncrCounter(host, name)` | `incr_counter(app, name)` |
+| Increment N counters | `host.incr_counters(app, {...})` | `host.incrCounters(app, {...})` | `b.IncrCounters(host, map)` | `incr_counters(app, &[...])` |
+| Event log append | `log.append(host, prefix, e)` | `log.append(host, prefix, e)` | `log.Append(host, prefix, e)` | `log.append(prefix, &e)` |
+| Event log poll | `log.poll(host, prefix, id)` | `log.poll(host, prefix, id)` | `log.Poll(host, prefix, id, n)` | `log.poll(prefix, id, n)` |
 
-See [docs/sdk.md](../docs/sdk.md#cross-sdk-consistency-tier-1-ergonomics-helpers) for full documentation and examples.
+Full reference: [docs/sdk.md](../docs/sdk.md#cross-sdk-consistency-tier-1-ergonomics-helpers).
 
-## Proto code generation
+## Start here
 
-SDK typed models are generated from the same `proto/` tree as the Rust crates. From the repository root:
+| I want to... | Recipe |
+|---|---|
+| Write a native Rust actor | [write-a-genserver](../docs/agents/write-a-genserver.md) |
+| Write a Go / Python / TypeScript actor | [Go](../docs/agents/wasm-actor-go.md), [Python](../docs/agents/wasm-actor-python.md), [TypeScript](../docs/agents/wasm-actor-typescript.md) |
+| Deploy it | [deploy-an-app](../docs/agents/deploy-an-app.md) |
+| Test it | [test-an-actor](../docs/agents/test-an-actor.md) |
 
-- **`make proto`** — Rust + Python + TypeScript + Go
-- **`make proto-polyglot`** — Python, TypeScript, Go only
-- **`make proto-install-deps`** — one-time local plugins (Python venv, `ts-proto`, `protoc-gen-go`)
+## Generated types
 
-Details: [docs/sdk.md](../docs/sdk.md) (sections *Proto generation and typed SDK models* and *Virtual actor type registration*).
+Typed models for Python, TypeScript and Go come from the same `proto/` tree as the Rust crates. From the repo root: `make proto` (all), `make proto-polyglot` (Python, TypeScript, Go), `make proto-install-deps` (one-time plugins).
 
 ## Tests
 
-Repository root **`make test`** runs the full Cargo workspace **and** `go test ./...` (under `sdks/go`), **`npm test`** (under `sdks/typescript`), and **`pytest`** for `sdks/python` in the virtualenv at `VENV_PATH` (default `~/venv`; the target fails when it is missing). `SKIP_SDK_TESTS=1` skips the three SDK suites. See [docs/testing.md](../docs/testing.md).
+`make test` at the repo root runs the Cargo workspace, `go test ./...` in `sdks/go`, `npm test` in `sdks/typescript` and `pytest` for `sdks/python` (virtualenv at `VENV_PATH`, default `~/venv`). `SKIP_SDK_TESTS=1` skips the three SDK suites. See [testing](../docs/testing.md).
 
-## Design Philosophy
-
-Inspired by industry-leading frameworks:
-
-- **[Ray](https://docs.ray.io/en/latest/ray-core/api/doc/ray.remote.html)** - `@ray.remote` decorator
-- **[Temporal](https://docs.temporal.io/)** - `@workflow.defn`, `@activity.defn`
-- **[Orleans](https://learn.microsoft.com/en-us/dotnet/orleans/)** - Grain interfaces
-- **[Dapr](https://docs.dapr.io/)** - Actor building blocks
-
-Our goal: **Write business logic, not boilerplate.**
-
-## Python SDK
-
-```python
-from plexspaces import actor, state, handler
-
-@actor
-class Counter:
-    count: int = state(default=0)
-    
-    @handler("increment")
-    def increment(self, amount: int = 1) -> dict:
-        self.count += amount
-        return {"count": self.count}
-```
-
-Build:
-```bash
-plexspaces-py build counter.py -o counter_actor.wasm
-```
-
-See [Python SDK README](python/README.md) for full documentation.
-
-## Directory Structure
-
-```
-sdks/
-├── README.md           # This file
-├── python/             # Python SDK (pytest; generated protos under plexspaces/generated/)
-├── typescript/         # TypeScript SDK (npm test; generated protos under src/generated/proto/)
-├── rust/               # Rust SDK (cargo, workspace members plexspaces-sdk + macros)
-└── go/                 # Go SDK (go test; generated protos under plexspaces/proto/)
-```
-
-## License
-
-AGPL-3.0-or-later
+License: AGPL-3.0-or-later.

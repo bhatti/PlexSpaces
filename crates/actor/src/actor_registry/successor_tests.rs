@@ -76,7 +76,8 @@ async fn draining_actor() -> Fixture {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     f
 }
 
@@ -110,21 +111,39 @@ async fn received_by_live_incarnation(f: &Fixture) -> Vec<String> {
 async fn a_refused_sender_returns_at_once_and_the_mail_reaches_the_next_incarnation_in_order() {
     let f = draining_actor().await;
     let (finish_drain, drained) = oneshot::channel::<()>();
-    watch_incarnation(&f, tokio::spawn(async move { drained.await.ok(); })).await;
+    watch_incarnation(
+        &f,
+        tokio::spawn(async move {
+            drained.await.ok();
+        }),
+    )
+    .await;
 
     // The old incarnation is still draining: none of these may wait for its teardown.
     for id in ["m1", "m2", "m3"] {
-        f.registry.tell(&ctx(TENANT), &counter_id(), message(id)).await.unwrap();
+        f.registry
+            .tell(&ctx(TENANT), &counter_id(), message(id))
+            .await
+            .unwrap();
     }
-    assert!(f.factory.activations.lock().unwrap().is_empty(), "no new incarnation before the old one is gone");
+    assert!(
+        f.factory.activations.lock().unwrap().is_empty(),
+        "no new incarnation before the old one is gone"
+    );
 
     finish_drain.send(()).unwrap();
     assert!(
-        wait_until(HANG_GUARD, || async { f.factory.activations.lock().unwrap().len() == 1 }).await,
+        wait_until(HANG_GUARD, || async {
+            f.factory.activations.lock().unwrap().len() == 1
+        })
+        .await,
         "the next incarnation is activated once the old one is gone"
     );
     assert!(
-        wait_until(HANG_GUARD, || async { received_by_live_incarnation(&f).await.len() == 3 }).await,
+        wait_until(HANG_GUARD, || async {
+            received_by_live_incarnation(&f).await.len() == 3
+        })
+        .await,
         "no message is lost"
     );
     assert_eq!(received_by_live_incarnation(&f).await, ["m1", "m2", "m3"]);
@@ -138,13 +157,19 @@ async fn a_handler_of_the_draining_actor_that_sends_to_itself_does_not_wait_for_
     let handler = {
         let registry = Arc::clone(&f.registry);
         tokio::spawn(async move {
-            registry.tell(&ctx(TENANT), &counter_id(), message("self-tell")).await.unwrap();
+            registry
+                .tell(&ctx(TENANT), &counter_id(), message("self-tell"))
+                .await
+                .unwrap();
         })
     };
     watch_incarnation(&f, handler).await;
 
     assert!(
-        wait_until(HANG_GUARD, || async { f.factory.pending_delivered.load(Ordering::SeqCst) == 1 }).await,
+        wait_until(HANG_GUARD, || async {
+            f.factory.pending_delivered.load(Ordering::SeqCst) == 1
+        })
+        .await,
         "the self-sent message was delivered to the new incarnation"
     );
     assert_eq!(received_by_live_incarnation(&f).await, ["self-tell"]);
@@ -154,13 +179,29 @@ async fn a_handler_of_the_draining_actor_that_sends_to_itself_does_not_wait_for_
 async fn the_mail_waiting_for_a_successor_is_bounded_per_actor() {
     let f = draining_actor().await;
     let (finish_drain, drained) = oneshot::channel::<()>();
-    watch_incarnation(&f, tokio::spawn(async move { drained.await.ok(); })).await;
+    watch_incarnation(
+        &f,
+        tokio::spawn(async move {
+            drained.await.ok();
+        }),
+    )
+    .await;
 
     for n in 0..MAX_PENDING_MESSAGES_PER_INSTANCE {
-        f.registry.tell(&ctx(TENANT), &counter_id(), message(&format!("m{n}"))).await.unwrap();
+        f.registry
+            .tell(&ctx(TENANT), &counter_id(), message(&format!("m{n}")))
+            .await
+            .unwrap();
     }
-    let overflow = f.registry.tell(&ctx(TENANT), &counter_id(), message("one-too-many")).await.unwrap_err();
-    assert!(matches!(overflow, ActorRegistryError::SendFailed(_)), "{overflow}");
+    let overflow = f
+        .registry
+        .tell(&ctx(TENANT), &counter_id(), message("one-too-many"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(overflow, ActorRegistryError::SendFailed(_)),
+        "{overflow}"
+    );
 
     finish_drain.send(()).unwrap();
     assert!(
@@ -185,7 +226,10 @@ async fn mail_for_an_actor_that_never_stops_refusing_is_dropped_and_counted() {
     // progress.
     let f = draining_actor().await;
 
-    f.registry.tell(&ctx(TENANT), &counter_id(), message("stuck")).await.unwrap();
+    f.registry
+        .tell(&ctx(TENANT), &counter_id(), message("stuck"))
+        .await
+        .unwrap();
 
     let abandoned = || {
         snapshotter
@@ -194,7 +238,10 @@ async fn mail_for_an_actor_that_never_stops_refusing_is_dropped_and_counted() {
             .into_iter()
             .filter(|(key, ..)| {
                 key.key().name() == "plexspaces_actor_messages_failed_total"
-                    && key.key().labels().any(|l| l.key() == "reason" && l.value() == "successor_abandoned")
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == "successor_abandoned")
             })
             .map(|(_, _, _, value)| match value {
                 DebugValue::Counter(count) => count,
@@ -202,7 +249,10 @@ async fn mail_for_an_actor_that_never_stops_refusing_is_dropped_and_counted() {
             })
             .sum::<u64>()
     };
-    assert!(wait_until(HANG_GUARD, || async { abandoned() == 1 }).await, "the stuck message is counted");
+    assert!(
+        wait_until(HANG_GUARD, || async { abandoned() == 1 }).await,
+        "the stuck message is counted"
+    );
     assert!(!f.manager.has_pending_messages(&ctx(TENANT), &counter_id()));
     assert!(f.factory.activations.lock().unwrap().is_empty());
 }

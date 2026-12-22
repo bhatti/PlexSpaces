@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-use plexspaces_services::ServiceLocatorImpl;
 use plexspaces_proto::storage::v1::BlobConfig as ProtoBlobConfig;
+use plexspaces_services::ServiceLocatorImpl;
 use sqlx::any::AnyPoolOptions;
 
 use plexspaces_blob::embedded_object_store::EmbeddedObjectStore;

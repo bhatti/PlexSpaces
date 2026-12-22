@@ -18,17 +18,16 @@
 
 //! `ActorService` and `ActorFactory` traits.
 //!
-//! # Purpose
-//! The narrow actor-operation interfaces that leaf crates (journaling facets, channels)
-//! take through their constructors. They live in `plexspaces-service-traits` so those
-//! crates do not depend on `plexspaces-actor`, which implements them.
+//! The narrow actor-operation interfaces that leaf crates (journaling facets, channels) take
+//! through constructors. They live here so those crates need not depend on `plexspaces-actor`,
+//! which implements them.
 
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
 use std::sync::Arc;
 
-use crate::{ActorId, SpawnedActorRef, MessageSender};
+use crate::{ActorId, MessageSender, SpawnedActorRef};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Send errors

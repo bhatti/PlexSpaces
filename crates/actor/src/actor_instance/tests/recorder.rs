@@ -22,7 +22,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use metrics::{Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+use metrics::{
+    Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+};
 
 /// One counter handle: adds to the recorder-wide total and to its own series total.
 struct Total {
@@ -47,7 +49,9 @@ type Series = Vec<(String, Vec<(String, String)>)>;
 
 /// Whether `labels` contain every `(key, value)` pair of `wanted`.
 fn has_labels(labels: &[(String, String)], wanted: &[(&str, &str)]) -> bool {
-    wanted.iter().all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
+    wanted
+        .iter()
+        .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
 }
 
 /// Records every counter registration (one per `metrics::counter!` call, so the order of
@@ -93,7 +97,13 @@ impl RegistrationRecorder {
             .into_iter()
             .filter(|(name, _)| name == "plexspaces_actor_state_transitions_total")
             .map(|(_, labels)| {
-                let label = |key: &str| labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap();
+                let label = |key: &str| {
+                    labels
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                        .unwrap()
+                };
                 (label("from"), label("to"))
             })
             .collect()
@@ -106,11 +116,20 @@ impl Recorder for RegistrationRecorder {
     fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        let labels = key.labels().map(|l| (l.key().to_string(), l.value().to_string())).collect();
+        let labels = key
+            .labels()
+            .map(|l| (l.key().to_string(), l.value().to_string()))
+            .collect();
         let own = Arc::new(AtomicU64::new(0));
-        self.counters.lock().unwrap().push((key.name().to_string(), labels));
+        self.counters
+            .lock()
+            .unwrap()
+            .push((key.name().to_string(), labels));
         self.counter_totals.lock().unwrap().push(Arc::clone(&own));
-        Counter::from_arc(Arc::new(Total { all: Arc::clone(&self.total), own }))
+        Counter::from_arc(Arc::new(Total {
+            all: Arc::clone(&self.total),
+            own,
+        }))
     }
 
     fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {

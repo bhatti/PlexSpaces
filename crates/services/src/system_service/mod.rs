@@ -18,12 +18,8 @@
 
 //! # System Service Implementation
 //!
-//! ## Purpose
 //! Implements the SystemService gRPC service for system administration,
-//! health checks, and observability.
-//!
-//! ## Architecture Context
-//! This service provides:
+//! health checks, and observability. It provides:
 //! - System information
 //! - Health checks (detailed and probe endpoints)
 //! - Configuration management

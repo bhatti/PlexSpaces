@@ -25,7 +25,8 @@ use tonic::Status;
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_proto::actor::v1::{
-    ActorDownNotification, DemonitorActorRequest, LinkActorRequest, MonitorActorRequest, UnlinkActorRequest,
+    ActorDownNotification, DemonitorActorRequest, LinkActorRequest, MonitorActorRequest,
+    UnlinkActorRequest,
 };
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::ActorServiceClient;
@@ -80,12 +81,13 @@ impl ActorServiceImpl {
         )?;
         let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
         let hop_error = |detail: String| -> HopError {
-            Box::new(plexspaces_actor::ActorRegistry::remote_hop_error(&target, detail))
+            Box::new(plexspaces_actor::ActorRegistry::remote_hop_error(
+                &target, detail,
+            ))
         };
-        let clients = sl
-            .get_clients_manager()
-            .await
-            .ok_or_else(|| hop_error("client lookup failed: ClientsManager not initialized".to_string()))?;
+        let clients = sl.get_clients_manager().await.ok_or_else(|| {
+            hop_error("client lookup failed: ClientsManager not initialized".to_string())
+        })?;
         let channel = clients
             .actor_service_client(target.node_id())
             .await
@@ -108,7 +110,8 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
         &self,
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<plexspaces_service_traits::SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<plexspaces_service_traits::SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>>
+    {
         // A refusal stays a `Status`, so the caller can tell `PermissionDenied` from a failure.
         let actor_ref_impl = self.spawn_actor_local_from_spec(ctx, spec).await.map_err(
             |e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -297,9 +300,13 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
             supervisor_callback: supervisor_callback.to_string(),
         };
         let reply = self
-            .remote_call(ctx, actor_id, "monitor_actor", request, |mut client, req| async move {
-                client.monitor_actor(req).await
-            })
+            .remote_call(
+                ctx,
+                actor_id,
+                "monitor_actor",
+                request,
+                |mut client, req| async move { client.monitor_actor(req).await },
+            )
             .await?;
         Ok(reply.monitor_ref)
     }
@@ -317,9 +324,13 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
             supervisor_id: supervisor_id.to_string(),
             monitor_ref: monitor_ref.to_string(),
         };
-        self.remote_call(ctx, actor_id, "demonitor_actor", request, |mut client, req| async move {
-            client.demonitor_actor(req).await
-        })
+        self.remote_call(
+            ctx,
+            actor_id,
+            "demonitor_actor",
+            request,
+            |mut client, req| async move { client.demonitor_actor(req).await },
+        )
         .await?;
         Ok(())
     }
@@ -335,9 +346,13 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
             actor_id: actor_id.to_string(),
             linked_actor_id: linked_actor_id.to_string(),
         };
-        self.remote_call(ctx, actor_id, "peer_link_actor", request, |mut client, req| async move {
-            client.peer_link_actor(req).await
-        })
+        self.remote_call(
+            ctx,
+            actor_id,
+            "peer_link_actor",
+            request,
+            |mut client, req| async move { client.peer_link_actor(req).await },
+        )
         .await?;
         Ok(())
     }
@@ -353,9 +368,13 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
             actor_id: actor_id.to_string(),
             linked_actor_id: linked_actor_id.to_string(),
         };
-        self.remote_call(ctx, actor_id, "peer_unlink_actor", request, |mut client, req| async move {
-            client.peer_unlink_actor(req).await
-        })
+        self.remote_call(
+            ctx,
+            actor_id,
+            "peer_unlink_actor",
+            request,
+            |mut client, req| async move { client.peer_unlink_actor(req).await },
+        )
         .await?;
         Ok(())
     }
@@ -376,9 +395,13 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
             monitor_ref: monitor_ref.to_string(),
             is_link_signal,
         };
-        self.remote_call(ctx, supervisor_id, "notify_actor_down", request, |mut client, req| async move {
-            client.notify_actor_down(req).await
-        })
+        self.remote_call(
+            ctx,
+            supervisor_id,
+            "notify_actor_down",
+            request,
+            |mut client, req| async move { client.notify_actor_down(req).await },
+        )
         .await?;
         Ok(())
     }
@@ -421,7 +444,8 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
             // namespace nobody can use. Rejected: failing the undeploy on a stop failure.
             let not_stopped = match actor_factory {
                 Some(ref factory) => {
-                    self.stop_spawned_shards(&namespace_ctx, factory, &shard_actor_ids).await
+                    self.stop_spawned_shards(&namespace_ctx, factory, &shard_actor_ids)
+                        .await
                 }
                 None => shard_actor_ids.clone(),
             };
@@ -478,7 +502,10 @@ impl ActorServiceImpl {
                 "requests must hold at most {MAX_SPAWN_REQUESTS} entries"
             )));
         }
-        if requests.iter().any(|request| request.instances_count > MAX_SPAWN_INSTANCES) {
+        if requests
+            .iter()
+            .any(|request| request.instances_count > MAX_SPAWN_INSTANCES)
+        {
             return Err(Status::invalid_argument(format!(
                 "instances_count must be <= {MAX_SPAWN_INSTANCES}"
             )));
@@ -510,7 +537,10 @@ impl ActorServiceImpl {
             } else {
                 &request.namespace
             };
-            let name = spec.identity.as_ref().map_or("", |identity| identity.name.as_str());
+            let name = spec
+                .identity
+                .as_ref()
+                .map_or("", |identity| identity.name.as_str());
             Self::spawn_context(ctx, namespace, name)?;
         }
         Ok(())
@@ -647,4 +677,3 @@ pub(super) fn down_or_exit_signal(
         &notification.reason,
     ))
 }
-

@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots EnsembleActor after each message.
+// MarshalStateWASM snapshots EnsembleActor for a checkpoint.
 func (a *EnsembleActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"ensemble_id":      a.EnsembleID,

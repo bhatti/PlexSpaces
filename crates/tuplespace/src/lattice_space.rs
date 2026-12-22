@@ -16,14 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Lattice-based TupleSpace for coordination-free distributed coordination
-//!
-//! This implementation uses lattices to enable coordination-free TupleSpace
-//! operations, allowing multiple nodes to operate independently and merge
-//! their states without locks or consensus.
+//! A tuplespace replica built on CRDT lattices: nodes work independently and merge state later
+//! (anti-entropy gossip), with no locks or consensus.
 
-use crate::{Pattern, Tuple};
 use crate::crdt::{Lattice, OrSetLattice, VectorClock};
+use crate::{Pattern, Tuple};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -81,8 +78,8 @@ impl LatticeTupleSpace {
             .collect()
     }
 
-    /// Take a tuple (remove it)
-    /// Note: In a distributed setting, this may conflict with concurrent takes
+    /// Removes the first match locally. Replicas that take concurrently can both succeed
+    /// until they merge, so this is not an exclusive claim like `TupleSpace::take`.
     pub async fn take(&self, pattern: &Pattern) -> Option<Tuple> {
         let mut tuples = self.tuples.write().await;
         let mut clock = self.clock.write().await;
@@ -208,12 +205,7 @@ pub struct TupleSpaceGossiper {
 }
 
 impl TupleSpaceGossiper {
-    /// Creates a new gossiper for anti-entropy synchronization
-    ///
-    /// # Arguments
-    /// * `local` - Local TupleSpace replica to synchronize
-    /// * `peers` - Remote TupleSpace replicas to gossip with
-    /// * `interval` - Time interval between gossip rounds
+    /// Gossips `local` with a random peer every `interval`.
     pub fn new(
         local: Arc<LatticeTupleSpace>,
         peers: Vec<Arc<LatticeTupleSpace>>,

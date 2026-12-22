@@ -29,10 +29,15 @@ use super::common::{
     create_child_spec_sync, create_child_spec_with, create_test_supervisor, test_actor_id,
 };
 use crate::supervisor::{RestartPolicy, SupervisionStrategy, SupervisorError};
-use crate::{Actor, ActorContext, ActorError, BehaviorType, ExitReason, RequestContext, RequestContextExt};
+use crate::{
+    Actor, ActorContext, ActorError, BehaviorType, ExitReason, RequestContext, RequestContextExt,
+};
 
 fn one_for_all(max_restarts: u32) -> SupervisionStrategy {
-    SupervisionStrategy::OneForAll { max_restarts, within_seconds: 60 }
+    SupervisionStrategy::OneForAll {
+        max_restarts,
+        within_seconds: 60,
+    }
 }
 
 async fn restart_count(supervisor: &crate::supervisor::Supervisor, name: &str) -> Option<u32> {
@@ -58,7 +63,10 @@ async fn a_group_restart_is_one_restart_against_the_failing_childs_budget() {
     let (supervisor, _events) = create_test_supervisor("sup".to_string(), one_for_all(2)).await;
     for name in ["a", "b", "c"] {
         supervisor
-            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .add_child(create_child_spec_sync(
+                name.to_string(),
+                RestartPolicy::Permanent,
+            ))
             .await
             .unwrap();
     }
@@ -71,11 +79,23 @@ async fn a_group_restart_is_one_restart_against_the_failing_childs_budget() {
     }
 
     for name in ["a", "b", "c"] {
-        assert_eq!(restart_count(&supervisor, name).await, Some(2), "{name} restarted with the group");
+        assert_eq!(
+            restart_count(&supervisor, name).await,
+            Some(2),
+            "{name} restarted with the group"
+        );
     }
     assert_eq!(charged_restarts(&supervisor, "b").await, 2);
-    assert_eq!(charged_restarts(&supervisor, "a").await, 0, "siblings spend no budget");
-    assert_eq!(charged_restarts(&supervisor, "c").await, 0, "siblings spend no budget");
+    assert_eq!(
+        charged_restarts(&supervisor, "a").await,
+        0,
+        "siblings spend no budget"
+    );
+    assert_eq!(
+        charged_restarts(&supervisor, "c").await,
+        0,
+        "siblings spend no budget"
+    );
 
     let third = supervisor
         .handle_failure(&test_actor_id("b"), "boom".to_string(), None)
@@ -100,20 +120,39 @@ async fn a_group_restart_stops_a_temporary_sibling_and_restarts_the_others_whate
     let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
 
     supervisor
-        .handle_failure(&test_actor_id("failing"), "boom".to_string(), Some(ExitReason::Error("boom".into())))
+        .handle_failure(
+            &test_actor_id("failing"),
+            "boom".to_string(),
+            Some(ExitReason::Error("boom".into())),
+        )
         .await
         .unwrap();
 
-    assert_eq!(restart_count(&supervisor, "transient").await, Some(1), "a transient sibling is restarted even though it did not fail");
+    assert_eq!(
+        restart_count(&supervisor, "transient").await,
+        Some(1),
+        "a transient sibling is restarted even though it did not fail"
+    );
     assert_eq!(restart_count(&supervisor, "failing").await, Some(1));
-    assert_eq!(restart_count(&supervisor, "temporary").await, None, "a temporary sibling is stopped for good");
-    assert!(!registry.is_actor_activated(&scope, &test_actor_id("temporary")).await);
+    assert_eq!(
+        restart_count(&supervisor, "temporary").await,
+        None,
+        "a temporary sibling is stopped for good"
+    );
+    assert!(
+        !registry
+            .is_actor_activated(&scope, &test_actor_id("temporary"))
+            .await
+    );
 }
 
 #[tokio::test]
 async fn a_failing_child_that_is_not_restarted_leaves_the_group_alone() {
     let (supervisor, _events) = create_test_supervisor("sup".to_string(), one_for_all(5)).await;
-    for (name, policy) in [("sibling", RestartPolicy::Permanent), ("done", RestartPolicy::Transient)] {
+    for (name, policy) in [
+        ("sibling", RestartPolicy::Permanent),
+        ("done", RestartPolicy::Transient),
+    ] {
         supervisor
             .add_child(create_child_spec_sync(name.to_string(), policy))
             .await
@@ -121,7 +160,11 @@ async fn a_failing_child_that_is_not_restarted_leaves_the_group_alone() {
     }
 
     supervisor
-        .handle_failure(&test_actor_id("done"), "normal".to_string(), Some(ExitReason::Normal))
+        .handle_failure(
+            &test_actor_id("done"),
+            "normal".to_string(),
+            Some(ExitReason::Normal),
+        )
         .await
         .unwrap();
 
@@ -133,12 +176,18 @@ async fn a_failing_child_that_is_not_restarted_leaves_the_group_alone() {
 async fn rest_for_one_restarts_only_the_failed_child_and_those_started_after_it() {
     let (supervisor, _events) = create_test_supervisor(
         "sup".to_string(),
-        SupervisionStrategy::RestForOne { max_restarts: 5, within_seconds: 60 },
+        SupervisionStrategy::RestForOne {
+            max_restarts: 5,
+            within_seconds: 60,
+        },
     )
     .await;
     for name in ["first", "second", "third"] {
         supervisor
-            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .add_child(create_child_spec_sync(
+                name.to_string(),
+                RestartPolicy::Permanent,
+            ))
             .await
             .unwrap();
     }
@@ -158,7 +207,10 @@ async fn rest_for_one_restarts_only_the_failed_child_and_those_started_after_it(
 async fn a_replacement_whose_child_was_removed_meanwhile_is_not_reported_restarted() {
     let (supervisor, mut events) = create_test_supervisor(
         "sup".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 5, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 5,
+            within_seconds: 60,
+        },
     )
     .await;
     // The second instance is built while the child is still listed; removing the child at that
@@ -166,10 +218,8 @@ async fn a_replacement_whose_child_was_removed_meanwhile_is_not_reported_restart
     let builds = Arc::new(AtomicUsize::new(0));
     let remover = supervisor.clone();
     let id = test_actor_id("vanishing");
-    let spec = super::common::create_child_spec_with(
-        "vanishing".to_string(),
-        RestartPolicy::Permanent,
-        {
+    let spec =
+        super::common::create_child_spec_with("vanishing".to_string(), RestartPolicy::Permanent, {
             let id = id.clone();
             move || {
                 if builds.fetch_add(1, Ordering::SeqCst) == 1 {
@@ -181,8 +231,7 @@ async fn a_replacement_whose_child_was_removed_meanwhile_is_not_reported_restart
                 }
                 Box::new(crate::behavior::MockBehavior::new())
             }
-        },
-    );
+        });
     supervisor.add_child(spec).await.unwrap();
     while events.try_recv().is_ok() {}
 
@@ -205,7 +254,10 @@ async fn a_replacement_whose_child_was_removed_meanwhile_is_not_reported_restart
 async fn a_child_whose_replacement_cannot_start_is_removed_by_the_public_failure_path() {
     let (supervisor, mut events) = create_test_supervisor(
         "sup".to_string(),
-        SupervisionStrategy::OneForOne { max_restarts: 5, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 5,
+            within_seconds: 60,
+        },
     )
     .await;
     let mut spec = create_child_spec_sync("fragile".to_string(), RestartPolicy::Permanent);
@@ -221,9 +273,14 @@ async fn a_child_whose_replacement_cannot_start_is_removed_by_the_public_failure
     supervisor.add_child(spec).await.unwrap();
     let id = test_actor_id("fragile");
 
-    let outcome = supervisor.handle_failure(&id, "boom".to_string(), None).await;
+    let outcome = supervisor
+        .handle_failure(&id, "boom".to_string(), None)
+        .await;
 
-    assert!(matches!(outcome, Err(SupervisorError::RestartFailed(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(SupervisorError::RestartFailed(_))),
+        "{outcome:?}"
+    );
     assert!(
         !supervisor.children.read().await.contains_key(&id),
         "a child without a running instance is not left listed"
@@ -240,13 +297,18 @@ async fn a_child_whose_replacement_cannot_start_is_removed_by_the_public_failure
     let restart_failed = restart_failed.expect("the failed replacement is reported");
     assert_eq!(restart_failed.actor_id, id.to_string());
     // The runtime's own text ("cannot start") stays in the log, not in the event.
-    assert_eq!(restart_failed.reason, "the replacement could not be started");
+    assert_eq!(
+        restart_failed.reason,
+        "the replacement could not be started"
+    );
 }
 
 #[tokio::test]
 async fn a_child_supervisor_that_cannot_start_again_is_reported_and_the_failure_escalates() {
-    let (parent, mut events) = create_test_supervisor("parent".to_string(), one_for_one_budget(5)).await;
-    let (nested, _nested_events) = create_test_supervisor("nested".to_string(), one_for_one_budget(5)).await;
+    let (parent, mut events) =
+        create_test_supervisor("parent".to_string(), one_for_one_budget(5)).await;
+    let (nested, _nested_events) =
+        create_test_supervisor("nested".to_string(), one_for_one_budget(5)).await;
     // The worker starts once; a rebuild cannot start it again.
     let mut spec = create_child_spec_sync("worker".to_string(), RestartPolicy::Permanent);
     let first_start = spec.start_fn.clone();
@@ -274,9 +336,14 @@ async fn a_child_supervisor_that_cannot_start_again_is_reported_and_the_failure_
     let nested_id = super::common::test_actor_id("nested");
     while events.try_recv().is_ok() {}
 
-    let outcome = parent.handle_supervisor_failure(&nested_id, "boom".to_string()).await;
+    let outcome = parent
+        .handle_supervisor_failure(&nested_id, "boom".to_string())
+        .await;
 
-    assert!(matches!(outcome, Err(SupervisorError::RestartFailed(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(SupervisorError::RestartFailed(_))),
+        "{outcome:?}"
+    );
     let mut reported = None;
     while let Ok(event) = events.try_recv() {
         if event.event_type == SupervisorEventType::SupervisorEventChildRestartFailed as i32 {
@@ -286,20 +353,30 @@ async fn a_child_supervisor_that_cannot_start_again_is_reported_and_the_failure_
     let reported = reported.expect("the failed restart of the child supervisor is reported");
     assert_eq!(reported.actor_id, nested_id.to_string());
     assert_eq!(reported.reason, "the replacement could not be started");
-    assert!(*parent.failure().borrow(), "the subtree is lost for good, the parent answers for it");
+    assert!(
+        *parent.failure().borrow(),
+        "the subtree is lost for good, the parent answers for it"
+    );
 }
 
 fn one_for_one_budget(max_restarts: u32) -> SupervisionStrategy {
-    SupervisionStrategy::OneForOne { max_restarts, within_seconds: 60 }
+    SupervisionStrategy::OneForOne {
+        max_restarts,
+        within_seconds: 60,
+    }
 }
 
 #[tokio::test]
-async fn a_replacement_refused_at_the_tenant_cap_is_reported_with_the_fixed_text_and_not_left_running() {
+async fn a_replacement_refused_at_the_tenant_cap_is_reported_with_the_fixed_text_and_not_left_running(
+) {
     use crate::actor_registry::ActorRegistrationParams;
     use crate::recording_sender::RecordingSender;
 
     let (supervisor, mut events, registry) = super::common::create_capped_supervisor(
-        SupervisionStrategy::OneForOne { max_restarts: 5, within_seconds: 60 },
+        SupervisionStrategy::OneForOne {
+            max_restarts: 5,
+            within_seconds: 60,
+        },
         1,
     )
     .await;
@@ -316,7 +393,8 @@ async fn a_replacement_refused_at_the_tenant_cap_is_reported_with_the_fixed_text
         }
         let registry = Arc::clone(&rival_registry);
         Box::pin(async move {
-            let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
+            let scope =
+                RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
             let (sender, _mail) = RecordingSender::new("test-tenant");
             registry
                 .register_actor(
@@ -338,10 +416,17 @@ async fn a_replacement_refused_at_the_tenant_cap_is_reported_with_the_fixed_text
     supervisor.add_child(spec).await.unwrap();
     let id = test_actor_id("capped");
 
-    let outcome = supervisor.handle_failure(&id, "boom".to_string(), None).await;
+    let outcome = supervisor
+        .handle_failure(&id, "boom".to_string(), None)
+        .await;
 
-    let Err(SupervisorError::RestartFailed(text)) = outcome else { panic!("{outcome:?}") };
-    assert!(text.contains("the actor limit of the tenant is reached"), "{text}");
+    let Err(SupervisorError::RestartFailed(text)) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(
+        text.contains("the actor limit of the tenant is reached"),
+        "{text}"
+    );
     let mut restart_failed = None;
     while let Ok(event) = events.try_recv() {
         if event.event_type == SupervisorEventType::SupervisorEventChildRestartFailed as i32 {
@@ -350,11 +435,20 @@ async fn a_replacement_refused_at_the_tenant_cap_is_reported_with_the_fixed_text
     }
     let restart_failed = restart_failed.expect("the refused replacement is reported");
     assert_eq!(restart_failed.actor_id, id.to_string());
-    assert_eq!(restart_failed.reason, "the actor limit of the tenant is reached");
-    assert!(!supervisor.children.read().await.contains_key(&id), "the child is removed");
+    assert_eq!(
+        restart_failed.reason,
+        "the actor limit of the tenant is reached"
+    );
+    assert!(
+        !supervisor.children.read().await.contains_key(&id),
+        "the child is removed"
+    );
     assert_eq!(supervisor.stats.read().await.failed_restarts, 1);
     let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
-    assert!(registry.lookup_actor(&scope, &id).await.is_none(), "the refused replacement is not registered");
+    assert!(
+        registry.lookup_actor(&scope, &id).await.is_none(),
+        "the refused replacement is not registered"
+    );
 }
 
 const CAP_TEXT: &str = "the actor limit of the tenant is reached";
@@ -368,7 +462,10 @@ async fn a_start_function_refused_by_the_cap_fails_add_child_with_the_typed_limi
 
     let outcome = supervisor.add_child(spec).await;
 
-    assert!(matches!(outcome, Err(SupervisorError::ActorLimitReached(CAP_TEXT))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(SupervisorError::ActorLimitReached(CAP_TEXT))),
+        "{outcome:?}"
+    );
 }
 
 #[tokio::test]
@@ -389,9 +486,14 @@ async fn a_replacement_refused_by_the_cap_in_its_start_function_is_reported_with
     let id = test_actor_id("capped");
     while events.try_recv().is_ok() {}
 
-    let outcome = supervisor.handle_failure(&id, "boom".to_string(), None).await;
+    let outcome = supervisor
+        .handle_failure(&id, "boom".to_string(), None)
+        .await;
 
-    assert!(matches!(outcome, Err(SupervisorError::ActorLimitReached(CAP_TEXT))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(SupervisorError::ActorLimitReached(CAP_TEXT))),
+        "{outcome:?}"
+    );
     let mut reason = None;
     while let Ok(event) = events.try_recv() {
         if event.event_type == SupervisorEventType::SupervisorEventChildRestartFailed as i32 {
@@ -402,13 +504,13 @@ async fn a_replacement_refused_by_the_cap_in_its_start_function_is_reported_with
 }
 
 #[tokio::test]
-async fn a_start_function_naming_an_unregistered_class_fails_add_child_with_the_typed_class_error() {
+async fn a_start_function_naming_an_unregistered_class_fails_add_child_with_the_typed_class_error()
+{
     let (supervisor, _events) =
         create_test_supervisor("parent".to_string(), one_for_one_budget(5)).await;
     let mut spec = create_child_spec_sync("missing".to_string(), RestartPolicy::Permanent);
-    spec.start_fn = Arc::new(|| {
-        Box::pin(async { Err(ActorError::ClassNotRegistered("ghost".to_string())) })
-    });
+    spec.start_fn =
+        Arc::new(|| Box::pin(async { Err(ActorError::ClassNotRegistered("ghost".to_string())) }));
 
     let outcome = supervisor.add_child(spec).await;
 
@@ -436,9 +538,14 @@ async fn a_replacement_whose_class_is_gone_is_reported_with_the_fixed_class_reas
     let id = test_actor_id("vanishing");
     while events.try_recv().is_ok() {}
 
-    let outcome = supervisor.handle_failure(&id, "boom".to_string(), None).await;
+    let outcome = supervisor
+        .handle_failure(&id, "boom".to_string(), None)
+        .await;
 
-    assert!(matches!(outcome, Err(SupervisorError::ActorClassNotRegistered(_))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(SupervisorError::ActorClassNotRegistered(_))),
+        "{outcome:?}"
+    );
     let mut reason = None;
     while let Ok(event) = events.try_recv() {
         if event.event_type == SupervisorEventType::SupervisorEventChildRestartFailed as i32 {
@@ -464,7 +571,11 @@ impl Actor for CountsTerminate {
         Ok(())
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, _reason: &ExitReason) -> Result<(), ActorError> {
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &ExitReason,
+    ) -> Result<(), ActorError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -480,13 +591,18 @@ async fn a_group_restart_stops_a_healthy_sibling_gracefully_not_by_abort() {
     let terminated = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&terminated);
     supervisor
-        .add_child(create_child_spec_with("healthy".to_string(), RestartPolicy::Permanent, move || {
-            Box::new(CountsTerminate(Arc::clone(&counter)))
-        }))
+        .add_child(create_child_spec_with(
+            "healthy".to_string(),
+            RestartPolicy::Permanent,
+            move || Box::new(CountsTerminate(Arc::clone(&counter))),
+        ))
         .await
         .unwrap();
     supervisor
-        .add_child(create_child_spec_sync("failing".to_string(), RestartPolicy::Permanent))
+        .add_child(create_child_spec_sync(
+            "failing".to_string(),
+            RestartPolicy::Permanent,
+        ))
         .await
         .unwrap();
 
@@ -495,7 +611,11 @@ async fn a_group_restart_stops_a_healthy_sibling_gracefully_not_by_abort() {
         .await
         .unwrap();
 
-    assert_eq!(terminated.load(Ordering::SeqCst), 1, "the sibling's terminate hook ran");
+    assert_eq!(
+        terminated.load(Ordering::SeqCst),
+        1,
+        "the sibling's terminate hook ran"
+    );
     assert_eq!(restart_count(&supervisor, "healthy").await, Some(1));
 }
 
@@ -513,7 +633,11 @@ async fn stopping_a_temporary_sibling_in_a_group_restart_does_not_latch_the_supe
     }
 
     supervisor
-        .handle_failure(&test_actor_id("failing"), "boom".to_string(), Some(ExitReason::Error("boom".into())))
+        .handle_failure(
+            &test_actor_id("failing"),
+            "boom".to_string(),
+            Some(ExitReason::Error("boom".into())),
+        )
         .await
         .unwrap();
 

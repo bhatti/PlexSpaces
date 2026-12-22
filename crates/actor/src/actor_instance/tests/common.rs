@@ -186,11 +186,17 @@ pub(super) struct RecordingBehavior {
 
 #[async_trait]
 impl crate::Actor for RecordingBehavior {
-    async fn handle_message(&mut self, _ctx: &ActorContext, message: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        message: Message,
+    ) -> Result<(), BehaviorError> {
         let fail = message.payload == FAIL_PAYLOAD;
         let _ = self.handled.send(message);
         if fail {
-            return Err(BehaviorError::ProcessingError("Intentional failure".to_string()));
+            return Err(BehaviorError::ProcessingError(
+                "Intentional failure".to_string(),
+            ));
         }
         Ok(())
     }
@@ -202,16 +208,30 @@ impl crate::Actor for RecordingBehavior {
 
 /// Mailbox pair with default configuration for the actor `id`.
 pub(super) async fn default_mailbox(id: &ActorId) -> (Mailbox, MailboxReceiver) {
-    Mailbox::new(MailboxConfig::default(), id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .expect("mailbox")
+    Mailbox::new(
+        MailboxConfig::default(),
+        id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("mailbox")
 }
 
 /// Unstarted actor with a fully wired context.
 pub(super) async fn new_actor(name: &str, behavior: Box<dyn crate::Actor>) -> ActorInstance {
     let id = runtime_actor_id(name);
     let mailbox = default_mailbox(&id).await;
-    actor_with_default_service_locator(id, behavior, mailbox, "test-tenant".to_string(), "test-namespace".to_string()).await
+    actor_with_default_service_locator(
+        id,
+        behavior,
+        mailbox,
+        "test-tenant".to_string(),
+        "test-namespace".to_string(),
+    )
+    .await
 }
 
 /// Message that names its type, as a handler or facet routes on it.
@@ -258,7 +278,11 @@ impl crate::ServiceLocator for RegistryServiceLocator {
         )
     }
 
-    async fn initialize_services(&self, _release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>) {}
+    async fn initialize_services(
+        &self,
+        _release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
+    ) {
+    }
 
     async fn is_auth_disabled(&self) -> bool {
         false
@@ -315,7 +339,10 @@ pub(super) async fn register_virtual(manager: &crate::VirtualActorManager, id: &
         tenant_id: TEST_TENANT.to_string(),
         ..Default::default()
     };
-    manager.register(&ctx, id.clone(), facet, spec).await.expect("register virtual actor");
+    manager
+        .register(&ctx, id.clone(), facet, spec)
+        .await
+        .expect("register virtual actor");
 }
 
 /// Tenant every actor of these tests runs in.
@@ -338,7 +365,13 @@ impl Registered {
             TEST_NAMESPACE.to_string(),
         );
         self.registry
-            .ask_framework(&ctx, self.actor.id(), message, EVENT_TIMEOUT, ulid::Ulid::new().to_string())
+            .ask_framework(
+                &ctx,
+                self.actor.id(),
+                message,
+                EVENT_TIMEOUT,
+                ulid::Ulid::new().to_string(),
+            )
             .await
             .expect("the actor replies")
     }
@@ -363,9 +396,17 @@ pub(super) async fn start_registered(
 ) -> Registered {
     let handle = actor.start().await.expect("start");
     actor
-        .register_started(&registry, plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic)
-        .await.unwrap();
-    Registered { actor, registry, handle }
+        .register_started(
+            &registry,
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
+        )
+        .await
+        .unwrap();
+    Registered {
+        actor,
+        registry,
+        handle,
+    }
 }
 
 /// Unstarted actor whose context serves `registry` through its locator.
@@ -386,21 +427,30 @@ pub(super) async fn registered_actor_with_manager(
 ) -> ActorInstance {
     let id = runtime_actor_id(name);
     let mailbox = default_mailbox(&id).await;
-    let locator: Arc<dyn crate::ServiceLocator> =
-        Arc::new(RegistryServiceLocator {
-            registry: Arc::clone(registry),
-            manager,
-            bus: Arc::new(plexspaces_common::event_bus::EventBus::new(Arc::new(
-                plexspaces_channel::ChannelServiceImpl::new(),
-            ))),
-        });
-    let context = ActorContext::new("test-node".to_string(), TEST_TENANT.to_string(), TEST_NAMESPACE.to_string(), locator, None);
+    let locator: Arc<dyn crate::ServiceLocator> = Arc::new(RegistryServiceLocator {
+        registry: Arc::clone(registry),
+        manager,
+        bus: Arc::new(plexspaces_common::event_bus::EventBus::new(Arc::new(
+            plexspaces_channel::ChannelServiceImpl::new(),
+        ))),
+    });
+    let context = ActorContext::new(
+        "test-node".to_string(),
+        TEST_TENANT.to_string(),
+        TEST_NAMESPACE.to_string(),
+        locator,
+        None,
+    );
     ActorInstance::new(id, behavior, mailbox, context)
 }
 
 /// Registry of the node `test-node`, the node of every test actor.
 pub(super) async fn test_registry() -> Arc<crate::ActorRegistry> {
-    Arc::new(crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)))
+    Arc::new(crate::ActorRegistry::new(
+        "test-node".to_string(),
+        crate::in_memory_object_registry().await,
+        Arc::new(crate::NoMetricScopes),
+    ))
 }
 
 /// Durability facet over an in-memory SQLite journal, for tests that need a facet with a
@@ -422,7 +472,10 @@ pub(super) async fn durability_facet() -> Box<plexspaces_journaling::DurabilityF
 pub(super) async fn assert_running_with_durability(actor: &ActorInstance) {
     assert_eq!(actor.state().await, ActorState::ActorStateActive);
     assert_eq!(actor.list_facets().await, vec!["durability".to_string()]);
-    assert!(actor.context().side_effect_recorder().is_some(), "recorder installed with the facet");
+    assert!(
+        actor.context().side_effect_recorder().is_some(),
+        "recorder installed with the facet"
+    );
 }
 
 /// Checks everything the shared teardown guarantees after the actor ended for `reason` (the
@@ -437,10 +490,23 @@ pub(super) async fn assert_torn_down(
 
     assert_eq!(actor.state().await, ActorState::ActorStateTerminated);
     assert!(actor.list_facets().await.is_empty(), "facets detached");
-    assert!(actor.context().side_effect_recorder().is_none(), "recorder cleared");
-    assert_eq!(recorder.counter_sum("plexspaces_actor_terminate_total", &[("reason", reason)]), 1);
-    assert_eq!(recorder.counter_sum("plexspaces_actor_terminate_total", &[]), 1, "terminate ran once");
-    assert_eq!(actor.runtime_handle().shutdown().await, ShutdownOutcome::Skipped);
+    assert!(
+        actor.context().side_effect_recorder().is_none(),
+        "recorder cleared"
+    );
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_terminate_total", &[("reason", reason)]),
+        1
+    );
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_terminate_total", &[]),
+        1,
+        "terminate ran once"
+    );
+    assert_eq!(
+        actor.runtime_handle().shutdown().await,
+        ShutdownOutcome::Skipped
+    );
 }
 
 /// Facet that reports every lifecycle hook it receives as `"<type>:<hook>"`.
@@ -458,7 +524,12 @@ impl ProbeFacet {
         priority: i32,
         events: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Self {
-        Self { facet_type, priority, events, fail_on_exit: false }
+        Self {
+            facet_type,
+            priority,
+            events,
+            fail_on_exit: false,
+        }
     }
 
     /// Makes the facet's `on_exit` hook fail after reporting.
@@ -494,7 +565,11 @@ impl plexspaces_facet::Facet for ProbeFacet {
         self
     }
 
-    async fn on_attach(&mut self, _actor_id: &str, _config: serde_json::Value) -> Result<(), plexspaces_facet::FacetError> {
+    async fn on_attach(
+        &mut self,
+        _actor_id: &str,
+        _config: serde_json::Value,
+    ) -> Result<(), plexspaces_facet::FacetError> {
         self.report("on_attach");
         Ok(())
     }
@@ -504,7 +579,10 @@ impl plexspaces_facet::Facet for ProbeFacet {
         Ok(())
     }
 
-    async fn on_init_complete(&mut self, _actor_id: &str) -> Result<(), plexspaces_facet::FacetError> {
+    async fn on_init_complete(
+        &mut self,
+        _actor_id: &str,
+    ) -> Result<(), plexspaces_facet::FacetError> {
         self.report("on_init_complete");
         Ok(())
     }
@@ -526,7 +604,9 @@ impl plexspaces_facet::Facet for ProbeFacet {
     ) -> Result<(), plexspaces_facet::FacetError> {
         self.report("on_exit");
         if self.fail_on_exit {
-            return Err(plexspaces_facet::FacetError::InterceptionFailed("exit hook failed".to_string()));
+            return Err(plexspaces_facet::FacetError::InterceptionFailed(
+                "exit hook failed".to_string(),
+            ));
         }
         Ok(())
     }

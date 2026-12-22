@@ -46,10 +46,19 @@ pub async fn all(store: Store) {
 /// The key lifecycle: `NewClaim`, `InFlight`, then `Completed`.
 pub async fn new_then_in_flight_then_completed(store: Store) {
     let (t, ns, key) = (unique("t"), "ns", unique("k"));
-    assert!(matches!(store.claim(&t, ns, &key).await.unwrap(), IdempotencyClaim::NewClaim));
-    assert!(matches!(store.claim(&t, ns, &key).await.unwrap(), IdempotencyClaim::InFlight));
+    assert!(matches!(
+        store.claim(&t, ns, &key).await.unwrap(),
+        IdempotencyClaim::NewClaim
+    ));
+    assert!(matches!(
+        store.claim(&t, ns, &key).await.unwrap(),
+        IdempotencyClaim::InFlight
+    ));
     store.complete_record(&t, ns, &key, None).await.unwrap();
-    assert!(matches!(store.claim(&t, ns, &key).await.unwrap(), IdempotencyClaim::Completed(None)));
+    assert!(matches!(
+        store.claim(&t, ns, &key).await.unwrap(),
+        IdempotencyClaim::Completed(None)
+    ));
 }
 
 /// A completed key replays the exact response bytes.
@@ -57,7 +66,10 @@ pub async fn completed_returns_the_stored_response(store: Store) {
     let (t, ns, key) = (unique("t"), "ns", unique("k"));
     store.claim(&t, ns, &key).await.unwrap();
     let payload = Bytes::from_static(b"\x00response\xff");
-    store.complete_record(&t, ns, &key, Some(payload.clone())).await.unwrap();
+    store
+        .complete_record(&t, ns, &key, Some(payload.clone()))
+        .await
+        .unwrap();
     match store.claim(&t, ns, &key).await.unwrap() {
         IdempotencyClaim::Completed(Some(stored)) => assert_eq!(stored, payload),
         other => panic!("expected Completed(Some), got {other:?}"),
@@ -69,7 +81,10 @@ pub async fn abort_releases_an_in_flight_key(store: Store) {
     let (t, ns, key) = (unique("t"), "ns", unique("k"));
     store.claim(&t, ns, &key).await.unwrap();
     store.abort_record(&t, ns, &key).await.unwrap();
-    assert!(matches!(store.claim(&t, ns, &key).await.unwrap(), IdempotencyClaim::NewClaim));
+    assert!(matches!(
+        store.claim(&t, ns, &key).await.unwrap(),
+        IdempotencyClaim::NewClaim
+    ));
 }
 
 /// A completed key stays completed when someone aborts it.
@@ -78,37 +93,61 @@ pub async fn abort_never_uncompletes(store: Store) {
     store.claim(&t, ns, &key).await.unwrap();
     store.complete_record(&t, ns, &key, None).await.unwrap();
     store.abort_record(&t, ns, &key).await.unwrap();
-    assert!(matches!(store.claim(&t, ns, &key).await.unwrap(), IdempotencyClaim::Completed(None)));
+    assert!(matches!(
+        store.claim(&t, ns, &key).await.unwrap(),
+        IdempotencyClaim::Completed(None)
+    ));
 }
 
 /// Aborting or completing a key nobody claimed neither errors nor creates an entry.
 pub async fn abort_and_complete_of_unknown_keys_are_noops(store: Store) {
     let (t, aborted, completed) = (unique("t"), unique("k"), unique("k"));
     store.abort_record(&t, "ns", &aborted).await.unwrap();
-    store.complete_record(&t, "ns", &completed, Some(Bytes::from_static(b"x"))).await.unwrap();
+    store
+        .complete_record(&t, "ns", &completed, Some(Bytes::from_static(b"x")))
+        .await
+        .unwrap();
     for key in [aborted, completed] {
-        assert!(matches!(store.claim(&t, "ns", &key).await.unwrap(), IdempotencyClaim::NewClaim));
+        assert!(matches!(
+            store.claim(&t, "ns", &key).await.unwrap(),
+            IdempotencyClaim::NewClaim
+        ));
     }
 }
 
 /// `peek` follows the key lifecycle but never claims: an unknown key stays unclaimed.
 pub async fn peek_reads_without_creating_a_record(store: Store) {
     let (t, ns, key) = (unique("t"), "ns", unique("k"));
-    assert!(store.peek(&t, ns, &key).await.unwrap().is_none(), "unknown key");
+    assert!(
+        store.peek(&t, ns, &key).await.unwrap().is_none(),
+        "unknown key"
+    );
     assert!(
         store.peek(&t, ns, &key).await.unwrap().is_none(),
         "peeking must not leave an in-flight record behind"
     );
-    assert!(matches!(store.claim(&t, ns, &key).await.unwrap(), IdempotencyClaim::NewClaim));
-    assert!(matches!(store.peek(&t, ns, &key).await.unwrap(), Some(IdempotencyStatus::InFlight)));
+    assert!(matches!(
+        store.claim(&t, ns, &key).await.unwrap(),
+        IdempotencyClaim::NewClaim
+    ));
+    assert!(matches!(
+        store.peek(&t, ns, &key).await.unwrap(),
+        Some(IdempotencyStatus::InFlight)
+    ));
     let payload = Bytes::from_static(b"reply");
-    store.complete_record(&t, ns, &key, Some(payload.clone())).await.unwrap();
+    store
+        .complete_record(&t, ns, &key, Some(payload.clone()))
+        .await
+        .unwrap();
     match store.peek(&t, ns, &key).await.unwrap() {
         Some(IdempotencyStatus::Completed(Some(stored))) => assert_eq!(stored, payload),
         other => panic!("expected Completed(Some), got {other:?}"),
     }
     let other_scope = unique("t");
-    assert!(store.peek(&other_scope, ns, &key).await.unwrap().is_none(), "peek is scoped like claim");
+    assert!(
+        store.peek(&other_scope, ns, &key).await.unwrap().is_none(),
+        "peek is scoped like claim"
+    );
 }
 
 /// The same key in different tenants or namespaces is independent, including names that would
@@ -129,7 +168,10 @@ pub async fn scopes_are_isolated(store: Store) {
     for (tenant, namespace) in scopes {
         let tenant = format!("{prefix}{tenant}");
         assert!(
-            matches!(store.claim(&tenant, namespace, &key).await.unwrap(), IdempotencyClaim::NewClaim),
+            matches!(
+                store.claim(&tenant, namespace, &key).await.unwrap(),
+                IdempotencyClaim::NewClaim
+            ),
             "scope ({tenant:?}, {namespace:?}) must not see another scope's entry"
         );
     }
@@ -159,8 +201,17 @@ pub async fn cleanup_keeps_live_entries(store: Store) {
     let (t, in_flight, complete) = (unique("t"), unique("k"), unique("k"));
     store.claim(&t, "ns", &in_flight).await.unwrap();
     store.claim(&t, "ns", &complete).await.unwrap();
-    store.complete_record(&t, "ns", &complete, None).await.unwrap();
+    store
+        .complete_record(&t, "ns", &complete, None)
+        .await
+        .unwrap();
     store.cleanup_expired().await.unwrap();
-    assert!(matches!(store.claim(&t, "ns", &in_flight).await.unwrap(), IdempotencyClaim::InFlight));
-    assert!(matches!(store.claim(&t, "ns", &complete).await.unwrap(), IdempotencyClaim::Completed(None)));
+    assert!(matches!(
+        store.claim(&t, "ns", &in_flight).await.unwrap(),
+        IdempotencyClaim::InFlight
+    ));
+    assert!(matches!(
+        store.claim(&t, "ns", &complete).await.unwrap(),
+        IdempotencyClaim::Completed(None)
+    ));
 }

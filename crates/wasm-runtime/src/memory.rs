@@ -10,15 +10,6 @@ use wasmtime::{Memory, Store};
 
 /// Read bytes from WASM linear memory
 ///
-/// ## Arguments
-/// * `memory` - WASM memory instance
-/// * `store` - Wasmtime store
-/// * `ptr` - Pointer in WASM memory
-/// * `len` - Length of bytes to read
-///
-/// ## Returns
-/// Bytes read from WASM memory
-///
 /// ## Errors
 /// Returns error if pointer is out of bounds
 pub fn read_bytes<T>(
@@ -56,15 +47,6 @@ pub fn read_bytes<T>(
 
 /// Read string from WASM linear memory (UTF-8)
 ///
-/// ## Arguments
-/// * `memory` - WASM memory instance
-/// * `store` - Wasmtime store
-/// * `ptr` - Pointer in WASM memory
-/// * `len` - Length of string bytes
-///
-/// ## Returns
-/// String read from WASM memory
-///
 /// ## Errors
 /// Returns error if pointer is out of bounds or string is not valid UTF-8
 pub fn read_string<T>(
@@ -79,12 +61,6 @@ pub fn read_string<T>(
 }
 
 /// Write bytes to WASM linear memory
-///
-/// ## Arguments
-/// * `memory` - WASM memory instance
-/// * `store` - Wasmtime store
-/// * `ptr` - Pointer in WASM memory
-/// * `bytes` - Bytes to write
 ///
 /// ## Errors
 /// Returns error if pointer is out of bounds

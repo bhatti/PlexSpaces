@@ -16,35 +16,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # Node Builder
+//! Fluent builder for [`Node`]. Defaults are chosen so `NodeBuilder::new(id).build()` works for
+//! local development; production nodes normally come from a release config instead.
 //!
-//! ## Purpose
-//! Provides a fluent, builder-style API for creating nodes with sensible defaults.
-//! This is part of Option C: Unified Actor Design - making the framework feel like ONE.
-//!
-//! ## Design Principles
-//! - **Simplicity**: Sensible defaults, minimal required configuration
-//! - **Intuitive**: Easy to create nodes with common configurations
-//! - **Consistency**: One way to create nodes, regardless of use case
-//!
-//! ## Examples
-//!
-//! ### Simple Node Creation
 //! ```rust,ignore
-//! use plexspaces_node::{Node, NodeBuilder};
+//! use plexspaces_node::NodeBuilder;
 //!
 //! let node = NodeBuilder::new("my-node")
 //!     .with_listen_addr("0.0.0.0:8000")
-//!     .build();
-//! ```
-//!
-//! ### Node with Custom Configuration
-//! ```rust,ignore
-//! let node = NodeBuilder::new("production-node")
-//!     .with_listen_addr("0.0.0.0:8000")
 //!     .with_max_connections(200)
-//!     .with_heartbeat_interval_ms(10000)
-//!     .with_clustering_enabled(true)
 //!     .build();
 //! ```
 
@@ -53,7 +33,6 @@ use plexspaces_proto::node::v1::NodeConfig;
 
 /// Builder for creating nodes with a fluent API
 ///
-/// ## Purpose
 /// Simplifies node creation by providing sensible defaults and a fluent interface.
 /// This is the unified way to create nodes in PlexSpaces.
 ///
@@ -71,14 +50,6 @@ pub struct NodeBuilder {
 
 impl NodeBuilder {
     /// Create a new node builder with the given node ID
-    ///
-    /// ## Arguments
-    /// * `node_id` - The node identifier (string or NodeId)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node");
-    /// ```
     pub fn new(node_id: impl Into<NodeId>) -> Self {
         let node_id = node_id.into();
         let mut config = crate::default_node_config();
@@ -93,30 +64,12 @@ impl NodeBuilder {
     }
 
     /// Set the listen address for this node
-    ///
-    /// ## Arguments
-    /// * `address` - Listen address (e.g., "0.0.0.0:8000")
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node")
-    ///     .with_listen_addr("0.0.0.0:8000");
-    /// ```
     pub fn with_listen_addr(mut self, address: impl Into<String>) -> Self {
         self.config.listen_addr = address.into();
         self
     }
 
     /// Set the maximum number of connections
-    ///
-    /// ## Arguments
-    /// * `max` - Maximum connections (default: 100)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node")
-    ///     .with_max_connections(200);
-    /// ```
     pub fn with_max_connections(mut self, max: usize) -> Self {
         self.config.max_connections = max as u32;
         self
@@ -133,30 +86,12 @@ impl NodeBuilder {
     }
 
     /// Set the heartbeat interval in milliseconds
-    ///
-    /// ## Arguments
-    /// * `interval_ms` - Heartbeat interval in milliseconds (default: 10000)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node")
-    ///     .with_heartbeat_interval_ms(10000);
-    /// ```
     pub fn with_heartbeat_interval_ms(mut self, interval_ms: u64) -> Self {
         self.config.heartbeat_interval_ms = interval_ms;
         self
     }
 
     /// Enable or disable clustering
-    ///
-    /// ## Arguments
-    /// * `enabled` - Whether clustering is enabled (default: true)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node")
-    ///     .with_clustering_enabled(false);
-    /// ```
     pub fn with_clustering_enabled(mut self, enabled: bool) -> Self {
         self.config.clustering_enabled = enabled;
         self
@@ -164,34 +99,14 @@ impl NodeBuilder {
 
     /// Set the cluster name for cluster isolation
     ///
-    /// ## Purpose
     /// Sets the cluster name which is used as namespace for node registration.
     /// Nodes in the same cluster can see each other, nodes in different clusters are isolated.
-    ///
-    /// ## Arguments
-    /// * `cluster_name` - Cluster name (used as namespace for ObjectRegistry)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node")
-    ///     .with_cluster_name("production-cluster");
-    /// ```
     pub fn with_cluster_name(mut self, cluster_name: impl Into<String>) -> Self {
         self.config.cluster_name = cluster_name.into();
         self
     }
 
     /// Add metadata to the node configuration
-    ///
-    /// ## Arguments
-    /// * `key` - Metadata key
-    /// * `value` - Metadata value
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = NodeBuilder::new("my-node")
-    ///     .with_metadata("environment", "production");
-    /// ```
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.metadata.insert(key.into(), value.into());
         self
@@ -199,21 +114,12 @@ impl NodeBuilder {
 
     /// Configure node to use in-memory backends (for testing)
     ///
-    /// ## Purpose
     /// Configures the node to use in-memory backends for all storage services.
     /// This is the proper way to configure tests - no environment variables needed.
     ///
     /// ## How it works
     /// Sets `RuntimeConfig.db.connection_string = "sqlite::memory:"`
     /// which triggers in-memory backend selection in service initialization.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("test-node")
-    ///     .with_in_memory_backends()
-    ///     .build()
-    ///     .await;
-    /// ```
     pub fn with_in_memory_backends(mut self) -> Self {
         use plexspaces_proto::node::v1::{ReleaseSpec, RuntimeConfig};
         use plexspaces_proto::storage::v1::SharedDbConfig;
@@ -259,21 +165,12 @@ impl NodeBuilder {
 
     /// Configure the shared database connection string used during service initialization.
     ///
-    /// ## Purpose
     /// Embedded examples that want the same unified migration/bootstrap path as the
     /// full server can set the shared DB here before `build()` initializes services.
     ///
     /// Bare file paths are treated as SQLite database files and normalized to a
     /// `sqlite://...?...` connection string automatically so embedded examples can
     /// pass `workflow.db` without reimplementing server-side config shaping.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("workflow-node")
-    ///     .with_shared_db_connection_string("workflow.db")
-    ///     .build_started()
-    ///     .await;
-    /// ```
     pub fn with_shared_db_connection_string(
         mut self,
         connection_string: impl Into<String>,
@@ -306,7 +203,6 @@ impl NodeBuilder {
 
     /// Configure node to use Redis backends (common production setup)
     ///
-    /// ## Purpose
     /// Sets metadata indicating that Redis should be used for channel and TupleSpace.
     /// SQLite will be used for journaling by default.
     ///
@@ -314,13 +210,6 @@ impl NodeBuilder {
     /// Actual backend configuration requires:
     /// - Redis URL via `PLEXSPACES_REDIS_URL` environment variable
     /// - Or configuration via ConfigBootstrap
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("production-node")
-    ///     .with_redis_backends()
-    ///     .build();
-    /// ```
     pub fn with_redis_backends(mut self) -> Self {
         self.config
             .metadata
@@ -339,20 +228,12 @@ impl NodeBuilder {
 
     /// Configure node to use PostgreSQL backends (common production setup)
     ///
-    /// ## Purpose
     /// Sets metadata indicating that PostgreSQL should be used for persistent storage.
     ///
     /// ## Note
     /// Actual backend configuration requires:
     /// - PostgreSQL URL via `PLEXSPACES_POSTGRES_URL` environment variable
     /// - Or configuration via ConfigBootstrap
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("production-node")
-    ///     .with_postgres_backends()
-    ///     .build();
-    /// ```
     pub fn with_postgres_backends(mut self) -> Self {
         self.config
             .metadata
@@ -371,16 +252,8 @@ impl NodeBuilder {
 
     /// Configure node to use SQLite for journaling (edge deployments)
     ///
-    /// ## Purpose
     /// Sets metadata indicating that SQLite should be used for journaling.
     /// Useful for edge deployments where a separate database server isn't available.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("edge-node")
-    ///     .with_sqlite_journaling()
-    ///     .build();
-    /// ```
     pub fn with_sqlite_journaling(mut self) -> Self {
         self.config
             .metadata
@@ -390,20 +263,8 @@ impl NodeBuilder {
 
     /// Set the release configuration for this node
     ///
-    /// ## Arguments
-    /// * `release_spec` - ReleaseSpec containing node and application configuration
-    ///
-    /// ## Purpose
     /// Allows setting release config at node creation time, which will be used
     /// to initialize NodeConfig in ServiceLocator during node.start().
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let release_spec = load_release_spec_from_file("release.yaml").await?;
-    /// let node = NodeBuilder::new("my-node")
-    ///     .with_release_spec(release_spec)
-    ///     .build();
-    /// ```
     pub fn with_release_spec(mut self, release_spec: ReleaseSpec) -> Self {
         self.release_spec = Some(release_spec);
         self
@@ -427,9 +288,6 @@ impl NodeBuilder {
 
     /// Build the node with the configured options
     ///
-    /// ## Returns
-    /// * `Node` - The configured node instance with all services initialized
-    ///
     /// ## Defaults
     /// - Listen address: "0.0.0.0:8000" if not provided
     /// - Max connections: 100 if not provided
@@ -444,15 +302,6 @@ impl NodeBuilder {
     /// ## Release Config
     /// If release_spec is provided, it will be set on the node and used during initialization.
     /// Otherwise, defaults will be used.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("my-node")
-    ///     .with_listen_addr("0.0.0.0:8000")
-    ///     .build()
-    ///     .await;
-    /// // Node is ready to use - services are initialized
-    /// ```
     pub async fn build(self) -> Node {
         let disable_auth = self.disable_auth;
         let node = Node::new_with_clock(self.node_id, self.config, self.clock);
@@ -520,7 +369,6 @@ impl NodeBuilder {
         // these; here we register the plain gRPC clients which are sufficient for tests
         // and embedded nodes that do not need WebSocket thin-client support.
         {
-
             use plexspaces_actor::ServiceLocator as _;
             let clients = node
                 .service_locator()
@@ -530,7 +378,8 @@ impl NodeBuilder {
             let (grpc_actor, grpc_node) = clients.grpc_transport_clients();
             clients
                 .register_actor_transport_client(
-                    grpc_actor as std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>,
+                    grpc_actor
+                        as std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>,
                 )
                 .await;
             clients
@@ -545,22 +394,9 @@ impl NodeBuilder {
 
     /// Build the node, then start the full runtime in a background task.
     ///
-    /// ## Purpose
     /// Embedded examples often need the same startup path as the server:
     /// release config loading, unified migrations, service initialization,
     /// and the running node runtime. This helper provides that with one call.
-    ///
-    /// ## Returns
-    /// `Arc<Node>` so callers can use the running node immediately while the
-    /// background task owns the server/runtime loop.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let node = NodeBuilder::new("example-node")
-    ///     .with_clustering_enabled(false)
-    ///     .build_started()
-    ///     .await;
-    /// ```
     pub async fn build_started(self) -> std::sync::Arc<Node> {
         let node = std::sync::Arc::new(self.build().await);
         let node_for_start = node.clone();

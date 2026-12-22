@@ -17,6 +17,10 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Actor termination: DOWN to monitors, EXIT propagation to links, cleanup.
+//!
+//! Follows Erlang rules. A monitor is a one-way watch: it gets a DOWN message and keeps
+//! running. A link is two-way: an error exit sends EXIT to the peer, which dies too unless it
+//! traps exits. Invariant: the actor is unregistered before anyone is notified.
 
 use std::sync::Arc;
 
@@ -25,8 +29,8 @@ use crate::actor_monitor::{
     create_down_message, create_exit_message, exit_reason_to_string, MonitorLink,
 };
 use crate::object_registry::ObjectRegistryError;
-use plexspaces_proto::object_registry::v1::ObjectType;
 use crate::{ActorId, ExitReason, MessageSender, RequestContext, RequestContextExt};
+use plexspaces_proto::object_registry::v1::ObjectType;
 
 impl ActorRegistry {
     /// The one teardown of a local actor that has stopped, whatever the cause.
@@ -95,50 +99,28 @@ impl ActorRegistry {
         }
     }
 
-    /// Handle actor termination - notify monitors and propagate to links
+    /// Notifies monitors and links of a terminated actor in the tenant of `ctx`, then drops
+    /// its link and monitor entries.
     ///
-    /// ## Purpose
-    /// Comprehensive termination handler that:
-    /// 1. Sends DOWN messages to all monitors
-    /// 2. Propagates EXIT signals to all linked actors
-    /// 3. Cleans up actor's link/monitor entries
-    ///
-    /// ## Erlang Semantics
-    /// 1. Send DOWN to all monitors (informational, receiver continues)
-    /// 2. Send EXIT to all linked actors:
-    ///    - If linked actor traps exits: receives EXIT as message
-    ///    - If linked actor doesn't trap: terminates with same reason
-    /// 3. Normal/Shutdown exits don't propagate to links
-    /// 4. Error/Killed exits propagate to links (cascading failure)
-    ///
-    /// ## Arguments
-    /// * `ctx` - Scope (tenant) of the terminated actor
-    /// * `actor_id` - The actor that terminated
-    /// * `reason` - Exit reason for termination
-    ///
-    /// ## Behavior
-    /// - Normal/Shutdown: Only sends DOWN to monitors, doesn't propagate to links
-    /// - Error/Killed: Sends DOWN to monitors AND propagates EXIT to links
-    /// - Linked actors with trap_exit=true receive EXIT as message
-    /// - Linked actors with trap_exit=false terminate immediately
+    /// DOWN goes to every monitor whatever the reason. EXIT goes to links only for error exits
+    /// (not Normal/Shutdown); a linked actor that traps exits gets it as a message, any other
+    /// terminates.
     pub async fn handle_actor_termination(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
         reason: ExitReason,
     ) {
-        // 1. Send DOWN to all monitors (always, regardless of exit reason)
+        // DOWN is sent for every exit reason.
         self.send_down_to_monitors(ctx, actor_id, &reason).await;
 
-        // 2. Propagate EXIT to linked actors (only for error exits)
-        // Normal and Shutdown exits don't propagate to links (Erlang semantics)
         let is_error = reason.is_error();
         if is_error {
             self.propagate_exit_to_links(ctx, actor_id, &reason).await;
         }
 
-        // 3. Clean up this actor's link/monitor entries
-        self.cleanup_terminated_actor_links_monitors(ctx, actor_id).await;
+        self.cleanup_terminated_actor_links_monitors(ctx, actor_id)
+            .await;
 
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
@@ -150,17 +132,14 @@ impl ActorRegistry {
         }
     }
 
-    /// Send DOWN message to all monitors
-    ///
-    /// ## Purpose
-    /// Notifies all monitors that the target actor has terminated.
-    /// This is a one-way notification - monitors don't die.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Scope (tenant) of the terminated actor; only its tenant's monitors are notified
-    /// * `actor_id` - The actor that terminated
-    /// * `reason` - Exit reason
-    async fn send_down_to_monitors(&self, ctx: &RequestContext, actor_id: &ActorId, reason: &ExitReason) {
+    /// Sends DOWN to the monitors of the terminated actor; only monitors in the tenant of `ctx`
+    /// are notified. Monitors do not die from it.
+    async fn send_down_to_monitors(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        reason: &ExitReason,
+    ) {
         let monitors = self.actor_monitor.get_monitors(ctx, actor_id).await;
         let reason_str = exit_reason_to_string(reason);
 
@@ -186,21 +165,8 @@ impl ActorRegistry {
         }
     }
 
-    /// Propagate EXIT to linked actors
-    ///
-    /// ## Purpose
-    /// Sends EXIT signals to all linked actors, causing cascading failures.
-    /// Only called for error exits (Normal/Shutdown don't propagate).
-    ///
-    /// ## Arguments
-    /// * `actor_id` - The actor that terminated
-    /// * `reason` - Exit reason (must be an error)
-    ///
-    /// ## Behavior
-    /// - Gets all linked actors
-    /// - For each linked actor:
-    ///   - If trap_exit=true: Sends EXIT as message to actor's mailbox
-    ///   - If trap_exit=false: Terminates actor immediately with Linked reason
+    /// Sends EXIT to every linked actor, which can cascade the failure. Only called for error
+    /// exits. Each peer decides what to do with it (trap or terminate).
     async fn propagate_exit_to_links(
         &self,
         ctx: &RequestContext,
@@ -225,7 +191,6 @@ impl ActorRegistry {
 
         let reason_str = exit_reason_to_string(reason);
 
-        // Propagate to each linked actor
         for linked_id in &linked_actors {
             if tracing::enabled!(tracing::Level::DEBUG) {
                 tracing::debug!(
@@ -245,14 +210,22 @@ impl ActorRegistry {
             );
             let delivered = if linked_id.is_on_node(&self.local_node_id) {
                 let exit_message = create_exit_message(actor_id.to_string(), &reason_str);
-                self.tell_framework(&exit_ctx, linked_id, exit_message).await
+                self.tell_framework(&exit_ctx, linked_id, exit_message)
+                    .await
             } else {
                 // Cross-node: the peer-only call, which the other node checks against its
                 // recorded link.
                 let svc = self.actor_service.read().await.clone();
-                svc.notify_actor_down(&exit_ctx, linked_id.as_ref(), actor_id.as_ref(), &reason_str, "", true)
-                    .await
-                    .map_err(|e| Self::remote_hop_error(linked_id, e.to_string()))
+                svc.notify_actor_down(
+                    &exit_ctx,
+                    linked_id.as_ref(),
+                    actor_id.as_ref(),
+                    &reason_str,
+                    "",
+                    true,
+                )
+                .await
+                .map_err(|e| Self::remote_hop_error(linked_id, e.to_string()))
             };
             if let Err(e) = delivered {
                 tracing::warn!(
@@ -271,19 +244,18 @@ impl ActorRegistry {
         }
     }
 
-    /// Clean up link/monitor entries for terminated actor
-    ///
-    /// ## Purpose
-    /// Removes all link and monitor entries for a terminated actor.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Scope (tenant) of the terminated actor
-    /// * `actor_id` - The actor that terminated
-    async fn cleanup_terminated_actor_links_monitors(&self, ctx: &RequestContext, actor_id: &ActorId) {
+    /// Removes every link and monitor entry of the terminated actor.
+    async fn cleanup_terminated_actor_links_monitors(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+    ) {
         self.actor_monitor
             .cleanup_monitors_for_actor(ctx, actor_id)
             .await;
-        self.actor_monitor.cleanup_links_for_actor(ctx, actor_id).await;
+        self.actor_monitor
+            .cleanup_links_for_actor(ctx, actor_id)
+            .await;
 
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(

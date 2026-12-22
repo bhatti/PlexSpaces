@@ -16,15 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Durability facet for optional actor durability
+//! Durable execution for an actor: journal every message, replay it after a crash.
 //!
-//! ## Purpose
-//! Provides Restate-inspired durable execution for actors through journaling
-//! and deterministic replay. 100% optional via facet pattern.
-//!
-//! ## Architecture Context
-//! Part of PlexSpaces Pillar 3 (Durability). Implements facet pattern for
-//! dynamic durability attachment - actors without this facet have zero overhead.
+//! Optional per actor (a facet), so actors without it pay no journaling cost.
+//! Restate-inspired. See `docs/durability.md`.
 //!
 //! ## How It Works
 //! ```text
@@ -146,33 +141,24 @@ struct Attached {
     checkpoints: CheckpointManager,
 }
 
-/// Durability facet providing journaling and deterministic replay
+/// Facet that journals each message and replays the journal on attach.
 ///
-/// ## Purpose
-/// Implements the Facet trait to add durability to actors without modifying
-/// the actor core. Transparently journals all operations and enables replay.
-///
-/// ## Design
-/// - Wraps a JournalStorage backend (SQLite, PostgreSQL, DynamoDB)
-/// - Owns the actor's execution context: journal sequence, per-message `ctx.run` steps
-/// - Uses a CheckpointManager (per attachment) for periodic snapshots
-/// - Intercepts before/after/error of each method call via the Facet trait
+/// Owns the actor's execution context (journal sequence, per-message `ctx.run` steps) and a
+/// `CheckpointManager` per attachment.
 ///
 /// Implementation is split by concern: `config` (JSON config parsing), `attach` (checkpoint
 /// restore + activation), `replay` (journal replay), `journal` (per-message entries),
 /// `checkpointing` (periodic/stop/exit checkpoints), `promises` (durable promises) and
 /// `facet_impl` (the `Facet` trait glue).
 pub struct DurabilityFacet {
-    /// Facet configuration as Value (immutable, for Facet trait)
+    /// Raw config, returned unchanged by the `Facet` trait.
     config_value: Value,
 
-    /// Facet priority (immutable)
     priority: i32,
 
     /// Parsed configuration, or the validation error reported when the facet attaches.
     config: Result<DurabilityConfig, String>,
 
-    /// Journal storage backend
     storage: Arc<dyn JournalStorage>,
 
     /// Set by `on_attach`, cleared by `on_detach`
@@ -182,14 +168,13 @@ pub struct DurabilityFacet {
     /// `ActorContext` through [`DurabilityFacet::side_effect_recorder`].
     context: Arc<ExecutionContextImpl>,
 
-    /// Durable promise state
     promises: RwLock<Promises>,
 
     /// Replay handler for deterministic message replay. Implementations carry their own
     /// `ActorContext`.
     replay_handler: Slot<dyn ReplayHandler>,
 
-    /// State loader for automatic checkpoint state deserialization (optional)
+    /// Optional; without it the actor loads state itself via `get_latest_checkpoint`.
     state_loader: Slot<dyn StateLoader>,
 
     /// Framework-owned adapter for automatic checkpoint capture and restore.
@@ -197,16 +182,8 @@ pub struct DurabilityFacet {
 }
 
 impl DurabilityFacet {
-    /// Create a new durability facet
-    ///
-    /// ## Arguments
-    /// * `storage` - Journal storage backend as trait object
-    /// * `config` - Facet configuration as Value (can be empty `{}` for defaults); see the
-    ///   module documentation for the keys. An invalid value is reported by `on_attach`.
-    /// * `priority` - Facet priority (default: 50)
-    ///
-    /// ## Returns
-    /// New DurabilityFacet ready to attach to an actor
+    /// `config` may be `{}` for defaults (keys in the module docs); an invalid value is
+    /// reported by `on_attach`, not here. `new` has no default priority; the factory uses 90.
     ///
     /// ## Example
     /// ```rust,no_run
@@ -251,28 +228,14 @@ impl DurabilityFacet {
         self.context.clone()
     }
 
-    /// Set replay handler for deterministic message replay.
-    ///
-    /// # Arguments
-    /// * `handler` - Replay handler that will replay messages through the actor's handler.
-    ///   The handler is responsible for storing whatever context (e.g. `Arc<ActorContext>`)
-    ///   it needs during replay.
-    ///
-    /// # Notes
-    /// - Must be called before `on_attach()` if journaled messages should be replayed
-    ///   through the actor; without a handler activation restores checkpoint state only.
+    /// Handler that replays journaled messages through the actor; it keeps its own
+    /// `ActorContext`. Call before `on_attach`: without it activation restores checkpoint
+    /// state only.
     pub async fn set_replay_handler(&self, handler: Box<dyn ReplayHandler>) {
         self.replay_handler.set(Arc::from(handler));
     }
 
-    /// Set state loader for automatic checkpoint state deserialization
-    ///
-    /// ## Arguments
-    /// * `loader` - State loader that will deserialize and restore checkpoint state
-    ///
-    /// ## Notes
-    /// - Optional: If not set, actor must manually call `get_latest_checkpoint()`
-    /// - If set, checkpoint state will be automatically loaded during `on_attach()`
+    /// Restores checkpoint state automatically during `on_attach`.
     pub async fn set_state_loader(&self, loader: Box<dyn StateLoader>) {
         self.state_loader.set(Arc::from(loader));
     }
@@ -282,32 +245,23 @@ impl DurabilityFacet {
         self.checkpoint_state_adapter.set(Arc::from(adapter));
     }
 
-    /// Get latest checkpoint (for manual state loading)
-    ///
-    /// ## Returns
-    /// Latest checkpoint with its state decompressed, `None` if there is no checkpoint.
-    /// The schema version is not validated: manual loaders own their migrations.
-    ///
-    /// ## Notes
-    /// - Use this for manual state loading (Restate-style)
-    /// - If StateLoader is set, automatic loading will be used instead
+    /// Latest checkpoint with decompressed state, or `None`, for manual state loading.
+    /// The schema version is not validated: manual loaders own their migrations. Ignored by
+    /// `on_attach` when a `StateLoader` is set.
     pub async fn get_latest_checkpoint(&self) -> JournalResult<Option<Checkpoint>> {
         let attached = self.attached_for_journal()?;
-        match self.storage.get_latest_checkpoint(&attached.ctx, &attached.actor_id).await {
+        match self
+            .storage
+            .get_latest_checkpoint(&attached.ctx, &attached.actor_id)
+            .await
+        {
             Ok(checkpoint) => attached.checkpoints.decode_checkpoint(checkpoint).map(Some),
             Err(JournalError::CheckpointNotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Get storage backend (for facet recreation during reactivation)
-    ///
-    /// ## Returns
-    /// Clone of the storage backend
-    ///
-    /// ## Notes
-    /// This is used when reactivating suspended virtual actors to recreate the DurabilityFacet
-    /// with the same storage backend.
+    /// Storage handle, used to rebuild the facet when a suspended virtual actor reactivates.
     pub fn get_storage(&self) -> Arc<dyn JournalStorage> {
         Arc::clone(&self.storage)
     }

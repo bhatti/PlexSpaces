@@ -63,7 +63,6 @@ impl Application for TestApplication {
     async fn health_check(&self) -> HealthStatus {
         self.health_status.clone()
     }
-
 }
 
 #[tokio::test]

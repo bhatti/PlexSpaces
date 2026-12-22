@@ -19,13 +19,11 @@
 //! Outbox relay: drain loop that reads from a channel and sends messages
 //! to target actors at AIMD-controlled concurrency.
 //!
-//! ## Purpose
 //! Bridges the outbox channel (durable storage) to actual actor delivery.
 //! Dequeues batches, acquires concurrency permits, sends via actor messaging,
 //! then ack/nack based on outcome. RESOURCE_EXHAUSTED responses trigger
 //! multiplicative decrease on the concurrency limiter.
 //!
-//! ## Architecture Context
 //! Runs as an async task; caller owns the lifecycle via `stop()` + handle await.
 //!
 //! ## Claims are leases
@@ -268,7 +266,8 @@ impl OutboxRelay {
                     let count = messages.len() as u64;
                     self.stats.pending.store(count, Ordering::Release);
                     self.metrics.pending.set(count as f64);
-                    self.deliver_batch(messages, &mut permits, &mut latency).await;
+                    self.deliver_batch(messages, &mut permits, &mut latency)
+                        .await;
                     idle.reset();
                 }
                 Err(e) => {
@@ -297,7 +296,9 @@ impl OutboxRelay {
         let wanted = wanted.min(self.batch_size);
         let mut permits = Vec::new();
         while (permits.len() as u64) < wanted {
-            let Some(permit) = self.limiter.try_acquire() else { break };
+            let Some(permit) = self.limiter.try_acquire() else {
+                break;
+            };
             permits.push(permit);
         }
         permits
@@ -319,10 +320,15 @@ impl OutboxRelay {
                 // The claims of the rest are about to expire; see the module docs.
                 let abandoned = (total - delivered) as u64;
                 self.metrics.lease_abandoned.increment(abandoned);
-                tracing::warn!(abandoned, "outbox batch outlived its lease; leaving the rest to be redelivered");
+                tracing::warn!(
+                    abandoned,
+                    "outbox batch outlived its lease; leaving the rest to be redelivered"
+                );
                 break;
             }
-            let permit = permits.pop().expect("one permit was reserved per claimed message");
+            let permit = permits
+                .pop()
+                .expect("one permit was reserved per claimed message");
             self.process_message(msg, permit).await;
             delivered += 1;
         }
@@ -452,14 +458,19 @@ mod tests {
                 delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
                 dlq_enabled: true,
                 dead_letter_queue: "outbox-test:dlq".into(),
-                retry_policy: Some(RetryPolicy { max_attempts: 10, ..Default::default() }),
-                visibility_timeout: visibility_secs.map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
+                retry_policy: Some(RetryPolicy {
+                    max_attempts: 10,
+                    ..Default::default()
+                }),
+                visibility_timeout: visibility_secs
+                    .map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
                 ..Default::default()
             };
             let clock = Arc::new(PausedClock::start());
-            let inner = InMemoryChannel::with_clock(&ChannelScope::new("tenant", "ns"), config, clock)
-                .await
-                .unwrap();
+            let inner =
+                InMemoryChannel::with_clock(&ChannelScope::new("tenant", "ns"), config, clock)
+                    .await
+                    .unwrap();
             for id in messages {
                 inner.send(test_message(id)).await.unwrap();
             }
@@ -523,8 +534,16 @@ mod tests {
             }
             result
         }
-        async fn nack(&self, msg_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
-            self.nacked.lock().unwrap().push((msg_id.to_string(), requeue, delay));
+        async fn nack(
+            &self,
+            msg_id: &str,
+            requeue: bool,
+            delay: Option<Duration>,
+        ) -> ChannelResult<()> {
+            self.nacked
+                .lock()
+                .unwrap()
+                .push((msg_id.to_string(), requeue, delay));
             self.inner.nack(msg_id, requeue, delay).await
         }
         async fn close(&self) -> ChannelResult<()> {
@@ -577,17 +596,26 @@ mod tests {
         }
         fn slow(target: u64, takes: &[(&str, Duration)]) -> Arc<Self> {
             let takes = takes.iter().map(|(id, d)| (id.to_string(), *d)).collect();
-            Arc::new(Self { takes, ..Self::new(None, target) })
+            Arc::new(Self {
+                takes,
+                ..Self::new(None, target)
+            })
         }
         fn capacity() -> Arc<Self> {
-            let failure = DeliveryError::Capacity { message: "mailbox full".into(), retry_after_ms: 100 };
+            let failure = DeliveryError::Capacity {
+                message: "mailbox full".into(),
+                retry_after_ms: 100,
+            };
             Arc::new(Self::new(Some(failure), 1))
         }
         fn transient() -> Arc<Self> {
             Self::new_failing_transient(1)
         }
         fn new_failing_transient(target: u64) -> Arc<Self> {
-            Arc::new(Self::new(Some(DeliveryError::Transient("INTERNAL_ERROR".into())), target))
+            Arc::new(Self::new(
+                Some(DeliveryError::Transient("INTERNAL_ERROR".into())),
+                target,
+            ))
         }
         fn calls(&self) -> u64 {
             self.calls.load(Ordering::SeqCst)
@@ -606,13 +634,22 @@ mod tests {
             self.delivered.lock().unwrap().push(msg.id.clone());
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if n >= self.target {
-                if let Some(relay) = self.relay.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) {
+                if let Some(relay) = self
+                    .relay
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                {
                     relay.stop();
                 }
             }
             match &self.failure {
                 None => Ok(()),
-                Some(DeliveryError::Capacity { message, retry_after_ms }) => Err(DeliveryError::Capacity {
+                Some(DeliveryError::Capacity {
+                    message,
+                    retry_after_ms,
+                }) => Err(DeliveryError::Capacity {
                     message: message.clone(),
                     retry_after_ms: *retry_after_ms,
                 }),
@@ -622,16 +659,28 @@ mod tests {
     }
 
     fn test_message(id: &str) -> Message {
-        Message { id: id.to_string(), ..Default::default() }
+        Message {
+            id: id.to_string(),
+            ..Default::default()
+        }
     }
 
     fn concurrency(initial: u32, strategy: i32) -> ConcurrencyConfig {
-        ConcurrencyConfig { initial_limit: initial, min_limit: 1, max_limit: 100, strategy }
+        ConcurrencyConfig {
+            initial_limit: initial,
+            min_limit: 1,
+            max_limit: 100,
+            strategy,
+        }
     }
 
     /// Deterministic policy: the default 100ms initial delay doubling per attempt, no jitter.
     fn policy(max_attempts: u32) -> RetryPolicy {
-        RetryPolicy { max_attempts, jitter_ratio: 0.0, ..default_retry_policy() }
+        RetryPolicy {
+            max_attempts,
+            jitter_ratio: 0.0,
+            ..default_retry_policy()
+        }
     }
 
     fn config(initial_limit: u32, max_attempts: u32) -> OutboxConfig {
@@ -653,9 +702,17 @@ mod tests {
         channel: &Arc<RecordingChannel>,
         delivery: Arc<ScriptedDelivery>,
     ) -> (Arc<OutboxRelay>, Arc<ConcurrencyLimiter>) {
-        let limiter = Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let limiter =
+            Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
         let relay = Arc::new(
-            OutboxRelay::new(&ctx(), cfg, channel.clone(), limiter.clone(), delivery.clone()).unwrap(),
+            OutboxRelay::new(
+                &ctx(),
+                cfg,
+                channel.clone(),
+                limiter.clone(),
+                delivery.clone(),
+            )
+            .unwrap(),
         );
         *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
         (relay, limiter)
@@ -685,7 +742,11 @@ mod tests {
         assert_eq!(relay.stats().delivered.load(Ordering::SeqCst), 3);
         assert_eq!(channel.acked(), ["m1", "m2", "m3"]);
         assert_eq!(channel.unsettled().await, 0);
-        assert_eq!(channel.claims(), [1, 2], "one message to measure, then the rest in one batch");
+        assert_eq!(
+            channel.claims(),
+            [1, 2],
+            "one message to measure, then the rest in one batch"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -693,8 +754,12 @@ mod tests {
         let channel = RecordingChannel::new(&[]).await;
         let delivery = ScriptedDelivery::ok(1);
         let hour = Duration::from_secs(3600);
-        let cfg = OutboxConfig { relay_interval_ms: 3_600_000, ..config(10, 3) };
-        let limiter = Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let cfg = OutboxConfig {
+            relay_interval_ms: 3_600_000,
+            ..config(10, 3)
+        };
+        let limiter =
+            Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
         let relay = Arc::new(
             OutboxRelay::new(&ctx(), &cfg, channel.clone(), limiter, delivery.clone())
                 .unwrap()
@@ -754,7 +819,11 @@ mod tests {
 
         run_to_target(&relay).await;
 
-        assert_eq!(limiter.current_limit(), 5, "RESOURCE_EXHAUSTED must halve the limit");
+        assert_eq!(
+            limiter.current_limit(),
+            5,
+            "RESOURCE_EXHAUSTED must halve the limit"
+        );
         assert_eq!(limiter.in_flight(), 0, "permit released after rejection");
         assert_eq!(channel.delays()[0], Some(Duration::from_millis(100)));
     }
@@ -767,7 +836,10 @@ mod tests {
 
         run_to_target(&relay).await;
 
-        assert!(limiter.current_limit() >= 10, "transient errors are not a congestion signal");
+        assert!(
+            limiter.current_limit() >= 10,
+            "transient errors are not a congestion signal"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -780,7 +852,11 @@ mod tests {
 
         assert_eq!(
             channel.delays(),
-            vec![Some(Duration::from_millis(100)), Some(Duration::from_millis(200)), None],
+            vec![
+                Some(Duration::from_millis(100)),
+                Some(Duration::from_millis(200)),
+                None
+            ],
             "two backoff requeues (100ms, 200ms) then a terminal nack"
         );
         assert_eq!(delivery.calls(), 3);
@@ -788,7 +864,10 @@ mod tests {
         assert_eq!(stats.failed.load(Ordering::SeqCst), 1);
         assert_eq!(stats.dead_lettered.load(Ordering::SeqCst), 1);
         assert_eq!(stats.delivered.load(Ordering::SeqCst), 0);
-        assert!(!channel.nacked.lock().unwrap().last().unwrap().1, "last nack must not requeue");
+        assert!(
+            !channel.nacked.lock().unwrap().last().unwrap().1,
+            "last nack must not requeue"
+        );
         let dead = channel.inner.dead_letters();
         assert_eq!(dead.len(), 1, "the channel really dead-lettered it");
         assert_eq!((dead[0].id.as_str(), dead[0].delivery_count), ("r1", 3));
@@ -798,14 +877,20 @@ mod tests {
     async fn an_unset_retry_policy_keeps_retrying_instead_of_dead_lettering() {
         let channel = RecordingChannel::new(&["u1"]).await;
         let delivery = ScriptedDelivery::new_failing_transient(3);
-        let cfg = OutboxConfig { retry_policy: None, ..config(10, 1) };
+        let cfg = OutboxConfig {
+            retry_policy: None,
+            ..config(10, 1)
+        };
         let (relay, _) = build(&cfg, &channel, delivery.clone());
 
         run_to_target(&relay).await;
 
         assert_eq!(delivery.calls(), 3);
         let delays = channel.delays();
-        assert!(delays.iter().all(Option::is_some), "every failure requeued: {delays:?}");
+        assert!(
+            delays.iter().all(Option::is_some),
+            "every failure requeued: {delays:?}"
+        );
         assert!(channel.inner.dead_letters().is_empty());
         assert_eq!(relay.stats().dead_lettered.load(Ordering::SeqCst), 0);
     }
@@ -828,7 +913,10 @@ mod tests {
         let channel = RecordingChannel::new(&["l1", "l2"]).await;
         let delivery = ScriptedDelivery::ok(2);
         let (relay, limiter) = build(&config(2, 3), &channel, delivery.clone());
-        let held = (limiter.try_acquire().unwrap(), limiter.try_acquire().unwrap());
+        let held = (
+            limiter.try_acquire().unwrap(),
+            limiter.try_acquire().unwrap(),
+        );
 
         let r = relay.clone();
         let handle = tokio::spawn(async move { r.run().await });
@@ -840,7 +928,10 @@ mod tests {
         assert_eq!(channel.claimed_total(), 0);
 
         drop(held);
-        tokio::time::timeout(Duration::from_secs(3600), handle).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3600), handle)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(delivery.calls(), 2);
         assert_eq!(limiter.in_flight(), 0);
     }
@@ -850,14 +941,28 @@ mod tests {
         let channel = RecordingChannel::new(&["p1", "p2", "p3"]).await;
         let delivery = ScriptedDelivery::ok(3);
         let (relay, limiter) = build(&config(3, 3), &channel, delivery.clone());
-        let _busy = (limiter.try_acquire().unwrap(), limiter.try_acquire().unwrap());
+        let _busy = (
+            limiter.try_acquire().unwrap(),
+            limiter.try_acquire().unwrap(),
+        );
 
         run_to_target(&relay).await;
 
         assert_eq!(channel.acked(), ["p1", "p2", "p3"]);
-        assert!(channel.nacked.lock().unwrap().is_empty(), "no message burned a retry because permits were scarce");
-        assert!(channel.claims().iter().all(|&n| n <= 2), "never claimed more than the free permits: {:?}", channel.claims());
-        assert_eq!(limiter.in_flight(), 2, "only the two permits the test still holds");
+        assert!(
+            channel.nacked.lock().unwrap().is_empty(),
+            "no message burned a retry because permits were scarce"
+        );
+        assert!(
+            channel.claims().iter().all(|&n| n <= 2),
+            "never claimed more than the free permits: {:?}",
+            channel.claims()
+        );
+        assert_eq!(
+            limiter.in_flight(),
+            2,
+            "only the two permits the test still holds"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -869,13 +974,20 @@ mod tests {
         assert_eq!((permits.len(), limiter.in_flight()), (4, 4));
         drop(permits);
         assert_eq!((limiter.in_flight(), limiter.current_limit()), (0, 10));
-        assert_eq!(relay.reserve_permits(1_000).len() as u64, relay.batch_size, "capped by the batch size");
+        assert_eq!(
+            relay.reserve_permits(1_000).len() as u64,
+            relay.batch_size,
+            "capped by the batch size"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_a_slow_receiver_gets_small_batches_and_no_message_is_delivered_twice() {
         let ids = ["m1", "m2", "m3", "m4", "m5", "m6"];
-        let takes: Vec<_> = ids.iter().map(|id| (*id, Duration::from_secs(10))).collect();
+        let takes: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, Duration::from_secs(10)))
+            .collect();
         let channel = RecordingChannel::new(&ids).await;
         let delivery = ScriptedDelivery::slow(6, &takes);
         let (relay, _) = build(&config(10, 3), &channel, delivery.clone());
@@ -899,7 +1011,8 @@ mod tests {
 
         // `fast` teaches the relay that deliveries are instant, so it claims the other four at
         // once; then the receiver slows down to 10 s per message.
-        let takes = [("s1", 10), ("s2", 10), ("s3", 10), ("s4", 10)].map(|(id, s)| (id, Duration::from_secs(s)));
+        let takes = [("s1", 10), ("s2", 10), ("s3", 10), ("s4", 10)]
+            .map(|(id, s)| (id, Duration::from_secs(s)));
         let channel = RecordingChannel::new(&["fast", "s1", "s2", "s3", "s4"]).await;
         let delivery = ScriptedDelivery::slow(5, &takes);
         let (relay, _) = build(&config(10, 3), &channel, delivery.clone());
@@ -910,9 +1023,16 @@ mod tests {
         // s2 (20 s, past the 15 s budget) s3 and s4 are left alone and come back, once, when their
         // 30 s claims expire.
         assert_eq!(channel.claims(), [1, 4, 2]);
-        assert_eq!(delivery.delivered(), ["fast", "s1", "s2", "s3", "s4"], "each message delivered exactly once");
+        assert_eq!(
+            delivery.delivered(),
+            ["fast", "s1", "s2", "s3", "s4"],
+            "each message delivered exactly once"
+        );
         assert_eq!(channel.acked(), ["fast", "s1", "s2", "s3", "s4"]);
-        assert!(channel.nacked.lock().unwrap().is_empty(), "abandoned messages are not nacked");
+        assert!(
+            channel.nacked.lock().unwrap().is_empty(),
+            "abandoned messages are not nacked"
+        );
         assert_eq!(channel.unsettled().await, 0);
 
         let abandoned: u64 = snapshotter
@@ -932,10 +1052,18 @@ mod tests {
     fn test_delivery_latency_sizes_claims_to_the_lease() {
         let budget = Duration::from_secs(15);
         let mut latency = DeliveryLatency::default();
-        assert_eq!(latency.batch_for(budget), 1, "unmeasured: claim one message");
+        assert_eq!(
+            latency.batch_for(budget),
+            1,
+            "unmeasured: claim one message"
+        );
 
         latency.observe(Duration::ZERO, 0);
-        assert_eq!(latency.batch_for(budget), 1, "an empty batch measures nothing");
+        assert_eq!(
+            latency.batch_for(budget),
+            1,
+            "an empty batch measures nothing"
+        );
 
         latency.observe(Duration::from_secs(20), 2); // 10 s each
         assert_eq!(latency.batch_for(budget), 1);
@@ -947,8 +1075,14 @@ mod tests {
         latency.observe(Duration::ZERO, 4); // 1.25 s
         assert_eq!(latency.batch_for(budget), 12);
 
-        let instant = DeliveryLatency { average: Some(Duration::ZERO) };
-        assert_eq!(instant.batch_for(budget), u64::MAX, "instant deliveries are bounded by the batch size alone");
+        let instant = DeliveryLatency {
+            average: Some(Duration::ZERO),
+        };
+        assert_eq!(
+            instant.batch_for(budget),
+            u64::MAX,
+            "instant deliveries are bounded by the batch size alone"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -969,7 +1103,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_stop_wakes_a_sleeping_relay_at_once() {
         let channel = RecordingChannel::new(&[]).await;
-        let cfg = OutboxConfig { relay_interval_ms: 3_600_000, ..config(10, 3) };
+        let cfg = OutboxConfig {
+            relay_interval_ms: 3_600_000,
+            ..config(10, 3)
+        };
         let (relay, _) = build(&cfg, &channel, ScriptedDelivery::ok(1));
 
         let started = Instant::now();
@@ -981,7 +1118,11 @@ mod tests {
         handle.await.unwrap();
 
         assert!(!relay.is_running());
-        assert_eq!(started.elapsed(), Duration::ZERO, "stop must not wait out the relay interval");
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "stop must not wait out the relay interval"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1015,17 +1156,25 @@ mod tests {
             ScriptedDelivery::ok(1),
         )
         .unwrap();
-        assert_eq!(relay.relay_interval, Duration::from_millis(DEFAULT_RELAY_INTERVAL_MS));
+        assert_eq!(
+            relay.relay_interval,
+            Duration::from_millis(DEFAULT_RELAY_INTERVAL_MS)
+        );
         assert_eq!(relay.batch_size, DEFAULT_RELAY_BATCH_SIZE);
     }
 
     #[test]
     fn test_capacity_error_carries_resource_exhausted_sentinel() {
-        let err = DeliveryError::Capacity { message: "full".into(), retry_after_ms: 7 };
+        let err = DeliveryError::Capacity {
+            message: "full".into(),
+            retry_after_ms: 7,
+        };
         let text = err.to_string();
         assert!(text.starts_with(RESOURCE_EXHAUSTED), "got {text}");
         assert!(text.contains("retry_after_ms=7"));
-        assert!(!DeliveryError::Transient("x".into()).to_string().contains(RESOURCE_EXHAUSTED));
+        assert!(!DeliveryError::Transient("x".into())
+            .to_string()
+            .contains(RESOURCE_EXHAUSTED));
     }
 
     async fn relay_for(tenant: &str, limiter_tenant: &str) -> ChannelResult<OutboxRelay> {
@@ -1047,14 +1196,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_empty_tenant_is_rejected() {
-        let err = relay_for("", "valid").await.err().expect("empty tenant must be rejected");
+        let err = relay_for("", "valid")
+            .await
+            .err()
+            .expect("empty tenant must be rejected");
         assert!(matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("tenant_id")));
     }
 
     #[tokio::test]
     async fn test_limiter_of_another_scope_is_rejected() {
-        let err = relay_for("a", "b").await.err().expect("scope mismatch must be rejected");
-        assert!(matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("does not match")));
+        let err = relay_for("a", "b")
+            .await
+            .err()
+            .expect("scope mismatch must be rejected");
+        assert!(
+            matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("does not match"))
+        );
         assert!(relay_for("a", "a").await.is_ok());
     }
 
@@ -1065,17 +1222,23 @@ mod tests {
         let snapshotter = recorder.snapshotter();
         let _guard = metrics::set_default_local_recorder(&recorder);
 
-        let scoped = |tenant: &str| RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
+        let scoped =
+            |tenant: &str| RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
         let mut relays = Vec::new();
         for (tenant, id) in [("a", "a1"), ("b", "b1")] {
             let channel = RecordingChannel::new(&[id]).await;
             let delivery = ScriptedDelivery::ok(1);
-            let limiter = Arc::new(
-                ConcurrencyLimiter::new(&scoped(tenant), &concurrency(10, 0)).unwrap(),
-            );
+            let limiter =
+                Arc::new(ConcurrencyLimiter::new(&scoped(tenant), &concurrency(10, 0)).unwrap());
             let relay = Arc::new(
-                OutboxRelay::new(&scoped(tenant), &config(10, 3), channel, limiter, delivery.clone())
-                    .unwrap(),
+                OutboxRelay::new(
+                    &scoped(tenant),
+                    &config(10, 3),
+                    channel,
+                    limiter,
+                    delivery.clone(),
+                )
+                .unwrap(),
             );
             *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
             if tenant == "a" {
@@ -1096,11 +1259,17 @@ mod tests {
                     .find(|l| l.key() == "tenant_id")
                     .map(|l| l.value().to_string())
                     .unwrap();
-                let DebugValue::Counter(n) = value else { panic!("not a counter") };
+                let DebugValue::Counter(n) = value else {
+                    panic!("not a counter")
+                };
                 (tenant, n)
             })
             .collect();
         assert_eq!(delivered.get("a"), Some(&1));
-        assert_eq!(delivered.get("b"), Some(&0), "scope b ran nothing and must not see a's count");
+        assert_eq!(
+            delivered.get("b"),
+            Some(&0),
+            "scope b ran nothing and must not see a's count"
+        );
     }
 }

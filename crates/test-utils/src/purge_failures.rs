@@ -24,7 +24,7 @@ use plexspaces_common::RequestContext;
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_service_traits::{
-    SpawnedActorRef, ActorSendError, ActorService, JournalError, JournalResult, ScopedPurge,
+    ActorSendError, ActorService, JournalError, JournalResult, ScopedPurge, SpawnedActorRef,
 };
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;

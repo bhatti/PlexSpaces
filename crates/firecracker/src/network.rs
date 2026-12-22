@@ -18,7 +18,6 @@
 
 //! # TAP Device Networking
 //!
-//! ## Purpose
 //! Names, creates and deletes the TAP (layer 2) devices that connect Firecracker microVMs
 //! to the host.
 //!
@@ -75,35 +74,17 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 /// ## Constraints
 /// The result is always `tap-` followed by 11 lowercase hex digits, 15 ASCII characters,
 /// whatever `vm_id` contains. It is a pure function of both arguments.
-///
-/// ## Example
-/// ```rust
-/// use plexspaces_firecracker::network::tap_name_for;
-///
-/// let a = tap_name_for("01HQXXXXXXXXXXXXXXXXXXXXAA", 0);
-/// let b = tap_name_for("01HQXXXXXXXXXXXXXXXXXXXXAB", 0);
-/// assert_eq!(a.len(), 15);
-/// assert_ne!(a, b);
-/// assert_ne!(a, tap_name_for("01HQXXXXXXXXXXXXXXXXXXXXAA", 1));
-/// ```
 pub fn tap_name_for(vm_id: &str, index: usize) -> String {
     let hash = stable_hash(format!("{vm_id}/{index}").as_bytes());
     let mask = (1u64 << (4 * TAP_HASH_HEX_DIGITS)) - 1;
-    format!("{TAP_PREFIX}{:0width$x}", hash & mask, width = TAP_HASH_HEX_DIGITS)
+    format!(
+        "{TAP_PREFIX}{:0width$x}",
+        hash & mask,
+        width = TAP_HASH_HEX_DIGITS
+    )
 }
 
 /// The TAP device name of the first interface of `vm_id`; see [`tap_name_for`].
-///
-/// ## Example
-/// ```rust
-/// use plexspaces_firecracker::network::generate_tap_name;
-///
-/// let tap_name = generate_tap_name("01HQXXXXXXXXXXXXXXXXXXXX");
-/// assert!(tap_name.starts_with("tap-"));
-/// assert!(tap_name.len() <= 15);
-/// // Never panics, whatever the id holds.
-/// assert!(generate_tap_name("日本語-vm").is_ascii());
-/// ```
 pub fn generate_tap_name(vm_id: &str) -> String {
     tap_name_for(vm_id, 0)
 }
@@ -132,7 +113,6 @@ pub fn validate_tap_name(tap_name: &str) -> FirecrackerResult<()> {
 
 /// Creates and deletes TAP devices on the host.
 ///
-/// ## Purpose
 /// Keeps the privileged, Linux-only part of VM networking behind an interface, so VM
 /// lifecycle code and its tests do not depend on `ip` or on root.
 #[async_trait]
@@ -279,15 +259,6 @@ impl TapDevices for IpTapDevices {
 /// ## Errors
 /// - [`FirecrackerError::ConfigurationError`]: invalid `tap_name`
 /// - [`FirecrackerError::NetworkSetupFailed`]: the device could not be created
-///
-/// ## Example
-/// ```rust,no_run
-/// # use plexspaces_firecracker::network::create_tap_device;
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// create_tap_device("tap-vm001").await?; // verify with: ip link show tap-vm001
-/// # Ok(())
-/// # }
-/// ```
 pub async fn create_tap_device(tap_name: &str) -> FirecrackerResult<()> {
     IpTapDevices.create(tap_name).await
 }
@@ -296,15 +267,6 @@ pub async fn create_tap_device(tap_name: &str) -> FirecrackerResult<()> {
 ///
 /// ## Errors
 /// - [`FirecrackerError::NetworkSetupFailed`]: deletion of an existing device failed
-///
-/// ## Example
-/// ```rust,no_run
-/// # use plexspaces_firecracker::network::delete_tap_device;
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// delete_tap_device("tap-vm001").await?;
-/// # Ok(())
-/// # }
-/// ```
 pub async fn delete_tap_device(tap_name: &str) -> FirecrackerResult<()> {
     IpTapDevices.delete(tap_name).await
 }
@@ -366,9 +328,20 @@ mod tests {
         for ok in ["tap0", "tap-test001", "a", "123456789012345"] {
             assert!(validate_tap_name(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "-h", "1234567890123456", "tap 0", "tap/0", "tap\n", "tapé"] {
+        for bad in [
+            "",
+            "-h",
+            "1234567890123456",
+            "tap 0",
+            "tap/0",
+            "tap\n",
+            "tapé",
+        ] {
             assert!(
-                matches!(validate_tap_name(bad), Err(FirecrackerError::ConfigurationError(_))),
+                matches!(
+                    validate_tap_name(bad),
+                    Err(FirecrackerError::ConfigurationError(_))
+                ),
                 "{bad:?}"
             );
         }

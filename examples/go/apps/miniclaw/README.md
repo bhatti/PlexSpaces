@@ -6,6 +6,8 @@ core abstractions of any production agent system: LLM routing, tool execution, t
 agent loop, session management, multi-agent orchestration, scoped memory, audit
 trails, lifecycle state machines, a durable task queue, and a health monitor.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Architecture
 
 ```mermaid

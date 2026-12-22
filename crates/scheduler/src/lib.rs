@@ -18,16 +18,14 @@
 
 //! # PlexSpaces Resource-Aware Scheduling Service
 //!
-//! ## Purpose
-//! Implements two-layer resource-aware scheduling:
-//! - **Layer 1 (Actor-Level)**: Place actors on nodes that match resource requirements and labels
-//! - **Layer 2 (Task-Level)**: Route tasks to appropriate actors based on groups and load
+//! Two layers:
+//! - **Layer 1 (actors)**: place actors on nodes that match resource requirements and labels
+//! - **Layer 2 (tasks)**: route tasks to actors by shard group and load
 //!
-//! ## Architecture Context
-//! This crate provides the scheduling service that runs on every node:
-//! - **gRPC Service**: SchedulingService for actor placement requests
+//! Runs on every node:
+//! - **gRPC service**: SchedulingService for placement requests
 //! - **Background Scheduler**: Processes requests asynchronously; schedulers on several nodes
-//!   coordinate through a claim on each request in the state store, not a lock or lease
+//!   coordinate through a claim on each request in the state store: a claim with an expiry on each request, not a lock or a per-node lease
 //! - **State Store**: Tracks scheduling requests and status, and arbitrates the claims
 //! - **Node Selector**: Selects best node based on resources and labels
 //! - **Capacity Tracker**: Tracks node capacity via ObjectRegistry
@@ -40,7 +38,9 @@ pub mod state_store;
 pub mod task_router;
 
 pub use service::{internal_failure, SchedulingServiceImpl};
-pub use task_router::{RoutingStrategy, TaskDelivery, TaskRouter, TaskRouterError, TaskRouterResult};
+pub use task_router::{
+    RoutingStrategy, TaskDelivery, TaskRouter, TaskRouterError, TaskRouterResult,
+};
 
 #[cfg(any(feature = "sqlite-backend", feature = "postgres-backend"))]
 pub use state_store::sql::SqliteSchedulingStateStore;

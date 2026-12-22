@@ -16,13 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # SQL object-registry repositories
+//! SQL backends of the object registry: SQLite (embedded) and PostgreSQL (production), enabled by
+//! the `sql-backend` feature.
 //!
-//! ## Purpose
-//! Persistent, transactional storage for object registrations in SQLite (embedded) and
-//! PostgreSQL (production), enabled by the `sql-backend` feature.
-//!
-//! ## Design
+//! Design:
 //! - Indexed columns (`object_type`, `node_id`, `health_status`, `last_heartbeat`, ...) serve
 //!   queries; the full `ObjectRegistration` is preserved in `registration_blob`.
 //! - Every query filters by `tenant_id` and `namespace` from the caller's `RequestContext`.

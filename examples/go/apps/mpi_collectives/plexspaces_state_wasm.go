@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots LeaderActor after each message.
+// MarshalStateWASM snapshots LeaderActor for a checkpoint.
 func (a *LeaderActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"worker_count":        int64(a.WorkerCount),
@@ -34,7 +34,7 @@ func (a *LeaderActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots WorkerActor after each message.
+// MarshalStateWASM snapshots WorkerActor for a checkpoint.
 func (a *WorkerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"broadcast_scale":  float64(a.BroadcastScale),

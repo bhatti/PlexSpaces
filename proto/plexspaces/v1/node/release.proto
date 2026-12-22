@@ -18,27 +18,10 @@
 
 // PlexSpaces Release Configuration
 //
-// ## Purpose
-// Defines the release specification for PlexSpaces nodes, following Erlang/OTP
-// release patterns. A release is a complete packaged system containing multiple
-// applications, runtime configuration, and deployment settings.
-//
-// ## Architecture Context
-// This proto file is central to the PlexSpaces node/release design (PLEXSPACES_RELEASE_DESIGN.md).
-// It defines:
-// - Release metadata and versioning
-// - Node configuration (identity, clustering)
-// - Runtime configuration (gRPC, health)
-// - Application bundle (system + user applications)
-// - Shutdown behavior (graceful, timeouts)
-//
-// ## Component Interactions
-// - Used by: PlexSpacesNode (node startup/shutdown)
-// - Depends on: application.proto (ApplicationSpec)
-//
-// ## Design Decisions
-// - Why TOML mapping: Human-friendly configuration (release.toml)
-// - Why separate Node/Runtime/Shutdown: Clear separation of concerns
+// The release spec of a node, modelled on Erlang/OTP releases: node identity and clustering,
+// runtime settings (gRPC, health, security, storage), the bundle of applications to start, and
+// graceful-shutdown limits. It is loaded from release.yaml/release.toml (human-friendly files)
+// at node start. Application specs come from application.proto.
 
 syntax = "proto3";
 package plexspaces.node.v1;
@@ -59,18 +42,8 @@ import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 
-// Release specification (Erlang/OTP-inspired)
-//
-// ## Purpose
-// Complete system definition for a PlexSpaces node. Analogous to
-// Erlang .rel files, defines which applications to include and
-// how to configure the runtime.
-//
-// ## Why This Exists
-// - Single source of truth for node configuration
-// - Supports multiple applications per node (Erlang model)
-// - Enables declarative deployment (Docker, k8s)
-// - Provides graceful shutdown specifications
+// Release specification: the single declarative description of a node (Docker/k8s friendly),
+// naming the applications to run and how to configure the runtime and shutdown.
 message ReleaseSpec {
   // Release metadata
   string name = 1; // e.g., "plexspaces-cluster"
@@ -98,7 +71,6 @@ message ReleaseSpec {
 
 // Node configuration
 //
-// ## Purpose
 // Defines node identity, cluster membership, and runtime operational settings.
 message NodeConfig {
   // Node ID (unique in cluster)
@@ -203,28 +175,25 @@ message SupervisionLimits {
 // "unlimited": every value must be positive.
 message ActorQuota {
   // Cap of every tenant without an override.
-  uint32 default_max_actors = 1 [(buf.validate.field).uint32 = {gt: 0, lte: 1000000}];
+  uint32 default_max_actors = 1 [(buf.validate.field).uint32 = {
+    gt: 0
+    lte: 1000000
+  }];
 
   // Cap per tenant id; replaces the default for that tenant.
   map<string, uint32> tenant_overrides = 2 [(buf.validate.field).map = {
-    max_pairs: 10000,
-    values: {uint32: {gt: 0, lte: 1000000}}
+    max_pairs: 10000
+    values: {
+      uint32: {
+        gt: 0
+        lte: 1000000
+      }
+    }
   }];
 }
 
-// Node registry configuration
-//
-// ## Purpose
-// Configures node discovery, failure detection, and membership tracking.
-// Uses SWIM protocol for scalable, decentralized failure detection.
-//
-// ## Design
-// Based on SWIM (Scalable Weakly-consistent Infection-style Process Group
-// Membership Protocol) with enhancements from Lifeguard (HashiCorp).
-//
-// ## References
-// - SWIM: Das, Gupta, Motivala (2002)
-// - Lifeguard: HashiCorp (2017)
+// Node registry configuration: node discovery, failure detection and membership, using SWIM
+// (Das, Gupta, Motivala 2002) with the Lifeguard refinements (HashiCorp 2017).
 message NodeRegistryConfig {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -303,17 +272,12 @@ message NodeRegistryConfig {
   }];
 }
 
-// SWIM protocol configuration
+// SWIM protocol configuration: failure detection without a shared database.
 //
-// ## Purpose
-// Configures the SWIM (Scalable Weakly-consistent Infection-style Membership)
-// protocol for robust failure detection without a shared database.
-//
-// ## Key Concepts
-// - **Protocol Period**: How often to probe a random node
-// - **Probe Timeout**: How long to wait for ping response
-// - **Indirect Probes**: Number of intermediary nodes for fallback probing
-// - **Suspicion**: Grace period before declaring a node dead
+// - Protocol period: how often a probe round runs.
+// - Probe timeout: how long to wait for a ping answer.
+// - Indirect probes: how many other nodes are asked to probe on our behalf.
+// - Suspicion: grace period before a silent node is declared dead.
 message SwimConfig {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -459,17 +423,9 @@ message SwimConfig {
   }];
 }
 
-// Default virtual actor configuration (runtime defaults)
-//
-// ## Purpose
-// Default values for virtual actor lifecycle when not specified per-actor or in gRPC request.
-// Used by VirtualActorFacet, actor factory, SDK, and WASM app registration when building
-// facet_config. Idle timeout and pool size are read from here when available.
-//
-// ## Defaults (when not set)
-// - idle_timeout: 5m (300 seconds)
-// - max_pool_per_actor_type: 100
-// - activation_strategy: LAZY
+// Default virtual-actor lifecycle values, used when neither the actor nor the request sets them
+// (VirtualActorFacet, actor factory, SDK, WASM app registration). Defaults when unset:
+// idle_timeout 5m, max_pool_per_actor_type 100, activation_strategy LAZY.
 message DefaultVirtualActorConfig {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -511,7 +467,6 @@ message DefaultVirtualActorConfig {
 
 // Runtime configuration
 //
-// ## Purpose
 // Defines runtime services (gRPC, health monitoring, security, blob storage,
 // and unified storage backends).
 message RuntimeConfig {
@@ -527,19 +482,8 @@ message RuntimeConfig {
   // Blob storage configuration (S3-compatible object storage)
   plexspaces.storage.v1.BlobConfig blob = 4;
 
-  // Shared database configuration
-  //
-  // Used by all components that use relational database:
-  // - scheduler (crates/scheduler/migrations)
-  // - workflow (crates/workflow/migrations)
-  // - journaling (crates/journaling/migrations)
-  // - blob (crates/blob/migrations)
-  // - keyvalue (crates/keyvalue/migrations)
-  // - locks (crates/locks/migrations)
-  // - channel (crates/channel/migrations)
-  // - tuplespace (crates/tuplespace/migrations)
-  //
-  // Convention: All these components share the same database by default.
+  // Shared relational database for the scheduler, workflow, journaling, blob, keyvalue, locks,
+  // channel and tuplespace components. They all use it unless one overrides it.
   plexspaces.storage.v1.SharedDbConfig db = 5;
 
   // Locks storage provider configuration
@@ -725,9 +669,15 @@ message OutboxRuntimeConfig {
 
 // One background task queue (`runtime.tasks`).
 message TaskQueueConfig {
-  string name = 1 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
+  string name = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 64
+  }];
   // The pool template whose workers run this queue's tasks.
-  string pool_name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
+  string pool_name = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 64
+  }];
   // 0 = the pool's max_size.
   uint32 max_concurrency = 3;
   // false (default) = in-memory queue; true = durable channel provider.
@@ -750,7 +700,6 @@ message TaskQuotaConfig {
 
 // Read-only, tenant-scoped secrets.
 //
-// ## Purpose
 // One provider and the names each tenant may read. A name that is not granted is NOT_FOUND,
 // the same as a missing one, so a caller cannot probe which secrets exist.
 message SecretsConfig {
@@ -771,22 +720,37 @@ message SecretsConfig {
 // Environment-variable secrets.
 message EnvSecrets {
   // Variable-name prefix. Default "PLEXSPACES_SECRET_".
-  string prefix = 1 [(buf.validate.field).string = {max_len: 64, pattern: "^[A-Z0-9_]*$"}];
+  string prefix = 1 [(buf.validate.field).string = {
+    max_len: 64
+    pattern: "^[A-Z0-9_]*$"
+  }];
 }
 
 // Directory-mounted secrets.
 message DirectorySecrets {
   // Absolute path of the mounted directory.
-  string path = 1 [(buf.validate.field).string = {min_len: 1, max_len: 4096}];
+  string path = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 4096
+  }];
 }
 
 // The secret names one tenant may read.
 message SecretGrant {
-  string tenant_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  string tenant_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 128
+  }];
   // Allowed names; each is 1..128 characters of `[A-Za-z0-9._-]`, not starting with `.`.
   repeated string names = 2 [(buf.validate.field).repeated = {
     max_items: 1024
-    items: {string: {min_len: 1, max_len: 128, pattern: "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"}}
+    items: {
+      string: {
+        min_len: 1
+        max_len: 128
+        pattern: "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+      }
+    }
   }];
 }
 
@@ -808,7 +772,6 @@ message PoolQuotaConfig {
 
 // Settings of the node's workflow runner.
 //
-// ## Purpose
 // The runner owns the workflow executions a node runs: it creates them owned by the node, keeps
 // their heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases
 // its own executions when the node shuts down. These values tune that.
@@ -836,8 +799,7 @@ message PoolQuotaConfig {
 // times is marked FAILED with the reason in its error field, loses its owner (so the node that
 // last ran it stops at its next heartbeat) and is never recovered again. The
 // count is reset when a run outlives its backoff (a heartbeat after the wait) or the node
-// releases the execution on a graceful stop. Existing workflow databases and tables must be
-// recreated for the two new columns.
+// releases the execution on a graceful stop.
 message WorkflowRunnerConfig {
   // An execution whose last heartbeat is older than this many seconds is stale and may be taken
   // over by any node. Default 300. Must be longer than the longest pause of a node (GC, network).
@@ -926,7 +888,6 @@ message WorkflowRunnerConfig {
 
 // Prometheus exposition settings for `metrics` histograms.
 //
-// ## Purpose
 // Histograms render as summaries; every quantile is a separate series per label set.
 // Defaults keep only p50 and p90; a wider set applies to all histograms.
 //
@@ -949,7 +910,6 @@ message MetricsConfig {
 
 // A single static file directory mount.
 //
-// ## Purpose
 // Maps a URL mount path to a local filesystem directory for static file serving.
 message StaticDirMount {
   // URL path prefix (e.g., "/apps/chat" or "apps/chat")
@@ -1092,22 +1052,11 @@ message HealthConfig {
   string registry_url = 3;
 }
 
-// Security configuration
+// Security configuration of a node (each node may carry its own secrets and keys).
 //
-// ## Purpose
-// Defines authentication and authorization settings for the node.
-// Each node can have its own security configuration (secrets/keys).
-//
-// ## Design
-// - Service-to-service: mTLS with X.509 certificates
-// - Public APIs: JWT authentication
-// - No static API keys: tokens are signed JWTs
-//
-// ## Security Best Practices
-// - Store secrets in environment variables or secret management systems
-// - Use file paths for certificates (not inline in config)
-// - Rotate certificates regularly
-// - Auth enabled by default (can disable for local testing)
+// Node-to-node: mTLS with X.509 certificates. Public APIs: signed JWTs, no static API keys.
+// Keep secrets in environment variables or a secret manager, give certificates as file paths,
+// and rotate them. Authentication is on by default and can be turned off for local testing.
 message SecurityConfig {
   // Service identity for this node (mTLS)
   //
@@ -1181,7 +1130,6 @@ message SecurityConfig {
 
 // Shutdown configuration (node-level)
 //
-// ## Purpose
 // Time limits of a graceful node shutdown. The limits nest: global > grace and drain.
 // For every field 0 (or unset) means the default and the maximum is 3600 seconds. The release
 // loader rejects grace or drain above global; the node also warns at startup when grace is

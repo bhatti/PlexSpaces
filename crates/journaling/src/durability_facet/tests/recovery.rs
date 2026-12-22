@@ -71,15 +71,18 @@ async fn journal_then_detach(storage: &Arc<dyn JournalStorage>, methods: &[&str]
 
 async fn save_checkpoint(storage: &Arc<dyn JournalStorage>, sequence: u64, state: Vec<u8>) {
     storage
-        .save_checkpoint(&ctx(), &Checkpoint {
-            actor_id: "actor-1".to_string(),
-            sequence,
-            timestamp: None,
-            state_data: state,
-            compression: CompressionType::CompressionTypeNone as i32,
-            metadata: HashMap::new(),
-            state_schema_version: 1,
-        })
+        .save_checkpoint(
+            &ctx(),
+            &Checkpoint {
+                actor_id: "actor-1".to_string(),
+                sequence,
+                timestamp: None,
+                state_data: state,
+                compression: CompressionType::CompressionTypeNone as i32,
+                metadata: HashMap::new(),
+                state_schema_version: 1,
+            },
+        )
         .await
         .unwrap();
 }
@@ -122,7 +125,10 @@ async fn replay_hooks_bracket_the_replay() {
             &self,
             _message: plexspaces_proto::common::v1::Message,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            assert!(self.replaying.load(Ordering::Acquire), "hooks must bracket replay_message");
+            assert!(
+                self.replaying.load(Ordering::Acquire),
+                "hooks must bracket replay_message"
+            );
             Ok(())
         }
     }
@@ -145,7 +151,10 @@ async fn replay_hooks_bracket_the_replay() {
 
     second.on_attach("actor-1", scope()).await.unwrap();
 
-    assert_eq!((starts.load(Ordering::Relaxed), ends.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(
+        (starts.load(Ordering::Relaxed), ends.load(Ordering::Relaxed)),
+        (1, 1)
+    );
     assert!(!replaying.load(Ordering::Acquire));
 }
 
@@ -171,7 +180,9 @@ async fn genuine_replay_failure_fails_attach_and_still_ends_replay() {
     journal_then_detach(&storage, &["a"]).await;
     let ends = Arc::new(AtomicU32::new(0));
     let mut second = new_facet(&storage, json!({}));
-    second.set_replay_handler(Box::new(Failing(ends.clone()))).await;
+    second
+        .set_replay_handler(Box::new(Failing(ends.clone())))
+        .await;
 
     let err = second.on_attach("actor-1", scope()).await.unwrap_err();
 
@@ -205,7 +216,10 @@ async fn in_flight_message_is_replayed_once_and_closed() {
     let first = attached(&storage, json!({"replay_on_activation": false})).await;
     process(&first, "a").await;
     // The process dies after journaling the receipt and before the handler finishes.
-    first.before_method("cut_off", &[], &HashMap::new()).await.unwrap();
+    first
+        .before_method("cut_off", &[], &HashMap::new())
+        .await
+        .unwrap();
     drop(first);
 
     let mut second = new_facet(&storage, json!({}));
@@ -215,7 +229,10 @@ async fn in_flight_message_is_replayed_once_and_closed() {
 
     assert_eq!(handler.replayed(), ["a", "cut_off"]);
     let entries = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
-    assert_eq!(kinds(&entries), ["received", "processed", "received", "processed"]);
+    assert_eq!(
+        kinds(&entries),
+        ["received", "processed", "received", "processed"]
+    );
     assert_eq!(second.context.current_sequence(), 4);
 }
 
@@ -223,7 +240,10 @@ async fn in_flight_message_is_replayed_once_and_closed() {
 async fn in_flight_message_that_fails_on_recovery_is_journaled_as_failed() {
     let storage = sqlite().await;
     let first = attached(&storage, json!({"replay_on_activation": false})).await;
-    first.before_method("cut_off", &[], &HashMap::new()).await.unwrap();
+    first
+        .before_method("cut_off", &[], &HashMap::new())
+        .await
+        .unwrap();
     drop(first);
 
     let mut second = new_facet(&storage, json!({}));
@@ -236,7 +256,10 @@ async fn in_flight_message_that_fails_on_recovery_is_journaled_as_failed() {
     let again = RecordingHandler::new(&["cut_off"]);
     third.set_replay_handler(Box::new(again.clone())).await;
     third.on_attach("actor-1", scope()).await.unwrap();
-    assert!(again.replayed().is_empty(), "a message recorded as failed is not re-run");
+    assert!(
+        again.replayed().is_empty(),
+        "a message recorded as failed is not re-run"
+    );
 }
 
 #[tokio::test]
@@ -248,14 +271,28 @@ async fn checkpoint_state_is_restored_and_only_the_delta_replayed() {
     let mut second = new_facet(&storage, json!({}));
     let adapter = FixedStateAdapter::new();
     let handler = RecordingHandler::new(&[]);
-    second.set_checkpoint_state_adapter(Box::new(adapter.clone())).await;
+    second
+        .set_checkpoint_state_adapter(Box::new(adapter.clone()))
+        .await;
     second.set_replay_handler(Box::new(handler.clone())).await;
     second.on_attach("actor-1", scope()).await.unwrap();
 
     assert_eq!(*adapter.restored.lock().unwrap(), vec![vec![9u8, 9]]);
-    assert_eq!(handler.replayed(), ["b"], "only entries after the checkpoint are replayed");
+    assert_eq!(
+        handler.replayed(),
+        ["b"],
+        "only entries after the checkpoint are replayed"
+    );
     assert_eq!(second.context.current_sequence(), 4);
-    assert_eq!(second.attached.as_ref().unwrap().checkpoints.last_checkpoint_sequence(), 2);
+    assert_eq!(
+        second
+            .attached
+            .as_ref()
+            .unwrap()
+            .checkpoints
+            .last_checkpoint_sequence(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -267,7 +304,8 @@ async fn state_loader_restores_the_checkpoint_when_there_is_no_adapter() {
     #[async_trait::async_trait]
     impl StateLoader for Arc<Loader> {
         fn deserialize(&self, state_data: &[u8]) -> JournalResult<Value> {
-            serde_json::from_slice(state_data).map_err(|e| JournalError::Serialization(e.to_string()))
+            serde_json::from_slice(state_data)
+                .map_err(|e| JournalError::Serialization(e.to_string()))
         }
         async fn restore_state(&self, state: &Value) -> JournalResult<()> {
             self.restored.lock().unwrap().push(state.clone());
@@ -281,7 +319,9 @@ async fn state_loader_restores_the_checkpoint_when_there_is_no_adapter() {
     let storage = sqlite().await;
     journal_then_detach(&storage, &["a"]).await;
     save_checkpoint(&storage, 2, br#"{"count":5}"#.to_vec()).await;
-    let loader = Arc::new(Loader { restored: Mutex::new(Vec::new()) });
+    let loader = Arc::new(Loader {
+        restored: Mutex::new(Vec::new()),
+    });
     let mut second = new_facet(&storage, json!({}));
     second.set_state_loader(Box::new(loader.clone())).await;
 
@@ -295,22 +335,29 @@ async fn attach_rejects_newer_and_unversioned_checkpoints() {
     for (schema_version, label) in [(2u32, "newer"), (0u32, "unversioned")] {
         let storage = sqlite().await;
         storage
-            .save_checkpoint(&ctx(), &Checkpoint {
-                actor_id: "actor-1".to_string(),
-                sequence: 1,
-                timestamp: None,
-                state_data: vec![],
-                compression: CompressionType::CompressionTypeNone as i32,
-                metadata: HashMap::new(),
-                state_schema_version: schema_version,
-            })
+            .save_checkpoint(
+                &ctx(),
+                &Checkpoint {
+                    actor_id: "actor-1".to_string(),
+                    sequence: 1,
+                    timestamp: None,
+                    state_data: vec![],
+                    compression: CompressionType::CompressionTypeNone as i32,
+                    metadata: HashMap::new(),
+                    state_schema_version: schema_version,
+                },
+            )
             .await
             .unwrap();
         let mut facet = new_facet(&storage, json!({}));
 
         let err = facet.on_attach("actor-1", scope()).await.unwrap_err();
 
-        assert!(err.to_string().contains("Incompatible checkpoint schema version"), "{label}: {err}");
+        assert!(
+            err.to_string()
+                .contains("Incompatible checkpoint schema version"),
+            "{label}: {err}"
+        );
     }
 }
 
@@ -324,7 +371,10 @@ async fn an_empty_delta_continues_from_the_checkpoint_sequence() {
     process(&facet, "next").await;
 
     let entries = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
-    assert_eq!(entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), [11, 12]);
+    assert_eq!(
+        entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        [11, 12]
+    );
 }
 
 #[tokio::test]
@@ -334,11 +384,20 @@ async fn a_truncated_journal_never_reuses_sequences() {
         &storage,
         json!({"replay_on_activation": false, "checkpoint_interval": 4, "auto_truncate": true}),
     );
-    first.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    first
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     first.on_attach("actor-1", scope()).await.unwrap();
     process(&first, "a").await;
     process(&first, "b").await;
-    assert!(storage.replay_from(&ctx(), "actor-1", 0).await.unwrap().is_empty(), "checkpoint truncated the journal");
+    assert!(
+        storage
+            .replay_from(&ctx(), "actor-1", 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "checkpoint truncated the journal"
+    );
     first.on_detach("actor-1").await.unwrap();
 
     let mut second = new_facet(&storage, json!({"replay_on_activation": false}));
@@ -346,20 +405,31 @@ async fn a_truncated_journal_never_reuses_sequences() {
     process(&second, "c").await;
 
     let entries = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
-    assert_eq!(entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), [5, 6]);
+    assert_eq!(
+        entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        [5, 6]
+    );
 }
 
 #[tokio::test]
 async fn periodic_checkpoint_goes_through_the_adapter() {
     let storage = sqlite().await;
-    let mut facet = new_facet(&storage, json!({"replay_on_activation": false, "checkpoint_interval": 4}));
-    facet.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    let mut facet = new_facet(
+        &storage,
+        json!({"replay_on_activation": false, "checkpoint_interval": 4}),
+    );
+    facet
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     facet.on_attach("actor-1", scope()).await.unwrap();
 
     process(&facet, "a").await;
     process(&facet, "b").await;
 
-    let checkpoint = storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap();
+    let checkpoint = storage
+        .get_latest_checkpoint(&ctx(), "actor-1")
+        .await
+        .unwrap();
     assert_eq!(checkpoint.sequence, 4);
     assert_eq!(checkpoint.state_data, vec![7, 7, 7]);
     assert_eq!(checkpoint.state_schema_version, 1);
@@ -369,20 +439,37 @@ async fn periodic_checkpoint_goes_through_the_adapter() {
 async fn stop_checkpoints_regardless_of_the_interval() {
     let storage = sqlite().await;
     let mut facet = new_facet(&storage, json!({"replay_on_activation": false}));
-    facet.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    facet
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     facet.on_attach("actor-1", scope()).await.unwrap();
     process(&facet, "a").await;
 
-    facet.on_terminate_start("actor-1", &ExitReason::Normal).await.unwrap();
+    facet
+        .on_terminate_start("actor-1", &ExitReason::Normal)
+        .await
+        .unwrap();
 
-    assert_eq!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap().sequence, 2);
+    assert_eq!(
+        storage
+            .get_latest_checkpoint(&ctx(), "actor-1")
+            .await
+            .unwrap()
+            .sequence,
+        2
+    );
 }
 
 #[tokio::test]
 async fn exit_checkpoints_immediately_even_though_the_interval_is_not_reached() {
     let storage = sqlite().await;
-    let mut facet = new_facet(&storage, json!({"replay_on_activation": false, "checkpoint_interval": 100}));
-    facet.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    let mut facet = new_facet(
+        &storage,
+        json!({"replay_on_activation": false, "checkpoint_interval": 100}),
+    );
+    facet
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     facet.on_attach("actor-1", scope()).await.unwrap();
     process(&facet, "a").await;
     assert!(
@@ -393,15 +480,37 @@ async fn exit_checkpoints_immediately_even_though_the_interval_is_not_reached() 
         "no checkpoint exists before the EXIT signal"
     );
 
-    facet.on_exit("actor-1", "linked-actor", &ExitReason::Normal).await.unwrap();
+    facet
+        .on_exit("actor-1", "linked-actor", &ExitReason::Normal)
+        .await
+        .unwrap();
 
-    let checkpoint = storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap();
+    let checkpoint = storage
+        .get_latest_checkpoint(&ctx(), "actor-1")
+        .await
+        .unwrap();
     assert_eq!(checkpoint.sequence, 2);
-    assert_eq!(checkpoint.state_data, vec![7, 7, 7], "state is captured from the actor, never empty");
+    assert_eq!(
+        checkpoint.state_data,
+        vec![7, 7, 7],
+        "state is captured from the actor, never empty"
+    );
 
     // The stop that follows an EXIT at the same sequence does not write a second checkpoint.
-    facet.on_terminate_start("actor-1", &ExitReason::Normal).await.unwrap();
-    assert_eq!(facet.attached.as_ref().unwrap().checkpoints.stats().checkpoints_created, 1);
+    facet
+        .on_terminate_start("actor-1", &ExitReason::Normal)
+        .await
+        .unwrap();
+    assert_eq!(
+        facet
+            .attached
+            .as_ref()
+            .unwrap()
+            .checkpoints
+            .stats()
+            .checkpoints_created,
+        1
+    );
 }
 
 #[tokio::test]
@@ -411,7 +520,9 @@ async fn retention_keeps_only_the_newest_checkpoints() {
         &storage,
         json!({"replay_on_activation": false, "checkpoint_interval": 2, "checkpoint_retention_count": 2}),
     );
-    facet.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    facet
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     facet.on_attach("actor-1", scope()).await.unwrap();
 
     for method in ["a", "b", "c", "d"] {
@@ -419,8 +530,18 @@ async fn retention_keeps_only_the_newest_checkpoints() {
     }
 
     let stats = storage.get_stats(&ctx(), Some("actor-1")).await.unwrap();
-    assert_eq!(stats.total_checkpoints, 2, "4 checkpoints were written, 2 are retained");
-    assert_eq!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap().sequence, 8);
+    assert_eq!(
+        stats.total_checkpoints, 2,
+        "4 checkpoints were written, 2 are retained"
+    );
+    assert_eq!(
+        storage
+            .get_latest_checkpoint(&ctx(), "actor-1")
+            .await
+            .unwrap()
+            .sequence,
+        8
+    );
 }
 
 #[tokio::test]
@@ -430,7 +551,9 @@ async fn auto_truncate_removes_entries_the_checkpoint_covers() {
         &storage,
         json!({"replay_on_activation": false, "checkpoint_interval": 4, "auto_truncate": true}),
     );
-    facet.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    facet
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     facet.on_attach("actor-1", scope()).await.unwrap();
 
     process(&facet, "a").await;
@@ -438,8 +561,20 @@ async fn auto_truncate_removes_entries_the_checkpoint_covers() {
     process(&facet, "c").await;
 
     let remaining = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
-    assert_eq!(remaining.iter().map(|e| e.sequence).collect::<Vec<_>>(), [5, 6]);
-    assert_eq!(facet.attached.as_ref().unwrap().checkpoints.stats().entries_truncated, 4);
+    assert_eq!(
+        remaining.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        [5, 6]
+    );
+    assert_eq!(
+        facet
+            .attached
+            .as_ref()
+            .unwrap()
+            .checkpoints
+            .stats()
+            .entries_truncated,
+        4
+    );
 }
 
 #[cfg(any(feature = "compression-zstd", feature = "compression-snappy"))]
@@ -452,19 +587,34 @@ async fn compressed_checkpoint_round_trip(compression: CompressionType) {
         "compression": code,
     });
     let mut first = new_facet(&storage, config);
-    first.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    first
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     first.on_attach("actor-1", scope()).await.unwrap();
     process(&first, "a").await;
-    let stored = storage.get_latest_checkpoint(&ctx(), "actor-1").await.unwrap();
+    let stored = storage
+        .get_latest_checkpoint(&ctx(), "actor-1")
+        .await
+        .unwrap();
     assert_eq!(stored.compression, code);
-    assert_ne!(stored.state_data, vec![7, 7, 7], "the stored state is compressed");
+    assert_ne!(
+        stored.state_data,
+        vec![7, 7, 7],
+        "the stored state is compressed"
+    );
     let manual = first.get_latest_checkpoint().await.unwrap().unwrap();
-    assert_eq!(manual.state_data, vec![7, 7, 7], "manual loading decompresses too");
+    assert_eq!(
+        manual.state_data,
+        vec![7, 7, 7],
+        "manual loading decompresses too"
+    );
     first.on_detach("actor-1").await.unwrap();
 
     let mut second = new_facet(&storage, json!({"compression": code}));
     let adapter = FixedStateAdapter::new();
-    second.set_checkpoint_state_adapter(Box::new(adapter.clone())).await;
+    second
+        .set_checkpoint_state_adapter(Box::new(adapter.clone()))
+        .await;
     second.on_attach("actor-1", scope()).await.unwrap();
 
     assert_eq!(*adapter.restored.lock().unwrap(), vec![vec![7u8, 7, 7]]);
@@ -487,11 +637,23 @@ async fn promise_lifecycle_and_recovery() {
     let storage = sqlite().await;
     let first = attached(&storage, json!({"replay_on_activation": false})).await;
     first.create_promise("p1", None).await.unwrap();
-    first.create_promise("p2", Some(std::time::Duration::from_secs(5))).await.unwrap();
-    assert!(matches!(first.create_promise("p1", None).await, Err(JournalError::Conflict(_))));
+    first
+        .create_promise("p2", Some(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        first.create_promise("p1", None).await,
+        Err(JournalError::Conflict(_))
+    ));
     first.resolve_promise("p1", Ok(vec![1, 2])).await.unwrap();
-    assert!(matches!(first.resolve_promise("p1", Ok(vec![])).await, Err(JournalError::Conflict(_))));
-    assert!(matches!(first.resolve_promise("missing", Ok(vec![])).await, Err(JournalError::Conflict(_))));
+    assert!(matches!(
+        first.resolve_promise("p1", Ok(vec![])).await,
+        Err(JournalError::Conflict(_))
+    ));
+    assert!(matches!(
+        first.resolve_promise("missing", Ok(vec![])).await,
+        Err(JournalError::Conflict(_))
+    ));
 
     let mut second = new_facet(&storage, json!({}));
     second.on_attach("actor-1", scope()).await.unwrap();
@@ -522,7 +684,11 @@ async fn concurrent_creators_of_one_promise_get_exactly_one_success() {
 
     assert_eq!(created, 1);
     let journaled = storage.replay_from(&ctx(), "actor-1", 0).await.unwrap();
-    assert_eq!(kinds(&journaled), ["promise_created"], "the loser never journals");
+    assert_eq!(
+        kinds(&journaled),
+        ["promise_created"],
+        "the loser never journals"
+    );
 }
 
 #[tokio::test]
@@ -532,21 +698,35 @@ async fn pending_promises_survive_a_checkpoint_that_truncates_the_journal() {
         &storage,
         json!({"replay_on_activation": false, "checkpoint_interval": 4, "auto_truncate": true}),
     );
-    first.set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new())).await;
+    first
+        .set_checkpoint_state_adapter(Box::new(FixedStateAdapter::new()))
+        .await;
     first.on_attach("actor-1", scope()).await.unwrap();
-    first.create_promise("long-lived", Some(std::time::Duration::from_secs(60))).await.unwrap();
+    first
+        .create_promise("long-lived", Some(std::time::Duration::from_secs(60)))
+        .await
+        .unwrap();
     first.create_promise("done", None).await.unwrap();
     first.resolve_promise("done", Ok(vec![3])).await.unwrap();
     process(&first, "a").await;
     process(&first, "b").await;
-    assert!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.is_ok(), "a checkpoint was taken");
+    assert!(
+        storage
+            .get_latest_checkpoint(&ctx(), "actor-1")
+            .await
+            .is_ok(),
+        "a checkpoint was taken"
+    );
     first.on_detach("actor-1").await.unwrap();
 
     let mut second = new_facet(&storage, json!({"replay_on_activation": false}));
     second.on_attach("actor-1", scope()).await.unwrap();
 
     assert_eq!(second.get_pending_promises().await.unwrap(), ["long-lived"]);
-    second.resolve_promise("long-lived", Ok(vec![9])).await.unwrap();
+    second
+        .resolve_promise("long-lived", Ok(vec![9]))
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -565,6 +745,12 @@ async fn promises_and_manual_checkpoint_access_require_attach() {
     let storage = sqlite().await;
     let facet = new_facet(&storage, json!({}));
 
-    assert!(matches!(facet.create_promise("p", None).await, Err(JournalError::NotAttached)));
-    assert!(matches!(facet.get_latest_checkpoint().await, Err(JournalError::NotAttached)));
+    assert!(matches!(
+        facet.create_promise("p", None).await,
+        Err(JournalError::NotAttached)
+    ));
+    assert!(matches!(
+        facet.get_latest_checkpoint().await,
+        Err(JournalError::NotAttached)
+    ));
 }

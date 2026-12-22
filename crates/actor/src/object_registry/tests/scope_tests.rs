@@ -36,11 +36,17 @@ fn tenant(id: &str) -> RequestContext {
 async fn a_tenant_admin_cannot_discover_another_tenant() {
     let registry = new_registry().await;
     registry
-        .register(&tenant("tenant-a"), create_test_registration("actor-a", ObjectType::ObjectTypeActor))
+        .register(
+            &tenant("tenant-a"),
+            create_test_registration("actor-a", ObjectType::ObjectTypeActor),
+        )
         .await
         .unwrap();
     registry
-        .register(&tenant("tenant-b"), create_test_registration("actor-b", ObjectType::ObjectTypeActor))
+        .register(
+            &tenant("tenant-b"),
+            create_test_registration("actor-b", ObjectType::ObjectTypeActor),
+        )
         .await
         .unwrap();
 
@@ -50,7 +56,8 @@ async fn a_tenant_admin_cannot_discover_another_tenant() {
     let ids: Vec<_> = found.iter().map(|r| r.object_id.as_str()).collect();
     assert_eq!(ids, ["actor-a"]);
 
-    let without_namespace = RequestContext::new_without_auth("tenant-a".into(), String::new()).with_admin(true);
+    let without_namespace =
+        RequestContext::new_without_auth("tenant-a".into(), String::new()).with_admin(true);
     let found = registry.discover(&without_namespace, all()).await.unwrap();
     assert!(found.iter().all(|r| r.tenant_id == "tenant-a"), "{found:?}");
     assert_eq!(registry.count(&tenant_a_admin, None).await.unwrap(), 1);
@@ -60,11 +67,17 @@ async fn a_tenant_admin_cannot_discover_another_tenant() {
 async fn the_system_scope_discovers_every_tenant() {
     let registry = new_registry().await;
     registry
-        .register(&tenant("tenant-a"), create_test_registration("actor-a", ObjectType::ObjectTypeActor))
+        .register(
+            &tenant("tenant-a"),
+            create_test_registration("actor-a", ObjectType::ObjectTypeActor),
+        )
         .await
         .unwrap();
     registry
-        .register(&tenant("tenant-b"), create_test_registration("actor-b", ObjectType::ObjectTypeActor))
+        .register(
+            &tenant("tenant-b"),
+            create_test_registration("actor-b", ObjectType::ObjectTypeActor),
+        )
         .await
         .unwrap();
 
@@ -74,7 +87,13 @@ async fn the_system_scope_discovers_every_tenant() {
         .unwrap();
 
     assert_eq!(found.len(), 2);
-    assert_eq!(registry.count(&RequestContext::system_admin(), None).await.unwrap(), 2);
+    assert_eq!(
+        registry
+            .count(&RequestContext::system_admin(), None)
+            .await
+            .unwrap(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -88,13 +107,25 @@ async fn only_the_system_scope_registers_a_node_row() {
 
     for ctx in [tenant("tenant-a"), tenant("tenant-a").with_admin(true)] {
         let refused = registry.register(&ctx, node()).await;
-        assert!(matches!(refused, Err(ObjectRegistryError::InvalidInput(_))), "{refused:?}");
-        let refused = registry.register_with_unique_alias(&ctx, node(), false).await;
-        assert!(matches!(refused, Err(ObjectRegistryError::InvalidInput(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(ObjectRegistryError::InvalidInput(_))),
+            "{refused:?}"
+        );
+        let refused = registry
+            .register_with_unique_alias(&ctx, node(), false)
+            .await;
+        assert!(
+            matches!(refused, Err(ObjectRegistryError::InvalidInput(_))),
+            "{refused:?}"
+        );
     }
     let system = RequestContext::system_admin().with_namespace("ns".to_string());
     registry.register(&system, node()).await.unwrap();
-    assert!(registry.lookup(&system, ObjectType::ObjectTypeNode, "node-1").await.unwrap().is_some());
+    assert!(registry
+        .lookup(&system, ObjectType::ObjectTypeNode, "node-1")
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -109,13 +140,35 @@ async fn ids_are_unique_per_object_type() {
     registry.register(&node_ctx, node).await.unwrap();
     registry.register(&ctx, actor).await.unwrap();
 
-    let node = registry.lookup(&node_ctx, ObjectType::ObjectTypeNode, "shared").await.unwrap().unwrap();
-    let actor = registry.lookup(&ctx, ObjectType::ObjectTypeActor, "shared").await.unwrap().unwrap();
-    assert_eq!((node.grpc_address.as_str(), actor.grpc_address.as_str()), ("http://node:1", "http://actor:2"));
+    let node = registry
+        .lookup(&node_ctx, ObjectType::ObjectTypeNode, "shared")
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = registry
+        .lookup(&ctx, ObjectType::ObjectTypeActor, "shared")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (node.grpc_address.as_str(), actor.grpc_address.as_str()),
+        ("http://node:1", "http://actor:2")
+    );
 
-    registry.unregister(&ctx, ObjectType::ObjectTypeActor, "shared").await.unwrap();
-    assert!(registry.lookup(&node_ctx, ObjectType::ObjectTypeNode, "shared").await.unwrap().is_some());
-    assert!(registry.lookup(&ctx, ObjectType::ObjectTypeActor, "shared").await.unwrap().is_none());
+    registry
+        .unregister(&ctx, ObjectType::ObjectTypeActor, "shared")
+        .await
+        .unwrap();
+    assert!(registry
+        .lookup(&node_ctx, ObjectType::ObjectTypeNode, "shared")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(registry
+        .lookup(&ctx, ObjectType::ObjectTypeActor, "shared")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -124,11 +177,15 @@ async fn an_unspecified_object_type_is_rejected() {
     let ctx = tenant("t1");
 
     assert!(matches!(
-        registry.lookup(&ctx, ObjectType::ObjectTypeUnspecified, "x").await,
+        registry
+            .lookup(&ctx, ObjectType::ObjectTypeUnspecified, "x")
+            .await,
         Err(ObjectRegistryError::InvalidInput(_))
     ));
     assert!(matches!(
-        registry.unregister(&ctx, ObjectType::ObjectTypeUnspecified, "x").await,
+        registry
+            .unregister(&ctx, ObjectType::ObjectTypeUnspecified, "x")
+            .await,
         Err(ObjectRegistryError::InvalidInput(_))
     ));
 }
@@ -143,16 +200,33 @@ async fn a_node_death_cascades_across_tenants_for_the_system_scope() {
     }
 
     // A tenant-scoped cascade stays in its tenant.
-    assert_eq!(registry.mark_objects_dead_by_node(&tenant("tenant-a"), "node-1").await.unwrap(), 1);
-    let b = registry.lookup(&tenant("tenant-b"), ObjectType::ObjectTypeActor, "actor-b").await.unwrap().unwrap();
+    assert_eq!(
+        registry
+            .mark_objects_dead_by_node(&tenant("tenant-a"), "node-1")
+            .await
+            .unwrap(),
+        1
+    );
+    let b = registry
+        .lookup(&tenant("tenant-b"), ObjectType::ObjectTypeActor, "actor-b")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(b.health_status, HealthStatus::HealthStatusHealthy as i32);
 
     // The system scope reaches the objects of tenants with a real id.
     assert_eq!(
-        registry.mark_objects_dead_by_node(&RequestContext::system_admin(), "node-1").await.unwrap(),
+        registry
+            .mark_objects_dead_by_node(&RequestContext::system_admin(), "node-1")
+            .await
+            .unwrap(),
         1
     );
-    let b = registry.lookup(&tenant("tenant-b"), ObjectType::ObjectTypeActor, "actor-b").await.unwrap().unwrap();
+    let b = registry
+        .lookup(&tenant("tenant-b"), ObjectType::ObjectTypeActor, "actor-b")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(b.health_status, HealthStatus::HealthStatusDead as i32);
 }
 
@@ -179,8 +253,16 @@ async fn a_node_reaching_dead_by_missed_heartbeats_takes_every_tenants_actors_wi
 
     assert_eq!(status, HealthStatus::HealthStatusDead);
     for (name, id) in [("tenant-a", "actor-a"), ("tenant-b", "actor-b")] {
-        let actor = registry.lookup(&tenant(name), ObjectType::ObjectTypeActor, id).await.unwrap().unwrap();
-        assert_eq!(actor.health_status, HealthStatus::HealthStatusDead as i32, "{name}");
+        let actor = registry
+            .lookup(&tenant(name), ObjectType::ObjectTypeActor, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            actor.health_status,
+            HealthStatus::HealthStatusDead as i32,
+            "{name}"
+        );
     }
 }
 
@@ -194,7 +276,10 @@ async fn a_failed_heartbeat_of_a_missing_object_creates_nothing() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, ObjectRegistryError::ObjectNotFound(_)), "{error}");
+    assert!(
+        matches!(error, ObjectRegistryError::ObjectNotFound(_)),
+        "{error}"
+    );
     assert_eq!(registry.count(&ctx, None).await.unwrap(), 0);
 }
 
@@ -209,9 +294,13 @@ async fn racing_registrations_for_one_alias_have_exactly_one_winner() {
         let registry = std::sync::Arc::clone(&registry);
         let ctx = ctx.clone();
         handles.push(tokio::spawn(async move {
-            let mut reg = create_test_registration(&format!("actor-{n}"), ObjectType::ObjectTypeActor);
+            let mut reg =
+                create_test_registration(&format!("actor-{n}"), ObjectType::ObjectTypeActor);
             reg.alias = "Counter:solo:ns:t1".to_string();
-            registry.register_with_unique_alias(&ctx, reg, true).await.unwrap()
+            registry
+                .register_with_unique_alias(&ctx, reg, true)
+                .await
+                .unwrap()
         }));
     }
 
@@ -223,5 +312,11 @@ async fn racing_registrations_for_one_alias_have_exactly_one_winner() {
     }
 
     assert_eq!(winners, 1);
-    assert_eq!(registry.count(&ctx, Some(ObjectType::ObjectTypeActor)).await.unwrap(), 1);
+    assert_eq!(
+        registry
+            .count(&ctx, Some(ObjectType::ObjectTypeActor))
+            .await
+            .unwrap(),
+        1
+    );
 }

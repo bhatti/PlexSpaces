@@ -77,9 +77,16 @@ enum Slot {
 
 #[derive(Debug)]
 enum Layout {
-    Arrival { items: BTreeMap<u64, ProtoMessage>, newest_first: bool },
-    Random { items: Vec<ProtoMessage> },
-    ByPriority { items: BTreeMap<(Reverse<i32>, u64), ProtoMessage> },
+    Arrival {
+        items: BTreeMap<u64, ProtoMessage>,
+        newest_first: bool,
+    },
+    Random {
+        items: Vec<ProtoMessage>,
+    },
+    ByPriority {
+        items: BTreeMap<(Reverse<i32>, u64), ProtoMessage>,
+    },
 }
 
 /// Outcome of [`OrderedQueue::supersede`].
@@ -103,7 +110,8 @@ pub(crate) struct OrderedQueue {
 
 /// The key a message replaces others by: set only for the `Overwrite` policy with a key.
 pub(crate) fn overwrite_key(message: &ProtoMessage) -> Option<&str> {
-    (message.conflict_resolution == ConflictResolutionPolicy::ConflictResolutionPolicyOverwrite as i32
+    (message.conflict_resolution
+        == ConflictResolutionPolicy::ConflictResolutionPolicyOverwrite as i32
         && !message.idempotency_key.is_empty())
     .then_some(message.idempotency_key.as_str())
 }
@@ -111,16 +119,25 @@ pub(crate) fn overwrite_key(message: &ProtoMessage) -> Option<&str> {
 impl OrderedQueue {
     /// Create an empty queue for `strategy` (`Unspecified` behaves as FIFO).
     pub(crate) fn new(strategy: OrderingStrategy) -> Self {
-        let arrival = |newest_first| Layout::Arrival { items: BTreeMap::new(), newest_first };
+        let arrival = |newest_first| Layout::Arrival {
+            items: BTreeMap::new(),
+            newest_first,
+        };
         let layout = match strategy {
-            OrderingStrategy::OrderingPriority => Layout::ByPriority { items: BTreeMap::new() },
+            OrderingStrategy::OrderingPriority => Layout::ByPriority {
+                items: BTreeMap::new(),
+            },
             OrderingStrategy::OrderingLifo => arrival(true),
             OrderingStrategy::OrderingRandom => Layout::Random { items: Vec::new() },
             OrderingStrategy::OrderingFifo | OrderingStrategy::OrderingStrategyUnspecified => {
                 arrival(false)
             }
         };
-        Self { layout, next_arrival: 0, overwrite_slots: HashMap::new() }
+        Self {
+            layout,
+            next_arrival: 0,
+            overwrite_slots: HashMap::new(),
+        }
     }
 
     /// Number of queued messages.
@@ -160,8 +177,14 @@ impl OrderedQueue {
     /// Remove and return the next message according to the ordering strategy.
     pub(crate) fn pop(&mut self) -> Option<ProtoMessage> {
         let message = match &mut self.layout {
-            Layout::Arrival { items, newest_first: false } => items.pop_first().map(|(_, m)| m),
-            Layout::Arrival { items, newest_first: true } => items.pop_last().map(|(_, m)| m),
+            Layout::Arrival {
+                items,
+                newest_first: false,
+            } => items.pop_first().map(|(_, m)| m),
+            Layout::Arrival {
+                items,
+                newest_first: true,
+            } => items.pop_last().map(|(_, m)| m),
             Layout::ByPriority { items } => items.pop_first().map(|(_, m)| m),
             Layout::Random { items } => {
                 if items.is_empty() {
@@ -202,15 +225,24 @@ impl OrderedQueue {
     /// O(log n): the key index locates the queued message directly.
     pub(crate) fn supersede(&mut self, key: &str, incoming_seq: Option<i64>) -> Superseded {
         let Some(slot) = self.overwrite_slots.get(key).copied() else {
-            return Superseded { removed: 0, incoming_is_stale: false };
+            return Superseded {
+                removed: 0,
+                incoming_is_stale: false,
+            };
         };
         let queued_seq = self.get(slot).map_or(NO_SEQUENCE, sequence_of);
         if incoming_seq.is_some_and(|incoming| queued_seq >= incoming) {
-            return Superseded { removed: 0, incoming_is_stale: true };
+            return Superseded {
+                removed: 0,
+                incoming_is_stale: true,
+            };
         }
         let removed = self.remove_slot(slot);
         self.forget(&removed);
-        Superseded { removed: 1, incoming_is_stale: false }
+        Superseded {
+            removed: 1,
+            incoming_is_stale: false,
+        }
     }
 
     fn get(&self, slot: Slot) -> Option<&ProtoMessage> {
@@ -243,7 +275,8 @@ impl OrderedQueue {
         };
         let removed = items.swap_remove(index);
         if let Some(moved) = items.get(index).and_then(overwrite_key) {
-            self.overwrite_slots.insert(moved.to_owned(), Slot::Index(index));
+            self.overwrite_slots
+                .insert(moved.to_owned(), Slot::Index(index));
         }
         removed
     }
@@ -265,7 +298,9 @@ impl OrderedQueue {
     #[cfg(test)]
     pub(crate) fn assert_index_consistent(&self) {
         for (key, slot) in &self.overwrite_slots {
-            let queued = self.get(*slot).expect("index entry points at a queued message");
+            let queued = self
+                .get(*slot)
+                .expect("index entry points at a queued message");
             assert_eq!(overwrite_key(queued), Some(key.as_str()));
         }
     }
@@ -273,7 +308,10 @@ impl OrderedQueue {
 
 /// Sequence number carried in the message headers, if any.
 pub(crate) fn header_sequence(message: &ProtoMessage) -> Option<i64> {
-    message.headers.get(SEQUENCE_HEADER).and_then(|s| s.parse().ok())
+    message
+        .headers
+        .get(SEQUENCE_HEADER)
+        .and_then(|s| s.parse().ok())
 }
 
 fn sequence_of(message: &ProtoMessage) -> i64 {

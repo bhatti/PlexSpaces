@@ -18,18 +18,17 @@
 
 //! Membership changes of process groups: joining, leaving and the group's member count.
 
-use prost::Message as ProstMessage;
 use plexspaces_proto::processgroups::v1::{GroupMembership, ProcessGroup};
+use prost::Message as ProstMessage;
 use tracing::{debug, trace, warn};
 
 use super::{
-    authorize_namespaces, count, count_error, merge_topics, ProcessGroupError,
-    ProcessGroupRegistry,
+    authorize_namespaces, count, count_error, merge_topics, ProcessGroupError, ProcessGroupRegistry,
 };
 use crate::{ActorId, RequestContext, RequestContextExt};
 
 impl ProcessGroupRegistry {
-    /// A fresh membership for `actor_id` in `group_name`, joined now and not yet counted.
+    /// A new membership joined now, with `join_count` 0 (the caller increments it).
     fn new_membership(
         &self,
         tenant_id: &str,
@@ -53,23 +52,14 @@ impl ProcessGroupRegistry {
         }
     }
 
-    /// Join a process group
+    /// Adds `actor_id` to an existing group.
     ///
-    /// ## Arguments
-    /// - `ctx`: RequestContext for tenant/namespace isolation
-    /// - `group_name`: Group to join
-    /// - `actor_id`: Actor to add to group
-    /// - `topics`: Optional topics to subscribe to (empty = all topics)
+    /// Joining again increments `join_count` and unions the topics; the actor stays a member
+    /// until it has left as often as it joined. Empty `topics` means "all topics" for a new
+    /// member and changes nothing for an existing one.
     ///
-    /// ## Semantics
-    /// - Actor can join multiple groups
-    /// - Actor can join same group multiple times (join_count tracked)
-    /// - Must call leave() equal number of times to fully remove
-    /// - Topics: If specified, actor only receives messages for subscribed topics
-    ///
-    /// ## Errors
-    /// - `GroupNotFound`: Group doesn't exist (call create_group first)
-    /// - `StorageError`: Backend storage failure
+    /// # Errors
+    /// `GroupNotFound` if the group was not created first; `StorageError` on backend failure.
     pub async fn join_group(
         &self,
         ctx: &RequestContext,
@@ -88,12 +78,14 @@ impl ProcessGroupRegistry {
 
         let group_key = Self::group_key(tenant_id, group_name)?;
         if self.storage.get(ctx, &group_key).await?.is_none() {
-            count_error(ctx, "plexspaces_process_groups_join_errors_total", "group_not_found");
+            count_error(
+                ctx,
+                "plexspaces_process_groups_join_errors_total",
+                "group_not_found",
+            );
             return Err(ProcessGroupError::GroupNotFound(group_name.to_string()));
         }
 
-        // Joining again adds a count; the actor leaves the group only when it has left as often
-        // as it joined.
         let membership_key = Self::membership_key(tenant_id, group_name, actor_id)?;
         let mut membership = match self.load_membership(ctx, &membership_key, "join").await? {
             Some(existing) => existing,
@@ -113,19 +105,10 @@ impl ProcessGroupRegistry {
         Ok(())
     }
 
-    /// Leave a process group
+    /// Decrements the actor's `join_count`; at 0 the membership is deleted.
     ///
-    /// ## Arguments
-    /// - `ctx`: RequestContext for tenant/namespace isolation
-    /// - `group_name`: Group to leave
-    /// - `actor_id`: Actor to remove from group
-    ///
-    /// ## Semantics
-    /// - Decrements join_count
-    /// - Actor fully removed when join_count reaches 0
-    ///
-    /// ## Errors
-    /// - `ActorNotInGroup`: Actor not a member of this group
+    /// # Errors
+    /// `ActorNotInGroup` if the actor is not a member.
     pub async fn leave_group(
         &self,
         ctx: &RequestContext,
@@ -146,7 +129,11 @@ impl ProcessGroupRegistry {
             .load_membership(ctx, &membership_key, "leave")
             .await?
             .ok_or_else(|| {
-                count_error(ctx, "plexspaces_process_groups_leave_errors_total", "actor_not_in_group");
+                count_error(
+                    ctx,
+                    "plexspaces_process_groups_leave_errors_total",
+                    "actor_not_in_group",
+                );
                 warn!("Actor not in group: {} (group: {})", actor_id, group_name);
                 ProcessGroupError::ActorNotInGroup {
                     group_name: group_name.to_string(),
@@ -195,8 +182,8 @@ impl ProcessGroupRegistry {
         })
     }
 
-    /// Recounts the members of the group in the caller's own scope (already authorized by the
-    /// membership change that calls this).
+    /// Rewrites `member_count` and `member_ids` of the group record from the member records.
+    /// Not atomic with the membership change; the caller already authorized the scope.
     async fn update_member_count(
         &self,
         ctx: &RequestContext,
@@ -205,7 +192,6 @@ impl ProcessGroupRegistry {
         let tenant_id = ctx.tenant_id();
         let group_key = Self::group_key(tenant_id, group_name)?;
 
-        // Get group metadata
         let bytes = self
             .storage
             .get(ctx, &group_key)
@@ -215,12 +201,10 @@ impl ProcessGroupRegistry {
         let mut group = ProcessGroup::decode(&bytes[..])
             .map_err(|e| ProcessGroupError::SerializationError(e.to_string()))?;
 
-        // Count members
         let membership_prefix = Self::membership_prefix(tenant_id, group_name)?;
         let member_keys = self.storage.list(ctx, &membership_prefix).await?;
         group.member_count = member_keys.len() as u32;
 
-        // Update member_ids list
         group.member_ids.clear();
         for key in member_keys {
             if let Some(bytes) = self.storage.get(ctx, &key).await? {
@@ -230,7 +214,6 @@ impl ProcessGroupRegistry {
             }
         }
 
-        // Store updated group
         let value = group.encode_to_vec();
         self.storage.put(ctx, &group_key, value).await?;
 
@@ -243,6 +226,9 @@ fn record_completed(total_metric: &'static str, start: std::time::Instant, ctx: 
     let duration = start.elapsed();
     count(ctx, total_metric);
     if tracing::enabled!(tracing::Level::DEBUG) {
-        debug!(duration_ms = duration.as_millis(), "Process group membership changed");
+        debug!(
+            duration_ms = duration.as_millis(),
+            "Process group membership changed"
+        );
     }
 }

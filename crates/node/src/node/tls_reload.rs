@@ -18,7 +18,6 @@
 
 //! Reload of the inbound TLS material (certificate, key, client CA, CRLs).
 //!
-//! ## Purpose
 //! Certificates are renewed every few weeks (cert-manager, ACME). The node re-reads its TLS
 //! files on an interval and swaps in a changed set, so a renewal needs no restart.
 //!
@@ -109,8 +108,14 @@ impl TlsReloader {
         let config = seen.build_rustls_config().map_err(|e| e.to_string())?;
         let (tx, acceptor) = ReloadableAcceptor::new(TlsAcceptor::from(config));
         let interval = interval.clamp(MIN_RELOAD_INTERVAL, MAX_RELOAD_INTERVAL);
-        let reloader =
-            Self { source, seen, unreadable: None, expiry_reported: false, tx, interval };
+        let reloader = Self {
+            source,
+            seen,
+            unreadable: None,
+            expiry_reported: false,
+            tx,
+            interval,
+        };
         Ok((reloader, acceptor))
     }
 
@@ -393,11 +398,17 @@ mod tests {
         // The reload reads files on a blocking thread: a paused clock would auto-advance past the
         // guard while it runs, so the clock runs again from here.
         tokio::time::resume();
-        tokio::time::timeout(HANG_GUARD, changes.changed()).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_GUARD, changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(handshake_succeeds(&acceptor, &new).await);
 
         stop_tx.send(()).unwrap();
-        tokio::time::timeout(HANG_GUARD, task).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_GUARD, task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -414,9 +425,19 @@ mod tests {
     fn the_interval_is_clamped_to_its_bounds() {
         let pki = Pki::new();
         let served = Served::from(&pki);
-        let reloader = |interval| TlsReloader::start(served.source.clone(), interval).unwrap().0;
-        assert_eq!(reloader(Duration::from_millis(1)).interval, MIN_RELOAD_INTERVAL);
-        assert_eq!(reloader(Duration::from_secs(u64::MAX / 2)).interval, MAX_RELOAD_INTERVAL);
+        let reloader = |interval| {
+            TlsReloader::start(served.source.clone(), interval)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            reloader(Duration::from_millis(1)).interval,
+            MIN_RELOAD_INTERVAL
+        );
+        assert_eq!(
+            reloader(Duration::from_secs(u64::MAX / 2)).interval,
+            MAX_RELOAD_INTERVAL
+        );
     }
 
     #[test]
@@ -427,7 +448,9 @@ mod tests {
             client_ca: None,
             crls: vec![],
         };
-        let error = TlsReloader::start(source, Duration::from_secs(1)).err().unwrap();
+        let error = TlsReloader::start(source, Duration::from_secs(1))
+            .err()
+            .unwrap();
         assert!(error.contains("Cannot read cert"), "{error}");
     }
 }

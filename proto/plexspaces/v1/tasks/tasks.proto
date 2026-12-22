@@ -17,17 +17,13 @@
 
 // PlexSpaces Background Tasks API
 //
-// ## Purpose
-// Submit work and have it done, without managing an actor's lifecycle (like Android
-// WorkManager). A task names a configured queue (`runtime.tasks`), a method and a payload.
+// Submit work without managing an actor lifecycle (like Android WorkManager). A task names a
+// queue configured in `runtime.tasks`, a method and a payload. The queue is a ChannelService
+// channel (in-memory by default, durable when configured), workers are the elastic pool bound
+// to the queue, and retry uses the channel's `visible_at`/`delivery_count`.
 //
-// ## Architecture Context
-// Queue = `ChannelService` channel (in-memory by default, durable when configured); workers =
-// the elastic pool bound to the queue; retry = the channel's `visible_at`/`delivery_count`.
-//
-// ## Design Decisions
-// - D12: the queue row (its claim) is the single authority on a task's state. Only the claim
-//   holder writes the `TaskRecord`, which is a rebuildable read-model; attempts come from the
+// - The queue row (its claim) is the single authority on a task's state (decision D12). Only
+//   the claim holder writes the `TaskRecord`, a rebuildable read-model; attempts come from the
 //   row's delivery count. A cancel writes a tombstone the claim holder reads before dispatch.
 // - Delivery is at-least-once: handlers must tolerate a duplicate run (use `idempotency_key`).
 
@@ -74,8 +70,14 @@ enum TaskServiceErrorCode {
 // What to run. `queue_name` selects a configured queue (runtime.tasks), which fixes the pool
 // the work runs on; a caller never chooses worker counts (same rule as pool templates).
 message TaskSpec {
-  string queue_name = 1 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
-  string method = 2 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
+  string queue_name = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 64
+  }];
+  string method = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 64
+  }];
   // 1 MiB, the channel message limit.
   bytes payload = 3 [(buf.validate.field).bytes.max_len = 1048576];
   string idempotency_key = 4 [(buf.validate.field).string.max_len = 255];
@@ -131,7 +133,10 @@ message SubmitTaskResponse {
 
 message GetTaskRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string task_id = 2 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+  string task_id = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 40
+  }];
 }
 
 message GetTaskResponse {
@@ -141,7 +146,10 @@ message GetTaskResponse {
 
 message CancelTaskRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string task_id = 2 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+  string task_id = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 40
+  }];
 }
 
 message CancelTaskResponse {

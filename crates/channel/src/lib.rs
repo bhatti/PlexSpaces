@@ -16,72 +16,35 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Channel
+//! Channels: one queue/pub-sub abstraction over in-process and external backends.
 //!
-//! ## Purpose
-//! Provides an extensible channel/queue abstraction for microservices communication,
-//! supporting both in-process (Go-like channels) and inter-process (Redis, SQL, SQS, Kafka)
-//! messaging patterns.
+//! Use it for worker queues, event fan-out, actor mailboxes and the outbox. Backends are feature
+//! gated: in-memory (always), SQL (SQLite/PostgreSQL), Redis, Kafka, NATS, SQS, UDP and
+//! process groups. Backend choice is runtime config (`ChannelConfig`).
 //!
-//! ## Architecture Context
-//! This crate is central to the PlexSpaces microservices framework, enabling:
-//! - **Worker Queues**: Distribute work across elastic actor pools
-//! - **Pub/Sub**: Event notification for GenEvent-style messaging
-//! - **Request/Reply**: RPC-style communication patterns
-//! - **Streaming**: Data pipelines with backpressure control
+//! - [`Channel`]: the trait; its docs hold the queue contract (claim, visibility timeout,
+//!   ack/nack, redelivery).
+//! - [`ChannelScope`]: tenant + namespace taken from the caller's `RequestContext`. Backend names
+//!   use injective encodings, so two scopes never share a Redis key, topic, queue or SQL row.
+//! - [`capabilities`]: what each provider supports. [`create_channel`] rejects configurations a
+//!   provider cannot honour, and backends return [`ChannelError::NotSupported`] rather than
+//!   silently ignoring a call.
+//! - `mailbox` (feature `mailbox`) and `outbox` (feature `outbox`): see their module docs.
 //!
-//! ### Component Diagram
-//! ```text
-//! ┌─────────────────────────────────────────────────────┐
-//! │              PlexSpaces Microservices                │
-//! ├─────────────────────────────────────────────────────┤
-//! │                                                       │
-//! │  ┌───────────┐     ┌─────────────┐     ┌─────────┐ │
-//! │  │  Elastic  │────▶│   Channel   │────▶│ Circuit │ │
-//! │  │   Pool    │     │ (This Crate)│     │ Breaker │ │
-//! │  └───────────┘     └─────────────┘     └─────────┘ │
-//! │        │                   │                  │      │
-//! │        ▼                   ▼                  ▼      │
-//! │  ┌────────────────────────────────────────────────┐ │
-//! │  │           Channel Backends                     │ │
-//! │  ├────────────────────────────────────────────────┤ │
-//! │  │ InMemory  │  Redis (leases) │  Kafka  │  NATS │ │
-//! │  │ (MPSC)    │  (Distributed)  │(Streaming)│(Pub/Sub)│ │
-//! │  └────────────────────────────────────────────────┘ │
-//! └─────────────────────────────────────────────────────┘
-//! ```
+//! Delivery is at-least-once: a claim not acked within the visibility timeout is redelivered, so
+//! consumers must be idempotent. Dead-lettering exists only where
+//! [`ChannelCapabilities::dead_letter`] is true. Kafka allows one consumer per topic
+//! ([`ChannelCapabilities::competing_consumers`] is false) and redelivers unacked records on
+//! restart, not on a timeout. In-memory channels are lost on restart.
 //!
-//! ## Key Components
-//! - [`Channel`]: Core trait for channel operations (send, receive, subscribe); see its
-//!   queue contract for claims, visibility timeout, ack/nack and redelivery
-//! - [`InMemoryChannel`]: Go-like MPSC channel for same-node communication
-//! - `ChannelConfig`: Configuration for channel creation
-//! - [`mailbox`] (feature `mailbox`): actor mailboxes, optionally durable on top of a [`Channel`]
-//! - [`outbox`] (feature `outbox`): AIMD concurrency limiter and relays that drain a [`Channel`]
-//! - `Message`: Message envelope with metadata (from plexspaces_proto::common::v1)
+//! The contract lives in `proto/plexspaces/v1/channel/channel.proto`.
 //!
-//! ## Dependencies
-//! This crate depends on:
-//! - [`plexspaces_proto`]: Protocol buffer definitions for channel.proto
-//! - [`tokio`]: Async runtime for non-blocking operations
-//! - [`futures`]: Stream combinators for channel operations
-//!
-//! ## Dependents
-//! This crate is used by:
-//! - `plexspaces-pool`: Elastic actor pools use channels for work distribution
-//! - `plexspaces-registry`: Service registry uses pub/sub for events
-//! - `plexspaces-circuitbreaker`: Circuit breaker uses channels for metrics
-//!
-//! ## Examples
-//!
-//! ### Basic Usage - InMemory Channel
 //! ```rust,no_run
 //! use plexspaces_channel::*;
 //! use plexspaces_proto::channel::v1::*;
 //! use plexspaces_proto::common::v1::Message;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create in-memory channel with FIFO ordering
 //! let config = ChannelConfig {
 //!     name: "work-queue".to_string(),
 //!     provider: ChannelProvider::ChannelProviderInMemory as i32,
@@ -90,11 +53,9 @@
 //!     ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
 //!     ..Default::default()
 //! };
-//!
 //! let scope = ChannelScope::new("tenant", "ns");
 //! let channel = InMemoryChannel::new(&scope, config).await?;
 //!
-//! // Send message
 //! let msg = Message {
 //!     id: ulid::Ulid::new().to_string(),
 //!     channel: "work-queue".to_string(),
@@ -102,109 +63,11 @@
 //!     ..Default::default()
 //! };
 //! channel.send(msg).await?;
-//!
-//! // Receive message
 //! let received = channel.receive(1).await?;
 //! assert_eq!(received.len(), 1);
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! ### Pub/Sub Pattern
-//! ```rust,no_run
-//! use plexspaces_channel::*;
-//! use plexspaces_proto::channel::v1::*;
-//! use plexspaces_proto::common::v1::Message;
-//! use futures::StreamExt;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = ChannelConfig {
-//!     name: "events".to_string(),
-//!     provider: ChannelProvider::ChannelProviderInMemory as i32,
-//!     capacity: 0, // Unbounded for pub/sub
-//!     delivery: DeliveryGuarantee::DeliveryGuaranteeAtMostOnce as i32,
-//!     ..Default::default()
-//! };
-//!
-//! let scope = ChannelScope::new("tenant", "ns");
-//! let channel = InMemoryChannel::new(&scope, config).await?;
-//!
-//! // Subscribe to events
-//! let mut stream = channel.subscribe(None).await?;
-//!
-//! // Publish event (in another task)
-//! let msg = Message {
-//!     id: ulid::Ulid::new().to_string(),
-//!     channel: "events".to_string(),
-//!     payload: b"event occurred".to_vec(),
-//!     ..Default::default()
-//! };
-//! channel.publish(msg).await?;
-//!
-//! // Receive from subscription
-//! if let Some(event) = stream.next().await {
-//!     println!("Received event: {:?}", event);
-//! }
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ## Design Principles
-//!
-//! ### Proto-First
-//! All channel operations are defined in `proto/plexspaces/v1/channel/channel.proto`.
-//! This crate implements the `ChannelService` gRPC service and provides Rust abstractions.
-//!
-//! ### Extensibility
-//! Multiple backend implementations:
-//! - **InMemory**: Fast, same-node, Go-like MPSC channels
-//! - **SQL** (SQLite, PostgreSQL): Durable competing-consumer queue with visibility timeout,
-//!   ack, delayed redelivery and dead-lettering
-//! - **Redis**: Distributed queue (sorted sets + Lua leases) with visibility timeout, plus pub/sub
-//! - **Kafka**: High-throughput, partitioned, replicated streaming (one consumer per topic)
-//! - **SQS**: Managed queue with native visibility timeout and redrive
-//! - **NATS**: Lightweight distributed pub/sub with queue groups (core NATS, no ack)
-//! - **Custom**: User-provided implementations via `Channel` trait
-//!
-//! ### Tenant isolation
-//! Channels are created for a [`ChannelScope`] (tenant + namespace) taken from the caller's
-//! `RequestContext`. Backend names are derived with [`ChannelScope`]'s injective encodings, so
-//! scopes never share a Redis key, topic, subject, queue or SQL row.
-//!
-//! ### Capabilities
-//! [`capabilities`] states what each provider supports. [`create_channel`] rejects
-//! configurations a provider cannot honour and backends return
-//! [`ChannelError::NotSupported`] instead of silently ignoring calls.
-//!
-//! ### Static vs Dynamic
-//! - **Core**: Channel trait and message types (static, always present)
-//! - **Backends**: Pluggable implementations (dynamic, feature-gated)
-//! - **Configuration**: Runtime-selectable backend via `ChannelConfig`
-//!
-//! ## Testing
-//! ```bash
-//! # Run tests
-//! cargo test -p plexspaces-channel
-//!
-//! # Check coverage
-//! cargo tarpaulin -p plexspaces-channel
-//! ```
-//!
-//! ## Performance Characteristics
-//! - **InMemory**: < 10μs latency, > 1M msgs/sec throughput
-//! - **Redis**: < 1ms latency, > 100K msgs/sec throughput
-//! - **Kafka**: < 5ms latency, > 1M msgs/sec throughput (batched)
-//!
-//! ## Known Limitations
-//! - Redis backend requires Redis server (feature-gated)
-//! - Kafka backend requires Kafka cluster (feature-gated)
-//! - NATS backend requires NATS server (feature-gated)
-//! - InMemory channel is not persistent (messages lost on restart)
-//! - Dead-lettering exists only where [`ChannelCapabilities::dead_letter`] is true
-//! - Delivery is at-least-once: a claim that is not acked within the visibility timeout is
-//!   redelivered, so consumers must be idempotent
-//! - Kafka channels support one consumer per topic ([`ChannelCapabilities::competing_consumers`]
-//!   is false) and redeliver unacked records on restart, not on a timeout
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]

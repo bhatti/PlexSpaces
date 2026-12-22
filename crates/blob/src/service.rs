@@ -32,9 +32,7 @@ use crate::{
     helpers::{datetime_to_timestamp, expiry_from, get_storage_path, require_tenant},
     BlobConfigExt, BlobError, BlobRepository, BlobResult,
 };
-use plexspaces_common::blob::{
-    BlobServiceError, BlobServiceTrait, ListFilters, UploadBlobParams,
-};
+use plexspaces_common::blob::{BlobServiceError, BlobServiceTrait, ListFilters, UploadBlobParams};
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::{BlobConfig, BlobMetadata};
 
@@ -131,12 +129,7 @@ impl BlobService {
     ///
     /// Empty content is a valid blob.
     ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `params` - Upload parameters (name, data, content type, metadata, etc.)
-    ///
-    /// ## Errors
-    /// `InvalidInput` for an empty or over-long name, or a negative or unrepresentable
+    /// Errors: `InvalidInput` for an empty or over-long name, or a negative or unrepresentable
     /// `expires_after`.
     pub async fn upload_blob(
         &self,
@@ -260,6 +253,7 @@ impl BlobService {
             }
             let mut removed_in_batch = 0;
             for metadata in &expired {
+                // tenant-source: the tenant and namespace come from the stored blob row.
                 let scope = RequestContext::new_without_auth(
                     metadata.tenant_id.clone(),
                     metadata.namespace.clone(),
@@ -282,11 +276,7 @@ impl BlobService {
         }
     }
 
-    /// Download a blob
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `blob_id` - Blob identifier
+    /// Download a blob by id.
     pub async fn download_blob(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Vec<u8>> {
         let (_, object) = self.open_blob(ctx, blob_id).await?;
         let bytes = object
@@ -314,11 +304,7 @@ impl BlobService {
         Ok((metadata, object))
     }
 
-    /// Get blob metadata
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `blob_id` - Blob identifier
+    /// Get blob metadata by id.
     pub async fn get_metadata(
         &self,
         ctx: &RequestContext,
@@ -333,12 +319,8 @@ impl BlobService {
 
     /// Get blob metadata by name (exact, case-sensitive match)
     ///
-    /// This function finds a blob by its user-friendly name (e.g., "assets/images/logo.png").
-    /// It's useful for WASM actors that use paths as blob identifiers.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `name` - Blob name (exact match)
+    /// Finds a blob by its user-facing name (e.g. `assets/images/logo.png`), which is how WASM
+    /// actors address blobs.
     pub async fn get_metadata_by_name(
         &self,
         ctx: &RequestContext,
@@ -353,11 +335,7 @@ impl BlobService {
         Ok(newest.pop())
     }
 
-    /// Download a blob by name (exact match)
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `name` - Blob name (exact match)
+    /// Download a blob by name (exact match).
     pub async fn download_blob_by_name(
         &self,
         ctx: &RequestContext,
@@ -370,11 +348,7 @@ impl BlobService {
         self.download_blob(ctx, &metadata.blob_id).await
     }
 
-    /// Delete a blob by name (exact match)
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `name` - Blob name (exact match)
+    /// Delete a blob by name (exact match).
     pub async fn delete_blob_by_name(&self, ctx: &RequestContext, name: &str) -> BlobResult<()> {
         let metadata = self
             .get_metadata_by_name(ctx, name)
@@ -383,16 +357,8 @@ impl BlobService {
         self.remove_blob(ctx, &metadata).await
     }
 
-    /// List blobs, newest first
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `filters` - Filter criteria
-    /// * `limit` - Maximum number of results (positive)
-    /// * `offset` - Number of results to skip (non-negative)
-    ///
-    /// ## Returns
-    /// The requested window and the total number of matching blobs.
+    /// List blobs, newest first. `limit` must be positive and `offset` non-negative. Returns the
+    /// requested window and the total number of matching blobs.
     pub async fn list_blobs(
         &self,
         ctx: &RequestContext,
@@ -404,11 +370,7 @@ impl BlobService {
         self.repository.list(ctx, filters, limit, offset).await
     }
 
-    /// Delete a blob
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `blob_id` - Blob identifier
+    /// Delete a blob by id.
     pub async fn delete_blob(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<()> {
         let metadata = self.get_metadata(ctx, blob_id).await?;
         self.remove_blob(ctx, &metadata).await
@@ -419,11 +381,7 @@ impl BlobService {
     /// Only the `s3` and `embedded` backends support presigned URLs, and only when built with
     /// the `s3-backend` feature; every other configuration yields `Ok(None)`.
     ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `blob_id` - Blob identifier
-    /// * `operation` - Operation type ("GET" or "PUT")
-    /// * `expires_after` - Expiration duration
+    /// `operation` is `"GET"` or `"PUT"`.
     pub async fn generate_presigned_url(
         &self,
         ctx: &RequestContext,
@@ -529,7 +487,9 @@ impl BlobServiceTrait for BlobService {
         operation: &str,
         expires_after: Duration,
     ) -> Result<Option<String>, BlobServiceError> {
-        Ok(BlobService::generate_presigned_url(self, ctx, blob_id, operation, expires_after)
-            .await?)
+        Ok(
+            BlobService::generate_presigned_url(self, ctx, blob_id, operation, expires_after)
+                .await?,
+        )
     }
 }

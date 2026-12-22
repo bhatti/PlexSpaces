@@ -16,10 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Records the standard gRPC server metrics of every gRPC request the node serves.
 //!
-//! ## Purpose
 //! `grpc_server_started_total`, `grpc_server_active_requests`, `grpc_server_handled_total`
 //! (with the numeric `grpc_code`) and `grpc_server_handling_seconds` per bounded
 //! `(grpc_service, grpc_method)`, the series the metric catalog lists. HTTP routes are not counted.
@@ -110,8 +108,10 @@ pub(super) fn record_grpc_metrics(
     streaming: impl IntoIterator<Item = StreamingMethod>,
     trace_calls: bool,
 ) -> Router {
-    let streaming: HashMap<&str, StreamingMethod> =
-        streaming.into_iter().map(|method| (method.path, method)).collect();
+    let streaming: HashMap<&str, StreamingMethod> = streaming
+        .into_iter()
+        .map(|method| (method.path, method))
+        .collect();
     let methods = served
         .into_iter()
         .filter_map(|path| {
@@ -126,7 +126,10 @@ pub(super) fn record_grpc_metrics(
             Some((path, info))
         })
         .collect();
-    let state = MetricsState { methods, trace_calls };
+    let state = MetricsState {
+        methods,
+        trace_calls,
+    };
     app.layer(from_fn_with_state(Arc::new(state), record))
 }
 
@@ -138,7 +141,10 @@ fn is_grpc(headers: &HeaderMap) -> bool {
 }
 
 fn status_of(headers: &HeaderMap) -> Option<String> {
-    headers.get("grpc-status").and_then(|value| value.to_str().ok()).map(str::to_string)
+    headers
+        .get("grpc-status")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
 fn is_grpc_web_text(headers: &HeaderMap) -> bool {
@@ -178,23 +184,33 @@ async fn record(
     let countable = !is_grpc_web_text(request.headers());
     let counts_received = countable && info.is_some_and(|info| info.request_stream);
     let counts_sent = countable && info.is_some_and(|info| info.response_stream);
-    let message_counter = |name: &'static str| {
-        metrics::counter!(name, "grpc_service" => service.clone(), "grpc_method" => method.clone())
-    };
+    let message_counter = |name: &'static str| metrics::counter!(name, "grpc_service" => service.clone(), "grpc_method" => method.clone());
     if counts_received {
         let received = message_counter("grpc_server_msg_received_total");
         request = request.map(|body| {
-            Body::new(CountedRequest { inner: body, scan: FrameScan::default(), received })
+            Body::new(CountedRequest {
+                inner: body,
+                scan: FrameScan::default(),
+                received,
+            })
         });
     }
     let sent = counts_sent.then(|| message_counter("grpc_server_msg_sent_total"));
     let web = is_grpc_web_binary(request.headers());
     let scan = (web || sent.is_some()).then(FrameScan::default);
-    let trace = state.trace_calls.then(|| Arc::new(TraceSlot::new(&service, &method)));
+    let trace = state
+        .trace_calls
+        .then(|| Arc::new(TraceSlot::new(&service, &method)));
     if let Some(slot) = &trace {
         request.extensions_mut().insert(Arc::clone(slot));
     }
-    let mut call = Call { service, method, started: Instant::now(), finished: false, trace };
+    let mut call = Call {
+        service,
+        method,
+        started: Instant::now(),
+        finished: false,
+        trace,
+    };
 
     let response = next.run(request).await;
     let (parts, body) = response.into_parts();
@@ -209,7 +225,15 @@ async fn record(
         call.finish(Ended::NoStatus);
         return Response::from_parts(parts, body);
     }
-    Response::from_parts(parts, Body::new(Counted { inner: body, call, scan, sent }))
+    Response::from_parts(
+        parts,
+        Body::new(Counted {
+            inner: body,
+            call,
+            scan,
+            sent,
+        }),
+    )
 }
 
 /// How a call ended.
@@ -427,7 +451,9 @@ impl FrameScan {
         let text = String::from_utf8_lossy(&self.payload);
         self.status = text.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("grpc-status").then(|| value.trim().to_string())
+            name.trim()
+                .eq_ignore_ascii_case("grpc-status")
+                .then(|| value.trim().to_string())
         });
     }
 }
@@ -483,11 +509,25 @@ mod tests {
             .fallback(echo_in_chunks);
         record_grpc_metrics(
             router,
-            [OK_METHOD, ERROR_METHOD, BIDI_METHOD, SERVER_STREAM_METHOD, UNARY_METHOD]
-                .map(String::from),
             [
-                StreamingMethod { path: BIDI_METHOD, client: true, server: true },
-                StreamingMethod { path: SERVER_STREAM_METHOD, client: false, server: true },
+                OK_METHOD,
+                ERROR_METHOD,
+                BIDI_METHOD,
+                SERVER_STREAM_METHOD,
+                UNARY_METHOD,
+            ]
+            .map(String::from),
+            [
+                StreamingMethod {
+                    path: BIDI_METHOD,
+                    client: true,
+                    server: true,
+                },
+                StreamingMethod {
+                    path: SERVER_STREAM_METHOD,
+                    client: false,
+                    server: true,
+                },
             ],
             false,
         )
@@ -530,7 +570,14 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         let body: Vec<u8> = messages.iter().flat_map(|m| message(m)).collect();
 
-        app().oneshot(grpc_request_with(path, body)).await.unwrap().into_body().collect().await.unwrap();
+        app()
+            .oneshot(grpc_request_with(path, body))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
 
         (
             counter(&snapshotter, "grpc_server_msg_received_total", &[]),
@@ -573,11 +620,24 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
 
         let request = grpc_request_with(BIDI_METHOD, message(b"x"));
-        app().oneshot(request).await.unwrap().into_body().collect().await.unwrap();
+        app()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
 
         let labels = [("grpc_service", "TestService"), ("grpc_method", "Bidi")];
-        assert_eq!(counter(&snapshotter, "grpc_server_msg_received_total", &labels), 1);
-        assert_eq!(counter(&snapshotter, "grpc_server_msg_sent_total", &labels), 1);
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_msg_received_total", &labels),
+            1
+        );
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_msg_sent_total", &labels),
+            1
+        );
     }
 
     #[tokio::test]
@@ -587,12 +647,23 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
 
         let mut request = grpc_request_with(BIDI_METHOD, message(b"x"));
-        request
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, "application/grpc-web-text".parse().unwrap());
-        app().oneshot(request).await.unwrap().into_body().collect().await.unwrap();
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            "application/grpc-web-text".parse().unwrap(),
+        );
+        app()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
 
-        assert_eq!(counter(&snapshotter, "grpc_server_msg_received_total", &[]), 0);
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_msg_received_total", &[]),
+            0
+        );
         assert_eq!(counter(&snapshotter, "grpc_server_msg_sent_total", &[]), 0);
     }
 
@@ -609,7 +680,11 @@ mod tests {
         let mut one_by_one = FrameScan::default();
         assert_eq!(bytes.iter().map(|b| one_by_one.feed(&[*b])).sum::<u64>(), 3);
         let mut partial = FrameScan::default();
-        assert_eq!(partial.feed(&bytes[..bytes.len() - 1]), 2, "an unfinished message is not counted");
+        assert_eq!(
+            partial.feed(&bytes[..bytes.len() - 1]),
+            2,
+            "an unfinished message is not counted"
+        );
     }
 
     #[test]
@@ -640,7 +715,9 @@ mod tests {
             .into_iter()
             .filter(|(key, _, _, _)| key.key().name() == name)
             .filter(|(key, _, _, _)| {
-                labels.iter().all(|(k, v)| key.key().labels().any(|l| l.key() == *k && l.value() == *v))
+                labels
+                    .iter()
+                    .all(|(k, v)| key.key().labels().any(|l| l.key() == *k && l.value() == *v))
             })
             .map(|(_, _, _, value)| match value {
                 DebugValue::Counter(n) => n,
@@ -669,12 +746,26 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
 
         let response = app().oneshot(grpc_request(OK_METHOD)).await.unwrap();
-        assert_eq!(gauge(&snapshotter, "grpc_server_active_requests"), 1.0, "active until the trailers");
+        assert_eq!(
+            gauge(&snapshotter, "grpc_server_active_requests"),
+            1.0,
+            "active until the trailers"
+        );
         response.into_body().collect().await.unwrap();
 
         let labels = [("grpc_service", "TestService"), ("grpc_method", "Ok")];
-        assert_eq!(counter(&snapshotter, "grpc_server_started_total", &labels), 1);
-        assert_eq!(counter(&snapshotter, "grpc_server_handled_total", &[labels[0], labels[1], ("grpc_code", "0")]), 1);
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_started_total", &labels),
+            1
+        );
+        assert_eq!(
+            counter(
+                &snapshotter,
+                "grpc_server_handled_total",
+                &[labels[0], labels[1], ("grpc_code", "0")]
+            ),
+            1
+        );
         assert_eq!(gauge(&snapshotter, "grpc_server_active_requests"), 0.0);
     }
 
@@ -687,7 +778,10 @@ mod tests {
         app().oneshot(grpc_request(ERROR_METHOD)).await.unwrap();
 
         let labels = [("grpc_method", "Fail"), ("grpc_code", "5")];
-        assert_eq!(counter(&snapshotter, "grpc_server_handled_total", &labels), 1);
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_handled_total", &labels),
+            1
+        );
         assert_eq!(gauge(&snapshotter, "grpc_server_active_requests"), 0.0);
     }
 
@@ -701,7 +795,10 @@ mod tests {
         drop(response);
 
         let labels = [("grpc_method", "Ok"), ("grpc_code", CANCELLED)];
-        assert_eq!(counter(&snapshotter, "grpc_server_handled_total", &labels), 1);
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_handled_total", &labels),
+            1
+        );
         assert_eq!(gauge(&snapshotter, "grpc_server_active_requests"), 0.0);
     }
 
@@ -727,7 +824,10 @@ mod tests {
         router.oneshot(grpc_request(OK_METHOD)).await.unwrap();
 
         let labels = [("grpc_method", "Ok"), ("grpc_code", UNKNOWN)];
-        assert_eq!(counter(&snapshotter, "grpc_server_handled_total", &labels), 1);
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_handled_total", &labels),
+            1
+        );
         assert_eq!(gauge(&snapshotter, "grpc_server_active_requests"), 0.0);
     }
 
@@ -737,7 +837,10 @@ mod tests {
         let snapshotter = recorder.snapshotter();
         let _guard = metrics::set_default_local_recorder(&recorder);
 
-        let request = Request::builder().uri(HTTP_ROUTE).body(Body::empty()).unwrap();
+        let request = Request::builder()
+            .uri(HTTP_ROUTE)
+            .body(Body::empty())
+            .unwrap();
         app().oneshot(request).await.unwrap();
 
         assert_eq!(counter(&snapshotter, "grpc_server_started_total", &[]), 0);
@@ -757,15 +860,37 @@ mod tests {
 
         for n in 0..MADE_UP_PATHS {
             let path = format!("/plexspaces.test.v1.TestService/Made{n}");
-            router.clone().oneshot(grpc_request(&path)).await.unwrap().into_body().collect().await.unwrap();
+            router
+                .clone()
+                .oneshot(grpc_request(&path))
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
         }
-        router.oneshot(grpc_request(OK_METHOD)).await.unwrap().into_body().collect().await.unwrap();
+        router
+            .oneshot(grpc_request(OK_METHOD))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
 
         let unknown = [("grpc_service", "unknown"), ("grpc_method", "unknown")];
         let served = [("grpc_service", "TestService"), ("grpc_method", "Ok")];
         let made_up = MADE_UP_PATHS;
-        assert_eq!(counter(&snapshotter, "grpc_server_started_total", &unknown), made_up);
-        assert_eq!(counter(&snapshotter, "grpc_server_started_total", &served), 1, "the real method keeps its label");
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_started_total", &unknown),
+            made_up
+        );
+        assert_eq!(
+            counter(&snapshotter, "grpc_server_started_total", &served),
+            1,
+            "the real method keeps its label"
+        );
     }
 
     mod tracing {
@@ -816,7 +941,11 @@ mod tests {
             let handler = post(move || {
                 let seen = seen.clone();
                 async move {
-                    let id = OtelContext::current().span().span_context().trace_id().to_string();
+                    let id = OtelContext::current()
+                        .span()
+                        .span_context()
+                        .trace_id()
+                        .to_string();
                     *seen.lock().unwrap() = Some(id);
                     with_trailers("13")
                 }
@@ -824,7 +953,10 @@ mod tests {
             let routes = Router::new()
                 .route(OK_METHOD, handler)
                 .route(PUBLIC_METHOD, post(|| async { with_trailers("0") }))
-                .route(WEB_METHOD, post(|| async { web_response("application/grpc-web", "13") }))
+                .route(
+                    WEB_METHOD,
+                    post(|| async { web_response("application/grpc-web", "13") }),
+                )
                 .route(
                     "/plexspaces.test.v1.TestService/WebText",
                     post(|| async { web_response("application/grpc-web-text", "0") }),
@@ -846,14 +978,20 @@ mod tests {
                 [],
                 true,
             );
-            Fixture { router, exporter, seen_trace }
+            Fixture {
+                router,
+                exporter,
+                seen_trace,
+            }
         }
 
         #[tokio::test]
         async fn an_authenticated_call_runs_in_its_span_and_ends_it_with_the_trailers() {
             let f = fixture(false);
             let mut request = grpc_request(OK_METHOD);
-            request.headers_mut().insert("traceparent", TRACEPARENT.parse().unwrap());
+            request
+                .headers_mut()
+                .insert("traceparent", TRACEPARENT.parse().unwrap());
             let response = f.router.clone().oneshot(request).await.unwrap();
             // The span is still open: the call ends with its trailers.
             assert!(f.exporter.get_finished_spans().unwrap().is_empty());
@@ -866,13 +1004,21 @@ mod tests {
             let spans = f.exporter.get_finished_spans().unwrap();
             assert_eq!(spans.len(), 1);
             assert_eq!(spans[0].name, "TestService/Ok");
-            assert!(matches!(spans[0].status, Status::Error { .. }), "INTERNAL (13)");
+            assert!(
+                matches!(spans[0].status, Status::Error { .. }),
+                "INTERNAL (13)"
+            );
         }
 
         #[tokio::test]
         async fn a_call_dropped_before_its_trailers_still_ends_its_span() {
             let f = fixture(false);
-            let response = f.router.clone().oneshot(grpc_request(OK_METHOD)).await.unwrap();
+            let response = f
+                .router
+                .clone()
+                .oneshot(grpc_request(OK_METHOD))
+                .await
+                .unwrap();
             drop(response);
             assert_eq!(f.exporter.get_finished_spans().unwrap().len(), 1);
         }
@@ -881,8 +1027,18 @@ mod tests {
         async fn a_refused_call_is_not_traced_whatever_trace_context_it_carries() {
             let f = fixture(true);
             let mut request = grpc_request(OK_METHOD);
-            request.headers_mut().insert("traceparent", TRACEPARENT.parse().unwrap());
-            f.router.clone().oneshot(request).await.unwrap().into_body().collect().await.unwrap();
+            request
+                .headers_mut()
+                .insert("traceparent", TRACEPARENT.parse().unwrap());
+            f.router
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
             assert!(f.exporter.get_finished_spans().unwrap().is_empty());
         }
 
@@ -890,14 +1046,26 @@ mod tests {
         async fn a_public_call_is_not_traced() {
             let f = fixture(false);
             let mut request = grpc_request(PUBLIC_METHOD);
-            request.headers_mut().insert("traceparent", TRACEPARENT.parse().unwrap());
-            f.router.clone().oneshot(request).await.unwrap().into_body().collect().await.unwrap();
+            request
+                .headers_mut()
+                .insert("traceparent", TRACEPARENT.parse().unwrap());
+            f.router
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
             assert!(f.exporter.get_finished_spans().unwrap().is_empty());
         }
 
         fn web_request(path: &str, content_type: &'static str) -> Request {
             let mut request = grpc_request(path);
-            request.headers_mut().insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, content_type.parse().unwrap());
             request
         }
 
@@ -905,18 +1073,39 @@ mod tests {
         async fn a_binary_grpc_web_status_is_read_from_the_trailer_frame() {
             let f = fixture(false);
             let request = web_request(WEB_METHOD, "application/grpc-web");
-            f.router.clone().oneshot(request).await.unwrap().into_body().collect().await.unwrap();
+            f.router
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
             let spans = f.exporter.get_finished_spans().unwrap();
             assert_eq!(spans.len(), 1);
-            assert!(matches!(spans[0].status, Status::Error { .. }), "INTERNAL (13) was read");
+            assert!(
+                matches!(spans[0].status, Status::Error { .. }),
+                "INTERNAL (13) was read"
+            );
         }
 
         #[tokio::test]
         async fn a_text_grpc_web_call_without_a_readable_status_is_not_an_error_span() {
             let f = fixture(false);
-            let request =
-                web_request("/plexspaces.test.v1.TestService/WebText", "application/grpc-web-text");
-            f.router.clone().oneshot(request).await.unwrap().into_body().collect().await.unwrap();
+            let request = web_request(
+                "/plexspaces.test.v1.TestService/WebText",
+                "application/grpc-web-text",
+            );
+            f.router
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
             let spans = f.exporter.get_finished_spans().unwrap();
             assert_eq!(spans.len(), 1);
             assert_eq!(spans[0].status, Status::Unset);

@@ -19,18 +19,14 @@
 //! Factories for facets that need no injected service.
 
 use async_trait::async_trait;
-use std::sync::Arc;
 use plexspaces_facet::{Facet, FacetError, FacetFactory, FacetMetadata};
 use serde_json::Value;
+use std::sync::Arc;
 
-use crate::ServiceLocator;
 use super::config::{config_priority, default_metadata};
+use crate::ServiceLocator;
 
-/// Factory for creating KeyValueFacet instances
-///
-/// ## Purpose
-/// Creates `KeyValueFacet` instances backed by in-memory store.
-/// Pass config with `"type": "redis"` or similar to use an external store.
+/// Builds `KeyValueFacet`s backed by the built-in in-memory store.
 pub struct KeyValueFacetFactory;
 
 #[async_trait]
@@ -53,10 +49,7 @@ impl FacetFactory for KeyValueFacetFactory {
     }
 }
 
-/// Factory for creating EventEmitterFacet instances
-///
-/// ## Purpose
-/// Creates EventEmitterFacet instances that publish through the node's event bus.
+/// Builds `EventEmitterFacet`s that publish through the node's event bus.
 pub struct EventEmitterFacetFactory {
     service_locator: Arc<dyn ServiceLocator>,
 }
@@ -87,10 +80,7 @@ impl FacetFactory for EventEmitterFacetFactory {
     }
 }
 
-/// Factory for creating LoggingFacet instances
-///
-/// ## Purpose
-/// Creates LoggingFacet instances. LoggingFacet is simple and has no dependencies.
+/// Builds `LoggingFacet`s (no dependencies).
 pub struct LoggingFacetFactory;
 
 #[async_trait]
@@ -108,10 +98,7 @@ impl FacetFactory for LoggingFacetFactory {
     }
 }
 
-/// Factory for creating MetricsFacet instances
-///
-/// ## Purpose
-/// Creates MetricsFacet instances. MetricsFacet is simple and has no dependencies.
+/// Builds `MetricsFacet`s (no dependencies).
 pub struct MetricsFacetFactory;
 
 #[async_trait]

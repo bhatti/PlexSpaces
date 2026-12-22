@@ -61,19 +61,37 @@ impl JournalEntryStore for FaultyStorage {
         self.inner.append_entry(ctx, entry).await
     }
 
-    async fn append_batch(&self, ctx: &RequestContext, entries: &[JournalEntry]) -> JournalResult<(u64, u64, usize)> {
+    async fn append_batch(
+        &self,
+        ctx: &RequestContext,
+        entries: &[JournalEntry],
+    ) -> JournalResult<(u64, u64, usize)> {
         self.inner.append_batch(ctx, entries).await
     }
 
-    async fn replay_from(&self, ctx: &RequestContext, actor_id: &str, from_sequence: u64) -> JournalResult<Vec<JournalEntry>> {
+    async fn replay_from(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        from_sequence: u64,
+    ) -> JournalResult<Vec<JournalEntry>> {
         self.inner.replay_from(ctx, actor_id, from_sequence).await
     }
 
-    async fn truncate_to(&self, ctx: &RequestContext, actor_id: &str, sequence: u64) -> JournalResult<u64> {
+    async fn truncate_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
         self.inner.truncate_to(ctx, actor_id, sequence).await
     }
 
-    async fn get_stats(&self, ctx: &RequestContext, actor_id: Option<&str>) -> JournalResult<JournalStats> {
+    async fn get_stats(
+        &self,
+        ctx: &RequestContext,
+        actor_id: Option<&str>,
+    ) -> JournalResult<JournalStats> {
         self.inner.get_stats(ctx, actor_id).await
     }
 
@@ -87,15 +105,28 @@ impl JournalEntryStore for FaultyStorage {
 
 #[async_trait]
 impl CheckpointStore for FaultyStorage {
-    async fn get_latest_checkpoint(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<Checkpoint> {
+    async fn get_latest_checkpoint(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<Checkpoint> {
         self.inner.get_latest_checkpoint(ctx, actor_id).await
     }
 
-    async fn save_checkpoint(&self, ctx: &RequestContext, checkpoint: &Checkpoint) -> JournalResult<()> {
+    async fn save_checkpoint(
+        &self,
+        ctx: &RequestContext,
+        checkpoint: &Checkpoint,
+    ) -> JournalResult<()> {
         self.inner.save_checkpoint(ctx, checkpoint).await
     }
 
-    async fn prune_checkpoints(&self, ctx: &RequestContext, actor_id: &str, retain: u32) -> JournalResult<u64> {
+    async fn prune_checkpoints(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        retain: u32,
+    ) -> JournalResult<u64> {
         self.inner.prune_checkpoints(ctx, actor_id, retain).await
     }
 }
@@ -113,11 +144,20 @@ impl ScopedPurge for FaultyStorage {
 
 #[async_trait]
 impl EventStore for FaultyStorage {
-    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+    async fn last_event_sequence(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<u64> {
         self.inner.last_event_sequence(ctx, actor_id).await
     }
 
-    async fn truncate_events_to(&self, ctx: &RequestContext, actor_id: &str, sequence: u64) -> JournalResult<u64> {
+    async fn truncate_events_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
         self.inner.truncate_events_to(ctx, actor_id, sequence).await
     }
 
@@ -125,12 +165,23 @@ impl EventStore for FaultyStorage {
         self.inner.append_event(ctx, event).await
     }
 
-    async fn append_events_batch(&self, ctx: &RequestContext, events: &[ActorEvent]) -> JournalResult<(u64, u64, usize)> {
+    async fn append_events_batch(
+        &self,
+        ctx: &RequestContext,
+        events: &[ActorEvent],
+    ) -> JournalResult<(u64, u64, usize)> {
         self.inner.append_events_batch(ctx, events).await
     }
 
-    async fn replay_events_from(&self, ctx: &RequestContext, actor_id: &str, from_sequence: u64) -> JournalResult<Vec<ActorEvent>> {
-        self.inner.replay_events_from(ctx, actor_id, from_sequence).await
+    async fn replay_events_from(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        from_sequence: u64,
+    ) -> JournalResult<Vec<ActorEvent>> {
+        self.inner
+            .replay_events_from(ctx, actor_id, from_sequence)
+            .await
     }
 
     async fn replay_events_from_paginated(
@@ -145,7 +196,11 @@ impl EventStore for FaultyStorage {
             .await
     }
 
-    async fn get_actor_history(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<ActorHistory> {
+    async fn get_actor_history(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<ActorHistory> {
         self.inner.get_actor_history(ctx, actor_id).await
     }
 
@@ -163,12 +218,23 @@ impl EventStore for FaultyStorage {
 
 #[async_trait]
 impl ReminderStore for FaultyStorage {
-    async fn register_reminder(&self, ctx: &RequestContext, reminder_state: &ReminderState) -> JournalResult<()> {
+    async fn register_reminder(
+        &self,
+        ctx: &RequestContext,
+        reminder_state: &ReminderState,
+    ) -> JournalResult<()> {
         self.inner.register_reminder(ctx, reminder_state).await
     }
 
-    async fn unregister_reminder(&self, ctx: &RequestContext, actor_id: &str, reminder_name: &str) -> JournalResult<()> {
-        self.inner.unregister_reminder(ctx, actor_id, reminder_name).await
+    async fn unregister_reminder(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        reminder_name: &str,
+    ) -> JournalResult<()> {
+        self.inner
+            .unregister_reminder(ctx, actor_id, reminder_name)
+            .await
     }
 
     async fn unregister_reminder_if_matches(
@@ -183,11 +249,19 @@ impl ReminderStore for FaultyStorage {
             .await
     }
 
-    async fn load_reminders(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<Vec<ReminderState>> {
+    async fn load_reminders(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<Vec<ReminderState>> {
         self.inner.load_reminders(ctx, actor_id).await
     }
 
-    async fn update_reminder(&self, ctx: &RequestContext, reminder_state: &ReminderState) -> JournalResult<()> {
+    async fn update_reminder(
+        &self,
+        ctx: &RequestContext,
+        reminder_state: &ReminderState,
+    ) -> JournalResult<()> {
         self.inner.update_reminder(ctx, reminder_state).await
     }
 
@@ -200,7 +274,13 @@ impl ReminderStore for FaultyStorage {
         new_next_fire_ms: u64,
     ) -> JournalResult<bool> {
         self.inner
-            .claim_due_reminder(ctx, actor_id, reminder_name, expected_next_fire_ms, new_next_fire_ms)
+            .claim_due_reminder(
+                ctx,
+                actor_id,
+                reminder_name,
+                expected_next_fire_ms,
+                new_next_fire_ms,
+            )
             .await
     }
 

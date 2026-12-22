@@ -323,18 +323,8 @@ class ListServiceLinksResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ReleaseSpec(betterproto.Message):
     """
-    Release specification (Erlang/OTP-inspired)
-
-     ## Purpose
-     Complete system definition for a PlexSpaces node. Analogous to
-     Erlang .rel files, defines which applications to include and
-     how to configure the runtime.
-
-     ## Why This Exists
-     - Single source of truth for node configuration
-     - Supports multiple applications per node (Erlang model)
-     - Enables declarative deployment (Docker, k8s)
-     - Provides graceful shutdown specifications
+    Release specification: the single declarative description of a node (Docker/k8s friendly),
+     naming the applications to run and how to configure the runtime and shutdown.
     """
 
     name: str = betterproto.string_field(1)
@@ -370,7 +360,6 @@ class NodeConfig(betterproto.Message):
     """
     Node configuration
 
-     ## Purpose
      Defines node identity, cluster membership, and runtime operational settings.
     """
 
@@ -529,19 +518,8 @@ class ActorQuota(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class NodeRegistryConfig(betterproto.Message):
     """
-    Node registry configuration
-
-     ## Purpose
-     Configures node discovery, failure detection, and membership tracking.
-     Uses SWIM protocol for scalable, decentralized failure detection.
-
-     ## Design
-     Based on SWIM (Scalable Weakly-consistent Infection-style Process Group
-     Membership Protocol) with enhancements from Lifeguard (HashiCorp).
-
-     ## References
-     - SWIM: Das, Gupta, Motivala (2002)
-     - Lifeguard: HashiCorp (2017)
+    Node registry configuration: node discovery, failure detection and membership, using SWIM
+     (Das, Gupta, Motivala 2002) with the Lifeguard refinements (HashiCorp 2017).
     """
 
     cache_ttl_seconds: int = betterproto.uint32_field(1)
@@ -600,17 +578,12 @@ class NodeRegistryConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class SwimConfig(betterproto.Message):
     """
-    SWIM protocol configuration
+    SWIM protocol configuration: failure detection without a shared database.
 
-     ## Purpose
-     Configures the SWIM (Scalable Weakly-consistent Infection-style Membership)
-     protocol for robust failure detection without a shared database.
-
-     ## Key Concepts
-     - **Protocol Period**: How often to probe a random node
-     - **Probe Timeout**: How long to wait for ping response
-     - **Indirect Probes**: Number of intermediary nodes for fallback probing
-     - **Suspicion**: Grace period before declaring a node dead
+     - Protocol period: how often a probe round runs.
+     - Probe timeout: how long to wait for a ping answer.
+     - Indirect probes: how many other nodes are asked to probe on our behalf.
+     - Suspicion: grace period before a silent node is declared dead.
     """
 
     protocol_period_ms: int = betterproto.uint32_field(1)
@@ -720,17 +693,9 @@ class SwimConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class DefaultVirtualActorConfig(betterproto.Message):
     """
-    Default virtual actor configuration (runtime defaults)
-
-     ## Purpose
-     Default values for virtual actor lifecycle when not specified per-actor or in gRPC request.
-     Used by VirtualActorFacet, actor factory, SDK, and WASM app registration when building
-     facet_config. Idle timeout and pool size are read from here when available.
-
-     ## Defaults (when not set)
-     - idle_timeout: 5m (300 seconds)
-     - max_pool_per_actor_type: 100
-     - activation_strategy: LAZY
+    Default virtual-actor lifecycle values, used when neither the actor nor the request sets them
+     (VirtualActorFacet, actor factory, SDK, WASM app registration). Defaults when unset:
+     idle_timeout 5m, max_pool_per_actor_type 100, activation_strategy LAZY.
     """
 
     idle_timeout: timedelta = betterproto.message_field(1)
@@ -755,7 +720,6 @@ class RuntimeConfig(betterproto.Message):
     """
     Runtime configuration
 
-     ## Purpose
      Defines runtime services (gRPC, health monitoring, security, blob storage,
      and unified storage backends).
     """
@@ -774,19 +738,8 @@ class RuntimeConfig(betterproto.Message):
 
     db: "__storage_v1__.SharedDbConfig" = betterproto.message_field(5)
     """
-    Shared database configuration
-    
-     Used by all components that use relational database:
-     - scheduler (crates/scheduler/migrations)
-     - workflow (crates/workflow/migrations)
-     - journaling (crates/journaling/migrations)
-     - blob (crates/blob/migrations)
-     - keyvalue (crates/keyvalue/migrations)
-     - locks (crates/locks/migrations)
-     - channel (crates/channel/migrations)
-     - tuplespace (crates/tuplespace/migrations)
-    
-     Convention: All these components share the same database by default.
+    Shared relational database for the scheduler, workflow, journaling, blob, keyvalue, locks,
+     channel and tuplespace components. They all use it unless one overrides it.
     """
 
     locks_provider: "__storage_v1__.StorageProviderConfig" = betterproto.message_field(
@@ -1065,7 +1018,6 @@ class SecretsConfig(betterproto.Message):
     """
     Read-only, tenant-scoped secrets.
 
-     ## Purpose
      One provider and the names each tenant may read. A name that is not granted is NOT_FOUND,
      the same as a missing one, so a caller cannot probe which secrets exist.
     """
@@ -1145,7 +1097,6 @@ class WorkflowRunnerConfig(betterproto.Message):
     """
     Settings of the node's workflow runner.
 
-     ## Purpose
      The runner owns the workflow executions a node runs: it creates them owned by the node, keeps
      their heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases
      its own executions when the node shuts down. These values tune that.
@@ -1173,8 +1124,7 @@ class WorkflowRunnerConfig(betterproto.Message):
      times is marked FAILED with the reason in its error field, loses its owner (so the node that
      last ran it stops at its next heartbeat) and is never recovered again. The
      count is reset when a run outlives its backoff (a heartbeat after the wait) or the node
-     releases the execution on a graceful stop. Existing workflow databases and tables must be
-     recreated for the two new columns.
+     releases the execution on a graceful stop.
     """
 
     stale_threshold_seconds: int = betterproto.uint32_field(1)
@@ -1251,7 +1201,6 @@ class MetricsConfig(betterproto.Message):
     """
     Prometheus exposition settings for `metrics` histograms.
 
-     ## Purpose
      Histograms render as summaries; every quantile is a separate series per label set.
      Defaults keep only p50 and p90; a wider set applies to all histograms.
 
@@ -1269,7 +1218,6 @@ class StaticDirMount(betterproto.Message):
     """
     A single static file directory mount.
 
-     ## Purpose
      Maps a URL mount path to a local filesystem directory for static file serving.
     """
 
@@ -1421,22 +1369,11 @@ class HealthConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class SecurityConfig(betterproto.Message):
     """
-    Security configuration
+    Security configuration of a node (each node may carry its own secrets and keys).
 
-     ## Purpose
-     Defines authentication and authorization settings for the node.
-     Each node can have its own security configuration (secrets/keys).
-
-     ## Design
-     - Service-to-service: mTLS with X.509 certificates
-     - Public APIs: JWT authentication
-     - No static API keys: tokens are signed JWTs
-
-     ## Security Best Practices
-     - Store secrets in environment variables or secret management systems
-     - Use file paths for certificates (not inline in config)
-     - Rotate certificates regularly
-     - Auth enabled by default (can disable for local testing)
+     Node-to-node: mTLS with X.509 certificates. Public APIs: signed JWTs, no static API keys.
+     Keep secrets in environment variables or a secret manager, give certificates as file paths,
+     and rotate them. Authentication is on by default and can be turned off for local testing.
     """
 
     service_identity: "__security_v1__.ServiceIdentity" = betterproto.message_field(1)
@@ -1532,7 +1469,6 @@ class ShutdownConfig(betterproto.Message):
     """
     Shutdown configuration (node-level)
 
-     ## Purpose
      Time limits of a graceful node shutdown. The limits nest: global > grace and drain.
      For every field 0 (or unset) means the default and the maximum is 3600 seconds. The release
      loader rejects grace or drain above global; the node also warns at startup when grace is
@@ -1616,11 +1552,8 @@ class Node(betterproto.Message):
 
     cluster_name: str = betterproto.string_field(14)
     """
-    Cluster name for grouping nodes that share UDP/ZeroMQ channels
-    
-     Nodes with the same cluster_name can communicate via UDP multicast
-     or ZeroMQ channels. Used for service discovery and channel configuration.
-     If empty, node is not part of any cluster.
+    Nodes sharing a cluster_name can reach each other over UDP multicast or ZeroMQ channels.
+     Empty means the node is in no cluster.
     """
 
 
@@ -1663,22 +1596,8 @@ class NodeResourceHints(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class NodeMetrics(betterproto.Message):
     """
-    Node metrics (combined resource usage and operational metrics)
-
-     ## Purpose
-     Comprehensive metrics for a PlexSpaces node, including both resource usage
-     (CPU, memory) and operational metrics (messages, actors, connections).
-
-     ## Design
-     Proto-first design: All node metrics are defined in proto for:
-     - Wire compatibility (gRPC metrics APIs)
-     - Language-agnostic observability
-     - Consistent metrics semantics across implementations
-
-     ## Metrics Categories
-     - Resource metrics: CPU, memory, uptime
-     - Operational metrics: Messages routed, actors, connections
-     - All combined in one message for efficient querying
+    Resource usage (CPU, memory, uptime) and operational counters (messages routed, actors,
+     connections) for one node, returned together so a single query is enough.
     """
 
     memory_used_bytes: int = betterproto.uint64_field(1)
@@ -2305,24 +2224,8 @@ class MembershipUpdate(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ConnectNodesRequest(betterproto.Message):
     """
-    ConnectNodes request - Erlang-style net_adm:ping
-
-     ## Purpose
-     Connects to remote nodes by address. Each address is pinged to verify
-     connectivity and retrieve the node's ID before adding to membership.
-
-     ## Address Format
-     Addresses should be in the format "host:port" (e.g., "node2:8000", "192.168.1.10:8000").
-     The protocol (http/https) is determined by node configuration.
-
-     ## Example
-     ```json
-     {
-       "node_addresses": ["node2:8000", "192.168.1.10:8000"],
-       "cluster": "production",
-       "timeout": "5s"
-     }
-     ```
+    ConnectNodes request. Each address is "host:port" (for example "node2:8000"); the scheme
+     comes from node configuration.
     """
 
     request_id: str = betterproto.string_field(1)
@@ -2350,11 +2253,8 @@ class ConnectNodesRequest(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ConnectNodesResponse(betterproto.Message):
     """
-    ConnectNodes response
-
-     ## Partial Success
-     Some connections may succeed while others fail. Check both maps.
-     A request is considered successful if at least one node connected.
+    ConnectNodes response. Some addresses may connect while others fail, so check both maps.
+     The call counts as successful if at least one node connected.
     """
 
     request_id: str = betterproto.string_field(1)
@@ -2380,21 +2280,7 @@ class ConnectNodesResponse(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class DisconnectNodesRequest(betterproto.Message):
-    """
-    DisconnectNodes request - Erlang-style erlang:disconnect_node
-
-     ## Purpose
-     Disconnects from nodes by their node_id. The nodes are removed from
-     SWIM membership and will no longer be probed or receive gossip.
-
-     ## Example
-     ```json
-     {
-       "node_ids": ["node2", "node3"],
-       "notify_remote": false
-     }
-     ```
-    """
+    """DisconnectNodes request: node ids to drop from SWIM membership."""
 
     request_id: str = betterproto.string_field(1)
     """

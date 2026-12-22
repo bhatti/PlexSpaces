@@ -122,7 +122,10 @@ pub(super) async fn tokens_page() -> Html<&'static str> {
 
 /// Serve CSS file
 pub(super) async fn serve_css() -> ([(header::HeaderName, &'static str); 1], &'static str) {
-    ([(header::CONTENT_TYPE, "text/css")], include_str!("../../static/dashboard.css"))
+    (
+        [(header::CONTENT_TYPE, "text/css")],
+        include_str!("../../static/dashboard.css"),
+    )
 }
 
 /// Serve shared layout JavaScript file
@@ -168,12 +171,22 @@ mod tests {
                 }),
             )
             .layer(axum::middleware::map_response(security_headers));
-        let request = Request::builder().uri("/download").body(Body::empty()).unwrap();
+        let request = Request::builder()
+            .uri("/download")
+            .body(Body::empty())
+            .unwrap();
 
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.headers()["content-security-policy"], "sandbox");
-        assert_eq!(response.headers().get_all("content-security-policy").iter().count(), 1);
+        assert_eq!(
+            response
+                .headers()
+                .get_all("content-security-policy")
+                .iter()
+                .count(),
+            1
+        );
     }
 
     /// Ends a script element, then runs a script; with a quote first, it also leaves a string.
@@ -186,10 +199,22 @@ mod tests {
     /// What a page must not contain whatever the id: the payload as given, or a script of its
     /// own.
     fn assert_inert(html: &str, payload: &str, page: &str) {
-        assert!(!html.contains(payload), "{page}: {payload} reached the page as it came");
-        assert!(!html.contains("<script>alert"), "{page}: {payload} opened a script");
-        assert!(!html.contains("<img src=x"), "{page}: {payload} opened an element");
-        assert!(!html.contains("';alert(1)"), "{page}: {payload} left a string");
+        assert!(
+            !html.contains(payload),
+            "{page}: {payload} reached the page as it came"
+        );
+        assert!(
+            !html.contains("<script>alert"),
+            "{page}: {payload} opened a script"
+        );
+        assert!(
+            !html.contains("<img src=x"),
+            "{page}: {payload} opened an element"
+        );
+        assert!(
+            !html.contains("';alert(1)"),
+            "{page}: {payload} left a string"
+        );
     }
 
     #[tokio::test]
@@ -227,12 +252,19 @@ mod tests {
                     let after = html[at + placeholder.len()..].chars().next();
                     let text = before == Some('>') && after == Some('<');
                     let string = before == Some('\'') && after == Some('\'');
-                    assert!(text || string, "{}: {placeholder} at byte {at}", path.display());
+                    assert!(
+                        text || string,
+                        "{}: {placeholder} at byte {at}",
+                        path.display()
+                    );
                     checked += 1;
                 }
             }
         }
-        assert!(checked > 0, "no placeholder found: the templates were not read");
+        assert!(
+            checked > 0,
+            "no placeholder found: the templates were not read"
+        );
     }
 
     #[test]

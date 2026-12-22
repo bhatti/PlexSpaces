@@ -56,11 +56,9 @@ pub(super) struct SpawnInfo {
 }
 
 impl ActorFactoryImpl {
-    /// Spawns a built actor and returns its reference.
+    /// Spawns a built actor and returns its reference. Shared by `spawn_actor` and the typed
+    /// spawn helpers.
     ///
-    /// Shared by `spawn_actor` and the typed spawn helpers.
-    ///
-    /// ## Arguments
     /// `ctx` is the actor's scope: its tenant and namespace become the actor's context,
     /// registry registration and metric labels, so callers that resolve a spawn spec pass the
     /// resolved scope, not the raw caller context. It must carry a tenant.
@@ -189,10 +187,20 @@ impl ActorFactoryImpl {
 
         let actor = Arc::new(actor);
         facet_manager
-            .store_facets(ctx.tenant_id(), actor_id.namespace(), actor_id.to_string(), facets)
+            .store_facets(
+                ctx.tenant_id(),
+                actor_id.namespace(),
+                actor_id.to_string(),
+                facets,
+            )
             .await;
-        if let Err(refusal) = actor.register_started(registry, spawn_visibility.clone()).await {
-            facet_manager.remove_facets(ctx.tenant_id(), actor_id.namespace(), actor_id.to_string()).await;
+        if let Err(refusal) = actor
+            .register_started(registry, spawn_visibility.clone())
+            .await
+        {
+            facet_manager
+                .remove_facets(ctx.tenant_id(), actor_id.namespace(), actor_id.to_string())
+                .await;
             return Err(refusal.into());
         }
 

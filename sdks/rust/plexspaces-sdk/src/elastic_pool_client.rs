@@ -6,8 +6,8 @@
 
 use anyhow::Context;
 use plexspaces_common::RequestContext;
-use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
 use plexspaces_proto::pool::v1::{ActorHandle, PoolConfig, PoolMetrics};
+use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,7 +56,8 @@ impl ElasticPoolClient {
 
     /// Checkout an actor from the pool (blocks up to `timeout`).
     pub async fn checkout(
-        &self, ctx: &RequestContext,
+        &self,
+        ctx: &RequestContext,
         pool_name: &str,
         timeout: Duration,
     ) -> Result<ActorHandle, PoolServiceError> {
@@ -69,7 +70,8 @@ impl ElasticPoolClient {
 
     /// Checkin an actor to the pool.
     pub async fn checkin(
-        &self, ctx: &RequestContext,
+        &self,
+        ctx: &RequestContext,
         pool_name: &str,
         actor_id: &str,
         checkout_id: &str,
@@ -79,7 +81,8 @@ impl ElasticPoolClient {
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.checkin(ctx, pool_name, actor_id, checkout_id, healthy).await
+        svc.checkin(ctx, pool_name, actor_id, checkout_id, healthy)
+            .await
     }
 
     /// Get pool metrics (size, available, busy, load, etc.).

@@ -10,6 +10,7 @@ use sqlx::Row;
 use std::sync::atomic::{AtomicI32, Ordering};
 use ulid::Ulid;
 
+/// Storage of tenants, keyed by slug.
 #[async_trait]
 pub trait TenantRepository: Send + Sync + 'static {
     /// Create a tenant for the given slug if one does not already exist.
@@ -31,12 +32,16 @@ pub trait TenantRepository: Send + Sync + 'static {
     ) -> Result<(Vec<Tenant>, i32), TenantRepositoryError>;
 }
 
+/// Failure of a [`TenantRepository`] call.
 #[derive(Debug, thiserror::Error)]
 pub enum TenantRepositoryError {
+    /// The database failed.
     #[error("Database error: {0}")]
     Database(String),
+    /// No such tenant.
     #[error("Not found: {0}")]
     NotFound(String),
+    /// The tenant name fails validation (for example it is reserved).
     #[error("Invalid tenant name: {0}")]
     InvalidName(String),
 }
@@ -66,8 +71,7 @@ pub async fn refuse_reserved_tenant_rows(
     loop {
         let (tenants, total) = repo.list_tenants(offset, RESERVED_NAME_CHECK_PAGE).await?;
         for tenant in &tenants {
-            if let Err(reason) =
-                plexspaces_common::validate_tenant_name(&tenant.slug, auth_enabled)
+            if let Err(reason) = plexspaces_common::validate_tenant_name(&tenant.slug, auth_enabled)
             {
                 return Err(TenantRepositoryError::InvalidName(format!(
                     "stored tenant row (slug '{}', id '{}') is not usable: {reason}; rename or \
@@ -83,6 +87,7 @@ pub async fn refuse_reserved_tenant_rows(
     }
 }
 
+/// SQLite-backed [`TenantRepository`].
 pub struct SqlTenantRepository {
     pool: SqlitePool,
     /// The node's authentication mode; with it off a `default` tenant can be created.
@@ -172,12 +177,12 @@ impl TenantRepository for SqlTenantRepository {
             "SELECT * FROM tenants WHERE slug = ? OR tenant_id = ? \
              ORDER BY slug = ? DESC LIMIT 1",
         )
-            .bind(tenant_id)
-            .bind(tenant_id)
-            .bind(tenant_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
+        .bind(tenant_id)
+        .bind(tenant_id)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
 
         Ok(row.map(|r| Self::tenant_from_row(&r)))
     }
@@ -200,11 +205,11 @@ impl TenantRepository for SqlTenantRepository {
         let rows = sqlx::query(
             "SELECT * FROM tenants ORDER BY created_at DESC, tenant_id LIMIT ? OFFSET ?",
         )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
 
         let tenants = rows.iter().map(Self::tenant_from_row).collect();
         Ok((tenants, total))
@@ -302,7 +307,9 @@ mod tests {
         let pool = setup().await;
         let repo = SqlTenantRepository::new(pool.clone(), true);
         repo.get_or_create_by_slug("acme", "Acme").await.unwrap();
-        repo.get_or_create_by_slug("globex", "Globex").await.unwrap();
+        repo.get_or_create_by_slug("globex", "Globex")
+            .await
+            .unwrap();
         refuse_reserved_tenant_rows(pool, true).await.unwrap();
     }
 
@@ -310,7 +317,9 @@ mod tests {
     async fn startup_refuses_a_default_row_only_when_authentication_is_on() {
         let pool = setup().await;
         insert_raw(&pool, "default").await;
-        refuse_reserved_tenant_rows(pool.clone(), false).await.unwrap();
+        refuse_reserved_tenant_rows(pool.clone(), false)
+            .await
+            .unwrap();
         assert_row_refused(refuse_reserved_tenant_rows(pool, true).await, "default");
     }
 
@@ -332,7 +341,10 @@ mod tests {
                 other => panic!("{reserved}: {other:?}"),
             };
             assert!(message.contains(&format!("slug '{reserved}'")), "{message}");
-            assert!(message.contains(&format!("id 'id-{reserved}'")), "{message}");
+            assert!(
+                message.contains(&format!("id 'id-{reserved}'")),
+                "{message}"
+            );
             assert!(!message.contains("acme"), "{message}");
         }
     }
@@ -343,7 +355,9 @@ mod tests {
         for n in 0..RESERVED_NAME_CHECK_PAGE + 1 {
             insert_raw(&pool, &format!("tenant-{n}")).await;
         }
-        refuse_reserved_tenant_rows(pool.clone(), true).await.unwrap();
+        refuse_reserved_tenant_rows(pool.clone(), true)
+            .await
+            .unwrap();
         // The bad row sorts anywhere (order is by creation time); it is found on the last page too.
         insert_raw(&pool, "system").await;
         assert_row_refused(refuse_reserved_tenant_rows(pool, true).await, "system");
@@ -361,8 +375,14 @@ mod tests {
             .await
             .unwrap();
         let repo = SqlTenantRepository::new(pool, true);
-        assert_eq!(repo.get_tenant("aaa").await.unwrap().unwrap().tenant_id, "zzz");
-        assert_eq!(repo.get_tenant("other").await.unwrap().unwrap().tenant_id, "aaa");
+        assert_eq!(
+            repo.get_tenant("aaa").await.unwrap().unwrap().tenant_id,
+            "zzz"
+        );
+        assert_eq!(
+            repo.get_tenant("other").await.unwrap().unwrap().tenant_id,
+            "aaa"
+        );
     }
 
     #[tokio::test]
@@ -373,7 +393,10 @@ mod tests {
             Err(TenantRepositoryError::InvalidName(_))
         ));
         let auth_off = SqlTenantRepository::new(setup().await, false);
-        let (tenant, created) = auth_off.get_or_create_by_slug("default", "default").await.unwrap();
+        let (tenant, created) = auth_off
+            .get_or_create_by_slug("default", "default")
+            .await
+            .unwrap();
         assert!(created);
         assert_eq!(tenant.slug, "default");
         // Names that are never usable stay refused with authentication off.

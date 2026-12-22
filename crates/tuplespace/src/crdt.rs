@@ -16,22 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Lattice-based CRDT implementation for coordination-free distributed state
+//! CRDT lattices (CALM theorem, Anna KVS design). `merge` is associative, commutative and
+//! idempotent, so replicas converge regardless of message order or duplication.
 //!
-//! Based on the CALM theorem and Anna KVS design, this module provides
-//! lattice data structures with Associative, Commutative, and Idempotent (ACI)
-//! merge operations for conflict-free distributed state management.
-//!
-//! ## Lattice Types
-//!
-//! - [`LWWLattice`]: Last-Writer-Wins for simple values
-//! - [`SetLattice`]: Add-only monotonic set
-//! - [`OrSetLattice`]: Observed-Remove set (add and remove)
-//! - [`CounterLattice`]: Distributed vector-clock counter
-//! - [`MaxLattice`] / [`MinLattice`]: Maximum / minimum value
-//! - [`MapLattice`]: Map with lattice values
-//! - [`VectorClock`]: Causal ordering
-//! - [`PairLattice`]: Combines two independent lattices
+//! Types: [`LWWLattice`], [`SetLattice`], [`OrSetLattice`] (add wins over a concurrent remove),
+//! [`CounterLattice`], [`MaxLattice`], [`MinLattice`], [`MapLattice`], [`VectorClock`],
+//! [`PairLattice`].
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;

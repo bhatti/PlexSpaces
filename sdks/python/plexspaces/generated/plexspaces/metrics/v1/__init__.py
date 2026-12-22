@@ -231,10 +231,7 @@ class GetNodeMetricsRequest(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class ActorServiceMetrics(betterproto.Message):
-    """
-    Standard actor metrics (high-level, for ActorService)
-     Note: Detailed actor/message metrics are in the ActorMetrics message below
-    """
+    """Standard actor metrics (high-level, for ActorService)"""
 
     spawn_total: int = betterproto.uint64_field(1)
     """Total actors spawned"""
@@ -294,22 +291,8 @@ class RemotingMetrics(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ActorMetrics(betterproto.Message):
     """
-    Actor and message routing/delivery metrics
-
-     ## Purpose
-     Tracks actor lifecycle and message routing/delivery metrics that can be updated by ActorRegistry
-     without depending on Node. These metrics are also synced to NodeMetrics via NodeMetricsUpdater.
-
-     ## Design
-     Proto-first design: All actor/message metrics are defined in proto for:
-     - Wire compatibility (gRPC metrics APIs)
-     - Language-agnostic observability
-     - Consistent metrics semantics across implementations
-
-     ## Metrics Categories
-     - Actor lifecycle: Spawned, active, errors
-     - Message routing: Total messages routed
-     - Delivery metrics: Local, remote, and failed deliveries
+    Actor lifecycle and message delivery counters. ActorRegistry updates them without depending on Node;
+     they are also synced into NodeMetrics by NodeMetricsUpdater.
     """
 
     spawn_total: int = betterproto.uint64_field(1)
@@ -381,17 +364,8 @@ class ActorMetrics(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class SystemMetrics(betterproto.Message):
     """
-    System metrics snapshot
-
-     ## Purpose
-     Comprehensive system performance metrics for observability.
-     Follows OpenTelemetry/Prometheus best practices with structured metrics.
-
-     ## Design Notes
-     - Timestamped snapshot of system state
-     - Nested messages for logical grouping (CPU, memory, disk, network, components)
-     - Can be converted to Prometheus metrics via labels
-     - Supports both structured (this message) and flat (Prometheus) formats
+    Timestamped snapshot of host and component state, grouped into CPU, memory, disk, network and
+     PlexSpaces components. This is the structured form; Prometheus exposition is flat (see docs/metrics.md).
     """
 
     timestamp: datetime = betterproto.message_field(1)
@@ -415,16 +389,7 @@ class SystemMetrics(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class CpuMetrics(betterproto.Message):
-    """
-    CPU performance metrics
-
-     ## Prometheus Mapping
-     - `plexspaces_system_cpu_usage_percent` (gauge)
-     - `plexspaces_system_cpu_load_average_1m` (gauge)
-     - `plexspaces_system_cpu_load_average_5m` (gauge)
-     - `plexspaces_system_cpu_load_average_15m` (gauge)
-     - `plexspaces_system_cpu_active_processes` (gauge)
-    """
+    """CPU performance metrics"""
 
     usage_percent: float = betterproto.double_field(1)
     """CPU usage percentage (0.0 to 100.0)"""
@@ -444,16 +409,7 @@ class CpuMetrics(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class MemoryMetrics(betterproto.Message):
-    """
-    Memory performance metrics
-
-     ## Prometheus Mapping
-     - `plexspaces_system_memory_total_bytes` (gauge)
-     - `plexspaces_system_memory_used_bytes` (gauge)
-     - `plexspaces_system_memory_free_bytes` (gauge)
-     - `plexspaces_system_memory_cached_bytes` (gauge)
-     - `plexspaces_system_memory_usage_percent` (gauge)
-    """
+    """Memory performance metrics"""
 
     total_mb: int = betterproto.uint64_field(1)
     """Total memory in megabytes"""
@@ -473,17 +429,7 @@ class MemoryMetrics(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class DiskMetrics(betterproto.Message):
-    """
-    Disk performance metrics
-
-     ## Prometheus Mapping
-     - `plexspaces_system_disk_total_bytes` (gauge)
-     - `plexspaces_system_disk_used_bytes` (gauge)
-     - `plexspaces_system_disk_free_bytes` (gauge)
-     - `plexspaces_system_disk_usage_percent` (gauge)
-     - `plexspaces_system_disk_read_ops_per_sec` (gauge)
-     - `plexspaces_system_disk_write_ops_per_sec` (gauge)
-    """
+    """Disk performance metrics"""
 
     total_gb: int = betterproto.uint64_field(1)
     """Total disk space in gigabytes"""
@@ -506,16 +452,7 @@ class DiskMetrics(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class NetworkMetrics(betterproto.Message):
-    """
-    Network performance metrics
-
-     ## Prometheus Mapping
-     - `plexspaces_system_network_bytes_received_per_sec` (gauge)
-     - `plexspaces_system_network_bytes_sent_per_sec` (gauge)
-     - `plexspaces_system_network_packets_received_per_sec` (gauge)
-     - `plexspaces_system_network_packets_sent_per_sec` (gauge)
-     - `plexspaces_system_network_active_connections` (gauge)
-    """
+    """Network performance metrics"""
 
     bytes_received_per_sec: int = betterproto.uint64_field(1)
     """Bytes received per second"""
@@ -536,37 +473,14 @@ class NetworkMetrics(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ComponentMetrics(betterproto.Message):
     """
-    Component metrics (PlexSpaces-specific)
-
-     ## Purpose
-     Tracks PlexSpaces-specific component counts and sizes.
-
-     ## Design
-     Uses maps to support extensible actor types and component types without schema changes.
-     Actor types are strings (e.g., "counter", "worker", "virtual_actor", "genserver", "workflow").
-
-     ## Prometheus Mapping
-     - `plexspaces_components_active_actors_by_type{actor_type="counter"}` (gauge)
-     - `plexspaces_components_active_actors_by_type{actor_type="worker"}` (gauge)
-     - `plexspaces_components_active_vms` (gauge)
-     - `plexspaces_components_tuplespace_size` (gauge)
-     - `plexspaces_components_active_subscriptions` (gauge)
-     - `plexspaces_components_active_transactions` (gauge)
+    Counts and sizes of PlexSpaces components. Actor types are free-form strings, so new types need no
+     schema change.
     """
 
     active_actors_by_type: Dict[str, int] = betterproto.map_field(
         1, betterproto.TYPE_STRING, betterproto.TYPE_UINT32
     )
-    """
-    Active actors by type (supports all actor types: "counter", "worker", "virtual_actor", "genserver", "workflow", etc.)
-     Key: actor type (string), Value: count of active actors of that type
-     Examples:
-       - "counter" -> 10
-       - "worker" -> 50
-       - "virtual_actor" -> 100
-       - "genserver" -> 25
-       - "workflow" -> 5
-    """
+    """Active actors per actor type, e.g. {"counter": 10, "worker": 50}."""
 
     active_vms: int = betterproto.uint32_field(2)
     """Number of active VMs"""
@@ -583,7 +497,10 @@ class ComponentMetrics(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class CoordinationComputeMetrics(betterproto.Message):
-    """Coordination vs Compute metrics for workflow/actor execution"""
+    """
+    Coordination overhead versus useful computation for a workflow or actor run. The granularity ratio
+     (compute / coordinate) tells you whether work is split too finely: aim for at least 10, ideally 100.
+    """
 
     workflow_id: str = betterproto.string_field(1)
     """Workflow/actor ID being tracked"""

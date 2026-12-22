@@ -126,3 +126,7 @@ The example prints:
 - This is a synthetic distributed-training benchmark, not an integration with a real ML runtime.
 - The goal is to validate centralized coordination, metrics, and SDK/WIT usage without host-only dependencies.
 - The example uses the shared workspace `target/` directory and debug builds by default.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

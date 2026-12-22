@@ -26,9 +26,7 @@
 
 use tonic::Status;
 
-use plexspaces_actor::{
-    FallbackStatus, RequestContext, RequestContextExt,
-};
+use plexspaces_actor::{FallbackStatus, RequestContext, RequestContextExt};
 use plexspaces_proto::node::v1::NodeMetrics as ProtoNodeMetrics;
 
 use super::service::DashboardServiceImpl;
@@ -156,7 +154,6 @@ impl DashboardServiceImpl {
             tenant_id,
         })
     }
-
 }
 
 /// The context for a point read in the namespace the request names, else the caller's current

@@ -29,12 +29,19 @@ async fn manager_with_apps(name: &str, tenants: &[&str]) -> ApplicationManagerIm
     manager
 }
 
-fn assert_not_found<T: std::fmt::Debug>(result: Result<T, ApplicationError>, name: &str, other_tenant: &str) {
+fn assert_not_found<T: std::fmt::Debug>(
+    result: Result<T, ApplicationError>,
+    name: &str,
+    other_tenant: &str,
+) {
     let error = result.expect_err("another tenant's application must not be reachable");
     assert!(matches!(error, ApplicationError::NotFound(_)), "{error:?}");
     let text = error.to_string();
     assert!(text.contains(name), "{text}");
-    assert!(!text.contains(other_tenant), "the error must not name the owning tenant: {text}");
+    assert!(
+        !text.contains(other_tenant),
+        "the error must not name the owning tenant: {text}"
+    );
 }
 
 #[tokio::test]
@@ -53,7 +60,11 @@ async fn two_tenants_register_the_same_name_and_a_tenant_cannot_register_it_twic
             Some(ApplicationState::ApplicationStateCreated),
             "{tenant}"
         );
-        assert_eq!(manager.list_applications(&tenant_ctx(tenant)).await, [SHARED], "{tenant}");
+        assert_eq!(
+            manager.list_applications(&tenant_ctx(tenant)).await,
+            [SHARED],
+            "{tenant}"
+        );
     }
 }
 
@@ -67,20 +78,44 @@ async fn same_named_applications_start_and_stop_independently() {
     };
 
     manager.start(&a, SHARED).await.unwrap();
-    assert_eq!(state(a.clone()).await, Some(ApplicationState::ApplicationStateRunning));
-    assert_eq!(state(b.clone()).await, Some(ApplicationState::ApplicationStateCreated));
+    assert_eq!(
+        state(a.clone()).await,
+        Some(ApplicationState::ApplicationStateRunning)
+    );
+    assert_eq!(
+        state(b.clone()).await,
+        Some(ApplicationState::ApplicationStateCreated)
+    );
 
     manager.start(&b, SHARED).await.unwrap();
-    manager.stop(&a, SHARED, Duration::from_secs(5)).await.unwrap();
-    assert_eq!(state(a.clone()).await, Some(ApplicationState::ApplicationStateStopped));
-    assert_eq!(state(b.clone()).await, Some(ApplicationState::ApplicationStateRunning));
+    manager
+        .stop(&a, SHARED, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        state(a.clone()).await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
+    assert_eq!(
+        state(b.clone()).await,
+        Some(ApplicationState::ApplicationStateRunning)
+    );
 
     // Unregistering one leaves the other registered and running.
     manager.unregister(&a, SHARED).await.unwrap();
     assert_eq!(state(a).await, None);
-    assert_eq!(state(b.clone()).await, Some(ApplicationState::ApplicationStateRunning));
-    manager.stop(&b, SHARED, Duration::from_secs(5)).await.unwrap();
-    assert_eq!(state(b).await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        state(b.clone()).await,
+        Some(ApplicationState::ApplicationStateRunning)
+    );
+    manager
+        .stop(&b, SHARED, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        state(b).await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 #[tokio::test]
@@ -105,20 +140,50 @@ async fn stop_all_stops_every_tenants_application_in_its_own_tenant() {
 async fn another_tenants_application_is_not_found_by_every_operation() {
     let manager = manager_with_apps("only-a", &["tenant-a"]).await;
     let b = tenant_ctx("tenant-b");
-    let metrics = ApplicationMetrics { message_count: 9, ..Default::default() };
+    let metrics = ApplicationMetrics {
+        message_count: 9,
+        ..Default::default()
+    };
 
     assert_not_found(manager.start(&b, "only-a").await, "only-a", "tenant-a");
-    assert_not_found(manager.stop(&b, "only-a", Duration::from_secs(1)).await, "only-a", "tenant-a");
-    assert_not_found(manager.health_check(&b, "only-a").await, "only-a", "tenant-a");
+    assert_not_found(
+        manager.stop(&b, "only-a", Duration::from_secs(1)).await,
+        "only-a",
+        "tenant-a",
+    );
+    assert_not_found(
+        manager.health_check(&b, "only-a").await,
+        "only-a",
+        "tenant-a",
+    );
     assert_not_found(manager.unregister(&b, "only-a").await, "only-a", "tenant-a");
-    assert_not_found(manager.update_metrics(&b, "only-a", metrics.clone()).await, "only-a", "tenant-a");
-    assert_not_found(manager.merge_metrics(&b, "only-a", metrics.clone()).await, "only-a", "tenant-a");
-    assert_not_found(manager.update_actor_count(&b, "only-a", 4).await, "only-a", "tenant-a");
-    assert_not_found(manager.update_supervisor_count(&b, "only-a", 4).await, "only-a", "tenant-a");
+    assert_not_found(
+        manager.update_metrics(&b, "only-a", metrics.clone()).await,
+        "only-a",
+        "tenant-a",
+    );
+    assert_not_found(
+        manager.merge_metrics(&b, "only-a", metrics.clone()).await,
+        "only-a",
+        "tenant-a",
+    );
+    assert_not_found(
+        manager.update_actor_count(&b, "only-a", 4).await,
+        "only-a",
+        "tenant-a",
+    );
+    assert_not_found(
+        manager.update_supervisor_count(&b, "only-a", 4).await,
+        "only-a",
+        "tenant-a",
+    );
 
     assert_eq!(manager.get_state(&b, "only-a").await, None);
     assert!(manager.get_application_info(&b, "only-a").await.is_none());
-    assert!(manager.get_application_metrics(&b, "only-a").await.is_none());
+    assert!(manager
+        .get_application_metrics(&b, "only-a")
+        .await
+        .is_none());
     assert!(
         // The trait method reports errors as text; the text names only the requested name.
         matches!(
@@ -128,7 +193,10 @@ async fn another_tenants_application_is_not_found_by_every_operation() {
         "another tenant's application is not found"
     );
     assert!(manager.list_applications(&b).await.is_empty());
-    assert!(manager.with_application(&b, "only-a", |_| Some(())).await.is_none());
+    assert!(manager
+        .with_application(&b, "only-a", |_| Some(()))
+        .await
+        .is_none());
 
     // The owner is untouched by all of that and still operates normally.
     let a = tenant_ctx("tenant-a");
@@ -137,11 +205,20 @@ async fn another_tenants_application_is_not_found_by_every_operation() {
         Some(ApplicationState::ApplicationStateCreated)
     );
     let info = manager.get_application_info(&a, "only-a").await.unwrap();
-    assert_eq!((info.name.as_str(), info.tenant_id.as_str()), ("only-a", "tenant-a"));
-    assert!(manager.with_application(&a, "only-a", |_| Some(())).await.is_some());
+    assert_eq!(
+        (info.name.as_str(), info.tenant_id.as_str()),
+        ("only-a", "tenant-a")
+    );
+    assert!(manager
+        .with_application(&a, "only-a", |_| Some(()))
+        .await
+        .is_some());
     manager.start(&a, "only-a").await.unwrap();
     let stored = manager.get_application_metrics(&a, "only-a").await.unwrap();
-    assert_eq!(stored.message_count, 0, "tenant-b's metrics update was refused");
+    assert_eq!(
+        stored.message_count, 0,
+        "tenant-b's metrics update was refused"
+    );
 }
 
 #[tokio::test]
@@ -153,7 +230,11 @@ async fn a_context_without_a_tenant_reaches_no_application() {
         RequestContext::system_admin(),
     ] {
         assert_not_found(manager.start(&ctx, "only-a").await, "only-a", "tenant-a");
-        assert_not_found(manager.unregister(&ctx, "only-a").await, "only-a", "tenant-a");
+        assert_not_found(
+            manager.unregister(&ctx, "only-a").await,
+            "only-a",
+            "tenant-a",
+        );
         assert_eq!(manager.get_state(&ctx, "only-a").await, None);
         assert!(manager.list_applications(&ctx).await.is_empty());
     }
@@ -165,21 +246,55 @@ async fn same_named_applications_keep_separate_metrics() {
     let (a, b) = (tenant_ctx("tenant-a"), tenant_ctx("tenant-b"));
 
     manager
-        .update_metrics(&a, SHARED, ApplicationMetrics { message_count: 11, ..Default::default() })
+        .update_metrics(
+            &a,
+            SHARED,
+            ApplicationMetrics {
+                message_count: 11,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     manager
-        .merge_metrics(&b, SHARED, ApplicationMetrics { message_count: 5, ..Default::default() })
+        .merge_metrics(
+            &b,
+            SHARED,
+            ApplicationMetrics {
+                message_count: 5,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     manager.update_actor_count(&b, SHARED, 7).await.unwrap();
 
     let of_a = manager.get_application_metrics(&a, SHARED).await.unwrap();
     let of_b = manager.get_application_metrics(&b, SHARED).await.unwrap();
-    assert_eq!((of_a.message_count, of_a.actor_counts.get("total")), (11, None));
-    assert_eq!((of_b.message_count, of_b.actor_counts.get("total")), (5, Some(&7)));
-    assert_eq!(manager.get_application_info(&a, SHARED).await.unwrap().tenant_id, "tenant-a");
-    assert_eq!(manager.get_application_info(&b, SHARED).await.unwrap().tenant_id, "tenant-b");
+    assert_eq!(
+        (of_a.message_count, of_a.actor_counts.get("total")),
+        (11, None)
+    );
+    assert_eq!(
+        (of_b.message_count, of_b.actor_counts.get("total")),
+        (5, Some(&7))
+    );
+    assert_eq!(
+        manager
+            .get_application_info(&a, SHARED)
+            .await
+            .unwrap()
+            .tenant_id,
+        "tenant-a"
+    );
+    assert_eq!(
+        manager
+            .get_application_info(&b, SHARED)
+            .await
+            .unwrap()
+            .tenant_id,
+        "tenant-b"
+    );
 }
 
 #[test]

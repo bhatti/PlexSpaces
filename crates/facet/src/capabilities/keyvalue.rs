@@ -16,14 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Key-Value Store Capability Facet
+//! Key-value facet: lets an actor use a [`KeyValueStore`] through messages.
 //!
-//! Provides key-value storage capabilities to actors as a runtime-attachable facet.
-//! This replaces the need for a separate capability provider system.
-//!
-//! The facet runs on any [`KeyValueStore`]. `KeyValueFacet::new` uses an in-memory store;
-//! pass a durable backend (for example `plexspaces_keyvalue::ddb::DynamoDBKVStore`) with
-//! [`KeyValueFacet::with_store`].
+//! `KeyValueFacet::new` uses an in-memory store; pass a durable backend (for example
+//! `plexspaces_keyvalue::ddb::DynamoDBKVStore`) with [`KeyValueFacet::with_store`].
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -324,8 +320,8 @@ impl KeyValueFacet {
 
     /// Create with specific configuration
     pub fn with_config(config: KeyValueConfig) -> Result<Self, FacetError> {
-        let config_value = serde_json::to_value(&config)
-            .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
+        let config_value =
+            serde_json::to_value(&config).map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
         Self::with_config_internal(config, config_value, KEYVALUE_FACET_DEFAULT_PRIORITY)
     }
 
@@ -534,25 +530,43 @@ mod tests {
         let set = serde_json::json!({"key": "p/k", "value": vec![1], "ttl": 30});
         call(&facet, "kv_set", &set).await;
 
-        assert_eq!(call(&facet, "kv_exists", &serde_json::json!("p/k")).await, b"true");
-        assert_eq!(call(&facet, "kv_list", &serde_json::json!("p/")).await, br#"["p/k"]"#);
-        assert_eq!(call(&facet, "kv_delete", &serde_json::json!("p/k")).await, b"true");
-        assert_eq!(call(&facet, "kv_exists", &serde_json::json!("p/k")).await, b"false");
-        assert!(call(&facet, "kv_get", &serde_json::json!("p/k")).await.is_empty());
+        assert_eq!(
+            call(&facet, "kv_exists", &serde_json::json!("p/k")).await,
+            b"true"
+        );
+        assert_eq!(
+            call(&facet, "kv_list", &serde_json::json!("p/")).await,
+            br#"["p/k"]"#
+        );
+        assert_eq!(
+            call(&facet, "kv_delete", &serde_json::json!("p/k")).await,
+            b"true"
+        );
+        assert_eq!(
+            call(&facet, "kv_exists", &serde_json::json!("p/k")).await,
+            b"false"
+        );
+        assert!(call(&facet, "kv_get", &serde_json::json!("p/k"))
+            .await
+            .is_empty());
         assert_eq!(facet.get_state().unwrap()["misses"], 1);
     }
 
     #[tokio::test]
     async fn unknown_operation_and_unattached_use_are_errors() {
         let mut facet = KeyValueFacet::new(serde_json::json!({}), 50).unwrap();
-        let before = facet.before_method("kv_get", b"\"k\"", &HashMap::new()).await;
+        let before = facet
+            .before_method("kv_get", b"\"k\"", &HashMap::new())
+            .await;
         assert!(matches!(before, Err(FacetError::InvalidConfig(_))));
 
         facet.on_attach("a", scope()).await.unwrap();
         let unknown = facet.before_method("kv_nope", b"{}", &HashMap::new()).await;
         assert!(matches!(unknown, Err(FacetError::InvalidConfig(_))));
         facet.on_detach("a").await.unwrap();
-        let detached = facet.before_method("kv_get", b"\"k\"", &HashMap::new()).await;
+        let detached = facet
+            .before_method("kv_get", b"\"k\"", &HashMap::new())
+            .await;
         assert!(matches!(detached, Err(FacetError::InvalidConfig(_))));
     }
 

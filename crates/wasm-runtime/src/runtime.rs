@@ -100,6 +100,7 @@ pub struct WasmModule {
 
 #[cfg(feature = "component-model")]
 #[derive(Clone)]
+/// A compiled module is either a core WASM module or a WIT component; the runtime instantiates each differently.
 pub enum WasmModuleInner {
     /// Traditional WASM module
     Module(Arc<Module>),
@@ -109,6 +110,7 @@ pub enum WasmModuleInner {
 
 #[cfg(feature = "component-model")]
 impl WasmModuleInner {
+    /// The core module, or `None` for a component.
     pub fn as_module(&self) -> Option<&Arc<Module>> {
         match self {
             WasmModuleInner::Module(m) => Some(m),
@@ -116,6 +118,7 @@ impl WasmModuleInner {
         }
     }
 
+    /// The component, or `None` for a core module.
     pub fn as_component(&self) -> Option<&Arc<Component>> {
         match self {
             WasmModuleInner::Module(_) => None,
@@ -123,6 +126,7 @@ impl WasmModuleInner {
         }
     }
 
+    /// Whether this is a WIT component.
     pub fn is_component(&self) -> bool {
         matches!(self, WasmModuleInner::Component(_))
     }
@@ -235,14 +239,6 @@ impl WasmRuntime {
     ///
     /// Parses module bytes, computes hash, and caches the compiled module.
     ///
-    /// # Arguments
-    /// - `name`: Module name (e.g., "counter-actor")
-    /// - `version`: Module version (e.g., "1.0.0")
-    /// - `bytes`: WASM module bytes (Component Model format)
-    ///
-    /// # Returns
-    /// Loaded module with computed hash
-    ///
     /// # Errors
     /// - [`WasmError::CompilationError`]: Module compilation failed
     /// - [`WasmError::HashMismatch`]: Provided hash doesn't match computed hash
@@ -281,7 +277,9 @@ impl WasmRuntime {
             self.release_compile_gate(&hash, &gate);
             return Ok(hit);
         }
-        let loaded = self.compile_and_cache(name, version, bytes, hash.clone(), start_time).await;
+        let loaded = self
+            .compile_and_cache(name, version, bytes, hash.clone(), start_time)
+            .await;
         self.release_compile_gate(&hash, &gate);
         loaded
     }
@@ -422,12 +420,6 @@ impl WasmRuntime {
 
     /// Load WASM module from bytes with hash verification
     ///
-    /// # Arguments
-    /// - `name`: Module name
-    /// - `version`: Module version
-    /// - `bytes`: WASM module bytes
-    /// - `expected_hash`: Expected SHA-256 hash (hex-encoded)
-    ///
     /// # Errors
     /// Returns [`WasmError::HashMismatch`] if hash doesn't match
     pub async fn load_module_verified(
@@ -450,24 +442,12 @@ impl WasmRuntime {
     }
 
     /// Get cached module by hash
-    ///
-    /// # Arguments
-    /// - `hash`: SHA-256 hash (hex-encoded)
-    ///
-    /// # Returns
-    /// Cached module if found, None otherwise
     pub async fn get_module(&self, hash: &str) -> Option<WasmModule> {
         let cache = self.module_cache.read().await;
         cache.get(hash).map(|m| (*m).clone())
     }
 
     /// Compute SHA-256 hash of bytes
-    ///
-    /// # Arguments
-    /// - `bytes`: Data to hash
-    ///
-    /// # Returns
-    /// Hex-encoded SHA-256 hash
     pub fn compute_hash(bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
@@ -500,18 +480,6 @@ impl WasmRuntime {
     ///
     /// High-level method that creates a WasmInstance ready to execute.
     ///
-    /// # Arguments
-    /// - `module`: Compiled WASM module
-    /// - `actor_id`: Unique actor identifier
-    /// - `initial_state`: Initial state bytes (empty for new actors)
-    /// - `config`: WASM configuration (limits, tenant scope, declared service links)
-    ///
-    /// # Returns
-    /// Ready-to-execute WasmInstance
-    ///
-    /// # Arguments
-    /// * `channel_service` - Optional ChannelService for queue/topic operations
-    ///
     /// # Errors
     /// Returns error if instantiation fails
     // Why: mirrors `WasmInstance::new`, which takes each injected service separately.
@@ -535,7 +503,9 @@ impl WasmRuntime {
         >,
         journal_storage: Option<std::sync::Arc<dyn plexspaces_journaling::JournalStorage>>,
         blob_service: Option<std::sync::Arc<dyn plexspaces_common::blob::BlobServiceTrait>>,
-        elastic_pool_service: Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>,
+        elastic_pool_service: Option<
+            std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>,
+        >,
         outbound_http_client: Option<std::sync::Arc<dyn plexspaces_actor::OutboundHttpClient>>,
     ) -> WasmResult<crate::WasmInstance> {
         let limits = store_limits(&config.limits);
@@ -578,78 +548,30 @@ impl WasmRuntime {
     }
 
     /// Check if module is cached
-    ///
-    /// # Arguments
-    /// - `hash`: SHA-256 hash to check
-    ///
-    /// # Returns
-    /// true if module is in cache, false otherwise
     pub async fn contains_module(&self, hash: &str) -> bool {
         let cache = self.module_cache.read().await;
         cache.get(hash).is_some()
     }
 
     /// List all cached modules
-    ///
-    /// # Returns
-    /// Vector of (name, version, hash) tuples
     pub async fn list_modules(&self) -> Vec<(String, String, String)> {
         let cache = self.module_cache.read().await;
         cache.iter()
     }
 
     /// Remove module from cache
-    ///
-    /// # Arguments
-    /// - `hash`: SHA-256 hash of module to evict
-    ///
-    /// # Returns
-    /// true if module was removed, false if not found
     pub async fn evict_module(&self, hash: &str) -> bool {
         let mut cache = self.module_cache.write().await;
         cache.evict(hash)
     }
 
-    /// Resolve module by reference (name@version or hash)
-    ///
-    /// # Arguments
-    /// - `module_ref`: Either "name@version" or SHA-256 hash
-    ///
-    /// # Returns
-    /// Cached module if found, None otherwise
-    ///
-    /// # Examples
-    /// ```rust,no_run
-    /// # use plexspaces_wasm_runtime::*;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let runtime = WasmRuntime::new().await?;
-    /// // By name@version
-    /// let module1 = runtime.resolve_module("counter-actor@1.0.0").await;
-    ///
-    /// // By hash
-    /// let module2 = runtime.resolve_module("a1b2c3d4...").await;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Looks a module up by content hash (hex SHA-256). A `name@version` reference is not resolved
+    /// because the cache is keyed by hash only; it returns `None`.
     pub async fn resolve_module(&self, module_ref: &str) -> Option<WasmModule> {
         let cache = self.module_cache.read().await;
 
-        // Try direct hash lookup first
         if let Some(module) = cache.get(module_ref) {
             return Some((*module).clone());
-        }
-
-        // Try name@version format
-        // NOTE: ModuleCache is hash-based, so name@version lookup requires
-        // maintaining a separate index or iterating. For now, only hash-based lookup
-        // is supported. This is an acceptable limitation - name@version indexing can be
-        // added if needed for specific use cases, but hash-based lookup is the primary method.
-        if let Some((name, version)) = module_ref.split_once('@') {
-            tracing::debug!(
-                name = %name,
-                version = %version,
-                "name@version lookup not yet supported, use hash instead"
-            );
         }
 
         None
@@ -673,7 +595,9 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
         version: &str,
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(WasmRuntime::load_module(self, name, version, bytes).await?.hash)
+        Ok(WasmRuntime::load_module(self, name, version, bytes)
+            .await?
+            .hash)
     }
 
     async fn contains_module(&self, hash: &str) -> bool {
@@ -795,11 +719,20 @@ mod tests {
     #[tokio::test]
     async fn a_cache_hit_carries_the_callers_name_and_version() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
-        runtime.load_module("first", "1.0.0", SIMPLE_WASM).await.unwrap();
+        runtime
+            .load_module("first", "1.0.0", SIMPLE_WASM)
+            .await
+            .unwrap();
 
-        let second = runtime.load_module("second", "2.5.0", SIMPLE_WASM).await.unwrap();
+        let second = runtime
+            .load_module("second", "2.5.0", SIMPLE_WASM)
+            .await
+            .unwrap();
 
-        assert_eq!((second.name.as_str(), second.version.as_str()), ("second", "2.5.0"));
+        assert_eq!(
+            (second.name.as_str(), second.version.as_str()),
+            ("second", "2.5.0")
+        );
         assert_eq!(runtime.module_count().await, 1);
     }
 
@@ -837,7 +770,10 @@ mod tests {
 
         for _ in 0..2 {
             let failure = runtime.load_module("broken", "1.0.0", broken).await;
-            assert!(matches!(failure, Err(WasmError::CompilationError(_))), "{failure:?}");
+            assert!(
+                matches!(failure, Err(WasmError::CompilationError(_))),
+                "{failure:?}"
+            );
         }
 
         assert!(runtime.compile_gates.lock().unwrap().is_empty());
@@ -937,7 +873,10 @@ mod tests {
     async fn test_load_module_compiles_by_header_kind() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
 
-        let core = runtime.load_module("core", "1.0.0", SIMPLE_WASM).await.unwrap();
+        let core = runtime
+            .load_module("core", "1.0.0", SIMPLE_WASM)
+            .await
+            .unwrap();
         assert!(!core.module.is_component());
 
         let component_bytes = wat::parse_str("(component)").unwrap();
@@ -955,7 +894,10 @@ mod tests {
         // A valid header followed by garbage fails as the kind the header announces.
         let mut bad_component = b"\0asm\x0d\x00\x01\x00".to_vec();
         bad_component.extend_from_slice(&[0xff; 8]);
-        let error = runtime.load_module("bad", "1.0.0", &bad_component).await.unwrap_err();
+        let error = runtime
+            .load_module("bad", "1.0.0", &bad_component)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, WasmError::CompilationError(msg) if msg.contains("component")),
             "{error:?}"
@@ -963,7 +905,10 @@ mod tests {
 
         let mut bad_module = b"\0asm\x01\x00\x00\x00".to_vec();
         bad_module.extend_from_slice(&[0xff; 8]);
-        let error = runtime.load_module("bad", "1.0.0", &bad_module).await.unwrap_err();
+        let error = runtime
+            .load_module("bad", "1.0.0", &bad_module)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, WasmError::CompilationError(msg) if msg.contains("module")),
             "{error:?}"
@@ -977,9 +922,15 @@ mod tests {
         let mut oversized = vec![0u8; MAX_MODULE_BYTES + 1];
         oversized[..4].copy_from_slice(b"\0asm");
 
-        let error = runtime.load_module("big", "1.0.0", &oversized).await.unwrap_err();
+        let error = runtime
+            .load_module("big", "1.0.0", &oversized)
+            .await
+            .unwrap_err();
 
-        assert!(matches!(error, WasmError::ResourceLimitExceeded(_)), "{error:?}");
+        assert!(
+            matches!(error, WasmError::ResourceLimitExceeded(_)),
+            "{error:?}"
+        );
         assert_eq!(runtime.module_count().await, 0);
     }
 
@@ -1010,10 +961,11 @@ mod tests {
         .await
         .unwrap();
 
-        let permits = |r: &WasmRuntime| {
-            r.instantiation_cap.available_permits()
-        };
-        assert_eq!(permits(&default), crate::DEFAULT_MAX_CONCURRENT_INSTANTIATIONS as usize);
+        let permits = |r: &WasmRuntime| r.instantiation_cap.available_permits();
+        assert_eq!(
+            permits(&default),
+            crate::DEFAULT_MAX_CONCURRENT_INSTANTIATIONS as usize
+        );
         assert_eq!(permits(&capped), 3);
     }
 
@@ -1026,8 +978,14 @@ mod tests {
         })
         .await
         .unwrap();
-        let module = runtime.load_module("cap", "1.0.0", SIMPLE_WASM).await.unwrap();
-        let config = WasmConfig { tenant_id: "tenant".into(), ..Default::default() };
+        let module = runtime
+            .load_module("cap", "1.0.0", SIMPLE_WASM)
+            .await
+            .unwrap();
+        let config = WasmConfig {
+            tenant_id: "tenant".into(),
+            ..Default::default()
+        };
         let held = runtime
             .instantiation_cap
             .clone()
@@ -1040,7 +998,17 @@ mod tests {
                 plexspaces_actor::ActorId::new("a", "wasm", "ns", "node").unwrap(),
                 &[],
                 config.clone(),
-                None, None, None, None, None, None, None, None, None, None, None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
         };
 

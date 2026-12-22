@@ -16,16 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces System Management API
-//
-// ## Purpose
-// System administration and management operations (health, config, logs, backups, shutdown).
-// **Note**: System metrics are defined in metrics.proto (observability core).
-//
-// ## Design Principle: Separation of Concerns
-// - **System Management** (this file): Health checks, configuration, logs, backups, graceful shutdown
-// - **Observability** (metrics.proto): Metrics, traces, structured logging
-// - **Industry Standard**: Follows OpenTelemetry/Prometheus patterns for observability
+// PlexSpaces System Management API: health probes, configuration, logs, backups and graceful
+// shutdown of a node. Metrics, traces and structured logging live in metrics.proto.
 
 syntax = "proto3";
 
@@ -103,8 +95,7 @@ enum HealthStatus {
   HEALTH_STATUS_UNKNOWN = 4;
 }
 
-// System metrics are now defined in metrics.proto (observability core)
-// Import and use: plexspaces.metrics.v1.SystemMetrics
+// System metrics: plexspaces.metrics.v1.SystemMetrics (metrics.proto).
 
 // Configuration setting
 message ConfigSetting {
@@ -215,28 +206,11 @@ message GetHealthResponse {
   repeated HealthCheck checks = 3;
 }
 
-// Node Health State for Kubernetes-style probes
+// Node health state behind Kubernetes-style startup/liveness/readiness probes.
 //
-// ## Purpose
-// Tracks the current health state of a PlexSpaces node using Kubernetes
-// startup/liveness/readiness probe semantics.
-//
-// ## Why This Exists
-// - Kubernetes requires health probes to determine when to restart pods (liveness)
-//   and when to route traffic (readiness)
-// - Standard gRPC Health Protocol (grpc.health.v1.Health) provides the transport,
-//   but we need to track the internal state
-// - Enables graceful shutdown with request draining
-//
-// ## Design Notes
-// - This message is stored internally in PlexSpacesHealthReporter
-// - Not directly exposed via gRPC (use grpc.health.v1.Health.Check instead)
-// - Maps to ServingStatus: SERVING or NOT_SERVING
-//
-// ## Health State Machine
-// ```
-// NOT_SERVING (startup) → SERVING (ready) → NOT_SERVING (shutdown/overload)
-// ```
+// Kept inside PlexSpacesHealthReporter and not returned by an RPC; remote probes use the
+// standard grpc.health.v1.Health service. Lifecycle: NOT_SERVING (startup) -> SERVING (ready)
+// -> NOT_SERVING (shutdown or overload), which lets shutdown drain requests first.
 message NodeHealthState {
   // Current serving status (maps to grpc.health.v1.ServingStatus)
   ServingStatus serving_status = 1;
@@ -263,15 +237,8 @@ message NodeHealthState {
   uint64 in_flight_requests = 8;
 }
 
-// Serving status (matches grpc.health.v1.ServingStatus)
-//
-// ## Purpose
-// Simplified serving status compatible with standard gRPC Health Protocol.
-//
-// ## Values
-// - SERVING: Node is healthy and accepting requests
-// - NOT_SERVING: Node is not ready (startup, shutdown, overload, or dead)
-// - UNKNOWN: Health status cannot be determined
+// Serving status, matching grpc.health.v1.ServingStatus: SERVING (accepting requests),
+// NOT_SERVING (starting, shutting down, overloaded or dead), UNKNOWN (cannot be determined).
 enum ServingStatus {
   SERVING_STATUS_UNSPECIFIED = 0;
   SERVING_STATUS_SERVING = 1; // Ready to serve requests
@@ -279,20 +246,11 @@ enum ServingStatus {
   SERVING_STATUS_UNKNOWN = 3; // Cannot determine status
 }
 
-// Probe type (Kubernetes-style)
-//
-// ## Purpose
-// Distinguishes between the three types of health probes used in Kubernetes.
-//
-// ## Probe Types
-// - **STARTUP**: Is the application started? (NOT_SERVING → SERVING transition)
-// - **LIVENESS**: Is the application alive? (should Kubernetes restart the pod?)
-// - **READINESS**: Is the application ready? (should Kubernetes route traffic?)
-//
-// ## Design Notes
-// - All three probes use the same gRPC Health service
-// - Logic differs based on what each probe checks
-// - See https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+// Kubernetes probe kinds. All three use the same gRPC Health service; each checks different
+// things.
+// - STARTUP: has the node finished starting?
+// - LIVENESS: is it alive, or should Kubernetes restart the pod?
+// - READINESS: should Kubernetes route traffic to it?
 enum ProbeType {
   PROBE_TYPE_UNSPECIFIED = 0;
   PROBE_TYPE_STARTUP = 1; // Checks if startup complete
@@ -300,19 +258,8 @@ enum ProbeType {
   PROBE_TYPE_READINESS = 3; // Checks if node is ready (not overloaded)
 }
 
-// Node readiness status (detailed)
-//
-// ## Purpose
-// Detailed breakdown of readiness checks to help diagnose why a node is not ready.
-//
-// ## Why This Exists
-// - Readiness probe just returns SERVING/NOT_SERVING
-// - This message explains WHY the node is not ready
-// - Useful for debugging and observability
-//
-// ## Usage
-// - Exposed via custom GetNodeReadiness RPC (optional)
-// - Not used by Kubernetes probes (those use standard Health service)
+// Why a node is or is not ready. Readiness probes only return SERVING/NOT_SERVING; this
+// breakdown is for debugging and is returned by GetNodeReadiness, not used by Kubernetes.
 message NodeReadinessStatus {
   // Overall readiness
   bool is_ready = 1;
@@ -334,15 +281,7 @@ message NodeReadinessStatus {
   repeated string missing_nodes = 11; // Required nodes not connected
 }
 
-// Health probe configuration
-//
-// ## Purpose
-// Configuration for health probe behavior (thresholds, timeouts, etc.)
-//
-// ## Why This Exists
-// - Makes health probe behavior configurable
-// - Can be adjusted based on deployment environment
-// - Allows tuning for different workload characteristics
+// Health probe tuning (thresholds, timeouts), adjustable per deployment.
 message HealthProbeConfig {
   // Monitoring interval (how often to check health)
   google.protobuf.Duration monitoring_interval = 1; // Default: 5 seconds
@@ -359,35 +298,17 @@ message HealthProbeConfig {
   // Enable detailed health logging
   bool enable_detailed_logging = 5;
 
-  // Automatic dependency registration configuration
-  //
-  // ## Purpose
-  // Configures automatic registration of health checkers for dependencies
-  // discovered via object-registry by name/type.
-  //
-  // ## Design Notes
-  // - Dependencies are registered automatically at startup
-  // - Uses object-registry to discover services by name/type
-  // - Supports both critical and non-critical dependencies
+  // Health checkers registered at startup for dependencies found in the object registry by
+  // name/type. Critical and non-critical dependencies are both supported.
   DependencyRegistrationConfig dependency_registration = 6;
 
-  // Circuit breaker configuration for dependency health checks
-  //
-  // ## Purpose
-  // Configures circuit breaker behavior for dependency health monitoring.
-  // When enabled, dependencies are wrapped with circuit breakers to track
-  // state transitions and support degraded mode.
-  //
-  // ## Design Notes
-  // - Circuit breakers prevent cascading failures
-  // - Support degraded mode for non-critical dependencies
-  // - Auto-recovery through half-open state testing
+  // Circuit breakers around dependency health checks. They stop failures cascading, allow a
+  // degraded mode for non-critical dependencies, and recover through half-open probing.
   DependencyCircuitBreakerConfig circuit_breaker_config = 7;
 }
 
 // Circuit breaker configuration for dependency health checks
 //
-// ## Purpose
 // Configures how circuit breakers are applied to dependency health checkers.
 message DependencyCircuitBreakerConfig {
   // Whether to enable circuit breakers for dependency health checks
@@ -408,7 +329,6 @@ message DependencyCircuitBreakerConfig {
 
 // Dependency registration configuration
 //
-// ## Purpose
 // Configures automatic registration of health checkers for dependencies
 // discovered via object-registry.
 message DependencyRegistrationConfig {
@@ -420,17 +340,8 @@ message DependencyRegistrationConfig {
   repeated string dependencies = 2;
 }
 
-// Dependency health check
-//
-// ## Purpose
-// Represents a health check for a specific dependency (database, external service, etc.)
-// Supports critical vs non-critical dependencies for partial failure scenarios.
-//
-// ## Design Notes
-// - Critical dependencies block readiness/startup if unhealthy
-// - Non-critical dependencies allow partial failure (circuit breaker fallback)
-// - Each dependency has a name and check function
-// - Circuit breaker integration tracks state transitions
+// Health check of one dependency (database, external service). A critical dependency that is
+// unhealthy blocks readiness and startup; a non-critical one only degrades the node.
 message DependencyCheck {
   // Name of the dependency (e.g., "database", "redis", "external-api")
   string name = 1;
@@ -459,17 +370,8 @@ message DependencyCheck {
   DependencyCircuitBreakerInfo circuit_breaker = 8;
 }
 
-// Circuit breaker information for a dependency
-//
-// ## Purpose
-// Tracks circuit breaker state and metrics for dependency health monitoring.
-// This allows the dashboard and monitoring systems to see circuit breaker state
-// transitions and understand why a dependency is in degraded mode.
-//
-// ## Design Notes
-// - Circuit breaker state indicates if dependency is available (closed), unavailable (open),
-//   or testing recovery (half-open)
-// - Metrics provide visibility into failure patterns and recovery attempts
+// Circuit breaker state of a dependency, shown on the dashboard: closed (available), open
+// (unavailable) or half-open (testing recovery), plus failure and recovery counters.
 message DependencyCircuitBreakerInfo {
   // Circuit breaker name (matches dependency name)
   string circuit_name = 1;
@@ -487,7 +389,6 @@ message DependencyCircuitBreakerInfo {
 
 // Circuit breaker health metrics (subset of full CircuitBreakerMetrics)
 //
-// ## Purpose
 // Key metrics from circuit breaker for health monitoring dashboard.
 // Full metrics available via circuit breaker service if needed.
 message CircuitBreakerHealthMetrics {
@@ -518,7 +419,6 @@ message CircuitBreakerHealthMetrics {
 
 // Health check result with dependency breakdown
 //
-// ## Purpose
 // Extends HealthCheck to include dependency checks for detailed diagnostics.
 message DetailedHealthCheck {
   // Overall health status
@@ -537,18 +437,8 @@ message DetailedHealthCheck {
   bool non_critical_dependencies_healthy = 5;
 }
 
-// Mark startup complete request
-//
-// ## Purpose
-// Signals that node initialization is complete and the node is ready to
-// transition from NOT_SERVING (startup) to SERVING.
-//
-// ## When to Use
-// After all initialization steps complete:
-// - gRPC server started
-// - TupleSpace backend connected
-// - Actor registry initialized
-// - Initial actors spawned
+// Mark startup complete request: moves the node from NOT_SERVING to SERVING once the gRPC
+// server, backends and registry are initialized.
 message MarkStartupCompleteRequest {
   // Optional message explaining what was initialized
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -564,19 +454,10 @@ message MarkStartupCompleteResponse {
   google.protobuf.Duration startup_duration = 3;
 }
 
-// Begin shutdown request
-//
-// ## Purpose
-// Initiates graceful shutdown sequence:
-// 1. Set health to NOT_SERVING (Kubernetes removes from service)
-// 2. Drain in-flight requests
-// 3. Prepare for final shutdown
-//
-// ## Kubernetes Behavior
-// - Readiness probe fails immediately (removed from load balancer)
-// - No new requests routed to this pod
-// - Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped
-//   manifests use 45s, above the node's 30s global shutdown bound)
+// Begin shutdown request: sets health to NOT_SERVING so Kubernetes stops routing traffic (the
+// readiness probe fails at once), then drains in-flight requests. Kubernetes waits
+// terminationGracePeriodSeconds before SIGKILL (default 30s; the shipped manifests use 45s,
+// above the node's 30s global shutdown bound).
 message BeginShutdownRequest {
   // Reason for shutdown (for logging)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -600,7 +481,6 @@ message BeginShutdownResponse {
 
 // Get node readiness request (custom health check)
 //
-// ## Purpose
 // Get detailed readiness status for debugging (beyond simple SERVING/NOT_SERVING)
 message GetNodeReadinessRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -810,13 +690,10 @@ message RestoreBackupResponse {
 
 // Asks the node to run its full shutdown sequence (SystemOnly).
 //
-// The sequence always is the graceful one and its limits come from the node's release
-// configuration (`shutdown` section: global, grace and drain bounds). The request carries no
-// `graceful` flag and no `timeout`: the RPC ignored both, and a per-call timeout would be a
-// hidden way around the operator's budget. `BeginShutdown` is the drain-only call.
-//
-// The request has only `request_id` (1) and `reason` (2); the proto carries no `reserved`
-// entries (pre-release rule), so clients are generated from this file.
+// The sequence is always the graceful one and its limits come from the node's release
+// configuration (`shutdown` section: global, grace and drain bounds). There is no `graceful`
+// flag or per-call `timeout`, because a per-call timeout would bypass the operator's budget.
+// `BeginShutdown` is the drain-only call.
 message ShutdownRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -842,41 +719,15 @@ message ShutdownResponse {
   string message = 3;
 }
 
-// Graceful shutdown coordination (VictoriaMetrics-style)
-//
-// ## Purpose
-// Provides proto-first data model for graceful shutdown coordination,
-// following the VictoriaMetrics pattern for proper signal handling.
-//
-// ## Why This Exists
-// - Enables observability of shutdown progress
-// - Supports distributed shutdown coordination
-// - Proto-first design for cross-language compatibility
-// - Integrates with Kubernetes graceful termination
-//
-// ## Design Notes
-// Inspired by https://victoriametrics.com/blog/go-graceful-shutdown/
-//
-// ## Shutdown Sequence
-// 1. Receive signal (SIGTERM/SIGINT/SIGHUP)
-// 2. Set health to NOT_SERVING (K8s removes from load balancer)
-// 3. Drain in-flight requests (timeout: 30s)
-// 4. Stop accepting new actors
-// 5. Stop all running actors (graceful)
-// 6. Close gRPC connections
-// 7. Shutdown TupleSpace
-// 8. Final cleanup
-// 9. Exit with code 0
+// Graceful shutdown coordination data (pattern from
+// https://victoriametrics.com/blog/go-graceful-shutdown/): on a signal the node reports
+// NOT_SERVING, drains requests, stops actors, closes connections and TupleSpace, then exits 0.
+// The node's real stages are logged and exported as the
+// plexspaces_node_shutdown_stage_duration_seconds metric; GetShutdownStatus reports less (see
+// ShutdownPhase).
 
-// Shutdown signal received from OS
-//
-// ## Purpose
-// Represents OS signals that trigger graceful shutdown.
-//
-// ## Mapping
-// - SIGTERM → Graceful shutdown (K8s default)
-// - SIGINT → Interrupt (Ctrl+C)
-// - SIGHUP → Reload/restart
+// OS signal that triggers shutdown: SIGTERM (Kubernetes default) and SIGINT (Ctrl+C) shut down
+// gracefully; SIGHUP is reload/restart.
 enum ShutdownSignal {
   SHUTDOWN_SIGNAL_UNSPECIFIED = 0;
   SHUTDOWN_SIGNAL_SIGTERM = 1; // Graceful shutdown (K8s sends this)
@@ -884,17 +735,10 @@ enum ShutdownSignal {
   SHUTDOWN_SIGNAL_SIGHUP = 3; // Hangup (reload config, graceful restart)
 }
 
-// Shutdown phase tracking
-//
-// ## Purpose
-// Tracks progress through graceful shutdown sequence.
-//
-// ## State Machine
-// RUNNING → HEALTH_NOT_SERVING → DRAINING → STOPPING_ACTORS →
-// CLOSING_CONNECTIONS → SHUTTING_DOWN_TUPLESPACE → FINAL_CLEANUP → COMPLETE
-//
-// ## Observability
-// Each phase transition is logged and can be monitored via GetShutdownStatus RPC.
+// Phases of a graceful shutdown, in order: RUNNING, HEALTH_NOT_SERVING, DRAINING,
+// STOPPING_ACTORS, CLOSING_CONNECTIONS, SHUTTING_DOWN_TUPLESPACE, FINAL_CLEANUP, COMPLETE.
+// GetShutdownStatus currently reports only RUNNING and DRAINING (DRAINING means a shutdown is in
+// progress); the other values are reserved for finer reporting.
 enum ShutdownPhase {
   SHUTDOWN_PHASE_UNSPECIFIED = 0;
   SHUTDOWN_PHASE_RUNNING = 1; // Normal operation
@@ -907,18 +751,9 @@ enum ShutdownPhase {
   SHUTDOWN_PHASE_COMPLETE = 8; // Shutdown complete
 }
 
-// Shutdown status (observability)
-//
-// ## Purpose
-// Provides detailed status of ongoing shutdown process.
-//
-// ## Why This Exists
-// - Observability: Monitor shutdown progress
-// - Debugging: Understand where shutdown is stuck
-// - Metrics: Track shutdown duration per phase
-//
-// ## Usage
-// Call GetShutdownStatus RPC to check shutdown progress.
+// Shutdown progress as the node reports it today: phase is RUNNING or DRAINING,
+// shutdown_started_at and elapsed come from the health state, and completed is true when no
+// shutdown is in progress. signal, error and the per-phase *_status fields are not filled in yet.
 message ShutdownStatus {
   // Current shutdown phase
   ShutdownPhase phase = 1;
@@ -947,10 +782,7 @@ message ShutdownStatus {
   string error = 12;
 }
 
-// Per-phase shutdown status
-//
-// ## Purpose
-// Tracks status of individual shutdown phase.
+// Status of one shutdown phase. Not populated yet.
 message ShutdownPhaseStatus {
   // Phase name
   ShutdownPhase phase = 1;
@@ -1010,16 +842,8 @@ service SystemService {
     };
   }
 
-  // Get detailed health with dependency checks
-  //
-  // ## Purpose
-  // Returns detailed health status including dependency checks for observability.
-  // Useful for debugging why a node is not ready.
-  //
-  // ## Design Notes
-  // - Includes both critical and non-critical dependency checks
-  // - Supports partial failure scenarios (non-critical dependencies can fail)
-  // - HTTP endpoint: GET /api/v1/system/health/detailed
+  // Get detailed health including dependency checks (critical and non-critical), to see why a
+  // node is not ready. HTTP: GET /api/v1/system/health/detailed
   rpc GetDetailedHealth(GetDetailedHealthRequest) returns (GetDetailedHealthResponse) {
     option (google.api.http) = {get: "/api/v1/system/health/detailed"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
@@ -1029,16 +853,8 @@ service SystemService {
     };
   }
 
-  // Liveness probe endpoint (HTTP)
-  //
-  // ## Purpose
-  // HTTP endpoint for Kubernetes liveness probe.
-  // Returns 200 if node is alive, 503 if not.
-  //
-  // ## Design Notes
-  // - Lightweight check (ping, shutdown status)
-  // - Does not check dependencies (only basic liveness)
-  // - HTTP endpoint: GET /health/live
+  // Liveness probe: 200 if the node is alive, 503 if not. Cheap (ping and shutdown status only);
+  // does not check dependencies. HTTP: GET /health/live
   rpc LivenessProbe(LivenessProbeRequest) returns (LivenessProbeResponse) {
     option (google.api.http) = {get: "/health/live"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
@@ -1048,16 +864,8 @@ service SystemService {
     };
   }
 
-  // Readiness probe endpoint (HTTP)
-  //
-  // ## Purpose
-  // HTTP endpoint for Kubernetes readiness probe.
-  // Returns 200 if node is ready, 503 if not.
-  //
-  // ## Design Notes
-  // - Checks critical dependencies
-  // - Non-critical dependencies can fail without blocking readiness
-  // - HTTP endpoint: GET /health/ready
+  // Readiness probe: 200 if ready, 503 if not. Fails on unhealthy critical dependencies;
+  // non-critical ones do not block it. HTTP: GET /health/ready
   rpc ReadinessProbe(ReadinessProbeRequest) returns (ReadinessProbeResponse) {
     option (google.api.http) = {get: "/health/ready"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
@@ -1067,16 +875,8 @@ service SystemService {
     };
   }
 
-  // Startup probe endpoint (HTTP)
-  //
-  // ## Purpose
-  // HTTP endpoint for Kubernetes startup probe.
-  // Returns 200 if startup is complete, 503 if still starting.
-  //
-  // ## Design Notes
-  // - Checks if initialization is complete
-  // - Checks critical dependencies required for startup
-  // - HTTP endpoint: GET /health/startup
+  // Startup probe: 200 once initialization and critical startup dependencies are done, 503
+  // while still starting. HTTP: GET /health/startup
   rpc StartupProbe(StartupProbeRequest) returns (StartupProbeResponse) {
     option (google.api.http) = {get: "/health/startup"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
@@ -1086,15 +886,8 @@ service SystemService {
     };
   }
 
-  // Get node readiness (detailed readiness status for debugging)
-  //
-  // ## Purpose
-  // Returns detailed readiness information beyond simple SERVING/NOT_SERVING.
-  // Useful for debugging why a node is not ready.
-  //
-  // ## Design Note
-  // This is a custom PlexSpaces RPC. For Kubernetes probes, use the standard
-  // grpc.health.v1.Health service instead.
+  // Get node readiness: the breakdown behind SERVING/NOT_SERVING, for debugging. A PlexSpaces
+  // RPC; Kubernetes probes use the standard grpc.health.v1.Health service.
   rpc GetNodeReadiness(GetNodeReadinessRequest) returns (GetNodeReadinessResponse) {
     option (google.api.http) = {get: "/api/v1/system/readiness"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
@@ -1104,16 +897,8 @@ service SystemService {
     };
   }
 
-  // Mark startup complete (optional control RPC)
-  //
-  // ## Purpose
-  // Manually trigger startup complete transition (NOT_SERVING → SERVING).
-  // Normally called automatically by PlexSpacesNode after initialization.
-  //
-  // ## Use Cases
-  // - Manual testing
-  // - Custom startup sequences
-  // - External orchestration
+  // Mark startup complete (NOT_SERVING -> SERVING). The node does this itself after
+  // initialization; call it only for manual testing or external orchestration.
   rpc MarkStartupComplete(MarkStartupCompleteRequest) returns (MarkStartupCompleteResponse) {
     option (google.api.http) = {
       post: "/api/v1/system/health/startup-complete"
@@ -1126,18 +911,8 @@ service SystemService {
     };
   }
 
-  // Begin shutdown (graceful shutdown with draining)
-  //
-  // ## Purpose
-  // Initiate graceful shutdown sequence:
-  // 1. Set health to NOT_SERVING (K8s removes from service)
-  // 2. Drain in-flight requests (configurable timeout)
-  // 3. Return when ready for final shutdown
-  //
-  // ## Use Cases
-  // - Manual shutdown testing
-  // - Custom shutdown orchestration
-  // - Drain verification
+  // Begin shutdown: set health to NOT_SERVING and drain in-flight requests, then return when the
+  // node is ready for final shutdown. For manual shutdown testing and drain checks.
   rpc BeginShutdown(BeginShutdownRequest) returns (BeginShutdownResponse) {
     option (google.api.http) = {
       post: "/api/v1/system/health/shutdown"
@@ -1246,15 +1021,7 @@ service SystemService {
     };
   }
 
-  // Get shutdown status (observability)
-  //
-  // ## Purpose
-  // Returns detailed status of ongoing or completed shutdown.
-  //
-  // ## Use Cases
-  // - Monitor shutdown progress
-  // - Debug stuck shutdown phases
-  // - Metrics collection (shutdown duration per phase)
+  // Get shutdown status: phase and progress of an ongoing or completed shutdown.
   rpc GetShutdownStatus(GetShutdownStatusRequest) returns (GetShutdownStatusResponse) {
     option (google.api.http) = {get: "/api/v1/system/shutdown/status"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {

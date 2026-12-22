@@ -16,11 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Actor registry: the single source of truth for local actors, their indexes,
-//! links/monitors, hierarchy, and message delivery.
+//! Actor registry: the single source of truth for the actors running on this node, their
+//! indexes, links/monitors, parent-child hierarchy, and local/remote message delivery.
 //!
-//! Split by concern; `ActorRegistry` is defined in `registry` and extended by
-//! one `impl` block per concern module.
+//! `ActorRegistry` is defined in `registry` and extended by one `impl` block per concern
+//! module. The node creates one registry; the actor factory registers actors in it and
+//! `ActorRef`/`ActorContext` send messages through it.
+//!
+//! Invariants: every per-actor map is keyed by tenant + actor id (`ScopedActorKey`), so one
+//! tenant can never see another's actors. Registration admits an actor against the tenant
+//! quota; teardown must remove the actor from every map.
 
 mod dispatch;
 mod error;
@@ -50,15 +55,15 @@ mod tests;
 
 pub use crate::actor_monitor::MonitorLink;
 pub use error::ActorRegistryError;
-pub use quota::{ActorQuotaLimits, DEFAULT_MAX_ACTORS_PER_TENANT};
 pub(crate) use lifecycle_events::lifecycle_event;
 pub use lifecycle_events::{
     LifecycleSubscription, LifecycleSubscriptionId, TooManyLifecycleSubscribers,
     LIFECYCLE_SUBSCRIBER_CAPACITY, MAX_LIFECYCLE_SUBSCRIBERS,
 };
-pub(crate) use metrics::{MessageTypeLabels, ScopeMetrics, OTHER_MESSAGE_TYPE_LABEL};
 #[cfg(test)]
 pub(crate) use metrics::MAX_MESSAGE_TYPE_LABELS;
+pub(crate) use metrics::{MessageTypeLabels, ScopeMetrics, OTHER_MESSAGE_TYPE_LABEL};
+pub use quota::{ActorQuotaLimits, DEFAULT_MAX_ACTORS_PER_TENANT};
 pub(crate) use registry::ScopedActorKey;
-pub(crate) use termination_watch::{ActorExit, WatchedActor};
 pub use registry::{ActorRegistrationParams, ActorRegistry};
+pub(crate) use termination_watch::{ActorExit, WatchedActor};

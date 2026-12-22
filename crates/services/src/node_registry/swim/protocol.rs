@@ -35,16 +35,8 @@ use super::stats::SwimStats;
 use super::update::QueuedMembershipUpdate;
 use crate::node_address::canonical_node_address_key;
 
-/// SWIM Protocol state machine
-///
-/// ## Thread Safety
-/// All operations are thread-safe. Members are protected by RwLock for
-/// concurrent reads. Statistics use atomic counters for lock-free updates.
-///
-/// ## Performance
-/// - Membership lookup: O(1) average
-/// - Member iteration: O(n)
-/// - Update processing: O(1) per update
+/// SWIM protocol state machine. Members sit behind an `RwLock` for concurrent reads; statistics
+/// are lock-free atomics.
 pub struct SwimProtocol {
     /// Local node ID
     pub(super) local_node_id: String,
@@ -247,7 +239,8 @@ impl SwimProtocol {
             let mut members = self.members.write().await;
             let address_key = canonical_node_address_key(&target.address);
             if members.values().any(|member| {
-                member.state.is_active() && canonical_node_address_key(&member.address) == address_key
+                member.state.is_active()
+                    && canonical_node_address_key(&member.address) == address_key
             }) {
                 return false;
             }
@@ -256,8 +249,10 @@ impl SwimProtocol {
             announced
         };
         let (node_id, state, incarnation, address) = announced;
-        self.queue_update(QueuedMembershipUpdate::new(node_id, state, incarnation).with_address(address))
-            .await;
+        self.queue_update(
+            QueuedMembershipUpdate::new(node_id, state, incarnation).with_address(address),
+        )
+        .await;
         true
     }
 
@@ -367,7 +362,7 @@ impl SwimProtocol {
 
     /// Marks a member as having left on purpose (it was unregistered or disconnected, as opposed
     /// to failing): it is no longer probed and reads as not active. A direct answer from it
-    /// later ([`Self::confirm_probe_success`], after the node is connected to again) revives it.
+    /// later (`Self::confirm_probe_success`, after the node is connected to again) revives it.
     #[instrument(skip(self), fields(node_id = %node_id))]
     pub async fn leave_member(&self, node_id: &str) {
         let incarnation = {
@@ -494,7 +489,7 @@ impl SwimProtocol {
     /// Every member except this node and thin nodes (WS-only, no inbound gRPC; their liveness is
     /// tracked through their WS heartbeat in `NodeRegistry::send_heartbeat`) is a candidate in
     /// every state but `Left`, a dead one included: it is probed at the backoff cap rate, so a
-    /// node that restarts is found again (see [`Self::record_probe_failure`]). A member that
+    /// node that restarts is found again (see `Self::record_probe_failure`). A member that
     /// left on purpose ([`Self::leave_member`]) is not probed.
     pub async fn due_probe_targets(&self) -> Vec<SwimMember> {
         let now = Instant::now();
@@ -505,7 +500,9 @@ impl SwimProtocol {
                 m.node_id != self.local_node_id
                     && m.state != NodeState::Left
                     && m.next_probe_at <= now
-                    && m.metadata.get(super::super::SWIM_NODE_TYPE_KEY).map(|t| t.as_str())
+                    && m.metadata
+                        .get(super::super::SWIM_NODE_TYPE_KEY)
+                        .map(|t| t.as_str())
                         != Some(super::super::SWIM_NODE_TYPE_THIN)
             })
             .cloned()

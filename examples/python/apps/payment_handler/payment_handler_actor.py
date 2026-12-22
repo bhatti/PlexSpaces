@@ -18,7 +18,7 @@ Real-world use cases:
 ## APIs Used
 
 - @gen_server_actor: Request-reply pattern
-- host.kv.get/kv_put: Idempotency checks
+- host.kv.get/put: Idempotency checks
 - host.lock_acquire/lock_release: Critical section protection
 - state(): Transaction persistence
 

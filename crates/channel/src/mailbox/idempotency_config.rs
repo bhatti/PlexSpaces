@@ -62,8 +62,11 @@ pub async fn create_idempotency_store(
         0 => DEFAULT_TTL,
         s => Duration::from_secs(u64::from(s)),
     };
-    match IdempotencyBackend::try_from(config.backend).unwrap_or(IdempotencyBackend::IdempotencyBackendUnspecified) {
-        IdempotencyBackend::IdempotencyBackendUnspecified | IdempotencyBackend::IdempotencyBackendInMemory => {
+    match IdempotencyBackend::try_from(config.backend)
+        .unwrap_or(IdempotencyBackend::IdempotencyBackendUnspecified)
+    {
+        IdempotencyBackend::IdempotencyBackendUnspecified
+        | IdempotencyBackend::IdempotencyBackendInMemory => {
             Ok(Some(Arc::new(InMemoryIdempotencyStore::new(capacity, ttl))))
         }
         IdempotencyBackend::IdempotencyBackendSqlite => sqlite_store(config, ttl).await.map(Some),
@@ -102,7 +105,11 @@ mod tests {
     use super::*;
 
     fn config(backend: IdempotencyBackend) -> IdempotencyConfig {
-        IdempotencyConfig { enabled: true, backend: backend as i32, ..Default::default() }
+        IdempotencyConfig {
+            enabled: true,
+            backend: backend as i32,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -112,14 +119,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_config_creates_no_store() {
-        let disabled = IdempotencyConfig { enabled: false, ..Default::default() };
-        assert!(create_idempotency_store(Some(&disabled)).await.unwrap().is_none());
+        let disabled = IdempotencyConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(create_idempotency_store(Some(&disabled))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
     async fn unset_capacity_and_ttl_use_the_defaults() {
         let unset = config(IdempotencyBackend::IdempotencyBackendUnspecified);
-        assert!(create_idempotency_store(Some(&unset)).await.unwrap().is_some());
+        assert!(create_idempotency_store(Some(&unset))
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -159,6 +175,9 @@ mod tests {
             connection_string: ":memory:".to_string(),
             ..config(IdempotencyBackend::IdempotencyBackendSqlite)
         };
-        assert!(create_idempotency_store(Some(&sqlite)).await.unwrap().is_some());
+        assert!(create_idempotency_store(Some(&sqlite))
+            .await
+            .unwrap()
+            .is_some());
     }
 }

@@ -29,29 +29,12 @@ use plexspaces_proto::supervision::v1::SupervisionError as ProtoError;
 
 use super::child_trait::SupervisedChild;
 
-/// Implementation of SupervisedChild trait for Supervisor
-///
-/// This enables supervisors to be children of other supervisors, creating
-/// hierarchical supervision trees (Erlang/OTP-style supervision hierarchies).
+/// Lets a supervisor be a child of another supervisor.
 #[async_trait]
 impl SupervisedChild for Supervisor {
-    /// Start the supervisor and all its children
-    ///
-    /// ## Behavior
-    /// - Starts all child actors/supervisors in order (bottom-up)
-    /// - Each child must complete init() before next starts
-    /// - If any child fails, rollback already-started children in reverse order
-    /// - Spawns monitoring task for child health
-    /// - Returns JoinHandle for supervisor termination
-    ///
-    /// ## Bottom-up startup with rollback
-    /// This method implements proper bottom-up startup:
-    /// 1. Start children in spec order
-    /// 2. Wait for each child's init() to complete before starting next
-    /// 3. If any child fails, rollback all previously started children
-    ///
-    /// ## Returns
-    /// JoinHandle that completes when supervisor stops
+    /// Starts nested supervisors (each finishes starting before the next), then checks that every
+    /// worker runs. If any child fails, everything started so far is rolled back in reverse order.
+    /// The returned handle is a parked task that `shutdown()` aborts.
     async fn start(&mut self) -> Result<tokio::task::JoinHandle<()>, ProtoError> {
         if tracing::enabled!(tracing::Level::INFO) {
             info!(
@@ -71,34 +54,15 @@ impl SupervisedChild for Supervisor {
             return Err(self.roll_back_startup(progress, failed_child).await);
         }
 
-        // The lifetime task parks with `pending()` and consumes no CPU; `shutdown()` aborts it.
-        // Worker health monitoring is event-driven (callers invoke handle_failure() when an
-        // actor task exits), so nothing is polled here.
+        // Parked forever, no CPU. Worker exits are reported by each child's exit watcher, so
+        // nothing is polled.
         Ok(tokio::spawn(std::future::pending::<()>()))
     }
 
-    /// Stop the supervisor and all its children gracefully
-    ///
-    /// ## Arguments
-    /// * `timeout` - Maximum time to wait for graceful shutdown
-    ///   - None = wait indefinitely (Erlang/OTP infinity)
-    ///   - Some(Duration::ZERO) = brutal_kill
-    ///   - Some(duration) = graceful with timeout
-    ///
-    /// ## Top-down shutdown
-    /// This method implements proper top-down shutdown:
-    /// 1. Stop child supervisors first (they shutdown their children recursively)
-    /// 2. Stop child actors, newest first, one at a time
-    /// 3. Enforce shutdown specs (BrutalKill, Timeout, Infinity) for each child
-    ///
-    /// ## Behavior
-    /// - Stops child supervisors one at a time, newest first (Erlang/OTP convention)
-    /// - Stops actor children newest first, one at a time (see `shutdown`)
-    /// - Enforces timeout for each child according to its shutdown spec
+    /// Stops the whole subtree: child supervisors first, newest first, then workers, newest first,
+    /// each by its own shutdown spec. `timeout` bounds the whole stop; `None` (infinity) uses the
+    /// supervisor's default stop budget instead.
     async fn stop(&mut self, timeout: Option<Duration>) -> Result<(), ProtoError> {
-        // Top-down shutdown is implemented in shutdown_by() which handles the child
-        // supervisors first, the actors newest first and each child's shutdown spec; `None`
-        // (infinity) is bounded by the supervisor's default timeout.
         let deadline = match timeout {
             Some(limit) => tokio::time::Instant::now() + limit,
             None => self.default_deadline(),
@@ -111,22 +75,16 @@ impl SupervisedChild for Supervisor {
         })
     }
 
-    /// Check if supervisor is alive
-    ///
-    /// ## Returns
-    /// true if supervisor has active children, false otherwise
+    /// True if it has worker children, or if the lock is busy (assumed alive).
     fn is_alive(&self) -> bool {
-        // Supervisor is alive if it has any children
-        // Use try_read to avoid blocking
         if let Ok(children) = self.children.try_read() {
             !children.is_empty()
         } else {
-            // If we can't acquire lock, assume alive (conservative)
             true
         }
     }
 
-    /// Get supervisor identifier
+    /// The supervisor's id.
     fn id(&self) -> &str {
         &self.id
     }

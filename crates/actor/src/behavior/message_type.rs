@@ -20,24 +20,23 @@
 
 use plexspaces_proto::common::v1::Message;
 
-/// Message types for routing
-/// These correspond to different handling patterns in Erlang/OTP:
-/// - Call: Synchronous request expecting a reply (gen_server:call)
-/// - Cast: Asynchronous message with no reply expected (gen_server:cast)
-/// - Info: System or timeout messages (handle_info)
+/// How a message should be handled, read from its `message_type` string.
+///
+/// `call`, `cast` and `info` follow Erlang's `gen_server:call`, `gen_server:cast` and
+/// `handle_info`; the `workflow_*` variants route to a `Workflow` actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageType {
-    /// Synchronous call (expects reply)
+    /// `"call"`: the caller waits for a reply.
     Call,
-    /// Asynchronous cast (fire-and-forget)
+    /// `"cast"`: fire-and-forget.
     Cast,
-    /// System info message
+    /// `"info"`: system or timeout message; also the default when no type is set.
     Info,
-    /// Workflow run command
+    /// `"workflow_run"`: start the workflow.
     WorkflowRun,
-    /// Workflow signal
+    /// `"workflow_signal:<name>"`: outside event for the workflow.
     WorkflowSignal(String),
-    /// Workflow query
+    /// `"workflow_query:<name>"`: read-only question to the workflow.
     WorkflowQuery(String),
 }
 
@@ -54,15 +53,15 @@ impl std::fmt::Display for MessageType {
     }
 }
 
-/// Extension trait to add message_type() method to mailbox::Message
+/// Adds [`MessageType`] extraction to a proto `Message`.
 pub trait MessageTypeExt {
-    /// Get message type for routing
+    /// The type from the `message_type` field, else the `message_type` header, else `Info`;
+    /// an unrecognised string counts as `Cast`.
     fn message_type(&self) -> MessageType;
 }
 
 impl MessageTypeExt for Message {
     fn message_type(&self) -> MessageType {
-        // Extract from message_type field or headers
         let msg_type = if !self.message_type.is_empty() {
             self.message_type.as_str()
         } else if let Some(mt) = self.headers.get("message_type") {

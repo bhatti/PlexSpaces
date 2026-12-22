@@ -15,18 +15,6 @@ pub mod process_group_service_client {
  ============================================================================
  gRPC service for distributed pub/sub and broadcast messaging.
  Erlang pg/pg2-inspired with PlexSpaces enhancements (multi-tenancy, built-in broadcast).
-
- ## Usage
- ```rust
- // Create a group for config updates
- client.create_group(CreateGroupRequest { group_name: "config-updates", ... }).await?;
-
- // Actors join the group
- client.join_group(JoinGroupRequest { group_name: "config-updates", actor_id: "actor-1", ... }).await?;
-
- // Publish message to all members
- client.publish_to_group(PublishToGroupRequest { group_name: "config-updates", message: msg, ... }).await?;
- ```
 */
     #[derive(Debug, Clone)]
     pub struct ProcessGroupServiceClient<T> {
@@ -108,21 +96,8 @@ pub mod process_group_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /** Create a new process group
-
- ## Purpose
- Creates a named group for pub/sub coordination. Groups must be created before
- actors can join them.
-
- ## Semantics
- - Group names must be unique within tenant + namespace
- - Empty groups are allowed (no members)
- - Returns error if group already exists
-
- ## Example
- ```
- CreateGroupRequest { group_name: "config-updates", tenant_id: "acme", namespace: "prod" }
- ```
+        /** Create a named group. The name must be unique within the tenant and namespace; creating an
+ existing group is an error. Groups must exist before actors can join, and may be empty.
 */
         pub async fn create_group(
             &mut self,
@@ -155,7 +130,6 @@ pub mod process_group_service_client {
         }
         /** Delete a process group
 
- ## Purpose
  Removes a group and all its membership data. All members are automatically
  removed from the group.
 
@@ -171,11 +145,6 @@ pub mod process_group_service_client {
  (`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be
  read as the group `channel` and the verb `general`. Routes where the name is not the last
  segment (`.../members`) accept a literal `:`.
-
- ## Example
- ```
- DeleteGroupRequest { group_name: "config-updates", tenant_id: "acme" }
- ```
 */
         pub async fn delete_group(
             &mut self,
@@ -206,21 +175,9 @@ pub mod process_group_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Join a process group
-
- ## Purpose
- Adds an actor to a group. The actor will receive messages published to the group.
-
- ## Semantics (Erlang pg2 compatible)
- - Actor can join same group multiple times (join_count tracked)
- - Must leave equal number of times to fully remove
- - Topics filter which messages actor receives (empty = all)
- - Returns error if group doesn't exist
-
- ## Example
- ```
- JoinGroupRequest { group_name: "events", actor_id: "handler-1", topics: ["user.login"] }
- ```
+        /** Add an actor to a group (pg2-style): joining the same group again increments `join_count`,
+ and the actor must leave as many times to be removed. `topics` filters what it receives (empty
+ = all). Error if the group does not exist.
 */
         pub async fn join_group(
             &mut self,
@@ -251,21 +208,8 @@ pub mod process_group_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Leave a process group
-
- ## Purpose
- Removes an actor from a group. Decrements join_count; actor fully removed when
- join_count reaches 0.
-
- ## Semantics (Erlang pg2 compatible)
- - Decrements join_count by 1
- - Actor removed when join_count reaches 0
- - Returns error if actor not in group
-
- ## Example
- ```
- LeaveGroupRequest { group_name: "events", actor_id: "handler-1" }
- ```
+        /** Remove an actor from a group: decrements `join_count` and removes the actor at 0. Error if the
+ actor is not in the group.
 */
         pub async fn leave_group(
             &mut self,
@@ -298,17 +242,7 @@ pub mod process_group_service_client {
         }
         /** Get all members of a group (cluster-wide)
 
- ## Purpose
  Returns all actor IDs in the group across all nodes in the cluster.
-
- ## Performance
- O(n) where n = total members across cluster. For large groups, use pagination.
-
- ## Example
- ```
- GetMembersRequest { group_name: "config-updates", tenant_id: "acme" }
- // Returns: ["actor-1", "actor-2", "actor-3"]
- ```
 */
         pub async fn get_members(
             &mut self,
@@ -341,20 +275,8 @@ pub mod process_group_service_client {
         }
         /** Get local members of a group (this node only)
 
- ## Purpose
  Returns only actor IDs hosted on the local node. Faster than GetMembers for
  local-only operations (no network round-trips).
-
- ## Use Cases
- - Local metrics collection
- - Node-local coordination
- - Optimized local broadcast
-
- ## Example
- ```
- GetLocalMembersRequest { group_name: "metrics-reporters", tenant_id: "acme" }
- // Returns only actors on this node
- ```
 */
         pub async fn get_local_members(
             &mut self,
@@ -387,7 +309,6 @@ pub mod process_group_service_client {
         }
         /** List all groups (Erlang pg2 which_groups)
 
- ## Purpose
  Returns all groups matching the filter criteria. Supports pagination for
  large deployments.
 
@@ -395,12 +316,6 @@ pub mod process_group_service_client {
  - tenant_id: Required (prevents cross-tenant access)
  - namespace: Optional (filter by namespace)
  - name_pattern: Optional (glob pattern, e.g., "config-*")
-
- ## Example
- ```
- ListGroupsRequest { tenant_id: "acme", namespace: "prod" }
- // Returns: ["config-updates", "user-events", "cluster-nodes"]
- ```
 */
         pub async fn list_groups(
             &mut self,
@@ -433,7 +348,6 @@ pub mod process_group_service_client {
         }
         /** Publish a message to all group members
 
- ## Purpose
  Broadcasts a message to all actors in the group. Handles routing to both
  local and remote actors automatically.
 
@@ -443,26 +357,12 @@ pub mod process_group_service_client {
  - Empty topic: All members receive message
  - Returns count of recipients and failures
 
- ## Performance
- - Messages batched per remote node for efficiency
- - Local delivery bypasses gRPC layer
-
  ## REST
  `POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST
  literal `:` of the last path segment, so a group name containing `:` is unambiguous here
  (`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the
  percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
  where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
-
- ## Example
- ```
- PublishToGroupRequest {
-   group_name: "config-updates",
-   topic: "database",
-   message: Message { payload: config_bytes, ... }
- }
- // Returns: { recipients_count: 5, failures_count: 0 }
- ```
 */
         pub async fn publish_to_group(
             &mut self,
@@ -508,21 +408,8 @@ pub mod process_group_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with ProcessGroupServiceServer.
     #[async_trait]
     pub trait ProcessGroupService: std::marker::Send + std::marker::Sync + 'static {
-        /** Create a new process group
-
- ## Purpose
- Creates a named group for pub/sub coordination. Groups must be created before
- actors can join them.
-
- ## Semantics
- - Group names must be unique within tenant + namespace
- - Empty groups are allowed (no members)
- - Returns error if group already exists
-
- ## Example
- ```
- CreateGroupRequest { group_name: "config-updates", tenant_id: "acme", namespace: "prod" }
- ```
+        /** Create a named group. The name must be unique within the tenant and namespace; creating an
+ existing group is an error. Groups must exist before actors can join, and may be empty.
 */
         async fn create_group(
             &self,
@@ -533,7 +420,6 @@ pub mod process_group_service_server {
         >;
         /** Delete a process group
 
- ## Purpose
  Removes a group and all its membership data. All members are automatically
  removed from the group.
 
@@ -549,11 +435,6 @@ pub mod process_group_service_server {
  (`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be
  read as the group `channel` and the verb `general`. Routes where the name is not the last
  segment (`.../members`) accept a literal `:`.
-
- ## Example
- ```
- DeleteGroupRequest { group_name: "config-updates", tenant_id: "acme" }
- ```
 */
         async fn delete_group(
             &self,
@@ -562,21 +443,9 @@ pub mod process_group_service_server {
             tonic::Response<super::super::super::common::v1::Empty>,
             tonic::Status,
         >;
-        /** Join a process group
-
- ## Purpose
- Adds an actor to a group. The actor will receive messages published to the group.
-
- ## Semantics (Erlang pg2 compatible)
- - Actor can join same group multiple times (join_count tracked)
- - Must leave equal number of times to fully remove
- - Topics filter which messages actor receives (empty = all)
- - Returns error if group doesn't exist
-
- ## Example
- ```
- JoinGroupRequest { group_name: "events", actor_id: "handler-1", topics: ["user.login"] }
- ```
+        /** Add an actor to a group (pg2-style): joining the same group again increments `join_count`,
+ and the actor must leave as many times to be removed. `topics` filters what it receives (empty
+ = all). Error if the group does not exist.
 */
         async fn join_group(
             &self,
@@ -585,21 +454,8 @@ pub mod process_group_service_server {
             tonic::Response<super::super::super::common::v1::Empty>,
             tonic::Status,
         >;
-        /** Leave a process group
-
- ## Purpose
- Removes an actor from a group. Decrements join_count; actor fully removed when
- join_count reaches 0.
-
- ## Semantics (Erlang pg2 compatible)
- - Decrements join_count by 1
- - Actor removed when join_count reaches 0
- - Returns error if actor not in group
-
- ## Example
- ```
- LeaveGroupRequest { group_name: "events", actor_id: "handler-1" }
- ```
+        /** Remove an actor from a group: decrements `join_count` and removes the actor at 0. Error if the
+ actor is not in the group.
 */
         async fn leave_group(
             &self,
@@ -610,17 +466,7 @@ pub mod process_group_service_server {
         >;
         /** Get all members of a group (cluster-wide)
 
- ## Purpose
  Returns all actor IDs in the group across all nodes in the cluster.
-
- ## Performance
- O(n) where n = total members across cluster. For large groups, use pagination.
-
- ## Example
- ```
- GetMembersRequest { group_name: "config-updates", tenant_id: "acme" }
- // Returns: ["actor-1", "actor-2", "actor-3"]
- ```
 */
         async fn get_members(
             &self,
@@ -631,20 +477,8 @@ pub mod process_group_service_server {
         >;
         /** Get local members of a group (this node only)
 
- ## Purpose
  Returns only actor IDs hosted on the local node. Faster than GetMembers for
  local-only operations (no network round-trips).
-
- ## Use Cases
- - Local metrics collection
- - Node-local coordination
- - Optimized local broadcast
-
- ## Example
- ```
- GetLocalMembersRequest { group_name: "metrics-reporters", tenant_id: "acme" }
- // Returns only actors on this node
- ```
 */
         async fn get_local_members(
             &self,
@@ -655,7 +489,6 @@ pub mod process_group_service_server {
         >;
         /** List all groups (Erlang pg2 which_groups)
 
- ## Purpose
  Returns all groups matching the filter criteria. Supports pagination for
  large deployments.
 
@@ -663,12 +496,6 @@ pub mod process_group_service_server {
  - tenant_id: Required (prevents cross-tenant access)
  - namespace: Optional (filter by namespace)
  - name_pattern: Optional (glob pattern, e.g., "config-*")
-
- ## Example
- ```
- ListGroupsRequest { tenant_id: "acme", namespace: "prod" }
- // Returns: ["config-updates", "user-events", "cluster-nodes"]
- ```
 */
         async fn list_groups(
             &self,
@@ -679,7 +506,6 @@ pub mod process_group_service_server {
         >;
         /** Publish a message to all group members
 
- ## Purpose
  Broadcasts a message to all actors in the group. Handles routing to both
  local and remote actors automatically.
 
@@ -689,26 +515,12 @@ pub mod process_group_service_server {
  - Empty topic: All members receive message
  - Returns count of recipients and failures
 
- ## Performance
- - Messages batched per remote node for efficiency
- - Local delivery bypasses gRPC layer
-
  ## REST
  `POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST
  literal `:` of the last path segment, so a group name containing `:` is unambiguous here
  (`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the
  percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
  where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
-
- ## Example
- ```
- PublishToGroupRequest {
-   group_name: "config-updates",
-   topic: "database",
-   message: Message { payload: config_bytes, ... }
- }
- // Returns: { recipients_count: 5, failures_count: 0 }
- ```
 */
         async fn publish_to_group(
             &self,
@@ -723,18 +535,6 @@ pub mod process_group_service_server {
  ============================================================================
  gRPC service for distributed pub/sub and broadcast messaging.
  Erlang pg/pg2-inspired with PlexSpaces enhancements (multi-tenancy, built-in broadcast).
-
- ## Usage
- ```rust
- // Create a group for config updates
- client.create_group(CreateGroupRequest { group_name: "config-updates", ... }).await?;
-
- // Actors join the group
- client.join_group(JoinGroupRequest { group_name: "config-updates", actor_id: "actor-1", ... }).await?;
-
- // Publish message to all members
- client.publish_to_group(PublishToGroupRequest { group_name: "config-updates", message: msg, ... }).await?;
- ```
 */
     #[derive(Debug)]
     pub struct ProcessGroupServiceServer<T> {

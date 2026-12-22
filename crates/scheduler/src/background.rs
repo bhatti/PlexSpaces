@@ -18,7 +18,6 @@
 
 //! Background scheduler that coordinates through claims in the state store.
 //!
-//! ## Purpose
 //! Processes scheduling requests asynchronously. Any number of schedulers (one per node) can
 //! run over one state store: each request is claimed by exactly one of them.
 //!
@@ -125,9 +124,7 @@ pub struct SchedulerLimits {
 
 impl SchedulerLimits {
     /// The limits of the node config; an absent block or a zero field keeps the default.
-    pub fn from_config(
-        config: Option<&plexspaces_proto::node::v1::SchedulingLimits>,
-    ) -> Self {
+    pub fn from_config(config: Option<&plexspaces_proto::node::v1::SchedulingLimits>) -> Self {
         let pick = |value: Option<u32>, default| value.filter(|v| *v != 0).unwrap_or(default);
         Self {
             max_attempts: pick(config.map(|c| c.max_attempts), DEFAULT_MAX_ATTEMPTS),
@@ -164,16 +161,12 @@ pub struct BackgroundScheduler {
 }
 
 impl BackgroundScheduler {
-    /// Create a new background scheduler
+    /// `node_id` identifies this scheduler in its claims. `claim_lease` must outlast one
+    /// request's processing (claims are never renewed). `poll_interval` is the sweep period when
+    /// nothing is published; `limits` caps attempts and sweep size.
     ///
-    /// ## Arguments
-    /// * `node_id` - identity of this scheduler in the claims it makes
-    /// * `claim_lease` - how long a claim holds; must outlast the processing of one request
-    /// * `poll_interval` - sweep period when no request is published
-    /// * `limits` - attempt cap and sweep size
-    ///
-    /// NOTE: The background scheduler operates as a system process: it discovers the work of
-    /// every tenant and claims and writes each request in the request's own tenant scope.
+    /// Runs as a system process: it discovers the work of every tenant, then claims and writes
+    /// each request in that request's own tenant scope.
     pub fn new(
         node_id: String,
         state_store: Arc<dyn SchedulingStateStore>,
@@ -204,7 +197,9 @@ impl BackgroundScheduler {
     /// channel cannot be subscribed.
     pub async fn start(self: &Arc<Self>) -> BackgroundSchedulerResult<()> {
         if self.running.send_replace(true) {
-            return Err(BackgroundSchedulerError::AlreadyStarted(self.node_id.clone()));
+            return Err(BackgroundSchedulerError::AlreadyStarted(
+                self.node_id.clone(),
+            ));
         }
         let result = self.run_worker_loop().await;
         self.running.send_replace(false);
@@ -234,7 +229,10 @@ impl BackgroundScheduler {
             .subscribe(None)
             .await
             .map_err(|e| BackgroundSchedulerError::ChannelError(e.to_string()))?;
-        info!("Background scheduler {} subscribed to channel", self.node_id);
+        info!(
+            "Background scheduler {} subscribed to channel",
+            self.node_id
+        );
 
         let mut ticker = interval(self.poll_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -282,7 +280,10 @@ impl BackgroundScheduler {
         // is then claimed and written in its own tenant scope.
         let discovery_ctx = RequestContext::system_admin();
         let limit = self.limits.sweep_limit;
-        let pending = self.state_store.query_pending_requests(&discovery_ctx, limit).await?;
+        let pending = self
+            .state_store
+            .query_pending_requests(&discovery_ctx, limit)
+            .await?;
         let full = pending.len() >= limit as usize;
         let mut progressed = false;
 
@@ -298,7 +299,12 @@ impl BackgroundScheduler {
             );
             match self
                 .state_store
-                .claim_request(&request_ctx, &request.request_id, &self.node_id, self.claim_lease)
+                .claim_request(
+                    &request_ctx,
+                    &request.request_id,
+                    &self.node_id,
+                    self.claim_lease,
+                )
                 .await
             {
                 Ok(true) => {
@@ -310,7 +316,10 @@ impl BackgroundScheduler {
                 }
                 Ok(false) => {
                     progressed = true;
-                    debug!("Request {} was claimed by another scheduler", request.request_id)
+                    debug!(
+                        "Request {} was claimed by another scheduler",
+                        request.request_id
+                    )
                 }
                 Err(e) => error!("Failed to claim request {}: {}", request.request_id, e),
             }
@@ -332,8 +341,10 @@ impl BackgroundScheduler {
         abandoned.claimed_by = String::new();
         abandoned.claim_expires_at = None;
         abandoned.status = SchedulingStatus::SchedulingStatusFailed as i32;
-        abandoned.error_message =
-            format!("scheduling abandoned after {} attempts", self.limits.max_attempts);
+        abandoned.error_message = format!(
+            "scheduling abandoned after {} attempts",
+            self.limits.max_attempts
+        );
         abandoned.completed_at = Some(Timestamp::from(SystemTime::now()));
         warn!(request_id = %abandoned.request_id, "Scheduling request abandoned");
         metrics::counter!("plexspaces_scheduler_requests_abandoned_total").increment(1);
@@ -378,7 +389,10 @@ impl BackgroundScheduler {
                 updated_request.completed_at = Some(Timestamp::from(SystemTime::now()));
 
                 if self.record_outcome(request_ctx, &updated_request).await? {
-                    info!("Scheduled request {} on node {}", request.request_id, node_id);
+                    info!(
+                        "Scheduled request {} on node {}",
+                        request.request_id, node_id
+                    );
                 }
             }
             Err(e) => {
@@ -403,8 +417,10 @@ impl BackgroundScheduler {
         request_ctx: &RequestContext,
         outcome: &SchedulingRequest,
     ) -> BackgroundSchedulerResult<bool> {
-        let finished =
-            self.state_store.finish_request(request_ctx, outcome, &self.node_id).await?;
+        let finished = self
+            .state_store
+            .finish_request(request_ctx, outcome, &self.node_id)
+            .await?;
         if !finished {
             warn!(
                 request_id = %outcome.request_id,
@@ -500,9 +516,15 @@ mod tests {
             }
             let result = self.inner.finish_request(ctx, request, claimant).await;
             if let Ok(finished) = &result {
-                self.finishes.lock().unwrap().push((claimant.to_string(), *finished));
+                self.finishes
+                    .lock()
+                    .unwrap()
+                    .push((claimant.to_string(), *finished));
                 if *finished {
-                    self.updates.lock().unwrap().push(request.request_id.clone());
+                    self.updates
+                        .lock()
+                        .unwrap()
+                        .push(request.request_id.clone());
                 }
             }
             self.updated.notify_one();
@@ -526,7 +548,9 @@ mod tests {
             claimant: &str,
             lease: Duration,
         ) -> Result<bool, SchedulingStoreError> {
-            self.inner.claim_request(ctx, request_id, claimant, lease).await
+            self.inner
+                .claim_request(ctx, request_id, claimant, lease)
+                .await
         }
     }
 
@@ -541,7 +565,9 @@ mod tests {
         /// One store, one node registry and one channel, shared by every scheduler of a test.
         async fn new() -> Self {
             let clock = Arc::new(ManualClock::new());
-            let inner = SqliteSchedulingStateStore::new(":memory:", clock.clone()).await.unwrap();
+            let inner = SqliteSchedulingStateStore::new(":memory:", clock.clone())
+                .await
+                .unwrap();
             let store = Arc::new(ProbeStore {
                 inner,
                 updates: Mutex::new(Vec::new()),
@@ -575,14 +601,23 @@ mod tests {
             };
             let scope = plexspaces_channel::ChannelScope::new("test-tenant", "test-ns");
             let channel = Arc::new(InMemoryChannel::new(&scope, config).await.unwrap());
-            Self { store, clock, registry, channel }
+            Self {
+                store,
+                clock,
+                registry,
+                channel,
+            }
         }
 
         fn scheduler(&self, node_id: &str) -> Arc<BackgroundScheduler> {
             self.scheduler_with(node_id, SchedulerLimits::from_config(None))
         }
 
-        fn scheduler_with(&self, node_id: &str, limits: SchedulerLimits) -> Arc<BackgroundScheduler> {
+        fn scheduler_with(
+            &self,
+            node_id: &str,
+            limits: SchedulerLimits,
+        ) -> Arc<BackgroundScheduler> {
             Arc::new(BackgroundScheduler::new(
                 node_id.to_string(),
                 self.store.clone(),
@@ -612,7 +647,10 @@ mod tests {
                 ..Default::default()
             };
             // system-scope: node rows are cluster infrastructure, not a tenant's.
-            self.registry.register(&RequestContext::system_admin(), registration).await.unwrap();
+            self.registry
+                .register(&RequestContext::system_admin(), registration)
+                .await
+                .unwrap();
         }
 
         async fn store_pending(&self, tenant: &str, namespace: &str, id: &str, created: i64) {
@@ -623,7 +661,10 @@ mod tests {
                 tenant_id: tenant.to_string(),
                 namespace: namespace.to_string(),
                 status: SchedulingStatus::SchedulingStatusPending as i32,
-                created_at: Some(Timestamp { seconds: created, nanos: 0 }),
+                created_at: Some(Timestamp {
+                    seconds: created,
+                    nanos: 0,
+                }),
                 ..Default::default()
             };
             self.store.store_request(&ctx, request).await.unwrap();
@@ -631,7 +672,11 @@ mod tests {
 
         async fn request(&self, tenant: &str, namespace: &str, id: &str) -> SchedulingRequest {
             let ctx = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
-            self.store.get_request(&ctx, id).await.unwrap().expect("the request is stored")
+            self.store
+                .get_request(&ctx, id)
+                .await
+                .unwrap()
+                .expect("the request is stored")
         }
     }
 
@@ -662,7 +707,10 @@ mod tests {
 
         let stored = fixture.request("acme", "prod", "r1").await;
         assert_eq!(status(&stored), SchedulingStatus::SchedulingStatusFailed);
-        assert!(!stored.error_message.is_empty(), "the failure names its reason");
+        assert!(
+            !stored.error_message.is_empty(),
+            "the failure names its reason"
+        );
         assert!(stored.selected_node_id.is_empty());
         assert!(stored.claimed_by.is_empty() && stored.claim_expires_at.is_none());
     }
@@ -678,11 +726,16 @@ mod tests {
         };
         let request = SchedulingRequest {
             request_id: "r1".to_string(),
-            requirements: Some(ActorResourceRequirements { placement: Some(placement) }),
+            requirements: Some(ActorResourceRequirements {
+                placement: Some(placement),
+            }),
             tenant_id: "acme".to_string(),
             namespace: "prod".to_string(),
             status: SchedulingStatus::SchedulingStatusPending as i32,
-            created_at: Some(Timestamp { seconds: 1, nanos: 0 }),
+            created_at: Some(Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
             ..Default::default()
         };
         fixture.store.store_request(&ctx, request).await.unwrap();
@@ -704,17 +757,35 @@ mod tests {
         let ctx = RequestContext::new_without_auth("acme".to_string(), "prod".to_string());
         // Two schedulers claimed it and died: the cap of 2 attempts is used up.
         for _ in 0..2 {
-            assert!(fixture.store.claim_request(&ctx, "r1", "dead-node", LEASE).await.unwrap());
+            assert!(fixture
+                .store
+                .claim_request(&ctx, "r1", "dead-node", LEASE)
+                .await
+                .unwrap());
             fixture.clock.advance(LEASE + Duration::from_secs(1));
         }
 
-        let limits = SchedulerLimits { max_attempts: 2, sweep_limit: 100 };
-        fixture.scheduler_with("node-a", limits).process_pending().await.unwrap();
+        let limits = SchedulerLimits {
+            max_attempts: 2,
+            sweep_limit: 100,
+        };
+        fixture
+            .scheduler_with("node-a", limits)
+            .process_pending()
+            .await
+            .unwrap();
 
         let stored = fixture.request("acme", "prod", "r1").await;
         assert_eq!(status(&stored), SchedulingStatus::SchedulingStatusFailed);
-        assert!(stored.selected_node_id.is_empty(), "the request was never scheduled");
-        assert!(stored.error_message.contains('2'), "{}", stored.error_message);
+        assert!(
+            stored.selected_node_id.is_empty(),
+            "the request was never scheduled"
+        );
+        assert!(
+            stored.error_message.contains('2'),
+            "{}",
+            stored.error_message
+        );
     }
 
     #[tokio::test]
@@ -723,11 +794,22 @@ mod tests {
         fixture.register_node("node-1").await;
         fixture.store_pending("acme", "prod", "r1", 1).await;
         let ctx = RequestContext::new_without_auth("acme".to_string(), "prod".to_string());
-        assert!(fixture.store.claim_request(&ctx, "r1", "dead-node", LEASE).await.unwrap());
+        assert!(fixture
+            .store
+            .claim_request(&ctx, "r1", "dead-node", LEASE)
+            .await
+            .unwrap());
         fixture.clock.advance(LEASE + Duration::from_secs(1));
 
-        let limits = SchedulerLimits { max_attempts: 2, sweep_limit: 100 };
-        fixture.scheduler_with("node-a", limits).process_pending().await.unwrap();
+        let limits = SchedulerLimits {
+            max_attempts: 2,
+            sweep_limit: 100,
+        };
+        fixture
+            .scheduler_with("node-a", limits)
+            .process_pending()
+            .await
+            .unwrap();
 
         let stored = fixture.request("acme", "prod", "r1").await;
         assert_eq!(status(&stored), SchedulingStatus::SchedulingStatusScheduled);
@@ -738,26 +820,60 @@ mod tests {
         let fixture = Fixture::new().await;
         fixture.register_node("node-1").await;
         for n in 0..5 {
-            fixture.store_pending("acme", "prod", &format!("r{n}"), n).await;
+            fixture
+                .store_pending("acme", "prod", &format!("r{n}"), n)
+                .await;
         }
 
-        let limits = SchedulerLimits { max_attempts: 5, sweep_limit: 2 };
-        fixture.scheduler_with("node-a", limits).process_pending().await.unwrap();
+        let limits = SchedulerLimits {
+            max_attempts: 5,
+            sweep_limit: 2,
+        };
+        fixture
+            .scheduler_with("node-a", limits)
+            .process_pending()
+            .await
+            .unwrap();
 
         for n in 0..5 {
             let stored = fixture.request("acme", "prod", &format!("r{n}")).await;
-            assert_eq!(status(&stored), SchedulingStatus::SchedulingStatusScheduled, "r{n}");
+            assert_eq!(
+                status(&stored),
+                SchedulingStatus::SchedulingStatusScheduled,
+                "r{n}"
+            );
         }
     }
 
     #[test]
     fn limits_take_the_config_and_fall_back_to_the_defaults() {
         use plexspaces_proto::node::v1::SchedulingLimits;
-        assert_eq!(SchedulerLimits::from_config(None), SchedulerLimits { max_attempts: 5, sweep_limit: 100 });
-        let zero = SchedulingLimits { max_attempts: 0, sweep_limit: 0 };
-        assert_eq!(SchedulerLimits::from_config(Some(&zero)), SchedulerLimits::from_config(None));
-        let set = SchedulingLimits { max_attempts: 3, sweep_limit: 7 };
-        assert_eq!(SchedulerLimits::from_config(Some(&set)), SchedulerLimits { max_attempts: 3, sweep_limit: 7 });
+        assert_eq!(
+            SchedulerLimits::from_config(None),
+            SchedulerLimits {
+                max_attempts: 5,
+                sweep_limit: 100
+            }
+        );
+        let zero = SchedulingLimits {
+            max_attempts: 0,
+            sweep_limit: 0,
+        };
+        assert_eq!(
+            SchedulerLimits::from_config(Some(&zero)),
+            SchedulerLimits::from_config(None)
+        );
+        let set = SchedulingLimits {
+            max_attempts: 3,
+            sweep_limit: 7,
+        };
+        assert_eq!(
+            SchedulerLimits::from_config(Some(&set)),
+            SchedulerLimits {
+                max_attempts: 3,
+                sweep_limit: 7
+            }
+        );
     }
 
     #[tokio::test]
@@ -765,13 +881,19 @@ mod tests {
         let fixture = Fixture::new().await;
         fixture.register_node("node-1").await;
         let mut ids = Vec::new();
-        for (n, (tenant, namespace)) in
-            [("acme", "prod"), ("globex", "dev"), ("acme", "prod"), ("globex", "dev")]
-                .into_iter()
-                .enumerate()
+        for (n, (tenant, namespace)) in [
+            ("acme", "prod"),
+            ("globex", "dev"),
+            ("acme", "prod"),
+            ("globex", "dev"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let id = format!("r{n}");
-            fixture.store_pending(tenant, namespace, &id, n as i64).await;
+            fixture
+                .store_pending(tenant, namespace, &id, n as i64)
+                .await;
             ids.push(id);
         }
 
@@ -780,7 +902,11 @@ mod tests {
         first.unwrap();
         second.unwrap();
 
-        assert_eq!(fixture.store.updated_ids(), ids, "each request is written once");
+        assert_eq!(
+            fixture.store.updated_ids(),
+            ids,
+            "each request is written once"
+        );
         for (n, tenant) in ["acme", "globex", "acme", "globex"].into_iter().enumerate() {
             let namespace = if tenant == "acme" { "prod" } else { "dev" };
             let stored = fixture.request(tenant, namespace, &format!("r{n}")).await;
@@ -795,7 +921,11 @@ mod tests {
         fixture.store_pending("acme", "prod", "r1", 1).await;
         let ctx = RequestContext::new_without_auth("acme".to_string(), "prod".to_string());
         // A scheduler that died right after it claimed.
-        assert!(fixture.store.claim_request(&ctx, "r1", "dead-node", LEASE).await.unwrap());
+        assert!(fixture
+            .store
+            .claim_request(&ctx, "r1", "dead-node", LEASE)
+            .await
+            .unwrap());
         let survivor = fixture.scheduler("node-b");
 
         survivor.process_pending().await.unwrap();
@@ -820,13 +950,19 @@ mod tests {
         let stalled = fixture.scheduler("node-a");
         let first = tokio::spawn(async move { stalled.process_pending().await });
         // node-a holds the claim and is about to write its outcome.
-        timeout(GUARD, fixture.store.entered.notified()).await.expect("the write begins");
+        timeout(GUARD, fixture.store.entered.notified())
+            .await
+            .expect("the write begins");
 
         fixture.clock.advance(LEASE + Duration::from_millis(1));
         fixture.store.hold_updates.store(false, Ordering::Release);
         fixture.scheduler("node-b").process_pending().await.unwrap();
         fixture.store.release.notify_one();
-        timeout(GUARD, first).await.expect("node-a ends").unwrap().unwrap();
+        timeout(GUARD, first)
+            .await
+            .expect("node-a ends")
+            .unwrap()
+            .unwrap();
 
         let finishes = fixture.store.finishes.lock().unwrap().clone();
         assert_eq!(
@@ -836,7 +972,11 @@ mod tests {
         );
         let stored = fixture.request("acme", "prod", "r1").await;
         assert_eq!(status(&stored), SchedulingStatus::SchedulingStatusScheduled);
-        assert_eq!(fixture.store.updated_ids(), ["r1"], "written once, by node-b");
+        assert_eq!(
+            fixture.store.updated_ids(),
+            ["r1"],
+            "written once, by node-b"
+        );
     }
 
     #[tokio::test]
@@ -853,16 +993,29 @@ mod tests {
         });
 
         // The first request is claimed and its outcome is about to be written.
-        timeout(GUARD, fixture.store.entered.notified()).await.expect("the update begins");
+        timeout(GUARD, fixture.store.entered.notified())
+            .await
+            .expect("the update begins");
         scheduler.stop();
         fixture.store.release.notify_one();
-        let stopped = timeout(GUARD, worker).await.expect("the worker stops").unwrap();
+        let stopped = timeout(GUARD, worker)
+            .await
+            .expect("the worker stops")
+            .unwrap();
 
         assert!(stopped.is_ok(), "{stopped:?}");
         let first = fixture.request("acme", "prod", "first").await;
-        assert_eq!(status(&first), SchedulingStatus::SchedulingStatusScheduled, "finished");
+        assert_eq!(
+            status(&first),
+            SchedulingStatus::SchedulingStatusScheduled,
+            "finished"
+        );
         let second = fixture.request("acme", "prod", "second").await;
-        assert_eq!(status(&second), SchedulingStatus::SchedulingStatusPending, "not started");
+        assert_eq!(
+            status(&second),
+            SchedulingStatus::SchedulingStatusPending,
+            "not started"
+        );
 
         fixture.store.hold_updates.store(false, Ordering::Release);
         fixture.scheduler("node-a").process_pending().await.unwrap();
@@ -883,7 +1036,9 @@ mod tests {
             let scheduler = scheduler.clone();
             async move { scheduler.start().await }
         });
-        timeout(GUARD, fixture.store.entered.notified()).await.expect("the worker runs");
+        timeout(GUARD, fixture.store.entered.notified())
+            .await
+            .expect("the worker runs");
 
         let second = scheduler.start().await;
 
@@ -894,7 +1049,11 @@ mod tests {
         assert!(already_started, "{second:?}");
         scheduler.stop();
         fixture.store.release.notify_one();
-        timeout(GUARD, worker).await.expect("the worker stops").unwrap().unwrap();
+        timeout(GUARD, worker)
+            .await
+            .expect("the worker stops")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -907,7 +1066,9 @@ mod tests {
             async move { scheduler.start().await }
         });
         // The first sweep found nothing; the poll tick is an hour away.
-        timeout(GUARD, fixture.store.queried.notified()).await.expect("the first sweep runs");
+        timeout(GUARD, fixture.store.queried.notified())
+            .await
+            .expect("the first sweep runs");
         fixture.store_pending("acme", "prod", "r1", 1).await;
 
         let wake = Message {
@@ -916,13 +1077,21 @@ mod tests {
             message_type: "scheduling_request".to_string(),
             ..Default::default()
         };
-        plexspaces_channel::Channel::publish(&*fixture.channel, wake).await.unwrap();
-        timeout(GUARD, fixture.store.updated.notified()).await.expect("the request is processed");
+        plexspaces_channel::Channel::publish(&*fixture.channel, wake)
+            .await
+            .unwrap();
+        timeout(GUARD, fixture.store.updated.notified())
+            .await
+            .expect("the request is processed");
 
         let stored = fixture.request("acme", "prod", "r1").await;
         assert_eq!(status(&stored), SchedulingStatus::SchedulingStatusScheduled);
         scheduler.stop();
-        timeout(GUARD, worker).await.expect("the worker stops").unwrap().unwrap();
+        timeout(GUARD, worker)
+            .await
+            .expect("the worker stops")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -936,20 +1105,30 @@ mod tests {
             let scheduler = scheduler.clone();
             async move { scheduler.start().await }
         });
-        timeout(GUARD, fixture.store.entered.notified()).await.expect("the write begins");
+        timeout(GUARD, fixture.store.entered.notified())
+            .await
+            .expect("the write begins");
 
         scheduler.stop();
         fixture.store.release.notify_one();
-        timeout(GUARD, scheduler.wait_stopped()).await.expect("the worker ends");
+        timeout(GUARD, scheduler.wait_stopped())
+            .await
+            .expect("the worker ends");
 
-        assert_eq!(fixture.store.updated_ids(), ["r1"], "the write finished before the wait");
+        assert_eq!(
+            fixture.store.updated_ids(),
+            ["r1"],
+            "the write finished before the wait"
+        );
     }
 
     #[tokio::test]
     async fn wait_stopped_returns_at_once_for_a_scheduler_that_never_started() {
         let fixture = Fixture::new().await;
 
-        timeout(GUARD, fixture.scheduler("node-a").wait_stopped()).await.expect("no worker");
+        timeout(GUARD, fixture.scheduler("node-a").wait_stopped())
+            .await
+            .expect("no worker");
     }
 
     #[tokio::test]
@@ -958,7 +1137,9 @@ mod tests {
         let scheduler = fixture.scheduler("node-a");
 
         scheduler.stop();
-        let stopped = timeout(GUARD, scheduler.start()).await.expect("the scheduler stops");
+        let stopped = timeout(GUARD, scheduler.start())
+            .await
+            .expect("the scheduler stops");
 
         assert!(stopped.is_ok(), "{stopped:?}");
         assert!(fixture.store.updated_ids().is_empty());

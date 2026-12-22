@@ -115,7 +115,10 @@ mod tests {
     #[test]
     fn blob_access_requires_a_tenant() {
         let without = RequestContext::new_without_auth(String::new(), "ns".to_string());
-        assert!(matches!(require_tenant(&without), Err(BlobError::Unauthenticated(_))));
+        assert!(matches!(
+            require_tenant(&without),
+            Err(BlobError::Unauthenticated(_))
+        ));
         let with = RequestContext::new_without_auth("acme".to_string(), String::new());
         assert!(require_tenant(&with).is_ok());
     }
@@ -128,7 +131,12 @@ mod tests {
 
     #[test]
     fn proto_duration_rejects_out_of_range_and_negative_values() {
-        for d in [proto(i64::MAX, 0), proto(i64::MIN, 0), proto(-1, 0), proto(1, -1)] {
+        for d in [
+            proto(i64::MAX, 0),
+            proto(i64::MIN, 0),
+            proto(-1, 0),
+            proto(1, -1),
+        ] {
             assert!(
                 matches!(duration_from_proto(&d), Err(BlobError::InvalidInput(_))),
                 "{d:?}"

@@ -6,8 +6,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -147,7 +147,8 @@ mod sqlite_tests {
         }
 
         // Append batch
-        let (first_seq, last_seq, count) = storage.append_batch(&test_ctx(), &entries).await.unwrap();
+        let (first_seq, last_seq, count) =
+            storage.append_batch(&test_ctx(), &entries).await.unwrap();
         assert_eq!(first_seq, 1);
         assert_eq!(last_seq, 3);
         assert_eq!(count, 3);

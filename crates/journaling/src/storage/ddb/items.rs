@@ -65,8 +65,15 @@ const BATCH_ATTEMPTS: u32 = 8;
 const BATCH_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Wrap an SDK error as `JournalError::Storage` naming the failed operation.
-pub(super) fn sdk_err<E: std::error::Error>(operation: &'static str) -> impl FnOnce(E) -> JournalError {
-    move |e| JournalError::Storage(format!("DynamoDB {operation} failed: {}", DisplayErrorContext(e)))
+pub(super) fn sdk_err<E: std::error::Error>(
+    operation: &'static str,
+) -> impl FnOnce(E) -> JournalError {
+    move |e| {
+        JournalError::Storage(format!(
+            "DynamoDB {operation} failed: {}",
+            DisplayErrorContext(e)
+        ))
+    }
 }
 
 /// Whether a conditional write was rejected because its condition did not hold.
@@ -122,7 +129,11 @@ pub(super) struct ActorKey<'a> {
 
 impl<'a> ActorKey<'a> {
     pub(super) fn new(scope: Scope<'a>, actor_id: &'a str) -> Self {
-        Self { scope, actor_id, pk: format!("{}/{actor_id}", scope_key(scope)) }
+        Self {
+            scope,
+            actor_id,
+            pk: format!("{}/{actor_id}", scope_key(scope)),
+        }
     }
 }
 
@@ -132,11 +143,20 @@ pub(super) fn key_item(key: &ActorKey<'_>, sort_key: String) -> Item {
     Item::from([
         ("pk".to_string(), AttributeValue::S(key.pk.clone())),
         ("sk".to_string(), AttributeValue::S(sort_key)),
-        ("tenant_id".to_string(), AttributeValue::S(key.scope.tenant.to_string())),
-        ("namespace".to_string(), AttributeValue::S(key.scope.namespace.to_string())),
+        (
+            "tenant_id".to_string(),
+            AttributeValue::S(key.scope.tenant.to_string()),
+        ),
+        (
+            "namespace".to_string(),
+            AttributeValue::S(key.scope.namespace.to_string()),
+        ),
         (
             "scope_shard".to_string(),
-            AttributeValue::S(scope_shard(key.scope, stable_bucket(key.actor_id, SCOPE_SHARDS))),
+            AttributeValue::S(scope_shard(
+                key.scope,
+                stable_bucket(key.actor_id, SCOPE_SHARDS),
+            )),
         ),
     ])
 }
@@ -152,7 +172,11 @@ pub(super) fn put_string(item: &mut Item, name: &str, value: impl Into<String>) 
 }
 
 /// Add the protobuf-encoded `message` as a binary attribute.
-pub(super) fn put_message(item: &mut Item, name: &str, message: &impl Message) -> JournalResult<()> {
+pub(super) fn put_message(
+    item: &mut Item,
+    name: &str,
+    message: &impl Message,
+) -> JournalResult<()> {
     let mut bytes = Vec::with_capacity(message.encoded_len());
     message
         .encode(&mut bytes)
@@ -163,10 +187,9 @@ pub(super) fn put_message(item: &mut Item, name: &str, message: &impl Message) -
 
 /// Decode the protobuf message in a binary attribute; a missing or undecodable attribute is an error.
 pub(super) fn decode_message<M: Message + Default>(item: &Item, name: &str) -> JournalResult<M> {
-    let blob = item
-        .get(name)
-        .and_then(|v| v.as_b().ok())
-        .ok_or_else(|| JournalError::Serialization(format!("stored item has no binary attribute {name}")))?;
+    let blob = item.get(name).and_then(|v| v.as_b().ok()).ok_or_else(|| {
+        JournalError::Serialization(format!("stored item has no binary attribute {name}"))
+    })?;
     M::decode(blob.as_ref())
         .map_err(|e| JournalError::Serialization(format!("Failed to decode stored {name}: {e}")))
 }
@@ -253,7 +276,12 @@ pub(super) async fn collect_limited(
 
 impl DynamoDBJournalStorage {
     /// Query every row of the actor whose sort key starts with `prefix`.
-    pub(super) fn rows_with_prefix(&self, table: &str, key: &ActorKey<'_>, prefix: &str) -> QueryFluentBuilder {
+    pub(super) fn rows_with_prefix(
+        &self,
+        table: &str,
+        key: &ActorKey<'_>,
+        prefix: &str,
+    ) -> QueryFluentBuilder {
         self.client
             .query()
             .table_name(table)
@@ -326,7 +354,11 @@ impl DynamoDBJournalStorage {
     }
 
     /// Delete the given `(partition key, sort key)` rows.
-    pub(super) async fn delete_rows(&self, table: &str, rows: &[(String, String)]) -> JournalResult<()> {
+    pub(super) async fn delete_rows(
+        &self,
+        table: &str,
+        rows: &[(String, String)],
+    ) -> JournalResult<()> {
         let requests = rows
             .iter()
             .map(|(pk, sk)| delete_request(pk, sk))

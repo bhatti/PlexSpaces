@@ -24,12 +24,9 @@ use super::*;
 async fn test_register_and_lookup() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
-    let registration =
-        create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
+    let registration = create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, registration.clone()).await.unwrap();
 
     let found = registry
@@ -47,10 +44,8 @@ async fn test_register_and_lookup() {
 async fn test_register_upsert() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
     let mut registration =
         create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, registration.clone()).await.unwrap();
@@ -72,12 +67,9 @@ async fn test_register_upsert() {
 async fn test_unregister() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
-    let registration =
-        create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
+    let registration = create_test_registration("test-actor@node1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, registration).await.unwrap();
 
     registry
@@ -144,10 +136,8 @@ async fn discover_pages_of_a_tenant_are_not_shortened_by_other_tenants() {
 async fn test_discover_by_type() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let reg1 = create_test_registration("actor1@node1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, reg1).await.unwrap();
@@ -177,10 +167,8 @@ async fn test_discover_by_type() {
 async fn test_tenant_isolation() {
     let registry = new_registry().await;
 
-    let ctx1 =
-        RequestContext::new_without_auth("tenant-1".to_string(), "namespace-1".to_string());
-    let ctx2 =
-        RequestContext::new_without_auth("tenant-2".to_string(), "namespace-1".to_string());
+    let ctx1 = RequestContext::new_without_auth("tenant-1".to_string(), "namespace-1".to_string());
+    let ctx2 = RequestContext::new_without_auth("tenant-2".to_string(), "namespace-1".to_string());
 
     let reg1 = create_test_registration("actor-1", ObjectType::ObjectTypeActor);
     registry.register(&ctx1, reg1).await.unwrap();
@@ -197,10 +185,8 @@ async fn test_tenant_isolation() {
 async fn test_count() {
     let registry = new_registry().await;
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     let reg1 = create_test_registration("actor1@node1", ObjectType::ObjectTypeActor);
     registry.register(&ctx, reg1).await.unwrap();
@@ -222,14 +208,10 @@ async fn test_count() {
 async fn test_list_tenant_ids_by_object_type_for_admin_reads_distinct_application_tenants() {
     let registry = new_registry().await;
 
-    let tenant_a_ns1 =
-        RequestContext::new_without_auth("tenant-a".to_string(), "ns-1".to_string());
-    let tenant_a_ns2 =
-        RequestContext::new_without_auth("tenant-a".to_string(), "ns-2".to_string());
-    let tenant_b_ns1 =
-        RequestContext::new_without_auth("tenant-b".to_string(), "ns-1".to_string());
-    let admin_ctx =
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    let tenant_a_ns1 = RequestContext::new_without_auth("tenant-a".to_string(), "ns-1".to_string());
+    let tenant_a_ns2 = RequestContext::new_without_auth("tenant-a".to_string(), "ns-2".to_string());
+    let tenant_b_ns1 = RequestContext::new_without_auth("tenant-b".to_string(), "ns-1".to_string());
+    let admin_ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
 
     registry
         .register(
@@ -279,14 +261,11 @@ async fn test_list_tenant_ids_by_object_type_for_admin_reads_distinct_applicatio
 }
 
 #[tokio::test]
-async fn test_list_tenant_ids_by_object_type_for_authenticated_non_admin_returns_request_tenant(
-) {
+async fn test_list_tenant_ids_by_object_type_for_authenticated_non_admin_returns_request_tenant() {
     let registry = new_registry().await;
 
-    let tenant_a_ctx =
-        RequestContext::new("tenant-a".to_string(), String::new(), true).unwrap();
-    let tenant_b_ctx =
-        RequestContext::new_without_auth("tenant-b".to_string(), "ns-1".to_string());
+    let tenant_a_ctx = RequestContext::new("tenant-a".to_string(), String::new(), true).unwrap();
+    let tenant_b_ctx = RequestContext::new_without_auth("tenant-b".to_string(), "ns-1".to_string());
 
     registry
         .register(
@@ -322,7 +301,10 @@ async fn register_accepts_maximum_length_keys_and_rejects_longer_ones() {
     let ctx = RequestContext::new_without_auth(longest.clone(), longest.clone());
 
     registry
-        .register(&ctx, create_test_registration(&longest, ObjectType::ObjectTypeActor))
+        .register(
+            &ctx,
+            create_test_registration(&longest, ObjectType::ObjectTypeActor),
+        )
         .await
         .unwrap();
 
@@ -332,8 +314,14 @@ async fn register_accepts_maximum_length_keys_and_rejects_longer_ones() {
     let long_namespace = RequestContext::new_without_auth("t".to_string(), too_long.clone());
     for (ctx, registration) in [
         (&ctx, long_id),
-        (&long_tenant, create_test_registration("a", ObjectType::ObjectTypeActor)),
-        (&long_namespace, create_test_registration("a", ObjectType::ObjectTypeActor)),
+        (
+            &long_tenant,
+            create_test_registration("a", ObjectType::ObjectTypeActor),
+        ),
+        (
+            &long_namespace,
+            create_test_registration("a", ObjectType::ObjectTypeActor),
+        ),
     ] {
         assert!(matches!(
             registry.register(ctx, registration).await,
@@ -351,13 +339,19 @@ async fn register_rejects_nul_in_tenant_namespace_and_object_id() {
     for (ctx, id) in [(&plain, "a\0b"), (&nul_tenant, "a"), (&nul_namespace, "a")] {
         assert!(matches!(
             registry
-                .register(ctx, create_test_registration(id, ObjectType::ObjectTypeActor))
+                .register(
+                    ctx,
+                    create_test_registration(id, ObjectType::ObjectTypeActor)
+                )
                 .await,
             Err(ObjectRegistryError::InvalidInput(_))
         ));
     }
     registry
-        .register(&plain, create_test_registration("a", ObjectType::ObjectTypeActor))
+        .register(
+            &plain,
+            create_test_registration("a", ObjectType::ObjectTypeActor),
+        )
         .await
         .unwrap();
 }

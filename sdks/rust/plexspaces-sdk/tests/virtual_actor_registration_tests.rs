@@ -183,7 +183,10 @@ async fn test_virtual_actor_type_registration_on_spawn() {
         "test-tenant".to_string(),
         "test-namespace".to_string(),
         node.id().as_str().to_string(),
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     );
     let get_msg = call_message(json!({}));

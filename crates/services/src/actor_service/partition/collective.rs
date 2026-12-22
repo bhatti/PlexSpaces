@@ -211,7 +211,11 @@ impl ActorServiceImpl {
             ))
             .into());
         }
-        let last_completed = group.barrier_rounds.get(&req.barrier_id).copied().unwrap_or(0);
+        let last_completed = group
+            .barrier_rounds
+            .get(&req.barrier_id)
+            .copied()
+            .unwrap_or(0);
         let round = resolve_barrier_round(last_completed, req.round)
             .map_err(Status::failed_precondition)?;
         Ok((round, group.shard_actor_ids.clone()))
@@ -291,7 +295,10 @@ impl ActorServiceImpl {
             if group.barrier_rounds.contains_key(&req.barrier_id)
                 || group.barrier_rounds.len() < MAX_BARRIERS_PER_GROUP
             {
-                let recorded = group.barrier_rounds.entry(req.barrier_id.clone()).or_insert(0);
+                let recorded = group
+                    .barrier_rounds
+                    .entry(req.barrier_id.clone())
+                    .or_insert(0);
                 *recorded = (*recorded).max(round);
             }
         }

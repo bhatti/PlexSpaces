@@ -145,13 +145,15 @@ impl ActorMetricSources {
             .live_actors
             .iter()
             .any(|(tenant, _, id)| tenant == tenant_id && id == actor_id);
-        Some(plexspaces_actor::actor_metrics_from_exposition_for_namespace(
-            exposition,
-            Some(tenant_id),
-            namespace,
-            system_scope.then_some(node_id),
-            is_live,
-        ))
+        Some(
+            plexspaces_actor::actor_metrics_from_exposition_for_namespace(
+                exposition,
+                Some(tenant_id),
+                namespace,
+                system_scope.then_some(node_id),
+                is_live,
+            ),
+        )
     }
 }
 
@@ -175,7 +177,7 @@ impl DashboardServiceImpl {
             .await
             .ok_or_else(|| Status::internal("ActorRegistry not found in ServiceLocator"))?;
 
-        // Phase 1: filter cheaply, collect candidates without expensive per-actor lookups.
+        // Step 1: filter cheaply, collect candidates without expensive per-actor lookups.
         let candidates = self
             .actor_candidates(
                 &req,
@@ -186,7 +188,7 @@ impl DashboardServiceImpl {
             )
             .await;
 
-        // Phase 2: paginate on the cheap candidate list, then enrich only the page subset.
+        // Step 2: paginate on the cheap candidate list, then enrich only the page subset.
         let total_size = candidates.len();
         let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let start = offset.min(total_size);
@@ -270,17 +272,11 @@ impl DashboardServiceImpl {
         // The row's own tenant and namespace are required because the system scope has no
         // tenant of its own to derive from.
         // system-scope: read-only state lookups for a row the checks above admitted for the caller.
-        let entry_ctx = RequestContext::new_without_auth(
-            entry_tenant_id.clone(),
-            entry_namespace.clone(),
-        );
-        let (actor_type, behavior_kind) = Self::type_and_behavior_if_matching(
-            scan,
-            &entry_tenant_id,
-            &entry_ctx,
-            &actor_id,
-        )
-        .await?;
+        let entry_ctx =
+            RequestContext::new_without_auth(entry_tenant_id.clone(), entry_namespace.clone());
+        let (actor_type, behavior_kind) =
+            Self::type_and_behavior_if_matching(scan, &entry_tenant_id, &entry_ctx, &actor_id)
+                .await?;
 
         let current_status = Self::status_of(actor_registry, &entry_ctx, &actor_id).await;
 

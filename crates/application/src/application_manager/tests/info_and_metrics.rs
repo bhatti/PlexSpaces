@@ -41,7 +41,10 @@ async fn test_update_metrics() {
         .unwrap();
 
     // Verify metrics are stored
-    let app_info = manager.get_application_info(&ctx(), "test-app").await.unwrap();
+    let app_info = manager
+        .get_application_info(&ctx(), "test-app")
+        .await
+        .unwrap();
     assert!(app_info.metrics.is_some());
     let stored_metrics = app_info.metrics.unwrap();
     // uptime_seconds is recomputed from monotonic clock on retrieval, not stored value
@@ -74,10 +77,7 @@ async fn test_merge_metrics_accumulates_extensible_metrics() {
             &ctx(),
             "test-app",
             plexspaces_proto::application::v1::ApplicationMetrics {
-                actor_counts: HashMap::from([
-                    ("leader".to_string(), 1),
-                    ("worker".to_string(), 8),
-                ]),
+                actor_counts: HashMap::from([("leader".to_string(), 1), ("worker".to_string(), 8)]),
                 supervisor_count: 1,
                 uptime_seconds: 5,
                 message_count: 12,
@@ -165,7 +165,10 @@ async fn test_merge_metrics_accumulates_extensible_metrics() {
     assert_eq!(merged.latency_samples.get("worker"), Some(&8));
     assert_eq!(merged.latency_samples.get("worker.compute"), Some(&8));
 
-    let stored = manager.get_application_metrics(&ctx(), "test-app").await.unwrap();
+    let stored = manager
+        .get_application_metrics(&ctx(), "test-app")
+        .await
+        .unwrap();
     assert_eq!(stored.message_count, 17);
     assert_eq!(
         stored.counter_metrics.get("scatter_gather_rounds"),
@@ -184,7 +187,10 @@ async fn test_get_application_info() {
     manager.register(&app_ctx("test-app"), app).await.unwrap();
 
     // Get info for created application
-    let app_info = manager.get_application_info(&ctx(), "test-app").await.unwrap();
+    let app_info = manager
+        .get_application_info(&ctx(), "test-app")
+        .await
+        .unwrap();
     assert_eq!(app_info.name, "test-app");
     assert_eq!(app_info.version, "0.2.0");
     // Note: ApplicationStateCreated maps to ApplicationStatusRunning (active by default)
@@ -199,7 +205,10 @@ async fn test_get_application_info() {
     manager.start(&ctx(), "test-app").await.unwrap();
 
     // Get info for running application
-    let app_info = manager.get_application_info(&ctx(), "test-app").await.unwrap();
+    let app_info = manager
+        .get_application_info(&ctx(), "test-app")
+        .await
+        .unwrap();
     assert_eq!(
         app_info.status,
         plexspaces_proto::application::v1::ApplicationStatus::ApplicationStatusRunning as i32
@@ -229,7 +238,10 @@ fn application_gauge_labels_are_bounded_however_many_names_callers_deploy() {
         let manager = ApplicationManagerImpl::new();
         for n in 0..deployed {
             let name = format!("app-{n}");
-            manager.register(&app_ctx(&name), mock_app(&name)).await.unwrap();
+            manager
+                .register(&app_ctx(&name), mock_app(&name))
+                .await
+                .unwrap();
         }
     });
 
@@ -250,18 +262,30 @@ fn info_requests_are_counted_in_the_bounded_scope_of_the_application() {
 
     with_gauge_recorder(&recorder, async {
         let manager = ApplicationManagerImpl::new();
-        manager.register(&app_ctx("app-a"), mock_app("app-a")).await.unwrap();
-        manager.register(&app_ctx("app-b"), mock_app("app-b")).await.unwrap();
+        manager
+            .register(&app_ctx("app-a"), mock_app("app-a"))
+            .await
+            .unwrap();
+        manager
+            .register(&app_ctx("app-b"), mock_app("app-b"))
+            .await
+            .unwrap();
         manager.get_application_info(&ctx(), "app-a").await.unwrap();
         manager.get_application_info(&ctx(), "app-a").await.unwrap();
         manager.get_application_info(&ctx(), "app-b").await.unwrap();
         // A name that is not deployed has no scope and counts nowhere.
-        assert!(manager.get_application_info(&ctx(), "caller-chosen-name").await.is_none());
+        assert!(manager
+            .get_application_info(&ctx(), "caller-chosen-name")
+            .await
+            .is_none());
     });
 
     assert_eq!(recorder.counter(counter, TENANT, "app-a"), Some(2.0));
     assert_eq!(recorder.counter(counter, TENANT, "app-b"), Some(1.0));
-    assert_eq!(recorder.counter(counter, TENANT, "caller-chosen-name"), None);
+    assert_eq!(
+        recorder.counter(counter, TENANT, "caller-chosen-name"),
+        None
+    );
 }
 
 #[test]
@@ -271,16 +295,31 @@ fn listing_application_infos_is_not_counted_as_info_requests() {
 
     with_gauge_recorder(&recorder, async {
         let manager = ApplicationManagerImpl::new();
-        manager.register(&app_ctx("app-b"), mock_app("app-b")).await.unwrap();
-        manager.register(&app_ctx("app-a"), mock_app("app-a")).await.unwrap();
+        manager
+            .register(&app_ctx("app-b"), mock_app("app-b"))
+            .await
+            .unwrap();
+        manager
+            .register(&app_ctx("app-a"), mock_app("app-a"))
+            .await
+            .unwrap();
         manager
             .register(&tenant_app_ctx("other-tenant", "app-c"), mock_app("app-c"))
             .await
             .unwrap();
-        names = manager.list_application_infos(&ctx()).await.into_iter().map(|info| info.name).collect();
+        names = manager
+            .list_application_infos(&ctx())
+            .await
+            .into_iter()
+            .map(|info| info.name)
+            .collect();
     });
 
-    assert_eq!(names, ["app-a", "app-b"], "the caller's tenant only, sorted");
+    assert_eq!(
+        names,
+        ["app-a", "app-b"],
+        "the caller's tenant only, sorted"
+    );
     let counter = "plexspaces_node_application_info_requests_total";
     assert_eq!(recorder.counter(counter, TENANT, "app-a"), None);
     assert_eq!(recorder.counter(counter, TENANT, "app-b"), None);
@@ -291,24 +330,48 @@ async fn listing_application_infos_shows_a_restricted_caller_only_the_applicatio
     use plexspaces_common::{RequestContext, RequestContextExt};
     let manager = ApplicationManagerImpl::new();
     for name in ["app-a", "app-b", "app-c"] {
-        manager.register(&app_ctx(name), mock_app(name)).await.unwrap();
+        manager
+            .register(&app_ctx(name), mock_app(name))
+            .await
+            .unwrap();
     }
     let caller = |held: &[&str], admin: bool| {
         let mut skeleton = RequestContext::new_without_auth(TENANT.to_string(), String::new());
         skeleton.allowed_namespaces = held.iter().map(|n| n.to_string()).collect();
-        RequestContext::from_auth(skeleton, true, None).unwrap().with_admin(admin)
+        RequestContext::from_auth(skeleton, true, None)
+            .unwrap()
+            .with_admin(admin)
     };
     let names = |ctx: RequestContext| {
         let manager = &manager;
         async move {
-            manager.list_application_infos(&ctx).await.into_iter().map(|i| i.name).collect::<Vec<_>>()
+            manager
+                .list_application_infos(&ctx)
+                .await
+                .into_iter()
+                .map(|i| i.name)
+                .collect::<Vec<_>>()
         }
     };
 
-    assert_eq!(names(caller(&["app-a", "app-c"], false)).await, ["app-a", "app-c"]);
-    assert_eq!(names(caller(&[], false)).await, Vec::<String>::new(), "no grant sees nothing");
-    assert_eq!(names(caller(&["*"], false)).await, ["app-a", "app-b", "app-c"]);
-    assert_eq!(names(caller(&["app-b"], true)).await, ["app-a", "app-b", "app-c"], "an admin sees its tenant");
+    assert_eq!(
+        names(caller(&["app-a", "app-c"], false)).await,
+        ["app-a", "app-c"]
+    );
+    assert_eq!(
+        names(caller(&[], false)).await,
+        Vec::<String>::new(),
+        "no grant sees nothing"
+    );
+    assert_eq!(
+        names(caller(&["*"], false)).await,
+        ["app-a", "app-b", "app-c"]
+    );
+    assert_eq!(
+        names(caller(&["app-b"], true)).await,
+        ["app-a", "app-b", "app-c"],
+        "an admin sees its tenant"
+    );
 }
 
 #[tokio::test]
@@ -317,7 +380,10 @@ async fn the_trait_reads_apply_the_same_namespace_grant_as_the_infos_listing() {
     use plexspaces_common::{RequestContext, RequestContextExt};
     let manager = ApplicationManagerImpl::new();
     for name in ["app-a", "app-b"] {
-        manager.register(&app_ctx(name), mock_app(name)).await.unwrap();
+        manager
+            .register(&app_ctx(name), mock_app(name))
+            .await
+            .unwrap();
     }
     let mut skeleton = RequestContext::new_without_auth(TENANT.to_string(), String::new());
     skeleton.allowed_namespaces = vec!["app-a".to_string()];
@@ -326,9 +392,15 @@ async fn the_trait_reads_apply_the_same_namespace_grant_as_the_infos_listing() {
     assert_eq!(Reads::list_applications(&manager, &caller).await, ["app-a"]);
     assert!(Reads::get_state(&manager, &caller, "app-a").await.is_some());
     assert!(Reads::get_state(&manager, &caller, "app-b").await.is_none());
-    assert!(Reads::get_application_info(&manager, &caller, "app-a").await.is_some());
-    assert!(Reads::get_application_info(&manager, &caller, "app-b").await.is_none());
-    assert!(Reads::get_application_metrics(&manager, &caller, "app-b").await.is_none());
+    assert!(Reads::get_application_info(&manager, &caller, "app-a")
+        .await
+        .is_some());
+    assert!(Reads::get_application_info(&manager, &caller, "app-b")
+        .await
+        .is_none());
+    assert!(Reads::get_application_metrics(&manager, &caller, "app-b")
+        .await
+        .is_none());
 }
 
 #[test]
@@ -342,12 +414,21 @@ fn applications_folded_into_other_share_gauges_by_sum_and_retract_on_unregister(
         let manager = ApplicationManagerImpl::new();
         for n in 0..cap + 2 {
             let name = format!("app-{n}");
-            manager.register(&app_ctx(&name), mock_app(&name)).await.unwrap();
+            manager
+                .register(&app_ctx(&name), mock_app(&name))
+                .await
+                .unwrap();
         }
         let (first, second) = (format!("app-{cap}"), format!("app-{}", cap + 1));
         manager.update_actor_count(&ctx(), &first, 3).await.unwrap();
-        manager.update_actor_count(&ctx(), &second, 4).await.unwrap();
-        manager.update_actor_count(&ctx(), "app-0", 5).await.unwrap();
+        manager
+            .update_actor_count(&ctx(), &second, 4)
+            .await
+            .unwrap();
+        manager
+            .update_actor_count(&ctx(), "app-0", 5)
+            .await
+            .unwrap();
         assert_eq!(recorder.value(gauge, other, other), Some(7.0));
 
         manager.update_actor_count(&ctx(), &first, 1).await.unwrap();

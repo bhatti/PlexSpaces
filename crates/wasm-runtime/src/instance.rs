@@ -21,21 +21,37 @@ use wasmtime::component::Linker as ComponentLinker;
 /// This context is not Send, so component instances are never shared between tasks
 #[cfg(feature = "component-model")]
 pub struct ComponentContext {
+    /// Per-instance limits and host state shared with the core-module host functions.
     pub instance_ctx: InstanceContext,
+    /// WASI preview-2 context (stdio, clocks, random).
     pub wasi_ctx: wasmtime_wasi::WasiCtx,
+    /// WASI resource table for handles the guest holds.
     pub resource_table: wasmtime_wasi::ResourceTable,
+    /// Base host: actor identity plus node services.
     pub plexspaces_host: crate::component_host::PlexspacesHost,
+    /// `logging` interface host.
     pub logging_impl: crate::component_host::LoggingImpl,
+    /// `messaging` interface host.
     pub messaging_impl: crate::component_host::MessagingImpl,
+    /// `tuplespace` interface host.
     pub tuplespace_impl: crate::component_host::TuplespaceImpl,
+    /// `channels` interface host.
     pub channels_impl: crate::component_host::ChannelsImpl,
+    /// `durability` interface host.
     pub durability_impl: crate::component_host::DurabilityImpl,
+    /// `workflow` interface host.
     pub workflow_impl: crate::component_host::WorkflowImpl,
+    /// `blob` interface host.
     pub blob_impl: crate::component_host::BlobImpl,
+    /// `keyvalue` interface host.
     pub keyvalue_impl: crate::component_host::KeyValueImpl,
+    /// `process-groups` interface host.
     pub process_groups_impl: crate::component_host::ProcessGroupsImpl,
+    /// `locks` interface host.
     pub locks_impl: crate::component_host::LocksImpl,
+    /// `registry` interface host.
     pub registry_impl: crate::component_host::RegistryImpl,
+    /// `outbox` interface host.
     pub outbox_impl: crate::component_host::OutboxImpl,
     /// Actor-world host for deployable polyglot components.
     pub simple_host_impl: crate::simple_component_host::SimpleHostImpl,
@@ -44,7 +60,10 @@ pub struct ComponentContext {
 #[cfg(feature = "component-model")]
 impl wasmtime_wasi::WasiView for ComponentContext {
     fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
-        wasmtime_wasi::WasiCtxView { ctx: &mut self.wasi_ctx, table: &mut self.resource_table }
+        wasmtime_wasi::WasiCtxView {
+            ctx: &mut self.wasi_ctx,
+            table: &mut self.resource_table,
+        }
     }
 }
 
@@ -152,8 +171,7 @@ impl HostLinkers {
 }
 
 /// Add all simple actor (actor-world) host interfaces to the given component linker.
-/// Centralises the 11 `add_to_linker` calls that were previously duplicated across
-/// three call-sites in this file.
+/// One place for the `add_to_linker` call of every `host-*` interface.
 #[cfg(feature = "component-model")]
 fn add_simple_actor_interfaces_to_linker(
     component_linker: &mut wasmtime::component::Linker<ComponentContext>,
@@ -199,10 +217,10 @@ pub struct WasmInstance {
     instance: Instance,
 
     /// Component state (store + bindings) for WASM components, None for traditional modules
-    /// Wrapped in Arc<Mutex<...>> because ComponentState contains non-Sync WASI types
+    /// Wrapped in `Arc<Mutex<..>>` because ComponentState contains non-Sync WASI types
     /// We use Mutex instead of RwLock because:
-    /// - RwLock<T>: Sync requires T: Send + Sync
-    /// - Mutex<T>: Sync only requires T: Send
+    /// - `RwLock<T>`: Sync requires T: Send + Sync
+    /// - `Mutex<T>`: Sync only requires T: Send
     /// - WASI types are Send but not Sync
     #[cfg(feature = "component-model")]
     component_state: Option<Arc<Mutex<ComponentState>>>,
@@ -247,7 +265,10 @@ pub struct ExecutionBudget {
 impl From<u64> for ExecutionBudget {
     /// A fuel-only budget, with no wall-clock limit.
     fn from(fuel: u64) -> Self {
-        Self { fuel, wall_clock: None }
+        Self {
+            fuel,
+            wall_clock: None,
+        }
     }
 }
 
@@ -270,34 +291,12 @@ async fn within_limit<T>(
     }
 }
 
-// Note: For components requiring WASI, we use a separate ComponentContext that includes WasiCtx.
-// Components are created fresh each time because WasiCtx is not Send.
-// This is acceptable because:
-// 1. Components are typically larger and less frequently instantiated
-// 2. The performance cost is minimal compared to the complexity of making WasiCtx Send
-// 3. We can still cache compiled components (just not instances)
-
-// SAFETY: WasmInstance is Send + Sync because:
-// 1. Traditional store access is through Arc<RwLock<...>> which provides synchronization
-// 2. component_state is wrapped in Arc<Mutex<ComponentState>> which ensures
-//    thread-safe access even though ComponentState contains:
-//    - ComponentContext with non-Sync WasiCtx (RngCore, clocks, stdio streams)
-//    - PlexspacesActor bindings that reference the WASI context
-// 3. We use Mutex instead of RwLock for component_state because:
-//    - Mutex<T>: Sync only requires T: Send
-//    - RwLock<T>: Sync requires T: Send + Sync
-//    - WASI types are Send but not Sync
-// 4. All methods that access the store/bindings acquire the lock before accessing
-// 5. Instance (traditional modules) is Send + Sync from wasmtime
-// 6. Module metadata (WasmModule) is Send + Sync
-// 7. actor_id is String which is Send + Sync
-//
-// This is safe because we never access the store/bindings concurrently without proper locking.
-// The Mutex ensures that only one thread can access them at a time, making
-// the overall WasmInstance safe to share across threads.
-//
-// Note: ComponentState contains both the store (with WasiCtx) and PlexspacesActor bindings
-// (which reference the store's exports). Both are accessed only under the same lock.
+// SAFETY: WasmInstance is Send + Sync because every non-Sync part (the WASI context and the
+// bindings that reference it) lives in `ComponentState` behind `Arc<Mutex<..>>`, and the
+// module-store behind `Arc<RwLock<..>>`; each is touched only while holding its lock. Mutex
+// (needs only `T: Send`) is used rather than RwLock (needs `T: Send + Sync`) because WASI
+// types are Send but not Sync. The store and bindings share one lock because the bindings
+// reference the store's exports.
 //
 // Send: All fields are Send (Arc, RwLock, Mutex, Instance, String are all Send)
 // Sync: All fields are Sync or protected by synchronization primitives (Arc<Mutex<...>>)
@@ -321,18 +320,6 @@ impl Drop for WasmInstance {
 impl WasmInstance {
     /// Create new WASM instance from module
     ///
-    /// ## Arguments
-    /// * `engine` - wasmtime Engine (shared)
-    /// * `module` - Compiled WASM module
-    /// * `actor_id` - Unique actor identifier
-    /// * `initial_state` - Initial state bytes (empty for new actors)
-    /// * `grant` - Service links `http-fetch` may reach and extra namespaces the guest may
-    ///   address (empty = none)
-    /// * `limits` - Resource limits for this instance
-    ///
-    /// ## Returns
-    /// New WasmInstance ready to execute
-    ///
     /// ## Errors
     /// Returns error if instantiation fails
     // Why: the instance wires each injected service into its host state one for one.
@@ -354,7 +341,9 @@ impl WasmInstance {
         object_registry: Option<Arc<dyn plexspaces_actor::actor_context::ObjectRegistry>>,
         journal_storage: Option<Arc<dyn plexspaces_service_traits::JournalStorage>>,
         blob_service: Option<Arc<dyn plexspaces_common::blob::BlobServiceTrait>>,
-        elastic_pool_service: Option<Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>,
+        elastic_pool_service: Option<
+            Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>,
+        >,
         outbound_http_client: Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>,
         durability_enabled: bool,
         instantiation_cap: Option<Arc<Semaphore>>,
@@ -386,7 +375,6 @@ impl WasmInstance {
         let limits_clone2 = limits.clone();
         let max_fuel_clone = max_fuel;
 
-        // Create host functions with all available services
         let mut host_functions = HostFunctions::with_all_services(
             message_sender,
             channel_service,
@@ -411,12 +399,10 @@ impl WasmInstance {
             host_functions = host_functions.with_outbox_scopes(scopes);
         }
 
-        // Store host_functions in Arc for sharing between traditional and component contexts
         let host_functions_arc = Arc::new(host_functions);
         let parsed_actor_id = actor_id.clone();
         let actor_id_str = actor_id.to_string();
 
-        // Create context
         let context = InstanceContext {
             actor_id: actor_id_str.clone(),
             host_functions: host_functions_arc.clone(),
@@ -427,11 +413,8 @@ impl WasmInstance {
 
         let linker = &linkers.core;
 
-        // Instantiate module or component (async because runtime has async_support enabled)
         let instantiate_start = std::time::Instant::now();
 
-        // We need to create the store before the match so it's available after
-        // For components, we'll create a separate store, but for traditional modules we use this one
         let max_fuel_for_store = context.max_fuel;
         let mut store = Store::new(engine, context);
 
@@ -450,7 +433,6 @@ impl WasmInstance {
         // Note: limiter() sets the limiter and returns nothing (unit type)
         // We attempt to set it - if it works, memory limits are enforced
         store.limiter(|ctx| &mut ctx.limits);
-        // Track that we attempted to set limiter (limiter may or may not work with async)
         metrics::counter!("plexspaces_wasm_memory_limiter_attempted_total").increment(1);
 
         let instance = {
@@ -459,8 +441,7 @@ impl WasmInstance {
                 use crate::runtime::WasmModuleInner;
                 match &module.module {
                     WasmModuleInner::Module(m) => {
-                        let _permit =
-                            instantiation_permit(instantiation_cap.as_ref()).await?;
+                        let _permit = instantiation_permit(instantiation_cap.as_ref()).await?;
                         linker.instantiate_async(&mut store, m).await.map_err(|e| {
                             metrics::counter!("plexspaces_wasm_instance_creation_errors_total")
                                 .increment(1);
@@ -472,15 +453,11 @@ impl WasmInstance {
                         // Components are created fresh each time because WasiCtx is not Send
                         let component_linker = &linkers.component;
 
-                        // Use the module-level ComponentContext struct
                         // Note: WasiView is already implemented for ComponentContext above (line 39)
                         // All WASI bindings are added automatically via add_to_linker_async below.
 
-                        // Create component context with WASI
                         // We need to reconstruct InstanceContext from the cloned values
                         // since context was moved into store
-                        // Reuse the same host_functions Arc for component context
-                        // This ensures message_sender and channel_service are available
                         let context_clone = InstanceContext {
                             actor_id: actor_id_str.clone(),
                             host_functions: host_functions_arc.clone(),
@@ -505,7 +482,6 @@ impl WasmInstance {
                             parsed_actor_id.clone(),
                             context_clone.host_functions.clone(),
                         );
-                        // Use provided TupleSpaceProvider or None
                         let tuplespace_provider = tuplespace_provider.clone();
 
                         let component_ctx = ComponentContext {
@@ -564,7 +540,6 @@ impl WasmInstance {
                             ),
                         };
 
-                        // Create a new store for the component (not Send)
                         let component_fuel = component_ctx.instance_ctx.max_fuel;
                         let mut component_store = Store::new(engine, component_ctx);
 
@@ -584,10 +559,7 @@ impl WasmInstance {
                         }
 
                         let component_bindings = if is_simple_actor {
-                            let _permit = instantiation_permit(
-                                instantiation_cap.as_ref(),
-                            )
-                            .await?;
+                            let _permit = instantiation_permit(instantiation_cap.as_ref()).await?;
                             let simple_bindings =
                                 crate::simple_component_host::ActorWorld::instantiate_async(
                                     &mut component_store,
@@ -608,10 +580,7 @@ impl WasmInstance {
                                 })?;
                             ComponentBindings::SimpleActor(simple_bindings)
                         } else {
-                            let _permit = instantiation_permit(
-                                instantiation_cap.as_ref(),
-                            )
-                            .await?;
+                            let _permit = instantiation_permit(instantiation_cap.as_ref()).await?;
                             let plexspaces_bindings =
                                 crate::component_host::PlexspacesActor::instantiate_async(
                                     &mut component_store,
@@ -698,7 +667,6 @@ impl WasmInstance {
                                 ))
                             })?;
 
-                        // Create ComponentState that holds both store and bindings together
                         // This ensures they're always accessed under the same lock
                         let component_state = ComponentState {
                             store: component_store,
@@ -736,20 +704,22 @@ impl WasmInstance {
                                     let result = within_limit(
                                         max_execution_time,
                                         "init()",
-                                        simple_bindings.plexspaces_actor_actor().call_init(store, &initial_state_vec),
+                                        simple_bindings
+                                            .plexspaces_actor_actor()
+                                            .call_init(store, &initial_state_vec),
                                     )
                                     .await?
-                                        .map_err(|e| {
-                                            tracing::error!(
-                                                actor_id = %actor_id,
-                                                error = %e,
-                                                "actor-world init() call failed"
-                                            );
-                                            WasmError::ActorFunctionError(format!(
-                                                "actor-world init() failed: {}",
-                                                e
-                                            ))
-                                        })?;
+                                    .map_err(|e| {
+                                        tracing::error!(
+                                            actor_id = %actor_id,
+                                            error = %e,
+                                            "actor-world init() call failed"
+                                        );
+                                        WasmError::ActorFunctionError(format!(
+                                            "actor-world init() failed: {}",
+                                            e
+                                        ))
+                                    })?;
 
                                     if let Err(error_msg) = result {
                                         tracing::error!(
@@ -777,20 +747,22 @@ impl WasmInstance {
                                         let result = within_limit(
                                             max_execution_time,
                                             "init()",
-                                            plexspaces_bindings.plexspaces_actor_native_actor().call_init(store, &initial_state_vec),
+                                            plexspaces_bindings
+                                                .plexspaces_actor_native_actor()
+                                                .call_init(store, &initial_state_vec),
                                         )
                                         .await?
-                                            .map_err(|e| {
-                                                tracing::error!(
-                                                    actor_id = %actor_id,
-                                                    error = %e,
-                                                    "PlexspacesActor init() call failed"
-                                                );
-                                                WasmError::ActorFunctionError(format!(
-                                                    "PlexspacesActor init() failed: {}",
-                                                    e
-                                                ))
-                                            })?;
+                                        .map_err(|e| {
+                                            tracing::error!(
+                                                actor_id = %actor_id,
+                                                error = %e,
+                                                "PlexspacesActor init() call failed"
+                                            );
+                                            WasmError::ActorFunctionError(format!(
+                                                "PlexspacesActor init() failed: {}",
+                                                e
+                                            ))
+                                        })?;
 
                                         if let Err(error_msg) = result {
                                             tracing::error!(
@@ -803,7 +775,6 @@ impl WasmInstance {
                                                 error_msg
                                             )));
                                         }
-
 
                                         tracing::info!(
                                             actor_id = %actor_id,
@@ -838,11 +809,9 @@ impl WasmInstance {
                 // Note: limiter() sets the limiter and returns nothing (unit type)
                 // We attempt to set it - if it works, memory limits are enforced
                 store.limiter(|ctx| &mut ctx.limits);
-                // Track that we attempted to set limiter (limiter may or may not work with async)
                 metrics::counter!("plexspaces_wasm_memory_limiter_attempted_total").increment(1);
 
-                let _permit =
-                    instantiation_permit(instantiation_cap.as_ref()).await?;
+                let _permit = instantiation_permit(instantiation_cap.as_ref()).await?;
                 linker
                     .instantiate_async(&mut store, &module.module)
                     .await
@@ -859,7 +828,6 @@ impl WasmInstance {
         if !initial_state.is_empty() {
             use crate::memory::write_bytes;
 
-            // Get memory instance
             let memory = instance
                 .get_memory(&mut store, "memory")
                 .ok_or_else(|| WasmError::ActorFunctionError("Memory not exported".to_string()))?;
@@ -867,7 +835,6 @@ impl WasmInstance {
             // Write initial state to WASM memory at offset 0
             write_bytes(&memory, &mut store, 0, initial_state)?;
 
-            // Get init function
             let init_func = instance
                 .get_typed_func::<(i32, i32), i32>(&mut store, "init")
                 .map_err(|e| WasmError::ActorFunctionError(format!("init not exported: {}", e)))?;
@@ -893,7 +860,6 @@ impl WasmInstance {
             .record(instantiate_duration.as_secs_f64());
         metrics::counter!("plexspaces_wasm_instance_creation_success_total").increment(1);
 
-        // Track active instances (increment)
         metrics::gauge!("plexspaces_wasm_active_instances").increment(1.0);
 
         // Track memory limits (StoreLimits enforces limits, we just track that limits are set)
@@ -915,50 +881,45 @@ impl WasmInstance {
 
     /// Add host functions to linker
     fn add_host_functions(linker: &mut Linker<InstanceContext>) -> WasmResult<()> {
-        // Add logging function
         linker
             .func_wrap(
                 "plexspaces",
                 "log",
-                |mut caller: Caller<'_, InstanceContext>, ptr: i32, len: i32| {
-                    // Get memory from caller
-                    match caller.get_export("memory") {
-                        Some(wasmtime::Extern::Memory(memory)) => {
-                            // Read string from WASM memory
-                            if ptr < 0 || len < 0 {
-                                tracing::warn!("[WASM] log error: invalid pointer or length");
-                                return;
+                |mut caller: Caller<'_, InstanceContext>, ptr: i32, len: i32| match caller
+                    .get_export("memory")
+                {
+                    Some(wasmtime::Extern::Memory(memory)) => {
+                        if ptr < 0 || len < 0 {
+                            tracing::warn!("[WASM] log error: invalid pointer or length");
+                            return;
+                        }
+
+                        let ptr = ptr as usize;
+                        let len = len as usize;
+                        let data = memory.data(&caller);
+
+                        if ptr + len > data.len() {
+                            tracing::warn!("[WASM] log error: out of bounds access");
+                            return;
+                        }
+
+                        match std::str::from_utf8(&data[ptr..ptr + len]) {
+                            Ok(message) => {
+                                let actor_id = &caller.data().actor_id;
+                                tracing::info!("[WASM:{}] {}", actor_id, message);
                             }
-
-                            let ptr = ptr as usize;
-                            let len = len as usize;
-                            let data = memory.data(&caller);
-
-                            if ptr + len > data.len() {
-                                tracing::warn!("[WASM] log error: out of bounds access");
-                                return;
-                            }
-
-                            match std::str::from_utf8(&data[ptr..ptr + len]) {
-                                Ok(message) => {
-                                    // Log with actor context
-                                    let actor_id = &caller.data().actor_id;
-                                    tracing::info!("[WASM:{}] {}", actor_id, message);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("[WASM] log error: invalid UTF-8: {}", e);
-                                }
+                            Err(e) => {
+                                tracing::warn!("[WASM] log error: invalid UTF-8: {}", e);
                             }
                         }
-                        _ => {
-                            tracing::warn!("[WASM] log error: memory not exported");
-                        }
+                    }
+                    _ => {
+                        tracing::warn!("[WASM] log error: memory not exported");
                     }
                 },
             )
             .map_err(|e| WasmError::HostFunctionError(e.to_string()))?;
 
-        // Add send_message function
         linker
             .func_wrap(
                 "plexspaces",
@@ -968,10 +929,8 @@ impl WasmInstance {
                  to_len: i32,
                  msg_ptr: i32,
                  msg_len: i32| {
-                    // Get memory from caller
                     match caller.get_export("memory") {
                         Some(wasmtime::Extern::Memory(memory)) => {
-                            // Validate pointers
                             if to_ptr < 0 || to_len < 0 || msg_ptr < 0 || msg_len < 0 {
                                 tracing::warn!(
                                     "[WASM] send_message error: invalid pointer or length"
@@ -985,13 +944,11 @@ impl WasmInstance {
                             let msg_len = msg_len as usize;
                             let data = memory.data(&caller);
 
-                            // Check bounds
                             if to_ptr + to_len > data.len() || msg_ptr + msg_len > data.len() {
                                 tracing::warn!("[WASM] send_message error: out of bounds access");
                                 return -1i32;
                             }
 
-                            // Read strings
                             match (
                                 std::str::from_utf8(&data[to_ptr..to_ptr + to_len]),
                                 std::str::from_utf8(&data[msg_ptr..msg_ptr + msg_len]),
@@ -1016,7 +973,6 @@ impl WasmInstance {
                                         "cast".to_string()
                                     };
 
-                                    // Spawn async task to send message (host function is sync)
                                     tokio::spawn(async move {
                                         if let Err(e) = host_functions
                                             .send_message(
@@ -1062,7 +1018,6 @@ impl WasmInstance {
             )
             .map_err(|e| WasmError::HostFunctionError(e.to_string()))?;
 
-        // Add send_to_queue function
         linker
             .func_wrap(
                 "plexspaces",
@@ -1076,7 +1031,6 @@ impl WasmInstance {
                  payload_len: i32| -> i32 {
                     match caller.get_export("memory") {
                         Some(wasmtime::Extern::Memory(memory)) => {
-                            // Validate pointers
                             if queue_name_ptr < 0 || queue_name_len < 0 || msg_type_ptr < 0 || msg_type_len < 0 || payload_ptr < 0 || payload_len < 0 {
                                 tracing::warn!("[WASM] send_to_queue error: invalid pointer or length");
                                 return -1i32;
@@ -1097,7 +1051,6 @@ impl WasmInstance {
                                     let msg_type = msg_type.to_string();
                                     let payload = payload_bytes.to_vec();
 
-                                    // Spawn async task to send to queue
                                     tokio::spawn(async move {
                                         match host_functions.send_to_queue(&queue_name, &msg_type, payload).await {
                                             Ok(_msg_id) => {
@@ -1135,7 +1088,6 @@ impl WasmInstance {
             )
             .map_err(|e| WasmError::HostFunctionError(e.to_string()))?;
 
-        // Add publish_to_topic function
         linker
             .func_wrap(
                 "plexspaces",
@@ -1149,7 +1101,6 @@ impl WasmInstance {
                  payload_len: i32| -> i32 {
                     match caller.get_export("memory") {
                         Some(wasmtime::Extern::Memory(memory)) => {
-                            // Validate pointers
                             if topic_name_ptr < 0 || topic_name_len < 0 || msg_type_ptr < 0 || msg_type_len < 0 || payload_ptr < 0 || payload_len < 0 {
                                 tracing::warn!("[WASM] publish_to_topic error: invalid pointer or length");
                                 return -1i32;
@@ -1170,7 +1121,6 @@ impl WasmInstance {
                                     let msg_type = msg_type.to_string();
                                     let payload = payload_bytes.to_vec();
 
-                                    // Spawn async task to publish to topic
                                     tokio::spawn(async move {
                                         match host_functions.publish_to_topic(&topic_name, &msg_type, payload).await {
                                             Ok(_msg_id) => {
@@ -1208,7 +1158,6 @@ impl WasmInstance {
             )
             .map_err(|e| WasmError::HostFunctionError(e.to_string()))?;
 
-        // Add receive_from_queue function
         linker
             .func_wrap(
                 "plexspaces",
@@ -1219,7 +1168,6 @@ impl WasmInstance {
                  timeout_ms: i32| -> i32 {
                     match caller.get_export("memory") {
                         Some(wasmtime::Extern::Memory(memory)) => {
-                            // Validate pointers
                             if queue_name_ptr < 0 || queue_name_len < 0 {
                                 tracing::warn!("[WASM] receive_from_queue error: invalid pointer or length");
                                 return -1i32;
@@ -1287,16 +1235,12 @@ impl WasmInstance {
 
     /// Call get_supervisor_tree() function from WASM module
     ///
-    /// ## Purpose
     /// Calls the exported `get_supervisor_tree()` function to retrieve
     /// the supervisor tree definition as protobuf bytes.
     ///
     /// ## Function Signature
     /// `get_supervisor_tree() -> (ptr: i32, len: i32)`
     /// - Returns pointer and length to protobuf-encoded SupervisorSpec in WASM memory
-    ///
-    /// ## Returns
-    /// Protobuf bytes from WASM module, or empty vec if function doesn't exist
     ///
     /// ## Errors
     /// Returns error if function call fails
@@ -1322,31 +1266,20 @@ impl WasmInstance {
             .get_memory(&mut *store, "memory")
             .ok_or_else(|| WasmError::ActorFunctionError("Memory not exported".to_string()))?;
 
-        // Call the function
         let (ptr, len) = func.call_async(&mut *store, ()).await.map_err(|e| {
             WasmError::ActorFunctionError(format!("get_supervisor_tree failed: {}", e))
         })?;
 
-        // If ptr is 0 or len is 0, return empty vec
         if ptr == 0 || len == 0 {
             return Ok(vec![]);
         }
 
-        // Read bytes from WASM memory
         read_bytes(&memory, &mut *store, ptr, len).map_err(|e| {
             WasmError::ActorFunctionError(format!("Failed to read supervisor tree bytes: {}", e))
         })
     }
 
     /// Handle incoming message and return response
-    ///
-    /// ## Arguments
-    /// * `from` - Sender actor ID
-    /// * `message_type` - Message type (e.g., "call", "cast", "info")
-    /// * `payload` - Message payload bytes
-    ///
-    /// ## Returns
-    /// Response bytes from actor
     ///
     /// ## Errors
     /// Returns error if function call fails or exceeds resource limits
@@ -1375,7 +1308,6 @@ impl WasmInstance {
         payload: Vec<u8>,
         message_id: &str,
     ) -> WasmResult<Vec<u8>> {
-        // Check if this is a component instance
         #[cfg(feature = "component-model")]
         {
             if self.component_state.is_some() {
@@ -1391,7 +1323,6 @@ impl WasmInstance {
 
         let mut store = self.store.write().await;
 
-        // Get memory instance
         let memory = self
             .instance
             .get_memory(&mut *store, "memory")
@@ -1412,7 +1343,6 @@ impl WasmInstance {
         let payload_ptr = from_len + msg_type_len;
         let payload_len = payload.len() as i32;
 
-        // Write data to WASM memory
         write_bytes(&memory, &mut *store, from_ptr, from_bytes)?;
         write_bytes(&memory, &mut *store, msg_type_ptr, msg_type_bytes)?;
         write_bytes(&memory, &mut *store, payload_ptr, &payload)?;
@@ -1547,7 +1477,6 @@ impl WasmInstance {
             }
         }
 
-        // No handler found
         Err(WasmError::ActorFunctionError(format!(
             "No message handler found for message type: {}",
             message_type
@@ -1627,68 +1556,84 @@ impl WasmInstance {
         let call_limit = store.data().instance_ctx.max_execution_time;
         let guest_call = async {
             match bindings {
-            ComponentBindings::PlexspacesActor(native) => {
-                let actor = native.plexspaces_actor_native_actor();
-                // GenEvent: "cast" and "info" go to handle-event first; a guest that declines
-                // the event (returns an error) gets it as a plain message.
-                let handled_as_event = if message_type == "cast" || message_type == "info" {
-                    let event_type = Self::try_msg_type_from_payload(&payload)
-                        .unwrap_or_else(|| message_type.to_string());
-                    match actor.call_handle_event(&mut *store, &event_type, &payload).await {
-                        Ok(Ok(())) => true,
-                        Ok(Err(_)) => false,
-                        Err(e) => {
-                            return Err(self.guest_trapped("handle-event() call failed", message_id, &e));
+                ComponentBindings::PlexspacesActor(native) => {
+                    let actor = native.plexspaces_actor_native_actor();
+                    // GenEvent: "cast" and "info" go to handle-event first; a guest that declines
+                    // the event (returns an error) gets it as a plain message.
+                    let handled_as_event = if message_type == "cast" || message_type == "info" {
+                        let event_type = Self::try_msg_type_from_payload(&payload)
+                            .unwrap_or_else(|| message_type.to_string());
+                        match actor
+                            .call_handle_event(&mut *store, &event_type, &payload)
+                            .await
+                        {
+                            Ok(Ok(())) => true,
+                            Ok(Err(_)) => false,
+                            Err(e) => {
+                                return Err(self.guest_trapped(
+                                    "handle-event() call failed",
+                                    message_id,
+                                    &e,
+                                ));
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if handled_as_event {
+                        Ok(Vec::new())
+                    } else {
+                        match actor
+                            .call_handle_message(
+                                &mut *store,
+                                &from.to_string(),
+                                &message_type.to_string(),
+                                &payload,
+                            )
+                            .await
+                        {
+                            Ok(Ok(response)) => Ok(response),
+                            Ok(Err(message)) => {
+                                tracing::warn!(
+                                    actor_id = %self.actor_id,
+                                    error_message = %message,
+                                    "Component handle-message() returned error"
+                                );
+                                Err(WasmError::ActorFunctionError(format!(
+                                    "Actor error: {message}"
+                                )))
+                            }
+                            Err(e) => Err(self.guest_trapped(
+                                "Component handle-message() call failed",
+                                message_id,
+                                &e,
+                            )),
                         }
                     }
-                } else {
-                    false
-                };
-                if handled_as_event {
-                    Ok(Vec::new())
-                } else {
-                    match actor
-                        .call_handle_message(&mut *store, &from.to_string(), &message_type.to_string(), &payload)
+                }
+                ComponentBindings::SimpleActor(simple) => {
+                    match simple
+                        .plexspaces_actor_actor()
+                        .call_handle(&mut *store, from, message_type, &payload)
                         .await
                     {
                         Ok(Ok(response)) => Ok(response),
-                        Ok(Err(message)) => {
-                            tracing::warn!(
-                                actor_id = %self.actor_id,
-                                error_message = %message,
-                                "Component handle-message() returned error"
-                            );
-                            Err(WasmError::ActorFunctionError(format!("Actor error: {message}")))
-                        }
+                        Ok(Err(message)) => Err(WasmError::ActorFunctionError(format!(
+                            "Actor error: {message}"
+                        ))),
                         Err(e) => Err(self.guest_trapped(
-                            "Component handle-message() call failed",
+                            crate::SIMPLE_ACTOR_HANDLE_FAILED_LOG_MESSAGE,
                             message_id,
                             &e,
                         )),
                     }
                 }
             }
-            ComponentBindings::SimpleActor(simple) => {
-                match simple
-                    .plexspaces_actor_actor()
-                    .call_handle(&mut *store, from, message_type, &payload)
-                    .await
-                {
-                    Ok(Ok(response)) => Ok(response),
-                    Ok(Err(message)) => {
-                        Err(WasmError::ActorFunctionError(format!("Actor error: {message}")))
-                    }
-                    Err(e) => Err(self.guest_trapped(
-                        crate::SIMPLE_ACTOR_HANDLE_FAILED_LOG_MESSAGE,
-                        message_id,
-                        &e,
-                    )),
-                }
-            }
-            }
         };
 
-        let outcome = within_limit(call_limit, "handle()", guest_call).await.and_then(|result| result);
+        let outcome = within_limit(call_limit, "handle()", guest_call)
+            .await
+            .and_then(|result| result);
 
         match &outcome {
             Ok(_) => {
@@ -1707,9 +1652,6 @@ impl WasmInstance {
     ///
     /// For WASM components, calls the actor's `get-state()` function.
     /// This is the recommended pattern for WASM actor durability.
-    ///
-    /// ## Returns
-    /// State as component-defined bytes, or empty if no state.
     ///
     /// ## Errors
     /// Returns error if get_state call fails
@@ -1745,32 +1687,34 @@ impl WasmInstance {
 
         let result = within_limit(call_limit, "get-state()", async {
             match bindings {
-            ComponentBindings::SimpleActor(simple_bindings) => match simple_bindings
-                .plexspaces_actor_actor()
-                .call_get_state(store)
-                .await
-            {
-                Ok(Ok(state_bytes)) => Ok(state_bytes),
-                Ok(Err(error_msg)) => Err(WasmError::ActorFunctionError(format!(
-                    "get-state() returned error: {}",
-                    error_msg
-                ))),
-                Err(e) => Err(WasmError::ActorFunctionError(format!(
-                    "get-state() call failed: {}",
-                    trap_chain(&e)
-                ))),
-            },
-            ComponentBindings::PlexspacesActor(plexspaces_bindings) => match plexspaces_bindings
-                .plexspaces_actor_native_actor()
-                .call_get_state(store)
-                .await
-            {
-                Ok(state_string) => Ok(state_string.into_bytes()),
-                Err(e) => Err(WasmError::ActorFunctionError(format!(
-                    "get-state() call failed: {}",
-                    trap_chain(&e)
-                ))),
-            },
+                ComponentBindings::SimpleActor(simple_bindings) => match simple_bindings
+                    .plexspaces_actor_actor()
+                    .call_get_state(store)
+                    .await
+                {
+                    Ok(Ok(state_bytes)) => Ok(state_bytes),
+                    Ok(Err(error_msg)) => Err(WasmError::ActorFunctionError(format!(
+                        "get-state() returned error: {}",
+                        error_msg
+                    ))),
+                    Err(e) => Err(WasmError::ActorFunctionError(format!(
+                        "get-state() call failed: {}",
+                        trap_chain(&e)
+                    ))),
+                },
+                ComponentBindings::PlexspacesActor(plexspaces_bindings) => {
+                    match plexspaces_bindings
+                        .plexspaces_actor_native_actor()
+                        .call_get_state(store)
+                        .await
+                    {
+                        Ok(state_string) => Ok(state_string.into_bytes()),
+                        Err(e) => Err(WasmError::ActorFunctionError(format!(
+                            "get-state() call failed: {}",
+                            trap_chain(&e)
+                        ))),
+                    }
+                }
             }
         })
         .await
@@ -1818,12 +1762,6 @@ impl WasmInstance {
     /// For WASM components, calls the actor's `set-state()` function.
     /// This is called after restart to restore state from persistence.
     ///
-    /// ## Arguments
-    /// * `state_bytes` - State bytes returned by `get-state()`
-    ///
-    /// ## Returns
-    /// Empty string on success, error message on failure
-    ///
     /// ## Errors
     /// Returns error if set_state call fails
     ///
@@ -1857,26 +1795,27 @@ impl WasmInstance {
 
         let result = within_limit(call_limit, "set-state()", async {
             match bindings {
-            ComponentBindings::SimpleActor(simple_bindings) => match simple_bindings
-                .plexspaces_actor_actor()
-                .call_set_state(store, &state_bytes.to_vec())
-                .await
-            {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error_msg)) => Err(WasmError::ActorFunctionError(format!(
-                    "set-state() returned error: {}",
-                    error_msg
-                ))),
-                Err(e) => Err(WasmError::ActorFunctionError(format!(
-                    "set-state() call failed: {}",
-                    trap_chain(&e)
-                ))),
-            },
-            ComponentBindings::PlexspacesActor(_plexspaces_bindings) => {
-                Err(WasmError::ActorFunctionError(
-                    "set-state() not available for plexspaces-actor native components".to_string(),
-                ))
-            }
+                ComponentBindings::SimpleActor(simple_bindings) => match simple_bindings
+                    .plexspaces_actor_actor()
+                    .call_set_state(store, &state_bytes.to_vec())
+                    .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error_msg)) => Err(WasmError::ActorFunctionError(format!(
+                        "set-state() returned error: {}",
+                        error_msg
+                    ))),
+                    Err(e) => Err(WasmError::ActorFunctionError(format!(
+                        "set-state() call failed: {}",
+                        trap_chain(&e)
+                    ))),
+                },
+                ComponentBindings::PlexspacesActor(_plexspaces_bindings) => {
+                    Err(WasmError::ActorFunctionError(
+                        "set-state() not available for plexspaces-actor native components"
+                            .to_string(),
+                    ))
+                }
             }
         })
         .await
@@ -1916,21 +1855,16 @@ impl WasmInstance {
 
     /// Snapshot actor state for persistence
     ///
-    /// ## Returns
-    /// Serialized state bytes
-    ///
     /// ## Errors
     /// Returns error if snapshot fails
     pub async fn snapshot_state(&self) -> WasmResult<Vec<u8>> {
         let mut store = self.store.write().await;
 
-        // Get memory instance
         let memory = self
             .instance
             .get_memory(&mut *store, "memory")
             .ok_or_else(|| WasmError::ActorFunctionError("Memory not exported".to_string()))?;
 
-        // Get snapshot_state function
         let snapshot_func = self
             .instance
             .get_typed_func::<(), i32>(&mut *store, "snapshot_state")
@@ -1938,7 +1872,6 @@ impl WasmInstance {
                 WasmError::ActorFunctionError(format!("snapshot_state not exported: {}", e))
             })?;
 
-        // Call snapshot_state()
         let result_ptr = snapshot_func
             .call_async(&mut *store, ())
             .await
@@ -1969,14 +1902,7 @@ impl WasmInstance {
         }
     }
 
-    /// Graceful shutdown
-    ///
-    /// ## Returns
-    /// Success or error
-    ///
-    /// ## Errors
-    /// Returns error if shutdown fails
-    /// Returns the shared HostFunctions for this instance.
+    /// The shared HostFunctions for this instance.
     /// Used by callers that need to cancel timers on undeploy.
     pub async fn host_functions(&self) -> Arc<crate::host_functions::HostFunctions> {
         self.store.read().await.data().host_functions.clone()
@@ -1997,10 +1923,10 @@ impl WasmInstance {
             .await;
     }
 
+    /// Calls the guest's optional `shutdown` export; a non-zero result is an error.
     pub async fn shutdown(&self) -> WasmResult<()> {
         let mut store = self.store.write().await;
 
-        // Get shutdown function (optional)
         if let Ok(shutdown_func) = self
             .instance
             .get_typed_func::<(), i32>(&mut *store, "shutdown")
@@ -2023,7 +1949,6 @@ impl WasmInstance {
 
     /// Save actor state to checkpoint storage
     ///
-    /// ## Purpose
     /// Persists actor state to journal storage for durability.
     /// Called on graceful shutdown or periodic checkpointing.
     ///
@@ -2031,9 +1956,6 @@ impl WasmInstance {
     /// 1. Calls actor's get-state() WIT function
     /// 2. Saves state to journal checkpoint table via save_checkpoint()
     /// 3. Records metrics for observability
-    ///
-    /// ## Returns
-    /// Number of bytes saved, or error
     ///
     /// ## Metrics
     /// - `plexspaces_wasm_checkpoint_save_total`: Total checkpoint saves
@@ -2049,7 +1971,6 @@ impl WasmInstance {
         .increment(1);
         let start_time = std::time::Instant::now();
 
-        // Get state from actor
         let state_bytes = self.get_state_component().await?;
 
         if state_bytes.is_empty() {
@@ -2060,7 +1981,6 @@ impl WasmInstance {
             return Ok(0);
         }
 
-        // Get journal storage from host functions
         let store = self.store.read().await;
         let host_functions = store.data().host_functions.clone();
         let journal_storage = host_functions
@@ -2109,7 +2029,6 @@ impl WasmInstance {
 
     /// Load and restore actor state from checkpoint storage
     ///
-    /// ## Purpose
     /// Restores actor state from journal storage on startup.
     /// Called during actor initialization (init hook).
     ///
@@ -2117,9 +2036,6 @@ impl WasmInstance {
     /// 1. Queries journal for latest checkpoint via get_latest_checkpoint()
     /// 2. If checkpoint exists, calls actor's set-state() WIT function
     /// 3. Records metrics for observability
-    ///
-    /// ## Returns
-    /// Number of bytes restored, or 0 if no checkpoint found
     ///
     /// ## Metrics
     /// - `plexspaces_wasm_checkpoint_load_total`: Total checkpoint loads
@@ -2135,7 +2051,6 @@ impl WasmInstance {
         .increment(1);
         let start_time = std::time::Instant::now();
 
-        // Get journal storage from host functions
         let store = self.store.read().await;
         let host_functions = store.data().host_functions.clone();
         let journal_storage = match host_functions.journal_storage() {
@@ -2152,7 +2067,9 @@ impl WasmInstance {
 
         // Load latest checkpoint from journal storage
         let checkpoint = match journal_storage
-            .get_latest_checkpoint(host_functions.request_context(), &self.actor_id).await {
+            .get_latest_checkpoint(host_functions.request_context(), &self.actor_id)
+            .await
+        {
             Ok(cp) => cp,
             Err(plexspaces_service_traits::JournalError::CheckpointNotFound(_)) => {
                 tracing::debug!(
@@ -2237,7 +2154,12 @@ mod tests {
         .await
         .expect_err("the call never completes");
         assert!(matches!(error, WasmError::GuestTrapped(_)), "{error:?}");
-        assert!(error.to_string().contains("handle(): exceeded max_execution_time of 5s"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("handle(): exceeded max_execution_time of 5s"),
+            "{error}"
+        );
     }
 
     /// One store serves consecutive guest calls and the guest keeps its own state between them,
@@ -2270,24 +2192,37 @@ mod tests {
             node_grpc_address: String::new(),
             reminder_wake: None,
         };
-        let runtime = crate::WasmRuntime::with_config(config.clone()).await.unwrap();
-        let module = runtime.load_module("m", "1.0.0", dispatch_test_wasm_bytes()).await.unwrap();
+        let runtime = crate::WasmRuntime::with_config(config.clone())
+            .await
+            .unwrap();
+        let module = runtime
+            .load_module("m", "1.0.0", dispatch_test_wasm_bytes())
+            .await
+            .unwrap();
         let spec = ActorSpawnSpec {
-            identity: Some(ActorIdentity { name: "PingActor".into(), actor_type: "PingActor".into() }),
+            identity: Some(ActorIdentity {
+                name: "PingActor".into(),
+                actor_type: "PingActor".into(),
+            }),
             role: "PingActor".into(),
             ..Default::default()
         };
         let actor_id = ActorId::new("PingActor", "PingActor", "ns", "node").unwrap();
         let init = plexspaces_actor::wasm_init_payload(&spec, &actor_id);
         let instance = runtime
-            .instantiate(module, actor_id, &init, config, None, None, None, None, None, None, None, None, None, None, None)
+            .instantiate(
+                module, actor_id, &init, config, None, None, None, None, None, None, None, None,
+                None, None, None,
+            )
             .await
             .unwrap();
 
         let state = instance.component_state.as_ref().unwrap().clone();
         let mut guard = state.lock().await;
         let super::ComponentState { store, bindings } = &mut *guard;
-        let super::ComponentBindings::SimpleActor(simple) = bindings else { panic!("python fixture is actor-world") };
+        let super::ComponentBindings::SimpleActor(simple) = bindings else {
+            panic!("python fixture is actor-world")
+        };
         for n in 1..=3 {
             let reply = simple
                 .plexspaces_actor_actor()
@@ -2295,7 +2230,10 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("call {n} on the same store failed: {e:?}"));
             let reply: serde_json::Value = serde_json::from_slice(&reply.unwrap()).unwrap();
-            assert_eq!(reply["count"], n, "the ping counter lives in the guest between calls");
+            assert_eq!(
+                reply["count"], n,
+                "the ping counter lives in the guest between calls"
+            );
         }
     }
 

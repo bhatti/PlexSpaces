@@ -26,9 +26,9 @@
 use crate::{ActorEvent, ActorHistory, JournalEntry, JournalStats};
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
-use plexspaces_service_traits::{JournalError, JournalResult};
 use plexspaces_proto::journaling::v1::journal_entry::Entry;
 use plexspaces_proto::prost_types::Timestamp;
+use plexspaces_service_traits::{JournalError, JournalResult};
 use std::collections::HashMap;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -51,10 +51,14 @@ impl<'a> Scope<'a> {
     pub(crate) fn of(ctx: &'a RequestContext) -> JournalResult<Self> {
         if ctx.tenant_id().is_empty() {
             return Err(JournalError::Configuration(
-                "journal operations require a non-empty tenant_id in the request context".to_string(),
+                "journal operations require a non-empty tenant_id in the request context"
+                    .to_string(),
             ));
         }
-        Ok(Self { tenant: ctx.tenant_id(), namespace: ctx.namespace() })
+        Ok(Self {
+            tenant: ctx.tenant_id(),
+            namespace: ctx.namespace(),
+        })
     }
 }
 
@@ -135,7 +139,10 @@ impl PageWindow {
     pub(crate) fn from_request(request: &PageRequest) -> JournalResult<Self> {
         let (skip, size) = plexspaces_common::page_window(request.offset, request.limit)
             .map_err(|e| JournalError::Configuration(e.to_string()))?;
-        Ok(Self { skip: skip as i64, size: size as i64 })
+        Ok(Self {
+            skip: skip as i64,
+            size: size as i64,
+        })
     }
 
     /// Turn `size + 1` fetched rows into the page and its response.

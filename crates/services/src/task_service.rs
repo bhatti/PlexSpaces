@@ -18,13 +18,11 @@
 
 //! gRPC front of the background task service (`TaskService`).
 //!
-//! # Purpose
 //! A thin wrapper over [`BackgroundTaskService`]: one service call per RPC. Submitting, reading,
 //! cancelling and listing tasks need a tenant member; queues come from node configuration, so
 //! nothing here needs an admin.
 //!
-//! # Architecture Context
-//! Every RPC goes through [`TaskServiceImpl::scoped`], the one place that authenticates the
+//! Every RPC goes through `TaskServiceImpl::scoped`, the one place that authenticates the
 //! request, refuses a caller without a tenant, and finds the node's task service. The scope of
 //! every call is the caller's tenant and namespace; a task of another scope is `NOT_FOUND`.
 
@@ -97,7 +95,9 @@ fn request_id(id: &str) -> Result<(), Status> {
 fn status(error: TaskServiceError) -> Status {
     let message = error.to_string();
     match error {
-        TaskServiceError::NotFound | TaskServiceError::QueueNotFound(_) => Status::not_found(message),
+        TaskServiceError::NotFound | TaskServiceError::QueueNotFound(_) => {
+            Status::not_found(message)
+        }
         TaskServiceError::QueueFull | TaskServiceError::QuotaExceeded(_) => {
             Status::resource_exhausted(message)
         }
@@ -114,30 +114,44 @@ impl TaskService for TaskServiceImpl {
         &self,
         request: Request<SubmitTaskRequest>,
     ) -> Result<Response<SubmitTaskResponse>, Status> {
-        let (ctx, tasks) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, tasks) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
-        let spec = req.spec.ok_or_else(|| Status::invalid_argument("spec is required"))?;
+        let spec = req
+            .spec
+            .ok_or_else(|| Status::invalid_argument("spec is required"))?;
         let task_id = tasks.submit(&ctx, spec).await.map_err(status)?;
-        Ok(Response::new(SubmitTaskResponse { request_id: req.request_id, task_id }))
+        Ok(Response::new(SubmitTaskResponse {
+            request_id: req.request_id,
+            task_id,
+        }))
     }
 
     async fn get_task(
         &self,
         request: Request<GetTaskRequest>,
     ) -> Result<Response<GetTaskResponse>, Status> {
-        let (ctx, tasks) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, tasks) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let task = tasks.get(&ctx, &req.task_id).await.map_err(status)?;
-        Ok(Response::new(GetTaskResponse { request_id: req.request_id, task: Some(task) }))
+        Ok(Response::new(GetTaskResponse {
+            request_id: req.request_id,
+            task: Some(task),
+        }))
     }
 
     async fn cancel_task(
         &self,
         request: Request<CancelTaskRequest>,
     ) -> Result<Response<CancelTaskResponse>, Status> {
-        let (ctx, tasks) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, tasks) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let task_status = tasks.cancel(&ctx, &req.task_id).await.map_err(status)?;
@@ -151,7 +165,9 @@ impl TaskService for TaskServiceImpl {
         &self,
         request: Request<ListTasksRequest>,
     ) -> Result<Response<ListTasksResponse>, Status> {
-        let (ctx, tasks) = self.scoped(request.metadata(), request.extensions()).await?;
+        let (ctx, tasks) = self
+            .scoped(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
         request_id(&req.request_id)?;
         let page = req.page.unwrap_or_default();
@@ -162,7 +178,10 @@ impl TaskService for TaskServiceImpl {
             Ok(status) => Some(status),
             Err(_) => return Err(Status::invalid_argument("unknown status_filter")),
         };
-        let (records, has_next) = tasks.list(&ctx, offset, limit, filter).await.map_err(status)?;
+        let (records, has_next) = tasks
+            .list(&ctx, offset, limit, filter)
+            .await
+            .map_err(status)?;
         Ok(Response::new(ListTasksResponse {
             request_id: req.request_id,
             tasks: records,
@@ -185,13 +204,21 @@ mod tests {
     #[test]
     fn every_error_maps_to_one_status_and_one_proto_code() {
         let table = [
-            (TaskServiceError::NotFound, tonic::Code::NotFound, Code::TaskServiceErrorCodeNotFound),
+            (
+                TaskServiceError::NotFound,
+                tonic::Code::NotFound,
+                Code::TaskServiceErrorCodeNotFound,
+            ),
             (
                 TaskServiceError::QueueNotFound("q".into()),
                 tonic::Code::NotFound,
                 Code::TaskServiceErrorCodeQueueNotFound,
             ),
-            (TaskServiceError::QueueFull, tonic::Code::ResourceExhausted, Code::TaskServiceErrorCodeQueueFull),
+            (
+                TaskServiceError::QueueFull,
+                tonic::Code::ResourceExhausted,
+                Code::TaskServiceErrorCodeQueueFull,
+            ),
             (
                 TaskServiceError::QuotaExceeded("q".into()),
                 tonic::Code::ResourceExhausted,

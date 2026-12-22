@@ -25,7 +25,10 @@ use plexspaces_test_utils::source_scan::{crates_dir, rust_files_under};
 /// be a row of a crate table.
 const ALLOWED_WITHOUT_ROW: [(&str, &[RegistrationKind]); 4] = [
     ("tuplespace/src/crdt.rs", &[RegistrationKind::Merge]),
-    ("tuplespace/src/lattice_space.rs", &[RegistrationKind::Merge]),
+    (
+        "tuplespace/src/lattice_space.rs",
+        &[RegistrationKind::Merge],
+    ),
     ("node/", &[RegistrationKind::Route, RegistrationKind::Merge]),
     (
         "grpc-middleware/src/http_server.rs",
@@ -44,12 +47,18 @@ fn allowed_without_row(relative: &str) -> &'static [RegistrationKind] {
 fn tabled_sources() -> Vec<(&'static str, BTreeSet<&'static str>)> {
     let mut tabled = vec![(
         "blob",
-        plexspaces_blob::BLOB_HTTP_ROUTES.iter().map(|route| route.source).collect(),
+        plexspaces_blob::BLOB_HTTP_ROUTES
+            .iter()
+            .map(|route| route.source)
+            .collect(),
     )];
     #[cfg(feature = "dashboard")]
     tabled.push((
         "dashboard",
-        plexspaces_dashboard::DASHBOARD_HTTP_ROUTES.iter().map(|route| route.source).collect(),
+        plexspaces_dashboard::DASHBOARD_HTTP_ROUTES
+            .iter()
+            .map(|route| route.source)
+            .collect(),
     ));
     tabled
 }
@@ -72,8 +81,16 @@ fn route_files() -> Vec<(String, String)> {
                 scan.unreadable_macros.is_empty(),
                 "{relative}: a macro registers a route the scan cannot read"
             );
-            if scan.outside(allowed_without_row(&relative)).next().is_some() {
-                let krate = relative.split('/').next().expect("a crate directory").to_string();
+            if scan
+                .outside(allowed_without_row(&relative))
+                .next()
+                .is_some()
+            {
+                let krate = relative
+                    .split('/')
+                    .next()
+                    .expect("a crate directory")
+                    .to_string();
                 found.push((krate, relative));
             }
         }
@@ -87,9 +104,12 @@ fn every_route_registering_file_belongs_to_a_table_or_the_composition_allowlist(
     let files = route_files();
     assert!(!files.is_empty(), "the scan found no registered route");
     for (krate, relative) in &files {
-        let table = tabled.iter().find(|(name, _)| name == krate).unwrap_or_else(|| {
-            panic!("{relative} registers an HTTP route but crate {krate} has no route table")
-        });
+        let table = tabled
+            .iter()
+            .find(|(name, _)| name == krate)
+            .unwrap_or_else(|| {
+                panic!("{relative} registers an HTTP route but crate {krate} has no route table")
+            });
         assert!(
             table.1.contains(relative.as_str()),
             "{relative} registers an HTTP route that no row of the {krate} table names as source"
@@ -107,14 +127,19 @@ fn every_route_registering_file_belongs_to_a_table_or_the_composition_allowlist(
 
 #[test]
 fn a_non_public_row_is_under_api_or_is_metrics_or_the_websocket() {
-    let mut rows: Vec<&plexspaces_common::RouteDecl> = plexspaces_blob::BLOB_HTTP_ROUTES.iter().collect();
+    let mut rows: Vec<&plexspaces_common::RouteDecl> =
+        plexspaces_blob::BLOB_HTTP_ROUTES.iter().collect();
     #[cfg(feature = "dashboard")]
     rows.extend(plexspaces_dashboard::DASHBOARD_HTTP_ROUTES.iter());
     for route in rows.into_iter().filter(|route| route.requires_token()) {
         let allowed = route.path.starts_with("/api/")
             || route.path == crate::http_routes::policy_gate::METRICS.path
             || route.path == crate::http_routes::ws_routes::WS_UPGRADE_PATH;
-        assert!(allowed, "{} {} needs a token but is outside /api/", route.method, route.path);
+        assert!(
+            allowed,
+            "{} {} needs a token but is outside /api/",
+            route.method, route.path
+        );
     }
 }
 
@@ -122,7 +147,12 @@ fn a_non_public_row_is_under_api_or_is_metrics_or_the_websocket() {
 fn the_node_rows_are_public_and_unique() {
     plexspaces_common::assert_unique(&crate::http_gateway::NODE_PUBLIC_ROUTES);
     for route in &crate::http_gateway::NODE_PUBLIC_ROUTES {
-        assert!(!route.requires_token(), "{} {} is a node row of the public table", route.method, route.path);
+        assert!(
+            !route.requires_token(),
+            "{} {} is a node row of the public table",
+            route.method,
+            route.path
+        );
     }
 }
 
@@ -136,11 +166,20 @@ mod dashboard {
 
     /// A request path that matches the route `pattern`.
     fn concrete(pattern: &str) -> String {
-        pattern.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/")
+        pattern
+            .split('/')
+            .map(|s| if s.starts_with('{') { "x" } else { s })
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     async fn status(router: &axum::Router, method: &str, uri: &str) -> StatusCode {
-        router.clone().oneshot(request(method, uri, None, None)).await.unwrap().status()
+        router
+            .clone()
+            .oneshot(request(method, uri, None, None))
+            .await
+            .unwrap()
+            .status()
     }
 
     #[tokio::test]
@@ -164,9 +203,21 @@ mod dashboard {
         for route in &DASHBOARD_HTTP_ROUTES {
             let got = status(&router, route.method.as_str(), &concrete(route.path)).await;
             if route.requires_token() {
-                assert_eq!(got, StatusCode::UNAUTHORIZED, "{} {}", route.method, route.path);
+                assert_eq!(
+                    got,
+                    StatusCode::UNAUTHORIZED,
+                    "{} {}",
+                    route.method,
+                    route.path
+                );
             } else {
-                assert_ne!(got, StatusCode::UNAUTHORIZED, "{} {} is public", route.method, route.path);
+                assert_ne!(
+                    got,
+                    StatusCode::UNAUTHORIZED,
+                    "{} {} is public",
+                    route.method,
+                    route.path
+                );
             }
         }
     }
@@ -174,9 +225,16 @@ mod dashboard {
     #[test]
     fn the_gateway_reads_every_public_dashboard_row_and_no_other() {
         let public: Vec<_> = crate::http_gateway::public_routes()
-            .filter(|route| DASHBOARD_HTTP_ROUTES.iter().any(|row| std::ptr::eq(row, *route)))
+            .filter(|route| {
+                DASHBOARD_HTTP_ROUTES
+                    .iter()
+                    .any(|row| std::ptr::eq(row, *route))
+            })
             .collect();
-        let expected = DASHBOARD_HTTP_ROUTES.iter().filter(|row| !row.requires_token()).count();
+        let expected = DASHBOARD_HTTP_ROUTES
+            .iter()
+            .filter(|row| !row.requires_token())
+            .count();
         assert_eq!(public.len(), expected);
     }
 }

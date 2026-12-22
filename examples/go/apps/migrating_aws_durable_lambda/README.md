@@ -2,6 +2,8 @@
 
 Exactly-once webhook handling with deduplication: requests with the same `idempotency_key` (or `event_id`) return the cached response; first request is processed and stored.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Use Case
 
 Serverless webhook ingestion (e.g. Stripe, GitHub): duplicate deliveries must be idempotent. One actor holds the idempotency store; durability facet persists it across restarts.

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
-//
-// Unified database migrations for PlexSpaces.
-//
-// Run all schema migrations once when connecting to a database (SQLite or PostgreSQL).
-// Migrations live under db/migrations/sqlite and db/migrations/postgres; the correct set
-// is chosen based on the connection string.
+
+//! Unified SQLite/PostgreSQL migrations, run once per database at node start, plus the shared
+//! SQLite opener and [`SqlPool`].
 
 mod sql_pool;
 pub use sql_pool::{
@@ -46,20 +43,15 @@ fn normalize_sqlite_url(connection_string: &str) -> String {
     if s.starts_with("sqlite://") || s.starts_with("sqlite:") {
         return s.to_string();
     }
-    // Plain path: add scheme. Absolute path -> sqlite:///path
+    // Bare path: add the scheme (`mode=rwc` creates the file).
     if s.starts_with('/') {
         return format!("sqlite://{}?mode=rwc", s);
     }
     format!("sqlite:{}?mode=rwc", s)
 }
 
-/// Runs all pending migrations for the database identified by `connection_string`.
-///
-/// - **PostgreSQL**: use a URL starting with `postgres://` or `postgresql://`.
-/// - **SQLite**: use a path (e.g. `/path/to/db.sqlite`), `:memory:`, or `sqlite:///path`.
-///
-/// The correct migration set (db/migrations/sqlite or db/migrations/postgres) is chosen
-/// automatically. Call this once at application startup before creating any store that
+/// Runs all pending migrations for `connection_string`: a `postgres://` or `postgresql://` URL, or
+/// else SQLite (path, `:memory:` or `sqlite:` URL). Call once at startup, before any store that
 /// uses the same database.
 pub async fn run_migrations(connection_string: &str) -> Result<(), MigrationError> {
     if is_postgres(connection_string) {
@@ -85,7 +77,10 @@ pub async fn migrate_sqlite(pool: &sqlx::SqlitePool) -> Result<(), MigrationErro
     loop {
         match migrator.run(pool).await {
             Ok(()) => return Ok(()),
-            Err(e) if (lost_races as usize) < migrator.migrations.len() && is_lost_migration_race(&e) => {
+            Err(e)
+                if (lost_races as usize) < migrator.migrations.len()
+                    && is_lost_migration_race(&e) =>
+            {
                 lost_races += 1;
                 tokio::time::sleep(LOST_RACE_BACKOFF * lost_races).await;
             }

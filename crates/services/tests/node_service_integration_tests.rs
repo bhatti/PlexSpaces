@@ -4,11 +4,9 @@
 // Integration tests for NodeService ConnectNodes and DisconnectNodes over gRPC.
 // Uses an in-process tonic Server with NodeServiceImpl so no separate process is required.
 
-use plexspaces_actor::{
-    NodeRegistryTrait, ObjectRegistry as CoreObjectRegistry,
-};
-use plexspaces_common::RequestContextExt;
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::{NodeRegistryTrait, ObjectRegistry as CoreObjectRegistry};
+use plexspaces_common::RequestContextExt;
 use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, ConnectNodesRequest, DisconnectNodesRequest,
     ListConnectedNodesRequest, SecurityConfig,
@@ -29,7 +27,8 @@ fn node_service(
         node_id.to_string(),
         tokio::time::Instant::now(),
         host_metrics,
-        process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+        process_sampler,
+        std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 
@@ -48,7 +47,9 @@ fn system_request<T>(message: T) -> Request<T> {
         "x-allowed-namespaces",
         tonic::metadata::MetadataValue::from_static("*"),
     );
-    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
     request
 }
 

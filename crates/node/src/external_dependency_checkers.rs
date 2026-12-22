@@ -5,11 +5,9 @@
 
 //! # External Dependency Health Checkers
 //!
-//! ## Purpose
 //! Health checkers for external dependencies: embedded object store, DynamoDB, SQS.
 //! These checkers verify liveness and readiness of external services.
 //!
-//! ## Architecture Context
 //! These checkers are used by the health service to monitor external dependencies
 //! and update node readiness status accordingly.
 
@@ -19,7 +17,6 @@ use tokio::time::timeout;
 
 /// S3-compatible object store health checker.
 ///
-/// ## Purpose
 /// Checks if the embedded or external S3-compatible object store endpoint is accessible.
 ///
 /// ## Design Notes
@@ -33,10 +30,6 @@ pub struct EmbeddedObjectStoreHealthChecker {
 
 impl EmbeddedObjectStoreHealthChecker {
     /// Create a new object store health checker.
-    ///
-    /// ## Arguments
-    /// * `endpoint` - S3-compatible endpoint URL (e.g., "http://127.0.0.1:9100")
-    /// * `is_critical` - Whether the object store is critical for node readiness
     pub fn new(endpoint: String, is_critical: bool) -> Self {
         Self {
             endpoint,
@@ -84,7 +77,6 @@ impl HealthChecker for EmbeddedObjectStoreHealthChecker {
 
 /// DynamoDB health checker
 ///
-/// ## Purpose
 /// Checks if AWS DynamoDB is accessible and healthy.
 ///
 /// ## Design Notes
@@ -100,11 +92,6 @@ pub struct DynamoDBHealthChecker {
 
 impl DynamoDBHealthChecker {
     /// Create a new DynamoDB health checker
-    ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `table_name` - Optional table name to check (if provided, verifies table exists)
-    /// * `is_critical` - Whether DynamoDB is critical for node readiness
     pub fn new(region: String, table_name: Option<String>, is_critical: bool) -> Self {
         Self {
             region,
@@ -150,7 +137,6 @@ impl HealthChecker for DynamoDBHealthChecker {
 
 /// SQS health checker
 ///
-/// ## Purpose
 /// Checks if AWS SQS is accessible and healthy.
 ///
 /// ## Design Notes
@@ -166,11 +152,6 @@ pub struct SQSHealthChecker {
 
 impl SQSHealthChecker {
     /// Create a new SQS health checker
-    ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `queue_url` - Optional queue URL to check (if provided, verifies queue exists)
-    /// * `is_critical` - Whether SQS is critical for node readiness
     pub fn new(region: String, queue_url: Option<String>, is_critical: bool) -> Self {
         Self {
             region,

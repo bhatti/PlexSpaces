@@ -23,15 +23,9 @@
 //! compressed), enforces retention and truncation, and validates and decompresses checkpoints
 //! on load.
 //!
-//! ## Purpose
-//! Provides automatic checkpoint creation to speed up actor recovery. Instead of replaying the
-//! full journal, actors restore from a checkpoint and replay the entries after it.
+//! One manager serves one actor: the `DurabilityFacet` builds it on attach and drops it on
+//! detach, and serializes calls for the actor.
 //!
-//! ## Architecture Context
-//! Part of PlexSpaces durability. One manager serves one actor: the `DurabilityFacet` builds it
-//! on attach and drops it on detach. Calls for an actor are serialized by the facet.
-//!
-//! ## How It Works
 //! ```text
 //! Normal operation:
 //! 1. Actor processes messages -> journal entries written
@@ -45,7 +39,6 @@
 //! 2. Restore actor state, then replay the journal entries after the checkpoint
 //! ```
 //!
-//! ## Example
 //! ```rust,no_run
 //! use plexspaces_common::{RequestContext, RequestContextExt};
 //! use plexspaces_journaling::*;
@@ -107,16 +100,10 @@ struct Progress {
     last_checkpoint_at: Option<prost_types::Timestamp>,
 }
 
-/// Checkpoint manager for one actor's periodic state snapshots
+/// Checkpoint manager for one actor's periodic state snapshots.
 ///
-/// ## Purpose
-/// Decides when a checkpoint is due from the entry and time intervals, writes it, manages
-/// checkpoint retention and journal truncation, and enforces schema version compatibility.
-///
-/// ## Schema Versioning
-/// - Each checkpoint stores the actor's current schema version
-/// - On load, version is validated against the actor's current version
-/// - Prevents loading incompatible checkpoints (forward compatibility)
+/// Each checkpoint stores the actor's schema version; on load it is validated against the
+/// actor's current version so an incompatible (newer) checkpoint is never restored.
 pub struct CheckpointManager {
     storage: Arc<dyn JournalStorage>,
     /// Tenant and namespace every checkpoint call is scoped to.
@@ -129,16 +116,10 @@ pub struct CheckpointManager {
 }
 
 impl CheckpointManager {
-    /// Create a checkpoint manager for `actor_id`
+    /// Create a checkpoint manager for `actor_id`; `ctx` is the tenant and namespace its
+    /// checkpoints are stored under, and `schema_version` is the actor's state schema (1 is the
+    /// initial schema).
     ///
-    /// ## Arguments
-    /// * `storage` - Journal storage backend as trait object
-    /// * `ctx` - Tenant and namespace the actor's checkpoints are stored under
-    /// * `actor_id` - Actor whose checkpoints this manager writes and loads
-    /// * `config` - Checkpoint configuration from proto
-    /// * `schema_version` - Actor state schema version (1 is the initial schema)
-    ///
-    /// ## Example
     /// ```rust
     /// # use plexspaces_common::{RequestContext, RequestContextExt};
     /// # use plexspaces_journaling::*;
@@ -206,7 +187,8 @@ impl CheckpointManager {
         }
         let progress = self.progress();
         let since_last = current_sequence.saturating_sub(progress.last_sequence.unwrap_or(0));
-        let entries_due = self.config.entry_interval > 0 && since_last >= self.config.entry_interval;
+        let entries_due =
+            self.config.entry_interval > 0 && since_last >= self.config.entry_interval;
         let time_due = self
             .config
             .time_interval
@@ -216,13 +198,8 @@ impl CheckpointManager {
         entries_due || time_due
     }
 
-    /// Creates a checkpoint if one is due.
-    ///
-    /// ## Returns
-    /// `Ok(Some(sequence))` if a checkpoint was created, `Ok(None)` if none was due.
-    ///
-    /// ## Errors
-    /// Compression or storage errors while saving, pruning or truncating.
+    /// Creates a checkpoint if one is due: `Ok(Some(sequence))` if created, `Ok(None)` if not.
+    /// Errors are compression or storage failures while saving, pruning or truncating.
     pub async fn maybe_checkpoint(
         &self,
         current_sequence: u64,
@@ -238,14 +215,7 @@ impl CheckpointManager {
     ///
     /// Used on graceful stop and EXIT so durable actors save their latest state even when the
     /// interval has not been reached. A checkpoint at a sequence that is already checkpointed
-    /// is not written twice.
-    ///
-    /// ## Returns
-    /// `Ok(Some(sequence))` if a checkpoint was written, `Ok(None)` if `sequence` was already
-    /// checkpointed.
-    ///
-    /// ## Errors
-    /// Compression or storage errors while saving, pruning or truncating.
+    /// is not written twice (`Ok(None)`). Errors are compression or storage failures.
     pub async fn save_checkpoint_now(
         &self,
         sequence: u64,
@@ -272,7 +242,10 @@ impl CheckpointManager {
         if self.config.auto_truncate {
             // Entries up to the checkpoint's sequence are covered by it; recovery replays
             // from the entry after it.
-            let truncated = self.storage.truncate_to(&self.ctx, &self.actor_id, sequence).await?;
+            let truncated = self
+                .storage
+                .truncate_to(&self.ctx, &self.actor_id, sequence)
+                .await?;
             self.progress().entries_truncated += truncated;
         }
         Ok(Some(sequence))
@@ -306,11 +279,8 @@ impl CheckpointManager {
 
     /// Returns `checkpoint` with its state decompressed according to the compression it was
     /// stored with (not the manager's current setting), so checkpoints written before a
-    /// configuration change stay readable.
-    ///
-    /// ## Errors
-    /// `JournalError::Decompression` if the data is corrupt or the compression feature is not
-    /// enabled.
+    /// configuration change stay readable. Errors with `JournalError::Decompression` if the data
+    /// is corrupt or the compression feature is not enabled.
     pub fn decode_checkpoint(&self, mut checkpoint: Checkpoint) -> JournalResult<Checkpoint> {
         let compression = parse_compression(checkpoint.compression)?;
         if compression != CompressionType::CompressionTypeNone {
@@ -342,16 +312,10 @@ impl CheckpointManager {
         self.progress().last_sequence.unwrap_or(0)
     }
 
-    /// Validate checkpoint schema version compatibility
+    /// Validate checkpoint schema version compatibility.
     ///
-    /// ## Validation Rules
-    /// - Version 0 (no version recorded): **REJECT**
-    /// - Checkpoint version > current version: **REJECT** (forward incompatibility)
-    /// - Same or older checkpoint version: **ACCEPT**
-    ///
-    /// ## Errors
-    /// `JournalError::IncompatibleSchemaVersion` if the version is 0 or greater than the
-    /// current version.
+    /// Rejects version 0 (none recorded) and any version newer than the current one with
+    /// `JournalError::IncompatibleSchemaVersion`; the same or an older version is accepted.
     pub fn validate_checkpoint_version(&self, checkpoint: &Checkpoint) -> JournalResult<()> {
         let version = checkpoint.state_schema_version;
         if version == 0 || version > self.schema_version {
@@ -371,7 +335,10 @@ impl CheckpointManager {
     /// - `JournalError::IncompatibleSchemaVersion` if the version is incompatible
     /// - `JournalError::Decompression` if the state cannot be decompressed
     pub async fn load_validated_checkpoint(&self) -> JournalResult<Checkpoint> {
-        let checkpoint = self.storage.get_latest_checkpoint(&self.ctx, &self.actor_id).await?;
+        let checkpoint = self
+            .storage
+            .get_latest_checkpoint(&self.ctx, &self.actor_id)
+            .await?;
         self.validate_checkpoint_version(&checkpoint)?;
         self.decode_checkpoint(checkpoint)
     }

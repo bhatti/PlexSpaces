@@ -22,19 +22,19 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::MessageSender;
 use plexspaces_actor::{
     ActorId, ActorRegistry, RequestContext, RequestContextExt,
     ServiceLocator as ServiceLocatorTrait,
 };
+use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, ActorState, GetActorStatesRequest,
     SendMessageRequest,
 };
-use plexspaces_proto::common::v1::Message;
-use plexspaces_actor::{MessageSender};
-use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
-use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{NodePlacement, NodePlacementStrategy};
+use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
 use plexspaces_proto::object_registry::v1::ObjectRegistration;
 use plexspaces_proto::object_registry::v1::ObjectType;
@@ -163,7 +163,11 @@ impl plexspaces_actor::NodeRegistryTrait for MockNodeRegistry {
 
 /// Helper to create a test ActorRegistry
 async fn create_test_registry(local_node_id: &str) -> Arc<ActorRegistry> {
-    Arc::new(ActorRegistry::new(local_node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)))
+    Arc::new(ActorRegistry::new(
+        local_node_id.to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ))
 }
 
 /// Helper to create ActorServiceImpl with proper ServiceLocator setup for tests
@@ -231,7 +235,10 @@ async fn create_test_actor_service_with_auth(
     // VirtualActorManager must always be present in the actor-registry; set it here.
     {
         use plexspaces_actor::VirtualActorManager;
-        let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
+        let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+            actor_registry.clone(),
+            Arc::new(plexspaces_common::ManualClock::new()),
+        ));
         actor_registry
             .set_virtual_actor_manager(virtual_actor_manager)
             .await;
@@ -292,7 +299,10 @@ async fn register_test_actor_in_tenant(
         tenant.to_string(),
         namespace.to_string(),
         mailbox,
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     ));
     use plexspaces_actor::RequestContext;
@@ -309,7 +319,8 @@ async fn register_test_actor_in_tenant(
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 }
 
 fn test_actor_id(name: &str, actor_type: &str, namespace: &str, node_id: &str) -> ActorId {
@@ -346,7 +357,11 @@ async fn create_test_registry_with_node(
         .await
         .unwrap();
 
-    Arc::new(ActorRegistry::new(local_node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)))
+    Arc::new(ActorRegistry::new(
+        local_node_id.to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ))
 }
 
 #[tokio::test]
@@ -487,7 +502,11 @@ async fn a_registry_placement_stays_in_the_cluster_of_this_node() {
         let placement = registry_placement(cluster);
         let service = &service;
         let ctx = &ctx;
-        async move { service.resolve_shard_group_target_nodes(ctx, Some(&placement), "node1").await }
+        async move {
+            service
+                .resolve_shard_group_target_nodes(ctx, Some(&placement), "node1")
+                .await
+        }
     };
 
     // A node that belongs to no cluster has none to name.
@@ -496,7 +515,9 @@ async fn a_registry_placement_stays_in_the_cluster_of_this_node() {
     assign_cluster(&service, "heat").await;
     assert_eq!(resolve("heat").await.unwrap(), ["node1", "node2"]);
     assert_eq!(resolve("").await.unwrap(), ["node1", "node2"]);
-    let refused = resolve("other").await.expect_err("another cluster is refused");
+    let refused = resolve("other")
+        .await
+        .expect_err("another cluster is refused");
     assert!(!refused.to_string().contains("node3"), "{refused}");
 }
 
@@ -504,11 +525,15 @@ async fn a_registry_placement_stays_in_the_cluster_of_this_node() {
 async fn a_registry_placement_over_a_cluster_beyond_the_bound_is_refused_not_truncated() {
     use crate::actor_service::partition::create::MAX_PLACEMENT_NODE_IDS;
     let nodes_in_cluster = |count: usize| {
-        (0..count).map(|i| node_in_cluster(&format!("n{i}"), "heat")).collect::<Vec<_>>()
+        (0..count)
+            .map(|i| node_in_cluster(&format!("n{i}"), "heat"))
+            .collect::<Vec<_>>()
     };
     let ctx = RequestContext::new_without_auth(String::new(), String::new());
 
-    let at_the_bound = create_test_actor_service_impl_with_node_registry(nodes_in_cluster(MAX_PLACEMENT_NODE_IDS)).await;
+    let at_the_bound =
+        create_test_actor_service_impl_with_node_registry(nodes_in_cluster(MAX_PLACEMENT_NODE_IDS))
+            .await;
     assign_cluster(&at_the_bound, "heat").await;
     let targets = at_the_bound
         .resolve_shard_group_target_nodes(&ctx, Some(&registry_placement("")), "node1")
@@ -516,7 +541,10 @@ async fn a_registry_placement_over_a_cluster_beyond_the_bound_is_refused_not_tru
         .unwrap();
     assert_eq!(targets.len(), MAX_PLACEMENT_NODE_IDS);
 
-    let beyond = create_test_actor_service_impl_with_node_registry(nodes_in_cluster(MAX_PLACEMENT_NODE_IDS + 1)).await;
+    let beyond = create_test_actor_service_impl_with_node_registry(nodes_in_cluster(
+        MAX_PLACEMENT_NODE_IDS + 1,
+    ))
+    .await;
     assign_cluster(&beyond, "heat").await;
     let refused = beyond
         .resolve_shard_group_target_nodes(&ctx, Some(&registry_placement("")), "node1")
@@ -554,7 +582,10 @@ async fn test_resolve_shard_group_target_nodes_from_registry_errors_when_empty()
 
     let status = error.downcast::<tonic::Status>().expect("a Status");
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(status.message(), crate::actor_service::partition::create::NO_TARGET_NODES);
+    assert_eq!(
+        status.message(),
+        crate::actor_service::partition::create::NO_TARGET_NODES
+    );
 }
 
 #[tokio::test]
@@ -564,10 +595,16 @@ async fn test_register_and_unregister_local_actor() {
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
     let actor_id = test_actor_id("test", "test_actor", "default", "node1");
 
-    let (mailbox_inner, _rx) =
-        Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .expect("Failed to create mailbox");
+    let (mailbox_inner, _rx) = Mailbox::new(
+        mailbox_config_default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
 
@@ -626,11 +663,15 @@ async fn test_parse_actor_id() {
     assert_eq!(actor_id.to_string(), "counter//worker::default@node1");
 
     assert_eq!(
-        ActorId::from_canonical("counter@node1").unwrap_err().to_string(),
+        ActorId::from_canonical("counter@node1")
+            .unwrap_err()
+            .to_string(),
         "Invalid canonical format: missing // in 'counter@node1'"
     );
     assert_eq!(
-        ActorId::from_canonical("invalid_no_node_separator").unwrap_err().to_string(),
+        ActorId::from_canonical("invalid_no_node_separator")
+            .unwrap_err()
+            .to_string(),
         "Invalid canonical format: missing @ in 'invalid_no_node_separator'"
     );
 }
@@ -640,17 +681,16 @@ async fn test_canonical_actor_id_from_client_target_resolves_bare_live_actor_typ
     let actor_registry = create_test_registry("node1").await;
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
 
-    let (mailbox_inner, _rx) =
-        Mailbox::new(
-            mailbox_config_default(),
-            "controller//controller::app-ns@node1".to_string(),
-            String::new(),
-            "app-ns".to_string(),
-            None,
-            None,
-        )
-        .await
-        .expect("Failed to create mailbox");
+    let (mailbox_inner, _rx) = Mailbox::new(
+        mailbox_config_default(),
+        "controller//controller::app-ns@node1".to_string(),
+        String::new(),
+        "app-ns".to_string(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_actor_id("controller", "controller", "app-ns", "node1");
     let ctx = RequestContext::new_without_auth(
@@ -681,17 +721,16 @@ async fn test_canonical_actor_id_from_client_target_name_colon_type_hits_live_ac
     let actor_registry = create_test_registry("node1").await;
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
 
-    let (mailbox_inner, _rx) =
-        Mailbox::new(
-            mailbox_config_default(),
-            "weather//weather_actor_wasm::app-ns@node1".to_string(),
-            String::new(),
-            "app-ns".to_string(),
-            None,
-            None,
-        )
-        .await
-        .expect("Failed to create mailbox");
+    let (mailbox_inner, _rx) = Mailbox::new(
+        mailbox_config_default(),
+        "weather//weather_actor_wasm::app-ns@node1".to_string(),
+        String::new(),
+        "app-ns".to_string(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_actor_id("weather", "weather_actor_wasm", "app-ns", "node1");
     let ctx = RequestContext::new_without_auth(String::new(), "app-ns".to_string());
@@ -796,7 +835,8 @@ async fn test_canonical_actor_id_from_client_target_bare_definition_name_lookup(
             .unwrap();
     }
 
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "audit-log-test".to_string());
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "audit-log-test".to_string());
     let resolved = service
         .canonical_actor_id_from_client_target(&ctx, "audit-log-test")
         .await;
@@ -834,9 +874,17 @@ fn authenticated_caller(ns: &str, held: &[&str]) -> RequestContext {
 fn routing_context_authorizes_the_namespace_and_stays_restricted() {
     let caller = authenticated_caller("a", &["a"]);
     // The caller's own namespace is the default.
-    assert_eq!(ActorServiceImpl::routing_context(&caller, "").unwrap().namespace(), "a");
+    assert_eq!(
+        ActorServiceImpl::routing_context(&caller, "")
+            .unwrap()
+            .namespace(),
+        "a"
+    );
     let routed = ActorServiceImpl::routing_context(&caller, "a").unwrap();
-    assert!(routed.auth_enabled, "a routing context must stay restricted");
+    assert!(
+        routed.auth_enabled,
+        "a routing context must stay restricted"
+    );
     assert_eq!(routed.allowed_namespaces, caller.allowed_namespaces);
     // Another namespace is refused with the same status whether or not it exists.
     let denied = ActorServiceImpl::routing_context(&caller, "b").unwrap_err();
@@ -860,7 +908,10 @@ async fn a_canonical_actor_id_of_another_namespace_is_refused_before_any_lookup(
         .await
         .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-    assert_eq!(denied.message(), plexspaces_actor::RequestContextError::NamespaceNotAllowed.to_string());
+    assert_eq!(
+        denied.message(),
+        plexspaces_actor::RequestContextError::NamespaceNotAllowed.to_string()
+    );
 
     // Its own namespace passes authorization and fails later, as a missing actor.
     let missing = service
@@ -911,10 +962,16 @@ async fn test_route_message_local_routing() {
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
     let actor_id = test_actor_id("test", "test_actor", "default", "node1");
 
-    let (mailbox_inner, mut mailbox_rx) =
-        Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .expect("Failed to create mailbox");
+    let (mailbox_inner, mut mailbox_rx) = Mailbox::new(
+        mailbox_config_default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
@@ -1016,10 +1073,16 @@ async fn test_send_message_success() {
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
     let actor_id = test_actor_id("test", "test_actor", "default", "node1");
 
-    let (mailbox_inner, mut mailbox_rx) =
-        Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .expect("Failed to create mailbox");
+    let (mailbox_inner, mut mailbox_rx) = Mailbox::new(
+        mailbox_config_default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
@@ -1066,10 +1129,16 @@ async fn test_send_message_with_timeout() {
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
     let actor_id = test_actor_id("test", "test_actor", "default", "node1");
 
-    let (mailbox_inner, _mailbox_rx) =
-        Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .expect("Failed to create mailbox");
+    let (mailbox_inner, _mailbox_rx) = Mailbox::new(
+        mailbox_config_default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
@@ -1124,10 +1193,16 @@ async fn test_send_message_converts_timeout_correctly() {
     let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
     let actor_id = test_actor_id("test", "test_actor", "default", "node1");
 
-    let (mailbox_inner, _rx) =
-        Mailbox::new(mailbox_config_default(), actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .expect("Failed to create mailbox");
+    let (mailbox_inner, _rx) = Mailbox::new(
+        mailbox_config_default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
@@ -1201,7 +1276,10 @@ async fn test_route_remote_error_handling() {
     );
 }
 
-fn down_notification(reason: &str, is_link_signal: bool) -> plexspaces_proto::actor::v1::ActorDownNotification {
+fn down_notification(
+    reason: &str,
+    is_link_signal: bool,
+) -> plexspaces_proto::actor::v1::ActorDownNotification {
     plexspaces_proto::actor::v1::ActorDownNotification {
         monitor_ref: "ref-1".to_string(),
         reason: reason.to_string(),
@@ -1226,16 +1304,22 @@ fn an_abnormal_link_signal_is_delivered_as_an_exit_message() {
 fn a_normal_or_shutdown_link_signal_does_not_propagate() {
     let terminated = test_actor_id("peer", "worker", "ns", "node2");
 
-    assert!(supervision::down_or_exit_signal(&down_notification("normal", true), &terminated).is_none());
-    assert!(supervision::down_or_exit_signal(&down_notification("shutdown", true), &terminated).is_none());
+    assert!(
+        supervision::down_or_exit_signal(&down_notification("normal", true), &terminated).is_none()
+    );
+    assert!(
+        supervision::down_or_exit_signal(&down_notification("shutdown", true), &terminated)
+            .is_none()
+    );
 }
 
 #[test]
 fn a_monitor_notification_is_delivered_as_a_down_message_whatever_the_reason() {
     let terminated = test_actor_id("peer", "worker", "ns", "node2");
 
-    let message = supervision::down_or_exit_signal(&down_notification("normal", false), &terminated)
-        .expect("monitors always hear");
+    let message =
+        supervision::down_or_exit_signal(&down_notification("normal", false), &terminated)
+            .expect("monitors always hear");
 
     assert_eq!(message.message_type, "__DOWN__");
     assert_eq!(message.headers["monitor_ref"], "ref-1");

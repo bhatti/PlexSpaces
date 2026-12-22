@@ -78,7 +78,13 @@ fn spawn_shard_asks(
 
         handles.push(tokio::spawn(async move {
             let result = registry_clone
-                .ask_with_sender(&ctx_task, &shard_actor_id_parsed, msg, timeout, correlation_id)
+                .ask_with_sender(
+                    &ctx_task,
+                    &shard_actor_id_parsed,
+                    msg,
+                    timeout,
+                    correlation_id,
+                )
                 .await
                 .map_err(|e| e.into_ref_error(&shard_actor_id_parsed));
             (shard_id as u32, sid, request_start, result)
@@ -97,11 +103,7 @@ fn error_reply_message(reply: &Message) -> String {
 }
 
 /// Turns a finished ask into the shard's result, logging failures.
-fn shard_result_of_ask(
-    group_id: &str,
-    operation_name: &str,
-    ask: ShardAsk,
-) -> ShardResult {
+fn shard_result_of_ask(group_id: &str, operation_name: &str, ask: ShardAsk) -> ShardResult {
     let (shard_id, shard_actor_id, request_start, result) = ask;
     let latency = request_start.elapsed();
     match result {

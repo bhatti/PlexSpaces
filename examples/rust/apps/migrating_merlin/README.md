@@ -50,3 +50,7 @@ cd examples/rust/apps/migrating_merlin
 
 - [Python migrating_merlin](../../../python/apps/migrating_merlin/README.md) for full comparison and metrics.
 - [Rust EFlows4HPC example](../migrating_eflows4hpc/README.md) for similar structure.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md)

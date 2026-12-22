@@ -24,15 +24,8 @@ use super::super::{Supervisor, SupervisorError};
 use crate::{ActorId, ActorInstance, RequestContextExt};
 
 impl Supervisor {
-    /// Starts a child dynamically on a running supervisor: the same path as [`Self::add_child`]
-    /// (facets, registration, exit watch), returning the new child's id.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let child_actor_id = ActorId::new("worker1", "worker", "ns", "node1").unwrap();
-    /// let spec = ChildSpec::worker(child_actor_id, start_fn);
-    /// let child_id = supervisor.start_child(spec).await?;
-    /// ```
+    /// Starts a child on a running supervisor through [`Self::add_child`] (facets, registration,
+    /// exit watch) and returns its id.
     #[instrument(skip(self, spec), fields(supervisor_id = %self.id, child_id = %spec.actor_id))]
     pub async fn start_child(&self, spec: crate::ChildSpec) -> Result<ActorId, SupervisorError> {
         self.add_child(spec).await.map(|child| child.id().clone())

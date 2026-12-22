@@ -135,10 +135,8 @@ async fn test_delete_group_removes_members() {
 #[tokio::test]
 async fn test_multi_tenant_isolation() {
     let registry = create_test_registry().await;
-    let ctx1 =
-        RequestContext::new_without_auth("tenant-1".to_string(), TEST_NAMESPACE.to_string());
-    let ctx2 =
-        RequestContext::new_without_auth("tenant-2".to_string(), TEST_NAMESPACE.to_string());
+    let ctx1 = RequestContext::new_without_auth("tenant-1".to_string(), TEST_NAMESPACE.to_string());
+    let ctx2 = RequestContext::new_without_auth("tenant-2".to_string(), TEST_NAMESPACE.to_string());
 
     // Create same group name in different tenants
     registry.create_group(&ctx1, "shared-group").await.unwrap();
@@ -213,10 +211,22 @@ fn process_group_series_carry_exactly_tenant_namespace_and_reason() {
         let ctx = test_ctx();
         registry.create_group(&ctx, "workers").await.unwrap();
         registry.create_group(&ctx, "workers").await.unwrap_err();
-        registry.join_group(&ctx, "workers", &test_actor_id("w1"), vec![]).await.unwrap();
-        registry.join_group(&ctx, "missing", &test_actor_id("w1"), vec![]).await.unwrap_err();
-        registry.recipients_for_publish(&ctx, "workers", None).await.unwrap();
-        registry.leave_group(&ctx, "workers", &test_actor_id("w1")).await.unwrap();
+        registry
+            .join_group(&ctx, "workers", &test_actor_id("w1"), vec![])
+            .await
+            .unwrap();
+        registry
+            .join_group(&ctx, "missing", &test_actor_id("w1"), vec![])
+            .await
+            .unwrap_err();
+        registry
+            .recipients_for_publish(&ctx, "workers", None)
+            .await
+            .unwrap();
+        registry
+            .leave_group(&ctx, "workers", &test_actor_id("w1"))
+            .await
+            .unwrap();
         registry.delete_group(&ctx, "workers").await.unwrap();
     });
 
@@ -231,8 +241,16 @@ fn process_group_series_carry_exactly_tenant_namespace_and_reason() {
         ("plexspaces_process_groups_leaves_total", &scope),
         ("plexspaces_process_groups_deleted_total", &scope),
     ] {
-        let found = series.get(name).unwrap_or_else(|| panic!("{name} missing in {:?}", series.keys()));
+        let found = series
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} missing in {:?}", series.keys()));
         assert_eq!(found, &[key_set.clone()], "{name}");
     }
-    assert!(series.keys().all(|n| !n.ends_with("_seconds") && !n.ends_with("fanout_size")), "{:?}", series.keys());
+    assert!(
+        series
+            .keys()
+            .all(|n| !n.ends_with("_seconds") && !n.ends_with("fanout_size")),
+        "{:?}",
+        series.keys()
+    );
 }

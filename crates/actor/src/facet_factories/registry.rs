@@ -30,23 +30,15 @@ use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 
 use crate::{ObjectRegistry, RequestContext};
 
-/// Factory for creating RegistryFacet instances
-///
-/// ## Purpose
-/// Creates RegistryFacet instances over the node's ObjectRegistry (configured in the runtime
-/// config).
+/// Builds `RegistryFacet`s over the node's `ObjectRegistry`.
 pub struct RegistryFacetFactory {
     object_registry: Arc<dyn ObjectRegistry>,
     auth_enabled: bool,
 }
 
 impl RegistryFacetFactory {
-    /// Create a new RegistryFacetFactory
-    ///
-    /// ## Arguments
-    /// * `object_registry` - The node's object registry
-    /// * `auth_enabled` - Whether the node authenticates requests; the facet's request context
-    ///   then requires a tenant
+    /// Creates the factory. With `auth_enabled` (the node authenticates requests) the facet's
+    /// request context must carry a tenant.
     pub fn new(object_registry: Arc<dyn ObjectRegistry>, auth_enabled: bool) -> Self {
         Self {
             object_registry,
@@ -82,7 +74,7 @@ impl FacetFactory for RegistryFacetFactory {
     }
 }
 
-/// Adapter that converts core::ObjectRegistry to facet::RegistryBackend trait
+/// Lets the facet crate's `RegistryBackend` use the node's `ObjectRegistry`.
 struct ObjectRegistryAdapter {
     inner: Arc<dyn ObjectRegistry>,
 }
@@ -149,10 +141,7 @@ impl plexspaces_facet::capabilities::registry::RegistryBackend for ObjectRegistr
         offset: usize,
         limit: usize,
     ) -> Result<Vec<ObjectRegistration>, String> {
-        let object_type_enum = object_type
-            .as_deref()
-            .map(parse_object_type)
-            .transpose()?;
+        let object_type_enum = object_type.as_deref().map(parse_object_type).transpose()?;
 
         let health_status_enum = health_status.as_ref().map(|s| match s.as_str() {
             "Healthy" | "healthy" => {

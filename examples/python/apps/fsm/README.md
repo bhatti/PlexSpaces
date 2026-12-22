@@ -50,9 +50,6 @@ class OrderFSM:
         return {"status": "ok", "state": "pending"}
 ```
 
-**Before SDK**: 128 lines with manual WIT interface  
-**After SDK**: 95 lines with decorators (cleaner transitions)
-
 ### Why @fsm_actor?
 
 | Decorator | Behavior Type | Use Case |

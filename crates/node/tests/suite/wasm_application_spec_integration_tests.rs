@@ -157,7 +157,8 @@ async fn create_dashboard_service(node: Arc<plexspaces_node::Node>) -> Dashboard
         host_metrics,
         process_sampler,
         None,
-        tokio::time::Instant::now(), std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+        tokio::time::Instant::now(),
+        std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 
@@ -185,7 +186,8 @@ async fn wait_for_http_server(http_url: &str, timeout: Duration) -> bool {
             .await
         {
             Ok(response) => {
-                response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND
+                response.status().is_success()
+                    || response.status() == reqwest::StatusCode::NOT_FOUND
             }
             Err(_) => false,
         }
@@ -566,7 +568,10 @@ async fn test_wasm_deployment_applicationspec_fields() {
         "Application should be registered with application_id 'spec-test-id'"
     );
     assert!(
-        app_manager.get_state(&deploy_ctx(), app_name).await.is_none(),
+        app_manager
+            .get_state(&deploy_ctx(), app_name)
+            .await
+            .is_none(),
         "the name '{}' must not be a lookup key",
         app_name
     );
@@ -752,7 +757,6 @@ async fn test_wasm_deployment_multiple_applications() {
             "Deployment of {} should succeed",
             app_name
         );
-
     }
 
     // ASSERT: All applications should be registered
@@ -1069,12 +1073,19 @@ async fn test_wasm_deployment_name_vs_application_id() {
 
     // The name is a label: no lookup key, no listing entry, no registry row
     assert!(
-        app_manager.get_state(&deploy_ctx(), app_name).await.is_none(),
+        app_manager
+            .get_state(&deploy_ctx(), app_name)
+            .await
+            .is_none(),
         "the name '{}' must not be a lookup key",
         app_name
     );
     let listed = app_manager.list_applications(&deploy_ctx()).await;
-    assert_eq!(listed, vec![app_id.to_string()], "only the application_id is listed");
+    assert_eq!(
+        listed,
+        vec![app_id.to_string()],
+        "only the application_id is listed"
+    );
 
     let registry = node
         .service_locator()

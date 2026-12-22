@@ -48,7 +48,10 @@ fn parse_actor_ids(actor_ids: &[String]) -> Vec<(String, ActorId)> {
     if malformed > 0 {
         metrics::counter!("plexspaces_actor_states_malformed_ids_total").increment(malformed);
         if tracing::enabled!(tracing::Level::WARN) {
-            tracing::warn!(count = malformed, "GetActorStates: skipped malformed actor ids");
+            tracing::warn!(
+                count = malformed,
+                "GetActorStates: skipped malformed actor ids"
+            );
         }
     }
     valid
@@ -75,7 +78,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<GetActorStatesResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         if req.actor_ids.len() > plexspaces_actor::MAX_ACTOR_STATES_PER_REQUEST {
@@ -98,7 +105,12 @@ impl ActorServiceImpl {
             .map(|(actor_id_str, actor_id)| {
                 let registry = registry.clone();
                 let ctx = ctx.clone();
-                async move { (actor_id_str, actor_state_of(&registry, &ctx, &actor_id).await) }
+                async move {
+                    (
+                        actor_id_str,
+                        actor_state_of(&registry, &ctx, &actor_id).await,
+                    )
+                }
             })
             .buffer_unordered(ACTOR_STATES_CONCURRENCY)
             .collect()

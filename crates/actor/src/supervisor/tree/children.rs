@@ -17,6 +17,9 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Adding and removing worker children.
+//!
+//! `add_child` runs in its own task so a caller that times out cannot cancel it half-way and
+//! leave a running actor that nobody owns.
 
 use std::sync::Arc;
 
@@ -30,17 +33,9 @@ use crate::child_spec::StartedChild;
 use crate::{ActorId, ActorInstance, ActorRef, RequestContext, RequestContextExt};
 
 impl Supervisor {
-    /// Add a child actor using ChildSpec (proto-first design)
-    ///
-    /// ## Arguments
-    /// * `spec` - ChildSpec defining the child (uses async factory, supports facets)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let child_actor_id = ActorId::new("worker1", "worker", "ns", "node1").unwrap();
-    /// let spec = ChildSpec::worker_sync(child_actor_id, Arc::new(|| Ok(actor)));
-    /// supervisor.add_child(spec).await?;
-    /// ```
+    /// Starts a worker from `spec` and supervises it. Returns a registry-routed `ActorRef`, so it
+    /// keeps working after the child is restarted. Fails if a child with that id exists or the
+    /// supervisor is shutting down.
     #[instrument(
         skip(self, spec),
         fields(
@@ -96,15 +91,14 @@ impl Supervisor {
             actor.context().tenant_id.clone(),
             actor.context().namespace.clone(),
         );
-        let (abort_handle, exit) =
-            match self.start_and_watch(&mut actor, &scope, &child_id).await {
-                Ok(started) => started,
-                Err(e) => {
-                    // The facets' on_attach ran: undo it, nothing else owns this actor.
-                    self.detach_all_facets(&actor).await;
-                    return Err(e);
-                }
-            };
+        let (abort_handle, exit) = match self.start_and_watch(&mut actor, &scope, &child_id).await {
+            Ok(started) => started,
+            Err(e) => {
+                // The facets' on_attach ran: undo it, nothing else owns this actor.
+                self.detach_all_facets(&actor).await;
+                return Err(e);
+            }
+        };
         let instance = abort_handle.id();
 
         let actor = Arc::new(tokio::sync::RwLock::new(actor));
@@ -125,7 +119,10 @@ impl Supervisor {
             .await;
             return Err(refusal);
         }
-        self.declared.write().await.insert(child_id.clone(), spec.clone());
+        self.declared
+            .write()
+            .await
+            .insert(child_id.clone(), spec.clone());
         children.insert(
             child_id.clone(),
             SupervisedActor {
@@ -163,8 +160,13 @@ impl Supervisor {
         actor: &mut ActorInstance,
         scope: &RequestContext,
         child_id: &ActorId,
-    ) -> Result<(tokio::task::AbortHandle, tokio::sync::oneshot::Receiver<ActorExit>), SupervisorError>
-    {
+    ) -> Result<
+        (
+            tokio::task::AbortHandle,
+            tokio::sync::oneshot::Receiver<ActorExit>,
+        ),
+        SupervisorError,
+    > {
         let handle = actor
             .start()
             .await
@@ -176,7 +178,9 @@ impl Supervisor {
             // Same as a failed replacement: a started actor with no registry entry is stopped.
             handle.abort();
             return Err(match e {
-                crate::ActorRegistryError::LimitReached(text) => SupervisorError::ActorLimitReached(text),
+                crate::ActorRegistryError::LimitReached(text) => {
+                    SupervisorError::ActorLimitReached(text)
+                }
                 other => SupervisorError::ActorCreationFailed(other.to_string()),
             });
         }
@@ -193,26 +197,36 @@ impl Supervisor {
         Ok((abort_handle, exit))
     }
 
-    /// Removes a child: stops it gracefully, then aborts its loop task, and removes it from
-    /// the supervisor and, through the termination teardown (monitors get DOWN), from the actor
-    /// registry.
+    /// Stops a child and removes it from the supervisor and, through the termination teardown
+    /// (monitors get DOWN), from the actor registry.
     ///
-    /// The graceful stop runs first because aborting the loop task first would cancel the
-    /// in-flight handler and the mailbox drain.
+    /// The graceful stop runs before the abort, because aborting the loop task first would
+    /// cancel the in-flight handler and the mailbox drain.
     #[instrument(skip(self), fields(supervisor_id = %self.id, child_id = %id))]
     pub async fn remove_child(&self, id: &ActorId) -> Result<(), SupervisorError> {
         // A removed child is not declared any more, so a rebuild does not bring it back.
         let declared = self.declared.write().await.shift_remove(id).is_some();
         let Some(mut child) = self.children.write().await.shift_remove(id) else {
             // Gone for good earlier: only its declaration was left to remove.
-            return if declared { Ok(()) } else { Err(SupervisorError::ChildNotFound(id.clone())) };
+            return if declared {
+                Ok(())
+            } else {
+                Err(SupervisorError::ChildNotFound(id.clone()))
+            };
         };
         self.unregister_child_relationship(&child.scope, id).await;
 
         let shutdown_timeout_ms = child.spec.shutdown_timeout_ms();
         let deadline = self.default_deadline();
-        self.stop_child(id, &child.scope, &child.actor, child.handle.take(), shutdown_timeout_ms, deadline)
-            .await;
+        self.stop_child(
+            id,
+            &child.scope,
+            &child.actor,
+            child.handle.take(),
+            shutdown_timeout_ms,
+            deadline,
+        )
+        .await;
         self.emit(
             SupervisorEventType::SupervisorEventChildStopped,
             id.to_string(),

@@ -42,7 +42,11 @@ impl ApplicationServiceImpl {
         )
         .await
         .map_err(|e| {
-            plexspaces_actor::request_context_status(&e, plexspaces_actor::FallbackStatus::InvalidArgument, "Invalid request context: ")
+            plexspaces_actor::request_context_status(
+                &e,
+                plexspaces_actor::FallbackStatus::InvalidArgument,
+                "Invalid request context: ",
+            )
         })
     }
 
@@ -55,9 +59,13 @@ impl ApplicationServiceImpl {
         extensions: &tonic::codegen::http::Extensions,
     ) -> Result<DeployOrigin, Status> {
         if plexspaces_actor::AuthLayerApplied::of(extensions).is_none() {
-            return Err(Status::unauthenticated("the request did not pass the authentication layer"));
+            return Err(Status::unauthenticated(
+                "the request did not pass the authentication layer",
+            ));
         }
-        Ok(DeployOrigin::Api(self.caller_context(metadata, extensions).await?))
+        Ok(DeployOrigin::Api(
+            self.caller_context(metadata, extensions).await?,
+        ))
     }
 
     /// The origin of an operator deploy of `spec_tenant`: `NO_AUTH_TENANT_ID` when empty with
@@ -75,10 +83,9 @@ impl ApplicationServiceImpl {
             ));
         };
         // system-scope: the operator scope of the tenant has no caller and so no grant.
-        Ok(DeployOrigin::Operator(plexspaces_actor::RequestContext::new_without_auth(
-            tenant,
-            String::new(),
-        )))
+        Ok(DeployOrigin::Operator(
+            plexspaces_actor::RequestContext::new_without_auth(tenant, String::new()),
+        ))
     }
 }
 
@@ -137,7 +144,12 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes))
+        ApplicationServiceImpl::new(
+            service_locator,
+            None,
+            std::time::Duration::from_secs(25),
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        )
     }
 
     #[tokio::test]
@@ -145,11 +157,18 @@ mod tests {
         let service = service_with_auth(true).await;
 
         let origin = service.operator_deploy_origin("").await.unwrap();
-        assert_eq!(origin.context().tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
+        assert_eq!(
+            origin.context().tenant_id(),
+            plexspaces_common::NO_AUTH_TENANT_ID
+        );
         assert!(matches!(origin, DeployOrigin::Operator(_)));
 
         let origin = service.operator_deploy_origin("acme").await.unwrap();
-        assert_eq!(origin.context().tenant_id(), "acme", "the operator's tenant wins");
+        assert_eq!(
+            origin.context().tenant_id(),
+            "acme",
+            "the operator's tenant wins"
+        );
     }
 
     #[tokio::test]
@@ -169,13 +188,20 @@ mod tests {
         let mut metadata = tonic::metadata::MetadataMap::new();
         metadata.insert("x-tenant-id", MetadataValue::from_static("from-jwt"));
 
-        let origin = service.api_deploy_origin(&metadata, &layer_marker()).await.unwrap();
+        let origin = service
+            .api_deploy_origin(&metadata, &layer_marker())
+            .await
+            .unwrap();
         assert_eq!(origin.context().tenant_id(), "from-jwt");
         assert!(matches!(origin, DeployOrigin::Api(_)));
 
         let mut no_tenant = tonic::metadata::MetadataMap::new();
         no_tenant.insert("x-namespace", MetadataValue::from_static("ns"));
-        let status = service.api_deploy_origin(&no_tenant, &layer_marker()).await.err().unwrap();
+        let status = service
+            .api_deploy_origin(&no_tenant, &layer_marker())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
@@ -186,9 +212,17 @@ mod tests {
             let mut metadata = tonic::metadata::MetadataMap::new();
             metadata.insert("x-tenant-id", MetadataValue::from_static("acme"));
 
-            let status = service.api_deploy_origin(&metadata, &no_marker()).await.err().unwrap();
+            let status = service
+                .api_deploy_origin(&metadata, &no_marker())
+                .await
+                .err()
+                .unwrap();
 
-            assert_eq!(status.code(), tonic::Code::Unauthenticated, "disable_auth {disable_auth}");
+            assert_eq!(
+                status.code(),
+                tonic::Code::Unauthenticated,
+                "disable_auth {disable_auth}"
+            );
         }
     }
 
@@ -203,7 +237,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(origin.context().tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
+        assert_eq!(
+            origin.context().tenant_id(),
+            plexspaces_common::NO_AUTH_TENANT_ID
+        );
         assert!(matches!(origin, DeployOrigin::Api(_)));
     }
 }

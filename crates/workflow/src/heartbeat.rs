@@ -18,14 +18,12 @@
 
 //! The heartbeat of an execution a node owns
 //!
-//! ## Purpose
 //! Recovery nominates an execution as stale when its owner stopped refreshing the heartbeat.
 //! [`ExecutionHeartbeat`] makes the executor refresh it for as long as the execution runs, and
 //! tells the executor when the node no longer owns the execution, so that a node that was
 //! displaced stops running steps instead of racing the node that took over.
 //!
-//! ## Architecture Context
-//! The executor runs [`ExecutionHeartbeat::keep_alive`] as a task of its own ([`HeartbeatTask`])
+//! The executor runs `ExecutionHeartbeat::keep_alive` as a task of its own (`HeartbeatTask`)
 //! next to the walk of the steps. The task is owned by the run: the run aborts and joins it when
 //! it ends, and aborts it when the run is dropped, so it cannot keep a dead execution looking
 //! alive. A step that computes or blocks inside one poll of the run's future cannot starve it,
@@ -59,10 +57,10 @@
 //! - **The task ends with the run, and the runner can wait for it.** Normal end: the run aborts
 //!   the task and awaits it. Drop or abort of the run: the guard aborts the task (a destructor
 //!   cannot await). The runner hands the heartbeat a lease it keeps for as long as the task
-//!   lives ([`ExecutionHeartbeat::holding`]), so a run stays in the runner's live map until the
+//!   lives (`ExecutionHeartbeat::holding`), so a run stays in the runner's live map until the
 //!   task is gone and "nothing writes after release" holds for the heartbeat too.
 //! - **Ownership is proven before the first step**: the executor beats ONCE right before it
-//!   reads the history ([`ExecutionHeartbeat::prove_ownership`]) and then every interval. A
+//!   reads the history (`ExecutionHeartbeat::prove_ownership`) and then every interval. A
 //!   node that lost the execution stops before it writes anything.
 //!
 //! ## Limits of the fence (read before relying on it)
@@ -98,8 +96,8 @@ use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_common::Clock;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tracing::instrument::WithSubscriber;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use tracing::instrument::WithSubscriber;
 
 use crate::storage::WorkflowStorage;
 use crate::types::WorkflowError;
@@ -197,7 +195,8 @@ impl ExecutionHeartbeat {
         execution_id: &str,
     ) -> Result<i64, WorkflowError> {
         let mut last_beat_ms = self.clock.now_ms();
-        self.beat(storage, ctx, execution_id, &mut last_beat_ms).await?;
+        self.beat(storage, ctx, execution_id, &mut last_beat_ms)
+            .await?;
         Ok(last_beat_ms)
     }
 
@@ -220,7 +219,10 @@ impl ExecutionHeartbeat {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            if let Err(lost) = self.beat(storage, ctx, execution_id, &mut last_beat_ms).await {
+            if let Err(lost) = self
+                .beat(storage, ctx, execution_id, &mut last_beat_ms)
+                .await
+            {
                 return lost;
             }
         }
@@ -256,7 +258,9 @@ impl ExecutionHeartbeat {
                 );
                 Err(error)
             }
-            Err(error @ (WorkflowError::NotFound(_) | WorkflowError::PermissionDenied)) => Err(error),
+            Err(error @ (WorkflowError::NotFound(_) | WorkflowError::PermissionDenied)) => {
+                Err(error)
+            }
             Err(error) => {
                 tracing::warn!(
                     tenant_id = %ctx.tenant_id(),

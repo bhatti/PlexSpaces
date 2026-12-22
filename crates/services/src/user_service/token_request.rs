@@ -18,7 +18,6 @@
 
 //! The rules a new API token request must meet, shared by both doors that mint one.
 //!
-//! ## Purpose
 //! The HTTP route (which signs the JWT with the node's key) and the gRPC `CreateApiToken` (which
 //! creates the revocable row) validate the same fields; one function keeps their limits from
 //! drifting apart.
@@ -83,9 +82,15 @@ pub fn validate_roles(roles: &[String]) -> Result<(), TokenRequestError> {
     }
     let valid = |role: &String| {
         (1..=MAX_ROLE_BYTES).contains(&role.len())
-            && role.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && role
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
-    if roles.iter().all(valid) { Ok(()) } else { Err(TokenRequestError::InvalidRole) }
+    if roles.iter().all(valid) {
+        Ok(())
+    } else {
+        Err(TokenRequestError::InvalidRole)
+    }
 }
 
 /// The role that makes a token an admin token (JWT `is_admin`).
@@ -167,7 +172,9 @@ pub fn validate_token_request(
     }
     let valid_scope = |scope: &String| {
         (1..=MAX_SCOPE_BYTES).contains(&scope.len())
-            && scope.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
     };
     if !scopes.iter().all(valid_scope) {
         return Err(TokenRequestError::InvalidScope);
@@ -206,11 +213,26 @@ mod tests {
     fn each_rule_names_what_it_refuses() {
         let refused = |name: &str, s: &[&str], ttl| validate_token_request(name, &scopes(s), ttl);
         assert_eq!(refused("", &[], None), Err(TokenRequestError::NameRequired));
-        assert_eq!(refused(&"n".repeat(256), &[], None), Err(TokenRequestError::NameTooLong));
-        assert_eq!(refused("n", &["s"; 33], None), Err(TokenRequestError::TooManyScopes));
-        assert_eq!(refused("n", &[""], None), Err(TokenRequestError::InvalidScope));
-        assert_eq!(refused("n", &["a b"], None), Err(TokenRequestError::InvalidScope));
-        assert_eq!(refused("n", &[&"s".repeat(65)], None), Err(TokenRequestError::InvalidScope));
+        assert_eq!(
+            refused(&"n".repeat(256), &[], None),
+            Err(TokenRequestError::NameTooLong)
+        );
+        assert_eq!(
+            refused("n", &["s"; 33], None),
+            Err(TokenRequestError::TooManyScopes)
+        );
+        assert_eq!(
+            refused("n", &[""], None),
+            Err(TokenRequestError::InvalidScope)
+        );
+        assert_eq!(
+            refused("n", &["a b"], None),
+            Err(TokenRequestError::InvalidScope)
+        );
+        assert_eq!(
+            refused("n", &[&"s".repeat(65)], None),
+            Err(TokenRequestError::InvalidScope)
+        );
     }
 
     #[test]
@@ -221,7 +243,10 @@ mod tests {
         assert!(roles_make_admin(&admin));
 
         let held = roles(&["developer"]);
-        assert_eq!(grant_token_roles(&roles(&["developer"]), &held, false).unwrap(), roles(&["developer"]));
+        assert_eq!(
+            grant_token_roles(&roles(&["developer"]), &held, false).unwrap(),
+            roles(&["developer"])
+        );
         assert!(grant_token_roles(&[], &held, false).unwrap().is_empty());
         assert_eq!(
             grant_token_roles(&roles(&["admin"]), &roles(&["admin"]), false),
@@ -237,9 +262,16 @@ mod tests {
     #[test]
     fn roles_are_bounded_in_count_length_and_characters() {
         assert!(validate_roles(&scopes(&["admin", "ci.runner-1"])).is_ok());
-        assert_eq!(validate_roles(&scopes(&["r"; 17])), Err(TokenRequestError::TooManyRoles));
+        assert_eq!(
+            validate_roles(&scopes(&["r"; 17])),
+            Err(TokenRequestError::TooManyRoles)
+        );
         for bad in ["", "a b", "a,b", &"r".repeat(65)] {
-            assert_eq!(validate_roles(&scopes(&[bad])), Err(TokenRequestError::InvalidRole), "{bad}");
+            assert_eq!(
+                validate_roles(&scopes(&[bad])),
+                Err(TokenRequestError::InvalidRole),
+                "{bad}"
+            );
         }
     }
 

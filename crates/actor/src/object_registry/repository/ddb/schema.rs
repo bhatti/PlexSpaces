@@ -91,7 +91,12 @@ pub(super) const INDEXES: [IndexSpec; 2] = [
         // `object_type` and `object_category` are written only when an object registers, so serving a
         // discover by node from this index (the filter runs on the index entry; the blobs come
         // from a batch get) adds no writes to a heartbeat.
-        projected: &["health_status", "namespace", "object_type", "object_category"],
+        projected: &[
+            "health_status",
+            "namespace",
+            "object_type",
+            "object_category",
+        ],
     },
 ];
 
@@ -157,7 +162,9 @@ fn index(spec: &IndexSpec) -> RepositoryResult<GlobalSecondaryIndex> {
         .projection(
             Projection::builder()
                 .projection_type(ProjectionType::Include)
-                .set_non_key_attributes(Some(spec.projected.iter().map(|a| a.to_string()).collect()))
+                .set_non_key_attributes(Some(
+                    spec.projected.iter().map(|a| a.to_string()).collect(),
+                ))
                 .build(),
         );
     if let Some((range, _)) = spec.range {
@@ -170,10 +177,7 @@ fn index(spec: &IndexSpec) -> RepositoryResult<GlobalSecondaryIndex> {
 ///
 /// An existing table must already carry every GSI; there are no migrations, so a table
 /// created by an older layout has to be dropped and recreated.
-pub(super) async fn ensure_table_exists(
-    client: &Client,
-    table_name: &str,
-) -> RepositoryResult<()> {
+pub(super) async fn ensure_table_exists(client: &Client, table_name: &str) -> RepositoryResult<()> {
     match client.describe_table().table_name(table_name).send().await {
         Ok(described) => {
             let existing: Vec<(String, Vec<String>)> = described

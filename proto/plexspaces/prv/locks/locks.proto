@@ -18,11 +18,9 @@
 
 // PlexSpaces Distributed Lock/Lease API (Private/Internal)
 //
-// ## Purpose
 // Messages for lease-based distributed locks (crates/keyvalue, `locks` module), used by the
 // background scheduler, timer facets, the lock facet and the WASM host.
 //
-// ## Design Decisions
 // - **Holder fencing**: only the holder can renew or release; release also needs the current
 //   version. Every acquire or renew issues a new version.
 // - **Lease expiration**: a lock lapses lease_duration_secs after the last acquire or renew; a

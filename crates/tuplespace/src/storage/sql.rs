@@ -157,7 +157,9 @@ impl SqlStorage {
         // File databases get a small pool; the opener keeps an in-memory one to one connection.
         let pool = SqlPool::open_sqlite_with(options, SQLITE_FILE_POOL_SIZE)
             .await
-            .map_err(|e| TupleSpaceError::ConnectionError(format!("SQLite connection failed: {e}")))?;
+            .map_err(|e| {
+                TupleSpaceError::ConnectionError(format!("SQLite connection failed: {e}"))
+            })?;
         Ok(Self::root(pool))
     }
 
@@ -189,9 +191,9 @@ impl SqlStorage {
     }
 
     fn new_row(tuple: &Tuple) -> Result<NewRow, TupleSpaceError> {
-        let (expires_at, renewable) = tuple
-            .lease()
-            .map_or((None, false), |l| (Some(timestamp(l.expires_at())), l.is_renewable()));
+        let (expires_at, renewable) = tuple.lease().map_or((None, false), |l| {
+            (Some(timestamp(l.expires_at())), l.is_renewable())
+        });
         Ok(NewRow {
             id: ulid::Ulid::new().to_string(),
             data: serde_json::to_string(tuple).map_err(|e| {
@@ -279,8 +281,9 @@ impl SqlStorage {
     /// in-memory pool). A candidate another taker deleted first is skipped and the scan repeats
     /// for the shortfall; the repeat sees only rows that are still there, so it ends.
     async fn claim(&self, pattern: &Pattern, limit: usize) -> Result<Vec<Tuple>, TupleSpaceError> {
-        let delete: Arc<str> =
-            self.sql("DELETE FROM tuples WHERE id = ? AND tenant_id = ? AND namespace = ?").into();
+        let delete: Arc<str> = self
+            .sql("DELETE FROM tuples WHERE id = ? AND tenant_id = ? AND namespace = ?")
+            .into();
         let mut claimed = Vec::new();
         while claimed.len() < limit {
             let candidates = self.scan(pattern, limit - claimed.len()).await?;
@@ -435,14 +438,18 @@ impl TupleSpaceStorage for SqlStorage {
             TupleSpaceError::LeaseError("No lease associated with tuple".to_string())
         })?;
         if !lease.is_renewable() {
-            return Err(TupleSpaceError::LeaseError("Lease is not renewable".to_string()));
+            return Err(TupleSpaceError::LeaseError(
+                "Lease is not renewable".to_string(),
+            ));
         }
         let extension = match new_ttl {
             Some(ttl) => chrono::Duration::milliseconds(ttl.as_millis() as i64),
             None => chrono::Duration::seconds(lease.ttl_seconds() as i64),
         };
         let mut renewed = lease.clone();
-        renewed.renew(extension).map_err(TupleSpaceError::LeaseError)?;
+        renewed
+            .renew(extension)
+            .map_err(TupleSpaceError::LeaseError)?;
         let new_expiry = renewed.expires_at();
         // The JSON tuple carries the lease too: keep it in step with the `expires_at` column.
         let data = serde_json::to_string(&tuple.with_lease(renewed)).map_err(|e| {
@@ -528,8 +535,7 @@ impl TupleSpaceStorage for SqlStorage {
         &self,
     ) -> Result<tokio::sync::mpsc::Receiver<WatchEventMessage>, TupleSpaceError> {
         Err(TupleSpaceError::NotSupported(
-            "SQL storage has no cross-node watch events"
-                .to_string(),
+            "SQL storage has no cross-node watch events".to_string(),
         ))
     }
 }
@@ -589,11 +595,17 @@ mod tests {
     async fn pattern_matching_filters_results() {
         let space = sqlite_root().await.scoped("t", "n");
         space
-            .write(Tuple::new(vec![TupleField::String("job".into()), TupleField::Integer(1)]))
+            .write(Tuple::new(vec![
+                TupleField::String("job".into()),
+                TupleField::Integer(1),
+            ]))
             .await
             .unwrap();
         space
-            .write(Tuple::new(vec![TupleField::String("log".into()), TupleField::Integer(2)]))
+            .write(Tuple::new(vec![
+                TupleField::String("log".into()),
+                TupleField::Integer(2),
+            ]))
             .await
             .unwrap();
 
@@ -602,19 +614,33 @@ mod tests {
             PatternField::Wildcard,
         ]);
         assert_eq!(space.read(jobs, None).await.unwrap().len(), 1);
-        assert_eq!(space.count(wildcard()).await.unwrap(), 0, "arity must match");
+        assert_eq!(
+            space.count(wildcard()).await.unwrap(),
+            0,
+            "arity must match"
+        );
     }
 
     #[tokio::test]
     async fn stats_count_operations() {
         let space = sqlite_root().await.scoped("t", "n");
         space.write(int_tuple(1)).await.unwrap();
-        space.read(Pattern::new(vec![PatternField::Wildcard]), None).await.unwrap();
-        space.take(Pattern::new(vec![PatternField::Wildcard]), 1, None).await.unwrap();
+        space
+            .read(Pattern::new(vec![PatternField::Wildcard]), None)
+            .await
+            .unwrap();
+        space
+            .take(Pattern::new(vec![PatternField::Wildcard]), 1, None)
+            .await
+            .unwrap();
 
         let stats = space.stats().await.unwrap();
         assert_eq!(
-            (stats.write_operations, stats.read_operations, stats.take_operations),
+            (
+                stats.write_operations,
+                stats.read_operations,
+                stats.take_operations
+            ),
             (1, 1, 1)
         );
         assert_eq!(stats.tuple_count, 0);
@@ -631,7 +657,11 @@ mod tests {
 
         let visible = space.read(wildcard(), None).await.unwrap();
         assert_eq!(visible.len(), 1);
-        assert_eq!(space.stats().await.unwrap().tuple_count, 1, "stats purge expired rows");
+        assert_eq!(
+            space.stats().await.unwrap().tuple_count,
+            1,
+            "stats purge expired rows"
+        );
     }
 
     #[tokio::test]
@@ -702,7 +732,11 @@ mod tests {
         let space = sqlite_root().await.scoped("t", "n");
         let taker = {
             let space = Arc::clone(&space);
-            tokio::spawn(async move { space.take(wildcard(), 1, Some(Duration::from_secs(5))).await })
+            tokio::spawn(async move {
+                space
+                    .take(wildcard(), 1, Some(Duration::from_secs(5)))
+                    .await
+            })
         };
         tokio::task::yield_now().await;
         space.write(int_tuple(7)).await.unwrap();
@@ -716,7 +750,10 @@ mod tests {
         let space = sqlite_root().await.scoped("t", "n");
         // Pause only after the pool is connected: connecting needs real time.
         tokio::time::pause();
-        let found = space.read(wildcard(), Some(Duration::from_secs(30))).await.unwrap();
+        let found = space
+            .read(wildcard(), Some(Duration::from_secs(30)))
+            .await
+            .unwrap();
         assert!(found.is_empty());
     }
 
@@ -730,7 +767,11 @@ mod tests {
             space.renew_lease(&id, Some(Duration::from_secs(60))).await,
             Err(TupleSpaceError::NotFound)
         ));
-        assert_eq!(space.count(wildcard()).await.unwrap(), 0, "it stays expired");
+        assert_eq!(
+            space.count(wildcard()).await.unwrap(),
+            0,
+            "it stays expired"
+        );
     }
 
     #[tokio::test]
@@ -756,11 +797,18 @@ mod tests {
             .await
             .unwrap();
 
-        let renewed = space.renew_lease(&id, Some(Duration::from_secs(3600))).await.unwrap();
+        let renewed = space
+            .renew_lease(&id, Some(Duration::from_secs(3600)))
+            .await
+            .unwrap();
 
         let tuples = space.read(wildcard(), None).await.unwrap();
         let lease = tuples[0].lease().expect("lease is kept");
-        assert_eq!(lease.expires_at(), renewed, "JSON lease matches the returned expiry");
+        assert_eq!(
+            lease.expires_at(),
+            renewed,
+            "JSON lease matches the returned expiry"
+        );
         assert!(lease.is_renewable());
         let sql = root.sql("SELECT expires_at FROM tuples WHERE id = ?");
         let stored: String = on_pool!(&root.pool, pool => sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -768,7 +816,11 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap());
-        assert_eq!(stored, timestamp(renewed), "column matches the returned expiry");
+        assert_eq!(
+            stored,
+            timestamp(renewed),
+            "column matches the returned expiry"
+        );
     }
 
     #[tokio::test]
@@ -806,7 +858,13 @@ mod tests {
             })
         };
 
-        open().await.unwrap().scoped("t", "n").write(int_tuple(5)).await.unwrap();
+        open()
+            .await
+            .unwrap()
+            .scoped("t", "n")
+            .write(int_tuple(5))
+            .await
+            .unwrap();
 
         let reopened = open().await.unwrap().scoped("t", "n");
         assert_eq!(reopened.count(wildcard()).await.unwrap(), 1);

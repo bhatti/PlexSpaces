@@ -191,7 +191,10 @@ impl FirecrackerVmService for FirecrackerVmServiceImpl {
         // Cheap early refusal so a duplicate does no create work; the check under the write lock
         // below stays, it is the one that settles two racing creates.
         if self.vms.read().await.contains_key(&vm_id) {
-            return Err(Status::already_exists(format!("VM {} already exists", vm_id)));
+            return Err(Status::already_exists(format!(
+                "VM {} already exists",
+                vm_id
+            )));
         }
 
         // Validates the id, vCPU count and memory.
@@ -208,7 +211,10 @@ impl FirecrackerVmService for FirecrackerVmServiceImpl {
         {
             let mut vms = self.vms.write().await;
             if vms.contains_key(&vm_id) {
-                return Err(Status::already_exists(format!("VM {} already exists", vm_id)));
+                return Err(Status::already_exists(format!(
+                    "VM {} already exists",
+                    vm_id
+                )));
             }
             vms.insert(vm_id.clone(), Arc::new(RwLock::new(vm)));
         }
@@ -490,17 +496,29 @@ mod tests {
             let status = create(&service, config(id)).await.unwrap_err();
             assert_eq!(status.code(), Code::InvalidArgument, "{id:?}");
         }
-        // 256 used to wrap to 0 in a u8; every out-of-range count is refused as it is.
+        // Every out-of-range count is refused as it is (no u8 wrap).
         for vcpu in [0, 33, 256, u32::MAX] {
-            let status = create(&service, ProtoVmConfig { vcpu_count: vcpu, ..config("vm-1") })
-                .await
-                .unwrap_err();
+            let status = create(
+                &service,
+                ProtoVmConfig {
+                    vcpu_count: vcpu,
+                    ..config("vm-1")
+                },
+            )
+            .await
+            .unwrap_err();
             assert_eq!(status.code(), Code::InvalidArgument, "vcpu {vcpu}");
         }
         for mem in [0, 127, 32769] {
-            let status = create(&service, ProtoVmConfig { mem_size_mib: mem, ..config("vm-1") })
-                .await
-                .unwrap_err();
+            let status = create(
+                &service,
+                ProtoVmConfig {
+                    mem_size_mib: mem,
+                    ..config("vm-1")
+                },
+            )
+            .await
+            .unwrap_err();
             assert_eq!(status.code(), Code::InvalidArgument, "mem {mem}");
         }
         assert!(list(&service).await.vms.is_empty());
@@ -537,12 +555,19 @@ mod tests {
                 limits: Some(ResourceLimits::default()),
                 ..config("vm-1")
             },
-            ProtoVmConfig { smt: true, ..config("vm-1") },
+            ProtoVmConfig {
+                smt: true,
+                ..config("vm-1")
+            },
         ];
         for config in with {
             let status = create(&service, config).await.unwrap_err();
             assert_eq!(status.code(), Code::InvalidArgument);
-            assert!(status.message().contains("not accepted"), "{}", status.message());
+            assert!(
+                status.message().contains("not accepted"),
+                "{}",
+                status.message()
+            );
         }
         assert!(list(&service).await.vms.is_empty());
     }
@@ -596,23 +621,63 @@ mod tests {
         let vm_id = "nope".to_string();
         let code = |status: Status| status.code();
         assert_eq!(
-            code(service.boot_vm(Request::new(BootVmRequest { vm_id: vm_id.clone(), ..Default::default() })).await.unwrap_err()),
+            code(
+                service
+                    .boot_vm(Request::new(BootVmRequest {
+                        vm_id: vm_id.clone(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_err()
+            ),
             Code::NotFound
         );
         assert_eq!(
-            code(service.pause_vm(Request::new(PauseVmRequest { vm_id: vm_id.clone(), ..Default::default() })).await.unwrap_err()),
+            code(
+                service
+                    .pause_vm(Request::new(PauseVmRequest {
+                        vm_id: vm_id.clone(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_err()
+            ),
             Code::NotFound
         );
         assert_eq!(
-            code(service.resume_vm(Request::new(ResumeVmRequest { vm_id: vm_id.clone(), ..Default::default() })).await.unwrap_err()),
+            code(
+                service
+                    .resume_vm(Request::new(ResumeVmRequest {
+                        vm_id: vm_id.clone(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_err()
+            ),
             Code::NotFound
         );
         assert_eq!(
-            code(service.stop_vm(Request::new(StopVmRequest { vm_id: vm_id.clone(), ..Default::default() })).await.unwrap_err()),
+            code(
+                service
+                    .stop_vm(Request::new(StopVmRequest {
+                        vm_id: vm_id.clone(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_err()
+            ),
             Code::NotFound
         );
         assert_eq!(
-            code(service.get_vm_state(Request::new(GetVmStateRequest { vm_id, ..Default::default() })).await.unwrap_err()),
+            code(
+                service
+                    .get_vm_state(Request::new(GetVmStateRequest {
+                        vm_id,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_err()
+            ),
             Code::NotFound
         );
     }
@@ -683,7 +748,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(deploy.code(), Code::Unimplemented);
-        assert_eq!(deploy.message(), "VM application deployment is not implemented");
+        assert_eq!(
+            deploy.message(),
+            "VM application deployment is not implemented"
+        );
 
         let undeploy = service
             .undeploy_application(Request::new(UndeployApplicationRequest {

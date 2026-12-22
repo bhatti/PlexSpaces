@@ -12,8 +12,8 @@ use plexspaces_test_utils::net::reserve_free_port;
 use plexspaces_node::grpc_auth::classified_paths;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::node::v1::{
-    GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
-    ReleaseSpec, RuntimeConfig, SecurityConfig,
+    GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig, ReleaseSpec,
+    RuntimeConfig, SecurityConfig,
 };
 use plexspaces_test_utils::test_db::TestDb;
 
@@ -45,7 +45,10 @@ async fn start_node(name: &str, mode: GrpcCompressionMode) -> StartedNode {
         runtime: Some(RuntimeConfig {
             // The private database: a spec without one makes the node open the home database.
             db: db.release_spec().runtime.and_then(|runtime| runtime.db),
-            security: Some(SecurityConfig { disable_auth: true, ..Default::default() }),
+            security: Some(SecurityConfig {
+                disable_auth: true,
+                ..Default::default()
+            }),
             grpc: Some(GrpcConfig {
                 compression: Some(GrpcCompressionConfig {
                     mode: mode as i32,
@@ -62,12 +65,20 @@ async fn start_node(name: &str, mode: GrpcCompressionMode) -> StartedNode {
     let running = start_node_until_listening(node.clone())
         .await
         .expect("the node starts");
-    StartedNode { port, _running: running, _node: node, _db: db }
+    StartedNode {
+        port,
+        _running: running,
+        _node: node,
+        _db: db,
+    }
 }
 
 /// Method paths whose service refused the request's `grpc-encoding: gzip`.
 async fn paths_refusing_gzip(node: &StartedNode) -> BTreeSet<&'static str> {
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
     let mut refused = BTreeSet::new();
     for path in classified_paths() {
         // The probe sends a well-formed empty message, so the handler runs; this one would stop
@@ -92,7 +103,9 @@ async fn paths_refusing_gzip(node: &StartedNode) -> BTreeSet<&'static str> {
                 .unwrap_or_default()
                 .to_string()
         };
-        if header("grpc-status") == "12" && header("grpc-message").ends_with("which%20isn't%20supported") {
+        if header("grpc-status") == "12"
+            && header("grpc-message").ends_with("which%20isn't%20supported")
+        {
             refused.insert(path);
         }
     }
@@ -101,14 +114,25 @@ async fn paths_refusing_gzip(node: &StartedNode) -> BTreeSet<&'static str> {
 
 #[tokio::test]
 async fn every_registered_service_accepts_compressed_requests_when_enabled() {
-    let off = start_node("compression-off", GrpcCompressionMode::GrpcCompressionModeOff).await;
+    let off = start_node(
+        "compression-off",
+        GrpcCompressionMode::GrpcCompressionModeOff,
+    )
+    .await;
     let served = paths_refusing_gzip(&off).await;
     // Without compression the registered services refuse the encoding, which tells us which
     // of the classified methods the node really serves.
-    assert!(served.len() > 100, "the node serves the policy table: {}", served.len());
+    assert!(
+        served.len() > 100,
+        "the node serves the policy table: {}",
+        served.len()
+    );
 
-    let on =
-        start_node("compression-accept", GrpcCompressionMode::GrpcCompressionModeAcceptOnly).await;
+    let on = start_node(
+        "compression-accept",
+        GrpcCompressionMode::GrpcCompressionModeAcceptOnly,
+    )
+    .await;
     let still_refusing = paths_refusing_gzip(&on).await;
     assert!(
         still_refusing.is_empty(),
@@ -127,7 +151,11 @@ async fn a_compressed_request_that_inflates_past_the_service_limit_is_refused() 
     use tonic::codec::CompressionEncoding;
 
     const SERVICE_LIMIT: usize = 5 * 1024 * 1024;
-    let node = start_node("compression-bound", GrpcCompressionMode::GrpcCompressionModeAcceptOnly).await;
+    let node = start_node(
+        "compression-bound",
+        GrpcCompressionMode::GrpcCompressionModeAcceptOnly,
+    )
+    .await;
     let mut client = ApplicationServiceClient::connect(format!("http://127.0.0.1:{}", node.port))
         .await
         .expect("the node accepts connections")
@@ -142,7 +170,8 @@ async fn a_compressed_request_that_inflates_past_the_service_limit_is_refused() 
     // Decoded: the handler answers, or request validation refuses the oversized id.
     let decoded = client.list_applications(under).await;
     assert!(
-        matches!(&decoded, Ok(_)) || matches!(&decoded, Err(s) if s.code() == tonic::Code::InvalidArgument),
+        matches!(&decoded, Ok(_))
+            || matches!(&decoded, Err(s) if s.code() == tonic::Code::InvalidArgument),
         "{decoded:?}"
     );
 
@@ -150,7 +179,14 @@ async fn a_compressed_request_that_inflates_past_the_service_limit_is_refused() 
         request_id: "a".repeat(SERVICE_LIMIT + 1024 * 1024),
         ..Default::default()
     };
-    let refusal = client.list_applications(inflated).await.expect_err("the inflated body is refused");
+    let refusal = client
+        .list_applications(inflated)
+        .await
+        .expect_err("the inflated body is refused");
 
-    assert_eq!(refusal.code(), tonic::Code::ResourceExhausted, "{refusal:?}");
+    assert_eq!(
+        refusal.code(),
+        tonic::Code::ResourceExhausted,
+        "{refusal:?}"
+    );
 }

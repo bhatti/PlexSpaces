@@ -18,33 +18,11 @@
 
 //! Coordination vs Compute Metrics Helper
 //!
-//! ## Purpose
 //! Tracks coordination overhead vs actual computation time for HPC workloads.
 //! Per CLAUDE.md Design Principle #6: Computation Cost >> Communication Cost
 //!
 //! ## Golden Rule
 //! compute_time / coordinate_time >= 10x (minimum), ideally >= 100x
-//!
-//! ## Usage
-//! ```rust
-//! use plexspaces_node::metrics_helper::CoordinationComputeTracker;
-//!
-//! let mut metrics = CoordinationComputeTracker::new("workflow-123".to_string());
-//!
-//! // Track computation
-//! metrics.start_compute();
-//! // ... do actual work ...
-//! metrics.end_compute();
-//!
-//! // Track coordination
-//! metrics.start_coordinate();
-//! // ... send messages, wait for barriers ...
-//! metrics.end_coordinate();
-//!
-//! // Get final metrics
-//! let report = metrics.finalize();
-//! println!("Granularity ratio: {:.2}", report.granularity_ratio);
-//! ```
 
 use plexspaces_proto::metrics::v1::{CoordinationComputeMetrics, StepMetrics};
 use std::time::Duration;

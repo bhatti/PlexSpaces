@@ -32,39 +32,16 @@ use std::sync::Arc;
 use tracing::Instrument;
 
 impl ActorRef {
-    /// Send a message to this actor (fire-and-forget)
+    /// Sends `message` without waiting for a reply (fire-and-forget).
     ///
-    /// ## Purpose
-    /// Unified `tell()` pattern that supports both local and remote actors.
+    /// `ctx` is the caller's [`crate::RequestContext`] (tenant and namespace come from the
+    /// request, not from fields on [`Message`]); it is checked as in
+    /// [`ActorRegistry::tell`](crate::ActorRegistry::tell). A local actor gets a direct mailbox
+    /// enqueue; others go through the registry. Also accepts a `plexspaces_channel::mailbox::Message`.
     ///
-    /// ## Arguments
-    /// * `ctx` - Caller's [`crate::RequestContext`] (same tenant/namespace semantics as
-    ///   [`ActorRegistry::tell`](crate::ActorRegistry::tell): JWT-derived tenant and
-    ///   request-scoped namespace from gRPC/HTTP middleware, not fields on [`Message`].
-    /// * `message` - Message to send
-    ///
-    /// ## Returns
-    /// Ok(()) if message was sent successfully
-    ///
-    /// ## How It Works
-    /// - **Local actors**: Direct mailbox delivery (fast, microseconds)
-    /// - **Remote actors**: Uses gRPC client (network, milliseconds)
-    ///
-    /// ## Reply routing
-    ///
-    /// Replies addressed to a temporary-sender ActorId are intercepted in
-    /// `ActorRegistry::dispatch_local_message` before any mailbox lookup.
-    /// `PendingAsks::resolve()` delivers the reply directly to the waiting oneshot
-    /// channel registered by `ask()`. Normal messages are delivered to the mailbox.
-    ///
-    /// ## Examples
+    /// # Examples
     /// ```rust,ignore
-    /// // Send message (works for local and remote)
     /// actor_ref.tell(&ctx, message).await?;
-    ///
-    /// // Also accepts mailbox Message directly (no .to_proto() needed)
-    /// let msg = plexspaces_channel::mailbox::Message::json(&data)?.with_message_type("foo");
-    /// actor_ref.tell(&ctx, msg).await?;
     /// ```
     pub async fn tell(
         &self,
@@ -74,7 +51,7 @@ impl ActorRef {
         self.tell_impl(ctx, message.into()).await
     }
 
-    /// Internal implementation of tell() - used by both inherent method and MessageSender trait
+    /// Shared by the inherent `tell` and the `MessageSender` impl.
     pub(super) async fn tell_impl(
         &self,
         ctx: &crate::RequestContext,
@@ -125,8 +102,8 @@ impl ActorRef {
         }
     }
 
-    /// Debug-logs self-messaging and warns when the message is addressed to another actor
-    /// (it may be routed elsewhere on purpose, so this is not an error).
+    /// Trace-logs self-messaging and debug-logs a message addressed to a different receiver
+    /// (can be intentional, so not an error).
     fn log_tell_anomalies(&self, message: &Message) {
         if !message.sender_id.is_empty()
             && self.id == message.sender_id
@@ -151,7 +128,7 @@ impl ActorRef {
         }
     }
 
-    /// Visibility check shared by the local and remote paths.
+    /// Namespace-grant and visibility checks shared by all delivery paths.
     fn enforce_visibility(
         &self,
         ctx: &crate::RequestContext,
@@ -170,7 +147,7 @@ impl ActorRef {
         .map_err(ActorRefError::VisibilityDenied)
     }
 
-    /// Delivers to the local mailbox and records routing metrics.
+    /// Enqueues in the local mailbox and records routing metrics.
     async fn tell_local(
         &self,
         ctx: &crate::RequestContext,

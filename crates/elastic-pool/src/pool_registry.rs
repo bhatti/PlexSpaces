@@ -597,7 +597,10 @@ mod tests {
             .create_pool(&acme, template("adhoc", 2))
             .await
             .unwrap_err();
-        assert!(matches!(&err, PoolServiceError::PoolAlreadyExists(n) if n == "adhoc"), "{err:?}");
+        assert!(
+            matches!(&err, PoolServiceError::PoolAlreadyExists(n) if n == "adhoc"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -699,17 +702,27 @@ mod tests {
         // Paused time advances only when every task is idle, so after this sleep the shutdown
         // task is parked in `drain` waiting for the holders (its 30 s deadline is later).
         tokio::time::sleep(SECOND).await;
-        assert!(factory.stopped.lock().unwrap().is_empty(), "holders are waited for");
+        assert!(
+            factory.stopped.lock().unwrap().is_empty(),
+            "holders are waited for"
+        );
         registry
             .checkin(&acme, "w", &held.actor_id, &held.checkout_id, true)
             .await
             .unwrap();
         // globex's holder never returns: the deadline forces its pool down.
         done_rx.await.unwrap();
-        assert_eq!(factory.stopped.lock().unwrap().len(), 4, "2 pools x 2 workers");
+        assert_eq!(
+            factory.stopped.lock().unwrap().len(),
+            4,
+            "2 pools x 2 workers"
+        );
         let err = registry.checkout(&acme, "w", SECOND).await.unwrap_err();
         assert!(matches!(err, PoolServiceError::PoolDraining), "{err:?}");
-        let err = registry.create_pool(&acme, template("new", 2)).await.unwrap_err();
+        let err = registry
+            .create_pool(&acme, template("new", 2))
+            .await
+            .unwrap_err();
         assert!(matches!(err, PoolServiceError::PoolDraining), "{err:?}");
     }
 

@@ -108,7 +108,11 @@ impl DashboardServiceImpl {
             .map(|c| c.id)
             .ok_or_else(|| Status::internal("NodeConfig not registered in ServiceLocator"))?;
         let is_local = Self::is_local_node_id(&local_node_id, requested);
-        let node_id = if is_local { local_node_id.clone() } else { requested.to_string() };
+        let node_id = if is_local {
+            local_node_id.clone()
+        } else {
+            requested.to_string()
+        };
         Ok((local_node_id, node_id, is_local))
     }
 

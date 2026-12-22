@@ -25,59 +25,36 @@ use super::errors::FsmError;
 use super::timeouts::DEFAULT_FSM_TIMEOUT;
 use crate::{ActorRef, Message, RequestContext};
 
-/// High-level FSM actor handle with typed transition/query methods.
+/// Typed handle for a state machine actor. Transitions are sent as `fsm_event:<event>`
+/// messages and queries as `fsm_query:<name>`; payloads are JSON.
 ///
-/// Provides a clean API for state machine operations. Eliminates manual
-/// Message construction for FSM events and queries.
-///
-/// ## Design Philosophy
-/// - **Typed transitions**: `fsm.transition("event", &data)` instead of manual Message
-/// - **State queries**: `fsm.query_state()` for reading FSM state
-/// - **Per-operation timeouts**: Each method has sensible defaults
-///
-/// ## Example
 /// ```ignore
-/// use plexspaces_actor::FsmRef;
-///
-/// // Create from ActorRef
 /// let fsm = FsmRef::new(actor_ref);
-///
-/// // Send transition events
-/// fsm.transition("submit", &order_data).await?;
-/// fsm.transition("pay", &payment_info).await?;
-///
-/// // Query current state
-/// let state: OrderState = fsm.query_state().await?;
+/// fsm.transition(&ctx, "submit", &order_data).await?;
+/// let state: OrderState = fsm.query_state(&ctx).await?;
 /// ```
 pub struct FsmRef {
     inner: ActorRef,
 }
 
 impl FsmRef {
-    /// Create a new FsmRef from an ActorRef.
+    /// Wraps `actor_ref`.
     pub fn new(actor_ref: ActorRef) -> Self {
         Self { inner: actor_ref }
     }
 
-    /// Get the FSM actor ID.
+    /// The FSM actor's id.
     pub fn id(&self) -> &str {
         self.inner.id()
     }
 
-    /// Get the underlying ActorRef for advanced use cases.
+    /// The underlying `ActorRef`.
     pub fn actor_ref(&self) -> &ActorRef {
         &self.inner
     }
 
-    /// Send a transition event to the FSM (fire-and-forget).
-    ///
-    /// The FSM will process the event and transition to a new state
-    /// based on its transition function.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// fsm.transition("submit", &SubmitOrder { items: vec![...] }).await?;
-    /// ```
+    /// Sends a transition event without waiting; the FSM moves to its next state when it
+    /// processes the event.
     pub async fn transition<T: Serialize>(
         &self,
         ctx: &RequestContext,
@@ -99,15 +76,8 @@ impl FsmRef {
             .map_err(|e| FsmError::Transition(e.to_string()))
     }
 
-    /// Send a transition event and wait for acknowledgment.
-    ///
-    /// Unlike `transition()`, this waits for the FSM to process the event.
-    /// Returns the new state after the transition.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let new_state: OrderState = fsm.transition_and_wait("submit", &order).await?;
-    /// ```
+    /// Sends a transition event, waits for the FSM to process it and returns the reply
+    /// (the new state), using `DEFAULT_FSM_TIMEOUT`.
     pub async fn transition_and_wait<T, S>(
         &self,
         ctx: &RequestContext,
@@ -122,7 +92,7 @@ impl FsmRef {
             .await
     }
 
-    /// Send a transition event and wait with custom timeout.
+    /// Like [`transition_and_wait`](Self::transition_and_wait) with a custom timeout.
     pub async fn transition_and_wait_with_timeout<T, S>(
         &self,
         ctx: &RequestContext,
@@ -153,12 +123,7 @@ impl FsmRef {
             .map_err(|e| FsmError::Serialization(format!("Failed to deserialize state: {}", e)))
     }
 
-    /// Query the current FSM state.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let state: OrderState = fsm.query_state().await?;
-    /// ```
+    /// Asks the FSM for its current state.
     pub async fn query_state<S: DeserializeOwned>(
         &self,
         ctx: &RequestContext,
@@ -167,7 +132,7 @@ impl FsmRef {
             .await
     }
 
-    /// Query the current FSM state with custom timeout.
+    /// Like [`query_state`](Self::query_state) with a custom timeout.
     pub async fn query_state_with_timeout<S: DeserializeOwned>(
         &self,
         ctx: &RequestContext,
@@ -191,12 +156,7 @@ impl FsmRef {
             .map_err(|e| FsmError::Serialization(format!("Failed to deserialize state: {}", e)))
     }
 
-    /// Query FSM with a named query.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let history: Vec<StateChange> = fsm.query("history").await?;
-    /// ```
+    /// Asks the FSM a named query (for example `"history"`).
     pub async fn query<O: DeserializeOwned>(
         &self,
         ctx: &RequestContext,
@@ -206,7 +166,7 @@ impl FsmRef {
             .await
     }
 
-    /// Query FSM with custom timeout.
+    /// Like [`query`](Self::query) with a custom timeout.
     pub async fn query_with_timeout<O: DeserializeOwned>(
         &self,
         ctx: &RequestContext,

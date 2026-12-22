@@ -25,15 +25,9 @@ use super::super::{SupervisionStrategy, Supervisor, SupervisorError};
 use crate::{ActorId, ExitReason};
 
 impl Supervisor {
-    /// Handle child failure
-    ///
-    /// Failures of one supervisor are handled one at a time (see `restart_turn`). A child
-    /// that is left without a running instance because its restart failed is removed.
-    ///
-    /// ## Arguments
-    /// * `id` - Actor ID that failed
-    /// * `reason` - Failure reason as a string (parsed when `exit_reason` is absent)
-    /// * `exit_reason` - Exit reason (None if unknown, will be parsed from reason string)
+    /// Handles the failure of child `id`: applies the strategy under the restart turn, so one
+    /// failure is handled at a time. A child left without a running instance because its
+    /// restart failed is removed. `reason` is parsed into an exit reason when `exit_reason` is `None`.
     #[instrument(skip(self), fields(supervisor_id = %self.id, child_id = %id, reason = %reason))]
     pub async fn handle_failure(
         &self,
@@ -42,7 +36,8 @@ impl Supervisor {
         exit_reason: Option<ExitReason>,
     ) -> Result<(), SupervisorError> {
         let _turn = self.restart_turn.lock().await;
-        self.apply_failure(id, None, reason, exit_reason, false).await
+        self.apply_failure(id, None, reason, exit_reason, false)
+            .await
     }
 
     /// Records the failure of `id` and applies the strategy, then removes the children that
@@ -82,8 +77,10 @@ impl Supervisor {
             }
             fixed => self.restart_with(&fixed, id, exit_reason).await,
         };
-        let awaiting_retry =
-            retry_failed_start && outcome.as_ref().is_err_and(SupervisorError::is_retryable_start);
+        let awaiting_retry = retry_failed_start
+            && outcome
+                .as_ref()
+                .is_err_and(SupervisorError::is_retryable_start);
         if !awaiting_retry {
             self.reap_dead_children(id, ended_instance).await;
         }
@@ -101,12 +98,10 @@ impl Supervisor {
         exit_reason: Option<&ExitReason>,
     ) {
         {
-            let kind = exit_reason.map_or("EXIT_REASON_UNSPECIFIED", |r| r.to_proto().as_str_name());
+            let kind =
+                exit_reason.map_or("EXIT_REASON_UNSPECIFIED", |r| r.to_proto().as_str_name());
             let mut stats = self.stats.write().await;
-            let failure_count = stats
-                .failure_patterns
-                .entry(kind.to_string())
-                .or_insert(0);
+            let failure_count = stats.failure_patterns.entry(kind.to_string()).or_insert(0);
             *failure_count += 1;
             if tracing::enabled!(tracing::Level::TRACE) {
                 tracing::trace!(
@@ -193,12 +188,8 @@ impl Supervisor {
             .await
     }
 
-    /// Apply adaptive supervision strategy
-    ///
-    /// ## Adaptation Logic
-    /// - If failed_restarts > successful_restarts * 2: Switch to OneForAll (more conservative)
-    /// - Otherwise: Use initial strategy
-    /// - Emit StrategyAdapted event when strategy changes
+    /// Applies the adaptive strategy: switches to the adapted one when the history calls for it
+    /// (see `adapted_strategy`, emits `StrategyAdapted`), then restarts with the effective one.
     async fn apply_adaptive_strategy(
         &self,
         id: &ActorId,

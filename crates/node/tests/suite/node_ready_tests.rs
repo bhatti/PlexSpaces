@@ -24,7 +24,10 @@ async fn unstarted_node(name: &str, listen_addr: String, db: &TestDb) -> Arc<Nod
     );
     super::test_helpers::set_node_security(
         &node,
-        SecurityConfig { disable_auth: true, ..Default::default() },
+        SecurityConfig {
+            disable_auth: true,
+            ..Default::default()
+        },
     )
     .await;
     node
@@ -48,10 +51,17 @@ async fn wait_ready_resolves_when_the_listener_serves_and_the_shutdown_ends_star
         .expect("the node starts");
 
     // Ready means bound: the connection is accepted by the kernel at once.
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("the listener is bound");
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("the listener is bound");
 
-    node.shutdown(Duration::from_secs(30)).await.expect("the node shuts down");
-    let ended = tokio::time::timeout(HANG_GUARD, start).await.unwrap().unwrap();
+    node.shutdown(Duration::from_secs(30))
+        .await
+        .expect("the node shuts down");
+    let ended = tokio::time::timeout(HANG_GUARD, start)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(ended.is_ok(), "{ended:?}");
 }
 
@@ -64,14 +74,22 @@ async fn wait_ready_errors_when_startup_fails() {
     let node = unstarted_node("ready-failing", format!("127.0.0.1:{port}"), &db).await;
     let start = spawn_start(&node);
 
-    let waited = tokio::time::timeout(HANG_GUARD, node.wait_ready()).await.expect("must not hang");
+    let waited = tokio::time::timeout(HANG_GUARD, node.wait_ready())
+        .await
+        .expect("must not hang");
 
     match waited {
         Err(NodeError::NotReady(reason)) => assert!(reason.contains("startup failed"), "{reason}"),
         other => panic!("expected NotReady, got {other:?}"),
     }
-    let ended = tokio::time::timeout(HANG_GUARD, start).await.unwrap().unwrap();
-    assert!(matches!(ended, Err(NodeError::NetworkError(_))), "{ended:?}");
+    let ended = tokio::time::timeout(HANG_GUARD, start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ended, Err(NodeError::NetworkError(_))),
+        "{ended:?}"
+    );
     drop(taken);
 }
 
@@ -80,15 +98,24 @@ async fn a_shutdown_before_start_means_the_node_never_serves() {
     let db = TestDb::new();
     let port = reserve_free_port();
     let node = unstarted_node("ready-shutdown-first", format!("127.0.0.1:{port}"), &db).await;
-    node.shutdown(Duration::from_secs(30)).await.expect("the node shuts down");
+    node.shutdown(Duration::from_secs(30))
+        .await
+        .expect("the node shuts down");
 
-    let ended = tokio::time::timeout(HANG_GUARD, node.clone().start()).await.expect("start must return");
+    let ended = tokio::time::timeout(HANG_GUARD, node.clone().start())
+        .await
+        .expect("start must return");
 
     assert!(ended.is_ok(), "{ended:?}");
-    assert!(matches!(node.wait_ready().await, Err(NodeError::NotReady(_))));
+    assert!(matches!(
+        node.wait_ready().await,
+        Err(NodeError::NotReady(_))
+    ));
     let connect = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
     assert_eq!(
-        connect.expect_err("the node never bound the listener").kind(),
+        connect
+            .expect_err("the node never bound the listener")
+            .kind(),
         std::io::ErrorKind::ConnectionRefused
     );
 }

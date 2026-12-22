@@ -16,12 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Service trait and service names for ServiceLocator
+//! `Service` marker trait and `ServiceName` for services kept in a service locator.
 
 pub use plexspaces_proto::services::prv::ServiceName;
 
-/// Trait for services that can be registered in ServiceLocator
+/// A service that can be registered in a service locator under a name.
 pub trait Service: Send + Sync {
-    /// Get the service name for registration
+    /// Name the service is registered under.
     fn service_name(&self) -> String;
 }

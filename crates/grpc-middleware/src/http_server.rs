@@ -3,12 +3,10 @@
 
 //! Single-port gRPC + HTTP server assembly.
 //!
-//! # Purpose
 //! `GrpcHttpServerBuilder` merges tonic gRPC services and thin HTTP REST bridge
 //! routes onto a single TCP port. Content-type routing (`application/grpc*` vs
 //! everything else) is handled automatically by tonic's axum integration.
 //!
-//! # Architecture
 //! ```text
 //! Single TCP port
 //!   ├─ application/grpc*     → tonic gRPC services (binary proto, HTTP/2)
@@ -37,12 +35,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::response::IntoResponse;
 use axum::Router;
 use tokio::net::TcpListener;
 use tonic::body::Body;
 use tonic::server::NamedService;
 use tonic::service::Routes;
-use axum::response::IntoResponse;
 use tower::{Service, ServiceExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
@@ -96,7 +94,10 @@ pub fn warn_if_key_is_shared(key_path: &str) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(metadata) = std::fs::metadata(key_path) {
         if metadata.permissions().mode() & 0o077 != 0 {
-            tracing::warn!(key_path, "the TLS private key file is readable by group or others");
+            tracing::warn!(
+                key_path,
+                "the TLS private key file is readable by group or others"
+            );
         }
     }
 }
@@ -153,7 +154,7 @@ impl TlsServerConfig {
             for der in found {
                 let (_, parsed) =
                     x509_parser::revocation_list::CertificateRevocationList::from_der(&der)
-                    .map_err(|e| format!("Invalid CRL (file {}): {e}", index + 1))?;
+                        .map_err(|e| format!("Invalid CRL (file {}): {e}", index + 1))?;
                 if parsed.next_update().is_some_and(|next| next <= now) {
                     return Err(format!("CRL file {} is expired: refresh it", index + 1));
                 }
@@ -331,7 +332,7 @@ fn validate_cors_origin(origin: &str) -> Result<(), ServerBuildError> {
 /// Whether a browser `Origin` may use an endpoint the CORS layer cannot guard (a WebSocket
 /// upgrade, which the browser sends without a preflight).
 ///
-/// The origin must be well formed (see [`validate_cors_origin`]; `null` never is) and either be
+/// The origin must be well formed (see `validate_cors_origin`; `null` never is) and either be
 /// in `allowed` exactly as the CORS layer compares it (or `allowed` holds `*`), or have the
 /// authority (`host[:port]`) of the request's `Host` header while that `Host` is a name this
 /// node serves: listed in `served_hosts` (compared whole, port included, ignoring case), or a
@@ -353,7 +354,10 @@ pub fn origin_is_allowed(
     if validate_cors_origin(origin).is_err() {
         return false;
     }
-    if allowed.iter().any(|entry| entry == CORS_ANY_ORIGIN || entry == origin) {
+    if allowed
+        .iter()
+        .any(|entry| entry == CORS_ANY_ORIGIN || entry == origin)
+    {
         return true;
     }
     let authority = origin
@@ -363,7 +367,9 @@ pub fn origin_is_allowed(
         return false;
     };
     authority.eq_ignore_ascii_case(host)
-        && (served_hosts.iter().any(|served| served.eq_ignore_ascii_case(host))
+        && (served_hosts
+            .iter()
+            .any(|served| served.eq_ignore_ascii_case(host))
             || (loopback_bind && host_is_loopback(host)))
 }
 
@@ -373,7 +379,9 @@ fn host_is_loopback(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
             Some((ip, tail)) if tail.is_empty() || tail.starts_with(':') => {
-                return ip.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+                return ip
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|ip| ip.is_loopback());
             }
             _ => return false,
         }
@@ -381,7 +389,9 @@ fn host_is_loopback(host: &str) -> bool {
         host.split_once(':').map_or(host, |(name, _)| name)
     };
     name.eq_ignore_ascii_case("localhost")
-        || name.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Builds the CORS layer for the configured origins, or `None` when the list is empty.
@@ -493,7 +503,10 @@ impl GrpcHttpServerBuilder {
     /// `wrap` receives the router of all services added with [`Self::grpc_service`] and runs
     /// in [`Self::build`], so it covers services added before or after this call. Calling it
     /// again replaces the previous wrapper.
-    pub fn wrap_grpc_routes(mut self, wrap: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+    pub fn wrap_grpc_routes(
+        mut self,
+        wrap: impl FnOnce(Router) -> Router + Send + 'static,
+    ) -> Self {
         self.grpc_wrapper = Some(Box::new(wrap));
         self
     }
@@ -551,12 +564,10 @@ impl GrpcHttpServerBuilder {
         let cors = cors_layer(&self.cors_allowed_origins)?;
 
         // Timeout on HTTP REST routes (not gRPC streaming). 5 minutes allows WASM file uploads.
-        let http_with_timeout = self
-            .http_routes
-            .layer(TimeoutLayer::with_status_code(
-                axum::http::StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(300),
-            ));
+        let http_with_timeout = self.http_routes.layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(300),
+        ));
 
         // Only gRPC requests that match no HTTP route reach the gRPC guard; any other unknown
         // URL is a plain 404 (docs/security.md, "HTTP gateway"). CORS is outermost so a
@@ -588,10 +599,11 @@ impl GrpcHttpServerBuilder {
         }
         let backlog = effective_backlog(self.tcp_backlog);
 
-        let listener = bind_tcp_listener(self.addr, backlog).map_err(|e| ServerBuildError::Bind {
-            addr: self.addr,
-            source: e,
-        })?;
+        let listener =
+            bind_tcp_listener(self.addr, backlog).map_err(|e| ServerBuildError::Bind {
+                addr: self.addr,
+                source: e,
+            })?;
 
         Ok((listener, app))
     }
@@ -620,20 +632,30 @@ mod tests {
 
         let config =
             TlsServerConfig::from_files(&path(&one.server_cert), &path(&one.server_key), None, &[])
-            .unwrap()
-            .build_rustls_config()
-            .unwrap();
-        assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+                .unwrap()
+                .build_rustls_config()
+                .unwrap();
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
 
         let mismatched =
             TlsServerConfig::from_files(&path(&one.server_cert), &path(&two.server_key), None, &[])
                 .unwrap();
-        let error = mismatched.build_rustls_config().err().expect("a foreign key must be refused");
+        let error = mismatched
+            .build_rustls_config()
+            .err()
+            .expect("a foreign key must be refused");
         assert!(error.to_string().contains("TLS config error"), "{error}");
 
         let missing =
             TlsServerConfig::from_files("/no/such/cert.pem", &path(&one.server_key), None, &[]);
-        assert!(missing.err().unwrap().to_string().contains("Cannot read cert"));
+        assert!(missing
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Cannot read cert"));
     }
 
     /// A CA, a server certificate and two client certificates (serials 7 and 8), plus a CRL of
@@ -653,8 +675,9 @@ mod tests {
     /// As `crl_pki`, with the CRL's `nextUpdate` in January of `next_update_year`.
     fn crl_pki_valid_until(next_update_year: i32) -> CrlPki {
         use rcgen::{
-            BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa, KeyIdMethod,
-            KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+            BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa,
+            KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
+            SerialNumber,
         };
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(vec![]).unwrap();
@@ -709,7 +732,9 @@ mod tests {
         let chain = rustls_pemfile::certs(&mut client.0.as_slice())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let key = rustls_pemfile::private_key(&mut client.1.as_slice()).unwrap().unwrap();
+        let key = rustls_pemfile::private_key(&mut client.1.as_slice())
+            .unwrap()
+            .unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -788,7 +813,10 @@ mod tests {
             ],
         }
         .build_rustls_config();
-        let error = result.err().expect("a malformed CRL must be refused").to_string();
+        let error = result
+            .err()
+            .expect("a malformed CRL must be refused")
+            .to_string();
         assert!(error.contains("Invalid CRL"), "{error}");
     }
 
@@ -817,14 +845,23 @@ mod tests {
             ("certificate", pki.ca_pem.clone()),
         ] {
             let error = build_with_crls(&pki, vec![file]).err().unwrap().to_string();
-            assert!(error.contains("holds no PEM `X509 CRL` block"), "{what}: {error}");
+            assert!(
+                error.contains("holds no PEM `X509 CRL` block"),
+                "{what}: {error}"
+            );
         }
     }
 
     #[test]
     fn an_expired_crl_is_refused_at_load_and_a_current_one_is_served() {
-        let expired = build_with_crls(&crl_pki_valid_until(2001), vec![crl_pki_valid_until(2001).crl_pem]);
-        let error = expired.err().expect("an expired CRL must be refused").to_string();
+        let expired = build_with_crls(
+            &crl_pki_valid_until(2001),
+            vec![crl_pki_valid_until(2001).crl_pem],
+        );
+        let error = expired
+            .err()
+            .expect("an expired CRL must be refused")
+            .to_string();
         assert!(error.contains("expired"), "{error}");
 
         let pki = crl_pki();
@@ -867,7 +904,10 @@ mod tests {
     #[tokio::test]
     async fn no_configured_origins_sends_no_cors_headers() {
         let app = app_with_origins(vec![]).await.unwrap();
-        let response = app.oneshot(preflight("https://evil.example")).await.unwrap();
+        let response = app
+            .oneshot(preflight("https://evil.example"))
+            .await
+            .unwrap();
         assert_eq!(allow_origin(&response), None);
     }
 
@@ -885,7 +925,10 @@ mod tests {
             allow_origin(&allowed).as_deref(),
             Some("https://console.example.com")
         );
-        let denied = app.oneshot(preflight("https://evil.example")).await.unwrap();
+        let denied = app
+            .oneshot(preflight("https://evil.example"))
+            .await
+            .unwrap();
         assert_eq!(allow_origin(&denied), None);
     }
 
@@ -917,7 +960,9 @@ mod tests {
 
     #[tokio::test]
     async fn unparseable_origin_fails_the_build() {
-        let error = app_with_origins(vec!["bad\norigin".into()]).await.unwrap_err();
+        let error = app_with_origins(vec!["bad\norigin".into()])
+            .await
+            .unwrap_err();
         assert!(matches!(error, ServerBuildError::InvalidCorsOrigin(_)));
     }
 
@@ -956,7 +1001,10 @@ mod tests {
             "https://exa_mple.com",
         ] {
             let refused = validate_cors_origin(bad);
-            assert!(matches!(refused, Err(ServerBuildError::InvalidCorsOrigin(_))), "{bad:?}");
+            assert!(
+                matches!(refused, Err(ServerBuildError::InvalidCorsOrigin(_))),
+                "{bad:?}"
+            );
         }
     }
 
@@ -971,12 +1019,27 @@ mod tests {
             // A listed Host with the same authority, either scheme, case-insensitive.
             (&[][..], "http://node.example:8080", host, true),
             (&[][..], "https://NODE.example:8080", host, true),
-            (&[][..], "http://node.example:8080", Some("NODE.example:8080"), true),
+            (
+                &[][..],
+                "http://node.example:8080",
+                Some("NODE.example:8080"),
+                true,
+            ),
             // The port must match the listed entry, and a portless entry matches only no port.
-            (&[][..], "http://node.example:9090", Some("node.example:9090"), false),
+            (
+                &[][..],
+                "http://node.example:9090",
+                Some("node.example:9090"),
+                false,
+            ),
             (&[][..], "http://node.example", Some("node.example"), false),
             (&[][..], "http://other.example", Some("other.example"), true),
-            (&[][..], "http://other.example:80", Some("other.example:80"), false),
+            (
+                &[][..],
+                "http://other.example:80",
+                Some("other.example:80"),
+                false,
+            ),
             (&[][..], "http://node.example:8080", None, false),
             // Origin and Host differ: the Host is served but the Origin is not that page.
             (&[][..], "http://evil.example", host, false),
@@ -986,9 +1049,19 @@ mod tests {
             // Not an origin: refused even when it equals a listed entry or the host.
             (&["null".to_string()][..], "null", host, false),
             (&[][..], "node.example:8080", host, false),
-            (&["https://a.example/".to_string()][..], "https://a.example/", host, false),
+            (
+                &["https://a.example/".to_string()][..],
+                "https://a.example/",
+                host,
+                false,
+            ),
             // The wildcard admits every well-formed origin, as the CORS layer does.
-            (&["*".to_string()][..], "https://anything.example", host, true),
+            (
+                &["*".to_string()][..],
+                "https://anything.example",
+                host,
+                true,
+            ),
             (&["*".to_string()][..], "null", host, false),
         ] {
             assert_eq!(
@@ -1003,7 +1076,13 @@ mod tests {
     fn dns_rebinding_with_origin_equal_to_an_unlisted_host_is_refused() {
         for loopback_bind in [false, true] {
             assert!(
-                !origin_is_allowed(&[], &[], loopback_bind, "http://evil.example", Some("evil.example")),
+                !origin_is_allowed(
+                    &[],
+                    &[],
+                    loopback_bind,
+                    "http://evil.example",
+                    Some("evil.example")
+                ),
                 "bind loopback: {loopback_bind}"
             );
             // Listing another host does not admit this one.
@@ -1020,10 +1099,22 @@ mod tests {
 
     #[test]
     fn a_loopback_host_is_served_only_on_a_loopback_bind() {
-        for host in ["localhost:8000", "LOCALHOST", "127.0.0.1:8000", "127.9.9.9", "[::1]:8000"] {
+        for host in [
+            "localhost:8000",
+            "LOCALHOST",
+            "127.0.0.1:8000",
+            "127.9.9.9",
+            "[::1]:8000",
+        ] {
             let origin = format!("http://{host}");
-            assert!(origin_is_allowed(&[], &[], true, &origin, Some(host)), "{host}");
-            assert!(!origin_is_allowed(&[], &[], false, &origin, Some(host)), "{host}");
+            assert!(
+                origin_is_allowed(&[], &[], true, &origin, Some(host)),
+                "{host}"
+            );
+            assert!(
+                !origin_is_allowed(&[], &[], false, &origin, Some(host)),
+                "{host}"
+            );
         }
         // Names and addresses that are not loopback never take the shortcut.
         for host in [
@@ -1035,7 +1126,10 @@ mod tests {
             "0.0.0.0:80",
         ] {
             let origin = format!("http://{host}");
-            assert!(!origin_is_allowed(&[], &[], true, &origin, Some(host)), "{host}");
+            assert!(
+                !origin_is_allowed(&[], &[], true, &origin, Some(host)),
+                "{host}"
+            );
         }
     }
 
@@ -1077,9 +1171,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_path_or_null_origin_fails_the_build() {
-        for bad in ["https://console.example.com/", "null", "https://console.example.com/app"] {
+        for bad in [
+            "https://console.example.com/",
+            "null",
+            "https://console.example.com/app",
+        ] {
             let error = app_with_origins(vec![bad.into()]).await.unwrap_err();
-            assert!(matches!(error, ServerBuildError::InvalidCorsOrigin(_)), "{bad}");
+            assert!(
+                matches!(error, ServerBuildError::InvalidCorsOrigin(_)),
+                "{bad}"
+            );
         }
     }
 
@@ -1116,7 +1217,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(allowed.contains("x-namespace"), "{allowed}");
-        assert!(allowed.contains("x-accept-content-transfer-encoding"), "{allowed}");
+        assert!(
+            allowed.contains("x-accept-content-transfer-encoding"),
+            "{allowed}"
+        );
     }
 
     #[tokio::test]

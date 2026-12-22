@@ -206,10 +206,12 @@ mod tests {
             ..Default::default()
         });
         let require = |name: &str| {
-            [plexspaces_proto::application::v1::ApplicationServiceLinkRequirement {
-                link_name: name.to_string(),
-                policy_template: None,
-            }]
+            [
+                plexspaces_proto::application::v1::ApplicationServiceLinkRequirement {
+                    link_name: name.to_string(),
+                    policy_template: None,
+                },
+            ]
         };
 
         assert!(validate_application_service_links(&rt, "acme", &require("restricted")).is_ok());
@@ -218,7 +220,10 @@ mod tests {
         let unknown =
             validate_application_service_links(&rt, "globex", &require("nonexistent")).unwrap_err();
         // The message does not tell a link the node lacks from one the tenant may not use.
-        assert_eq!(excluded.replace("restricted", "X"), unknown.replace("nonexistent", "X"));
+        assert_eq!(
+            excluded.replace("restricted", "X"),
+            unknown.replace("nonexistent", "X")
+        );
         assert!(!excluded.contains("allowed_tenants"), "{excluded}");
         assert!(validate_application_service_links(&rt, "globex", &require("open")).is_ok());
     }

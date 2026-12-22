@@ -224,7 +224,14 @@ impl WorkflowStorage for Spy {
     ) -> Result<String, WorkflowError> {
         self.created.fetch_add(1, Ordering::SeqCst);
         self.inner
-            .create_execution_with_node(ctx, definition_id, definition_version, input, labels, node_id)
+            .create_execution_with_node(
+                ctx,
+                definition_id,
+                definition_version,
+                input,
+                labels,
+                node_id,
+            )
             .await
     }
 
@@ -244,7 +251,10 @@ impl WorkflowStorage for Spy {
         expected_version: Option<u64>,
     ) -> Result<(), WorkflowError> {
         if status == ExecutionStatus::ExecutionStatusCancelled {
-            self.events.lock().unwrap().push("write CANCELLED".to_string());
+            self.events
+                .lock()
+                .unwrap()
+                .push("write CANCELLED".to_string());
         }
         self.inner
             .update_execution_status_with_version(ctx, execution_id, status, expected_version)
@@ -269,7 +279,9 @@ impl WorkflowStorage for Spy {
         execution_id: &str,
         output: Value,
     ) -> Result<(), WorkflowError> {
-        self.inner.complete_execution(ctx, execution_id, output).await
+        self.inner
+            .complete_execution(ctx, execution_id, output)
+            .await
     }
 
     async fn update_heartbeat(
@@ -278,7 +290,10 @@ impl WorkflowStorage for Spy {
         execution_id: &str,
         node_id: &str,
     ) -> Result<(), WorkflowError> {
-        let result = self.inner.update_heartbeat(ctx, execution_id, node_id).await;
+        let result = self
+            .inner
+            .update_heartbeat(ctx, execution_id, node_id)
+            .await;
         // Counted once the call is over, so a test never drops a run in the middle of a database
         // call (which would discard the connection and, in memory, the data)
         self.heartbeats.fetch_add(1, Ordering::SeqCst);
@@ -290,10 +305,12 @@ impl WorkflowStorage for Spy {
         ctx: &RequestContext,
         node_id: &str,
     ) -> Result<u64, WorkflowError> {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("release {}/{} {}", ctx.tenant_id(), ctx.namespace(), node_id));
+        self.events.lock().unwrap().push(format!(
+            "release {}/{} {}",
+            ctx.tenant_id(),
+            ctx.namespace(),
+            node_id
+        ));
         let hang = self.hang_release_for.lock().unwrap().clone();
         if hang.as_deref() == Some(ctx.tenant_id()) {
             std::future::pending::<()>().await;
@@ -363,7 +380,9 @@ impl WorkflowStorage for Spy {
         if self.panic_history.load(Ordering::SeqCst) {
             panic!("injected history panic");
         }
-        self.inner.get_step_execution_history(ctx, execution_id, page).await
+        self.inner
+            .get_step_execution_history(ctx, execution_id, page)
+            .await
     }
 
     async fn send_signal(
@@ -373,7 +392,9 @@ impl WorkflowStorage for Spy {
         signal_name: &str,
         payload: Value,
     ) -> Result<(), WorkflowError> {
-        self.inner.send_signal(ctx, execution_id, signal_name, payload).await
+        self.inner
+            .send_signal(ctx, execution_id, signal_name, payload)
+            .await
     }
 
     async fn check_signal(
@@ -382,7 +403,9 @@ impl WorkflowStorage for Spy {
         execution_id: &str,
         signal_name: &str,
     ) -> Result<Option<Value>, WorkflowError> {
-        self.inner.check_signal(ctx, execution_id, signal_name).await
+        self.inner
+            .check_signal(ctx, execution_id, signal_name)
+            .await
     }
 
     async fn list_executions_by_status(
@@ -406,11 +429,16 @@ impl WorkflowStorage for Spy {
         statuses: Vec<ExecutionStatus>,
         page: CursorPageRequest,
     ) -> Result<Page<(RequestContext, WorkflowExecution)>, WorkflowError> {
-        self.stale_requests.lock().unwrap().push((page.limit, page.after.clone()));
+        self.stale_requests
+            .lock()
+            .unwrap()
+            .push((page.limit, page.after.clone()));
         self.stale_instants.lock().unwrap().push(Instant::now());
-        let injected = self
-            .fail_stale_scans
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        let injected =
+            self.fail_stale_scans
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
         if injected.is_ok() {
             return Err(WorkflowError::Storage("injected scan failure".into()));
         }
@@ -440,7 +468,13 @@ impl WorkflowStorage for Spy {
         decision: ClaimDecision<'_>,
     ) -> Result<u32, WorkflowError> {
         self.inner
-            .claim_stale_execution(ctx, execution_id, new_node_id, stale_threshold_seconds, decision)
+            .claim_stale_execution(
+                ctx,
+                execution_id,
+                new_node_id,
+                stale_threshold_seconds,
+                decision,
+            )
             .await
     }
 }
@@ -465,13 +499,30 @@ impl Recorder {
     }
 
     fn outcomes(&self) -> Vec<RunOutcome> {
-        self.finished.lock().unwrap().iter().map(|(_, outcome)| *outcome).collect()
+        self.finished
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, outcome)| *outcome)
+            .collect()
     }
 
     /// Runs started minus runs finished for `scope`: the `workflow_runs_active` gauge.
     fn active(&self, scope: &ScopeLabels) -> i64 {
-        let started = self.started.lock().unwrap().iter().filter(|s| *s == scope).count();
-        let finished = self.finished.lock().unwrap().iter().filter(|(s, _)| s == scope).count();
+        let started = self
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == scope)
+            .count();
+        let finished = self
+            .finished
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| s == scope)
+            .count();
         started as i64 - finished as i64
     }
 
@@ -523,11 +574,13 @@ impl Fixture {
     }
 
     async fn save_workflow(&self, ctx: &RequestContext) {
-        self.save_workflow_with("wf", json!({"action": "succeed"}), ctx).await;
+        self.save_workflow_with("wf", json!({"action": "succeed"}), ctx)
+            .await;
     }
 
     async fn save_workflow_with(&self, id: &str, config: Value, ctx: &RequestContext) {
-        self.save_single_step(id, "only", StepType::StepTypeTask, config, ctx).await;
+        self.save_single_step(id, "only", StepType::StepTypeTask, config, ctx)
+            .await;
     }
 
     /// The definition `id:1.0` with one step `step_id` of `step_type`.
@@ -541,7 +594,10 @@ impl Fixture {
     ) {
         let step = make_step(step_id, step_id, step_type, config, None, None, None).unwrap();
         let definition = make_workflow_definition(id, id, "1.0", vec![step]);
-        self.storage.save_definition(ctx, &definition).await.unwrap();
+        self.storage
+            .save_definition(ctx, &definition)
+            .await
+            .unwrap();
     }
 
     /// A runner for `node_id` over the spy, with its own recorder.
@@ -566,11 +622,21 @@ impl Fixture {
         for _ in 0..count {
             let id = self
                 .storage
-                .create_execution_with_node(ctx, "wf", "1.0", json!({}), HashMap::new(), Some("dead"))
+                .create_execution_with_node(
+                    ctx,
+                    "wf",
+                    "1.0",
+                    json!({}),
+                    HashMap::new(),
+                    Some("dead"),
+                )
                 .await
                 .unwrap();
             let running = ExecutionStatus::ExecutionStatusRunning;
-            self.storage.update_execution_status(ctx, &id, running).await.unwrap();
+            self.storage
+                .update_execution_status(ctx, &id, running)
+                .await
+                .unwrap();
             ids.push(id);
         }
         self.storage.release_ownership(ctx, "dead").await.unwrap();
@@ -616,15 +682,23 @@ fn deadline() -> Instant {
 }
 
 async fn start(runner: &WorkflowRunner, ctx: &RequestContext) -> Result<String, RunnerError> {
-    runner.start(ctx, "wf", "1.0", json!({}), HashMap::new()).await
+    runner
+        .start(ctx, "wf", "1.0", json!({}), HashMap::new())
+        .await
 }
 
 async fn wait_for_parked(spy: &Spy, runs: usize) {
-    assert!(wait_until(HANG_GUARD, || async { spy.parked() >= runs }).await, "runs did not park");
+    assert!(
+        wait_until(HANG_GUARD, || async { spy.parked() >= runs }).await,
+        "runs did not park"
+    );
 }
 
 async fn wait_idle(runner: &WorkflowRunner) {
-    assert!(wait_until(HANG_GUARD, || async { runner.live_runs() == 0 }).await, "runs did not end");
+    assert!(
+        wait_until(HANG_GUARD, || async { runner.live_runs() == 0 }).await,
+        "runs did not end"
+    );
 }
 
 #[tokio::test]
@@ -638,7 +712,10 @@ async fn a_detached_start_returns_while_the_run_is_parked_on_a_barrier() {
     // The start returned while the run is parked: RUNNING, owned by this node, live here
     let status = runner.status(&ctx(), &id).await.unwrap();
     assert!(status.running_here);
-    assert_eq!(status.execution.status, ExecutionStatus::ExecutionStatusRunning as i32);
+    assert_eq!(
+        status.execution.status,
+        ExecutionStatus::ExecutionStatusRunning as i32
+    );
     assert_eq!(status.execution.node_id, NODE_A);
     assert_eq!(runner.live_runs(), 1);
     assert_eq!(recorder.active(&labels()), 1);
@@ -647,7 +724,10 @@ async fn a_detached_start_returns_while_the_run_is_parked_on_a_barrier() {
     wait_idle(&runner).await;
     let status = runner.status(&ctx(), &id).await.unwrap();
     assert!(!status.running_here);
-    assert_eq!(status.execution.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        status.execution.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
     assert_eq!(recorder.outcomes(), vec![RunOutcome::Completed]);
     assert_eq!(recorder.active(&labels()), 0);
 }
@@ -655,11 +735,15 @@ async fn a_detached_start_returns_while_the_run_is_parked_on_a_barrier() {
 #[tokio::test]
 async fn a_failing_workflow_is_counted_failed() {
     let fx = Fixture::new().await;
-    fx.save_workflow_with("bad", json!({"action": "fail", "error": "boom"}), &ctx()).await;
+    fx.save_workflow_with("bad", json!({"action": "fail", "error": "boom"}), &ctx())
+        .await;
     fx.spy.open_gate();
     let (runner, recorder) = fx.runner(NODE_A, config());
 
-    let id = runner.start(&ctx(), "bad", "1.0", json!({}), HashMap::new()).await.unwrap();
+    let id = runner
+        .start(&ctx(), "bad", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
     wait_idle(&runner).await;
 
     let stored = fx.execution(&ctx(), &id).await;
@@ -710,7 +794,10 @@ async fn the_stale_scan_claims_and_resumes_another_runners_execution() {
     wait_idle(&runner_b).await;
 
     let stored = fx.execution(&ctx(), &id).await;
-    assert_eq!(stored.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        stored.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
     assert_eq!(stored.node_id, NODE_B);
     assert_eq!(recorder_b.claims(), vec![ClaimResult::Won]);
     assert_eq!(recorder_b.outcomes(), vec![RunOutcome::Completed]);
@@ -754,7 +841,10 @@ async fn concurrent_runs_are_bounded_by_the_semaphore() {
     wait_for_parked(&fx.spy, 2).await;
 
     let refused = start(&runner, &ctx()).await;
-    assert!(matches!(refused, Err(RunnerError::AtCapacity { limit: 2 })), "{refused:?}");
+    assert!(
+        matches!(refused, Err(RunnerError::AtCapacity { limit: 2 })),
+        "{refused:?}"
+    );
     // Refused before anything was written
     assert_eq!(fx.spy.created(), 2);
 
@@ -770,13 +860,19 @@ async fn close_refuses_starts_and_the_supervisor() {
     let fx = Fixture::new().await;
     let (runner, _) = fx.runner(NODE_A, config());
     assert!(runner.spawn_supervisor());
-    assert!(!runner.spawn_supervisor(), "a second supervisor must not start");
+    assert!(
+        !runner.spawn_supervisor(),
+        "a second supervisor must not start"
+    );
 
     runner.close().await;
     runner.close().await;
 
     let refused = start(&runner, &ctx()).await;
-    assert!(matches!(refused, Err(RunnerError::ShuttingDown)), "{refused:?}");
+    assert!(
+        matches!(refused, Err(RunnerError::ShuttingDown)),
+        "{refused:?}"
+    );
     assert_eq!(fx.spy.created(), 0);
     assert!(!runner.spawn_supervisor());
     assert!(!runner.health().supervisor_running);
@@ -801,7 +897,12 @@ async fn a_scan_backs_off_after_a_storage_error_and_resets_after_a_success() {
 
     assert_eq!(
         recorder.scans()[..4],
-        [ScanResult::Error, ScanResult::Error, ScanResult::Ok, ScanResult::Ok]
+        [
+            ScanResult::Error,
+            ScanResult::Error,
+            ScanResult::Ok,
+            ScanResult::Ok
+        ]
     );
     let at = fx.spy.stale_instants.lock().unwrap().clone();
     let gap = |from: usize| at[from + 1] - at[from];
@@ -817,10 +918,16 @@ async fn a_scan_backs_off_after_a_storage_error_and_resets_after_a_success() {
 #[tokio::test]
 async fn stop_aborts_joins_then_releases_each_scope_in_that_order() {
     let fx = Fixture::new().await;
-    let (ctx_a, ctx_b) = (ctx(), RequestContext::new_without_auth("tenant-b".into(), "ns2".into()));
+    let (ctx_a, ctx_b) = (
+        ctx(),
+        RequestContext::new_without_auth("tenant-b".into(), "ns2".into()),
+    );
     fx.save_workflow(&ctx_b).await;
     let (runner, recorder) = fx.runner(NODE_A, config());
-    let mut ids = vec![start(&runner, &ctx_a).await.unwrap(), start(&runner, &ctx_a).await.unwrap()];
+    let mut ids = vec![
+        start(&runner, &ctx_a).await.unwrap(),
+        start(&runner, &ctx_a).await.unwrap(),
+    ];
     ids.push(start(&runner, &ctx_b).await.unwrap());
     wait_for_parked(&fx.spy, 3).await;
 
@@ -847,7 +954,10 @@ async fn stop_aborts_joins_then_releases_each_scope_in_that_order() {
 #[tokio::test]
 async fn a_deadline_that_passes_mid_release_leaves_the_rest_of_the_scopes_owned() {
     let fx = Fixture::new().await;
-    let (ctx_a, ctx_b) = (ctx(), RequestContext::new_without_auth("tenant-b".into(), "ns2".into()));
+    let (ctx_a, ctx_b) = (
+        ctx(),
+        RequestContext::new_without_auth("tenant-b".into(), "ns2".into()),
+    );
     fx.save_workflow(&ctx_b).await;
     *fx.spy.hang_release_for.lock().unwrap() = Some("tenant-b".to_string());
     // The releases are a pure fake (no database call inside the virtual-time window), so the
@@ -859,19 +969,31 @@ async fn a_deadline_that_passes_mid_release_leaves_the_rest_of_the_scopes_owned(
     wait_for_parked(&fx.spy, 2).await;
 
     let report = run_in_virtual_time(async {
-        runner.stop_and_release(Instant::now() + Duration::from_secs(5)).await
+        runner
+            .stop_and_release(Instant::now() + Duration::from_secs(5))
+            .await
     })
     .await;
 
     assert!(report.all_joined);
     assert!(!report.is_complete());
     assert_eq!((report.scopes_released, report.released), (1, 1));
-    assert_eq!(report.unreleased_scopes, vec![("tenant-b".to_string(), "ns2".to_string())]);
+    assert_eq!(
+        report.unreleased_scopes,
+        vec![("tenant-b".to_string(), "ns2".to_string())]
+    );
     // Both releases were attempted, in scope order; tenant-b's never answered, so its
     // executions stay owned and a peer takes them after the stale threshold, as after a crash
-    let releases: Vec<String> =
-        fx.spy.events().into_iter().filter(|e| e.starts_with("release")).collect();
-    assert_eq!(releases, ["release tenant-a/ns node-a", "release tenant-b/ns2 node-a"]);
+    let releases: Vec<String> = fx
+        .spy
+        .events()
+        .into_iter()
+        .filter(|e| e.starts_with("release"))
+        .collect();
+    assert_eq!(
+        releases,
+        ["release tenant-a/ns node-a", "release tenant-b/ns2 node-a"]
+    );
 }
 
 #[tokio::test]
@@ -898,9 +1020,19 @@ async fn a_deadline_that_passed_before_the_join_releases_nothing() {
     assert!(!report.is_complete());
     assert_eq!(report.runs_stopped, 1);
     assert_eq!((report.released, report.scopes_released), (0, 0));
-    assert_eq!(report.unreleased_scopes, vec![("tenant-a".to_string(), "ns".to_string())]);
+    assert_eq!(
+        report.unreleased_scopes,
+        vec![("tenant-a".to_string(), "ns".to_string())]
+    );
     // NO release was even attempted: a task that may still write must not lose its ownership
-    assert!(fx.spy.events().iter().all(|event| !event.starts_with("release")), "{:?}", fx.spy.events());
+    assert!(
+        fx.spy
+            .events()
+            .iter()
+            .all(|event| !event.starts_with("release")),
+        "{:?}",
+        fx.spy.events()
+    );
     // The entry is still there; the end of its task removes it
     assert_eq!(runner.live_runs(), 1);
     runner.inner.forget(&key, 7);
@@ -932,7 +1064,8 @@ async fn a_cancelled_run_stays_in_the_map_until_its_task_has_ended() {
     // `wait_until_gone` is what `cancel` waits on after the abort; a concurrent stop that takes
     // the handle first must see the same entry and wait for the same end
     let (owner, limit) = (ctx(), deadline());
-    let (cancelled, report) = tokio::join!(runner.cancel(&owner, &id), runner.stop_and_release(limit));
+    let (cancelled, report) =
+        tokio::join!(runner.cancel(&owner, &id), runner.stop_and_release(limit));
 
     assert!(report.all_joined, "{report:?}");
     assert_eq!(runner.live_runs(), 0);
@@ -941,7 +1074,10 @@ async fn a_cancelled_run_stays_in_the_map_until_its_task_has_ended() {
     let first_release = log.iter().position(|e| e.starts_with("release"));
     let finished = log.iter().position(|e| e == "run_finished").unwrap();
     assert!(first_release.map_or(true, |at| finished < at), "{log:?}");
-    assert!(cancelled.is_ok() || matches!(cancelled, Err(WorkflowError::ConcurrentUpdate(_))), "{cancelled:?}");
+    assert!(
+        cancelled.is_ok() || matches!(cancelled, Err(WorkflowError::ConcurrentUpdate(_))),
+        "{cancelled:?}"
+    );
 }
 
 /// Starts `step_type` with `config` as step `parent`, parks the creation of the rows `parked`
@@ -953,10 +1089,14 @@ async fn assert_stopping_drops_the_branches(
     parked: [&str; 2],
 ) {
     let fx = Fixture::new().await;
-    fx.save_single_step("branchy", parent, step_type, step_config, &ctx()).await;
+    fx.save_single_step("branchy", parent, step_type, step_config, &ctx())
+        .await;
     *fx.spy.park_only.lock().unwrap() = Some(parked.iter().map(|id| id.to_string()).collect());
     let (runner, _) = fx.runner(NODE_A, config());
-    let id = runner.start(&ctx(), "branchy", "1.0", json!({}), HashMap::new()).await.unwrap();
+    let id = runner
+        .start(&ctx(), "branchy", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
     // Both branches are inside the run, each waiting for its row
     wait_for_parked(&fx.spy, 2).await;
     assert_eq!(fx.spy.in_flight(), 2);
@@ -973,7 +1113,11 @@ async fn assert_stopping_drops_the_branches(
         .await
         .unwrap();
     let steps: Vec<_> = rows.items.iter().map(|row| row.step_id.as_str()).collect();
-    assert_eq!(steps, [parent], "only the parent has a row, no branch wrote one");
+    assert_eq!(
+        steps,
+        [parent],
+        "only the parent has a row, no branch wrote one"
+    );
 }
 
 #[tokio::test]
@@ -988,7 +1132,8 @@ async fn the_branches_of_a_stopped_parallel_run_are_dropped_with_the_run() {
 #[tokio::test]
 async fn the_items_of_a_stopped_map_run_are_dropped_with_the_run() {
     let items = json!({"items": [1, 2], "max_concurrency": 2, "iterator": {"action": "succeed"}});
-    assert_stopping_drops_the_branches(StepType::StepTypeMap, "m", items, ["m-item-0", "m-item-1"]).await;
+    assert_stopping_drops_the_branches(StepType::StepTypeMap, "m", items, ["m-item-0", "m-item-1"])
+        .await;
 }
 
 #[tokio::test]
@@ -999,10 +1144,14 @@ async fn the_branches_of_a_parallel_step_are_in_flight_together() {
         {"id": "b", "action": "succeed"},
         {"id": "c", "action": "succeed"}
     ]});
-    fx.save_single_step("par3", "p", StepType::StepTypeParallel, branches, &ctx()).await;
+    fx.save_single_step("par3", "p", StepType::StepTypeParallel, branches, &ctx())
+        .await;
     *fx.spy.park_only.lock().unwrap() = Some(vec!["a".into(), "b".into(), "c".into()]);
     let (runner, _) = fx.runner(NODE_A, config());
-    let id = runner.start(&ctx(), "par3", "1.0", json!({}), HashMap::new()).await.unwrap();
+    let id = runner
+        .start(&ctx(), "par3", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
 
     // Run one after the other the branches could never be parked together: the wait below
     // would hit its hang guard
@@ -1012,7 +1161,10 @@ async fn the_branches_of_a_parallel_step_are_in_flight_together() {
     fx.spy.open_gate();
     wait_idle(&runner).await;
     let stored = fx.execution(&ctx(), &id).await;
-    assert_eq!(stored.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        stored.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
 }
 
 #[tokio::test]
@@ -1020,11 +1172,15 @@ async fn a_map_step_runs_at_most_max_concurrency_items_at_once() {
     let fx = Fixture::new().await;
     let items: Vec<u32> = (1..=10).collect();
     let map = json!({"items": items, "max_concurrency": 3, "iterator": {"action": "succeed"}});
-    fx.save_single_step("map10", "m", StepType::StepTypeMap, map, &ctx()).await;
+    fx.save_single_step("map10", "m", StepType::StepTypeMap, map, &ctx())
+        .await;
     let item_ids: Vec<String> = (0..10).map(|n| format!("m-item-{n}")).collect();
     *fx.spy.park_only.lock().unwrap() = Some(item_ids);
     let (runner, _) = fx.runner(NODE_A, config());
-    let id = runner.start(&ctx(), "map10", "1.0", json!({}), HashMap::new()).await.unwrap();
+    let id = runner
+        .start(&ctx(), "map10", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
 
     // The first batch of three is parked together, and nothing past it can start while it waits
     wait_for_parked(&fx.spy, 3).await;
@@ -1036,9 +1192,16 @@ async fn a_map_step_runs_at_most_max_concurrency_items_at_once() {
     fx.spy.open_gate();
     wait_idle(&runner).await;
     assert_eq!(fx.spy.parked(), 10, "every item ran");
-    assert_eq!(fx.spy.peak_in_flight(), 3, "never more than max_concurrency at once");
+    assert_eq!(
+        fx.spy.peak_in_flight(),
+        3,
+        "never more than max_concurrency at once"
+    );
     let stored = fx.execution(&ctx(), &id).await;
-    assert_eq!(stored.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        stored.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
 }
 
 #[tokio::test]
@@ -1051,7 +1214,10 @@ async fn a_scan_after_close_claims_nothing() {
     let summary = runner.scan_once(&proof()).await.unwrap();
 
     assert_eq!(summary, ScanSummary::default());
-    assert!(fx.spy.stale_requests().is_empty(), "a closed runner must not even read the stale set");
+    assert!(
+        fx.spy.stale_requests().is_empty(),
+        "a closed runner must not even read the stale set"
+    );
     assert!(recorder.claims().is_empty());
 }
 
@@ -1092,7 +1258,11 @@ async fn a_poison_resume_is_left_alone_while_backed_off_and_a_restarted_runner_r
     let (restarted, recorder) = fx.runner(NODE_C, config());
     for scanner in [&runner, &restarted] {
         let summary = scanner.scan_once(&proof()).await.unwrap();
-        assert_eq!((summary.claimed, summary.lost, summary.exhausted), (0, 0, 0), "{summary:?}");
+        assert_eq!(
+            (summary.claimed, summary.lost, summary.exhausted),
+            (0, 0, 0),
+            "{summary:?}"
+        );
     }
     assert!(recorder.claims().is_empty());
 
@@ -1109,7 +1279,10 @@ async fn an_execution_taken_over_max_resume_attempts_times_is_failed_with_a_reas
     let fx = Fixture::new().await;
     let ids = fx.stale_executions(&ctx(), 1).await;
     fx.spy.fail_history.store(true, Ordering::SeqCst);
-    let two = RunnerConfig { max_resume_attempts: 2, ..config() };
+    let two = RunnerConfig {
+        max_resume_attempts: 2,
+        ..config()
+    };
     let (runner, recorder) = fx.runner(NODE_B, two);
 
     for attempt in 1..=2 {
@@ -1123,8 +1296,15 @@ async fn an_execution_taken_over_max_resume_attempts_times_is_failed_with_a_reas
 
     assert_eq!((last.claimed, last.exhausted), (0, 1), "{last:?}");
     let row = fx.execution(&ctx(), &ids[0]).await;
-    assert_eq!(row.execution_status(), ExecutionStatus::ExecutionStatusFailed);
-    assert!(row.error.starts_with("exceeded 2 resume attempts: "), "{}", row.error);
+    assert_eq!(
+        row.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
+    assert!(
+        row.error.starts_with("exceeded 2 resume attempts: "),
+        "{}",
+        row.error
+    );
     assert_eq!(
         recorder.claims(),
         vec![ClaimResult::Won, ClaimResult::Won, ClaimResult::Exhausted]
@@ -1132,7 +1312,11 @@ async fn an_execution_taken_over_max_resume_attempts_times_is_failed_with_a_reas
     assert_eq!(recorder.exhausted.lock().unwrap().clone(), vec![labels()]);
     // Final: never listed or claimed again, by this runner or any other
     let again = runner.scan_once(&proof()).await.unwrap();
-    assert_eq!((again.claimed, again.exhausted, again.pages), (0, 0, 1), "{again:?}");
+    assert_eq!(
+        (again.claimed, again.exhausted, again.pages),
+        (0, 0, 1),
+        "{again:?}"
+    );
 }
 
 #[tokio::test]
@@ -1140,7 +1324,10 @@ async fn a_manual_resume_counts_its_claim_and_fails_an_exhausted_execution() {
     let fx = Fixture::new().await;
     let ids = fx.stale_executions(&ctx(), 1).await;
     fx.spy.fail_history.store(true, Ordering::SeqCst);
-    let one = RunnerConfig { max_resume_attempts: 1, ..config() };
+    let one = RunnerConfig {
+        max_resume_attempts: 1,
+        ..config()
+    };
     let (runner, first) = fx.runner(NODE_B, one.clone());
     let (other, recorder) = fx.runner(NODE_C, one);
 
@@ -1152,15 +1339,33 @@ async fn a_manual_resume_counts_its_claim_and_fails_an_exhausted_execution() {
     // Backed off: another node's manual resume loses the claim like its scan would
     fx.age(&ids[0], 31).await;
     let early = other.resume(&ctx(), &ids[0]).await;
-    assert!(matches!(early, Err(RunnerError::Workflow(WorkflowError::ConcurrentUpdate(_)))), "{early:?}");
+    assert!(
+        matches!(
+            early,
+            Err(RunnerError::Workflow(WorkflowError::ConcurrentUpdate(_)))
+        ),
+        "{early:?}"
+    );
     assert_eq!(recorder.claims(), vec![ClaimResult::Lost]);
 
     fx.age(&ids[0], 400).await;
     let exhausted = other.resume(&ctx(), &ids[0]).await;
-    assert!(matches!(exhausted, Err(RunnerError::Workflow(WorkflowError::Execution(_)))), "{exhausted:?}");
+    assert!(
+        matches!(
+            exhausted,
+            Err(RunnerError::Workflow(WorkflowError::Execution(_)))
+        ),
+        "{exhausted:?}"
+    );
     let row = fx.execution(&ctx(), &ids[0]).await;
-    assert_eq!(row.execution_status(), ExecutionStatus::ExecutionStatusFailed);
-    assert_eq!(recorder.claims(), vec![ClaimResult::Lost, ClaimResult::Exhausted]);
+    assert_eq!(
+        row.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
+    assert_eq!(
+        recorder.claims(),
+        vec![ClaimResult::Lost, ClaimResult::Exhausted]
+    );
     // The scope is admitted before the metric is reported: the label is the real scope, not `other`
     assert_eq!(recorder.exhausted.lock().unwrap().clone(), vec![labels()]);
 }
@@ -1177,13 +1382,20 @@ async fn the_scan_claims_a_stale_row_of_another_tenant_with_that_rows_own_contex
 
     // The scan (system scope) found the row of tenant-b and claimed it as tenant-b: a claim made
     // with any other context would be NotFound, counted lost
-    assert_eq!((summary.claimed, summary.lost, summary.errors), (1, 0, 0), "{summary:?}");
+    assert_eq!(
+        (summary.claimed, summary.lost, summary.errors),
+        (1, 0, 0),
+        "{summary:?}"
+    );
     assert_eq!(recorder.claims(), vec![ClaimResult::Won]);
     let row = fx.execution(&other, &ids[0]).await;
     assert_eq!((row.node_id.as_str(), row.resume_attempts), (NODE_B, 1));
     // The run belongs to tenant-b's scope; tenant-a sees nothing of it
     let foreign = fx.storage.get_execution(&ctx(), &ids[0]).await;
-    assert!(matches!(foreign, Err(WorkflowError::NotFound(_))), "{foreign:?}");
+    assert!(
+        matches!(foreign, Err(WorkflowError::NotFound(_))),
+        "{foreign:?}"
+    );
     wait_for_parked(&fx.spy, 1).await;
     let status = runner.status(&other, &ids[0]).await.unwrap();
     assert!(status.running_here);
@@ -1197,12 +1409,19 @@ fn an_exhaustion_reason_is_cut_on_a_char_boundary_and_never_holds_a_nul() {
     // Three-byte characters never fit the limit exactly, so the cut must step back
     let long = "\u{20AC}".repeat(max);
     let reason = supervisor::exhaustion_reason(5, &long);
-    assert!(reason.len() <= max && reason.starts_with("exceeded 5 resume attempts: "), "{}", reason.len());
+    assert!(
+        reason.len() <= max && reason.starts_with("exceeded 5 resume attempts: "),
+        "{}",
+        reason.len()
+    );
     assert!(reason.chars().all(|c| c == '\u{20AC}' || c.is_ascii()));
     // A NUL byte (which PostgreSQL cannot store) is replaced, and the storage accepts the result
     let with_nul = supervisor::exhaustion_reason(2, "boom\0after");
     assert_eq!(with_nul, "exceeded 2 resume attempts: boom\u{FFFD}after");
-    let decision = ClaimDecision::Exhausted { expected_attempts: 2, reason: &with_nul };
+    let decision = ClaimDecision::Exhausted {
+        expected_attempts: 2,
+        reason: &with_nul,
+    };
     assert!(crate::storage::require_claim_decision(&decision).is_ok());
 }
 
@@ -1251,7 +1470,10 @@ fn the_resume_delay_follows_the_formula_within_the_jitter_bounds() {
         for _ in 0..200 {
             let delay = supervisor::resume_delay_secs(&config, attempts_before);
             // 20 % jitter downwards, rounded up to whole seconds
-            assert!(delay >= cap * 8 / 10 && delay <= cap, "attempt {attempts_before}: {delay} vs {cap}");
+            assert!(
+                delay >= cap * 8 / 10 && delay <= cap,
+                "attempt {attempts_before}: {delay} vs {cap}"
+            );
         }
     }
     // A count at the type's limit saturates instead of overflowing, and gives the cap
@@ -1277,7 +1499,13 @@ async fn a_resume_is_a_live_run_the_stop_joins_and_a_second_resume_of_it_is_refu
     runner.resume(&ctx(), &ids[0]).await.unwrap();
     wait_for_parked(&fx.spy, 1).await;
     let again = runner.resume(&ctx(), &ids[0]).await;
-    assert!(matches!(again, Err(RunnerError::Workflow(WorkflowError::ConcurrentUpdate(_)))), "{again:?}");
+    assert!(
+        matches!(
+            again,
+            Err(RunnerError::Workflow(WorkflowError::ConcurrentUpdate(_)))
+        ),
+        "{again:?}"
+    );
     assert_eq!(runner.live_runs(), 1);
 
     // The resume is a live run: the stop aborts, joins and releases it
@@ -1285,7 +1513,10 @@ async fn a_resume_is_a_live_run_the_stop_joins_and_a_second_resume_of_it_is_refu
     assert!(report.is_complete(), "{report:?}");
     assert_eq!((report.runs_stopped, report.released), (1, 1));
     let closed = runner.resume(&ctx(), &ids[0]).await;
-    assert!(matches!(closed, Err(RunnerError::ShuttingDown)), "{closed:?}");
+    assert!(
+        matches!(closed, Err(RunnerError::ShuttingDown)),
+        "{closed:?}"
+    );
 }
 
 #[tokio::test]
@@ -1296,21 +1527,38 @@ async fn resuming_an_execution_this_node_already_finished_is_refused_and_leaves_
     let id = start(&runner, &ctx()).await.unwrap();
     wait_idle(&runner).await;
     let finished = fx.execution(&ctx(), &id).await;
-    assert_eq!(finished.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(
+        finished.status,
+        ExecutionStatus::ExecutionStatusCompleted as i32
+    );
     let history = CursorPageRequest::first(50);
-    let rows_before = fx.storage.get_step_execution_history(&ctx(), &id, history.clone()).await.unwrap();
+    let rows_before = fx
+        .storage
+        .get_step_execution_history(&ctx(), &id, history.clone())
+        .await
+        .unwrap();
 
     // The node owns the execution (a finished row keeps its node), so no claim is made; the
     // resume is accepted and detached, and the EXECUTOR refuses the final execution
     runner.resume(&ctx(), &id).await.unwrap();
     wait_idle(&runner).await;
 
-    assert_eq!(recorder.outcomes(), vec![RunOutcome::Completed, RunOutcome::Failed]);
+    assert_eq!(
+        recorder.outcomes(),
+        vec![RunOutcome::Completed, RunOutcome::Failed]
+    );
     let after = fx.execution(&ctx(), &id).await;
     assert_eq!(after.status, finished.status);
     assert_eq!(after.output, finished.output);
-    let rows_after = fx.storage.get_step_execution_history(&ctx(), &id, history).await.unwrap();
-    assert_eq!(rows_after.items, rows_before.items, "the refused resume wrote a row");
+    let rows_after = fx
+        .storage
+        .get_step_execution_history(&ctx(), &id, history)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_after.items, rows_before.items,
+        "the refused resume wrote a row"
+    );
     // No claim was made, so nothing was counted
     assert_eq!(after.resume_attempts, 0);
 }
@@ -1327,9 +1575,10 @@ async fn the_drain_lets_a_run_finish_before_anything_is_aborted() {
     wait_for_parked(&fx.spy, 1).await;
 
     let (report, ()) = run_in_virtual_time(async {
-        tokio::join!(runner.stop_and_release(Instant::now() + Duration::from_secs(60)), async {
-            fx.spy.open_gate()
-        })
+        tokio::join!(
+            runner.stop_and_release(Instant::now() + Duration::from_secs(60)),
+            async { fx.spy.open_gate() }
+        )
     })
     .await;
 
@@ -1353,7 +1602,9 @@ async fn the_drain_is_bounded_and_then_the_runs_are_aborted() {
 
     let (report, waited) = run_in_virtual_time(async {
         let begun = Instant::now();
-        let report = runner.stop_and_release(begun + Duration::from_secs(60)).await;
+        let report = runner
+            .stop_and_release(begun + Duration::from_secs(60))
+            .await;
         (report, begun.elapsed())
     })
     .await;
@@ -1376,22 +1627,35 @@ async fn another_tenant_cannot_cancel_or_see_an_execution() {
 
     for stranger in [&foreign, &other_namespace] {
         let cancel = runner.cancel(stranger, &id).await;
-        assert!(matches!(cancel, Err(WorkflowError::NotFound(_))), "{cancel:?}");
+        assert!(
+            matches!(cancel, Err(WorkflowError::NotFound(_))),
+            "{cancel:?}"
+        );
         let status = runner.status(stranger, &id).await;
-        assert!(matches!(status, Err(WorkflowError::NotFound(_))), "{:?}", status.err());
+        assert!(
+            matches!(status, Err(WorkflowError::NotFound(_))),
+            "{:?}",
+            status.err()
+        );
     }
 
     // The run is untouched
     assert_eq!(runner.live_runs(), 1);
     let status = runner.status(&ctx(), &id).await.unwrap();
     assert!(status.running_here);
-    assert_eq!(status.execution.status, ExecutionStatus::ExecutionStatusRunning as i32);
+    assert_eq!(
+        status.execution.status,
+        ExecutionStatus::ExecutionStatusRunning as i32
+    );
 
     // The owner can: the task is joined before CANCELLED is written
     runner.cancel(&ctx(), &id).await.unwrap();
     assert_eq!(runner.live_runs(), 0);
     let stored = fx.execution(&ctx(), &id).await;
-    assert_eq!(stored.status, ExecutionStatus::ExecutionStatusCancelled as i32);
+    assert_eq!(
+        stored.status,
+        ExecutionStatus::ExecutionStatusCancelled as i32
+    );
 }
 
 #[tokio::test]
@@ -1466,16 +1730,30 @@ async fn metrics_labels_stay_bounded_and_never_carry_an_execution_id() {
     namespaces.sort();
     namespaces.dedup();
     // The scopes beyond the per-tenant cap share one label value
-    assert_eq!(namespaces.len(), plexspaces_actor::MAX_SCOPES_PER_TENANT + 1);
-    assert!(namespaces.iter().any(|namespace| namespace == OTHER_SCOPE_LABEL));
-    let overflow = finished.iter().filter(|(s, _)| s.namespace == OTHER_SCOPE_LABEL).count();
+    assert_eq!(
+        namespaces.len(),
+        plexspaces_actor::MAX_SCOPES_PER_TENANT + 1
+    );
+    assert!(namespaces
+        .iter()
+        .any(|namespace| namespace == OTHER_SCOPE_LABEL));
+    let overflow = finished
+        .iter()
+        .filter(|(s, _)| s.namespace == OTHER_SCOPE_LABEL)
+        .count();
     assert_eq!(overflow, spread - plexspaces_actor::MAX_SCOPES_PER_TENANT);
     // The tenant is never replaced and no label carries any part of an execution id
     for (scope, _) in &finished {
         // Past the cap the whole scope (tenant included) is folded into the "other" label
-        assert!(scope.tenant_id == tenant || scope.tenant_id == OTHER_SCOPE_LABEL, "{scope:?}");
+        assert!(
+            scope.tenant_id == tenant || scope.tenant_id == OTHER_SCOPE_LABEL,
+            "{scope:?}"
+        );
         let carries_an_id = |label: &str| ids.iter().any(|id| label.contains(id.as_str()));
-        assert!(!carries_an_id(&scope.tenant_id) && !carries_an_id(&scope.namespace), "{scope:?}");
+        assert!(
+            !carries_an_id(&scope.tenant_id) && !carries_an_id(&scope.namespace),
+            "{scope:?}"
+        );
     }
 }
 

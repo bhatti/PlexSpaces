@@ -49,7 +49,10 @@ pub(crate) struct CtrlLane {
 }
 
 impl CtrlLane {
-    pub(crate) fn new(rx: mpsc::UnboundedReceiver<Box<ProtoMessage>>, size: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(
+        rx: mpsc::UnboundedReceiver<Box<ProtoMessage>>,
+        size: Arc<AtomicUsize>,
+    ) -> Self {
         Self { rx, size }
     }
 
@@ -123,14 +126,21 @@ impl Drop for MailboxReceiver {
 
 impl MailboxReceiver {
     pub(crate) fn new(ctrl: CtrlLane, data: DataLane, metrics: Arc<MailboxMetrics>) -> Self {
-        Self { ctrl, data, metrics }
+        Self {
+            ctrl,
+            data,
+            metrics,
+        }
     }
 
     /// Dequeue a message, waiting at most `timeout` (indefinitely when `None`).
     ///
     /// Control messages are always preferred over data messages. Returns `None` on timeout or
     /// when the mailbox has been dropped.
-    pub async fn dequeue_with_timeout(&mut self, timeout: Option<Duration>) -> Option<ProtoMessage> {
+    pub async fn dequeue_with_timeout(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Option<ProtoMessage> {
         if let Some(message) = self.ctrl.try_recv() {
             self.metrics.ctrl_dequeued(&message.message_type);
             return Some(message);

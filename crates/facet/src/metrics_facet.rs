@@ -16,18 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Metrics facet
-//!
-//! ## Purpose
-//! Counts completed and failed method calls for the actor it is attached to and exports them
-//! through the `metrics` crate.
-//!
-//! ## Metrics
-//! - `plexspaces_facet_metrics_calls_total` (counter, no labels)
-//! - `plexspaces_facet_metrics_errors_total` (counter, no labels)
-//!
-//! The method name is deliberately not a label: method names are caller-controlled and would
-//! make the series count unbounded.
+//! Metrics facet: counts completed and failed method calls for its actor via the `metrics` crate
+//! (`plexspaces_facet_metrics_calls_total`, `plexspaces_facet_metrics_errors_total`, no labels).
+//! The method name is not a label: callers control it and would make the series unbounded.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -108,7 +99,10 @@ mod tests {
         let mut facet = MetricsFacet::new(Value::Null, METRICS_FACET_DEFAULT_PRIORITY);
         facet.on_attach("a", Value::Null).await.unwrap();
 
-        let before = facet.before_method("m", b"x", &HashMap::new()).await.unwrap();
+        let before = facet
+            .before_method("m", b"x", &HashMap::new())
+            .await
+            .unwrap();
         let after = facet
             .after_method("m", b"x", b"y", &HashMap::new())
             .await

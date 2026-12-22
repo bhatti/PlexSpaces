@@ -100,7 +100,6 @@ impl Application for TestApp {
     async fn health_check(&self) -> HealthStatus {
         HealthStatus::HealthStatusHealthy
     }
-
 }
 
 /// An application of the release: its behaviour and its own limit in seconds (`None` = unset).
@@ -111,7 +110,11 @@ struct Listed {
 }
 
 fn listed(name: &'static str, stop: Stop, own_limit: Option<i64>) -> Listed {
-    Listed { name, stop, own_limit }
+    Listed {
+        name,
+        stop,
+        own_limit,
+    }
 }
 
 fn limits(global: u64, grace: u64, drain: u64) -> ShutdownConfig {
@@ -139,10 +142,18 @@ async fn node_running(apps: &[Listed], shutdown: Option<ShutdownConfig>) -> (Arc
             stop: app.stop,
             log: log.clone(),
             dependencies: Vec::new(),
-            shutdown_timeout: app.own_limit.map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
+            shutdown_timeout: app
+                .own_limit
+                .map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
         });
-        node.application_manager().register(&ctx(app.name), instance).await.unwrap();
-        node.application_manager().start(&ctx(app.name), app.name).await.unwrap();
+        node.application_manager()
+            .register(&ctx(app.name), instance)
+            .await
+            .unwrap();
+        node.application_manager()
+            .start(&ctx(app.name), app.name)
+            .await
+            .unwrap();
     }
     // The release lists the applications but states no limits: they come from what each
     // application declared at registration.
@@ -171,7 +182,10 @@ async fn state(node: &Node, name: &str) -> Option<ApplicationState> {
 async fn timed_shutdown(node: &Node) -> (Duration, String) {
     let started = Instant::now();
     let result = node.shutdown_with_configured_limits().await;
-    (started.elapsed(), result.err().map(|e| e.to_string()).unwrap_or_default())
+    (
+        started.elapsed(),
+        result.err().map(|e| e.to_string()).unwrap_or_default(),
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -189,11 +203,27 @@ async fn a_hung_application_is_abandoned_at_its_own_limit_and_the_next_one_still
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
-    assert_eq!(elapsed, secs(5), "own limit 5 s is shorter than the 25 s grace");
-    assert!(error.contains("hung") && !error.contains("head") && !error.contains("tail"), "{error}");
-    assert_eq!(state(&node, "hung").await, Some(ApplicationState::ApplicationStateFailed));
-    assert_eq!(state(&node, "head").await, Some(ApplicationState::ApplicationStateStopped));
-    assert_eq!(state(&node, "tail").await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        elapsed,
+        secs(5),
+        "own limit 5 s is shorter than the 25 s grace"
+    );
+    assert!(
+        error.contains("hung") && !error.contains("head") && !error.contains("tail"),
+        "{error}"
+    );
+    assert_eq!(
+        state(&node, "hung").await,
+        Some(ApplicationState::ApplicationStateFailed)
+    );
+    assert_eq!(
+        state(&node, "head").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
+    assert_eq!(
+        state(&node, "tail").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
     assert_eq!(*log.lock().unwrap(), ["tail", "hung", "head"]);
 }
 
@@ -205,10 +235,19 @@ async fn an_application_the_release_does_not_list_is_stopped_at_the_limit_it_dec
         stop: Stop::Hangs,
         log: log.clone(),
         dependencies: Vec::new(),
-        shutdown_timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+        shutdown_timeout: Some(prost_types::Duration {
+            seconds: 5,
+            nanos: 0,
+        }),
     });
-    node.application_manager().register(&ctx("deployed"), deployed).await.unwrap();
-    node.application_manager().start(&ctx("deployed"), "deployed").await.unwrap();
+    node.application_manager()
+        .register(&ctx("deployed"), deployed)
+        .await
+        .unwrap();
+    node.application_manager()
+        .start(&ctx("deployed"), "deployed")
+        .await
+        .unwrap();
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
@@ -221,17 +260,34 @@ async fn an_application_the_release_does_not_list_is_stopped_at_the_limit_it_dec
 async fn applications_reached_after_the_grace_period_are_not_stopped_and_are_listed() {
     // Stop order: slow-2, slow-1. Each may take 30 s, the grace period is 20 s.
     let (node, log) = node_running(
-        &[listed("slow-1", Stop::Hangs, Some(30)), listed("slow-2", Stop::Hangs, Some(30))],
+        &[
+            listed("slow-1", Stop::Hangs, Some(30)),
+            listed("slow-2", Stop::Hangs, Some(30)),
+        ],
         Some(limits(30, 20, 10)),
     )
     .await;
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
-    assert_eq!(elapsed, secs(20), "the first takes the whole grace period, the second is not tried");
-    assert!(error.contains("slow-2") && error.contains("slow-1"), "both are listed: {error}");
-    assert_eq!(*log.lock().unwrap(), ["slow-2"], "slow-1 was never asked to stop");
-    assert_eq!(state(&node, "slow-2").await, Some(ApplicationState::ApplicationStateFailed));
+    assert_eq!(
+        elapsed,
+        secs(20),
+        "the first takes the whole grace period, the second is not tried"
+    );
+    assert!(
+        error.contains("slow-2") && error.contains("slow-1"),
+        "both are listed: {error}"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["slow-2"],
+        "slow-1 was never asked to stop"
+    );
+    assert_eq!(
+        state(&node, "slow-2").await,
+        Some(ApplicationState::ApplicationStateFailed)
+    );
     assert_eq!(
         state(&node, "slow-1").await,
         Some(ApplicationState::ApplicationStateRunning),
@@ -243,7 +299,10 @@ async fn applications_reached_after_the_grace_period_are_not_stopped_and_are_lis
 async fn an_early_finisher_returns_its_time_to_the_next_application() {
     // Stop order: quick, hung. The quick one needs no time, so the hung one gets the full grace.
     let (node, _) = node_running(
-        &[listed("hung", Stop::Hangs, None), listed("quick", Stop::Quick, None)],
+        &[
+            listed("hung", Stop::Hangs, None),
+            listed("quick", Stop::Quick, None),
+        ],
         Some(limits(30, 20, 10)),
     )
     .await;
@@ -251,14 +310,20 @@ async fn an_early_finisher_returns_its_time_to_the_next_application() {
     let (elapsed, _) = timed_shutdown(&node).await;
 
     assert_eq!(elapsed, secs(20));
-    assert_eq!(state(&node, "quick").await, Some(ApplicationState::ApplicationStateStopped));
+    assert_eq!(
+        state(&node, "quick").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_unset_or_zero_application_limit_uses_the_grace_period_and_a_larger_one_is_capped() {
     for own_limit in [None, Some(0), Some(60)] {
-        let (node, _) =
-            node_running(&[listed("hung", Stop::Hangs, own_limit)], Some(limits(30, 7, 5))).await;
+        let (node, _) = node_running(
+            &[listed("hung", Stop::Hangs, own_limit)],
+            Some(limits(30, 7, 5)),
+        )
+        .await;
 
         let (elapsed, error) = timed_shutdown(&node).await;
 
@@ -268,11 +333,15 @@ async fn an_unset_or_zero_application_limit_uses_the_grace_period_and_a_larger_o
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_hung_application_is_cut_off_before_the_teardown_reserve_and_the_node_still_unregisters() {
+async fn a_hung_application_is_cut_off_before_the_teardown_reserve_and_the_node_still_unregisters()
+{
     // The in-flight request keeps the drain at its 10 s cap, so the applications start at 10 s
     // with 25 s of grace, but the stages before the teardown end 2 s before the 30 s bound.
     let (node, log) = node_running(
-        &[listed("hung", Stop::Hangs, None), listed("quick-tail", Stop::Quick, None)],
+        &[
+            listed("hung", Stop::Hangs, None),
+            listed("quick-tail", Stop::Quick, None),
+        ],
         Some(limits(30, 25, 10)),
     )
     .await;
@@ -282,43 +351,86 @@ async fn a_hung_application_is_cut_off_before_the_teardown_reserve_and_the_node_
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
-    assert_eq!(elapsed, secs(28), "the applications end at global minus the reserve");
-    assert!(error.contains("hung"), "the unfinished application is named: {error}");
-    assert!(!error.contains("global timeout"), "the bound itself was not exceeded: {error}");
+    assert_eq!(
+        elapsed,
+        secs(28),
+        "the applications end at global minus the reserve"
+    );
+    assert!(
+        error.contains("hung"),
+        "the unfinished application is named: {error}"
+    );
+    assert!(
+        !error.contains("global timeout"),
+        "the bound itself was not exceeded: {error}"
+    );
     assert_eq!(*log.lock().unwrap(), ["quick-tail", "hung"]);
-    assert_eq!(registry.unregistered(), ["shutdown-node"], "the teardown ran in the reserve");
+    assert_eq!(
+        registry.unregistered(),
+        ["shutdown-node"],
+        "the teardown ran in the reserve"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_caller_timeout_shorter_than_the_grace_period_is_the_global_bound() {
-    let (node, _) = node_running(&[listed("hung", Stop::Hangs, None)], Some(limits(30, 25, 10))).await;
+    let (node, _) = node_running(
+        &[listed("hung", Stop::Hangs, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let registry = register_probe_registry(&node, Hang::Never).await;
 
     let started = Instant::now();
     let error = node.shutdown(secs(12)).await.unwrap_err().to_string();
 
-    assert_eq!(started.elapsed(), secs(10), "grace is clamped to 12 s, minus the 2 s teardown reserve");
-    assert!(error.contains("hung") && !error.contains("global timeout"), "{error}");
+    assert_eq!(
+        started.elapsed(),
+        secs(10),
+        "grace is clamped to 12 s, minus the 2 s teardown reserve"
+    );
+    assert!(
+        error.contains("hung") && !error.contains("global timeout"),
+        "{error}"
+    );
     assert_eq!(registry.unregistered(), ["shutdown-node"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_request_that_never_completes_holds_the_drain_to_its_cap_and_shutdown_continues() {
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 4))).await;
+    let (node, log) =
+        node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 4))).await;
     let reporter = node.create_health_reporter().await;
-    let _stuck = (reporter.in_flight_requests().begin(), reporter.in_flight_requests().begin());
+    let _stuck = (
+        reporter.in_flight_requests().begin(),
+        reporter.in_flight_requests().begin(),
+    );
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
     assert_eq!(elapsed, secs(4));
-    assert!(error.is_empty(), "stragglers at the drain cap are not a failure: {error}");
-    assert_eq!(*log.lock().unwrap(), ["app"], "the stages after the drain still ran");
-    assert_eq!(state(&node, "app").await, Some(ApplicationState::ApplicationStateStopped));
+    assert!(
+        error.is_empty(),
+        "stragglers at the drain cap are not a failure: {error}"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["app"],
+        "the stages after the drain still ran"
+    );
+    assert_eq!(
+        state(&node, "app").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_request_is_waited_for_and_the_drain_ends_when_it_completes() {
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("app", Stop::Quick, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let reporter = node.create_health_reporter().await;
     let request = reporter.in_flight_requests().begin();
     let finish = tokio::spawn(async move {
@@ -330,14 +442,22 @@ async fn a_slow_request_is_waited_for_and_the_drain_ends_when_it_completes() {
     finish.await.unwrap();
 
     assert_eq!((elapsed, error.as_str()), (secs(3), ""));
-    assert_eq!(*log.lock().unwrap(), ["app"], "the application stopped after the request");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["app"],
+        "the application stopped after the request"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_drain_cannot_outlast_the_global_bound() {
     // The caller's 4 s clamps the 10 s drain cap, and 1 s of it is the teardown reserve: a stuck
     // request uses the 3 s before it, so the application is named as not stopped.
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("app", Stop::Quick, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let reporter = node.create_health_reporter().await;
     let _stuck = reporter.in_flight_requests().begin();
 
@@ -345,14 +465,20 @@ async fn a_drain_cannot_outlast_the_global_bound() {
     let error = node.shutdown(secs(4)).await.unwrap_err().to_string();
 
     assert_eq!(started.elapsed(), secs(3));
-    assert!(error.contains("app: not stopped, the grace period ended"), "{error}");
+    assert!(
+        error.contains("app: not stopped, the grace period ended"),
+        "{error}"
+    );
     assert!(log.lock().unwrap().is_empty(), "no application was stopped");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_failing_stop_is_reported_without_waiting() {
     let (node, _) = node_running(
-        &[listed("broken", Stop::Fails, None), listed("fine", Stop::Quick, None)],
+        &[
+            listed("broken", Stop::Fails, None),
+            listed("fine", Stop::Quick, None),
+        ],
         None,
     )
     .await;
@@ -360,8 +486,14 @@ async fn a_failing_stop_is_reported_without_waiting() {
     let (elapsed, error) = timed_shutdown(&node).await;
 
     assert_eq!(elapsed, Duration::ZERO);
-    assert!(error.contains("broken") && error.contains("refused"), "{error}");
-    assert_eq!(state(&node, "fine").await, Some(ApplicationState::ApplicationStateStopped));
+    assert!(
+        error.contains("broken") && error.contains("refused"),
+        "{error}"
+    );
+    assert_eq!(
+        state(&node, "fine").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 /// Registers and starts applications the release does not list, oldest first.
@@ -374,8 +506,14 @@ async fn start_unlisted(node: &Node, log: &StopLog, apps: &[(&str, Stop)]) {
             dependencies: Vec::new(),
             shutdown_timeout: None,
         });
-        node.application_manager().register(&ctx(name), app).await.unwrap();
-        node.application_manager().start(&ctx(name), name).await.unwrap();
+        node.application_manager()
+            .register(&ctx(name), app)
+            .await
+            .unwrap();
+        node.application_manager()
+            .start(&ctx(name), name)
+            .await
+            .unwrap();
     }
 }
 
@@ -383,26 +521,55 @@ async fn start_unlisted(node: &Node, log: &StopLog, apps: &[(&str, Stop)]) {
 async fn an_unlisted_application_the_grace_period_ends_before_is_named_and_left_running() {
     let (node, log) = node_running(&[], Some(limits(30, 6, 5))).await;
     // Stop order: unlisted-2, unlisted-1. The first has no limit of its own, so it takes the grace.
-    start_unlisted(&node, &log, &[("unlisted-1", Stop::Hangs), ("unlisted-2", Stop::Hangs)]).await;
+    start_unlisted(
+        &node,
+        &log,
+        &[("unlisted-1", Stop::Hangs), ("unlisted-2", Stop::Hangs)],
+    )
+    .await;
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
-    assert_eq!(elapsed, secs(6), "two hung applications end at the grace period, not at twice it");
-    assert!(error.contains("unlisted-2"), "the one that hung is named: {error}");
-    assert!(error.contains("unlisted-1: not stopped"), "the one not reached is named: {error}");
+    assert_eq!(
+        elapsed,
+        secs(6),
+        "two hung applications end at the grace period, not at twice it"
+    );
+    assert!(
+        error.contains("unlisted-2"),
+        "the one that hung is named: {error}"
+    );
+    assert!(
+        error.contains("unlisted-1: not stopped"),
+        "the one not reached is named: {error}"
+    );
     assert_eq!(*log.lock().unwrap(), ["unlisted-2"]);
-    assert_eq!(state(&node, "unlisted-2").await, Some(ApplicationState::ApplicationStateFailed));
-    assert_eq!(state(&node, "unlisted-1").await, Some(ApplicationState::ApplicationStateRunning));
+    assert_eq!(
+        state(&node, "unlisted-2").await,
+        Some(ApplicationState::ApplicationStateFailed)
+    );
+    assert_eq!(
+        state(&node, "unlisted-1").await,
+        Some(ApplicationState::ApplicationStateRunning)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn listed_applications_stop_before_unlisted_ones_which_are_stopped_like_them() {
     let (node, log) = node_running(
-        &[listed("listed-a", Stop::Quick, None), listed("listed-b", Stop::Fails, None)],
+        &[
+            listed("listed-a", Stop::Quick, None),
+            listed("listed-b", Stop::Fails, None),
+        ],
         Some(limits(30, 25, 10)),
     )
     .await;
-    start_unlisted(&node, &log, &[("unlisted-1", Stop::Quick), ("unlisted-2", Stop::Fails)]).await;
+    start_unlisted(
+        &node,
+        &log,
+        &[("unlisted-1", Stop::Quick), ("unlisted-2", Stop::Fails)],
+    )
+    .await;
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
@@ -412,9 +579,18 @@ async fn listed_applications_stop_before_unlisted_ones_which_are_stopped_like_th
         ["listed-b", "listed-a", "unlisted-2", "unlisted-1"],
         "the release in reverse, then the others newest first; a failure does not stop the pass"
     );
-    assert!(error.contains("listed-b: ") && error.contains("unlisted-2: "), "{error}");
-    assert!(!error.contains("listed-a") && !error.contains("unlisted-1"), "{error}");
-    assert_eq!(state(&node, "unlisted-1").await, Some(ApplicationState::ApplicationStateStopped));
+    assert!(
+        error.contains("listed-b: ") && error.contains("unlisted-2: "),
+        "{error}"
+    );
+    assert!(
+        !error.contains("listed-a") && !error.contains("unlisted-1"),
+        "{error}"
+    );
+    assert_eq!(
+        state(&node, "unlisted-1").await,
+        Some(ApplicationState::ApplicationStateStopped)
+    );
 }
 
 /// Registers `name` with the given dependencies; the caller starts it.
@@ -426,7 +602,10 @@ async fn register_dependent(node: &Node, log: &StopLog, name: &str, dependencies
         dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
         shutdown_timeout: None,
     });
-    node.application_manager().register(&ctx(name), app).await.unwrap();
+    node.application_manager()
+        .register(&ctx(name), app)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -436,7 +615,10 @@ async fn dependents_stop_before_the_applications_they_depend_on_whatever_the_reg
     register_dependent(&node, &log, "web", &["cache"]).await;
     register_dependent(&node, &log, "cache", &["db"]).await;
     register_dependent(&node, &log, "db", &[]).await;
-    node.application_manager().start(&ctx("web"), "web").await.unwrap();
+    node.application_manager()
+        .start(&ctx("web"), "web")
+        .await
+        .unwrap();
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
@@ -447,19 +629,31 @@ async fn dependents_stop_before_the_applications_they_depend_on_whatever_the_reg
 
 #[tokio::test(start_paused = true)]
 async fn a_listed_dependency_is_stopped_after_its_unlisted_dependent() {
-    let (node, log) = node_running(&[listed("db", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) =
+        node_running(&[listed("db", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
     register_dependent(&node, &log, "worker", &["db"]).await;
-    node.application_manager().start(&ctx("worker"), "worker").await.unwrap();
+    node.application_manager()
+        .start(&ctx("worker"), "worker")
+        .await
+        .unwrap();
 
     let (_, error) = timed_shutdown(&node).await;
 
     assert_eq!(error, "");
-    assert_eq!(*log.lock().unwrap(), ["worker", "db"], "the unlisted dependent goes before the listed dependency");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["worker", "db"],
+        "the unlisted dependent goes before the listed dependency"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_application_stopped_by_its_own_name_is_not_stopped_a_second_time_as_unlisted() {
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("app", Stop::Quick, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
 
     let (_, error) = timed_shutdown(&node).await;
 
@@ -488,8 +682,17 @@ impl Application for ProbeApp {
     }
 
     async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
-        let reporter = self.node.health_reporter.read().await.clone().expect("health reporter");
-        let requested = format!("shutdown requested: {}", self.node.is_shutdown_requested().await);
+        let reporter = self
+            .node
+            .health_reporter
+            .read()
+            .await
+            .clone()
+            .expect("health reporter");
+        let requested = format!(
+            "shutdown requested: {}",
+            self.node.is_shutdown_requested().await
+        );
         let health = format!("health: {:?}", reporter.overall_serving_status().await);
         self.observed.lock().unwrap().extend([requested, health]);
         Ok(())
@@ -498,26 +701,37 @@ impl Application for ProbeApp {
     async fn health_check(&self) -> HealthStatus {
         HealthStatus::HealthStatusHealthy
     }
-
 }
 
 /// What an application sees of the node when its stop begins, after `shutdown` ran.
 async fn observed_at_application_stop(
-    shutdown: impl for<'a> FnOnce(&'a Node) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+    shutdown: impl for<'a> FnOnce(
+        &'a Node,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
 ) -> Vec<String> {
     let (node, _) = node_running(&[], Some(limits(30, 25, 10))).await;
     node.create_health_reporter().await;
     let observed = Arc::new(Mutex::new(Vec::new()));
-    let probe = Box::new(ProbeApp { node: node.clone(), observed: observed.clone() });
-    node.application_manager().register(&ctx("probe"), probe).await.unwrap();
-    node.application_manager().start(&ctx("probe"), "probe").await.unwrap();
+    let probe = Box::new(ProbeApp {
+        node: node.clone(),
+        observed: observed.clone(),
+    });
+    node.application_manager()
+        .register(&ctx("probe"), probe)
+        .await
+        .unwrap();
+    node.application_manager()
+        .start(&ctx("probe"), "probe")
+        .await
+        .unwrap();
     shutdown(&node).await;
     let observed = observed.lock().unwrap().clone();
     observed
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_programmatic_shutdown_and_a_signal_shutdown_stop_applications_after_the_same_earlier_stages() {
+async fn a_programmatic_shutdown_and_a_signal_shutdown_stop_applications_after_the_same_earlier_stages(
+) {
     let programmatic = observed_at_application_stop(|node| {
         Box::pin(async move { node.shutdown(secs(30)).await.unwrap() })
     })
@@ -529,7 +743,10 @@ async fn a_programmatic_shutdown_and_a_signal_shutdown_stop_applications_after_t
 
     assert_eq!(
         programmatic,
-        ["shutdown requested: true", "health: ServingStatusNotServing"],
+        [
+            "shutdown requested: true",
+            "health: ServingStatusNotServing"
+        ],
         "stages 0 and 1 are over when the applications stop"
     );
     assert_eq!(signalled, programmatic);
@@ -538,7 +755,10 @@ async fn a_programmatic_shutdown_and_a_signal_shutdown_stop_applications_after_t
 #[tokio::test(start_paused = true)]
 async fn concurrent_shutdowns_run_the_sequence_once_and_share_its_result() {
     let (node, log) = node_running(
-        &[listed("broken", Stop::Fails, None), listed("fine", Stop::Quick, None)],
+        &[
+            listed("broken", Stop::Fails, None),
+            listed("fine", Stop::Quick, None),
+        ],
         None,
     )
     .await;
@@ -556,7 +776,11 @@ async fn concurrent_shutdowns_run_the_sequence_once_and_share_its_result() {
     assert!(texts[0].contains("broken"), "{}", texts[0]);
     assert_eq!(texts[0], texts[1]);
     assert_eq!(texts[0], texts[2]);
-    assert_eq!(log.lock().unwrap().len(), 2, "each application was stopped once");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        2,
+        "each application was stopped once"
+    );
 
     // A call after the shutdown finished gets the same result and runs nothing.
     let later = node.shutdown(secs(30)).await.unwrap_err().to_string();
@@ -580,19 +804,32 @@ async fn quiesce_stops_the_listener_once_health_is_not_serving_and_a_waiter_for_
     let programmatic = node.shutdown(secs(30)).await;
 
     assert!(programmatic.is_ok() && waiter.await.unwrap().is_ok());
-    listener_stop.await.expect("quiesce signals the listener stop");
-    assert!(node.shutdown_tx.read().await.is_none(), "the stop signal is sent once");
+    listener_stop
+        .await
+        .expect("quiesce signals the listener stop");
+    assert!(
+        node.shutdown_tx.read().await.is_none(),
+        "the stop signal is sent once"
+    );
     assert_eq!(
         reporter.overall_serving_status().await,
         plexspaces_proto::system::v1::ServingStatus::ServingStatusNotServing
     );
-    assert_eq!(log.lock().unwrap().len(), 1, "one sequence: the application stopped once");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        1,
+        "one sequence: the application stopped once"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancelling_the_first_caller_neither_repeats_nor_cancels_the_sequence() {
     // Stop order: hung (own limit 5 s). The first caller gives up after 1 s, in the middle of it.
-    let (node, log) = node_running(&[listed("hung", Stop::Hangs, Some(5))], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("hung", Stop::Hangs, Some(5))],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let started = Instant::now();
 
     let cancelled = tokio::time::timeout(secs(1), node.shutdown(secs(30))).await;
@@ -600,9 +837,17 @@ async fn cancelling_the_first_caller_neither_repeats_nor_cancels_the_sequence() 
         cancelled.expect_err("the first caller was cancelled mid-sequence");
     let second = node.shutdown(secs(30)).await.unwrap_err().to_string();
 
-    assert_eq!(started.elapsed(), secs(5), "the sequence went on from where it was; it did not restart");
+    assert_eq!(
+        started.elapsed(),
+        secs(5),
+        "the sequence went on from where it was; it did not restart"
+    );
     assert!(second.contains("hung"), "{second}");
-    assert_eq!(*log.lock().unwrap(), ["hung"], "the application was asked to stop once");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["hung"],
+        "the application was asked to stop once"
+    );
     let stored = node.shutdown_result().expect("finished").unwrap_err();
     assert!(second.ends_with(&stored), "{second} / {stored}");
 }
@@ -618,7 +863,9 @@ async fn a_panic_in_the_sequence_is_an_error_for_every_caller() {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("The shutdown task failed"), "{error}");
     }
-    assert!(matches!(node.shutdown_result(), Some(Err(text)) if text.contains("The shutdown task failed")));
+    assert!(
+        matches!(node.shutdown_result(), Some(Err(text)) if text.contains("The shutdown task failed"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -655,7 +902,10 @@ async fn the_shutdown_result_is_known_only_once_the_shutdown_finished() {
     let (_, error) = timed_shutdown(&node).await;
 
     let result = node.shutdown_result().expect("finished").unwrap_err();
-    assert!(result.contains("broken") && error.ends_with(&result), "{result} / {error}");
+    assert!(
+        result.contains("broken") && error.ends_with(&result),
+        "{result} / {error}"
+    );
 
     let (clean, _) = node_running(&[listed("fine", Stop::Quick, None)], None).await;
     clean.shutdown(secs(30)).await.unwrap();
@@ -707,7 +957,11 @@ impl plexspaces_actor::NodeRegistryTrait for ProbeRegistry {
         Ok(())
     }
 
-    async fn unregister_node(&self, _ctx: &RequestContext, node_id: &str) -> Result<(), RegistryError> {
+    async fn unregister_node(
+        &self,
+        _ctx: &RequestContext,
+        node_id: &str,
+    ) -> Result<(), RegistryError> {
         if matches!(self.hang, Hang::Unregister) {
             std::future::pending::<()>().await;
         }
@@ -762,8 +1016,13 @@ impl plexspaces_actor::NodeRegistryTrait for ProbeRegistry {
 
 /// Gives the node the registry its shutdown unregisters from.
 async fn register_probe_registry(node: &Node, hang: Hang) -> Arc<ProbeRegistry> {
-    let registry = Arc::new(ProbeRegistry { hang, unregistered: Mutex::new(Vec::new()) });
-    node.service_locator().register_node_registry(registry.clone()).await;
+    let registry = Arc::new(ProbeRegistry {
+        hang,
+        unregistered: Mutex::new(Vec::new()),
+    });
+    node.service_locator()
+        .register_node_registry(registry.clone())
+        .await;
     registry
 }
 
@@ -774,25 +1033,47 @@ async fn a_completed_shutdown_unregisters_this_node_as_its_last_stage() {
 
     node.shutdown(secs(30)).await.unwrap();
 
-    assert_eq!(registry.unregistered(), ["shutdown-node"], "this node and no other");
+    assert_eq!(
+        registry.unregistered(),
+        ["shutdown-node"],
+        "this node and no other"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_prepare_stage_that_hangs_abandons_the_sequence_at_the_global_bound() {
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("app", Stop::Quick, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let registry = register_probe_registry(&node, Hang::ListNodes).await;
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
-    assert_eq!(elapsed, secs(30), "no reserve applies to a stage that cannot be cut short");
-    assert!(error.contains("global timeout of 30s") && error.contains("stage 'prepare'"), "{error}");
+    assert_eq!(
+        elapsed,
+        secs(30),
+        "no reserve applies to a stage that cannot be cut short"
+    );
+    assert!(
+        error.contains("global timeout of 30s") && error.contains("stage 'prepare'"),
+        "{error}"
+    );
     assert!(log.lock().unwrap().is_empty(), "no application was stopped");
-    assert!(registry.unregistered().is_empty(), "the node stays registered");
+    assert!(
+        registry.unregistered().is_empty(),
+        "the node stays registered"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_quiesce_stage_that_hangs_abandons_the_sequence_at_the_global_bound() {
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("app", Stop::Quick, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let registry = register_probe_registry(&node, Hang::Never).await;
     node.create_health_reporter().await;
     // Quiesce reads the reporter first; a held write lock stands for any step that never returns.
@@ -801,61 +1082,126 @@ async fn a_quiesce_stage_that_hangs_abandons_the_sequence_at_the_global_bound() 
     let (elapsed, error) = timed_shutdown(&node).await;
 
     assert_eq!(elapsed, secs(30));
-    assert!(error.contains("global timeout of 30s") && error.contains("stage 'quiesce'"), "{error}");
+    assert!(
+        error.contains("global timeout of 30s") && error.contains("stage 'quiesce'"),
+        "{error}"
+    );
     assert!(log.lock().unwrap().is_empty(), "no application was stopped");
     assert!(registry.unregistered().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_teardown_stage_that_hangs_abandons_the_sequence_at_the_global_bound() {
-    let (node, log) = node_running(&[listed("app", Stop::Quick, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("app", Stop::Quick, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
     let registry = register_probe_registry(&node, Hang::Unregister).await;
 
     let (elapsed, error) = timed_shutdown(&node).await;
 
-    assert_eq!(elapsed, secs(30), "the teardown may use the reserve and nothing past it");
-    assert!(error.contains("global timeout of 30s") && error.contains("stage 'teardown'"), "{error}");
-    assert_eq!(*log.lock().unwrap(), ["app"], "the applications had stopped");
+    assert_eq!(
+        elapsed,
+        secs(30),
+        "the teardown may use the reserve and nothing past it"
+    );
+    assert!(
+        error.contains("global timeout of 30s") && error.contains("stage 'teardown'"),
+        "{error}"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["app"],
+        "the applications had stopped"
+    );
     assert!(registry.unregistered().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_zero_caller_bound_is_a_zero_bound_not_the_default() {
-    let (node, log) = node_running(&[listed("hung", Stop::Hangs, None)], Some(limits(30, 25, 10))).await;
+    let (node, log) = node_running(
+        &[listed("hung", Stop::Hangs, None)],
+        Some(limits(30, 25, 10)),
+    )
+    .await;
 
     let started = Instant::now();
     let error = node.shutdown(Duration::ZERO).await.unwrap_err().to_string();
 
     assert_eq!(started.elapsed(), Duration::ZERO);
-    assert!(error.contains("global timeout of 0s") && error.contains("[hung]"), "{error}");
-    assert!(log.lock().unwrap().is_empty(), "no application was asked to stop");
+    assert!(
+        error.contains("global timeout of 0s") && error.contains("[hung]"),
+        "{error}"
+    );
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "no application was asked to stop"
+    );
 }
 
 /// Not a `#[tokio::test]`: the metrics helpers drive the scenario on their own current-thread
 /// runtime, where the recorder is installed.
 #[test]
 fn the_shutdown_metrics_use_the_closed_stage_and_result_labels() {
-    use plexspaces_actor::test_metrics::{counter_sum, counter_totals_async, keys, series_label_keys_async};
+    use plexspaces_actor::test_metrics::{
+        counter_sum, counter_totals_async, keys, series_label_keys_async,
+    };
 
     let run = || async {
         tokio::time::pause();
-        let (node, _) = node_running(&[listed("hung", Stop::Hangs, None)], Some(limits(30, 7, 5))).await;
+        let (node, _) =
+            node_running(&[listed("hung", Stop::Hangs, None)], Some(limits(30, 7, 5))).await;
         let _ = node.shutdown_with_configured_limits().await;
         // A zero bound leaves no time for any stage: the global bound passes in `applications`.
-        let (node, _) = node_running(&[listed("hung", Stop::Hangs, None)], Some(limits(30, 25, 5))).await;
+        let (node, _) = node_running(
+            &[listed("hung", Stop::Hangs, None)],
+            Some(limits(30, 25, 5)),
+        )
+        .await;
         let _ = node.shutdown(Duration::ZERO).await;
     };
 
     let series = series_label_keys_async(run());
-    assert_eq!(series["plexspaces_node_shutdown_stage_duration_seconds"], vec![keys(&["stage"])]);
-    assert_eq!(series["plexspaces_node_shutdown_stage_timeouts_total"], vec![keys(&["stage"])]);
-    assert_eq!(series["plexspaces_node_shutdown_total"], vec![keys(&["result"])]);
+    assert_eq!(
+        series["plexspaces_node_shutdown_stage_duration_seconds"],
+        vec![keys(&["stage"])]
+    );
+    assert_eq!(
+        series["plexspaces_node_shutdown_stage_timeouts_total"],
+        vec![keys(&["stage"])]
+    );
+    assert_eq!(
+        series["plexspaces_node_shutdown_total"],
+        vec![keys(&["result"])]
+    );
 
     let totals = counter_totals_async(run());
-    assert_eq!(counter_sum(&totals, "plexspaces_node_shutdown_total", "result", "completed"), 1);
-    assert_eq!(counter_sum(&totals, "plexspaces_node_shutdown_total", "result", "forced"), 1);
     assert_eq!(
-        counter_sum(&totals, "plexspaces_node_shutdown_stage_timeouts_total", "stage", "applications"),
+        counter_sum(
+            &totals,
+            "plexspaces_node_shutdown_total",
+            "result",
+            "completed"
+        ),
+        1
+    );
+    assert_eq!(
+        counter_sum(
+            &totals,
+            "plexspaces_node_shutdown_total",
+            "result",
+            "forced"
+        ),
+        1
+    );
+    assert_eq!(
+        counter_sum(
+            &totals,
+            "plexspaces_node_shutdown_stage_timeouts_total",
+            "stage",
+            "applications"
+        ),
         2,
         "the first run used the whole application budget, the second had none"
     );
@@ -874,7 +1220,12 @@ fn only_a_drain_that_reaches_its_cap_counts_as_a_drain_timeout() {
         let _ = node.shutdown_with_configured_limits().await;
     };
     let drain_timeouts = |totals| {
-        counter_sum(&totals, "plexspaces_node_shutdown_stage_timeouts_total", "stage", "drain")
+        counter_sum(
+            &totals,
+            "plexspaces_node_shutdown_stage_timeouts_total",
+            "stage",
+            "drain",
+        )
     };
 
     assert_eq!(drain_timeouts(counter_totals_async(run(true))), 1);
@@ -914,7 +1265,11 @@ impl Application for OwnerProbe {
 
     async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         let id = self.execution_id.lock().unwrap().clone();
-        let owner = self.storage.get_execution(&self.scope, &id).await.map(|e| e.node_id);
+        let owner = self
+            .storage
+            .get_execution(&self.scope, &id)
+            .await
+            .map(|e| e.node_id);
         *self.owner_when_stopped.lock().unwrap() = owner.ok();
         Ok(())
     }
@@ -922,12 +1277,14 @@ impl Application for OwnerProbe {
     async fn health_check(&self) -> HealthStatus {
         HealthStatus::HealthStatusHealthy
     }
-
 }
 
 /// Saves a workflow whose only step waits an hour and starts an execution of it through `runner`
 /// in `scope`: a run that stays live until it is stopped.
-async fn start_parked_run(runner: &plexspaces_workflow::WorkflowRunner, scope: &RequestContext) -> String {
+async fn start_parked_run(
+    runner: &plexspaces_workflow::WorkflowRunner,
+    scope: &RequestContext,
+) -> String {
     use plexspaces_workflow::{make_step, make_workflow_definition, StepType};
     let step = make_step(
         "wait",
@@ -941,11 +1298,20 @@ async fn start_parked_run(runner: &plexspaces_workflow::WorkflowRunner, scope: &
     .unwrap();
     runner
         .storage()
-        .save_definition(scope, &make_workflow_definition("parked", "Parked", "1.0", vec![step]))
+        .save_definition(
+            scope,
+            &make_workflow_definition("parked", "Parked", "1.0", vec![step]),
+        )
         .await
         .unwrap();
     runner
-        .start(scope, "parked", "1.0", serde_json::json!({}), Default::default())
+        .start(
+            scope,
+            "parked",
+            "1.0",
+            serde_json::json!({}),
+            Default::default(),
+        )
         .await
         .unwrap()
 }
@@ -993,8 +1359,12 @@ async fn a_bad_workflow_runner_block_refuses_the_start_without_workflow_storage(
 
     let started = node.start().await;
 
-    let error = started.expect_err("a heartbeat equal to the stale threshold must refuse the start");
-    assert!(error.to_string().contains("Workflow runner configuration"), "{error}");
+    let error =
+        started.expect_err("a heartbeat equal to the stale threshold must refuse the start");
+    assert!(
+        error.to_string().contains("Workflow runner configuration"),
+        "{error}"
+    );
 }
 
 /// Real time (the node's storage setup does not run under paused time).
@@ -1011,7 +1381,10 @@ async fn the_node_starts_its_workflow_runner_and_releases_it_first_in_the_applic
             .build()
             .await,
     );
-    assert!(node.workflow_runner().is_none(), "no runner before the node starts");
+    assert!(
+        node.workflow_runner().is_none(),
+        "no runner before the node starts"
+    );
     let serving = tokio::spawn({
         let node = node.clone();
         async move { node.start().await }
@@ -1027,7 +1400,15 @@ async fn the_node_starts_its_workflow_runner_and_releases_it_first_in_the_applic
     // A run parked on a one hour wait, owned by this node
     let scope = RequestContext::new_without_auth("tenant-w".into(), "ns-w".into());
     let id = start_parked_run(&runner, &scope).await;
-    assert_eq!(runner.storage().get_execution(&scope, &id).await.unwrap().node_id, "workflow-runner-node");
+    assert_eq!(
+        runner
+            .storage()
+            .get_execution(&scope, &id)
+            .await
+            .unwrap()
+            .node_id,
+        "workflow-runner-node"
+    );
 
     let owner_when_stopped = Arc::new(Mutex::new(None));
     let probe = OwnerProbe {
@@ -1037,21 +1418,42 @@ async fn the_node_starts_its_workflow_runner_and_releases_it_first_in_the_applic
         owner_when_stopped: owner_when_stopped.clone(),
     };
     let app_scope = ctx("owner-probe");
-    node.application_manager().register(&app_scope, Box::new(probe)).await.unwrap();
-    node.application_manager().start(&app_scope, "owner-probe").await.unwrap();
+    node.application_manager()
+        .register(&app_scope, Box::new(probe))
+        .await
+        .unwrap();
+    node.application_manager()
+        .start(&app_scope, "owner-probe")
+        .await
+        .unwrap();
 
     node.shutdown(Duration::from_secs(10)).await.unwrap();
 
     // The runner was stopped and released BEFORE the application was asked to stop
     assert_eq!(*owner_when_stopped.lock().unwrap(), Some(String::new()));
     let stored = runner.storage().get_execution(&scope, &id).await.unwrap();
-    assert_eq!(stored.execution_status(), ExecutionStatus::ExecutionStatusRunning);
-    assert_eq!(stored.node_id, "", "released, so a peer can take it over at once");
+    assert_eq!(
+        stored.execution_status(),
+        ExecutionStatus::ExecutionStatusRunning
+    );
+    assert_eq!(
+        stored.node_id, "",
+        "released, so a peer can take it over at once"
+    );
     assert_eq!(runner.live_runs(), 0);
     assert!(node.workflow_runner().is_none());
     let refused = runner
-        .start(&scope, "parked", "1.0", serde_json::json!({}), Default::default())
+        .start(
+            &scope,
+            "parked",
+            "1.0",
+            serde_json::json!({}),
+            Default::default(),
+        )
         .await;
-    assert!(matches!(refused, Err(RunnerError::ShuttingDown)), "{refused:?}");
+    assert!(
+        matches!(refused, Err(RunnerError::ShuttingDown)),
+        "{refused:?}"
+    );
     serving.abort();
 }

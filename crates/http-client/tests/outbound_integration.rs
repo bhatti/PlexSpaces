@@ -262,7 +262,11 @@ fn get_request(path: &str, headers: Vec<(&str, &str)>) -> OutboundHttpRequest {
     }
 }
 
-fn client_for(link: &str, base_url: String, default_headers: &[(&str, &str)]) -> ResilientOutboundHttpClient {
+fn client_for(
+    link: &str,
+    base_url: String,
+    default_headers: &[(&str, &str)],
+) -> ResilientOutboundHttpClient {
     let mut rt = RuntimeConfig::default();
     rt.service_links.push(ServiceLinkConfig {
         name: link.to_string(),
@@ -304,7 +308,10 @@ async fn guest_headers_cannot_replace_link_credentials_or_host() {
     let client = client_for(
         "creds",
         format!("http://{addr}"),
-        &[("Authorization", "Bearer link-token"), ("X-Api-Key", "link-key")],
+        &[
+            ("Authorization", "Bearer link-token"),
+            ("X-Api-Key", "link-key"),
+        ],
     );
 
     let resp = client
@@ -361,7 +368,11 @@ async fn redirects_stay_within_the_link_origin() {
             }),
         );
     let (addr, _jh) = spawn_axum_test_server(app).await;
-    let client = client_for("origin", format!("http://{addr}"), &[("X-Api-Key", "link-key")]);
+    let client = client_for(
+        "origin",
+        format!("http://{addr}"),
+        &[("X-Api-Key", "link-key")],
+    );
 
     let followed = client
         .execute("origin", get_request("/same", vec![]))
@@ -375,7 +386,11 @@ async fn redirects_stay_within_the_link_origin() {
         .await
         .expect("cross-origin redirect is returned, not followed");
     assert_eq!(refused.status, 307);
-    assert_eq!(foreign_hits.load(Ordering::SeqCst), 0, "no request reached the other origin");
+    assert_eq!(
+        foreign_hits.load(Ordering::SeqCst),
+        0,
+        "no request reached the other origin"
+    );
 }
 
 /// Serves one HTTP/1.1 response with `chunks` chunks of `chunk_len` bytes and no
@@ -393,7 +408,9 @@ fn spawn_chunked_server(chunks: usize, chunk_len: usize) -> SocketAddr {
             );
             let chunk = vec![b'x'; chunk_len];
             for _ in 0..chunks {
-                if stream.write_all(format!("{chunk_len:x}\r\n").as_bytes()).is_err()
+                if stream
+                    .write_all(format!("{chunk_len:x}\r\n").as_bytes())
+                    .is_err()
                     || stream.write_all(&chunk).is_err()
                     || stream.write_all(b"\r\n").is_err()
                 {
@@ -416,7 +433,10 @@ async fn oversized_response_is_refused_from_content_length_before_buffering() {
     let result = client.execute("big", get_request("/big", vec![])).await;
 
     assert!(
-        matches!(result, Err(plexspaces_actor::OutboundHttpClientError::BodyTooLarge)),
+        matches!(
+            result,
+            Err(plexspaces_actor::OutboundHttpClientError::BodyTooLarge)
+        ),
         "got {result:?}"
     );
 }
@@ -429,7 +449,10 @@ async fn oversized_chunked_response_is_cut_off_while_streaming() {
     let result = client.execute("chunked", get_request("/", vec![])).await;
 
     assert!(
-        matches!(result, Err(plexspaces_actor::OutboundHttpClientError::BodyTooLarge)),
+        matches!(
+            result,
+            Err(plexspaces_actor::OutboundHttpClientError::BodyTooLarge)
+        ),
         "got {result:?}"
     );
 }
@@ -469,13 +492,19 @@ async fn oversized_request_body_and_bad_paths_are_refused_without_a_network_call
     for bad_path in ["/a/../../etc", "/a/%2e%2e/b", "/x\r\nHost: evil"] {
         assert!(
             matches!(
-                client.execute("guarded", get_request(bad_path, vec![])).await,
+                client
+                    .execute("guarded", get_request(bad_path, vec![]))
+                    .await,
                 Err(plexspaces_actor::OutboundHttpClientError::InvalidUrl(_))
             ),
             "{bad_path:?} must be refused"
         );
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "refused requests never leave the host");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "refused requests never leave the host"
+    );
 
     let ok = client
         .execute("guarded", get_request("/fine?x=1", vec![]))
@@ -511,7 +540,10 @@ fn breaker_policy(
 #[tokio::test]
 async fn malformed_requests_cannot_wedge_a_half_open_breaker() {
     let app = Router::new()
-        .route("/boom", get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }))
+        .route(
+            "/boom",
+            get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        )
         .route("/ok", get(|| async { "ok" }));
     let (addr, _jh) = spawn_axum_test_server(app).await;
     let mut rt = RuntimeConfig::default();
@@ -526,7 +558,10 @@ async fn malformed_requests_cannot_wedge_a_half_open_breaker() {
     rt.default_outbound_client_policy = Some(breaker_policy(1, 2, 0));
     let client = ResilientOutboundHttpClient::from_runtime_config(&rt).expect("build client");
 
-    let tripped = client.execute("shared", get_request("/boom", vec![])).await.unwrap();
+    let tripped = client
+        .execute("shared", get_request("/boom", vec![]))
+        .await
+        .unwrap();
     assert_eq!(tripped.status, 500);
 
     for _ in 0..10 {
@@ -565,8 +600,14 @@ async fn malformed_requests_cannot_wedge_a_half_open_breaker() {
 #[tokio::test]
 async fn client_errors_do_not_open_the_breaker_but_throttling_and_server_errors_do() {
     let app = Router::new()
-        .route("/missing", get(|| async { axum::http::StatusCode::NOT_FOUND }))
-        .route("/slow-down", get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }));
+        .route(
+            "/missing",
+            get(|| async { axum::http::StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/slow-down",
+            get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
+        );
     let (addr, _jh) = spawn_axum_test_server(app).await;
     let mut rt = RuntimeConfig::default();
     for name in ["lenient", "throttled"] {
@@ -596,7 +637,9 @@ async fn client_errors_do_not_open_the_breaker_but_throttling_and_server_errors_
         assert_eq!(response.status, 429);
     }
     assert!(matches!(
-        client.execute("throttled", get_request("/slow-down", vec![])).await,
+        client
+            .execute("throttled", get_request("/slow-down", vec![]))
+            .await,
         Err(plexspaces_actor::OutboundHttpClientError::CircuitOpen { .. })
     ));
 }
@@ -604,18 +647,33 @@ async fn client_errors_do_not_open_the_breaker_but_throttling_and_server_errors_
 #[tokio::test]
 async fn redirects_stay_within_the_links_base_path() {
     let app = Router::new()
-        .route("/api/a", get(|| async { axum::response::Redirect::temporary("/api/b") }))
+        .route(
+            "/api/a",
+            get(|| async { axum::response::Redirect::temporary("/api/b") }),
+        )
         .route("/api/b", get(|| async { "b" }))
-        .route("/api/out", get(|| async { axum::response::Redirect::temporary("/admin") }))
+        .route(
+            "/api/out",
+            get(|| async { axum::response::Redirect::temporary("/admin") }),
+        )
         .route("/admin", get(|| async { "admin" }));
     let (addr, _jh) = spawn_axum_test_server(app).await;
     let client = client_for("scoped", format!("http://{addr}/api"), &[]);
 
-    let followed = client.execute("scoped", get_request("/a", vec![])).await.unwrap();
+    let followed = client
+        .execute("scoped", get_request("/a", vec![]))
+        .await
+        .unwrap();
     assert_eq!(followed.body, b"b");
 
-    let refused = client.execute("scoped", get_request("/out", vec![])).await.unwrap();
-    assert_eq!(refused.status, 307, "a redirect out of the base path is returned, not followed");
+    let refused = client
+        .execute("scoped", get_request("/out", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status, 307,
+        "a redirect out of the base path is returned, not followed"
+    );
 }
 
 #[tokio::test]
@@ -639,7 +697,10 @@ async fn links_restrict_their_users_by_allowed_tenants() {
     assert!(client.link_allows_tenant("restricted", "acme").await);
     assert!(!client.link_allows_tenant("restricted", "globex").await);
     assert!(client.link_allows_tenant("open", "globex").await);
-    assert!(!client.link_allows_tenant("unknown", "acme").await, "an unknown link allows no one");
+    assert!(
+        !client.link_allows_tenant("unknown", "acme").await,
+        "an unknown link allows no one"
+    );
 }
 
 #[tokio::test]
@@ -659,7 +720,10 @@ async fn malformed_requests_do_not_trip_the_shared_circuit_breaker() {
             failure_strategy: FailureStrategy::FailureStrategyConsecutive as i32,
             failure_threshold: 2,
             success_threshold: 1,
-            timeout: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            timeout: Some(prost_types::Duration {
+                seconds: 60,
+                nanos: 0,
+            }),
             half_open_config: None,
             sliding_window: None,
             request_timeout: None,

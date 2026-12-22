@@ -44,3 +44,7 @@ Restate provides **durable execution** with journaling: each step is journaled s
 ## References
 
 - [Restate](https://restate.dev)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md)

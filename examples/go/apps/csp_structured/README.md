@@ -2,6 +2,8 @@
 
 Demonstrates structured concurrency for the scatter-gather pattern using two approaches:
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 1. **PlexSpaces actors** (WASM app) — supervised actors + Linda tuplespace coordination
 2. **Native Go CSP** (native/) — goroutines + channels with gotchas and fixes
 

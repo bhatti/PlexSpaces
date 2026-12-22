@@ -25,7 +25,7 @@ use super::{ActorRegistrationParams, ActorRegistry, ActorRegistryError};
 use crate::{ActorId, MessageSender, RequestContext, RequestContextExt};
 
 impl ActorRegistry {
-    /// Convert a `BehaviorType` to the canonical string key stored in the registry.
+    /// The canonical string key of a `BehaviorType` as stored in the registry.
     pub fn behavior_kind_key(behavior_kind: &crate::BehaviorType) -> String {
         match behavior_kind {
             crate::BehaviorType::GenServer => "gen_server".to_string(),
@@ -40,20 +40,23 @@ impl ActorRegistry {
     /// metrics and in the metrics service. Registration is the trusted point: the tenant comes
     /// from the verified context of the caller that spawned the actor.
     fn admit_metric_scope(&self, ctx: &RequestContext, actor_id: &ActorId) {
-        self.scoped_metrics.admit(ctx.tenant_id(), actor_id.namespace());
+        self.scoped_metrics
+            .admit(ctx.tenant_id(), actor_id.namespace());
         self.metric_scope_admission
             .admit_scope(ctx.tenant_id(), actor_id.namespace());
     }
 
-    /// Register an actor (consolidated method for all actor types).
-    ///
-    /// Accepts a [`ActorRegistrationParams`] bundle instead of positional arguments
-    /// to keep the signature within clippy's argument limit and make call sites self-documenting.
+    /// Registers a started actor under the tenant of `ctx`, for every actor type. Re-registering
+    /// an id replaces its sender.
     ///
     /// # Errors
     /// `LimitReached` (RESOURCE_EXHAUSTED, fixed text) when the actor is new and the tenant's
     /// actor cap is reached; nothing is registered then, and the caller stops the actor it started.
-    pub async fn register_actor(&self, ctx: &RequestContext, p: ActorRegistrationParams) -> Result<(), ActorRegistryError> {
+    pub async fn register_actor(
+        &self,
+        ctx: &RequestContext,
+        p: ActorRegistrationParams,
+    ) -> Result<(), ActorRegistryError> {
         let ActorRegistrationParams {
             actor_id,
             sender,
@@ -206,7 +209,10 @@ impl ActorRegistry {
         }
         if was_new {
             // Same namespace source as `ScopedActorKey`, so unregister decrements the series it incremented.
-            let (tenant_id, namespace) = (ctx.tenant_id().to_string(), actor_id.namespace().to_string());
+            let (tenant_id, namespace) = (
+                ctx.tenant_id().to_string(),
+                actor_id.namespace().to_string(),
+            );
             metrics::counter!("plexspaces_actor_spawn_total",
                 "tenant_id" => tenant_id.clone(),
                 "namespace" => namespace.clone()
@@ -240,7 +246,8 @@ impl ActorRegistry {
         actor_id: ActorId,
         actor_type: String,
     ) -> Result<(), ActorRegistryError> {
-        self.admit_inventory_entry(&ScopedActorKey::new(ctx, &actor_id)).await?;
+        self.admit_inventory_entry(&ScopedActorKey::new(ctx, &actor_id))
+            .await?;
         self.admit_metric_scope(ctx, &actor_id);
         self.index_actor_type(ctx, &actor_id, actor_type).await;
         Ok(())
@@ -282,7 +289,7 @@ impl ActorRegistry {
     /// concurrent unregisters of one actor from double counting.
     ///
     /// This removes whatever instance is registered under the id; the termination watcher uses
-    /// [`Self::remove_actor`] so it can never remove a replacement.
+    /// `Self::remove_actor` so it can never remove a replacement.
     pub async fn unregister_with_cleanup(
         &self,
         ctx: &RequestContext,

@@ -16,44 +16,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Idempotency Configuration
+// Shared config for deduplicating messages by a client-assigned idempotency key. Lives in
+// `common/` so components other than the mailbox can reuse it; the node creates one shared
+// store at startup and injects it into each mailbox.
 //
-// ## Purpose
-// Shared configuration for idempotency / exactly-once deduplication across
-// any component that processes messages with client-assigned idempotency keys.
-// Initially used by the Mailbox layer; usable by gRPC handlers, workflow steps,
-// or any component that needs at-most-once or exactly-once semantics.
+// Design notes:
+// - Two backends: in-memory (default, no setup) and SQL (survives restarts).
+// - The LRU is per (tenant, namespace) bucket so one noisy tenant cannot evict another's keys.
+// - `claim` must be atomic (lookup + record together) so concurrent retries cannot both win;
+//   a claimed key is later completed or aborted.
+// - TTL is set here, not in the mailbox; the 5-minute default covers typical retry windows.
 //
-// ## Architecture Context
-// Lives in `common/` so it is reusable beyond the mailbox layer.
-// The idempotency store is injected into each Mailbox from a node-wide
-// shared instance created by ServiceLocator at startup.
-//
-// ## Design Decisions
-//
-// - **Two backends**: `in_memory` (default, zero setup) and `persistent`
-//   (SQLite/Postgres-backed for durability across restarts).
-//
-// - **Per-tenant-namespace LRU**: Each (tenant_id, namespace) bucket has its
-//   own capacity so one noisy tenant cannot evict another's entries.
-//
-// - **claim is atomic**: The store must guarantee that lookup + record happen
-//   atomically to prevent races under concurrent retries. A claimed key is later
-//   completed (work done) or aborted (work never started).
-//
-// - **TTL controlled here, not in mailbox**: A 5-minute default covers typical
-//   retry windows; operators can tune via this config.
-//
-// ## Example (release.yaml snippet)
-//
-// ```yaml
-// services:
-//   idempotency:
-//     enabled: true
-//     backend: IDEMPOTENCY_BACKEND_SQLITE
-//     capacity_per_bucket: 10000
-//     ttl_seconds: 300
-// ```
+// release.yaml: services.idempotency.{enabled, backend: IDEMPOTENCY_BACKEND_SQLITE,
+// capacity_per_bucket: 10000, ttl_seconds: 300}.
 
 syntax = "proto3";
 

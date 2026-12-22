@@ -26,10 +26,7 @@
 //! - Observability/metrics for application lifecycle
 
 use async_trait::async_trait;
-use plexspaces_test_utils::test_db::TestDb;
-use plexspaces_actor::{
-    ApplicationManager, RequestContext, RequestContextExt,
-};
+use plexspaces_actor::{ApplicationManager, RequestContext, RequestContextExt};
 use plexspaces_application::{Application, ApplicationNode};
 use plexspaces_facet::{ExitReason, Facet, FacetError, FacetFactory, FacetMetadata};
 use plexspaces_node::{Node, NodeBuilder};
@@ -38,6 +35,7 @@ use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
 };
+use plexspaces_test_utils::test_db::TestDb;
 use prost_types::Duration as ProstDuration;
 use serde_json::Value;
 use std::collections::HashMap;

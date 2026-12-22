@@ -388,7 +388,9 @@ pub async fn test_admin_and_internal_contexts_do_not_widen_scope(repo: Arc<SqlBl
     }
 }
 
-pub async fn test_save_replaces_the_blob_of_the_same_name_and_reports_it(repo: Arc<SqlBlobRepository>) {
+pub async fn test_save_replaces_the_blob_of_the_same_name_and_reports_it(
+    repo: Arc<SqlBlobRepository>,
+) {
     let ctx = create_test_context("tenant-1", "ns-1");
     let mut first = create_test_metadata("blob-1", "tenant-1", "ns-1");
     first.kind = "old".to_string();
@@ -431,7 +433,9 @@ pub async fn test_same_name_in_other_scopes_is_not_replaced(repo: Arc<SqlBlobRep
     }
 }
 
-pub async fn test_every_field_round_trips_with_millisecond_timestamps(repo: Arc<SqlBlobRepository>) {
+pub async fn test_every_field_round_trips_with_millisecond_timestamps(
+    repo: Arc<SqlBlobRepository>,
+) {
     let ctx = create_test_context("tenant-1", "ns-1");
     let at = |millis: i64| {
         datetime_to_timestamp(chrono::DateTime::from_timestamp_millis(millis).unwrap())
@@ -471,19 +475,30 @@ pub async fn test_every_field_round_trips_with_millisecond_timestamps(repo: Arc<
 fn expiring(blob_id: &str, tenant: &str, namespace: &str, secs: i64) -> BlobMetadata {
     let mut m = create_test_metadata(blob_id, tenant, namespace);
     m.name = format!("{blob_id}.txt");
-    m.expires_at = Some(datetime_to_timestamp(Utc::now() + chrono::Duration::seconds(secs)));
+    m.expires_at = Some(datetime_to_timestamp(
+        Utc::now() + chrono::Duration::seconds(secs),
+    ));
     m
 }
 
 pub async fn test_expired_blobs_are_hidden_from_get_and_list(repo: Arc<SqlBlobRepository>) {
     let ctx = create_test_context("tenant-1", "ns-1");
-    repo.save(&ctx, &expiring("gone", "tenant-1", "ns-1", -60)).await.unwrap();
-    repo.save(&ctx, &expiring("later", "tenant-1", "ns-1", 3600)).await.unwrap();
-    repo.save(&ctx, &create_test_metadata("forever", "tenant-1", "ns-1")).await.unwrap();
+    repo.save(&ctx, &expiring("gone", "tenant-1", "ns-1", -60))
+        .await
+        .unwrap();
+    repo.save(&ctx, &expiring("later", "tenant-1", "ns-1", 3600))
+        .await
+        .unwrap();
+    repo.save(&ctx, &create_test_metadata("forever", "tenant-1", "ns-1"))
+        .await
+        .unwrap();
 
     assert!(repo.get(&ctx, "gone").await.unwrap().is_none());
     assert!(repo.get(&ctx, "later").await.unwrap().is_some());
-    let (listed, total) = repo.list(&ctx, &ListFilters::default(), 10, 0).await.unwrap();
+    let (listed, total) = repo
+        .list(&ctx, &ListFilters::default(), 10, 0)
+        .await
+        .unwrap();
     let mut ids: Vec<_> = listed.iter().map(|m| m.blob_id.as_str()).collect();
     ids.sort_unstable();
     assert_eq!((ids, total), (vec!["forever", "later"], 2));
@@ -494,47 +509,66 @@ pub async fn test_list_expired_spans_scopes_oldest_first_within_the_limit(
 ) {
     let a = create_test_context("tenant-a", "ns-1");
     let b = create_test_context("tenant-b", "ns-2");
-    repo.save(&a, &expiring("newest", "tenant-a", "ns-1", -10)).await.unwrap();
-    repo.save(&b, &expiring("oldest", "tenant-b", "ns-2", -300)).await.unwrap();
-    repo.save(&a, &expiring("middle", "tenant-a", "ns-1", -100)).await.unwrap();
-    repo.save(&a, &expiring("live", "tenant-a", "ns-1", 3600)).await.unwrap();
-    repo.save(&a, &create_test_metadata("forever", "tenant-a", "ns-1")).await.unwrap();
+    repo.save(&a, &expiring("newest", "tenant-a", "ns-1", -10))
+        .await
+        .unwrap();
+    repo.save(&b, &expiring("oldest", "tenant-b", "ns-2", -300))
+        .await
+        .unwrap();
+    repo.save(&a, &expiring("middle", "tenant-a", "ns-1", -100))
+        .await
+        .unwrap();
+    repo.save(&a, &expiring("live", "tenant-a", "ns-1", 3600))
+        .await
+        .unwrap();
+    repo.save(&a, &create_test_metadata("forever", "tenant-a", "ns-1"))
+        .await
+        .unwrap();
 
     let ids = |v: Vec<BlobMetadata>| v.into_iter().map(|m| m.blob_id).collect::<Vec<_>>();
     let now = Utc::now();
-    assert_eq!(ids(repo.list_expired(now, 2).await.unwrap()), ["oldest", "middle"]);
-    assert_eq!(ids(repo.list_expired(now, 10).await.unwrap()), ["oldest", "middle", "newest"]);
+    assert_eq!(
+        ids(repo.list_expired(now, 2).await.unwrap()),
+        ["oldest", "middle"]
+    );
+    assert_eq!(
+        ids(repo.list_expired(now, 10).await.unwrap()),
+        ["oldest", "middle", "newest"]
+    );
 
     // The reaper deletes through the blob's own scope; the rows then no longer list.
     repo.delete(&b, "oldest").await.unwrap();
-    assert_eq!(ids(repo.list_expired(now, 10).await.unwrap()), ["middle", "newest"]);
+    assert_eq!(
+        ids(repo.list_expired(now, 10).await.unwrap()),
+        ["middle", "newest"]
+    );
 }
 
 /// Calls `$run!(scenario_name, ...)` with every repository scenario.
 macro_rules! repository_scenarios {
     ($run:ident) => {
         $run!(
-    test_save_and_get,
-    test_list_with_filters,
-    test_delete,
-    test_tenant_isolation,
-    test_tenant_validation_on_save,
-    test_namespace_validation_on_save,
-    test_namespace_isolation,
-    test_tenant_and_namespace_isolation_list,
-    test_list_sha256_filter,
-    test_list_is_newest_first_and_pages_by_offset,
-    test_list_rejects_unservable_pages,
-    test_name_filters_are_literal_and_case_sensitive,
-    test_empty_namespace_is_its_own_scope,
-    test_delete_in_the_empty_namespace_removes_the_row,
-    test_delete_never_crosses_tenant_or_namespace,
-    test_admin_and_internal_contexts_do_not_widen_scope,
-    test_save_replaces_the_blob_of_the_same_name_and_reports_it,
-    test_same_name_in_other_scopes_is_not_replaced,
-    test_every_field_round_trips_with_millisecond_timestamps,
-    test_expired_blobs_are_hidden_from_get_and_list,
-    test_list_expired_spans_scopes_oldest_first_within_the_limit
+            test_save_and_get,
+            test_list_with_filters,
+            test_delete,
+            test_tenant_isolation,
+            test_tenant_validation_on_save,
+            test_namespace_validation_on_save,
+            test_namespace_isolation,
+            test_tenant_and_namespace_isolation_list,
+            test_list_sha256_filter,
+            test_list_is_newest_first_and_pages_by_offset,
+            test_list_rejects_unservable_pages,
+            test_name_filters_are_literal_and_case_sensitive,
+            test_empty_namespace_is_its_own_scope,
+            test_delete_in_the_empty_namespace_removes_the_row,
+            test_delete_never_crosses_tenant_or_namespace,
+            test_admin_and_internal_contexts_do_not_widen_scope,
+            test_save_replaces_the_blob_of_the_same_name_and_reports_it,
+            test_same_name_in_other_scopes_is_not_replaced,
+            test_every_field_round_trips_with_millisecond_timestamps,
+            test_expired_blobs_are_hidden_from_get_and_list,
+            test_list_expired_spans_scopes_oldest_first_within_the_limit
         );
     };
 }

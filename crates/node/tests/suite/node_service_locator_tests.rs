@@ -5,8 +5,8 @@
 
 use plexspaces_actor::ActorRegistry;
 use plexspaces_node::NodeBuilder;
-use std::sync::Arc;
 use plexspaces_test_utils::test_db::TestDb;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn test_node_creates_service_locator() {

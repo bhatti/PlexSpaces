@@ -5,11 +5,11 @@
 
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::system::v1::ServingStatus;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 use tokio::time::Duration;
 use tokio_stream::StreamExt;
 use tonic_health::pb::HealthCheckRequest;
-use plexspaces_test_utils::test_db::TestDb;
 
 /// Test helper to create a health reporter (standalone for testing)
 fn create_health_reporter() -> Arc<plexspaces_actor::PlexSpacesHealthReporter> {
@@ -275,7 +275,9 @@ async fn test_metrics_service_get_metrics() {
         label_filter: std::collections::HashMap::new(),
     });
     // The marker the authentication layer leaves on every request it processed (auth off here).
-    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
+    request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(false));
 
     let response = metrics_service.get_metrics(request).await.unwrap();
     // Response should be valid (even if empty)
@@ -373,7 +375,7 @@ async fn test_standard_health_service_watch() {
 async fn test_grpc_service_rejects_requests_during_shutdown() {
     let test_db = TestDb::new();
     // Test: gRPC services reject new requests during shutdown
-    
+
     use plexspaces_services::actor_service::ActorServiceImpl;
 
     let node = Arc::new(
@@ -425,7 +427,7 @@ async fn test_grpc_service_rejects_requests_during_shutdown() {
 async fn test_grpc_service_accepts_requests_when_serving() {
     let test_db = TestDb::new();
     // Test: gRPC services accept requests when not shutting down
-    
+
     use plexspaces_services::actor_service::ActorServiceImpl;
 
     let node = Arc::new(
@@ -571,11 +573,24 @@ async fn a_started_node_counts_the_request_it_is_handling_and_none_after_it() {
             .build()
             .await,
     );
-    let _running = start_node_until_listening(node.clone()).await.expect("the node starts");
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let _running = start_node_until_listening(node.clone())
+        .await
+        .expect("the node starts");
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
 
-    assert_eq!(node_readiness_queue_depth(&h2, port).await, 1, "the request itself");
-    assert_eq!(node_readiness_queue_depth(&h2, port).await, 1, "and nothing left from the last");
+    assert_eq!(
+        node_readiness_queue_depth(&h2, port).await,
+        1,
+        "the request itself"
+    );
+    assert_eq!(
+        node_readiness_queue_depth(&h2, port).await,
+        1,
+        "and nothing left from the last"
+    );
     let reporter = node.health_reporter().await.expect("health reporter");
     assert_eq!(reporter.in_flight_requests().count(), 0);
 }

@@ -16,52 +16,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ApplicationNode trait - the Node interface for Applications
+//! `ApplicationNode`: the narrow view of the node that applications are given.
 
 use crate::BlobServiceTrait;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// Node interface needed by Applications
-///
-/// ## Purpose
-/// Defines the infrastructure services that Applications need from the Node.
-/// This trait allows applications to be tested with mock implementations.
-///
-/// ## Design Notes
-/// - Applications should NOT access Node internals directly
-/// - This trait provides a stable interface for application development
-/// - Mock implementations can be used for testing applications in isolation
-/// - `ActorFactory` and other services are accessed via `service_locator().get_actor_factory()`,
-///   not as a direct method on `ApplicationNode`
+/// What an application may ask of its node. Keeps applications off node internals and lets
+/// tests use a mock. Other services (such as the actor factory) come from `service_locator()`.
 #[async_trait]
 pub trait ApplicationNode: Send + Sync {
-    /// Get node ID
+    /// Node id.
     fn id(&self) -> &str;
 
-    /// Get node listen address (gRPC server address)
+    /// gRPC listen address of the node.
     fn listen_addr(&self) -> &str;
 
-    /// Get ServiceLocator (optional - only Node implements this)
-    ///
-    /// ## Purpose
-    /// Allows applications to access ServiceLocator for other services.
-    /// Node implementations return Some(service_locator), mocks return None.
-    ///
-    /// ## Returns
-    /// Some(ServiceLocator) if available, None otherwise
+    /// The node's `ServiceLocator`. Real nodes return `Some`; mocks return `None`.
     fn service_locator(&self) -> Option<Arc<dyn crate::ServiceLocator>> {
         None
     }
 
-    /// Get BlobService if available.
-    ///
-    /// ## Purpose
-    /// WASM actors need BlobService for blob_upload, blob_download, blob_list, etc.
-    /// Node implementations return Some(blob_service), mocks return None.
-    ///
-    /// ## Returns
-    /// Some(BlobServiceTrait) if available, None otherwise
+    /// Blob service, which WASM actors need for blob upload/download/list. `None` on mocks.
     async fn blob_service(&self) -> Option<Arc<dyn BlobServiceTrait>> {
         None
     }

@@ -4,14 +4,19 @@
 //! Durable (SQLite-backed) mailboxes: delivery, shutdown flushing, and recovery.
 
 use super::common::*;
-use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox, MailboxBuilder, MailboxConfig, MailboxError};
+use plexspaces_channel::mailbox::{
+    mailbox_config_default, Mailbox, MailboxBuilder, MailboxConfig, MailboxError,
+};
 use plexspaces_proto::channel::v1::channel_config::BackendConfig;
 use plexspaces_proto::channel::v1::{ChannelConfig, ChannelProvider, SqliteConfig};
 use std::time::Duration;
 
 /// The SQL backend orders rows by millisecond timestamps, so messages enqueued within one
 /// millisecond have no defined relative order; compare as sets.
-async fn take_sorted(rx: &mut plexspaces_channel::mailbox::MailboxReceiver, n: usize) -> Vec<String> {
+async fn take_sorted(
+    rx: &mut plexspaces_channel::mailbox::MailboxReceiver,
+    n: usize,
+) -> Vec<String> {
     sorted(take(rx, n).await)
 }
 
@@ -81,7 +86,10 @@ async fn control_messages_bypass_the_backend() {
 #[tokio::test]
 async fn shutdown_rejects_new_messages_and_names_the_reason() {
     let (mailbox, _rx) = memory_sqlite("d-reject").await;
-    mailbox.graceful_shutdown(Some(Duration::from_secs(5))).await.unwrap();
+    mailbox
+        .graceful_shutdown(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
     let err = mailbox.enqueue(msg("late")).await.unwrap_err();
     assert!(err.to_string().contains("shutting down"), "{err}");
     // Repeated shutdowns are harmless and the mailbox stays closed.
@@ -98,23 +106,38 @@ async fn shutdown_persists_everything_staged_so_a_reopened_mailbox_recovers_it()
     let db = dir.path().join("mailbox.db").to_string_lossy().into_owned();
 
     {
-        let (mailbox, receiver) =
-            Mailbox::new(file_backed(&db), "a".into(), "t".into(), "ns".into(), None, None)
-                .await
-                .unwrap();
+        let (mailbox, receiver) = Mailbox::new(
+            file_backed(&db),
+            "a".into(),
+            "t".into(),
+            "ns".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         // The receiver is gone, so the pump can read the rows but never acks them: they stay
         // in the backend exactly as after a crash of the consuming actor.
         drop(receiver);
         for i in 0..5 {
             mailbox.enqueue(msg(&format!("m{i}"))).await.unwrap();
         }
-        mailbox.graceful_shutdown(Some(Duration::from_secs(10))).await.unwrap();
-    }
-
-    let (_mailbox, mut rx) =
-        Mailbox::new(file_backed(&db), "a".into(), "t".into(), "ns".into(), None, None)
+        mailbox
+            .graceful_shutdown(Some(Duration::from_secs(10)))
             .await
             .unwrap();
+    }
+
+    let (_mailbox, mut rx) = Mailbox::new(
+        file_backed(&db),
+        "a".into(),
+        "t".into(),
+        "ns".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let expected: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
     assert_eq!(take_sorted(&mut rx, 5).await, sorted(expected));
 }
@@ -125,20 +148,35 @@ async fn acked_messages_are_not_redelivered_after_reopen() {
     let db = dir.path().join("mailbox.db").to_string_lossy().into_owned();
 
     {
-        let (mailbox, mut rx) =
-            Mailbox::new(file_backed(&db), "a".into(), "t".into(), "ns".into(), None, None)
-                .await
-                .unwrap();
+        let (mailbox, mut rx) = Mailbox::new(
+            file_backed(&db),
+            "a".into(),
+            "t".into(),
+            "ns".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         mailbox.enqueue(msg("done")).await.unwrap();
         let delivered = rx.dequeue().await.unwrap();
         mailbox.ack_message(&delivered).await.unwrap();
-        mailbox.graceful_shutdown(Some(Duration::from_secs(10))).await.unwrap();
-    }
-
-    let (mailbox, mut rx) =
-        Mailbox::new(file_backed(&db), "a".into(), "t".into(), "ns".into(), None, None)
+        mailbox
+            .graceful_shutdown(Some(Duration::from_secs(10)))
             .await
             .unwrap();
+    }
+
+    let (mailbox, mut rx) = Mailbox::new(
+        file_backed(&db),
+        "a".into(),
+        "t".into(),
+        "ns".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     mailbox.enqueue(msg("fresh")).await.unwrap();
     assert_eq!(take(&mut rx, 1).await, ["fresh"]);
 }
@@ -149,23 +187,36 @@ async fn an_actor_respawned_through_the_repository_gets_a_working_channel_each_t
     use plexspaces_common::{RequestContext, RequestContextExt};
 
     // One connection so the in-memory database is shared by everything the repository opens.
-    let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
     let repository = SqlChannelRepository::from_sqlite_pool(pool).await.unwrap();
     let ctx = RequestContext::new_without_auth("t".into(), "ns".into());
 
     for incarnation in 0..3 {
         // The repository caches the channel by name, so every incarnation is handed the same one.
         let channel = repository.get_or_create(&ctx, "actor-a").await.unwrap();
-        let (mailbox, mut rx) =
-            Mailbox::new(mailbox_config_default(), "actor-a".into(), "t".into(), "ns".into(), None, Some(channel))
-                .await
-                .unwrap();
+        let (mailbox, mut rx) = Mailbox::new(
+            mailbox_config_default(),
+            "actor-a".into(),
+            "t".into(),
+            "ns".into(),
+            None,
+            Some(channel),
+        )
+        .await
+        .unwrap();
         let payload = format!("incarnation-{incarnation}");
         mailbox.enqueue(msg(&payload)).await.unwrap();
         let delivered = rx.dequeue().await.unwrap();
         assert_eq!(delivered.payload, payload.as_bytes());
         mailbox.ack_message(&delivered).await.unwrap();
-        mailbox.graceful_shutdown(Some(Duration::from_secs(10))).await.unwrap();
+        mailbox
+            .graceful_shutdown(Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
     }
 }
 
@@ -177,9 +228,11 @@ mod at_least_once {
     //! the old time.
 
     use super::*;
+    use plexspaces_channel::mailbox::{
+        idempotency_store_key, InMemoryIdempotencyStore, MailboxReceiver, Message,
+    };
     use plexspaces_channel::{Channel, ChannelScope, SqlChannel};
     use plexspaces_common::ManualClock;
-    use plexspaces_channel::mailbox::{idempotency_store_key, InMemoryIdempotencyStore, MailboxReceiver, Message};
     use plexspaces_proto::common::v1::RetryPolicy;
     use plexspaces_service_traits::{IdempotencyClaim, IdempotencyStore};
     use std::sync::Arc;
@@ -196,8 +249,14 @@ mod at_least_once {
             provider: ChannelProvider::ChannelProviderSqlite as i32,
             dlq_enabled: true,
             dead_letter_queue: "mailbox:recovery:dlq".into(),
-            retry_policy: Some(RetryPolicy { max_attempts, ..Default::default() }),
-            visibility_timeout: Some(prost_types::Duration { seconds: VISIBILITY.as_secs() as i64, nanos: 0 }),
+            retry_policy: Some(RetryPolicy {
+                max_attempts,
+                ..Default::default()
+            }),
+            visibility_timeout: Some(prost_types::Duration {
+                seconds: VISIBILITY.as_secs() as i64,
+                nanos: 0,
+            }),
             backend_config: Some(BackendConfig::Sqlite(SqliteConfig {
                 database_path: db.into(),
                 table_name: "channel_messages".into(),
@@ -205,7 +264,9 @@ mod at_least_once {
             })),
             ..Default::default()
         };
-        let channel = SqlChannel::open_sqlite(&ChannelScope::new("t", "ns"), config).await.unwrap();
+        let channel = SqlChannel::open_sqlite(&ChannelScope::new("t", "ns"), config)
+            .await
+            .unwrap();
         Arc::new(channel.with_clock(clock.clone()))
     }
 
@@ -214,9 +275,16 @@ mod at_least_once {
         store: Option<Arc<dyn IdempotencyStore>>,
     ) -> (Mailbox, MailboxReceiver) {
         let injected: Arc<dyn Channel> = channel.clone();
-        Mailbox::new(mailbox_config_default(), "a".into(), "t".into(), "ns".into(), store, Some(injected))
-            .await
-            .unwrap()
+        Mailbox::new(
+            mailbox_config_default(),
+            "a".into(),
+            "t".into(),
+            "ns".into(),
+            store,
+            Some(injected),
+        )
+        .await
+        .unwrap()
     }
 
     fn db_path(dir: &tempfile::TempDir) -> String {
@@ -257,7 +325,10 @@ mod at_least_once {
 
         let redelivered = rx.dequeue().await.unwrap();
         assert_eq!(redelivered.payload, b"important");
-        assert_eq!(redelivered.delivery_count, 1, "redelivery counts the lost attempt");
+        assert_eq!(
+            redelivered.delivery_count, 1,
+            "redelivery counts the lost attempt"
+        );
         finish(&mailbox, &redelivered).await;
         let fresh = rx.dequeue().await.unwrap();
         finish(&mailbox, &fresh).await;
@@ -288,12 +359,18 @@ mod at_least_once {
         for expected_count in 0..3 {
             let delivered = rx.dequeue().await.unwrap();
             assert_eq!(delivered.delivery_count, expected_count);
-            mailbox.nack_message(&delivered, Some("transient failure")).await.unwrap();
+            mailbox
+                .nack_message(&delivered, Some("transient failure"))
+                .await
+                .unwrap();
             // The failed message is hidden for its redelivery backoff (at most 30 s).
             clock.advance(REDELIVERY_BACKOFF_CAP);
         }
         let last = rx.dequeue().await.unwrap();
-        assert_eq!((last.payload.as_slice(), last.delivery_count), (&b"flaky"[..], 3));
+        assert_eq!(
+            (last.payload.as_slice(), last.delivery_count),
+            (&b"flaky"[..], 3)
+        );
         finish(&mailbox, &last).await;
         assert_eq!(pending(&channel).await, 0);
     }
@@ -308,12 +385,18 @@ mod at_least_once {
         for _ in 0..2 {
             let delivered = rx.dequeue().await.unwrap();
             assert_eq!(delivered.payload, b"poison");
-            mailbox.nack_message(&delivered, Some("always fails")).await.unwrap();
+            mailbox
+                .nack_message(&delivered, Some("always fails"))
+                .await
+                .unwrap();
             clock.advance(REDELIVERY_BACKOFF_CAP);
         }
         // The retry budget is spent: the third nack dead-letters instead of requeueing.
         let last_try = rx.dequeue().await.unwrap();
-        mailbox.nack_message(&last_try, Some("always fails")).await.unwrap();
+        mailbox
+            .nack_message(&last_try, Some("always fails"))
+            .await
+            .unwrap();
         assert_eq!(dead_lettered(&channel).await, "1");
         assert_eq!(pending(&channel).await, 0);
 
@@ -325,14 +408,23 @@ mod at_least_once {
     async fn a_redelivered_message_whose_key_already_completed_is_acked_and_skipped() {
         let (dir, clock) = (tempfile::tempdir().unwrap(), Arc::new(ManualClock::new()));
         let db = db_path(&dir);
-        let store: Arc<dyn IdempotencyStore> = Arc::new(InMemoryIdempotencyStore::new(100, Duration::from_secs(3600)));
+        let store: Arc<dyn IdempotencyStore> = Arc::new(InMemoryIdempotencyStore::new(
+            100,
+            Duration::from_secs(3600),
+        ));
         {
             let channel = channel_on(&db, &clock, 5).await;
             let (mailbox, mut rx) = mailbox_on(&channel, Some(store.clone())).await;
-            mailbox.enqueue(keyed("charge-card", "order-1")).await.unwrap();
+            mailbox
+                .enqueue(keyed("charge-card", "order-1"))
+                .await
+                .unwrap();
             rx.dequeue().await.unwrap();
             // The handler finished and the key completed, but the node died before the channel ack.
-            store.complete_record("t", "ns", &idempotency_store_key("a", "order-1"), None).await.unwrap();
+            store
+                .complete_record("t", "ns", &idempotency_store_key("a", "order-1"), None)
+                .await
+                .unwrap();
         }
 
         clock.advance(VISIBILITY + Duration::from_secs(1));
@@ -340,19 +432,33 @@ mod at_least_once {
         let (mailbox, mut rx) = mailbox_on(&channel, Some(store.clone())).await;
         mailbox.enqueue(msg("fresh")).await.unwrap();
 
-        assert_eq!(take(&mut rx, 1).await, ["fresh"], "the handler must not run again for the completed key");
-        assert_eq!(pending(&channel).await, 1, "only the fresh message is left; the skipped one was acked");
+        assert_eq!(
+            take(&mut rx, 1).await,
+            ["fresh"],
+            "the handler must not run again for the completed key"
+        );
+        assert_eq!(
+            pending(&channel).await,
+            1,
+            "only the fresh message is left; the skipped one was acked"
+        );
     }
 
     #[tokio::test]
     async fn a_redelivered_message_whose_key_never_completed_is_processed_again() {
         let (dir, clock) = (tempfile::tempdir().unwrap(), Arc::new(ManualClock::new()));
         let db = db_path(&dir);
-        let store: Arc<dyn IdempotencyStore> = Arc::new(InMemoryIdempotencyStore::new(100, Duration::from_secs(3600)));
+        let store: Arc<dyn IdempotencyStore> = Arc::new(InMemoryIdempotencyStore::new(
+            100,
+            Duration::from_secs(3600),
+        ));
         {
             let channel = channel_on(&db, &clock, 5).await;
             let (mailbox, mut rx) = mailbox_on(&channel, Some(store.clone())).await;
-            mailbox.enqueue(keyed("charge-card", "order-2")).await.unwrap();
+            mailbox
+                .enqueue(keyed("charge-card", "order-2"))
+                .await
+                .unwrap();
             rx.dequeue().await.unwrap(); // crash before the handler finished
         }
 
@@ -362,9 +468,18 @@ mod at_least_once {
         mailbox.enqueue(msg("fresh")).await.unwrap();
 
         let again = rx.dequeue().await.unwrap();
-        assert_eq!((again.payload.as_slice(), again.delivery_count), (&b"charge-card"[..], 1));
+        assert_eq!(
+            (again.payload.as_slice(), again.delivery_count),
+            (&b"charge-card"[..], 1)
+        );
         mailbox.ack_message(&again).await.unwrap();
-        assert!(matches!(store.claim("t", "ns", &idempotency_store_key("a", "order-2")).await.unwrap(), IdempotencyClaim::Completed(None)));
+        assert!(matches!(
+            store
+                .claim("t", "ns", &idempotency_store_key("a", "order-2"))
+                .await
+                .unwrap(),
+            IdempotencyClaim::Completed(None)
+        ));
     }
 
     #[tokio::test]
@@ -379,7 +494,11 @@ mod at_least_once {
         clock.advance(VISIBILITY + Duration::from_secs(1));
         let ack = mailbox.ack_message(&delivered).await.unwrap_err();
         assert!(ack.to_string().contains("Failed to ack"), "{ack}");
-        assert_eq!(pending(&channel).await, 1, "the message is still in the channel");
+        assert_eq!(
+            pending(&channel).await,
+            1,
+            "the message is still in the channel"
+        );
     }
 
     #[tokio::test]
@@ -393,7 +512,11 @@ mod at_least_once {
 
         mailbox.ack_message(&delivered).await.unwrap();
         mailbox.nack_message(&delivered, None).await.unwrap();
-        assert_eq!(pending(&channel).await, 0, "the message was acked once and not resurrected");
+        assert_eq!(
+            pending(&channel).await,
+            0,
+            "the message was acked once and not resurrected"
+        );
     }
 
     #[tokio::test]
@@ -405,8 +528,14 @@ mod at_least_once {
             mailbox.enqueue(typed("signal", kind)).await.unwrap();
             let signal = rx.dequeue().await.unwrap();
             assert_eq!(signal.message_type, kind);
-            mailbox.ack_message(&signal).await.expect("acking a control message must not touch the channel");
-            mailbox.nack_message(&signal, Some("failed")).await.expect("nor must nacking one");
+            mailbox
+                .ack_message(&signal)
+                .await
+                .expect("acking a control message must not touch the channel");
+            mailbox
+                .nack_message(&signal, Some("failed"))
+                .await
+                .expect("nor must nacking one");
         }
         // A data message alongside is still settled through the channel.
         mailbox.enqueue(msg("data")).await.unwrap();
@@ -426,13 +555,23 @@ mod at_least_once {
             mailbox.enqueue(msg("before")).await.unwrap();
             let delivered = rx.dequeue().await.unwrap();
             finish(&mailbox, &delivered).await;
-            mailbox.graceful_shutdown(Some(Duration::from_secs(10))).await.unwrap();
+            mailbox
+                .graceful_shutdown(Some(Duration::from_secs(10)))
+                .await
+                .unwrap();
         }
-        assert!(!channel.is_closed(), "shutting a mailbox down must not close a channel it was lent");
+        assert!(
+            !channel.is_closed(),
+            "shutting a mailbox down must not close a channel it was lent"
+        );
 
         let (mailbox, mut rx) = mailbox_on(&channel, None).await;
         mailbox.enqueue(msg("after")).await.unwrap();
-        assert_eq!(take(&mut rx, 1).await, ["after"], "the new incarnation receives what it is sent");
+        assert_eq!(
+            take(&mut rx, 1).await,
+            ["after"],
+            "the new incarnation receives what it is sent"
+        );
     }
 
     #[tokio::test]
@@ -442,7 +581,9 @@ mod at_least_once {
         // The old incarnation keeps its receiver alive (as a stopping actor task would for a
         // moment) and shuts down; its pump must not claim what the successor is sent.
         let (old, _old_rx) = mailbox_on(&channel, None).await;
-        old.graceful_shutdown(Some(Duration::from_secs(10))).await.unwrap();
+        old.graceful_shutdown(Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
 
         let (new, mut rx) = mailbox_on(&channel, None).await;
         for i in 0..5 {
@@ -461,7 +602,10 @@ mod at_least_once {
 
         // Accepted into staging; the writer then finds the channel closed.
         mailbox.enqueue(msg("doomed")).await.unwrap();
-        mailbox.graceful_shutdown(Some(Duration::from_secs(10))).await.unwrap();
+        mailbox
+            .graceful_shutdown(Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
 
         let err = mailbox.enqueue(msg("next")).await.unwrap_err();
         assert!(err.to_string().contains("cannot persist"), "{err}");

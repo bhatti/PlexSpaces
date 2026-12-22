@@ -190,9 +190,7 @@ impl SqlWorkflowStorage {
         after: Option<Vec<String>>,
     ) -> Result<Page<StepExecutionRow>, WorkflowError> {
         let step_id = self.byte_order("step_execution_id");
-        let mut sql = format!(
-            "SELECT {STEP_COLUMNS} FROM step_executions WHERE execution_id = ?"
-        );
+        let mut sql = format!("SELECT {STEP_COLUMNS} FROM step_executions WHERE execution_id = ?");
         let mut binds = vec![Bind::Text(execution_id)];
         if let Some(after) = &after {
             sql.push_str(&format!(" AND {step_id} > ?"));
@@ -210,8 +208,15 @@ impl SqlWorkflowStorage {
             )
             .await?;
         let page = Keyed::page(fetched, limit);
-        let items = page.items.into_iter().map(strict_step).collect::<Result<_, _>>()?;
-        Ok(Page { items, next: page.next })
+        let items = page
+            .items
+            .into_iter()
+            .map(strict_step)
+            .collect::<Result<_, _>>()?;
+        Ok(Page {
+            items,
+            next: page.next,
+        })
     }
 
     /// Removes and returns the oldest signal of `signal_name` as `(signal_id, payload)`.
@@ -264,14 +269,16 @@ impl SqlWorkflowStorage {
                     .fetch_optional(pool)
                     .await
                     .map_err(check_error)?;
-                row.map(|row| Ok((column(&row, 0)?, column(&row, 1)?))).transpose()
+                row.map(|row| Ok((column(&row, 0)?, column(&row, 1)?)))
+                    .transpose()
             }
             SqlPool::Postgres(pool) => {
                 let row = bind_values(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &binds)
                     .fetch_optional(pool)
                     .await
                     .map_err(check_error)?;
-                row.map(|row| Ok((column(&row, 0)?, column(&row, 1)?))).transpose()
+                row.map(|row| Ok((column(&row, 0)?, column(&row, 1)?)))
+                    .transpose()
             }
         }
     }
@@ -287,7 +294,10 @@ impl SqlWorkflowStorage {
         after: Option<&[String]>,
     ) -> Result<Page<WorkflowExecutionRow>, WorkflowError> {
         if statuses.is_empty() {
-            return Ok(Page { items: Vec::new(), next: None });
+            return Ok(Page {
+                items: Vec::new(),
+                next: None,
+            });
         }
         let placeholders = vec!["?"; statuses.len()].join(",");
         let position = self.time_text_sql("created_at");
@@ -296,7 +306,11 @@ impl SqlWorkflowStorage {
              WHERE tenant_id = ? AND namespace = ? AND status IN ({placeholders})"
         );
         let mut binds = vec![Bind::Text(tenant_id), Bind::Text(namespace)];
-        binds.extend(statuses.iter().map(|status| Bind::Text(status.as_sql_str())));
+        binds.extend(
+            statuses
+                .iter()
+                .map(|status| Bind::Text(status.as_sql_str())),
+        );
         if let Some(node_id) = node_id {
             // Decision: a node-filtered listing holds the executions
             // the node CURRENTLY OWNS in a non-final status, identically to DynamoDB, whose node
@@ -345,7 +359,10 @@ impl SqlWorkflowStorage {
         statuses.sort_by_key(|status| status.as_sql_str());
         statuses.dedup();
         if statuses.is_empty() {
-            return Ok(Page { items: Vec::new(), next: None });
+            return Ok(Page {
+                items: Vec::new(),
+                next: None,
+            });
         }
         let placeholders = vec!["?"; statuses.len()].join(",");
         let scope_predicate = if only_scope.is_some() {
@@ -372,14 +389,18 @@ impl SqlWorkflowStorage {
             binds.push(Bind::Text(tenant_id));
             binds.push(Bind::Text(namespace));
         }
-        binds.extend(statuses.iter().map(|status| Bind::Text(status.as_sql_str())));
+        binds.extend(
+            statuses
+                .iter()
+                .map(|status| Bind::Text(status.as_sql_str())),
+        );
         binds.push(Self::threshold_bind(stale_threshold_seconds));
-        let last_seen_after: Option<i64> =
-            after.map(|fields| fields[2].parse()).transpose().map_err(|_| malformed_token())?;
+        let last_seen_after: Option<i64> = after
+            .map(|fields| fields[2].parse())
+            .transpose()
+            .map_err(|_| malformed_token())?;
         if let (Some(after), Some(last_seen_after)) = (after, last_seen_after) {
-            sql.push_str(&format!(
-                " AND ({order}) > (CAST(? AS BIGINT), ?, ?, ?)"
-            ));
+            sql.push_str(&format!(" AND ({order}) > (CAST(? AS BIGINT), ?, ?, ?)"));
             binds.extend([
                 Bind::Int(last_seen_after),
                 Bind::Text(&after[0]),
@@ -418,9 +439,7 @@ impl SqlWorkflowStorage {
                       ELSE CAST(strftime('%s', COALESCE(last_heartbeat, updated_at)) AS INTEGER)
                   END)"
             }
-            DatabaseType::PostgreSQL => {
-                "EXTRACT(EPOCH FROM COALESCE(last_heartbeat, updated_at))"
-            }
+            DatabaseType::PostgreSQL => "EXTRACT(EPOCH FROM COALESCE(last_heartbeat, updated_at))",
         }
     }
 
@@ -432,10 +451,9 @@ impl SqlWorkflowStorage {
                 "(CAST(strftime('%s', 'now') AS INTEGER) - {}) > ?",
                 self.last_seen_sql()
             ),
-            DatabaseType::PostgreSQL => format!(
-                "(EXTRACT(EPOCH FROM NOW()) - {}) > ?",
-                self.last_seen_sql()
-            ),
+            DatabaseType::PostgreSQL => {
+                format!("(EXTRACT(EPOCH FROM NOW()) - {}) > ?", self.last_seen_sql())
+            }
         }
     }
 

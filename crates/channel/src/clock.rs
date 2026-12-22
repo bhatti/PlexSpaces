@@ -18,13 +18,11 @@
 
 //! Time source for visibility timeouts.
 //!
-//! ## Purpose
 //! A claim expires when the clock passes `claimed_at + visibility_timeout`. Backends that keep
 //! claim state outside the process (SQL rows, Redis sorted sets) compare against a `now`
 //! supplied by the claiming client, never the server's clock, so the same value is bound into
 //! every statement. Tests inject [`ManualClock`] and advance it instead of sleeping.
 //!
-//! ## Architecture Context
 //! Every queue backend takes an `Arc<dyn Clock>` (defaulting to [`SystemClock`]). In production
 //! the clocks of all consumers of one channel must agree to within a small fraction of the
 //! visibility timeout, as for any lease.

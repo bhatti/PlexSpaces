@@ -124,7 +124,11 @@ fn serve(
         record(behavior, &request);
         let key = format!("{} {}", request.method, request.path);
         if behavior.fail_on.contains(&key) {
-            respond(&mut writer, "400 Bad Request", r#"{"fault_message":"injected failure"}"#);
+            respond(
+                &mut writer,
+                "400 Bad Request",
+                r#"{"fault_message":"injected failure"}"#,
+            );
             continue;
         }
         match (request.method.as_str(), request.path.as_str()) {
@@ -152,7 +156,11 @@ fn serve(
                 }
             }
             ("PATCH", "/vm") => {
-                let state = if request.body.contains("Paused") { "Paused" } else { "Running" };
+                let state = if request.body.contains("Paused") {
+                    "Paused"
+                } else {
+                    "Running"
+                };
                 *instance_state.lock().unwrap() = state;
                 respond(&mut writer, "204 No Content", "");
             }

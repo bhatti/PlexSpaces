@@ -16,17 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Dashboard API
-//
-// ## Purpose
-// Provides aggregated metrics and metadata for dashboard visualization.
-// Supports filtering by tenant, node, cluster with pagination.
-//
-// ## Design
-// Proto-first design: All dashboard data structures defined in proto for:
-// - Wire compatibility (gRPC + HTTP via gRPC-Gateway)
-// - Language-agnostic dashboard clients
-// - Consistent data semantics
+// Dashboard API: read-only aggregated metrics and metadata (nodes, actors, applications, workflows)
+// for visualization. Results are scoped to the caller's tenant and paged.
+// Guide: docs/services.md.
 
 syntax = "proto3";
 
@@ -64,10 +56,6 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   consumes: "application/json"
   produces: "application/json"
 };
-
-// ============================================================================
-// DASHBOARD SERVICE
-// ============================================================================
 
 service DashboardService {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_tag) = {description: "Dashboard metrics and metadata service"};
@@ -225,10 +213,6 @@ service DashboardService {
     };
   }
 }
-
-// ============================================================================
-// REQUEST/RESPONSE MESSAGES
-// ============================================================================
 
 // Dashboard summary request
 message GetSummaryRequest {
@@ -565,10 +549,6 @@ message GetDashboardMetricsResponse {
   string prometheus_text = 4;
 }
 
-// ============================================================================
-// OBJECT REGISTRY
-// ============================================================================
-
 message GetObjectsRequest {
   // Filter by node ID (optional, empty = local node)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -598,10 +578,6 @@ message GetObjectsResponse {
   repeated plexspaces.object_registry.v1.ObjectRegistration objects = 2;
   plexspaces.common.v1.PageResponse page = 3;
 }
-
-// ============================================================================
-// KEY/VALUE STORE
-// ============================================================================
 
 message GetKeyValuesRequest {
   // Filter by node ID (optional, empty = local node)
@@ -639,10 +615,6 @@ message GetKeyValuesResponse {
   plexspaces.common.v1.PageResponse page = 3;
 }
 
-// ============================================================================
-// TUPLESPACE
-// ============================================================================
-
 message GetTupleSpacesRequest {
   // Filter by node ID (optional, empty = local node)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -677,10 +649,6 @@ message GetTupleSpacesResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated TupleSpaceSummary spaces = 2;
 }
-
-// ============================================================================
-// BLOB STORAGE
-// ============================================================================
 
 message GetBlobsRequest {
   // Filter by node ID (optional, empty = local node)
@@ -737,10 +705,6 @@ message GetBlobPresignedUrlResponse {
   string error = 4;
 }
 
-// ============================================================================
-// SERVICE LINKS
-// ============================================================================
-
 message GetServiceLinksRequest {
   // Node ID (optional, empty = local node)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -755,10 +719,6 @@ message GetServiceLinksResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated plexspaces.node.v1.ServiceLinkConfig service_links = 2;
 }
-
-// ============================================================================
-// METRICS TABLE
-// ============================================================================
 
 message GetMetricsTableRequest {
   // Node ID (optional, empty = local node)

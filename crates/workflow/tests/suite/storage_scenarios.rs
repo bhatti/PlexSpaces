@@ -50,8 +50,8 @@ use super::paged::{
 use async_trait::async_trait;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::{
-    make_step, make_workflow_definition, ClaimDecision, ExecutionStatus, CursorPageRequest, RecoveryScope,
-    StepExecutionExt, StepStatus, StepType, WorkflowError, WorkflowExecution,
+    make_step, make_workflow_definition, ClaimDecision, CursorPageRequest, ExecutionStatus,
+    RecoveryScope, StepExecutionExt, StepStatus, StepType, WorkflowError, WorkflowExecution,
     WorkflowExecutionExt, WorkflowExecutionOutputExt, WorkflowStorage,
 };
 use serde_json::json;
@@ -123,7 +123,10 @@ const BACKOFF: u64 = 600;
 
 /// The decision of a takeover of an execution that was taken over `attempts` times before.
 fn resume_after(attempts: u32) -> ClaimDecision<'static> {
-    ClaimDecision::Resume { expected_attempts: attempts, retry_delay_secs: BACKOFF }
+    ClaimDecision::Resume {
+        expected_attempts: attempts,
+        retry_delay_secs: BACKOFF,
+    }
 }
 
 /// The decision of the first takeover of an execution.
@@ -171,7 +174,10 @@ impl Harness {
     /// Saves definition `id` at `version` named `name`.
     async fn define(&self, ctx: &RequestContext, id: &str, version: &str, name: &str) {
         let definition = make_workflow_definition(id, name, version, vec![]);
-        self.storage.save_definition(ctx, &definition).await.unwrap();
+        self.storage
+            .save_definition(ctx, &definition)
+            .await
+            .unwrap();
     }
 
     /// Creates a PENDING execution of `wf` 1.0 (saving the definition), owned by `node`.
@@ -186,7 +192,10 @@ impl Harness {
     /// Like [`Self::execution`], then moves it to RUNNING.
     async fn running_execution(&self, ctx: &RequestContext, node: Option<&str>) -> String {
         let id = self.execution(ctx, node).await;
-        self.storage.update_execution_status(ctx, &id, running()).await.unwrap();
+        self.storage
+            .update_execution_status(ctx, &id, running())
+            .await
+            .unwrap();
         id
     }
 
@@ -224,34 +233,139 @@ fn ids_of(executions: &[WorkflowExecution]) -> Vec<String> {
 pub async fn unusable_scopes_are_refused_by_every_method(h: Harness) {
     let s = &*h.storage;
     let definition = make_workflow_definition("wf", "Flow", "1.0", vec![]);
-    let scopes = [("", "ns"), ("t", ""), ("a#b", "ns"), ("t", "n#s"), ("#", "#")];
+    let scopes = [
+        ("", "ns"),
+        ("t", ""),
+        ("a#b", "ns"),
+        ("t", "n#s"),
+        ("#", "#"),
+    ];
     for (tenant, namespace) in scopes {
         let ctx = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
         let at = format!("scope {tenant:?}/{namespace:?}");
         let denied = |call: &str| format!("{call} with {at}");
-        assert_error!(s.save_definition(&ctx, &definition).await, WorkflowError::PermissionDenied, denied("save_definition"));
-        assert_error!(s.get_definition(&ctx, "wf", "1.0").await, WorkflowError::PermissionDenied, denied("get_definition"));
-        assert_error!(s.list_definition_versions(&ctx, "wf", CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_definition_versions"));
-        assert_error!(s.list_definitions(&ctx, None, CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_definitions"));
-        assert_error!(s.delete_definition(&ctx, "wf", "1.0").await, WorkflowError::PermissionDenied, denied("delete_definition"));
-        assert_error!(s.create_execution(&ctx, "wf", "1.0", json!({}), HashMap::new()).await, WorkflowError::PermissionDenied, denied("create_execution"));
-        assert_error!(s.get_execution(&ctx, "e").await, WorkflowError::PermissionDenied, denied("get_execution"));
-        assert_error!(s.update_execution_status(&ctx, "e", running()).await, WorkflowError::PermissionDenied, denied("update_execution_status"));
-        assert_error!(s.update_execution_output(&ctx, "e", json!({})).await, WorkflowError::PermissionDenied, denied("update_execution_output"));
-        assert_error!(s.update_heartbeat(&ctx, "e", "n").await, WorkflowError::PermissionDenied, denied("update_heartbeat"));
-        assert_error!(s.release_ownership(&ctx, "n").await, WorkflowError::PermissionDenied, denied("release_ownership"));
-        assert_error!(s.create_step_execution(&ctx, "e", "s", json!({})).await, WorkflowError::PermissionDenied, denied("create_step_execution"));
-        assert_error!(s.get_step_execution(&ctx, "e:s").await, WorkflowError::PermissionDenied, denied("get_step_execution"));
-        assert_error!(s.complete_step_execution(&ctx, "e:s", StepStatus::StepStatusCompleted, None, None).await, WorkflowError::PermissionDenied, denied("complete_step_execution"));
-        assert_error!(s.get_step_execution_history(&ctx, "e", CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("get_step_execution_history"));
-        assert_error!(s.send_signal(&ctx, "e", "go", json!({})).await, WorkflowError::PermissionDenied, denied("send_signal"));
-        assert_error!(s.check_signal(&ctx, "e", "go").await, WorkflowError::PermissionDenied, denied("check_signal"));
-        assert_error!(s.list_executions_by_status(&ctx, vec![pending()], None, None, CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_executions_by_status"));
-        assert_error!(s.claim_stale_execution(&ctx, "e", "n", THRESHOLD, first_resume()).await, WorkflowError::PermissionDenied, denied("claim_stale_execution"));
+        assert_error!(
+            s.save_definition(&ctx, &definition).await,
+            WorkflowError::PermissionDenied,
+            denied("save_definition")
+        );
+        assert_error!(
+            s.get_definition(&ctx, "wf", "1.0").await,
+            WorkflowError::PermissionDenied,
+            denied("get_definition")
+        );
+        assert_error!(
+            s.list_definition_versions(&ctx, "wf", CursorPageRequest::first(10))
+                .await,
+            WorkflowError::PermissionDenied,
+            denied("list_definition_versions")
+        );
+        assert_error!(
+            s.list_definitions(&ctx, None, CursorPageRequest::first(10))
+                .await,
+            WorkflowError::PermissionDenied,
+            denied("list_definitions")
+        );
+        assert_error!(
+            s.delete_definition(&ctx, "wf", "1.0").await,
+            WorkflowError::PermissionDenied,
+            denied("delete_definition")
+        );
+        assert_error!(
+            s.create_execution(&ctx, "wf", "1.0", json!({}), HashMap::new())
+                .await,
+            WorkflowError::PermissionDenied,
+            denied("create_execution")
+        );
+        assert_error!(
+            s.get_execution(&ctx, "e").await,
+            WorkflowError::PermissionDenied,
+            denied("get_execution")
+        );
+        assert_error!(
+            s.update_execution_status(&ctx, "e", running()).await,
+            WorkflowError::PermissionDenied,
+            denied("update_execution_status")
+        );
+        assert_error!(
+            s.update_execution_output(&ctx, "e", json!({})).await,
+            WorkflowError::PermissionDenied,
+            denied("update_execution_output")
+        );
+        assert_error!(
+            s.update_heartbeat(&ctx, "e", "n").await,
+            WorkflowError::PermissionDenied,
+            denied("update_heartbeat")
+        );
+        assert_error!(
+            s.release_ownership(&ctx, "n").await,
+            WorkflowError::PermissionDenied,
+            denied("release_ownership")
+        );
+        assert_error!(
+            s.create_step_execution(&ctx, "e", "s", json!({})).await,
+            WorkflowError::PermissionDenied,
+            denied("create_step_execution")
+        );
+        assert_error!(
+            s.get_step_execution(&ctx, "e:s").await,
+            WorkflowError::PermissionDenied,
+            denied("get_step_execution")
+        );
+        assert_error!(
+            s.complete_step_execution(&ctx, "e:s", StepStatus::StepStatusCompleted, None, None)
+                .await,
+            WorkflowError::PermissionDenied,
+            denied("complete_step_execution")
+        );
+        assert_error!(
+            s.get_step_execution_history(&ctx, "e", CursorPageRequest::first(10))
+                .await,
+            WorkflowError::PermissionDenied,
+            denied("get_step_execution_history")
+        );
+        assert_error!(
+            s.send_signal(&ctx, "e", "go", json!({})).await,
+            WorkflowError::PermissionDenied,
+            denied("send_signal")
+        );
+        assert_error!(
+            s.check_signal(&ctx, "e", "go").await,
+            WorkflowError::PermissionDenied,
+            denied("check_signal")
+        );
+        assert_error!(
+            s.list_executions_by_status(
+                &ctx,
+                vec![pending()],
+                None,
+                None,
+                CursorPageRequest::first(10)
+            )
+            .await,
+            WorkflowError::PermissionDenied,
+            denied("list_executions_by_status")
+        );
+        assert_error!(
+            s.claim_stale_execution(&ctx, "e", "n", THRESHOLD, first_resume())
+                .await,
+            WorkflowError::PermissionDenied,
+            denied("claim_stale_execution")
+        );
         let filtered = s
-            .list_stale_executions(&recovery(), Some((tenant, namespace)), THRESHOLD, vec![running()], CursorPageRequest::first(10))
+            .list_stale_executions(
+                &recovery(),
+                Some((tenant, namespace)),
+                THRESHOLD,
+                vec![running()],
+                CursorPageRequest::first(10),
+            )
             .await;
-        assert_error!(filtered, WorkflowError::PermissionDenied, denied("list_stale_executions filter"));
+        assert_error!(
+            filtered,
+            WorkflowError::PermissionDenied,
+            denied("list_stale_executions filter")
+        );
     }
     // Nothing was written by any of the refused calls
     let ctx = h.scope();
@@ -288,32 +402,85 @@ pub async fn unusable_definition_keys_are_invalid_definitions(h: Harness) {
     for (id, version) in bad {
         let at = format!("id {id:?} version {version:?}");
         let definition = make_workflow_definition(id, "Flow", version, vec![]);
-        assert_error!(s.save_definition(&ctx, &definition).await, WorkflowError::InvalidDefinition(_), format!("save_definition {at}"));
-        assert_error!(s.get_definition(&ctx, id, version).await, WorkflowError::InvalidDefinition(_), format!("get_definition {at}"));
-        let created = s.create_execution(&ctx, id, version, json!({}), HashMap::new()).await;
-        assert_error!(created, WorkflowError::InvalidDefinition(_), format!("create_execution {at}"));
+        assert_error!(
+            s.save_definition(&ctx, &definition).await,
+            WorkflowError::InvalidDefinition(_),
+            format!("save_definition {at}")
+        );
+        assert_error!(
+            s.get_definition(&ctx, id, version).await,
+            WorkflowError::InvalidDefinition(_),
+            format!("get_definition {at}")
+        );
+        let created = s
+            .create_execution(&ctx, id, version, json!({}), HashMap::new())
+            .await;
+        assert_error!(
+            created,
+            WorkflowError::InvalidDefinition(_),
+            format!("create_execution {at}")
+        );
     }
     for id in ["", "a#b", "#", "a b", "a!", "a\"b", "a\0b", "a\tb", "a\nb"] {
         let at = format!("id {id:?}");
-        assert_error!(s.list_definition_versions(&ctx, id, CursorPageRequest::first(10)).await, WorkflowError::InvalidDefinition(_), format!("list_definition_versions {at}"));
+        assert_error!(
+            s.list_definition_versions(&ctx, id, CursorPageRequest::first(10))
+                .await,
+            WorkflowError::InvalidDefinition(_),
+            format!("list_definition_versions {at}")
+        );
         // The definition filter of an execution listing is an id as well (an empty filter is
         // not applied, so only the non-empty ids are tried)
         if !id.is_empty() {
-            let listed = s.list_executions_by_status(&ctx, vec![pending()], None, Some(id), CursorPageRequest::first(10)).await;
-            assert_error!(listed, WorkflowError::InvalidDefinition(_), format!("list_executions_by_status filter {at}"));
+            let listed = s
+                .list_executions_by_status(
+                    &ctx,
+                    vec![pending()],
+                    None,
+                    Some(id),
+                    CursorPageRequest::first(10),
+                )
+                .await;
+            assert_error!(
+                listed,
+                WorkflowError::InvalidDefinition(_),
+                format!("list_executions_by_status filter {at}")
+            );
         }
-        assert_error!(s.delete_definition(&ctx, id, "1.0").await, WorkflowError::InvalidDefinition(_), format!("delete_definition {at}"));
-        assert_error!(s.delete_definition(&ctx, id, "").await, WorkflowError::InvalidDefinition(_), format!("delete_definition all versions {at}"));
+        assert_error!(
+            s.delete_definition(&ctx, id, "1.0").await,
+            WorkflowError::InvalidDefinition(_),
+            format!("delete_definition {at}")
+        );
+        assert_error!(
+            s.delete_definition(&ctx, id, "").await,
+            WorkflowError::InvalidDefinition(_),
+            format!("delete_definition all versions {at}")
+        );
     }
     for version in ["1#0", "1 0", "1!", "1\"", "1\0", "1\t"] {
         let deleted = s.delete_definition(&ctx, "wf", version).await;
-        assert_error!(deleted, WorkflowError::InvalidDefinition(_), format!("delete_definition with version {version:?}"));
+        assert_error!(
+            deleted,
+            WorkflowError::InvalidDefinition(_),
+            format!("delete_definition with version {version:?}")
+        );
     }
     // The refused calls changed nothing, and a missing but well-formed key is NotFound
     assert_eq!(all_definitions(s, &ctx, None).await.unwrap().len(), 1);
-    assert_error!(s.get_definition(&ctx, "missing", "1.0").await, WorkflowError::NotFound(_), "get_definition of a missing definition");
-    let missing = s.create_execution(&ctx, "missing", "1.0", json!({}), HashMap::new()).await;
-    assert_error!(missing, WorkflowError::NotFound(_), "create_execution of a missing definition");
+    assert_error!(
+        s.get_definition(&ctx, "missing", "1.0").await,
+        WorkflowError::NotFound(_),
+        "get_definition of a missing definition"
+    );
+    let missing = s
+        .create_execution(&ctx, "missing", "1.0", json!({}), HashMap::new())
+        .await;
+    assert_error!(
+        missing,
+        WorkflowError::NotFound(_),
+        "create_execution of a missing definition"
+    );
     assert!(all_versions(s, &ctx, "missing").await.unwrap().is_empty());
 }
 
@@ -330,23 +497,47 @@ pub async fn definitions_are_scoped_versioned_and_replaced_by_save(h: Harness) {
     h.define(&a, "wf", "2.0", "Alpha flow v2").await;
     h.define(&b, "wf", "1.0", "Beta flow").await;
 
-    assert_eq!(s.get_definition(&a, "wf", "1.0").await.unwrap().name, "Alpha flow");
-    assert_eq!(s.get_definition(&b, "wf", "1.0").await.unwrap().name, "Beta flow");
-    assert_error!(s.get_definition(&b, "wf", "2.0").await, WorkflowError::NotFound(_), "tenant B reading A's version");
+    assert_eq!(
+        s.get_definition(&a, "wf", "1.0").await.unwrap().name,
+        "Alpha flow"
+    );
+    assert_eq!(
+        s.get_definition(&b, "wf", "1.0").await.unwrap().name,
+        "Beta flow"
+    );
+    assert_error!(
+        s.get_definition(&b, "wf", "2.0").await,
+        WorkflowError::NotFound(_),
+        "tenant B reading A's version"
+    );
     let other_namespace = h.sibling_namespace(&a);
-    assert_error!(s.get_definition(&other_namespace, "wf", "1.0").await, WorkflowError::NotFound(_), "another namespace");
+    assert_error!(
+        s.get_definition(&other_namespace, "wf", "1.0").await,
+        WorkflowError::NotFound(_),
+        "another namespace"
+    );
 
     h.define(&a, "wf", "1.0", "Alpha flow renamed").await;
-    assert_eq!(s.get_definition(&a, "wf", "1.0").await.unwrap().name, "Alpha flow renamed");
+    assert_eq!(
+        s.get_definition(&a, "wf", "1.0").await.unwrap().name,
+        "Alpha flow renamed"
+    );
     assert_eq!(all_definitions(s, &a, None).await.unwrap().len(), 2);
 
     // Versions come back in byte order on every backend
     let versions = all_versions(s, &a, "wf").await.unwrap();
     assert_eq!(versions, vec!["1.0".to_string(), "2.0".to_string()]);
-    assert_eq!(all_versions(s, &b, "wf").await.unwrap(), vec!["1.0".to_string()]);
+    assert_eq!(
+        all_versions(s, &b, "wf").await.unwrap(),
+        vec!["1.0".to_string()]
+    );
 
     s.delete_definition(&a, "wf", "1.0").await.unwrap();
-    assert_error!(s.get_definition(&a, "wf", "1.0").await, WorkflowError::NotFound(_), "deleted version");
+    assert_error!(
+        s.get_definition(&a, "wf", "1.0").await,
+        WorkflowError::NotFound(_),
+        "deleted version"
+    );
     assert!(s.get_definition(&a, "wf", "2.0").await.is_ok());
     s.delete_definition(&a, "wf", "").await.unwrap();
     assert!(all_versions(s, &a, "wf").await.unwrap().is_empty());
@@ -362,7 +553,9 @@ pub async fn deleting_a_referenced_definition_is_refused_and_deletes_nothing(h: 
     let (a, b) = (h.scope(), h.scope());
     h.define(&a, "wf", "1.0", "Workflow").await;
     h.define(&a, "wf", "2.0", "Workflow v2").await;
-    s.create_execution(&a, "wf", "1.0", json!({}), HashMap::new()).await.unwrap();
+    s.create_execution(&a, "wf", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
 
     let one = s.delete_definition(&a, "wf", "1.0").await;
     let message = match one.err() {
@@ -372,17 +565,27 @@ pub async fn deleting_a_referenced_definition_is_refused_and_deletes_nothing(h: 
     assert!(message.contains("wf:1.0"), "{message}");
     // Refusing "every version" because one is referenced leaves the unreferenced one alone
     let all = s.delete_definition(&a, "wf", "").await;
-    assert_error!(all, WorkflowError::InvalidDefinition(_), "deleting every version of a referenced definition");
+    assert_error!(
+        all,
+        WorkflowError::InvalidDefinition(_),
+        "deleting every version of a referenced definition"
+    );
     assert!(s.get_definition(&a, "wf", "1.0").await.is_ok());
     assert!(s.get_definition(&a, "wf", "2.0").await.is_ok());
 
     s.delete_definition(&a, "wf", "2.0").await.unwrap();
-    assert_error!(s.get_definition(&a, "wf", "2.0").await, WorkflowError::NotFound(_), "deleted unreferenced version");
+    assert_error!(
+        s.get_definition(&a, "wf", "2.0").await,
+        WorkflowError::NotFound(_),
+        "deleted unreferenced version"
+    );
 
     // An execution of tenant B's identically named definition does not reference A's
     h.define(&a, "solo", "1.0", "Solo").await;
     h.define(&b, "solo", "1.0", "Solo").await;
-    s.create_execution(&b, "solo", "1.0", json!({}), HashMap::new()).await.unwrap();
+    s.create_execution(&b, "solo", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
     s.delete_definition(&a, "solo", "1.0").await.unwrap();
     assert!(s.get_definition(&b, "solo", "1.0").await.is_ok());
 }
@@ -406,8 +609,10 @@ pub async fn definition_prefix_is_literal_and_case_sensitive_and_ordered(h: Harn
         h.define(&ctx, id, "1.0", name).await;
     }
     let names = |definitions: Vec<_>| -> Vec<String> {
-        let mut names: Vec<String> =
-            definitions.into_iter().map(|d: plexspaces_workflow::WorkflowDefinition| d.name).collect();
+        let mut names: Vec<String> = definitions
+            .into_iter()
+            .map(|d: plexspaces_workflow::WorkflowDefinition| d.name)
+            .collect();
         names.sort();
         names
     };
@@ -428,8 +633,14 @@ pub async fn definition_prefix_is_literal_and_case_sensitive_and_ordered(h: Harn
         let found = all_definitions(s, &ctx, prefix).await.unwrap();
         assert_eq!(names(found), want, "prefix {prefix:?}");
     }
-    assert_eq!(all_definitions(s, &ctx, Some("")).await.unwrap().len(), named.len());
-    assert_eq!(all_definitions(s, &ctx, None).await.unwrap().len(), named.len());
+    assert_eq!(
+        all_definitions(s, &ctx, Some("")).await.unwrap().len(),
+        named.len()
+    );
+    assert_eq!(
+        all_definitions(s, &ctx, None).await.unwrap().len(),
+        named.len()
+    );
 
     // Ordered by (id, version), whatever the order of saving
     let ordered = h.scope();
@@ -442,10 +653,11 @@ pub async fn definition_prefix_is_literal_and_case_sensitive_and_ordered(h: Harn
         .into_iter()
         .map(|d| (d.id, d.version))
         .collect();
-    let expected: Vec<(String, String)> = [("a", "1"), ("m", "1"), ("m", "10"), ("m", "2"), ("z", "1")]
-        .into_iter()
-        .map(|(id, version)| (id.to_string(), version.to_string()))
-        .collect();
+    let expected: Vec<(String, String)> =
+        [("a", "1"), ("m", "1"), ("m", "10"), ("m", "2"), ("z", "1")]
+            .into_iter()
+            .map(|(id, version)| (id.to_string(), version.to_string()))
+            .collect();
     assert_eq!(listed, expected);
 }
 
@@ -460,25 +672,51 @@ pub async fn execution_state_round_trips(h: Harness) {
     h.define(&ctx, "wf", "1.0", "Workflow").await;
     let input = json!({"who": "alice", "urgent": true});
     let id = s
-        .create_execution_with_node(&ctx, "wf", "1.0", input.clone(), HashMap::new(), Some("node-1"))
+        .create_execution_with_node(
+            &ctx,
+            "wf",
+            "1.0",
+            input.clone(),
+            HashMap::new(),
+            Some("node-1"),
+        )
         .await
         .unwrap();
 
     let created = s.get_execution(&ctx, &id).await.unwrap();
     assert_eq!(created.execution_status(), pending());
     assert_eq!(created.input_value(), Some(input));
-    assert_eq!((created.definition_id.as_str(), created.definition_version.as_str()), ("wf", "1.0"));
+    assert_eq!(
+        (
+            created.definition_id.as_str(),
+            created.definition_version.as_str()
+        ),
+        ("wf", "1.0")
+    );
     assert_eq!(created.node_id, "node-1");
-    assert!(created.last_heartbeat.is_some(), "the heartbeat starts at creation");
+    assert!(
+        created.last_heartbeat.is_some(),
+        "the heartbeat starts at creation"
+    );
     assert!(created.output_value().is_none());
 
-    s.update_execution_status(&ctx, &id, running()).await.unwrap();
-    s.update_execution_output(&ctx, &id, json!({"answer": "yes"})).await.unwrap();
-    s.update_execution_status(&ctx, &id, completed()).await.unwrap();
+    s.update_execution_status(&ctx, &id, running())
+        .await
+        .unwrap();
+    s.update_execution_output(&ctx, &id, json!({"answer": "yes"}))
+        .await
+        .unwrap();
+    s.update_execution_status(&ctx, &id, completed())
+        .await
+        .unwrap();
     let done = s.get_execution(&ctx, &id).await.unwrap();
     assert_eq!(done.execution_status(), completed());
     assert_eq!(done.output_value(), Some(json!({"answer": "yes"})));
-    assert_error!(s.get_execution(&ctx, "missing").await, WorkflowError::NotFound(_), "get_execution of a missing execution");
+    assert_error!(
+        s.get_execution(&ctx, "missing").await,
+        WorkflowError::NotFound(_),
+        "get_execution of a missing execution"
+    );
 }
 
 /// Labels given at creation are stored and returned by every read: a get, a status listing and
@@ -491,15 +729,33 @@ pub async fn labels_are_stored_and_returned_by_every_read(h: Harness) {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let labelled = s.create_execution(&ctx, "wf", "1.0", json!({}), labels.clone()).await.unwrap();
-    let plain = s.create_execution(&ctx, "wf", "1.0", json!({}), HashMap::new()).await.unwrap();
+    let labelled = s
+        .create_execution(&ctx, "wf", "1.0", json!({}), labels.clone())
+        .await
+        .unwrap();
+    let plain = s
+        .create_execution(&ctx, "wf", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
 
-    assert_eq!(s.get_execution(&ctx, &labelled).await.unwrap().labels, labels);
-    assert!(s.get_execution(&ctx, &plain).await.unwrap().labels.is_empty());
+    assert_eq!(
+        s.get_execution(&ctx, &labelled).await.unwrap().labels,
+        labels
+    );
+    assert!(s
+        .get_execution(&ctx, &plain)
+        .await
+        .unwrap()
+        .labels
+        .is_empty());
 
-    let listed = all_executions(s, &ctx, vec![pending()], None).await.unwrap();
-    let by_id: HashMap<String, HashMap<String, String>> =
-        listed.into_iter().map(|e| (e.execution_id, e.labels)).collect();
+    let listed = all_executions(s, &ctx, vec![pending()], None)
+        .await
+        .unwrap();
+    let by_id: HashMap<String, HashMap<String, String>> = listed
+        .into_iter()
+        .map(|e| (e.execution_id, e.labels))
+        .collect();
     assert_eq!(by_id.get(&labelled), Some(&labels));
     assert_eq!(by_id.get(&plain), Some(&HashMap::new()));
 
@@ -516,23 +772,62 @@ pub async fn optimistic_version_checks_report_conflicts(h: Harness) {
     let (ctx, foreign) = (h.scope(), h.scope());
     let id = h.execution(&ctx, None).await;
 
-    s.update_execution_status_with_version(&ctx, &id, running(), Some(1)).await.unwrap();
-    let stale_status = s.update_execution_status_with_version(&ctx, &id, completed(), Some(1)).await;
-    assert_error!(stale_status, WorkflowError::ConcurrentUpdate(_), "status with a stale version");
-    let stale_output = s.update_execution_output_with_version(&ctx, &id, json!({"x": "y"}), Some(1)).await;
-    assert_error!(stale_output, WorkflowError::ConcurrentUpdate(_), "output with a stale version");
-    s.update_execution_output_with_version(&ctx, &id, json!({"x": "y"}), Some(2)).await.unwrap();
-    s.update_execution_status_with_version(&ctx, &id, completed(), Some(3)).await.unwrap();
-    assert_eq!(s.get_execution(&ctx, &id).await.unwrap().execution_status(), completed());
+    s.update_execution_status_with_version(&ctx, &id, running(), Some(1))
+        .await
+        .unwrap();
+    let stale_status = s
+        .update_execution_status_with_version(&ctx, &id, completed(), Some(1))
+        .await;
+    assert_error!(
+        stale_status,
+        WorkflowError::ConcurrentUpdate(_),
+        "status with a stale version"
+    );
+    let stale_output = s
+        .update_execution_output_with_version(&ctx, &id, json!({"x": "y"}), Some(1))
+        .await;
+    assert_error!(
+        stale_output,
+        WorkflowError::ConcurrentUpdate(_),
+        "output with a stale version"
+    );
+    s.update_execution_output_with_version(&ctx, &id, json!({"x": "y"}), Some(2))
+        .await
+        .unwrap();
+    s.update_execution_status_with_version(&ctx, &id, completed(), Some(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_execution(&ctx, &id).await.unwrap().execution_status(),
+        completed()
+    );
     // The failed writes changed nothing
-    assert_eq!(s.get_execution(&ctx, &id).await.unwrap().output_value(), Some(json!({"x": "y"})));
+    assert_eq!(
+        s.get_execution(&ctx, &id).await.unwrap().output_value(),
+        Some(json!({"x": "y"}))
+    );
 
-    for (scope, target, what) in [(&ctx, "missing", "missing"), (&foreign, id.as_str(), "foreign")] {
+    for (scope, target, what) in [
+        (&ctx, "missing", "missing"),
+        (&foreign, id.as_str(), "foreign"),
+    ] {
         for expected in [None, Some(1)] {
-            let status = s.update_execution_status_with_version(scope, target, running(), expected).await;
-            assert_error!(status, WorkflowError::NotFound(_), format!("status of a {what} execution, version {expected:?}"));
-            let output = s.update_execution_output_with_version(scope, target, json!({}), expected).await;
-            assert_error!(output, WorkflowError::NotFound(_), format!("output of a {what} execution, version {expected:?}"));
+            let status = s
+                .update_execution_status_with_version(scope, target, running(), expected)
+                .await;
+            assert_error!(
+                status,
+                WorkflowError::NotFound(_),
+                format!("status of a {what} execution, version {expected:?}")
+            );
+            let output = s
+                .update_execution_output_with_version(scope, target, json!({}), expected)
+                .await;
+            assert_error!(
+                output,
+                WorkflowError::NotFound(_),
+                format!("output of a {what} execution, version {expected:?}")
+            );
         }
     }
 }
@@ -546,10 +841,26 @@ pub async fn heartbeats_are_accepted_from_the_owner_only(h: Harness) {
     let unowned = h.execution(&ctx, None).await;
 
     s.update_heartbeat(&ctx, &owned, "node-1").await.unwrap();
-    assert_error!(s.update_heartbeat(&ctx, &owned, "node-2").await, WorkflowError::ConcurrentUpdate(_), "heartbeat by another node");
-    assert_error!(s.update_heartbeat(&ctx, &unowned, "node-1").await, WorkflowError::ConcurrentUpdate(_), "heartbeat for an execution without an owner");
-    assert_error!(s.update_heartbeat(&ctx, "missing", "node-1").await, WorkflowError::NotFound(_), "heartbeat for a missing execution");
-    assert_error!(s.update_heartbeat(&foreign, &owned, "node-1").await, WorkflowError::NotFound(_), "heartbeat for a foreign execution");
+    assert_error!(
+        s.update_heartbeat(&ctx, &owned, "node-2").await,
+        WorkflowError::ConcurrentUpdate(_),
+        "heartbeat by another node"
+    );
+    assert_error!(
+        s.update_heartbeat(&ctx, &unowned, "node-1").await,
+        WorkflowError::ConcurrentUpdate(_),
+        "heartbeat for an execution without an owner"
+    );
+    assert_error!(
+        s.update_heartbeat(&ctx, "missing", "node-1").await,
+        WorkflowError::NotFound(_),
+        "heartbeat for a missing execution"
+    );
+    assert_error!(
+        s.update_heartbeat(&foreign, &owned, "node-1").await,
+        WorkflowError::NotFound(_),
+        "heartbeat for a foreign execution"
+    );
 }
 
 /// A status listing is oldest first, lists a status given twice once, an empty status list as
@@ -562,12 +873,32 @@ pub async fn status_listing_is_oldest_first_deduplicated_and_filtered_by_node(h:
     for _ in 0..6 {
         created.push(h.execution(&ctx, None).await);
     }
-    let listed = all_executions(s, &ctx, vec![pending()], None).await.unwrap();
-    assert_eq!(ids_of(&listed), created, "oldest first, creation order within a second");
-    let twice = all_executions(s, &ctx, vec![pending(), pending()], None).await.unwrap();
-    assert_eq!(ids_of(&twice), created, "a status listed twice is listed once");
-    assert!(all_executions(s, &ctx, vec![], None).await.unwrap().is_empty());
-    assert!(all_executions(s, &foreign, vec![pending(), running()], None).await.unwrap().is_empty());
+    let listed = all_executions(s, &ctx, vec![pending()], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&listed),
+        created,
+        "oldest first, creation order within a second"
+    );
+    let twice = all_executions(s, &ctx, vec![pending(), pending()], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&twice),
+        created,
+        "a status listed twice is listed once"
+    );
+    assert!(all_executions(s, &ctx, vec![], None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        all_executions(s, &foreign, vec![pending(), running()], None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let nodes = h.scope();
     let on_n = h.execution(&nodes, Some("n")).await;
@@ -577,20 +908,38 @@ pub async fn status_listing_is_oldest_first_deduplicated_and_filtered_by_node(h:
     let also_on_n = h.execution(&nodes, Some("n")).await;
     let on = |node: &'static str, statuses: Vec<ExecutionStatus>| {
         let (storage, nodes) = (h.storage.clone(), nodes.clone());
-        async move { ids_of(&all_executions(&*storage, &nodes, statuses, Some(node)).await.unwrap()) }
+        async move {
+            ids_of(
+                &all_executions(&*storage, &nodes, statuses, Some(node))
+                    .await
+                    .unwrap(),
+            )
+        }
     };
-    assert_eq!(on("n", vec![pending()]).await, vec![on_n.clone(), also_on_n.clone()]);
+    assert_eq!(
+        on("n", vec![pending()]).await,
+        vec![on_n.clone(), also_on_n.clone()]
+    );
     assert_eq!(on("n-2", vec![pending()]).await, vec![on_n2]);
     assert_eq!(on("n#x", vec![pending()]).await, vec![on_hash]);
     assert!(on("nobody", vec![pending()]).await.is_empty());
     assert!(on("n", vec![]).await.is_empty());
 
-    s.update_execution_status(&nodes, &also_on_n, running()).await.unwrap();
+    s.update_execution_status(&nodes, &also_on_n, running())
+        .await
+        .unwrap();
     assert_eq!(on("n", vec![running()]).await, vec![also_on_n.clone()]);
-    assert_eq!(on("n", vec![pending(), running(), running()]).await, vec![on_n, also_on_n.clone()]);
-    let all_running = all_executions(s, &nodes, vec![running()], None).await.unwrap();
+    assert_eq!(
+        on("n", vec![pending(), running(), running()]).await,
+        vec![on_n, also_on_n.clone()]
+    );
+    let all_running = all_executions(s, &nodes, vec![running()], None)
+        .await
+        .unwrap();
     assert_eq!(ids_of(&all_running), vec![also_on_n]);
-    let everything = all_executions(s, &nodes, vec![pending(), running()], None).await.unwrap();
+    let everything = all_executions(s, &nodes, vec![pending(), running()], None)
+        .await
+        .unwrap();
     assert!(everything.iter().any(|e| e.execution_id == ownerless));
 }
 
@@ -600,28 +949,95 @@ pub async fn other_scopes_see_and_change_nothing(h: Harness) {
     let s = &*h.storage;
     let owner = h.scope();
     let id = h.running_execution(&owner, Some("node-1")).await;
-    let step = s.create_step_execution(&owner, &id, "s1", json!({})).await.unwrap();
-    s.send_signal(&owner, &id, "go", json!({"n": 1})).await.unwrap();
+    let step = s
+        .create_step_execution(&owner, &id, "s1", json!({}))
+        .await
+        .unwrap();
+    s.send_signal(&owner, &id, "go", json!({"n": 1}))
+        .await
+        .unwrap();
 
     let other_tenant = h.scope();
     let other_namespace = h.sibling_namespace(&owner);
     for intruder in [&other_tenant, &other_namespace] {
-        assert_error!(s.get_execution(intruder, &id).await, WorkflowError::NotFound(_), "get_execution");
-        assert_error!(s.update_execution_status(intruder, &id, completed()).await, WorkflowError::NotFound(_), "update_execution_status");
-        assert_error!(s.update_execution_output(intruder, &id, json!({})).await, WorkflowError::NotFound(_), "update_execution_output");
-        assert_error!(s.update_heartbeat(intruder, &id, "node-1").await, WorkflowError::NotFound(_), "update_heartbeat");
-        assert_error!(s.claim_stale_execution(intruder, &id, "node-9", THRESHOLD, first_resume()).await, WorkflowError::NotFound(_), "claim_stale_execution");
-        assert_error!(s.get_step_execution(intruder, &step).await, WorkflowError::NotFound(_), "get_step_execution");
-        let completion = s.complete_step_execution(intruder, &step, StepStatus::StepStatusCompleted, None, None).await;
-        assert_error!(completion, WorkflowError::NotFound(_), "complete_step_execution");
-        assert_error!(s.create_step_execution(intruder, &id, "s2", json!({})).await, WorkflowError::NotFound(_), "create_step_execution");
-        assert_error!(full_history(s, intruder, &id).await, WorkflowError::NotFound(_), "get_step_execution_history");
-        assert_error!(s.send_signal(intruder, &id, "go", json!({})).await, WorkflowError::NotFound(_), "send_signal");
-        assert_error!(s.check_signal(intruder, &id, "go").await, WorkflowError::NotFound(_), "check_signal");
-        let created = s.create_execution(intruder, "wf", "1.0", json!({}), HashMap::new()).await;
-        assert_error!(created, WorkflowError::NotFound(_), "create_execution of another scope's definition");
-        assert!(all_executions(s, intruder, vec![pending(), running()], None).await.unwrap().is_empty());
-        assert!(all_executions(s, intruder, vec![running()], Some("node-1")).await.unwrap().is_empty());
+        assert_error!(
+            s.get_execution(intruder, &id).await,
+            WorkflowError::NotFound(_),
+            "get_execution"
+        );
+        assert_error!(
+            s.update_execution_status(intruder, &id, completed()).await,
+            WorkflowError::NotFound(_),
+            "update_execution_status"
+        );
+        assert_error!(
+            s.update_execution_output(intruder, &id, json!({})).await,
+            WorkflowError::NotFound(_),
+            "update_execution_output"
+        );
+        assert_error!(
+            s.update_heartbeat(intruder, &id, "node-1").await,
+            WorkflowError::NotFound(_),
+            "update_heartbeat"
+        );
+        assert_error!(
+            s.claim_stale_execution(intruder, &id, "node-9", THRESHOLD, first_resume())
+                .await,
+            WorkflowError::NotFound(_),
+            "claim_stale_execution"
+        );
+        assert_error!(
+            s.get_step_execution(intruder, &step).await,
+            WorkflowError::NotFound(_),
+            "get_step_execution"
+        );
+        let completion = s
+            .complete_step_execution(intruder, &step, StepStatus::StepStatusCompleted, None, None)
+            .await;
+        assert_error!(
+            completion,
+            WorkflowError::NotFound(_),
+            "complete_step_execution"
+        );
+        assert_error!(
+            s.create_step_execution(intruder, &id, "s2", json!({}))
+                .await,
+            WorkflowError::NotFound(_),
+            "create_step_execution"
+        );
+        assert_error!(
+            full_history(s, intruder, &id).await,
+            WorkflowError::NotFound(_),
+            "get_step_execution_history"
+        );
+        assert_error!(
+            s.send_signal(intruder, &id, "go", json!({})).await,
+            WorkflowError::NotFound(_),
+            "send_signal"
+        );
+        assert_error!(
+            s.check_signal(intruder, &id, "go").await,
+            WorkflowError::NotFound(_),
+            "check_signal"
+        );
+        let created = s
+            .create_execution(intruder, "wf", "1.0", json!({}), HashMap::new())
+            .await;
+        assert_error!(
+            created,
+            WorkflowError::NotFound(_),
+            "create_execution of another scope's definition"
+        );
+        assert!(
+            all_executions(s, intruder, vec![pending(), running()], None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(all_executions(s, intruder, vec![running()], Some("node-1"))
+            .await
+            .unwrap()
+            .is_empty());
         assert!(all_definitions(s, intruder, None).await.unwrap().is_empty());
         assert!(all_versions(s, intruder, "wf").await.unwrap().is_empty());
         assert_eq!(s.release_ownership(intruder, "node-1").await.unwrap(), 0);
@@ -631,7 +1047,10 @@ pub async fn other_scopes_see_and_change_nothing(h: Harness) {
     let kept = s.get_execution(&owner, &id).await.unwrap();
     assert_eq!(kept.execution_status(), running());
     assert_eq!(kept.node_id, "node-1");
-    assert_eq!(s.check_signal(&owner, &id, "go").await.unwrap(), Some(json!({"n": 1})));
+    assert_eq!(
+        s.check_signal(&owner, &id, "go").await.unwrap(),
+        Some(json!({"n": 1}))
+    );
     assert_eq!(full_history(s, &owner, &id).await.unwrap().len(), 1);
 }
 
@@ -651,40 +1070,95 @@ pub async fn step_history_keeps_creation_order_and_step_state(h: Harness) {
     let mut created = Vec::new();
     for index in 0..12 {
         let input = json!({"i": index.to_string()});
-        let step = s.create_step_execution(&ctx, &id, &format!("s{index}"), input).await.unwrap();
+        let step = s
+            .create_step_execution(&ctx, &id, &format!("s{index}"), input)
+            .await
+            .unwrap();
         created.push(step);
     }
-    assert_eq!(created.iter().collect::<HashSet<_>>().len(), 12, "step ids are distinct");
+    assert_eq!(
+        created.iter().collect::<HashSet<_>>().len(),
+        12,
+        "step ids are distinct"
+    );
     let history = full_history(s, &ctx, &id).await.unwrap();
-    let listed: Vec<String> = history.iter().map(|step| step.step_execution_id.clone()).collect();
+    let listed: Vec<String> = history
+        .iter()
+        .map(|step| step.step_execution_id.clone())
+        .collect();
     assert_eq!(listed, created);
     let step_ids: Vec<&str> = history.iter().map(|step| step.step_id.as_str()).collect();
-    assert_eq!(step_ids, (0..12).map(|i| format!("s{i}")).collect::<Vec<_>>());
-    assert!(history.iter().all(|step| step.attempt == 1 && step.step_status() == StepStatus::StepStatusRunning));
+    assert_eq!(
+        step_ids,
+        (0..12).map(|i| format!("s{i}")).collect::<Vec<_>>()
+    );
+    assert!(history
+        .iter()
+        .all(|step| step.attempt == 1 && step.step_status() == StepStatus::StepStatusRunning));
 
     let completion = s
-        .complete_step_execution(&ctx, &created[0], StepStatus::StepStatusCompleted, Some(json!({"ok": "yes"})), None)
+        .complete_step_execution(
+            &ctx,
+            &created[0],
+            StepStatus::StepStatusCompleted,
+            Some(json!({"ok": "yes"})),
+            None,
+        )
         .await;
     completion.unwrap();
-    s.complete_step_execution(&ctx, &created[1], StepStatus::StepStatusFailed, None, Some("boom".to_string()))
-        .await
-        .unwrap();
+    s.complete_step_execution(
+        &ctx,
+        &created[1],
+        StepStatus::StepStatusFailed,
+        None,
+        Some("boom".to_string()),
+    )
+    .await
+    .unwrap();
     let first = s.get_step_execution(&ctx, &created[0]).await.unwrap();
     assert_eq!(first.step_status(), StepStatus::StepStatusCompleted);
     assert_eq!(first.output_value(), Some(json!({"ok": "yes"})));
     let second = s.get_step_execution(&ctx, &created[1]).await.unwrap();
-    assert_eq!((second.step_status(), second.error.as_str()), (StepStatus::StepStatusFailed, "boom"));
+    assert_eq!(
+        (second.step_status(), second.error.as_str()),
+        (StepStatus::StepStatusFailed, "boom")
+    );
     assert_eq!(first.input_value(), Some(json!({"i": "0"})));
 
-    let retried = s.create_step_execution_with_attempt(&ctx, &id, "s0", json!({}), 3).await.unwrap();
-    assert_eq!(s.get_step_execution(&ctx, &retried).await.unwrap().attempt, 3);
+    let retried = s
+        .create_step_execution_with_attempt(&ctx, &id, "s0", json!({}), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_step_execution(&ctx, &retried).await.unwrap().attempt,
+        3
+    );
     assert_eq!(full_history(s, &ctx, &id).await.unwrap().len(), 13);
 
-    assert_error!(full_history(s, &ctx, "missing").await, WorkflowError::NotFound(_), "history of a missing execution");
-    assert_error!(s.create_step_execution(&ctx, "missing", "s", json!({})).await, WorkflowError::NotFound(_), "step of a missing execution");
-    assert_error!(s.get_step_execution(&ctx, "missing").await, WorkflowError::NotFound(_), "a missing step");
-    let completion = s.complete_step_execution(&ctx, "missing", StepStatus::StepStatusCompleted, None, None).await;
-    assert_error!(completion, WorkflowError::NotFound(_), "completing a missing step");
+    assert_error!(
+        full_history(s, &ctx, "missing").await,
+        WorkflowError::NotFound(_),
+        "history of a missing execution"
+    );
+    assert_error!(
+        s.create_step_execution(&ctx, "missing", "s", json!({}))
+            .await,
+        WorkflowError::NotFound(_),
+        "step of a missing execution"
+    );
+    assert_error!(
+        s.get_step_execution(&ctx, "missing").await,
+        WorkflowError::NotFound(_),
+        "a missing step"
+    );
+    let completion = s
+        .complete_step_execution(&ctx, "missing", StepStatus::StepStatusCompleted, None, None)
+        .await;
+    assert_error!(
+        completion,
+        WorkflowError::NotFound(_),
+        "completing a missing step"
+    );
 }
 
 /// Signals are consumed once each, oldest first, per name; names do not mix (`a` and `a#b`);
@@ -695,18 +1169,38 @@ pub async fn signals_are_consumed_once_in_arrival_order_per_name(h: Harness) {
     let id = h.execution(&ctx, None).await;
 
     for index in 0..8 {
-        s.send_signal(&ctx, &id, "go", json!({"n": format!("{index}")})).await.unwrap();
+        s.send_signal(&ctx, &id, "go", json!({"n": format!("{index}")}))
+            .await
+            .unwrap();
     }
-    s.send_signal(&ctx, &id, "a#b", json!({"name": "hash"})).await.unwrap();
-    s.send_signal(&ctx, &id, "a%b", json!({"name": "percent"})).await.unwrap();
-    assert_eq!(s.check_signal(&ctx, &id, "a").await.unwrap(), None, "a is not a prefix match");
-    assert_eq!(s.check_signal(&ctx, &id, "a#b").await.unwrap(), Some(json!({"name": "hash"})));
-    assert_eq!(s.check_signal(&ctx, &id, "a%b").await.unwrap(), Some(json!({"name": "percent"})));
+    s.send_signal(&ctx, &id, "a#b", json!({"name": "hash"}))
+        .await
+        .unwrap();
+    s.send_signal(&ctx, &id, "a%b", json!({"name": "percent"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.check_signal(&ctx, &id, "a").await.unwrap(),
+        None,
+        "a is not a prefix match"
+    );
+    assert_eq!(
+        s.check_signal(&ctx, &id, "a#b").await.unwrap(),
+        Some(json!({"name": "hash"}))
+    );
+    assert_eq!(
+        s.check_signal(&ctx, &id, "a%b").await.unwrap(),
+        Some(json!({"name": "percent"}))
+    );
     assert_eq!(s.check_signal(&ctx, &id, "a#b").await.unwrap(), None);
 
     for index in 0..6 {
         let received = s.check_signal(&ctx, &id, "go").await.unwrap();
-        assert_eq!(received, Some(json!({"n": format!("{index}")})), "signal {index}");
+        assert_eq!(
+            received,
+            Some(json!({"n": format!("{index}")})),
+            "signal {index}"
+        );
     }
     // The last two go to two consumers at once: one each, no duplicate
     let (first, second) = tokio::join!(
@@ -715,14 +1209,29 @@ pub async fn signals_are_consumed_once_in_arrival_order_per_name(h: Harness) {
     );
     let mut received: Vec<String> = [first.unwrap(), second.unwrap()]
         .into_iter()
-        .map(|payload| payload.expect("both consumers receive a signal").to_string())
+        .map(|payload| {
+            payload
+                .expect("both consumers receive a signal")
+                .to_string()
+        })
         .collect();
     received.sort();
-    assert_eq!(received, vec![json!({"n": "6"}).to_string(), json!({"n": "7"}).to_string()]);
+    assert_eq!(
+        received,
+        vec![json!({"n": "6"}).to_string(), json!({"n": "7"}).to_string()]
+    );
     assert_eq!(s.check_signal(&ctx, &id, "go").await.unwrap(), None);
 
-    assert_error!(s.send_signal(&ctx, "missing", "go", json!({})).await, WorkflowError::NotFound(_), "signal to a missing execution");
-    assert_error!(s.check_signal(&ctx, "missing", "go").await, WorkflowError::NotFound(_), "check on a missing execution");
+    assert_error!(
+        s.send_signal(&ctx, "missing", "go", json!({})).await,
+        WorkflowError::NotFound(_),
+        "signal to a missing execution"
+    );
+    assert_error!(
+        s.check_signal(&ctx, "missing", "go").await,
+        WorkflowError::NotFound(_),
+        "check on a missing execution"
+    );
 }
 
 // ============================================================================
@@ -738,11 +1247,20 @@ pub async fn stale_scan_returns_only_pending_and_running_once_longest_silent_fir
     let waiting = h.execution(&ctx, Some("n1")).await;
     let working = h.running_execution(&ctx, Some("n1")).await;
     let done = h.running_execution(&ctx, Some("n1")).await;
-    s.update_execution_status(&ctx, &done, completed()).await.unwrap();
+    s.update_execution_status(&ctx, &done, completed())
+        .await
+        .unwrap();
     let failed = h.running_execution(&ctx, Some("n1")).await;
-    s.update_execution_status(&ctx, &failed, ExecutionStatus::ExecutionStatusFailed).await.unwrap();
+    s.update_execution_status(&ctx, &failed, ExecutionStatus::ExecutionStatusFailed)
+        .await
+        .unwrap();
     let fresh = h.execution(&ctx, Some("n1")).await;
-    for (id, silent_for) in [(&waiting, 2000), (&working, 1000), (&done, 3000), (&failed, 3000)] {
+    for (id, silent_for) in [
+        (&waiting, 2000),
+        (&working, 1000),
+        (&done, 3000),
+        (&failed, 3000),
+    ] {
         h.control.backdate_heartbeat(&ctx, id, silent_for).await;
     }
 
@@ -756,9 +1274,16 @@ pub async fn stale_scan_returns_only_pending_and_running_once_longest_silent_fir
     ];
     let found = h.stale(&ctx, THRESHOLD, every_status).await;
     let ids: Vec<String> = found.iter().map(|(_, e)| e.execution_id.clone()).collect();
-    assert_eq!(ids, vec![waiting.clone(), working.clone()], "longest silent first, final statuses never");
+    assert_eq!(
+        ids,
+        vec![waiting.clone(), working.clone()],
+        "longest silent first, final statuses never"
+    );
     for (scope, _) in &found {
-        assert_eq!((scope.tenant_id(), scope.namespace()), (ctx.tenant_id(), ctx.namespace()));
+        assert_eq!(
+            (scope.tenant_id(), scope.namespace()),
+            (ctx.tenant_id(), ctx.namespace())
+        );
     }
     assert!(!ids.contains(&fresh));
 
@@ -769,10 +1294,19 @@ pub async fn stale_scan_returns_only_pending_and_running_once_longest_silent_fir
     assert_eq!(only_running[0].1.execution_id, working);
     // A longer threshold keeps only what has been silent for longer
     let beyond = h.stale(&ctx, 1500, vec![pending(), running()]).await;
-    assert_eq!(beyond.iter().map(|(_, e)| e.execution_id.clone()).collect::<Vec<_>>(), vec![waiting]);
+    assert_eq!(
+        beyond
+            .iter()
+            .map(|(_, e)| e.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![waiting]
+    );
     // Another scope's scan does not see this scope's executions
     let elsewhere = h.scope();
-    assert!(h.stale(&elsewhere, THRESHOLD, vec![pending(), running()]).await.is_empty());
+    assert!(h
+        .stale(&elsewhere, THRESHOLD, vec![pending(), running()])
+        .await
+        .is_empty());
 }
 
 /// Of two concurrent claims of a stale execution exactly one wins and the other gets
@@ -789,22 +1323,62 @@ pub async fn exactly_one_of_two_claims_wins(h: Harness) {
         s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume())
     );
     let outcomes = [("node-a", a), ("node-b", b)];
-    let winners: Vec<&str> = outcomes.iter().filter(|(_, r)| r.is_ok()).map(|(node, _)| *node).collect();
+    let winners: Vec<&str> = outcomes
+        .iter()
+        .filter(|(_, r)| r.is_ok())
+        .map(|(node, _)| *node)
+        .collect();
     assert_eq!(winners.len(), 1, "{outcomes:?}");
-    let loser = outcomes.iter().find_map(|(_, r)| r.as_ref().err()).expect("one claim lost");
-    assert!(matches!(loser, WorkflowError::ConcurrentUpdate(_)), "{loser:?}");
-    assert_eq!(s.get_execution(&ctx, &id).await.unwrap().node_id, winners[0]);
+    let loser = outcomes
+        .iter()
+        .find_map(|(_, r)| r.as_ref().err())
+        .expect("one claim lost");
+    assert!(
+        matches!(loser, WorkflowError::ConcurrentUpdate(_)),
+        "{loser:?}"
+    );
+    assert_eq!(
+        s.get_execution(&ctx, &id).await.unwrap().node_id,
+        winners[0]
+    );
 
     // The takeover refreshed the heartbeat: nobody can claim it again
-    assert_error!(s.claim_stale_execution(&ctx, &id, "node-c", THRESHOLD, first_resume()).await, WorkflowError::ConcurrentUpdate(_), "claiming a freshly claimed execution");
+    assert_error!(
+        s.claim_stale_execution(&ctx, &id, "node-c", THRESHOLD, first_resume())
+            .await,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming a freshly claimed execution"
+    );
     let fresh = h.execution(&ctx, Some("alive")).await;
-    assert_error!(s.claim_stale_execution(&ctx, &fresh, "node-c", THRESHOLD, first_resume()).await, WorkflowError::ConcurrentUpdate(_), "claiming a fresh execution");
+    assert_error!(
+        s.claim_stale_execution(&ctx, &fresh, "node-c", THRESHOLD, first_resume())
+            .await,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming a fresh execution"
+    );
     let finished = h.running_execution(&ctx, Some("dead-node")).await;
-    s.update_execution_status(&ctx, &finished, completed()).await.unwrap();
+    s.update_execution_status(&ctx, &finished, completed())
+        .await
+        .unwrap();
     h.control.backdate_heartbeat(&ctx, &finished, 1000).await;
-    assert_error!(s.claim_stale_execution(&ctx, &finished, "node-c", THRESHOLD, first_resume()).await, WorkflowError::ConcurrentUpdate(_), "claiming a finished execution");
-    assert_error!(s.claim_stale_execution(&ctx, "missing", "node-c", THRESHOLD, first_resume()).await, WorkflowError::NotFound(_), "claiming a missing execution");
-    assert_error!(s.claim_stale_execution(&foreign, &id, "node-c", THRESHOLD, first_resume()).await, WorkflowError::NotFound(_), "claiming a foreign execution");
+    assert_error!(
+        s.claim_stale_execution(&ctx, &finished, "node-c", THRESHOLD, first_resume())
+            .await,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming a finished execution"
+    );
+    assert_error!(
+        s.claim_stale_execution(&ctx, "missing", "node-c", THRESHOLD, first_resume())
+            .await,
+        WorkflowError::NotFound(_),
+        "claiming a missing execution"
+    );
+    assert_error!(
+        s.claim_stale_execution(&foreign, &id, "node-c", THRESHOLD, first_resume())
+            .await,
+        WorkflowError::NotFound(_),
+        "claiming a foreign execution"
+    );
 }
 
 /// An execution without a heartbeat is as stale as its last update says, in a claim.
@@ -820,8 +1394,15 @@ pub async fn an_execution_without_a_heartbeat_is_as_stale_as_its_last_update(h: 
     h.control.backdate_without_heartbeat(&ctx, &old, 1000).await;
     h.control.backdate_without_heartbeat(&ctx, &recent, 0).await;
 
-    assert_error!(s.claim_stale_execution(&ctx, &recent, "node-a", THRESHOLD, first_resume()).await, WorkflowError::ConcurrentUpdate(_), "claiming a recently updated execution without a heartbeat");
-    s.claim_stale_execution(&ctx, &old, "node-a", THRESHOLD, first_resume()).await.unwrap();
+    assert_error!(
+        s.claim_stale_execution(&ctx, &recent, "node-a", THRESHOLD, first_resume())
+            .await,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming a recently updated execution without a heartbeat"
+    );
+    s.claim_stale_execution(&ctx, &old, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
     assert_eq!(s.get_execution(&ctx, &old).await.unwrap().node_id, "node-a");
 }
 
@@ -835,15 +1416,25 @@ pub async fn release_ownership_frees_running_executions_of_the_node(h: Harness) 
     let other_node = h.running_execution(&ctx, Some("node-2")).await;
     let waiting = h.execution(&ctx, Some("node-1")).await;
     let foreign_mine = h.running_execution(&foreign, Some("node-1")).await;
-    assert!(h.stale(&ctx, THRESHOLD, vec![pending(), running()]).await.is_empty());
+    assert!(h
+        .stale(&ctx, THRESHOLD, vec![pending(), running()])
+        .await
+        .is_empty());
 
     assert_eq!(s.release_ownership(&ctx, "node-1").await.unwrap(), 1);
 
     let stale = h.stale(&ctx, THRESHOLD, vec![pending(), running()]).await;
-    assert_eq!(stale.len(), 1, "only the released execution is stale at once");
+    assert_eq!(
+        stale.len(),
+        1,
+        "only the released execution is stale at once"
+    );
     assert_eq!(stale[0].1.execution_id, mine);
     let released = s.get_execution(&ctx, &mine).await.unwrap();
-    assert_eq!((released.node_id.as_str(), released.execution_status()), ("", running()));
+    assert_eq!(
+        (released.node_id.as_str(), released.execution_status()),
+        ("", running())
+    );
     for (scope, id, node) in [
         (&ctx, &other_node, "node-2"),
         (&ctx, &waiting, "node-1"),
@@ -852,11 +1443,28 @@ pub async fn release_ownership_frees_running_executions_of_the_node(h: Harness) 
         assert_eq!(s.get_execution(scope, id).await.unwrap().node_id, node);
     }
 
-    assert_error!(s.update_heartbeat(&ctx, &mine, "node-1").await, WorkflowError::ConcurrentUpdate(_), "a heartbeat from the former owner");
-    s.claim_stale_execution(&ctx, &mine, "node-3", THRESHOLD, first_resume()).await.unwrap();
-    assert_eq!(s.get_execution(&ctx, &mine).await.unwrap().node_id, "node-3");
-    assert_eq!(s.release_ownership(&ctx, "node-1").await.unwrap(), 0, "releasing again finds nothing");
-    assert_eq!(s.release_ownership(&foreign, "node-1").await.unwrap(), 1, "each scope releases its own");
+    assert_error!(
+        s.update_heartbeat(&ctx, &mine, "node-1").await,
+        WorkflowError::ConcurrentUpdate(_),
+        "a heartbeat from the former owner"
+    );
+    s.claim_stale_execution(&ctx, &mine, "node-3", THRESHOLD, first_resume())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_execution(&ctx, &mine).await.unwrap().node_id,
+        "node-3"
+    );
+    assert_eq!(
+        s.release_ownership(&ctx, "node-1").await.unwrap(),
+        0,
+        "releasing again finds nothing"
+    );
+    assert_eq!(
+        s.release_ownership(&foreign, "node-1").await.unwrap(),
+        1,
+        "each scope releases its own"
+    );
 }
 
 // ============================================================================
@@ -870,16 +1478,38 @@ pub async fn a_closed_step_execution_is_not_written_again(h: Harness) {
     let s = &*h.storage;
     let ctx = h.scope();
     let id = h.execution(&ctx, None).await;
-    let done = s.create_step_execution(&ctx, &id, "s", json!({})).await.unwrap();
-    let interrupted = s.create_step_execution_with_attempt(&ctx, &id, "s", json!({}), 2).await.unwrap();
-
-    s.complete_step_execution(&ctx, &done, StepStatus::StepStatusCompleted, Some(json!({"first": "yes"})), None)
+    let done = s
+        .create_step_execution(&ctx, &id, "s", json!({}))
         .await
         .unwrap();
+    let interrupted = s
+        .create_step_execution_with_attempt(&ctx, &id, "s", json!({}), 2)
+        .await
+        .unwrap();
+
+    s.complete_step_execution(
+        &ctx,
+        &done,
+        StepStatus::StepStatusCompleted,
+        Some(json!({"first": "yes"})),
+        None,
+    )
+    .await
+    .unwrap();
     let again = s
-        .complete_step_execution(&ctx, &done, StepStatus::StepStatusFailed, None, Some("late".to_string()))
+        .complete_step_execution(
+            &ctx,
+            &done,
+            StepStatus::StepStatusFailed,
+            None,
+            Some("late".to_string()),
+        )
         .await;
-    assert_error!(again, WorkflowError::ConcurrentUpdate(_), "completing a completed step");
+    assert_error!(
+        again,
+        WorkflowError::ConcurrentUpdate(_),
+        "completing a completed step"
+    );
     let kept = s.get_step_execution(&ctx, &done).await.unwrap();
     assert_eq!(kept.step_status(), StepStatus::StepStatusCompleted);
     assert_eq!(kept.output_value(), Some(json!({"first": "yes"})));
@@ -887,21 +1517,43 @@ pub async fn a_closed_step_execution_is_not_written_again(h: Harness) {
 
     // A resume closed the crashed attempt; the zombie reports it completed
     let close = s
-        .complete_step_execution(&ctx, &interrupted, StepStatus::StepStatusCancelled, None, Some("interrupted".to_string()))
+        .complete_step_execution(
+            &ctx,
+            &interrupted,
+            StepStatus::StepStatusCancelled,
+            None,
+            Some("interrupted".to_string()),
+        )
         .await;
     close.unwrap();
     let zombie = s
-        .complete_step_execution(&ctx, &interrupted, StepStatus::StepStatusCompleted, Some(json!({"zombie": "yes"})), None)
+        .complete_step_execution(
+            &ctx,
+            &interrupted,
+            StepStatus::StepStatusCompleted,
+            Some(json!({"zombie": "yes"})),
+            None,
+        )
         .await;
-    assert_error!(zombie, WorkflowError::ConcurrentUpdate(_), "a zombie's late completion");
+    assert_error!(
+        zombie,
+        WorkflowError::ConcurrentUpdate(_),
+        "a zombie's late completion"
+    );
     let cancelled = s.get_step_execution(&ctx, &interrupted).await.unwrap();
     assert_eq!(cancelled.step_status(), StepStatus::StepStatusCancelled);
     assert_eq!(cancelled.error, "interrupted");
     assert!(cancelled.output_value().is_none());
 
     // A missing step is still NotFound, not a lost race
-    let missing = s.complete_step_execution(&ctx, "missing", StepStatus::StepStatusCompleted, None, None).await;
-    assert_error!(missing, WorkflowError::NotFound(_), "completing a missing step");
+    let missing = s
+        .complete_step_execution(&ctx, "missing", StepStatus::StepStatusCompleted, None, None)
+        .await;
+    assert_error!(
+        missing,
+        WorkflowError::NotFound(_),
+        "completing a missing step"
+    );
 }
 
 /// An execution in a final status (COMPLETED, FAILED, CANCELLED, TIMED_OUT) is not written
@@ -918,23 +1570,51 @@ pub async fn a_final_execution_is_not_written_again(h: Harness) {
     ];
     for final_status in finals {
         let id = h.running_execution(&ctx, None).await;
-        s.update_execution_output(&ctx, &id, json!({"result": "first"})).await.unwrap();
-        s.update_execution_status(&ctx, &id, final_status.clone()).await.unwrap();
+        s.update_execution_output(&ctx, &id, json!({"result": "first"}))
+            .await
+            .unwrap();
+        s.update_execution_status(&ctx, &id, final_status.clone())
+            .await
+            .unwrap();
         let at = format!("{final_status:?}");
 
         let status = s.update_execution_status(&ctx, &id, completed()).await;
-        assert_error!(status, WorkflowError::ConcurrentUpdate(_), format!("status of a {at} execution"));
+        assert_error!(
+            status,
+            WorkflowError::ConcurrentUpdate(_),
+            format!("status of a {at} execution")
+        );
         let revived = s.update_execution_status(&ctx, &id, running()).await;
-        assert_error!(revived, WorkflowError::ConcurrentUpdate(_), format!("reviving a {at} execution"));
-        let output = s.update_execution_output(&ctx, &id, json!({"result": "second"})).await;
-        assert_error!(output, WorkflowError::ConcurrentUpdate(_), format!("output of a {at} execution"));
+        assert_error!(
+            revived,
+            WorkflowError::ConcurrentUpdate(_),
+            format!("reviving a {at} execution")
+        );
+        let output = s
+            .update_execution_output(&ctx, &id, json!({"result": "second"}))
+            .await;
+        assert_error!(
+            output,
+            WorkflowError::ConcurrentUpdate(_),
+            format!("output of a {at} execution")
+        );
         // Created (1), RUNNING (2), output (3), final status (4): the version is current
-        let versioned = s.update_execution_status_with_version(&ctx, &id, completed(), Some(4)).await;
-        assert_error!(versioned, WorkflowError::ConcurrentUpdate(_), format!("versioned status of a {at} execution"));
+        let versioned = s
+            .update_execution_status_with_version(&ctx, &id, completed(), Some(4))
+            .await;
+        assert_error!(
+            versioned,
+            WorkflowError::ConcurrentUpdate(_),
+            format!("versioned status of a {at} execution")
+        );
 
         let kept = s.get_execution(&ctx, &id).await.unwrap();
         assert_eq!(kept.execution_status(), final_status, "{at}");
-        assert_eq!(kept.output_value(), Some(json!({"result": "first"})), "{at}");
+        assert_eq!(
+            kept.output_value(),
+            Some(json!({"result": "first"})),
+            "{at}"
+        );
     }
 }
 
@@ -944,10 +1624,20 @@ pub async fn a_final_execution_is_not_written_again(h: Harness) {
 pub async fn definitions_with_repeated_step_ids_are_refused(h: Harness) {
     let s = &*h.storage;
     let ctx = h.scope();
-    let task = |id: &str| make_step(id, id, StepType::StepTypeTask, json!({}), None, None, None).unwrap();
+    let task =
+        |id: &str| make_step(id, id, StepType::StepTypeTask, json!({}), None, None, None).unwrap();
     let branches = |ids: &[&str]| {
         let branches: Vec<_> = ids.iter().map(|id| json!({"id": id})).collect();
-        make_step("p", "p", StepType::StepTypeParallel, json!({"branches": branches}), None, None, None).unwrap()
+        make_step(
+            "p",
+            "p",
+            StepType::StepTypeParallel,
+            json!({"branches": branches}),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
     };
     let map = || {
         let config = json!({"items": [1, 2], "iterator": {"action": "succeed"}});
@@ -956,18 +1646,39 @@ pub async fn definitions_with_repeated_step_ids_are_refused(h: Harness) {
     let invalid = [
         ("duplicate step ids", vec![task("a"), task("a")]),
         ("duplicate branch ids", vec![branches(&["x", "x"])]),
-        ("a branch named like a step", vec![task("x"), branches(&["x"])]),
-        ("a step named like a map item", vec![map(), task("m-item-1")]),
-        ("a branch named like a map item", vec![map(), branches(&["m-item-0"])]),
+        (
+            "a branch named like a step",
+            vec![task("x"), branches(&["x"])],
+        ),
+        (
+            "a step named like a map item",
+            vec![map(), task("m-item-1")],
+        ),
+        (
+            "a branch named like a map item",
+            vec![map(), branches(&["m-item-0"])],
+        ),
     ];
     for (what, steps) in invalid {
         let definition = make_workflow_definition("wf", "Workflow", "1.0", steps);
         let saved = s.save_definition(&ctx, &definition).await;
-        assert_error!(saved, WorkflowError::InvalidDefinition(_), format!("save_definition with {what}"));
+        assert_error!(
+            saved,
+            WorkflowError::InvalidDefinition(_),
+            format!("save_definition with {what}")
+        );
     }
-    assert!(all_definitions(s, &ctx, None).await.unwrap().is_empty(), "a refused definition was stored");
+    assert!(
+        all_definitions(s, &ctx, None).await.unwrap().is_empty(),
+        "a refused definition was stored"
+    );
 
-    let fine = make_workflow_definition("wf", "Workflow", "1.0", vec![map(), task("m-item-2"), branches(&["x", "y"])]);
+    let fine = make_workflow_definition(
+        "wf",
+        "Workflow",
+        "1.0",
+        vec![map(), task("m-item-2"), branches(&["x", "y"])],
+    );
     s.save_definition(&ctx, &fine).await.unwrap();
 }
 
@@ -978,14 +1689,32 @@ pub async fn an_unreadable_history_row_fails_the_read_naming_it(h: Harness) {
     let s = &*h.storage;
     let ctx = h.scope();
     let id = h.execution(&ctx, None).await;
-    let good = s.create_step_execution(&ctx, &id, "good", json!({})).await.unwrap();
-    let bad = s.create_step_execution(&ctx, &id, "bad", json!({})).await.unwrap();
-    s.complete_step_execution(&ctx, &good, StepStatus::StepStatusCompleted, Some(json!({"ok": "yes"})), None)
+    let good = s
+        .create_step_execution(&ctx, &id, "good", json!({}))
         .await
         .unwrap();
-    s.complete_step_execution(&ctx, &bad, StepStatus::StepStatusCompleted, Some(json!({"ok": "yes"})), None)
+    let bad = s
+        .create_step_execution(&ctx, &id, "bad", json!({}))
         .await
         .unwrap();
+    s.complete_step_execution(
+        &ctx,
+        &good,
+        StepStatus::StepStatusCompleted,
+        Some(json!({"ok": "yes"})),
+        None,
+    )
+    .await
+    .unwrap();
+    s.complete_step_execution(
+        &ctx,
+        &bad,
+        StepStatus::StepStatusCompleted,
+        Some(json!({"ok": "yes"})),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(full_history(s, &ctx, &id).await.unwrap().len(), 2);
 
     h.control.corrupt_step_output(&ctx, &id, &bad).await;
@@ -994,11 +1723,20 @@ pub async fn an_unreadable_history_row_fails_the_read_naming_it(h: Harness) {
     match history.err() {
         Some(WorkflowError::Storage(message)) => {
             assert!(message.contains(&bad), "the error names the row: {message}");
-            assert!(!message.contains("oops"), "the error must not echo the payload: {message}");
+            assert!(
+                !message.contains("oops"),
+                "the error must not echo the payload: {message}"
+            );
         }
         other => panic!("expected a Storage error naming the row, got {other:?}"),
     }
-    assert_eq!(s.get_step_execution(&ctx, &good).await.unwrap().output_value(), Some(json!({"ok": "yes"})));
+    assert_eq!(
+        s.get_step_execution(&ctx, &good)
+            .await
+            .unwrap()
+            .output_value(),
+        Some(json!({"ok": "yes"}))
+    );
 }
 
 /// More executions than one label lookup batch holds (the SQL backend reads labels 500 at a
@@ -1011,13 +1749,22 @@ pub async fn labels_are_returned_across_the_lookup_batch_boundary(h: Harness) {
     for index in 0..501 {
         let labels: HashMap<String, String> =
             [("n".to_string(), index.to_string())].into_iter().collect();
-        let id = s.create_execution(&ctx, "wf", "1.0", json!({}), labels.clone()).await.unwrap();
+        let id = s
+            .create_execution(&ctx, "wf", "1.0", json!({}), labels.clone())
+            .await
+            .unwrap();
         expected.insert(id, labels);
     }
 
     // One page of 600 holds all 501: the labels of one page are read in two batches (500 + 1)
     let page = s
-        .list_executions_by_status(&ctx, vec![pending()], None, None, CursorPageRequest::first(600))
+        .list_executions_by_status(
+            &ctx,
+            vec![pending()],
+            None,
+            None,
+            CursorPageRequest::first(600),
+        )
         .await
         .unwrap();
     assert_eq!(page.next, None, "a page that holds everything has no next");
@@ -1025,7 +1772,12 @@ pub async fn labels_are_returned_across_the_lookup_batch_boundary(h: Harness) {
 
     assert_eq!(listed.len(), 501);
     for execution in listed {
-        assert_eq!(Some(&execution.labels), expected.get(&execution.execution_id), "{}", execution.execution_id);
+        assert_eq!(
+            Some(&execution.labels),
+            expected.get(&execution.execution_id),
+            "{}",
+            execution.execution_id
+        );
     }
 }
 
@@ -1037,20 +1789,41 @@ pub async fn labels_are_returned_across_the_lookup_batch_boundary(h: Harness) {
 /// last is full and has a next token, the last holds the rest and has none, so a result of
 /// exactly `k * limit` rows has no next token on its last page and an empty list is one empty
 /// page.
-fn assert_shape<T>(pages: &[plexspaces_common::paging::Page<T>], count: usize, limit: usize, what: &str) {
+fn assert_shape<T>(
+    pages: &[plexspaces_common::paging::Page<T>],
+    count: usize,
+    limit: usize,
+    what: &str,
+) {
     let expected_pages = count.div_ceil(limit).max(1);
-    assert_eq!(pages.len(), expected_pages, "{what}: pages for {count} rows of {limit}");
+    assert_eq!(
+        pages.len(),
+        expected_pages,
+        "{what}: pages for {count} rows of {limit}"
+    );
     for (index, page) in pages.iter().enumerate() {
         let last = index + 1 == pages.len();
         let expected_len = if last { count - index * limit } else { limit };
-        assert_eq!(page.items.len(), expected_len, "{what}: page {index} of {count} rows");
-        assert_eq!(page.next.is_none(), last, "{what}: next token of page {index} of {count} rows");
+        assert_eq!(
+            page.items.len(),
+            expected_len,
+            "{what}: page {index} of {count} rows"
+        );
+        assert_eq!(
+            page.next.is_none(),
+            last,
+            "{what}: next token of page {index} of {count} rows"
+        );
     }
 }
 
 /// Asserts that `result` failed with `InvalidDefinition` (the kind of every bad limit and token)
 /// and that the message contains `expected`.
-fn assert_invalid<T: std::fmt::Debug>(result: Result<T, WorkflowError>, expected: &str, what: &str) {
+fn assert_invalid<T: std::fmt::Debug>(
+    result: Result<T, WorkflowError>,
+    expected: &str,
+    what: &str,
+) {
     match result {
         Err(WorkflowError::InvalidDefinition(message)) => {
             assert!(message.contains(expected), "{what}: {message}")
@@ -1071,7 +1844,10 @@ pub async fn every_list_pages_exactly_at_the_boundaries(h: Harness) {
         for _ in 0..count {
             executions.push(h.execution(&ctx, None).await);
         }
-        let read = pages(LIMIT, |page| s.list_executions_by_status(&ctx, vec![pending()], None, None, page)).await;
+        let read = pages(LIMIT, |page| {
+            s.list_executions_by_status(&ctx, vec![pending()], None, None, page)
+        })
+        .await;
         assert_shape(&read, count, LIMIT, "executions");
         let listed: Vec<WorkflowExecution> = read.into_iter().flat_map(|page| page.items).collect();
         assert_eq!(ids_of(&listed), executions, "executions of {count}");
@@ -1087,18 +1863,32 @@ pub async fn every_list_pages_exactly_at_the_boundaries(h: Harness) {
 
         let read = pages(LIMIT, |page| s.list_definitions(&ctx, Some("Wide"), page)).await;
         assert_shape(&read, count, LIMIT, "definitions");
-        let listed: Vec<String> = read.into_iter().flat_map(|page| page.items).map(|d| d.version).collect();
+        let listed: Vec<String> = read
+            .into_iter()
+            .flat_map(|page| page.items)
+            .map(|d| d.version)
+            .collect();
         assert_eq!(listed, versions, "definitions of {count}");
 
         let owner = executions[0].clone();
         let mut steps = Vec::new();
         for index in 0..count {
-            steps.push(s.create_step_execution(&ctx, &owner, &format!("s{index}"), json!({})).await.unwrap());
+            steps.push(
+                s.create_step_execution(&ctx, &owner, &format!("s{index}"), json!({}))
+                    .await
+                    .unwrap(),
+            );
         }
-        let read = pages(LIMIT, |page| s.get_step_execution_history(&ctx, &owner, page)).await;
+        let read = pages(LIMIT, |page| {
+            s.get_step_execution_history(&ctx, &owner, page)
+        })
+        .await;
         assert_shape(&read, count, LIMIT, "steps");
-        let listed: Vec<String> =
-            read.into_iter().flat_map(|page| page.items).map(|step| step.step_execution_id).collect();
+        let listed: Vec<String> = read
+            .into_iter()
+            .flat_map(|page| page.items)
+            .map(|step| step.step_execution_id)
+            .collect();
         assert_eq!(listed, steps, "steps of {count}");
     }
 }
@@ -1113,20 +1903,50 @@ pub async fn empty_lists_are_one_empty_page_without_a_next_token(h: Harness) {
 
     let page = s.list_definitions(&ctx, None, first()).await.unwrap();
     assert_eq!((page.items.len(), page.next), (0, None), "definitions");
-    let page = s.list_definition_versions(&ctx, "wf", first()).await.unwrap();
+    let page = s
+        .list_definition_versions(&ctx, "wf", first())
+        .await
+        .unwrap();
     assert_eq!((page.items.len(), page.next), (0, None), "versions");
-    let page = s.list_executions_by_status(&ctx, vec![pending(), running()], None, None, first()).await.unwrap();
+    let page = s
+        .list_executions_by_status(&ctx, vec![pending(), running()], None, None, first())
+        .await
+        .unwrap();
     assert_eq!((page.items.len(), page.next), (0, None), "executions");
-    let page = s.list_executions_by_status(&ctx, vec![], None, None, first()).await.unwrap();
-    assert_eq!((page.items.len(), page.next), (0, None), "executions of no status");
-    let page = s.list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], first()).await.unwrap();
+    let page = s
+        .list_executions_by_status(&ctx, vec![], None, None, first())
+        .await
+        .unwrap();
+    assert_eq!(
+        (page.items.len(), page.next),
+        (0, None),
+        "executions of no status"
+    );
+    let page = s
+        .list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], first())
+        .await
+        .unwrap();
     assert_eq!((page.items.len(), page.next), (0, None), "stale");
-    let page = s.list_stale_executions(&recovery(), scope, THRESHOLD, vec![], first()).await.unwrap();
-    assert_eq!((page.items.len(), page.next), (0, None), "stale of no status");
+    let page = s
+        .list_stale_executions(&recovery(), scope, THRESHOLD, vec![], first())
+        .await
+        .unwrap();
+    assert_eq!(
+        (page.items.len(), page.next),
+        (0, None),
+        "stale of no status"
+    );
 
     let id = h.execution(&ctx, None).await;
-    let page = s.get_step_execution_history(&ctx, &id, first()).await.unwrap();
-    assert_eq!((page.items.len(), page.next), (0, None), "history without steps");
+    let page = s
+        .get_step_execution_history(&ctx, &id, first())
+        .await
+        .unwrap();
+    assert_eq!(
+        (page.items.len(), page.next),
+        (0, None),
+        "history without steps"
+    );
 }
 
 /// A limit of 0 or above the maximum is `InvalidDefinition` from every list (the storage
@@ -1141,30 +1961,89 @@ pub async fn limits_outside_the_allowed_range_and_bad_tokens_are_rejected(h: Har
 
     for limit in [0, MAX_PAGE_SIZE + 1, usize::MAX] {
         let at = format!("limit {limit}");
-        assert_invalid(s.list_definitions(&ctx, None, token_less(limit)).await, "limit", &at);
-        assert_invalid(s.list_definition_versions(&ctx, "wf", token_less(limit)).await, "limit", &at);
-        assert_invalid(s.get_step_execution_history(&ctx, &id, token_less(limit)).await, "limit", &at);
-        assert_invalid(s.list_executions_by_status(&ctx, vec![pending()], None, None, token_less(limit)).await, "limit", &at);
-        assert_invalid(s.list_executions_by_status(&ctx, vec![], None, None, token_less(limit)).await, "limit", &at);
-        let stale = s.list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], token_less(limit)).await;
+        assert_invalid(
+            s.list_definitions(&ctx, None, token_less(limit)).await,
+            "limit",
+            &at,
+        );
+        assert_invalid(
+            s.list_definition_versions(&ctx, "wf", token_less(limit))
+                .await,
+            "limit",
+            &at,
+        );
+        assert_invalid(
+            s.get_step_execution_history(&ctx, &id, token_less(limit))
+                .await,
+            "limit",
+            &at,
+        );
+        assert_invalid(
+            s.list_executions_by_status(&ctx, vec![pending()], None, None, token_less(limit))
+                .await,
+            "limit",
+            &at,
+        );
+        assert_invalid(
+            s.list_executions_by_status(&ctx, vec![], None, None, token_less(limit))
+                .await,
+            "limit",
+            &at,
+        );
+        let stale = s
+            .list_stale_executions(
+                &recovery(),
+                scope,
+                THRESHOLD,
+                vec![running()],
+                token_less(limit),
+            )
+            .await;
         assert_invalid(stale, "limit", &at);
     }
     // The maximum is served
-    let page = s.list_executions_by_status(&ctx, vec![pending()], None, None, token_less(MAX_PAGE_SIZE)).await.unwrap();
+    let page = s
+        .list_executions_by_status(&ctx, vec![pending()], None, None, token_less(MAX_PAGE_SIZE))
+        .await
+        .unwrap();
     assert_eq!(page.items.len(), 1);
 
-    for (token, expected) in [("garbage", "unknown version"), ("v1.zz", "malformed"), ("v1.00", "malformed")] {
+    for (token, expected) in [
+        ("garbage", "unknown version"),
+        ("v1.zz", "malformed"),
+        ("v1.00", "malformed"),
+    ] {
         let bad = || CursorPageRequest::continuing(5, token);
         let at = format!("token {token:?}");
         assert_invalid(s.list_definitions(&ctx, None, bad()).await, expected, &at);
-        assert_invalid(s.list_definition_versions(&ctx, "wf", bad()).await, expected, &at);
-        assert_invalid(s.get_step_execution_history(&ctx, &id, bad()).await, expected, &at);
-        assert_invalid(s.list_executions_by_status(&ctx, vec![pending()], None, None, bad()).await, expected, &at);
-        let stale = s.list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], bad()).await;
+        assert_invalid(
+            s.list_definition_versions(&ctx, "wf", bad()).await,
+            expected,
+            &at,
+        );
+        assert_invalid(
+            s.get_step_execution_history(&ctx, &id, bad()).await,
+            expected,
+            &at,
+        );
+        assert_invalid(
+            s.list_executions_by_status(&ctx, vec![pending()], None, None, bad())
+                .await,
+            expected,
+            &at,
+        );
+        let stale = s
+            .list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], bad())
+            .await;
         assert_invalid(stale, expected, &at);
     }
     let too_long = format!("v1.{}", "0".repeat(10_000));
-    assert_invalid(s.list_definitions(&ctx, None, CursorPageRequest::continuing(5, &too_long)).await, "too long", "a token past the bound");
+    assert_invalid(
+        s.list_definitions(&ctx, None, CursorPageRequest::continuing(5, &too_long))
+            .await,
+        "too long",
+        "a token past the bound",
+    );
 }
 
 /// A page token names the tenant and namespace it was issued for: another tenant, or another
@@ -1176,7 +2055,9 @@ pub async fn a_token_of_another_tenant_or_namespace_is_rejected(h: Harness) {
     let id = h.execution(&a, Some("n")).await;
     for index in 0..3 {
         h.define(&a, "wf", &format!("v{index}"), "Flow").await;
-        s.create_step_execution(&a, &id, &format!("s{index}"), json!({})).await.unwrap();
+        s.create_step_execution(&a, &id, &format!("s{index}"), json!({}))
+            .await
+            .unwrap();
         h.execution(&a, Some("n")).await;
     }
     h.control.backdate_heartbeat(&a, &id, 1000).await;
@@ -1185,32 +2066,112 @@ pub async fn a_token_of_another_tenant_or_namespace_is_rejected(h: Harness) {
 
     let in_a = Some((a.tenant_id(), a.namespace()));
     let token = |next: Option<String>| next.expect("a second page exists");
-    let definitions = token(s.list_definitions(&a, None, CursorPageRequest::first(1)).await.unwrap().next);
-    let versions = token(s.list_definition_versions(&a, "wf", CursorPageRequest::first(1)).await.unwrap().next);
-    let steps = token(s.get_step_execution_history(&a, &id, CursorPageRequest::first(1)).await.unwrap().next);
-    let executions = token(s.list_executions_by_status(&a, vec![pending()], None, None, CursorPageRequest::first(1)).await.unwrap().next);
-    let stale = token(s.list_stale_executions(&recovery(), in_a, THRESHOLD, vec![pending()], CursorPageRequest::first(1)).await.unwrap().next);
+    let definitions = token(
+        s.list_definitions(&a, None, CursorPageRequest::first(1))
+            .await
+            .unwrap()
+            .next,
+    );
+    let versions = token(
+        s.list_definition_versions(&a, "wf", CursorPageRequest::first(1))
+            .await
+            .unwrap()
+            .next,
+    );
+    let steps = token(
+        s.get_step_execution_history(&a, &id, CursorPageRequest::first(1))
+            .await
+            .unwrap()
+            .next,
+    );
+    let executions = token(
+        s.list_executions_by_status(&a, vec![pending()], None, None, CursorPageRequest::first(1))
+            .await
+            .unwrap()
+            .next,
+    );
+    let stale = token(
+        s.list_stale_executions(
+            &recovery(),
+            in_a,
+            THRESHOLD,
+            vec![pending()],
+            CursorPageRequest::first(1),
+        )
+        .await
+        .unwrap()
+        .next,
+    );
 
-    for (intruder, expected) in [(&b, "another tenant"), (&a_other_namespace, "another namespace")] {
+    for (intruder, expected) in [
+        (&b, "another tenant"),
+        (&a_other_namespace, "another namespace"),
+    ] {
         let at = |list: &str| format!("{list} token used by {expected}");
         let with = |token: &String| CursorPageRequest::continuing(1, token);
-        assert_invalid(s.list_definitions(intruder, None, with(&definitions)).await, expected, &at("definitions"));
-        assert_invalid(s.list_definition_versions(intruder, "wf", with(&versions)).await, expected, &at("versions"));
-        assert_invalid(s.get_step_execution_history(intruder, &id, with(&steps)).await, expected, &at("steps"));
-        assert_invalid(s.list_executions_by_status(intruder, vec![pending()], None, None, with(&executions)).await, expected, &at("executions"));
+        assert_invalid(
+            s.list_definitions(intruder, None, with(&definitions)).await,
+            expected,
+            &at("definitions"),
+        );
+        assert_invalid(
+            s.list_definition_versions(intruder, "wf", with(&versions))
+                .await,
+            expected,
+            &at("versions"),
+        );
+        assert_invalid(
+            s.get_step_execution_history(intruder, &id, with(&steps))
+                .await,
+            expected,
+            &at("steps"),
+        );
+        assert_invalid(
+            s.list_executions_by_status(intruder, vec![pending()], None, None, with(&executions))
+                .await,
+            expected,
+            &at("executions"),
+        );
         let other_scope = Some((intruder.tenant_id(), intruder.namespace()));
-        let scan = s.list_stale_executions(&recovery(), other_scope, THRESHOLD, vec![pending()], with(&stale)).await;
+        let scan = s
+            .list_stale_executions(
+                &recovery(),
+                other_scope,
+                THRESHOLD,
+                vec![pending()],
+                with(&stale),
+            )
+            .await;
         assert_invalid(scan, expected, &at("stale scan of another scope"));
     }
     // The owner can use its own tokens, and a cross-tenant scan accepts a token of any tenant
-    assert!(s.list_executions_by_status(&a, vec![pending()], None, None, CursorPageRequest::continuing(1, &executions)).await.is_ok());
-    let unscoped = s.list_stale_executions(&recovery(), None, THRESHOLD, vec![pending()], CursorPageRequest::continuing(1, &stale)).await;
+    assert!(s
+        .list_executions_by_status(
+            &a,
+            vec![pending()],
+            None,
+            None,
+            CursorPageRequest::continuing(1, &executions)
+        )
+        .await
+        .is_ok());
+    let unscoped = s
+        .list_stale_executions(
+            &recovery(),
+            None,
+            THRESHOLD,
+            vec![pending()],
+            CursorPageRequest::continuing(1, &stale),
+        )
+        .await;
     assert!(unscoped.is_ok(), "{unscoped:?}");
 }
 
 /// The fields of a token key, unescaped (the inverse of [`token_of`]).
 fn token_fields(token: &str) -> Vec<String> {
-    let key = plexspaces_common::paging::decode_token(token, usize::MAX).unwrap().unwrap();
+    let key = plexspaces_common::paging::decode_token(token, usize::MAX)
+        .unwrap()
+        .unwrap();
     String::from_utf8(key)
         .unwrap()
         .split('\0')
@@ -1220,8 +2181,10 @@ fn token_fields(token: &str) -> Vec<String> {
 
 /// A token whose key holds `fields`, written as the storages write them (`%` and NUL escaped).
 fn token_of(fields: &[String]) -> String {
-    let escaped: Vec<String> =
-        fields.iter().map(|field| field.replace('%', "%25").replace('\0', "%00")).collect();
+    let escaped: Vec<String> = fields
+        .iter()
+        .map(|field| field.replace('%', "%25").replace('\0', "%00"))
+        .collect();
     plexspaces_common::paging::encode_token(escaped.join("\0").as_bytes())
 }
 
@@ -1249,21 +2212,50 @@ pub async fn a_forged_token_of_the_same_scope_only_moves_the_sweep(h: Harness) {
         h.define(&ctx, &format!("d{index}"), "1", "Flow").await;
         h.define(&other, &format!("d{index}"), "1", "Flow").await;
         h.define(&ctx, "wf", &format!("v{index}"), "Flow").await;
-        s.create_step_execution(&ctx, &mine[0], &format!("s{index}"), json!({})).await.unwrap();
+        s.create_step_execution(&ctx, &mine[0], &format!("s{index}"), json!({}))
+            .await
+            .unwrap();
     }
     for (index, id) in mine.iter().enumerate() {
-        h.control.backdate_heartbeat(&ctx, id, 1000 + index as i64).await;
+        h.control
+            .backdate_heartbeat(&ctx, id, 1000 + index as i64)
+            .await;
     }
     let scope = Some((tenant.as_str(), namespace.as_str()));
     let proof = recovery();
     let first = CursorPageRequest::first(2);
     let next = |token: Option<String>| token.expect("a second page exists");
     let tokens = ForgedTokens {
-        executions: next(s.list_executions_by_status(&ctx, vec![running()], None, None, first.clone()).await.unwrap().next),
-        definitions: next(s.list_definitions(&ctx, None, first.clone()).await.unwrap().next),
-        versions: next(s.list_definition_versions(&ctx, "wf", first.clone()).await.unwrap().next),
-        steps: next(s.get_step_execution_history(&ctx, &mine[0], first.clone()).await.unwrap().next),
-        stale: next(s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], first).await.unwrap().next),
+        executions: next(
+            s.list_executions_by_status(&ctx, vec![running()], None, None, first.clone())
+                .await
+                .unwrap()
+                .next,
+        ),
+        definitions: next(
+            s.list_definitions(&ctx, None, first.clone())
+                .await
+                .unwrap()
+                .next,
+        ),
+        versions: next(
+            s.list_definition_versions(&ctx, "wf", first.clone())
+                .await
+                .unwrap()
+                .next,
+        ),
+        steps: next(
+            s.get_step_execution_history(&ctx, &mine[0], first.clone())
+                .await
+                .unwrap()
+                .next,
+        ),
+        stale: next(
+            s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], first)
+                .await
+                .unwrap()
+                .next,
+        ),
     };
     let before = h.control.position_before_every_row();
     assert_forged_positions_keep_the_rows(s, &ctx, &mine, (&tokens, before.as_str())).await;
@@ -1281,32 +2273,45 @@ async fn assert_forged_positions_keep_the_rows(
     mine: &[String],
     (tokens, before): (&ForgedTokens, &str),
 ) {
-    let ForgedTokens { executions, definitions, versions, steps, stale } = tokens;
+    let ForgedTokens {
+        executions,
+        definitions,
+        versions,
+        steps,
+        stale,
+    } = tokens;
     for tail in HOSTILE_TAILS {
         let at = format!("tail {tail:?}");
         let mut fields = token_fields(executions);
         (fields[2], fields[3]) = (before.to_string(), format!("forged{tail}"));
-        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
-            s.list_executions_by_status(ctx, vec![running()], None, None, page)
-        })
+        let swept = collect_after(
+            CursorPageRequest::continuing(2, &token_of(&fields)),
+            |page| s.list_executions_by_status(ctx, vec![running()], None, None, page),
+        )
         .await
         .unwrap();
         assert_eq!(ids_of(&swept), mine, "executions, {at}");
 
         let mut fields = token_fields(definitions);
         (fields[2], fields[3]) = (format!("0{tail}"), "0".to_string());
-        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
-            s.list_definitions(ctx, None, page)
-        })
+        let swept = collect_after(
+            CursorPageRequest::continuing(2, &token_of(&fields)),
+            |page| s.list_definitions(ctx, None, page),
+        )
         .await
         .unwrap();
-        assert_eq!(swept.len(), 5 + 6, "definitions (d0..d4 and the six versions of wf), {at}");
+        assert_eq!(
+            swept.len(),
+            5 + 6,
+            "definitions (d0..d4 and the six versions of wf), {at}"
+        );
 
         let mut fields = token_fields(versions);
         fields[3] = format!("0{tail}");
-        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
-            s.list_definition_versions(ctx, "wf", page)
-        })
+        let swept = collect_after(
+            CursorPageRequest::continuing(2, &token_of(&fields)),
+            |page| s.list_definition_versions(ctx, "wf", page),
+        )
         .await
         .unwrap();
         assert_eq!(swept.len(), 6, "versions (1.0 and v0..v4), {at}");
@@ -1315,11 +2320,14 @@ async fn assert_forged_positions_keep_the_rows(
         // precedes the last colon and put a position before every ULID after it
         let mut fields = token_fields(steps);
         let step_id = fields[2].clone();
-        let prefix = step_id.rsplit_once(':').map_or(String::new(), |(execution, _)| format!("{execution}:"));
+        let prefix = step_id
+            .rsplit_once(':')
+            .map_or(String::new(), |(execution, _)| format!("{execution}:"));
         fields[2] = format!("{prefix}0{tail}");
-        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
-            s.get_step_execution_history(ctx, &mine[0], page)
-        })
+        let swept = collect_after(
+            CursorPageRequest::continuing(2, &token_of(&fields)),
+            |page| s.get_step_execution_history(ctx, &mine[0], page),
+        )
         .await
         .unwrap();
         assert_eq!(swept.len(), 5, "steps, {at}");
@@ -1348,13 +2356,16 @@ async fn assert_forged_stale_position_keeps_the_rows(
             cursor[1] = "0".to_string();
         }
     }
-    let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
-        s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page)
-    })
+    let swept = collect_after(
+        CursorPageRequest::continuing(2, &token_of(&fields)),
+        |page| s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page),
+    )
     .await
     .unwrap();
     assert_eq!(swept.len(), 5, "stale");
-    assert!(swept.iter().all(|(scope, e)| scope.tenant_id() == tenant && mine.contains(&e.execution_id)));
+    assert!(swept
+        .iter()
+        .all(|(scope, e)| scope.tenant_id() == tenant && mine.contains(&e.execution_id)));
 }
 
 /// The first-page-following tokens of every list, as the storage issued them.
@@ -1375,7 +2386,13 @@ async fn assert_foreign_scopes_are_rejected(
     execution: &str,
     tokens: &ForgedTokens,
 ) {
-    let ForgedTokens { executions, definitions, versions, steps, stale } = tokens;
+    let ForgedTokens {
+        executions,
+        definitions,
+        versions,
+        steps,
+        stale,
+    } = tokens;
     let (tenant, namespace) = (ctx.tenant_id().to_string(), ctx.namespace().to_string());
     let scope = Some((tenant.as_str(), namespace.as_str()));
     let proof = recovery();
@@ -1393,10 +2410,29 @@ async fn assert_foreign_scopes_are_rejected(
             (fields[0], fields[1]) = (field_tenant.to_string(), field_namespace.to_string());
             CursorPageRequest::continuing(2, &token_of(&fields))
         };
-        assert_invalid(s.list_executions_by_status(ctx, vec![running()], None, None, scoped(executions)).await, expected, &at("executions"));
-        assert_invalid(s.list_definitions(ctx, None, scoped(definitions)).await, expected, &at("definitions"));
-        assert_invalid(s.list_definition_versions(ctx, "wf", scoped(versions)).await, expected, &at("versions"));
-        assert_invalid(s.get_step_execution_history(ctx, execution, scoped(steps)).await, expected, &at("steps"));
+        assert_invalid(
+            s.list_executions_by_status(ctx, vec![running()], None, None, scoped(executions))
+                .await,
+            expected,
+            &at("executions"),
+        );
+        assert_invalid(
+            s.list_definitions(ctx, None, scoped(definitions)).await,
+            expected,
+            &at("definitions"),
+        );
+        assert_invalid(
+            s.list_definition_versions(ctx, "wf", scoped(versions))
+                .await,
+            expected,
+            &at("versions"),
+        );
+        assert_invalid(
+            s.get_step_execution_history(ctx, execution, scoped(steps))
+                .await,
+            expected,
+            &at("steps"),
+        );
         let mut fields = token_fields(stale);
         if fields.len() == 4 {
             (fields[0], fields[1]) = (field_tenant.to_string(), field_namespace.to_string());
@@ -1406,7 +2442,9 @@ async fn assert_foreign_scopes_are_rejected(
             }
         }
         let page = CursorPageRequest::continuing(2, &token_of(&fields));
-        let scan = s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page).await;
+        let scan = s
+            .list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page)
+            .await;
         assert_invalid(scan, expected, &at("stale"));
     }
 }
@@ -1426,15 +2464,46 @@ pub async fn tokens_that_do_not_fit_the_query_are_invalid_arguments(h: Harness) 
         CursorPageRequest::continuing(2, &token_of(&all))
     };
     // The versions of "wf" cannot continue after a token of "other"
-    assert_invalid(s.list_definition_versions(&ctx, "wf", with(&["other", "1"])).await, "malformed", "versions of another definition");
+    assert_invalid(
+        s.list_definition_versions(&ctx, "wf", with(&["other", "1"]))
+            .await,
+        "malformed",
+        "versions of another definition",
+    );
     // An execution token must carry a creation time, and an id
-    assert_invalid(s.list_executions_by_status(&ctx, vec![pending()], None, None, with(&["x", "id"])).await, "malformed", "executions, no time");
+    assert_invalid(
+        s.list_executions_by_status(&ctx, vec![pending()], None, None, with(&["x", "id"]))
+            .await,
+        "malformed",
+        "executions, no time",
+    );
     // A field count of another list
-    assert_invalid(s.list_executions_by_status(&ctx, vec![pending()], None, None, with(&["1"])).await, "malformed", "executions, one field");
-    assert_invalid(s.list_definitions(&ctx, None, with(&["a"])).await, "malformed", "definitions, one field");
-    assert_invalid(s.get_step_execution_history(&ctx, &id, with(&[])).await, "malformed", "steps, no field");
+    assert_invalid(
+        s.list_executions_by_status(&ctx, vec![pending()], None, None, with(&["1"]))
+            .await,
+        "malformed",
+        "executions, one field",
+    );
+    assert_invalid(
+        s.list_definitions(&ctx, None, with(&["a"])).await,
+        "malformed",
+        "definitions, one field",
+    );
+    assert_invalid(
+        s.get_step_execution_history(&ctx, &id, with(&[])).await,
+        "malformed",
+        "steps, no field",
+    );
     let scope = Some((tenant.as_str(), namespace.as_str()));
-    let scan = s.list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], with(&["soon", "id"])).await;
+    let scan = s
+        .list_stale_executions(
+            &recovery(),
+            scope,
+            THRESHOLD,
+            vec![running()],
+            with(&["soon", "id"]),
+        )
+        .await;
     assert_invalid(scan, "malformed", "stale, no number");
 }
 
@@ -1457,26 +2526,84 @@ pub async fn a_control_character_or_a_bad_id_byte_in_a_token_is_malformed(h: Har
     for bad in ["a\0b", "\0", "tab\there", "new\nline", "a b", "a!", "a\"b"] {
         let at = |list: &str| format!("{list}, field {bad:?}");
         // Ids and versions of definitions
-        assert_invalid(s.list_definitions(&ctx, None, token(&[bad, "1.0"])).await, "malformed", &at("definitions id"));
-        assert_invalid(s.list_definitions(&ctx, None, token(&["wf", bad])).await, "malformed", &at("definitions version"));
-        assert_invalid(s.list_definition_versions(&ctx, "wf", token(&["wf", bad])).await, "malformed", &at("versions version"));
+        assert_invalid(
+            s.list_definitions(&ctx, None, token(&[bad, "1.0"])).await,
+            "malformed",
+            &at("definitions id"),
+        );
+        assert_invalid(
+            s.list_definitions(&ctx, None, token(&["wf", bad])).await,
+            "malformed",
+            &at("definitions version"),
+        );
+        assert_invalid(
+            s.list_definition_versions(&ctx, "wf", token(&["wf", bad]))
+                .await,
+            "malformed",
+            &at("versions version"),
+        );
         // Execution ids, step ids and the ids of the stale scan
-        let listed = s.list_executions_by_status(&ctx, vec![pending()], None, None, token(&[&before, bad])).await;
+        let listed = s
+            .list_executions_by_status(&ctx, vec![pending()], None, None, token(&[&before, bad]))
+            .await;
         assert_invalid(listed, "malformed", &at("executions id"));
-        assert_invalid(s.get_step_execution_history(&ctx, &id, token(&[bad])).await, "malformed", &at("steps id"));
-        let scan = s.list_stale_executions(&proof, scope, THRESHOLD, vec![pending()], token(&["0", bad])).await;
+        assert_invalid(
+            s.get_step_execution_history(&ctx, &id, token(&[bad])).await,
+            "malformed",
+            &at("steps id"),
+        );
+        let scan = s
+            .list_stale_executions(
+                &proof,
+                scope,
+                THRESHOLD,
+                vec![pending()],
+                token(&["0", bad]),
+            )
+            .await;
         assert_invalid(scan, "malformed", &at("stale id"));
     }
     // A control character in the tenant or namespace field, however it is spelled
     for bad in ["t\0x", "\0", "t\u{7f}", "t\nx"] {
-        let forged = |fields: &[&str]| CursorPageRequest::continuing(2, &token_of(&fields.iter().map(|f| f.to_string()).collect::<Vec<_>>()));
+        let forged = |fields: &[&str]| {
+            CursorPageRequest::continuing(
+                2,
+                &token_of(&fields.iter().map(|f| f.to_string()).collect::<Vec<_>>()),
+            )
+        };
         let at = |list: &str| format!("{list}, tenant {bad:?}");
-        assert_invalid(s.list_definitions(&ctx, None, forged(&[bad, &namespace, "wf", "1.0"])).await, "malformed", &at("definitions"));
-        let listed = s.list_executions_by_status(&ctx, vec![pending()], None, None, forged(&[bad, &namespace, &before, &id])).await;
+        assert_invalid(
+            s.list_definitions(&ctx, None, forged(&[bad, &namespace, "wf", "1.0"]))
+                .await,
+            "malformed",
+            &at("definitions"),
+        );
+        let listed = s
+            .list_executions_by_status(
+                &ctx,
+                vec![pending()],
+                None,
+                None,
+                forged(&[bad, &namespace, &before, &id]),
+            )
+            .await;
         assert_invalid(listed, "malformed", &at("executions"));
-        assert_invalid(s.get_step_execution_history(&ctx, &id, forged(&[&tenant, bad, "s"])).await, "malformed", &at("steps namespace"));
+        assert_invalid(
+            s.get_step_execution_history(&ctx, &id, forged(&[&tenant, bad, "s"]))
+                .await,
+            "malformed",
+            &at("steps namespace"),
+        );
         // The unscoped stale scan decodes the tenant too
-        let scan = s.list_stale_executions(&proof, None, THRESHOLD, vec![pending()], forged(&[bad, &namespace, "0", &id])).await;
+        let scan = s
+            .list_stale_executions(
+                &proof,
+                None,
+                THRESHOLD,
+                vec![pending()],
+                forged(&[bad, &namespace, "0", &id]),
+            )
+            .await;
         assert_invalid(scan, "malformed", &at("stale"));
     }
 }
@@ -1487,8 +2614,12 @@ pub async fn a_control_character_or_a_bad_id_byte_in_a_token_is_malformed(h: Har
 pub async fn definition_ids_list_in_byte_order_by_construction(h: Harness) {
     let s = &*h.storage;
     let ctx = h.scope();
-    let mut ids: Vec<String> =
-        ["a", "a$", "a$x", "a%", "a&", "a-", "a0", "ab", "b", "a\u{e9}"].iter().map(|id| id.to_string()).collect();
+    let mut ids: Vec<String> = [
+        "a", "a$", "a$x", "a%", "a&", "a-", "a0", "ab", "b", "a\u{e9}",
+    ]
+    .iter()
+    .map(|id| id.to_string())
+    .collect();
     for id in &ids {
         h.define(&ctx, id, "1", "Flow").await;
         h.define(&ctx, id, "10", "Flow").await;
@@ -1496,7 +2627,10 @@ pub async fn definition_ids_list_in_byte_order_by_construction(h: Harness) {
     }
     ids.sort();
     let listed = all_definitions(s, &ctx, None).await.unwrap();
-    let keys: Vec<(String, String)> = listed.iter().map(|d| (d.id.clone(), d.version.clone())).collect();
+    let keys: Vec<(String, String)> = listed
+        .iter()
+        .map(|d| (d.id.clone(), d.version.clone()))
+        .collect();
     let mut expected: Vec<(String, String)> = ids
         .iter()
         .flat_map(|id| ["1", "10", "2"].map(|version| (id.clone(), version.to_string())))
@@ -1514,20 +2648,36 @@ pub async fn a_multi_status_listing_is_one_merged_order_across_status_boundaries
     for index in 0..9 {
         let id = h.execution(&ctx, None).await;
         match index % 3 {
-            1 => s.update_execution_status(&ctx, &id, running()).await.unwrap(),
-            2 => s.update_execution_status(&ctx, &id, completed()).await.unwrap(),
+            1 => s
+                .update_execution_status(&ctx, &id, running())
+                .await
+                .unwrap(),
+            2 => s
+                .update_execution_status(&ctx, &id, completed())
+                .await
+                .unwrap(),
             _ => {}
         }
         created.push(id);
     }
     // The statuses are asked in an order unlike the creation order
     let statuses = vec![completed(), pending(), running()];
-    let read = pages(4, |page| s.list_executions_by_status(&ctx, statuses.clone(), None, None, page)).await;
+    let read = pages(4, |page| {
+        s.list_executions_by_status(&ctx, statuses.clone(), None, None, page)
+    })
+    .await;
     assert_shape(&read, 9, 4, "three statuses");
     let listed: Vec<WorkflowExecution> = read.into_iter().flat_map(|page| page.items).collect();
     assert_eq!(ids_of(&listed), created);
-    let two = all_executions(s, &ctx, vec![running(), pending()], None).await.unwrap();
-    let expected: Vec<String> = created.iter().enumerate().filter(|(i, _)| i % 3 != 2).map(|(_, id)| id.clone()).collect();
+    let two = all_executions(s, &ctx, vec![running(), pending()], None)
+        .await
+        .unwrap();
+    let expected: Vec<String> = created
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 3 != 2)
+        .map(|(_, id)| id.clone())
+        .collect();
     assert_eq!(ids_of(&two), expected, "two of the three statuses");
 }
 
@@ -1540,7 +2690,9 @@ pub async fn a_node_filtered_listing_pages_in_creation_order_beyond_three_rows(h
     for index in 0..8 {
         let id = h.execution(&ctx, Some("n1")).await;
         if index % 2 == 1 {
-            s.update_execution_status(&ctx, &id, running()).await.unwrap();
+            s.update_execution_status(&ctx, &id, running())
+                .await
+                .unwrap();
         }
         mine.push(id);
         h.execution(&ctx, Some("n2")).await;
@@ -1554,8 +2706,15 @@ pub async fn a_node_filtered_listing_pages_in_creation_order_beyond_three_rows(h
     let listed: Vec<WorkflowExecution> = read.into_iter().flat_map(|page| page.items).collect();
     assert_eq!(ids_of(&listed), mine);
     assert!(listed.iter().all(|e| e.node_id == "n1"));
-    let only_running = all_executions(s, &ctx, vec![running()], Some("n1")).await.unwrap();
-    assert_eq!(ids_of(&only_running), [&mine[1], &mine[3], &mine[5], &mine[7]].map(String::clone).to_vec());
+    let only_running = all_executions(s, &ctx, vec![running()], Some("n1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&only_running),
+        [&mine[1], &mine[3], &mine[5], &mine[7]]
+            .map(String::clone)
+            .to_vec()
+    );
 }
 
 /// A heartbeat between two pages of a node's listing moves nothing: the sweep neither repeats a
@@ -1575,10 +2734,26 @@ pub async fn heartbeats_between_pages_do_not_move_rows_in_a_node_or_status_listi
     for id in &mine {
         s.update_heartbeat(&ctx, id, "n1").await.unwrap();
     }
-    let rest_node = collect_after(CursorPageRequest::following(2, first_node.next.clone()).unwrap(), by_node).await.unwrap();
-    let rest_status = collect_after(CursorPageRequest::following(2, first_status.next.clone()).unwrap(), by_status).await.unwrap();
-    let node_ids: Vec<String> = ids_of(&first_node.items).into_iter().chain(ids_of(&rest_node)).collect();
-    let status_ids: Vec<String> = ids_of(&first_status.items).into_iter().chain(ids_of(&rest_status)).collect();
+    let rest_node = collect_after(
+        CursorPageRequest::following(2, first_node.next.clone()).unwrap(),
+        by_node,
+    )
+    .await
+    .unwrap();
+    let rest_status = collect_after(
+        CursorPageRequest::following(2, first_status.next.clone()).unwrap(),
+        by_status,
+    )
+    .await
+    .unwrap();
+    let node_ids: Vec<String> = ids_of(&first_node.items)
+        .into_iter()
+        .chain(ids_of(&rest_node))
+        .collect();
+    let status_ids: Vec<String> = ids_of(&first_status.items)
+        .into_iter()
+        .chain(ids_of(&rest_status))
+        .collect();
     assert_eq!(node_ids, mine, "node listing");
     assert_eq!(status_ids, mine, "status listing");
 }
@@ -1592,20 +2767,43 @@ pub async fn a_status_change_between_pages_neither_repeats_nor_loses_a_row(h: Ha
     for _ in 0..8 {
         created.push(h.execution(&ctx, None).await);
     }
-    let both = |page| s.list_executions_by_status(&ctx, vec![pending(), running()], None, None, page);
+    let both =
+        |page| s.list_executions_by_status(&ctx, vec![pending(), running()], None, None, page);
     let pending_only = |page| s.list_executions_by_status(&ctx, vec![pending()], None, None, page);
     let first_both = both(CursorPageRequest::first(3)).await.unwrap();
     let first_pending = pending_only(CursorPageRequest::first(3)).await.unwrap();
     assert_eq!(ids_of(&first_both.items), created[..3], "three oldest");
     // One row already listed and one not yet listed change status
-    s.update_execution_status(&ctx, &created[1], running()).await.unwrap();
-    s.update_execution_status(&ctx, &created[5], running()).await.unwrap();
+    s.update_execution_status(&ctx, &created[1], running())
+        .await
+        .unwrap();
+    s.update_execution_status(&ctx, &created[5], running())
+        .await
+        .unwrap();
 
-    let rest = collect_after(CursorPageRequest::following(3, first_both.next).unwrap(), both).await.unwrap();
-    assert_eq!(ids_of(&rest), created[3..], "both statuses: no repeat of created[1], created[5] stays");
-    let rest = collect_after(CursorPageRequest::following(3, first_pending.next).unwrap(), pending_only).await.unwrap();
+    let rest = collect_after(
+        CursorPageRequest::following(3, first_both.next).unwrap(),
+        both,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ids_of(&rest),
+        created[3..],
+        "both statuses: no repeat of created[1], created[5] stays"
+    );
+    let rest = collect_after(
+        CursorPageRequest::following(3, first_pending.next).unwrap(),
+        pending_only,
+    )
+    .await
+    .unwrap();
     let expected: Vec<String> = [3, 4, 6, 7].iter().map(|i| created[*i].clone()).collect();
-    assert_eq!(ids_of(&rest), expected, "pending only: created[5] left the status");
+    assert_eq!(
+        ids_of(&rest),
+        expected,
+        "pending only: created[5] left the status"
+    );
 }
 
 /// A stale scan whose rows all share one heartbeat second pages in (tenant, namespace, id) order,
@@ -1623,13 +2821,19 @@ pub async fn a_stale_scan_pages_through_rows_with_equal_heartbeats_in_id_order(h
     }
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
     let proof = recovery();
-    let read = pages(2, |page| s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page)).await;
+    let read = pages(2, |page| {
+        s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page)
+    })
+    .await;
     let listed: Vec<String> = read
         .into_iter()
         .flat_map(|page| page.items)
         .map(|(_, e)| e.execution_id)
         .collect();
-    assert_eq!(listed, created, "ties are told apart by the id, which increases with creation");
+    assert_eq!(
+        listed, created,
+        "ties are told apart by the id, which increases with creation"
+    );
 }
 
 /// A name-prefix filter that removes most rows still pages exactly: the matches come back once,
@@ -1650,7 +2854,10 @@ pub async fn a_name_filter_that_removes_most_rows_still_pages_exactly(h: Harness
     let (last, rest) = read.split_last().unwrap();
     assert!(last.next.is_none());
     assert!(rest.iter().all(|page| page.next.is_some()));
-    let listed: Vec<String> = read.iter().flat_map(|page| page.items.iter().map(|d| d.id.clone())).collect();
+    let listed: Vec<String> = read
+        .iter()
+        .flat_map(|page| page.items.iter().map(|d| d.id.clone()))
+        .collect();
     assert_eq!(listed, keep);
 }
 
@@ -1674,16 +2881,34 @@ pub async fn the_definition_filter_pages_in_full_pages(h: Harness) {
             .await
             .unwrap();
     }
-    let read = pages(2, |page| s.list_executions_by_status(&ctx, vec![pending()], None, Some("wf"), page)).await;
+    let read = pages(2, |page| {
+        s.list_executions_by_status(&ctx, vec![pending()], None, Some("wf"), page)
+    })
+    .await;
     assert_shape(&read, 5, 2, "definition wf");
     let listed: Vec<WorkflowExecution> = read.into_iter().flat_map(|page| page.items).collect();
     assert_eq!(ids_of(&listed), wf);
     assert!(listed.iter().all(|e| e.definition_id == "wf"));
-    let on_node = pages(2, |page| s.list_executions_by_status(&ctx, vec![pending()], Some("n1"), Some("wf"), page)).await;
+    let on_node = pages(2, |page| {
+        s.list_executions_by_status(&ctx, vec![pending()], Some("n1"), Some("wf"), page)
+    })
+    .await;
     assert_shape(&on_node, 3, 2, "definition wf on n1");
     let listed: Vec<WorkflowExecution> = on_node.into_iter().flat_map(|page| page.items).collect();
-    assert_eq!(ids_of(&listed), [&wf[0], &wf[2], &wf[4]].map(String::clone).to_vec());
-    let none = s.list_executions_by_status(&ctx, vec![pending()], None, Some("nobody"), CursorPageRequest::first(2)).await.unwrap();
+    assert_eq!(
+        ids_of(&listed),
+        [&wf[0], &wf[2], &wf[4]].map(String::clone).to_vec()
+    );
+    let none = s
+        .list_executions_by_status(
+            &ctx,
+            vec![pending()],
+            None,
+            Some("nobody"),
+            CursorPageRequest::first(2),
+        )
+        .await
+        .unwrap();
     assert_eq!((none.items.len(), none.next), (0, None));
 }
 
@@ -1697,17 +2922,29 @@ pub async fn the_step_history_is_ordered_by_step_execution_id(h: Harness) {
     for index in 0..8 {
         // Several attempts of the same step, as a retry or a resume writes them
         steps.push(
-            s.create_step_execution_with_attempt(&ctx, &id, &format!("s{}", index % 3), json!({}), index / 3 + 1)
-                .await
-                .unwrap(),
+            s.create_step_execution_with_attempt(
+                &ctx,
+                &id,
+                &format!("s{}", index % 3),
+                json!({}),
+                index / 3 + 1,
+            )
+            .await
+            .unwrap(),
         );
     }
     let history = full_history(s, &ctx, &id).await.unwrap();
-    let listed: Vec<String> = history.iter().map(|step| step.step_execution_id.clone()).collect();
+    let listed: Vec<String> = history
+        .iter()
+        .map(|step| step.step_execution_id.clone())
+        .collect();
     let mut sorted = listed.clone();
     sorted.sort();
     assert_eq!(listed, sorted, "ordered by step execution id");
-    assert_eq!(listed, steps, "which is creation order within one storage instance");
+    assert_eq!(
+        listed, steps,
+        "which is creation order within one storage instance"
+    );
 }
 
 /// Rows inserted while a sweep is in progress neither repeat nor leave a gap: a definition
@@ -1719,35 +2956,61 @@ pub async fn rows_inserted_before_and_after_the_cursor_neither_repeat_nor_gap(h:
     for index in 1..=9 {
         h.define(&ctx, &format!("d{index:02}"), "1", "Flow").await;
     }
-    let first = s.list_definitions(&ctx, None, CursorPageRequest::first(3)).await.unwrap();
+    let first = s
+        .list_definitions(&ctx, None, CursorPageRequest::first(3))
+        .await
+        .unwrap();
     let ids = |definitions: &[plexspaces_workflow::WorkflowDefinition]| -> Vec<String> {
         definitions.iter().map(|d| d.id.clone()).collect()
     };
     assert_eq!(ids(&first.items), ["d01", "d02", "d03"]);
     h.define(&ctx, "d00", "1", "Flow").await; // sorts before the cursor
     h.define(&ctx, "d99", "1", "Flow").await; // sorts after it
-    let rest = collect_after(CursorPageRequest::following(3, first.next).unwrap(), |page| {
-        s.list_definitions(&ctx, None, page)
-    })
+    let rest = collect_after(
+        CursorPageRequest::following(3, first.next).unwrap(),
+        |page| s.list_definitions(&ctx, None, page),
+    )
     .await
     .unwrap();
-    let expected: Vec<String> = ["d04", "d05", "d06", "d07", "d08", "d09", "d99"].map(String::from).to_vec();
-    assert_eq!(ids(&rest), expected, "no repeat of d01..d03, no d00, no gap");
+    let expected: Vec<String> = ["d04", "d05", "d06", "d07", "d08", "d09", "d99"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        ids(&rest),
+        expected,
+        "no repeat of d01..d03, no d00, no gap"
+    );
 
     let scope = h.scope();
     let mut created = Vec::new();
     for _ in 0..6 {
         created.push(h.execution(&scope, None).await);
     }
-    let page = s.list_executions_by_status(&scope, vec![pending()], None, None, CursorPageRequest::first(3)).await.unwrap();
+    let page = s
+        .list_executions_by_status(
+            &scope,
+            vec![pending()],
+            None,
+            None,
+            CursorPageRequest::first(3),
+        )
+        .await
+        .unwrap();
     created.push(h.execution(&scope, None).await);
-    let rest = collect_after(CursorPageRequest::following(3, page.next).unwrap(), |page| {
-        s.list_executions_by_status(&scope, vec![pending()], None, None, page)
-    })
+    let rest = collect_after(
+        CursorPageRequest::following(3, page.next).unwrap(),
+        |page| s.list_executions_by_status(&scope, vec![pending()], None, None, page),
+    )
     .await
     .unwrap();
-    let all: Vec<String> = ids_of(&page.items).into_iter().chain(ids_of(&rest)).collect();
-    assert_eq!(all, created, "the execution created mid-sweep arrives once, last");
+    let all: Vec<String> = ids_of(&page.items)
+        .into_iter()
+        .chain(ids_of(&rest))
+        .collect();
+    assert_eq!(
+        all, created,
+        "the execution created mid-sweep arrives once, last"
+    );
 }
 
 /// A stale execution claimed between two pages of a scan is not returned any more (it is no
@@ -1765,15 +3028,28 @@ pub async fn a_row_claimed_between_pages_is_dropped_and_nothing_else_is_lost(h: 
     let proof = recovery();
     let scan = |page| s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page);
     let first = scan(CursorPageRequest::first(2)).await.unwrap();
-    let first_ids: Vec<String> = first.items.iter().map(|(_, e)| e.execution_id.clone()).collect();
+    let first_ids: Vec<String> = first
+        .items
+        .iter()
+        .map(|(_, e)| e.execution_id.clone())
+        .collect();
     assert_eq!(first_ids, stale[..2], "longest silent first");
 
-    s.claim_stale_execution(&ctx, &stale[3], "new-node", THRESHOLD, first_resume()).await.unwrap();
+    s.claim_stale_execution(&ctx, &stale[3], "new-node", THRESHOLD, first_resume())
+        .await
+        .unwrap();
 
-    let rest = collect_after(CursorPageRequest::following(2, first.next).unwrap(), scan).await.unwrap();
+    let rest = collect_after(CursorPageRequest::following(2, first.next).unwrap(), scan)
+        .await
+        .unwrap();
     let rest_ids: Vec<String> = rest.iter().map(|(_, e)| e.execution_id.clone()).collect();
-    let expected: Vec<String> = [&stale[2], &stale[4], &stale[5]].map(String::clone).to_vec();
-    assert_eq!(rest_ids, expected, "the claimed row is gone, no other row is lost or repeated");
+    let expected: Vec<String> = [&stale[2], &stale[4], &stale[5]]
+        .map(String::clone)
+        .to_vec();
+    assert_eq!(
+        rest_ids, expected,
+        "the claimed row is gone, no other row is lost or repeated"
+    );
 }
 
 /// The stale scan pages across tenants: with several tenants' rows in one sweep every row comes
@@ -1785,16 +3061,20 @@ pub async fn the_stale_scan_pages_across_tenants(h: Harness) {
     for (index, ctx) in tenants.iter().enumerate() {
         for round in 0..3 {
             let id = h.running_execution(ctx, Some("dead")).await;
-            h.control.backdate_heartbeat(ctx, &id, 1000 + 100 * (index as i64 * 3 + round)).await;
+            h.control
+                .backdate_heartbeat(ctx, &id, 1000 + 100 * (index as i64 * 3 + round))
+                .await;
             expected.insert((ctx.tenant_id().to_string(), id));
         }
     }
     let ours: HashSet<&str> = tenants.iter().map(|ctx| ctx.tenant_id()).collect();
     // No `only_scope`: the sweep crosses tenants (on a shared table, other tests' rows too)
     let proof = recovery();
-    let swept = collect(2, |page| s.list_stale_executions(&proof, None, THRESHOLD, vec![running()], page))
-        .await
-        .unwrap();
+    let swept = collect(2, |page| {
+        s.list_stale_executions(&proof, None, THRESHOLD, vec![running()], page)
+    })
+    .await
+    .unwrap();
     let found: Vec<(String, String)> = swept
         .iter()
         .filter(|(scope, _)| ours.contains(scope.tenant_id()))
@@ -1814,27 +3094,51 @@ pub async fn paged_order_equals_the_single_page_order(h: Harness) {
         ids.push(h.execution(&ctx, None).await);
     }
     let big = CursorPageRequest::first(1000);
-    let whole = s.list_executions_by_status(&ctx, vec![pending()], None, None, big.clone()).await.unwrap();
-    let paged = collect(7, |page| s.list_executions_by_status(&ctx, vec![pending()], None, None, page)).await.unwrap();
+    let whole = s
+        .list_executions_by_status(&ctx, vec![pending()], None, None, big.clone())
+        .await
+        .unwrap();
+    let paged = collect(7, |page| {
+        s.list_executions_by_status(&ctx, vec![pending()], None, None, page)
+    })
+    .await
+    .unwrap();
     assert_eq!(ids_of(&paged), ids_of(&whole.items));
     assert_eq!(ids_of(&paged), ids);
 
     for index in 0..25 {
-        s.create_step_execution(&ctx, &ids[0], &format!("s{index}"), json!({})).await.unwrap();
+        s.create_step_execution(&ctx, &ids[0], &format!("s{index}"), json!({}))
+            .await
+            .unwrap();
     }
-    let whole = s.get_step_execution_history(&ctx, &ids[0], big.clone()).await.unwrap();
-    let paged = collect(7, |page| s.get_step_execution_history(&ctx, &ids[0], page)).await.unwrap();
+    let whole = s
+        .get_step_execution_history(&ctx, &ids[0], big.clone())
+        .await
+        .unwrap();
+    let paged = collect(7, |page| s.get_step_execution_history(&ctx, &ids[0], page))
+        .await
+        .unwrap();
     let key = |steps: &[plexspaces_workflow::StepExecution]| -> Vec<(String, String)> {
-        steps.iter().map(|s| (s.step_execution_id.clone(), s.step_id.clone())).collect()
+        steps
+            .iter()
+            .map(|s| (s.step_execution_id.clone(), s.step_id.clone()))
+            .collect()
     };
-    assert_eq!(key(&paged), key(&whole.items), "the history reassembles to the single read");
+    assert_eq!(
+        key(&paged),
+        key(&whole.items),
+        "the history reassembles to the single read"
+    );
     assert_eq!(whole.items.len(), 25);
 
     for index in 0..25 {
-        h.define(&ctx, "wide", &format!("v{index:02}"), "Wide").await;
+        h.define(&ctx, "wide", &format!("v{index:02}"), "Wide")
+            .await;
     }
     let whole = s.list_definitions(&ctx, Some("Wide"), big).await.unwrap();
-    let paged = collect(7, |page| s.list_definitions(&ctx, Some("Wide"), page)).await.unwrap();
+    let paged = collect(7, |page| s.list_definitions(&ctx, Some("Wide"), page))
+        .await
+        .unwrap();
     let versions = |definitions: &[plexspaces_workflow::WorkflowDefinition]| -> Vec<String> {
         definitions.iter().map(|d| d.version.clone()).collect()
     };
@@ -1851,9 +3155,17 @@ pub async fn release_ownership_releases_more_executions_than_one_page_holds(h: H
     }
     h.running_execution(&ctx, Some("node-2")).await;
     assert_eq!(s.release_ownership(&ctx, "node-1").await.unwrap(), 205);
-    let still_owned = all_executions(s, &ctx, vec![running()], Some("node-1")).await.unwrap();
+    let still_owned = all_executions(s, &ctx, vec![running()], Some("node-1"))
+        .await
+        .unwrap();
     assert!(still_owned.is_empty());
-    assert_eq!(all_executions(s, &ctx, vec![running()], Some("node-2")).await.unwrap().len(), 1);
+    assert_eq!(
+        all_executions(s, &ctx, vec![running()], Some("node-2"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 /// A node-filtered listing returns the executions the node CURRENTLY OWNS in a non-final status,
@@ -1867,8 +3179,12 @@ pub async fn a_node_filtered_listing_holds_in_flight_executions_only(h: Harness)
     let running_one = h.running_execution(&ctx, Some("n")).await;
     let done_one = h.running_execution(&ctx, Some("n")).await;
     let failed_one = h.running_execution(&ctx, Some("n")).await;
-    s.update_execution_status(&ctx, &done_one, completed()).await.unwrap();
-    s.update_execution_status(&ctx, &failed_one, ExecutionStatus::ExecutionStatusFailed).await.unwrap();
+    s.update_execution_status(&ctx, &done_one, completed())
+        .await
+        .unwrap();
+    s.update_execution_status(&ctx, &failed_one, ExecutionStatus::ExecutionStatusFailed)
+        .await
+        .unwrap();
 
     let every_status = vec![
         pending(),
@@ -1876,17 +3192,34 @@ pub async fn a_node_filtered_listing_holds_in_flight_executions_only(h: Harness)
         completed(),
         ExecutionStatus::ExecutionStatusFailed,
     ];
-    let owned = all_executions(s, &ctx, every_status.clone(), Some("n")).await.unwrap();
-    assert_eq!(ids_of(&owned), vec![pending_one.clone(), running_one.clone()], "in-flight only");
-    assert!(all_executions(s, &ctx, vec![completed()], Some("n")).await.unwrap().is_empty());
+    let owned = all_executions(s, &ctx, every_status.clone(), Some("n"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&owned),
+        vec![pending_one.clone(), running_one.clone()],
+        "in-flight only"
+    );
+    assert!(all_executions(s, &ctx, vec![completed()], Some("n"))
+        .await
+        .unwrap()
+        .is_empty());
     // Without the node filter the finished executions are still listed
-    let completed_all = all_executions(s, &ctx, vec![completed()], None).await.unwrap();
+    let completed_all = all_executions(s, &ctx, vec![completed()], None)
+        .await
+        .unwrap();
     assert_eq!(ids_of(&completed_all), vec![done_one.clone()]);
     let everything = all_executions(s, &ctx, every_status, None).await.unwrap();
     assert_eq!(everything.len(), 4);
     // A release reads and releases the running executions the node owns, none of the finished
     assert_eq!(s.release_ownership(&ctx, "n").await.unwrap(), 1);
-    assert_eq!(s.get_execution(&ctx, &done_one).await.unwrap().execution_status(), completed());
+    assert_eq!(
+        s.get_execution(&ctx, &done_one)
+            .await
+            .unwrap()
+            .execution_status(),
+        completed()
+    );
 }
 
 /// A node id over the bound is refused at create, claim, release and the node filter, on every
@@ -1897,20 +3230,61 @@ pub async fn an_over_long_node_id_is_refused_and_the_longest_allowed_works(h: Ha
     let id = h.execution(&ctx, None).await;
     let longest = "n".repeat(1536);
     let too_long = "n".repeat(1537);
-    let created = s.create_execution_with_node(&ctx, "wf", "1.0", json!({}), HashMap::new(), Some(&longest)).await;
+    let created = s
+        .create_execution_with_node(&ctx, "wf", "1.0", json!({}), HashMap::new(), Some(&longest))
+        .await;
     let owned = created.expect("the longest node id is accepted");
-    let refused = s.create_execution_with_node(&ctx, "wf", "1.0", json!({}), HashMap::new(), Some(&too_long)).await;
-    assert_error!(refused, WorkflowError::InvalidDefinition(_), "create with an over-long node id");
+    let refused = s
+        .create_execution_with_node(
+            &ctx,
+            "wf",
+            "1.0",
+            json!({}),
+            HashMap::new(),
+            Some(&too_long),
+        )
+        .await;
+    assert_error!(
+        refused,
+        WorkflowError::InvalidDefinition(_),
+        "create with an over-long node id"
+    );
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    let claimed = s.claim_stale_execution(&ctx, &id, &too_long, THRESHOLD, first_resume()).await;
-    assert_error!(claimed, WorkflowError::InvalidDefinition(_), "claim with an over-long node id");
-    assert_error!(s.release_ownership(&ctx, &too_long).await, WorkflowError::InvalidDefinition(_), "release with an over-long node id");
-    let listed = s.list_executions_by_status(&ctx, vec![pending()], Some(&too_long), None, CursorPageRequest::first(10)).await;
-    assert_error!(listed, WorkflowError::InvalidDefinition(_), "node filter with an over-long node id");
+    let claimed = s
+        .claim_stale_execution(&ctx, &id, &too_long, THRESHOLD, first_resume())
+        .await;
+    assert_error!(
+        claimed,
+        WorkflowError::InvalidDefinition(_),
+        "claim with an over-long node id"
+    );
+    assert_error!(
+        s.release_ownership(&ctx, &too_long).await,
+        WorkflowError::InvalidDefinition(_),
+        "release with an over-long node id"
+    );
+    let listed = s
+        .list_executions_by_status(
+            &ctx,
+            vec![pending()],
+            Some(&too_long),
+            None,
+            CursorPageRequest::first(10),
+        )
+        .await;
+    assert_error!(
+        listed,
+        WorkflowError::InvalidDefinition(_),
+        "node filter with an over-long node id"
+    );
     // The refused calls changed nothing
-    let on_node = all_executions(s, &ctx, vec![pending()], Some(&longest)).await.unwrap();
+    let on_node = all_executions(s, &ctx, vec![pending()], Some(&longest))
+        .await
+        .unwrap();
     assert_eq!(ids_of(&on_node), vec![owned]);
-    s.claim_stale_execution(&ctx, &id, &longest, THRESHOLD, first_resume()).await.expect("the longest node id claims");
+    s.claim_stale_execution(&ctx, &id, &longest, THRESHOLD, first_resume())
+        .await
+        .expect("the longest node id claims");
 }
 
 // ============================================================================
@@ -1924,44 +3298,86 @@ pub async fn a_claim_counts_the_attempt_and_sets_the_backoff(h: Harness) {
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     let before = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((before.resume_attempts, before.not_before.is_none()), (0, true));
+    assert_eq!(
+        (before.resume_attempts, before.not_before.is_none()),
+        (0, true)
+    );
 
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    let attempts = s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
+    let attempts = s
+        .claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
 
     assert_eq!(attempts, 1);
     let claimed = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((claimed.resume_attempts, claimed.node_id.as_str()), (1, "node-a"));
-    let not_before = claimed.not_before.expect("a claim sets the backoff").seconds;
-    let heartbeat = claimed.last_heartbeat.expect("a claim refreshes the heartbeat").seconds;
+    assert_eq!(
+        (claimed.resume_attempts, claimed.node_id.as_str()),
+        (1, "node-a")
+    );
+    let not_before = claimed
+        .not_before
+        .expect("a claim sets the backoff")
+        .seconds;
+    let heartbeat = claimed
+        .last_heartbeat
+        .expect("a claim refreshes the heartbeat")
+        .seconds;
     let wait = not_before - heartbeat;
     // SQL stamps both with the database clock, a second apart at most
-    assert!((BACKOFF as i64 - 2..=BACKOFF as i64 + 2).contains(&wait), "backoff of {wait} s");
+    assert!(
+        (BACKOFF as i64 - 2..=BACKOFF as i64 + 2).contains(&wait),
+        "backoff of {wait} s"
+    );
 }
 
 /// A backed-off execution is not listed as stale and cannot be claimed, even when its heartbeat
 /// is older than the threshold; once the backoff has passed it is listed with its count and can
 /// be claimed again.
-pub async fn a_backed_off_execution_is_neither_listed_nor_claimable_until_the_backoff_passed(h: Harness) {
+pub async fn a_backed_off_execution_is_neither_listed_nor_claimable_until_the_backoff_passed(
+    h: Harness,
+) {
     let s = &*h.storage;
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
 
     // Silent for longer than the threshold again, but inside the backoff
     h.control.age_row(&ctx, &id, THRESHOLD as i64 + 1).await;
-    assert!(h.stale(&ctx, THRESHOLD, vec![running()]).await.is_empty(), "a backed-off row is listed");
-    let early = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(1)).await;
-    assert_error!(early, WorkflowError::ConcurrentUpdate(_), "claiming a backed-off execution");
+    assert!(
+        h.stale(&ctx, THRESHOLD, vec![running()]).await.is_empty(),
+        "a backed-off row is listed"
+    );
+    let early = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(1))
+        .await;
+    assert_error!(
+        early,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming a backed-off execution"
+    );
     let unchanged = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((unchanged.node_id.as_str(), unchanged.resume_attempts), ("node-a", 1));
+    assert_eq!(
+        (unchanged.node_id.as_str(), unchanged.resume_attempts),
+        ("node-a", 1)
+    );
 
     h.control.age_row(&ctx, &id, BACKOFF as i64).await;
     let listed = h.stale(&ctx, THRESHOLD, vec![running()]).await;
     assert_eq!(listed.len(), 1, "a row past its backoff is listed");
-    assert_eq!((listed[0].1.execution_id.as_str(), listed[0].1.resume_attempts), (id.as_str(), 1));
-    let again = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(1)).await;
+    assert_eq!(
+        (
+            listed[0].1.execution_id.as_str(),
+            listed[0].1.resume_attempts
+        ),
+        (id.as_str(), 1)
+    );
+    let again = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(1))
+        .await;
     assert_eq!(again.unwrap(), 2);
 }
 
@@ -1972,18 +3388,46 @@ pub async fn a_claim_with_a_stale_attempt_count_loses(h: Harness) {
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
-    h.control.age_row(&ctx, &id, THRESHOLD as i64 + BACKOFF as i64 + 1).await;
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
+    h.control
+        .age_row(&ctx, &id, THRESHOLD as i64 + BACKOFF as i64 + 1)
+        .await;
 
     // The execution is stale and free, but this caller still believes it was never taken over
-    let old = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume()).await;
-    assert_error!(old, WorkflowError::ConcurrentUpdate(_), "claiming with an old count");
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 0, reason: "stale count" };
-    let old_exhaustion = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust).await;
-    assert_error!(old_exhaustion, WorkflowError::ConcurrentUpdate(_), "exhausting with an old count");
+    let old = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume())
+        .await;
+    assert_error!(
+        old,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming with an old count"
+    );
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 0,
+        reason: "stale count",
+    };
+    let old_exhaustion = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust)
+        .await;
+    assert_error!(
+        old_exhaustion,
+        WorkflowError::ConcurrentUpdate(_),
+        "exhausting with an old count"
+    );
     let row = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((row.execution_status(), row.node_id.as_str(), row.resume_attempts), (running(), "node-a", 1));
-    s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(1)).await.unwrap();
+    assert_eq!(
+        (
+            row.execution_status(),
+            row.node_id.as_str(),
+            row.resume_attempts
+        ),
+        (running(), "node-a", 1)
+    );
+    s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(1))
+        .await
+        .unwrap();
 }
 
 /// An exhausted execution is FAILED with the reason as its error, keeps its count, and is final:
@@ -1994,30 +3438,69 @@ pub async fn an_exhausted_execution_is_failed_and_final(h: Harness) {
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
     for attempts in 0..2 {
-        s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, resume_after(attempts)).await.unwrap();
-        h.control.age_row(&ctx, &id, THRESHOLD as i64 + BACKOFF as i64 + 1).await;
+        s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, resume_after(attempts))
+            .await
+            .unwrap();
+        h.control
+            .age_row(&ctx, &id, THRESHOLD as i64 + BACKOFF as i64 + 1)
+            .await;
     }
 
     let reason = "exceeded 2 resume attempts: boom";
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 2, reason };
-    assert_eq!(s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust).await.unwrap(), 2);
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 2,
+        reason,
+    };
+    assert_eq!(
+        s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust)
+            .await
+            .unwrap(),
+        2
+    );
 
     let row = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!(row.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        row.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!((row.error.as_str(), row.resume_attempts), (reason, 2));
     h.control.age_row(&ctx, &id, 10_000).await;
-    assert!(h.stale(&ctx, THRESHOLD, vec![pending(), running()]).await.is_empty());
-    let retry = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(2)).await;
-    assert_error!(retry, WorkflowError::ConcurrentUpdate(_), "claiming an exhausted execution");
-    let again = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust).await;
-    assert_error!(again, WorkflowError::ConcurrentUpdate(_), "exhausting twice");
-    let revive = s.update_execution_status(&ctx, &id, running()).await;
-    assert_error!(revive, WorkflowError::ConcurrentUpdate(_), "writing a final execution");
-    // A node-filtered listing holds in-flight executions only
-    assert!(all_executions(s, &ctx, vec![running(), ExecutionStatus::ExecutionStatusFailed], Some("dead-node"))
+    assert!(h
+        .stale(&ctx, THRESHOLD, vec![pending(), running()])
         .await
-        .unwrap()
         .is_empty());
+    let retry = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, resume_after(2))
+        .await;
+    assert_error!(
+        retry,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming an exhausted execution"
+    );
+    let again = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust)
+        .await;
+    assert_error!(
+        again,
+        WorkflowError::ConcurrentUpdate(_),
+        "exhausting twice"
+    );
+    let revive = s.update_execution_status(&ctx, &id, running()).await;
+    assert_error!(
+        revive,
+        WorkflowError::ConcurrentUpdate(_),
+        "writing a final execution"
+    );
+    // A node-filtered listing holds in-flight executions only
+    assert!(all_executions(
+        s,
+        &ctx,
+        vec![running(), ExecutionStatus::ExecutionStatusFailed],
+        Some("dead-node")
+    )
+    .await
+    .unwrap()
+    .is_empty());
 }
 
 /// A claim decision the storage cannot hold (a delay of zero or above a year, a reason above
@@ -2031,21 +3514,54 @@ pub async fn unusable_claim_decisions_are_refused(h: Harness) {
     let before = s.get_execution(&ctx, &id).await.unwrap();
     let long = "x".repeat(2049);
     let refused = [
-        ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 0 },
-        ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 31_536_001 },
-        ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: u64::MAX },
-        ClaimDecision::Exhausted { expected_attempts: 0, reason: &long },
-        ClaimDecision::Exhausted { expected_attempts: 0, reason: "boom\0after" },
-        ClaimDecision::Exhausted { expected_attempts: 0, reason: "\0" },
+        ClaimDecision::Resume {
+            expected_attempts: 0,
+            retry_delay_secs: 0,
+        },
+        ClaimDecision::Resume {
+            expected_attempts: 0,
+            retry_delay_secs: 31_536_001,
+        },
+        ClaimDecision::Resume {
+            expected_attempts: 0,
+            retry_delay_secs: u64::MAX,
+        },
+        ClaimDecision::Exhausted {
+            expected_attempts: 0,
+            reason: &long,
+        },
+        ClaimDecision::Exhausted {
+            expected_attempts: 0,
+            reason: "boom\0after",
+        },
+        ClaimDecision::Exhausted {
+            expected_attempts: 0,
+            reason: "\0",
+        },
     ];
     for decision in refused {
-        let result = s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, decision).await;
-        assert_error!(result, WorkflowError::InvalidDefinition(_), format!("{decision:?}"));
-        assert_eq!(s.get_execution(&ctx, &id).await.unwrap(), before, "{decision:?} wrote");
+        let result = s
+            .claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, decision)
+            .await;
+        assert_error!(
+            result,
+            WorkflowError::InvalidDefinition(_),
+            format!("{decision:?}")
+        );
+        assert_eq!(
+            s.get_execution(&ctx, &id).await.unwrap(),
+            before,
+            "{decision:?} wrote"
+        );
     }
     let longest = "x".repeat(2048);
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 0, reason: &longest };
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, exhaust).await.expect("the longest reason");
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 0,
+        reason: &longest,
+    };
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, exhaust)
+        .await
+        .expect("the longest reason");
     assert_eq!(s.get_execution(&ctx, &id).await.unwrap().error, longest);
 }
 
@@ -2056,15 +3572,29 @@ pub async fn release_ownership_resets_the_count_and_the_backoff(h: Harness) {
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
     assert_eq!(s.get_execution(&ctx, &id).await.unwrap().resume_attempts, 1);
 
     assert_eq!(s.release_ownership(&ctx, "node-a").await.unwrap(), 1);
 
     let released = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((released.resume_attempts, released.not_before.is_none()), (0, true));
-    assert_eq!(h.stale(&ctx, THRESHOLD, vec![running()]).await.len(), 1, "stale at once, not backed off");
-    assert_eq!(s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume()).await.unwrap(), 1);
+    assert_eq!(
+        (released.resume_attempts, released.not_before.is_none()),
+        (0, true)
+    );
+    assert_eq!(
+        h.stale(&ctx, THRESHOLD, vec![running()]).await.len(),
+        1,
+        "stale at once, not backed off"
+    );
+    assert_eq!(
+        s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume())
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 /// A heartbeat that arrives after the backoff resets the count and clears the backoff (the run
@@ -2074,16 +3604,26 @@ pub async fn a_heartbeat_after_the_backoff_resets_the_count(h: Harness) {
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
 
     s.update_heartbeat(&ctx, &id, "node-a").await.unwrap();
     let early = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((early.resume_attempts, early.not_before.is_some()), (1, true), "a beat inside the backoff");
+    assert_eq!(
+        (early.resume_attempts, early.not_before.is_some()),
+        (1, true),
+        "a beat inside the backoff"
+    );
 
     h.control.age_row(&ctx, &id, BACKOFF as i64 + 1).await;
     s.update_heartbeat(&ctx, &id, "node-a").await.unwrap();
     let late = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((late.resume_attempts, late.not_before.is_none()), (0, true), "a beat after the backoff");
+    assert_eq!(
+        (late.resume_attempts, late.not_before.is_none()),
+        (0, true),
+        "a beat after the backoff"
+    );
     assert_eq!(late.node_id, "node-a");
 }
 
@@ -2096,8 +3636,13 @@ pub async fn three_hundred_poison_rows_do_not_hide_a_healthy_row(h: Harness) {
         let id = h.running_execution(&ctx, Some("dead-node")).await;
         h.control.backdate_heartbeat(&ctx, &id, 10_000).await;
         // A backoff far longer than the aging below keeps the row hidden
-        let long_backoff = ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 1_000_000 };
-        s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, long_backoff).await.unwrap();
+        let long_backoff = ClaimDecision::Resume {
+            expected_attempts: 0,
+            retry_delay_secs: 1_000_000,
+        };
+        s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, long_backoff)
+            .await
+            .unwrap();
         h.control.age_row(&ctx, &id, 5_000).await;
     }
     let healthy = h.running_execution(&ctx, Some("dead-node")).await;
@@ -2105,13 +3650,25 @@ pub async fn three_hundred_poison_rows_do_not_hide_a_healthy_row(h: Harness) {
 
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
     let page = s
-        .list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], CursorPageRequest::first(100))
+        .list_stale_executions(
+            &recovery(),
+            scope,
+            THRESHOLD,
+            vec![running()],
+            CursorPageRequest::first(100),
+        )
         .await
         .unwrap();
 
-    let ids: Vec<&str> = page.items.iter().map(|(_, e)| e.execution_id.as_str()).collect();
+    let ids: Vec<&str> = page
+        .items
+        .iter()
+        .map(|(_, e)| e.execution_id.as_str())
+        .collect();
     assert_eq!(ids, vec![healthy.as_str()], "the poison rows fill no page");
-    s.claim_stale_execution(&ctx, &healthy, "node-b", THRESHOLD, first_resume()).await.unwrap();
+    s.claim_stale_execution(&ctx, &healthy, "node-b", THRESHOLD, first_resume())
+        .await
+        .unwrap();
 }
 
 /// A row that becomes backed off between two pages (it was claimed and is silent again) is simply
@@ -2129,16 +3686,31 @@ pub async fn a_page_token_survives_a_row_becoming_backed_off_between_pages(h: Ha
     let proof = recovery();
     let scan = |page| s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page);
     let first = scan(CursorPageRequest::first(2)).await.unwrap();
-    let first_ids: Vec<String> = first.items.iter().map(|(_, e)| e.execution_id.clone()).collect();
+    let first_ids: Vec<String> = first
+        .items
+        .iter()
+        .map(|(_, e)| e.execution_id.clone())
+        .collect();
     assert_eq!(first_ids, stale[..2]);
 
-    s.claim_stale_execution(&ctx, &stale[3], "new-node", THRESHOLD, first_resume()).await.unwrap();
-    h.control.age_row(&ctx, &stale[3], THRESHOLD as i64 + 1).await;
+    s.claim_stale_execution(&ctx, &stale[3], "new-node", THRESHOLD, first_resume())
+        .await
+        .unwrap();
+    h.control
+        .age_row(&ctx, &stale[3], THRESHOLD as i64 + 1)
+        .await;
 
-    let rest = collect_after(CursorPageRequest::following(2, first.next).unwrap(), scan).await.unwrap();
+    let rest = collect_after(CursorPageRequest::following(2, first.next).unwrap(), scan)
+        .await
+        .unwrap();
     let rest_ids: Vec<String> = rest.iter().map(|(_, e)| e.execution_id.clone()).collect();
-    let expected: Vec<String> = [&stale[2], &stale[4], &stale[5]].map(String::clone).to_vec();
-    assert_eq!(rest_ids, expected, "the backed-off row is skipped, nothing else is lost or repeated");
+    let expected: Vec<String> = [&stale[2], &stale[4], &stale[5]]
+        .map(String::clone)
+        .to_vec();
+    assert_eq!(
+        rest_ids, expected,
+        "the backed-off row is skipped, nothing else is lost or repeated"
+    );
 }
 
 /// Of two concurrent exhaustions of one execution exactly one wins, the other is
@@ -2148,7 +3720,10 @@ pub async fn of_two_concurrent_exhaustions_exactly_one_wins(h: Harness) {
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 0, reason: "exceeded 0 resume attempts" };
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 0,
+        reason: "exceeded 0 resume attempts",
+    };
 
     let (a, b) = tokio::join!(
         s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, exhaust),
@@ -2156,11 +3731,24 @@ pub async fn of_two_concurrent_exhaustions_exactly_one_wins(h: Harness) {
     );
 
     let outcomes = [a, b];
-    assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1, "{outcomes:?}");
-    let loser = outcomes.iter().find_map(|r| r.as_ref().err()).expect("one exhaustion lost");
-    assert!(matches!(loser, WorkflowError::ConcurrentUpdate(_)), "{loser:?}");
+    assert_eq!(
+        outcomes.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{outcomes:?}"
+    );
+    let loser = outcomes
+        .iter()
+        .find_map(|r| r.as_ref().err())
+        .expect("one exhaustion lost");
+    assert!(
+        matches!(loser, WorkflowError::ConcurrentUpdate(_)),
+        "{loser:?}"
+    );
     let row = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!(row.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        row.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
 }
 
 /// Another tenant, or another namespace of the same tenant, cannot claim or exhaust an
@@ -2171,17 +3759,39 @@ pub async fn claims_and_exhaustions_respect_the_tenant_scope(h: Harness) {
     let id = h.running_execution(&owner, Some("dead-node")).await;
     h.control.backdate_heartbeat(&owner, &id, 1000).await;
     let (other_tenant, other_namespace) = (h.scope(), h.sibling_namespace(&owner));
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 0, reason: "not yours" };
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 0,
+        reason: "not yours",
+    };
 
     for intruder in [&other_tenant, &other_namespace] {
-        let resumed = s.claim_stale_execution(intruder, &id, "node-x", THRESHOLD, first_resume()).await;
-        assert_error!(resumed, WorkflowError::NotFound(_), "resuming a foreign execution");
-        let failed = s.claim_stale_execution(intruder, &id, "node-x", THRESHOLD, exhaust).await;
-        assert_error!(failed, WorkflowError::NotFound(_), "exhausting a foreign execution");
+        let resumed = s
+            .claim_stale_execution(intruder, &id, "node-x", THRESHOLD, first_resume())
+            .await;
+        assert_error!(
+            resumed,
+            WorkflowError::NotFound(_),
+            "resuming a foreign execution"
+        );
+        let failed = s
+            .claim_stale_execution(intruder, &id, "node-x", THRESHOLD, exhaust)
+            .await;
+        assert_error!(
+            failed,
+            WorkflowError::NotFound(_),
+            "exhausting a foreign execution"
+        );
     }
 
     let row = s.get_execution(&owner, &id).await.unwrap();
-    assert_eq!((row.execution_status(), row.node_id.as_str(), row.resume_attempts), (running(), "dead-node", 0));
+    assert_eq!(
+        (
+            row.execution_status(),
+            row.node_id.as_str(),
+            row.resume_attempts
+        ),
+        (running(), "dead-node", 0)
+    );
     assert_eq!(h.stale(&owner, THRESHOLD, vec![running()]).await.len(), 1);
 }
 
@@ -2192,20 +3802,43 @@ pub async fn an_exhaustion_of_a_backed_off_row_is_refused_and_changes_nothing(h:
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
     h.control.age_row(&ctx, &id, THRESHOLD as i64 + 1).await;
     let before = s.get_execution(&ctx, &id).await.unwrap();
     assert!(before.not_before.is_some(), "the claim backed the row off");
 
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 1, reason: "too early" };
-    let early = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust).await;
-    assert_error!(early, WorkflowError::ConcurrentUpdate(_), "exhausting a backed-off execution");
-    assert_eq!(s.get_execution(&ctx, &id).await.unwrap(), before, "the refused exhaustion wrote");
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 1,
+        reason: "too early",
+    };
+    let early = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust)
+        .await;
+    assert_error!(
+        early,
+        WorkflowError::ConcurrentUpdate(_),
+        "exhausting a backed-off execution"
+    );
+    assert_eq!(
+        s.get_execution(&ctx, &id).await.unwrap(),
+        before,
+        "the refused exhaustion wrote"
+    );
 
     h.control.age_row(&ctx, &id, BACKOFF as i64).await;
-    assert_eq!(s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust).await.unwrap(), 1);
+    assert_eq!(
+        s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust)
+            .await
+            .unwrap(),
+        1
+    );
     let failed = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((failed.execution_status(), failed.error.as_str()), (ExecutionStatus::ExecutionStatusFailed, "too early"));
+    assert_eq!(
+        (failed.execution_status(), failed.error.as_str()),
+        (ExecutionStatus::ExecutionStatusFailed, "too early")
+    );
 }
 
 /// A PENDING execution whose owner never started it and went silent is exhausted like a RUNNING
@@ -2215,14 +3848,35 @@ pub async fn a_pending_execution_can_be_exhausted(h: Harness) {
     let ctx = h.scope();
     let id = h.execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    assert_eq!(h.stale(&ctx, THRESHOLD, vec![pending()]).await.len(), 1, "stale while PENDING");
+    assert_eq!(
+        h.stale(&ctx, THRESHOLD, vec![pending()]).await.len(),
+        1,
+        "stale while PENDING"
+    );
 
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 0, reason: "exceeded 0 resume attempts" };
-    assert_eq!(s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, exhaust).await.unwrap(), 0);
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 0,
+        reason: "exceeded 0 resume attempts",
+    };
+    assert_eq!(
+        s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, exhaust)
+            .await
+            .unwrap(),
+        0
+    );
 
     let row = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!((row.execution_status(), row.error.as_str()), (ExecutionStatus::ExecutionStatusFailed, "exceeded 0 resume attempts"));
-    assert!(h.stale(&ctx, THRESHOLD, vec![pending(), running()]).await.is_empty());
+    assert_eq!(
+        (row.execution_status(), row.error.as_str()),
+        (
+            ExecutionStatus::ExecutionStatusFailed,
+            "exceeded 0 resume attempts"
+        )
+    );
+    assert!(h
+        .stale(&ctx, THRESHOLD, vec![pending(), running()])
+        .await
+        .is_empty());
 }
 
 /// An exhaustion CLEARS the owner: the node that last ran the execution fails its next
@@ -2233,20 +3887,42 @@ pub async fn an_exhaustion_clears_the_owner_so_the_last_owners_heartbeat_fails(h
     let ctx = h.scope();
     let id = h.running_execution(&ctx, Some("dead-node")).await;
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
-    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume()).await.unwrap();
-    s.update_heartbeat(&ctx, &id, "node-a").await.expect("the owner beats before the exhaustion");
-    h.control.age_row(&ctx, &id, THRESHOLD as i64 + BACKOFF as i64 + 1).await;
+    s.claim_stale_execution(&ctx, &id, "node-a", THRESHOLD, first_resume())
+        .await
+        .unwrap();
+    s.update_heartbeat(&ctx, &id, "node-a")
+        .await
+        .expect("the owner beats before the exhaustion");
+    h.control
+        .age_row(&ctx, &id, THRESHOLD as i64 + BACKOFF as i64 + 1)
+        .await;
 
-    let exhaust = ClaimDecision::Exhausted { expected_attempts: 1, reason: "exceeded 1 resume attempts: boom" };
-    s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust).await.unwrap();
+    let exhaust = ClaimDecision::Exhausted {
+        expected_attempts: 1,
+        reason: "exceeded 1 resume attempts: boom",
+    };
+    s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, exhaust)
+        .await
+        .unwrap();
 
     let row = s.get_execution(&ctx, &id).await.unwrap();
-    assert_eq!(row.execution_status(), ExecutionStatus::ExecutionStatusFailed);
-    assert!(row.node_id.is_empty(), "the exhausted execution still names {:?}", row.node_id);
+    assert_eq!(
+        row.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
+    assert!(
+        row.node_id.is_empty(),
+        "the exhausted execution still names {:?}",
+        row.node_id
+    );
     assert_eq!(row.error, "exceeded 1 resume attempts: boom");
     for node in ["node-a", "node-b"] {
         let beat = s.update_heartbeat(&ctx, &id, node).await;
-        assert_error!(beat, WorkflowError::ConcurrentUpdate(_), format!("a heartbeat of {node} after the exhaustion"));
+        assert_error!(
+            beat,
+            WorkflowError::ConcurrentUpdate(_),
+            format!("a heartbeat of {node} after the exhaustion")
+        );
     }
 }
 
@@ -2260,8 +3936,14 @@ pub async fn a_heartbeat_and_a_claim_exclude_each_other(h: Harness) {
 
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
     s.update_heartbeat(&ctx, &id, "node-a").await.unwrap();
-    let displaced = s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume()).await;
-    assert_error!(displaced, WorkflowError::ConcurrentUpdate(_), "claiming an execution that just beat");
+    let displaced = s
+        .claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume())
+        .await;
+    assert_error!(
+        displaced,
+        WorkflowError::ConcurrentUpdate(_),
+        "claiming an execution that just beat"
+    );
 
     h.control.backdate_heartbeat(&ctx, &id, 1000).await;
     let (beat, claim) = tokio::join!(
@@ -2269,13 +3951,28 @@ pub async fn a_heartbeat_and_a_claim_exclude_each_other(h: Harness) {
         s.claim_stale_execution(&ctx, &id, "node-b", THRESHOLD, first_resume())
     );
 
-    assert_eq!([beat.is_ok(), claim.is_ok()].iter().filter(|won| **won).count(), 1, "{beat:?} {claim:?}");
+    assert_eq!(
+        [beat.is_ok(), claim.is_ok()]
+            .iter()
+            .filter(|won| **won)
+            .count(),
+        1,
+        "{beat:?} {claim:?}"
+    );
     let row = s.get_execution(&ctx, &id).await.unwrap();
     if claim.is_ok() {
-        assert_error!(beat, WorkflowError::ConcurrentUpdate(_), "the beat of the displaced owner");
+        assert_error!(
+            beat,
+            WorkflowError::ConcurrentUpdate(_),
+            "the beat of the displaced owner"
+        );
         assert_eq!((row.node_id.as_str(), row.resume_attempts), ("node-b", 1));
     } else {
-        assert_error!(claim, WorkflowError::ConcurrentUpdate(_), "the claim against a beat");
+        assert_error!(
+            claim,
+            WorkflowError::ConcurrentUpdate(_),
+            "the claim against a beat"
+        );
         assert_eq!((row.node_id.as_str(), row.resume_attempts), ("node-a", 0));
     }
 }

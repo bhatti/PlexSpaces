@@ -18,9 +18,6 @@ class RegistryActor:
         return {"status": "ok", "actor_type": "registry"}
 ```
 
-**Before SDK**: 101 lines with manual WIT interface  
-**After SDK**: 55 lines with decorators
-
 ## How RegistryFacet Works
 
 RegistryFacet uses **message interception** to provide service discovery:
@@ -127,4 +124,4 @@ facets = [
 - [PlexSpaces Python SDK](../../../../sdks/python/README.md) - SDK documentation
 - [SDK Guide](../../../../docs/sdk.md) - Complete SDK reference
 - [RegistryFacet Documentation](../../../../crates/facet/src/capabilities/registry.rs)
-- [Actor System Documentation](../../../../docs/actor-system.md#registryfacet)
+- [Actor System Documentation](../../../../docs/detailed-design.md#built-in-facets)

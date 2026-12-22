@@ -40,10 +40,10 @@ use async_trait::async_trait;
 use metrics::Counter;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::prost_types;
+use plexspaces_proto::v1::journaling::SideEffectType;
 use plexspaces_service_traits::{
     SideEffectClaim, SideEffectError, SideEffectRecorder, SideEffectStep,
 };
-use plexspaces_proto::v1::journaling::SideEffectType;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -150,7 +150,11 @@ impl ExecutionContextImpl {
         let (ctx, actor_id, counter) = {
             let state = self.state();
             let ctx = state.request_ctx.clone().ok_or(JournalError::NotAttached)?;
-            (ctx, Arc::clone(&state.actor_id), state.entries_appended.clone())
+            (
+                ctx,
+                Arc::clone(&state.actor_id),
+                state.entries_appended.clone(),
+            )
         };
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let journal_entry = JournalEntry {
@@ -237,7 +241,10 @@ impl ExecutionContextImpl {
             None => {
                 message.next_step += 1;
                 message.open.push_back((step, name.to_string()));
-                Ok(SideEffectClaim::Live(SideEffectStep::new(message.sequence, step)))
+                Ok(SideEffectClaim::Live(SideEffectStep::new(
+                    message.sequence,
+                    step,
+                )))
             }
         }
     }
@@ -265,7 +272,10 @@ impl ExecutionContextImpl {
                 message.open.pop_front();
                 Ok(())
             }
-            _ => Err(SideEffectError::OutOfOrder { step: step.index(), name: name.to_string() }),
+            _ => Err(SideEffectError::OutOfOrder {
+                step: step.index(),
+                name: name.to_string(),
+            }),
         }
     }
 }

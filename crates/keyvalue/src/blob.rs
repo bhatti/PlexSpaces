@@ -75,15 +75,19 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
 use object_store::{
-    aws::{AmazonS3Builder, S3ConditionalPut}, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder,
-    local::LocalFileSystem, path::Path as ObjectPath, Error as StoreError, GetResult,
-    ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+    aws::{AmazonS3Builder, S3ConditionalPut},
+    azure::MicrosoftAzureBuilder,
+    gcp::GoogleCloudStorageBuilder,
+    local::LocalFileSystem,
+    path::Path as ObjectPath,
+    Error as StoreError, GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+    UpdateVersion,
 };
-use plexspaces_proto::storage::v1::BlobConfig;
 use plexspaces_common::{
-    key_segment, decode_key_segment, KeyValueStore, KeyValueStoreError, KeyValueStoreResult,
+    decode_key_segment, key_segment, KeyValueStore, KeyValueStoreError, KeyValueStoreResult,
     RequestContext, RequestContextExt,
 };
+use plexspaces_proto::storage::v1::BlobConfig;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,7 +96,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 use crate::error::{
-    config_error, counter_overflow, decode_counter, expiry_epoch_secs, require_tenant, storage_error,
+    config_error, counter_overflow, decode_counter, expiry_epoch_secs, require_tenant,
+    storage_error,
 };
 
 const HEADER_LEN: usize = 8;
@@ -121,7 +126,10 @@ pub fn blob_config_from_env() -> BlobConfig {
         secret_access_key: env::var("BLOB_SECRET_ACCESS_KEY")
             .or_else(|_| env::var("AWS_SECRET_ACCESS_KEY"))
             .unwrap_or_default(),
-        use_ssl: env::var("BLOB_USE_SSL").ok().and_then(|v| v.parse().ok()).unwrap_or(false),
+        use_ssl: env::var("BLOB_USE_SSL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(false),
         prefix: env::var("BLOB_PREFIX").unwrap_or_else(|_| {
             env::var("HOME")
                 .map(|home| format!("{home}/plexspaces/blob"))
@@ -156,7 +164,9 @@ pub fn build_object_store(config: &BlobConfig) -> KeyValueStoreResult<Arc<dyn Ob
             if let Some(path) = non_empty(&config.gcp_service_account_json) {
                 builder = builder.with_service_account_path(path);
             }
-            Ok(Arc::new(builder.build().map_err(storage_error("build GCS store"))?))
+            Ok(Arc::new(
+                builder.build().map_err(storage_error("build GCS store"))?,
+            ))
         }
         "azure" => {
             let account = non_empty(&config.azure_account_name)
@@ -167,7 +177,11 @@ pub fn build_object_store(config: &BlobConfig) -> KeyValueStoreResult<Arc<dyn Ob
             if let Some(key) = non_empty(&config.azure_account_key) {
                 builder = builder.with_access_key(key);
             }
-            Ok(Arc::new(builder.build().map_err(storage_error("build Azure store"))?))
+            Ok(Arc::new(
+                builder
+                    .build()
+                    .map_err(storage_error("build Azure store"))?,
+            ))
         }
         "local" => Ok(Arc::new(
             LocalFileSystem::new_with_prefix("/").map_err(storage_error("build local store"))?,
@@ -182,9 +196,15 @@ fn build_s3(config: &BlobConfig, embedded: bool) -> KeyValueStoreResult<Arc<dyn 
         .with_bucket_name(&config.bucket)
         .with_conditional_put(S3ConditionalPut::ETagMatch);
     match (non_empty(&config.endpoint), embedded) {
-        (None, true) => return Err(config_error("an endpoint is required for the embedded backend")),
+        (None, true) => {
+            return Err(config_error(
+                "an endpoint is required for the embedded backend",
+            ))
+        }
         (Some(endpoint), embedded) => {
-            builder = builder.with_endpoint(endpoint).with_allow_http(!config.use_ssl);
+            builder = builder
+                .with_endpoint(endpoint)
+                .with_allow_http(!config.use_ssl);
             if embedded {
                 builder = builder.with_virtual_hosted_style_request(false);
             }
@@ -200,7 +220,9 @@ fn build_s3(config: &BlobConfig, embedded: bool) -> KeyValueStoreResult<Arc<dyn 
     if let Some(secret) = non_empty(&config.secret_access_key) {
         builder = builder.with_secret_access_key(secret);
     }
-    Ok(Arc::new(builder.build().map_err(storage_error("build S3 store"))?))
+    Ok(Arc::new(
+        builder.build().map_err(storage_error("build S3 store"))?,
+    ))
 }
 
 /// A stored object: expiry (Unix seconds, 0 = none), value, and the version it was read at.
@@ -251,13 +273,19 @@ fn decode_path_segment(segment: &str) -> Option<String> {
     let mut folded = String::new();
     let mut chars = segment.chars();
     while let Some(c) = chars.next() {
-        folded.push(if c == '~' { chars.next()?.to_ascii_uppercase() } else { c });
+        folded.push(if c == '~' {
+            chars.next()?.to_ascii_uppercase()
+        } else {
+            c
+        });
     }
     decode_key_segment(&folded)
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn encode(expires_at: u64, value: &[u8]) -> Bytes {
@@ -311,7 +339,9 @@ impl BlobKVStore {
     async fn lock(&self, path: &ObjectPath) -> tokio::sync::MutexGuard<'_, ()> {
         let mut hasher = DefaultHasher::new();
         path.hash(&mut hasher);
-        self.locks[hasher.finish() as usize % LOCK_STRIPES].lock().await
+        self.locks[hasher.finish() as usize % LOCK_STRIPES]
+            .lock()
+            .await
     }
 
     /// Reads the object at `path`, expired or not.
@@ -330,13 +360,21 @@ impl BlobKVStore {
             KeyValueStoreError::SerializationError("object shorter than its header".into())
         })?;
         let expires_at = u64::from_be_bytes(header.try_into().expect("header is 8 bytes"));
-        Ok(Some(Entry { expires_at, value: value.to_vec(), version }))
+        Ok(Some(Entry {
+            expires_at,
+            value: value.to_vec(),
+            version,
+        }))
     }
 
     /// The expiry stored in the header of the object at `path` (`0` = none), or `None` when the
     /// object does not exist. Reads only the header.
     async fn header_expiry(&self, path: &ObjectPath) -> KeyValueStoreResult<Option<u64>> {
-        let header = match self.object_store.get_range(path, 0..HEADER_LEN as u64).await {
+        let header = match self
+            .object_store
+            .get_range(path, 0..HEADER_LEN as u64)
+            .await
+        {
             Ok(header) => header,
             Err(StoreError::NotFound { .. }) => return Ok(None),
             // A backend refuses a range that starts past a short object's end with a generic
@@ -354,7 +392,10 @@ impl BlobKVStore {
     /// Whether the object at `path` exists and has not expired.
     async fn is_live_object(&self, path: &ObjectPath) -> KeyValueStoreResult<bool> {
         let now = now_secs();
-        Ok(self.header_expiry(path).await?.is_some_and(|at| at == 0 || at > now))
+        Ok(self
+            .header_expiry(path)
+            .await?
+            .is_some_and(|at| at == 0 || at > now))
     }
 
     /// Deletes up to [`SWEEP_LIMIT`] expired objects of `ctx`'s scope. Each candidate is checked
@@ -403,8 +444,15 @@ impl BlobKVStore {
     ) -> KeyValueStoreResult<bool> {
         let mode = observed.map_or(PutMode::Create, PutMode::Update);
         let fallback = matches!(mode, PutMode::Update(_));
-        let opts = PutOptions { mode, ..Default::default() };
-        match self.object_store.put_opts(path, PutPayload::from(body.clone()), opts).await {
+        let opts = PutOptions {
+            mode,
+            ..Default::default()
+        };
+        match self
+            .object_store
+            .put_opts(path, PutPayload::from(body.clone()), opts)
+            .await
+        {
             Ok(_) => Ok(true),
             Err(StoreError::AlreadyExists { .. })
             | Err(StoreError::Precondition { .. })
@@ -430,10 +478,18 @@ impl BlobKVStore {
 impl KeyValueStore for BlobKVStore {
     async fn get(&self, ctx: &RequestContext, key: &str) -> KeyValueStoreResult<Option<Vec<u8>>> {
         require_tenant(ctx)?;
-        Ok(self.read_live(&self.path(ctx, key)?).await?.map(|e| e.value))
+        Ok(self
+            .read_live(&self.path(ctx, key)?)
+            .await?
+            .map(|e| e.value))
     }
 
-    async fn put(&self, ctx: &RequestContext, key: &str, value: Vec<u8>) -> KeyValueStoreResult<()> {
+    async fn put(
+        &self,
+        ctx: &RequestContext,
+        key: &str,
+        value: Vec<u8>,
+    ) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
         let path = self.path(ctx, key)?;
         let _guard = self.lock(&path).await;
@@ -477,7 +533,11 @@ impl KeyValueStore for BlobKVStore {
         Ok(self.read_live(&self.path(ctx, key)?).await?.is_some())
     }
 
-    async fn list_keys(&self, ctx: &RequestContext, prefix: &str) -> KeyValueStoreResult<Vec<String>> {
+    async fn list_keys(
+        &self,
+        ctx: &RequestContext,
+        prefix: &str,
+    ) -> KeyValueStoreResult<Vec<String>> {
         require_tenant(ctx)?;
         let scope = self.scope(ctx)?;
         let metas: Vec<_> = self
@@ -518,10 +578,16 @@ impl KeyValueStore for BlobKVStore {
         }
         let expires_at = current.map_or(0, |e| e.expires_at);
         let observed = entry.map(|e| e.version);
-        self.write_if_unchanged(&path, observed, encode(expires_at, &new_value)).await
+        self.write_if_unchanged(&path, observed, encode(expires_at, &new_value))
+            .await
     }
 
-    async fn increment(&self, ctx: &RequestContext, key: &str, delta: i64) -> KeyValueStoreResult<i64> {
+    async fn increment(
+        &self,
+        ctx: &RequestContext,
+        key: &str,
+        delta: i64,
+    ) -> KeyValueStoreResult<i64> {
         require_tenant(ctx)?;
         let path = self.path(ctx, key)?;
         let _guard = self.lock(&path).await;
@@ -534,7 +600,10 @@ impl KeyValueStore for BlobKVStore {
             };
             let next = current.checked_add(delta).ok_or_else(counter_overflow)?;
             let body = encode(expires_at, &next.to_be_bytes());
-            if self.write_if_unchanged(&path, entry.map(|e| e.version), body).await? {
+            if self
+                .write_if_unchanged(&path, entry.map(|e| e.version), body)
+                .await?
+            {
                 return Ok(next);
             }
         }
@@ -543,7 +612,11 @@ impl KeyValueStore for BlobKVStore {
         ))
     }
 
-    async fn get_ttl(&self, ctx: &RequestContext, key: &str) -> KeyValueStoreResult<Option<Duration>> {
+    async fn get_ttl(
+        &self,
+        ctx: &RequestContext,
+        key: &str,
+    ) -> KeyValueStoreResult<Option<Duration>> {
         require_tenant(ctx)?;
         let now = now_secs();
         let entry = self.read_live(&self.path(ctx, key)?).await?;
@@ -559,10 +632,17 @@ impl KeyValueStore for BlobKVStore {
     ) -> KeyValueStoreResult<Vec<Option<Vec<u8>>>> {
         require_tenant(ctx)?;
         let reads: Vec<_> = keys.iter().map(|key| self.get(ctx, key)).collect();
-        stream::iter(reads).buffered(CONCURRENCY).try_collect().await
+        stream::iter(reads)
+            .buffered(CONCURRENCY)
+            .try_collect()
+            .await
     }
 
-    async fn multi_put(&self, ctx: &RequestContext, pairs: &[(&str, Vec<u8>)]) -> KeyValueStoreResult<()> {
+    async fn multi_put(
+        &self,
+        ctx: &RequestContext,
+        pairs: &[(&str, Vec<u8>)],
+    ) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
         // Sequential, so duplicate keys resolve last-wins like the other backends.
         for (key, value) in pairs {
@@ -586,7 +666,11 @@ mod tests {
     async fn local_filesystem_conforms() {
         let dir = tempfile::tempdir().unwrap();
         let fs = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
-        conformance::all(Arc::new(BlobKVStore::with_object_store("/kv", Arc::new(fs)))).await;
+        conformance::all(Arc::new(BlobKVStore::with_object_store(
+            "/kv",
+            Arc::new(fs),
+        )))
+        .await;
     }
 
     #[tokio::test]
@@ -616,7 +700,11 @@ mod tests {
 
         for object in [&path, &empty] {
             let header = store.header_expiry(object).await.unwrap_err();
-            let read = store.read(object).await.err().expect("a short object is not readable");
+            let read = store
+                .read(object)
+                .await
+                .err()
+                .expect("a short object is not readable");
             for error in [header, read] {
                 assert!(
                     matches!(error, KeyValueStoreError::SerializationError(ref m) if m.contains("shorter than its header")),
@@ -638,13 +726,20 @@ mod tests {
         let all: Vec<_> = memory.list(None).try_collect().await.unwrap();
         assert_eq!(all.len(), 4);
         let scope = store.scope(&ctx).unwrap();
-        assert!(all.iter().all(|m| m.location.as_ref().starts_with(scope.as_ref())));
+        assert!(all
+            .iter()
+            .all(|m| m.location.as_ref().starts_with(scope.as_ref())));
         assert_eq!(store.list_keys(&ctx, "").await.unwrap().len(), 4);
     }
 
     /// Number of objects stored in `memory`.
     async fn object_count(memory: &InMemory) -> usize {
-        memory.list(None).try_collect::<Vec<_>>().await.unwrap().len()
+        memory
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len()
     }
 
     #[tokio::test]
@@ -652,12 +747,25 @@ mod tests {
         let memory = Arc::new(InMemory::new());
         let store = BlobKVStore::with_object_store("/kv", memory.clone());
         let (mine, other) = (ctx("t", "ns"), ctx("t", "other"));
-        store.put_with_ttl(&other, "gone", b"v".to_vec(), Duration::ZERO).await.unwrap();
+        store
+            .put_with_ttl(&other, "gone", b"v".to_vec(), Duration::ZERO)
+            .await
+            .unwrap();
         for i in 0..SWEEP_EVERY - 2 {
-            store.put_with_ttl(&mine, &format!("gone{i}"), b"v".to_vec(), Duration::ZERO).await.unwrap();
+            store
+                .put_with_ttl(&mine, &format!("gone{i}"), b"v".to_vec(), Duration::ZERO)
+                .await
+                .unwrap();
         }
-        assert_eq!(object_count(&memory).await, 63, "nothing is reclaimed before the sweep");
-        store.put_with_ttl(&mine, "live", b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
+        assert_eq!(
+            object_count(&memory).await,
+            63,
+            "nothing is reclaimed before the sweep"
+        );
+        store
+            .put_with_ttl(&mine, "live", b"v".to_vec(), Duration::from_secs(60))
+            .await
+            .unwrap();
         // The 64th TTL write swept `mine`: only its live key and the other scope's object remain.
         assert_eq!(object_count(&memory).await, 2);
         assert_eq!(store.get(&mine, "live").await.unwrap(), Some(b"v".to_vec()));
@@ -670,8 +778,14 @@ mod tests {
         let store = BlobKVStore::with_object_store("/kv", memory.clone());
         let ctx = ctx("t", "ns");
         store.put(&ctx, "plain", b"v".to_vec()).await.unwrap();
-        store.put_with_ttl(&ctx, "leased", b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
-        store.put_with_ttl(&ctx, "lapsed", b"v".to_vec(), Duration::ZERO).await.unwrap();
+        store
+            .put_with_ttl(&ctx, "leased", b"v".to_vec(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        store
+            .put_with_ttl(&ctx, "lapsed", b"v".to_vec(), Duration::ZERO)
+            .await
+            .unwrap();
         store.sweep_expired(&ctx).await.unwrap();
         assert_eq!(object_count(&memory).await, 2);
     }
@@ -691,7 +805,10 @@ mod tests {
         let store = BlobKVStore::with_object_store("/kv", memory.clone());
         let ctx = ctx("t", "ns");
         let path = store.path(&ctx, "k").unwrap();
-        memory.put(&path, PutPayload::from_static(b"abc")).await.unwrap();
+        memory
+            .put(&path, PutPayload::from_static(b"abc"))
+            .await
+            .unwrap();
         assert!(matches!(
             store.get(&ctx, "k").await,
             Err(KeyValueStoreError::SerializationError(_))
@@ -700,7 +817,10 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_and_incomplete_configs_are_rejected() {
-        let mut cfg = BlobConfig { prefix: "/kv".into(), ..Default::default() };
+        let mut cfg = BlobConfig {
+            prefix: "/kv".into(),
+            ..Default::default()
+        };
         cfg.backend = "ftp".into();
         assert!(matches!(
             BlobKVStore::new(&cfg).await,
@@ -741,19 +861,32 @@ mod tests {
         let cfg = BlobConfig {
             backend: "gcp".into(),
             bucket: "bucket".into(),
-            gcp_service_account_json: dir.path().join("missing.json").to_string_lossy().into_owned(),
+            gcp_service_account_json: dir
+                .path()
+                .join("missing.json")
+                .to_string_lossy()
+                .into_owned(),
             ..Default::default()
         };
-        assert!(matches!(build_object_store(&cfg), Err(KeyValueStoreError::StorageError(_))));
+        assert!(matches!(
+            build_object_store(&cfg),
+            Err(KeyValueStoreError::StorageError(_))
+        ));
     }
 
     #[tokio::test]
     async fn names_too_long_for_a_path_segment_are_rejected() {
         let store = BlobKVStore::with_object_store("/kv", Arc::new(InMemory::new()));
         let scope = ctx("t", "ns");
-        let err = store.put(&scope, &"x".repeat(300), b"v".to_vec()).await.unwrap_err();
+        let err = store
+            .put(&scope, &"x".repeat(300), b"v".to_vec())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("too long"), "{err}");
-        let err = store.get(&ctx(&"t".repeat(300), "ns"), "k").await.unwrap_err();
+        let err = store
+            .get(&ctx(&"t".repeat(300), "ns"), "k")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("tenant is too long"), "{err}");
     }
 }

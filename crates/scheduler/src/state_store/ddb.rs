@@ -18,16 +18,13 @@
 
 //! DynamoDB-based scheduling state store implementation.
 //!
-//! ## Purpose
-//! Provides a scalable DynamoDB backend for scheduling request storage
-//! with proper tenant isolation, efficient status queries, and comprehensive observability.
+//! Scalable backend with tenant isolation and cheap status queries.
 //!
 //! ## Design
 //! - **Composite Partition Key**: `{tenant_id}#{namespace}#{request_id}` for tenant isolation
 //! - **GSI for status queries**: `status_created_index` for efficient PENDING queries
 //! - **Auto-table creation**: Creates table with proper schema on initialization
-//! - **Extensible schema**: Uses JSON for metadata, schema_version for future compatibility
-//! - **Production-grade**: Full observability (metrics, tracing, structured logging)
+//! - **Extensible schema**: JSON for metadata, `schema_version` for compatibility
 //!
 //! ## Table Schema
 //! ```text
@@ -61,16 +58,8 @@
 //! `claim_request` is one conditional `UpdateItem` (PENDING, or CLAIMED with a lapsed claim, to
 //! CLAIMED); a failed condition is `Ok(false)`. The expiry comes from the injected clock.
 //!
-//! ## Performance Optimizations
-//! - Batch operations where possible
-//! - Conditional writes for optimistic locking
-//! - Connection pooling via AWS SDK
-//! - Efficient key design for hot partition avoidance
-//!
-//! ## Observability
-//! - Metrics: Operation latency, error rates, throughput
-//! - Tracing: Distributed tracing with tenant context
-//! - Logging: Structured logging with request context
+//! Writes that must not race use conditional expressions; the tenant-prefixed key spreads load
+//! across partitions.
 
 use crate::state_store::{backend_error as backend, SchedulingStateStore, SchedulingStoreError};
 use async_trait::async_trait;
@@ -108,15 +97,27 @@ const CLAIM_CONDITION_EXPRESSION: &str = "attribute_exists(pk) AND (#status = :p
 fn claim_values(claimant: &str, now_ms: i64, lease: Duration) -> HashMap<String, AttributeValue> {
     let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
     HashMap::from([
-        (":pending".to_string(), AttributeValue::S("PENDING".to_string())),
-        (":claimed".to_string(), AttributeValue::S("CLAIMED".to_string())),
-        (":claimant".to_string(), AttributeValue::S(claimant.to_string())),
+        (
+            ":pending".to_string(),
+            AttributeValue::S("PENDING".to_string()),
+        ),
+        (
+            ":claimed".to_string(),
+            AttributeValue::S("CLAIMED".to_string()),
+        ),
+        (
+            ":claimant".to_string(),
+            AttributeValue::S(claimant.to_string()),
+        ),
         (
             ":expires_ms".to_string(),
             AttributeValue::N(now_ms.saturating_add(lease_ms).to_string()),
         ),
         (":now_ms".to_string(), AttributeValue::N(now_ms.to_string())),
-        (":now_secs".to_string(), AttributeValue::N((now_ms / 1000).to_string())),
+        (
+            ":now_secs".to_string(),
+            AttributeValue::N((now_ms / 1000).to_string()),
+        ),
         (":one".to_string(), AttributeValue::N("1".to_string())),
     ])
 }
@@ -187,20 +188,8 @@ pub struct DynamoDBSchedulingStateStore {
 }
 
 impl DynamoDBSchedulingStateStore {
-    /// Create a new DynamoDB scheduling state store.
-    ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `table_name` - DynamoDB table name
-    /// * `endpoint_url` - Optional endpoint URL (for DynamoDB Local testing)
-    /// * `clock` - time source of claim expiry
-    ///
-    /// ## Behavior
-    /// - Creates table if it doesn't exist (idempotent)
-    /// - Creates GSI for efficient status queries
-    ///
-    /// ## Returns
-    /// DynamoDBSchedulingStateStore or error if table creation fails
+    /// Connect and create the table and status GSI when missing (idempotent). `endpoint_url`
+    /// points at DynamoDB Local in tests; `clock` is the time source of claim expiry.
     #[instrument(skip(region, table_name, endpoint_url, clock), fields(region = %region, table_name = %table_name))]
     pub async fn new(
         region: String,
@@ -253,7 +242,7 @@ impl DynamoDBSchedulingStateStore {
     ///
     /// ## Schema
     /// - Partition Key: `pk` (String) - Composite: `{tenant_id}#{namespace}#{request_id}`
-    /// - Sort Key: `sk` (String) - Always "REQUEST" for now (extensibility)
+    /// - Sort Key: `sk` (String) - Always "REQUEST" (reserved for extension)
     /// - GSI: `status_created_index` for efficient status queries
     #[instrument(skip(client), fields(table_name = %table_name))]
     async fn ensure_table_exists(
@@ -470,8 +459,9 @@ impl DynamoDBSchedulingStateStore {
             .to_string();
 
         // Decode requirements from base64
-        let requirements_bytes =
-            general_purpose::STANDARD.decode(&requirements_proto_b64).map_err(backend)?;
+        let requirements_bytes = general_purpose::STANDARD
+            .decode(&requirements_proto_b64)
+            .map_err(backend)?;
         let requirements = plexspaces_proto::v1::actor::ActorResourceRequirements::decode(
             requirements_bytes.as_slice(),
         )
@@ -678,7 +668,10 @@ impl DynamoDBSchedulingStateStore {
                 AttributeValue::N(expires_ms.to_string()),
             );
         }
-        item.insert("attempts".to_string(), AttributeValue::N(request.attempts.to_string()));
+        item.insert(
+            "attempts".to_string(),
+            AttributeValue::N(request.attempts.to_string()),
+        );
 
         Ok(item)
     }
@@ -957,7 +950,9 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
         requests.extend(self.query_status(ctx, "CLAIMED", true, limit).await?);
         requests.sort_by(|a, b| {
             let age = |r: &SchedulingRequest| r.created_at.as_ref().map(|t| t.seconds);
-            age(a).cmp(&age(b)).then_with(|| a.request_id.cmp(&b.request_id))
+            age(a)
+                .cmp(&age(b))
+                .then_with(|| a.request_id.cmp(&b.request_id))
         });
         requests.truncate(limit);
 
@@ -1167,7 +1162,10 @@ impl DynamoDBSchedulingStateStore {
                         }
                     }
                 }
-                Ok(Page { requests, next: result.last_evaluated_key().cloned() })
+                Ok(Page {
+                    requests,
+                    next: result.last_evaluated_key().cloned(),
+                })
             }
         })
         .await
@@ -1216,7 +1214,10 @@ mod tests {
     fn claim_values_expire_one_lease_after_now() {
         let values = claim_values("node-a", 10_000, Duration::from_secs(30));
 
-        assert_eq!(values[":expires_ms"], AttributeValue::N("40000".to_string()));
+        assert_eq!(
+            values[":expires_ms"],
+            AttributeValue::N("40000".to_string())
+        );
         assert_eq!(values[":now_ms"], AttributeValue::N("10000".to_string()));
         assert_eq!(values[":now_secs"], AttributeValue::N("10".to_string()));
         assert_eq!(values[":claimant"], AttributeValue::S("node-a".to_string()));
@@ -1236,15 +1237,17 @@ mod tests {
     }
 
     fn request_named(id: &str) -> SchedulingRequest {
-        SchedulingRequest { request_id: id.to_string(), ..Default::default() }
+        SchedulingRequest {
+            request_id: id.to_string(),
+            ..Default::default()
+        }
     }
 
     fn page(ids: &[&str], next: Option<&str>) -> Page {
         Page {
             requests: ids.iter().map(|id| request_named(id)).collect(),
-            next: next.map(|key| {
-                HashMap::from([("pk".to_string(), AttributeValue::S(key.to_string()))])
-            }),
+            next: next
+                .map(|key| HashMap::from([("pk".to_string(), AttributeValue::S(key.to_string()))])),
         }
     }
 
@@ -1253,10 +1256,15 @@ mod tests {
         let pages = std::sync::Mutex::new(pages.into_iter());
         let starts = std::sync::Mutex::new(Vec::new());
         let found = collect_pages(limit, |start| {
-            starts.lock().unwrap().push(
-                start.map(|key| key["pk"].as_s().unwrap().to_string()),
-            );
-            let next = pages.lock().unwrap().next().expect("fetched past the last page");
+            starts
+                .lock()
+                .unwrap()
+                .push(start.map(|key| key["pk"].as_s().unwrap().to_string()));
+            let next = pages
+                .lock()
+                .unwrap()
+                .next()
+                .expect("fetched past the last page");
             async move { Ok(next) }
         })
         .await
@@ -1267,16 +1275,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_lapsed_claim_on_the_second_page_is_found() {
-        let (ids, starts) =
-            collect(10, vec![page(&[], Some("k1")), page(&["lapsed"], None)]).await;
+        let (ids, starts) = collect(10, vec![page(&[], Some("k1")), page(&["lapsed"], None)]).await;
         assert_eq!(ids, ["lapsed"]);
         assert_eq!(starts, [None, Some("k1".to_string())]);
     }
 
     #[tokio::test]
     async fn paging_stops_at_the_limit_without_fetching_more() {
-        let (ids, starts) =
-            collect(2, vec![page(&["a", "b", "c"], Some("k1"))]).await;
+        let (ids, starts) = collect(2, vec![page(&["a", "b", "c"], Some("k1"))]).await;
         assert_eq!(ids, ["a", "b"]);
         assert_eq!(starts.len(), 1);
     }
@@ -1304,10 +1310,18 @@ mod tests {
         );
     }
 
-    fn item_with_requirements(requirements: Option<AttributeValue>) -> HashMap<String, AttributeValue> {
+    fn item_with_requirements(
+        requirements: Option<AttributeValue>,
+    ) -> HashMap<String, AttributeValue> {
         let mut item = HashMap::from([
-            ("request_id".to_string(), AttributeValue::S("r1".to_string())),
-            ("status".to_string(), AttributeValue::S("PENDING".to_string())),
+            (
+                "request_id".to_string(),
+                AttributeValue::S("r1".to_string()),
+            ),
+            (
+                "status".to_string(),
+                AttributeValue::S("PENDING".to_string()),
+            ),
             ("namespace".to_string(), AttributeValue::S("ns".to_string())),
             ("tenant_id".to_string(), AttributeValue::S("t1".to_string())),
         ]);
@@ -1342,21 +1356,36 @@ mod tests {
     fn a_claimed_item_reads_back_with_its_claim() {
         let requirements = plexspaces_proto::v1::actor::ActorResourceRequirements::default();
         let item = HashMap::from([
-            ("request_id".to_string(), AttributeValue::S("r1".to_string())),
-            ("status".to_string(), AttributeValue::S("CLAIMED".to_string())),
+            (
+                "request_id".to_string(),
+                AttributeValue::S("r1".to_string()),
+            ),
+            (
+                "status".to_string(),
+                AttributeValue::S("CLAIMED".to_string()),
+            ),
             (
                 "requirements_proto_b64".to_string(),
                 AttributeValue::S(general_purpose::STANDARD.encode(requirements.encode_to_vec())),
             ),
             ("namespace".to_string(), AttributeValue::S("ns".to_string())),
             ("tenant_id".to_string(), AttributeValue::S("t1".to_string())),
-            ("claimed_by".to_string(), AttributeValue::S("node-a".to_string())),
-            ("claim_expires_at_ms".to_string(), AttributeValue::N("40250".to_string())),
+            (
+                "claimed_by".to_string(),
+                AttributeValue::S("node-a".to_string()),
+            ),
+            (
+                "claim_expires_at_ms".to_string(),
+                AttributeValue::N("40250".to_string()),
+            ),
         ]);
 
         let request = DynamoDBSchedulingStateStore::item_to_request(&item).unwrap();
 
-        assert_eq!(request.status, SchedulingStatus::SchedulingStatusClaimed as i32);
+        assert_eq!(
+            request.status,
+            SchedulingStatus::SchedulingStatusClaimed as i32
+        );
         assert_eq!(request.claimed_by, "node-a");
         let expires = request.claim_expires_at.unwrap();
         assert_eq!((expires.seconds, expires.nanos), (40, 250_000_000));

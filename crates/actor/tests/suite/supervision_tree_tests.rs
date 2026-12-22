@@ -69,13 +69,20 @@ async fn create_supervisor_with_locator(
     Supervisor::new(
         actor_id_from_legacy_test_id(&id),
         strategy,
-        service_locator.actor_registry().await.expect("actor registry"),
-        service_locator.get_facet_registry().await.expect("facet registry").inner_clone(),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
     )
 }
 
 /// Helper function to create a ChildSpec with sync factory
-fn create_child_spec(id: String, restart: RestartPolicy, ) -> ChildSpec {
+fn create_child_spec(id: String, restart: RestartPolicy) -> ChildSpec {
     let id_for_factory = id.clone();
     let sync_factory: Arc<dyn Fn() -> Result<ActorInstance, ActorError> + Send + Sync> =
         Arc::new(move || {
@@ -88,7 +95,14 @@ fn create_child_spec(id: String, restart: RestartPolicy, ) -> ChildSpec {
                     .build()
                     .expect("Failed to create runtime for child factory");
                 let mailbox = rt
-                    .block_on(Mailbox::new(MailboxConfig::default(), actor_id.clone(), String::new(), String::new(), None, None))
+                    .block_on(Mailbox::new(
+                        MailboxConfig::default(),
+                        actor_id.clone(),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
+                    ))
                     .expect("Failed to create mailbox in factory");
                 rt.block_on(
                     super::test_actor_helpers::actor_with_default_service_locator(
@@ -136,10 +150,22 @@ async fn test_two_level_supervision_tree() {
     let service_locator = create_default_service_locator(None, None).await;
 
     // Create child supervisor (OneForAll)
-    let (child_supervisor, mut child_events) = Supervisor::new(test_actor_id("child-supervisor"), SupervisionStrategy::OneForAll {
+    let (child_supervisor, mut child_events) = Supervisor::new(
+        test_actor_id("child-supervisor"),
+        SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add 2 actors to child supervisor
 
@@ -165,7 +191,10 @@ async fn test_two_level_supervision_tree() {
             max_restarts: 3,
             within_seconds: 60,
         },
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         service_locator
             .get_facet_registry()
             .await
@@ -186,7 +215,6 @@ async fn test_two_level_supervision_tree() {
     let counts = root_supervisor.count_children().await;
     assert_eq!(counts.supervisors, 1);
     assert_eq!(counts.actors, 0);
-
 }
 
 // ============================================================================
@@ -218,7 +246,8 @@ async fn test_three_level_supervision_tree() {
         SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        })
+        },
+    )
     .await;
 
     // Create 2 mid-level supervisors
@@ -227,7 +256,8 @@ async fn test_three_level_supervision_tree() {
         SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        })
+        },
+    )
     .await;
 
     let (mid2_supervisor, mid2_events) = create_supervisor_with_locator(
@@ -235,7 +265,8 @@ async fn test_three_level_supervision_tree() {
         SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
-        })
+        },
+    )
     .await;
 
     // Add actors to mid-level supervisor 1
@@ -298,7 +329,6 @@ async fn test_three_level_supervision_tree() {
         ActorId::from(event2.actor_id.clone()).name(),
         "mid-supervisor-2"
     );
-
 }
 
 // ============================================================================
@@ -330,7 +360,8 @@ async fn test_failure_isolation_across_branches() {
         SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        })
+        },
+    )
     .await;
 
     // Create Branch1 with OneForAll strategy (restarts all children on failure)
@@ -339,7 +370,8 @@ async fn test_failure_isolation_across_branches() {
         SupervisionStrategy::OneForAll {
             max_restarts: 5,
             within_seconds: 60,
-        })
+        },
+    )
     .await;
 
     // Create Branch2 with OneForOne strategy (only restarts failed child)
@@ -348,7 +380,8 @@ async fn test_failure_isolation_across_branches() {
         SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        })
+        },
+    )
     .await;
 
     // Add 2 actors to Branch1
@@ -402,7 +435,6 @@ async fn test_failure_isolation_across_branches() {
     // Note: We need to trigger the failure through the branch1 supervisor
     // Since we don't have direct access to branch1_supervisor after adding it,
     // we'll verify this behavior by checking that only Branch1-related events occur
-
 }
 
 // ============================================================================
@@ -432,20 +464,56 @@ async fn test_cascading_shutdown() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
 
-    let (mut root_supervisor, mut root_events) = Supervisor::new(test_actor_id("root-supervisor"), SupervisionStrategy::OneForOne {
+    let (mut root_supervisor, mut root_events) = Supervisor::new(
+        test_actor_id("root-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
-    let (mid1_supervisor, mid1_events) = Supervisor::new(test_actor_id("mid-supervisor-1"), SupervisionStrategy::OneForOne {
+    let (mid1_supervisor, mid1_events) = Supervisor::new(
+        test_actor_id("mid-supervisor-1"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
-    let (mid2_supervisor, mid2_events) = Supervisor::new(test_actor_id("mid-supervisor-2"), SupervisionStrategy::OneForAll {
+    let (mid2_supervisor, mid2_events) = Supervisor::new(
+        test_actor_id("mid-supervisor-2"),
+        SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     for i in 1..=2 {
         let actor_id = test_actor_id(&format!("actor-{}", i)).to_string();
@@ -556,8 +624,7 @@ async fn test_cascading_shutdown() {
 /// - Parent supervisor intervention
 /// - Multi-level fault tolerance
 #[tokio::test]
-async fn test_failure_escalation_to_parent() {
-}
+async fn test_failure_escalation_to_parent() {}
 
 // ============================================================================
 // TEST 6: Dynamic Supervision Tree Modification
@@ -579,16 +646,40 @@ async fn test_dynamic_tree_modification() {
     // Create root supervisor
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    let (root_supervisor, mut root_events) = Supervisor::new(test_actor_id("root-supervisor"), SupervisionStrategy::OneForOne {
+    let (root_supervisor, mut root_events) = Supervisor::new(
+        test_actor_id("root-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Create and add first mid-level supervisor
-    let (mid1_supervisor, mid1_events) = Supervisor::new(test_actor_id("mid-supervisor-1"), SupervisionStrategy::OneForOne {
+    let (mid1_supervisor, mid1_events) = Supervisor::new(
+        test_actor_id("mid-supervisor-1"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     root_supervisor
         .add_supervisor_child(
@@ -614,10 +705,22 @@ async fn test_dynamic_tree_modification() {
     );
 
     // Create and add second mid-level supervisor dynamically
-    let (mid2_supervisor, mid2_events) = Supervisor::new(test_actor_id("mid-supervisor-2"), SupervisionStrategy::OneForAll {
+    let (mid2_supervisor, mid2_events) = Supervisor::new(
+        test_actor_id("mid-supervisor-2"),
+        SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     root_supervisor
         .add_supervisor_child(
@@ -644,10 +747,22 @@ async fn test_dynamic_tree_modification() {
 
     // Create and add third mid-level supervisor dynamically (after initial setup)
 
-    let (mid3_supervisor, mid3_events) = Supervisor::new(test_actor_id("mid-supervisor-3"), SupervisionStrategy::RestForOne {
+    let (mid3_supervisor, mid3_events) = Supervisor::new(
+        test_actor_id("mid-supervisor-3"),
+        SupervisionStrategy::RestForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     root_supervisor
         .add_supervisor_child(
@@ -671,7 +786,6 @@ async fn test_dynamic_tree_modification() {
         ActorId::from(event.actor_id.clone()).name(),
         "mid-supervisor-3"
     );
-
 }
 
 // ============================================================================
@@ -679,6 +793,6 @@ async fn test_dynamic_tree_modification() {
 // ============================================================================
 
 /// Create a test actor spec (uses the helper function)
-fn create_test_actor(id: String, ) -> ChildSpec {
+fn create_test_actor(id: String) -> ChildSpec {
     create_child_spec(id, RestartPolicy::Permanent)
 }

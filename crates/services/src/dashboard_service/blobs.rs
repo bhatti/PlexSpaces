@@ -105,8 +105,10 @@ impl DashboardServiceImpl {
                 plexspaces_actor::grpc_connection_manager::ServiceType::ServiceNameBlobService,
             )
             .await?;
-        let mut client =
-            plexspaces_actor::grpc_client!(plexspaces_proto::storage::v1::blob_service_client::BlobServiceClient, channel);
+        let mut client = plexspaces_actor::grpc_client!(
+            plexspaces_proto::storage::v1::blob_service_client::BlobServiceClient,
+            channel
+        );
         let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let list_req = plexspaces_proto::storage::v1::ListBlobsRequest {
             name_prefix: req.prefix,
@@ -120,12 +122,13 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(list_req);
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
-        let resp = self.peer_call(
-            "Remote blob list",
-            &req.node_id,
-            client.list_blobs(remote_req),
-        )
-        .await?;
+        let resp = self
+            .peer_call(
+                "Remote blob list",
+                &req.node_id,
+                client.list_blobs(remote_req),
+            )
+            .await?;
         let inner = resp.into_inner();
         let page = inner.page;
         Ok(Response::new(GetBlobsResponse {
@@ -164,12 +167,7 @@ impl DashboardServiceImpl {
             .ok_or_else(|| Status::unavailable("Blob service not available"))?;
 
         match blob_svc
-            .generate_presigned_url(
-                ctx,
-                &req.blob_id,
-                "GET",
-                chrono::Duration::seconds(3600),
-            )
+            .generate_presigned_url(ctx, &req.blob_id, "GET", chrono::Duration::seconds(3600))
             .await
         {
             Ok(Some(url)) => Ok(Response::new(GetBlobPresignedUrlResponse {
@@ -220,8 +218,10 @@ impl DashboardServiceImpl {
                 plexspaces_actor::grpc_connection_manager::ServiceType::ServiceNameBlobService,
             )
             .await?;
-        let mut client =
-            plexspaces_actor::grpc_client!(plexspaces_proto::storage::v1::blob_service_client::BlobServiceClient, channel);
+        let mut client = plexspaces_actor::grpc_client!(
+            plexspaces_proto::storage::v1::blob_service_client::BlobServiceClient,
+            channel
+        );
         let presign_req = plexspaces_proto::storage::v1::GeneratePresignedUrlRequest {
             blob_id: req.blob_id,
             operation: "GET".to_string(),
@@ -229,12 +229,13 @@ impl DashboardServiceImpl {
         };
         let mut remote_req = tonic::Request::new(presign_req);
         *remote_req.metadata_mut() = Self::remote_metadata(ctx);
-        let answer = self.peer_call(
-            "Remote presigned URL",
-            &req.node_id,
-            client.generate_presigned_url(remote_req),
-        )
-        .await;
+        let answer = self
+            .peer_call(
+                "Remote presigned URL",
+                &req.node_id,
+                client.generate_presigned_url(remote_req),
+            )
+            .await;
         match answer {
             Ok(resp) => {
                 let inner = resp.into_inner();
@@ -245,14 +246,12 @@ impl DashboardServiceImpl {
                     error: String::new(),
                 }))
             }
-            Err(failure) => {
-                Ok(Response::new(GetBlobPresignedUrlResponse {
-                    request_id: req.request_id.clone(),
-                    url: String::new(),
-                    error: failure.message().to_string(),
-                    expires_at: None,
-                }))
-            }
+            Err(failure) => Ok(Response::new(GetBlobPresignedUrlResponse {
+                request_id: req.request_id.clone(),
+                url: String::new(),
+                error: failure.message().to_string(),
+                expires_at: None,
+            })),
         }
     }
 }
@@ -271,6 +270,9 @@ mod paging_tests {
         assert!(has_next_page(0, 2, 3));
         assert!(!has_next_page(0, 3, 3));
         assert!(!has_next_page(2, 1, 3));
-        assert!(!has_next_page(5, 0, 3), "an offset past the end is an empty last page");
+        assert!(
+            !has_next_page(5, 0, 3),
+            "an offset past the end is an empty last page"
+        );
     }
 }

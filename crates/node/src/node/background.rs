@@ -71,7 +71,10 @@ impl Node {
         tokio::spawn(async move {
             loop {
                 let jitter_ms = heartbeat_jitter_ms(heartbeat_interval);
-                tokio::time::sleep(tokio::time::Duration::from_millis(heartbeat_interval + jitter_ms)).await;
+                tokio::time::sleep(tokio::time::Duration::from_millis(
+                    heartbeat_interval + jitter_ms,
+                ))
+                .await;
 
                 // Inline heartbeat — no inner spawn needed.  send_heartbeat_with_capacity()
                 // uses spawn_blocking for sysinfo, which runs on the blocking thread pool and
@@ -149,16 +152,25 @@ impl Node {
         ActorRegistry::start_pending_asks_gc(actor_registry.clone());
 
         // Start stale monitor GC background task (default 60s interval).
-        let node_registry = self.service_locator.get_node_registry().await.ok_or_else(|| {
-            NodeError::ConfigError("NodeRegistry is not initialized".to_string())
-        })?;
-        let connections = self.service_locator.get_grpc_connection_manager().await.ok_or_else(|| {
-            NodeError::ConfigError("GrpcConnectionManager is not initialized".to_string())
-        })?;
+        let node_registry = self
+            .service_locator
+            .get_node_registry()
+            .await
+            .ok_or_else(|| NodeError::ConfigError("NodeRegistry is not initialized".to_string()))?;
+        let connections = self
+            .service_locator
+            .get_grpc_connection_manager()
+            .await
+            .ok_or_else(|| {
+                NodeError::ConfigError("GrpcConnectionManager is not initialized".to_string())
+            })?;
         plexspaces_actor::start_monitor_gc_task(
             actor_registry.actor_monitor().clone(),
             self.id.as_str().to_string(),
-            Arc::new(plexspaces_actor::GrpcRemoteActorStates::new(node_registry, connections)),
+            Arc::new(plexspaces_actor::GrpcRemoteActorStates::new(
+                node_registry,
+                connections,
+            )),
             MONITOR_GC_INTERVAL_SECS,
         );
         Ok(())
@@ -166,8 +178,7 @@ impl Node {
 
     /// Starts the periodic passivation of idle virtual actors.
     ///
-    /// ## Purpose
-    /// Runs the virtual actor manager's passivation pass every [`IDLE_PASSIVATION_INTERVAL`];
+    /// Runs the virtual actor manager's passivation pass every `IDLE_PASSIVATION_INTERVAL`;
     /// the manager decides which actors are idle and stops them through the actor factory in
     /// their own tenant scope. `Node::start` calls this once the services exist; `shutdown`
     /// stops the loop before applications stop. Calling it while the loop already runs does
@@ -203,7 +214,6 @@ impl Node {
 
     /// Starts the periodic scan for node registrations whose heartbeats stopped.
     ///
-    /// ## Purpose
     /// The scan reads every stale node registration, which on a large registry is a full scan,
     /// so it runs on its own task at [`stale_scan_interval`] instead of inside the node's own
     /// heartbeat tick. `shutdown` stops it with the node. Calling it while the loop already
@@ -227,7 +237,8 @@ impl Node {
             move || {
                 let (node_id, service_locator) = (node_id.clone(), service_locator.clone());
                 async move {
-                    scan_stale_node_registrations(&node_id, &service_locator, heartbeat_interval).await;
+                    scan_stale_node_registrations(&node_id, &service_locator, heartbeat_interval)
+                        .await;
                 }
             },
         ));
@@ -240,7 +251,6 @@ impl Node {
 
     /// Starts the periodic removal of expired blobs for `service`.
     ///
-    /// ## Purpose
     /// Reads already hide an expired blob, so the reaper only reclaims its object and row. It
     /// runs at the service's configured sweep interval, first one period after start, on its own
     /// task so a slow object store never delays node startup. Several nodes may sweep the same
@@ -271,7 +281,6 @@ impl Node {
 
     /// Starts the health evaluator of `reporter`.
     ///
-    /// ## Purpose
     /// The evaluator re-runs the readiness checkers on the reporter's interval, which keeps the
     /// cache that `Check` reads fresh and pushes status changes to `Watch` streams. It runs on
     /// its own task, owned by the node: `shutdown` stops it only after the final NOT_SERVING is
@@ -440,7 +449,7 @@ mod tests {
         );
         node.start_idle_timeout_monitor();
         node.start_idle_timeout_monitor(); // idempotent
-        // Several ticks with no manager registered: the loop keeps running.
+                                           // Several ticks with no manager registered: the loop keeps running.
         for _ in 0..3 {
             tokio::time::advance(IDLE_PASSIVATION_INTERVAL).await;
         }
@@ -473,15 +482,19 @@ mod tests {
         let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = abandoned.clone();
-        let task = StoppableTask::spawn_periodic(tokio::time::Instant::now(), IDLE_PASSIVATION_INTERVAL, move || {
-            let started_tx = started_tx.clone();
-            let guard = DropFlag(flag.clone());
-            async move {
-                let _guard = guard;
-                started_tx.send(()).unwrap();
-                std::future::pending::<()>().await;
-            }
-        });
+        let task = StoppableTask::spawn_periodic(
+            tokio::time::Instant::now(),
+            IDLE_PASSIVATION_INTERVAL,
+            move || {
+                let started_tx = started_tx.clone();
+                let guard = DropFlag(flag.clone());
+                async move {
+                    let _guard = guard;
+                    started_tx.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
+            },
+        );
         started.recv().await.expect("the first pass started");
 
         // A hang here means the stop waited for the pass; the paused clock fires the timeout.
@@ -489,7 +502,10 @@ mod tests {
             .await
             .expect("stop returns while a pass is still running");
 
-        assert!(abandoned.load(std::sync::atomic::Ordering::SeqCst), "the pass was dropped");
+        assert!(
+            abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            "the pass was dropped"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -515,7 +531,11 @@ mod tests {
         }
         task.stop().await;
 
-        assert_eq!(starts[1] - starts[0], period * 7 / 2, "the slow pass ran to its end");
+        assert_eq!(
+            starts[1] - starts[0],
+            period * 7 / 2,
+            "the slow pass ran to its end"
+        );
         assert!(
             starts[3] - starts[1] >= period * 2,
             "passes after the overrun keep one interval apart: {starts:?}"
@@ -584,10 +604,14 @@ mod tests {
             prefix: dir.path().to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let repository =
-            Arc::new(plexspaces_blob::repository::sql::SqlBlobRepository::new(pool).await.unwrap());
-        let service =
-            plexspaces_blob::BlobService::new(config, repository.clone()).await.unwrap();
+        let repository = Arc::new(
+            plexspaces_blob::repository::sql::SqlBlobRepository::new(pool)
+                .await
+                .unwrap(),
+        );
+        let service = plexspaces_blob::BlobService::new(config, repository.clone())
+            .await
+            .unwrap();
         (Arc::new(service), repository, dir)
     }
 
@@ -614,7 +638,10 @@ mod tests {
         }
         task.stop().await;
 
-        assert!(draws.load(Ordering::SeqCst) >= 3, "each round draws its own delay");
+        assert!(
+            draws.load(Ordering::SeqCst) >= 3,
+            "each round draws its own delay"
+        );
         assert!(ran.recv().await.is_none(), "no pass runs after stop");
     }
 
@@ -655,7 +682,11 @@ mod tests {
 
         reap_expired_blobs(&service).await;
 
-        assert!(repository.list_expired(chrono::Utc::now(), 10).await.unwrap().is_empty());
+        assert!(repository
+            .list_expired(chrono::Utc::now(), 10)
+            .await
+            .unwrap()
+            .is_empty());
         let (live, total) = repository
             .list(&ctx, &plexspaces_blob::ListFilters::default(), 10, 0)
             .await
@@ -706,11 +737,14 @@ mod tests {
 
         node.start_health_evaluator(reporter.clone());
         node.start_health_evaluator(reporter.clone()); // idempotent
-        tokio::time::timeout(plexspaces_test_utils::wait::HANG_GUARD, checker.ran.acquire())
-            .await
-            .expect("the evaluator never ran the checker")
-            .unwrap()
-            .forget();
+        tokio::time::timeout(
+            plexspaces_test_utils::wait::HANG_GUARD,
+            checker.ran.acquire(),
+        )
+        .await
+        .expect("the evaluator never ran the checker")
+        .unwrap()
+        .forget();
 
         node.stop_health_evaluator().await;
         assert!(node.health_evaluator.lock().unwrap().is_none());
@@ -718,7 +752,10 @@ mod tests {
         // A second evaluator left running by the repeated start would keep calling the checker.
         let calls = checker.calls.load(std::sync::atomic::Ordering::SeqCst);
         tokio::time::advance(Duration::from_secs(300)).await;
-        assert_eq!(checker.calls.load(std::sync::atomic::Ordering::SeqCst), calls);
+        assert_eq!(
+            checker.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls
+        );
     }
 
     /// Real time: the node's storage setup does not run under paused time.
@@ -753,7 +790,11 @@ mod tests {
         .unwrap();
         // Started once every readiness checker is registered, right after the node is SERVING.
         wait_for(HANG_GUARD, || async {
-            node.health_evaluator.lock().unwrap().is_some().then_some(())
+            node.health_evaluator
+                .lock()
+                .unwrap()
+                .is_some()
+                .then_some(())
         })
         .await
         .expect("start never started the evaluator");

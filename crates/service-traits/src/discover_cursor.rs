@@ -68,8 +68,7 @@ const MAX_TYPE_DIGITS: usize = 11;
 /// Longest token [`DiscoverCursor::to_token`] can produce: the shared codec's prefix plus the
 /// hex of the type digits, three NUL separators and three maximal key fields. This is the
 /// `max_len` of `page_token` and `next_page_token` in `object_registry.proto`.
-pub const MAX_TOKEN_LEN: usize =
-    paging::max_token_len(MAX_TYPE_DIGITS + 3 + 3 * MAX_KEY_FIELD_LEN);
+pub const MAX_TOKEN_LEN: usize = paging::max_token_len(MAX_TYPE_DIGITS + 3 + 3 * MAX_KEY_FIELD_LEN);
 
 /// Primary key of one registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +183,10 @@ mod tests {
     #[test]
     fn token_round_trips_any_object_id() {
         let cursor = DiscoverCursor::After(key());
-        assert_eq!(DiscoverCursor::from_token(&cursor.to_token()).unwrap(), cursor);
+        assert_eq!(
+            DiscoverCursor::from_token(&cursor.to_token()).unwrap(),
+            cursor
+        );
     }
 
     #[test]
@@ -203,7 +205,10 @@ mod tests {
     #[test]
     fn empty_token_is_the_first_page() {
         assert_eq!(DiscoverCursor::First.to_token(), "");
-        assert_eq!(DiscoverCursor::from_token("").unwrap(), DiscoverCursor::First);
+        assert_eq!(
+            DiscoverCursor::from_token("").unwrap(),
+            DiscoverCursor::First
+        );
     }
 
     #[test]
@@ -225,13 +230,19 @@ mod tests {
             );
         }
         let oversized = format!("v1.{}", "0".repeat(MAX_TOKEN_LEN));
-        assert_eq!(DiscoverCursor::from_token(&oversized), Err(PageTokenError::TooLong));
+        assert_eq!(
+            DiscoverCursor::from_token(&oversized),
+            Err(PageTokenError::TooLong)
+        );
     }
 
     #[test]
     fn non_numeric_type_is_rejected() {
         let hex: String = "x\0t\0n\0id".bytes().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(DiscoverCursor::from_token(&format!("v1.{hex}")), Err(PageTokenError::Malformed));
+        assert_eq!(
+            DiscoverCursor::from_token(&format!("v1.{hex}")),
+            Err(PageTokenError::Malformed)
+        );
     }
 
     #[test]
@@ -243,8 +254,14 @@ mod tests {
         let any_ns = RequestContext::new_without_auth("tenant-a".into(), String::new());
         assert!(cursor.check_scope(&own).is_ok());
         assert!(cursor.check_scope(&any_ns).is_ok());
-        assert_eq!(cursor.check_scope(&other_tenant), Err(PageTokenError::WrongTenant));
-        assert_eq!(cursor.check_scope(&other_ns), Err(PageTokenError::WrongNamespace));
+        assert_eq!(
+            cursor.check_scope(&other_tenant),
+            Err(PageTokenError::WrongTenant)
+        );
+        assert_eq!(
+            cursor.check_scope(&other_ns),
+            Err(PageTokenError::WrongNamespace)
+        );
         assert!(cursor.check_scope(&RequestContext::system_admin()).is_ok());
         assert!(DiscoverCursor::First.check_scope(&other_tenant).is_ok());
     }

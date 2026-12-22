@@ -63,7 +63,11 @@ fn undeploy_limit(
     declared: Option<Duration>,
     node_grace: Duration,
 ) -> Duration {
-    bounded_shutdown_limit(positive_duration(request).or(declared).unwrap_or(node_grace))
+    bounded_shutdown_limit(
+        positive_duration(request)
+            .or(declared)
+            .unwrap_or(node_grace),
+    )
 }
 
 impl ApplicationServiceImpl {
@@ -72,13 +76,19 @@ impl ApplicationServiceImpl {
         request: Request<UndeployApplicationRequest>,
     ) -> Result<Response<UndeployApplicationResponse>, Status> {
         // Extract RequestContext for observability (tenant_id in logs)
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         let tenant_id = ctx.tenant_id().to_string();
 
         let req = request.into_inner();
 
         // OBSERVABILITY: Record metrics and log undeployment attempt
-        self.count_application_event("plexspaces_node_application_undeploy_attempts_total", &tenant_id, ctx.namespace());
+        self.count_application_event(
+            "plexspaces_node_application_undeploy_attempts_total",
+            &tenant_id,
+            ctx.namespace(),
+        );
         tracing::info!(
             application_id = %req.application_id,
             tenant_id = %tenant_id,
@@ -129,10 +139,16 @@ impl ApplicationServiceImpl {
         self.evict_wasm_module(&req.application_id, module_hash.as_deref())
             .await;
 
-        self.remove_wasm_app_directory(&tenant_id, &req.application_id).await;
+        self.remove_wasm_app_directory(&tenant_id, &req.application_id)
+            .await;
 
         // OBSERVABILITY: Log successful undeployment
-        self.count_established_event("plexspaces_node_application_undeploy_success_total", &tenant_id, ctx.namespace()).await;
+        self.count_established_event(
+            "plexspaces_node_application_undeploy_success_total",
+            &tenant_id,
+            ctx.namespace(),
+        )
+        .await;
         tracing::info!(
             application_id = %req.application_id,
             "Application undeployed successfully"
@@ -168,7 +184,12 @@ impl ApplicationServiceImpl {
             )));
         }
 
-        self.count_established_event("plexspaces_node_application_undeploy_success_total", tenant_id, namespace).await;
+        self.count_established_event(
+            "plexspaces_node_application_undeploy_success_total",
+            tenant_id,
+            namespace,
+        )
+        .await;
         tracing::info!(
             application_id = %req.application_id,
             "Application undeployed successfully (stateless cleanup)"
@@ -316,7 +337,9 @@ impl ApplicationServiceImpl {
 
         let virtual_cleanup =
             if let Some(manager) = self.service_locator.virtual_actor_manager().await {
-                manager.unregister_namespace(ctx.tenant_id(), &namespace).await
+                manager
+                    .unregister_namespace(ctx.tenant_id(), &namespace)
+                    .await
             } else {
                 plexspaces_actor::virtual_actor_manager::VirtualActorNamespaceCleanup::default()
             };
@@ -363,9 +386,13 @@ impl ApplicationServiceImpl {
                 + purged_records
                 + removed_registrations as u64)
         } else {
-Err(crate::internal_failure::internal_failure(
+            Err(crate::internal_failure::internal_failure(
                 "undeploy cleanup",
-                &format!("'{}' had failed steps: {}", application_id, cleanup_errors.join("; ")),
+                &format!(
+                    "'{}' had failed steps: {}",
+                    application_id,
+                    cleanup_errors.join("; ")
+                ),
             ))
         }
     }
@@ -399,9 +426,18 @@ mod tests {
     #[test]
     fn a_zero_or_missing_request_timeout_falls_to_the_spec() {
         let declared = Some(Duration::from_secs(40));
-        assert_eq!(undeploy_limit(proto_secs(0).as_ref(), declared, GRACE), Duration::from_secs(40));
-        assert_eq!(undeploy_limit(proto_secs(-1).as_ref(), declared, GRACE), Duration::from_secs(40));
-        assert_eq!(undeploy_limit(None, declared, GRACE), Duration::from_secs(40));
+        assert_eq!(
+            undeploy_limit(proto_secs(0).as_ref(), declared, GRACE),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            undeploy_limit(proto_secs(-1).as_ref(), declared, GRACE),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            undeploy_limit(None, declared, GRACE),
+            Duration::from_secs(40)
+        );
     }
 
     #[test]
@@ -415,8 +451,16 @@ mod tests {
         let maximum =
             Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
         let one_year = 365 * 24 * 60 * 60;
-        for request in [proto_secs(i64::MAX), proto_secs(one_year), proto_secs(1 << 61)] {
-            assert_eq!(undeploy_limit(request.as_ref(), None, GRACE), maximum, "{request:?}");
+        for request in [
+            proto_secs(i64::MAX),
+            proto_secs(one_year),
+            proto_secs(1 << 61),
+        ] {
+            assert_eq!(
+                undeploy_limit(request.as_ref(), None, GRACE),
+                maximum,
+                "{request:?}"
+            );
         }
         // A declared or node limit too large for the clamp at its source is cut here as well.
         assert_eq!(undeploy_limit(None, Some(Duration::MAX), GRACE), maximum);
@@ -463,15 +507,30 @@ mod tests {
         // grace. The application is handed that limit less a fifth (at most 5 s) kept for its
         // force-stop.
         let cases = [
-            ("by-request", proto_secs(7), proto_secs(40), Duration::from_millis(5_600)),
+            (
+                "by-request",
+                proto_secs(7),
+                proto_secs(40),
+                Duration::from_millis(5_600),
+            ),
             ("by-declared", None, proto_secs(40), Duration::from_secs(35)),
             ("by-grace", None, None, Duration::from_secs(20)),
         ];
         for (name, request, declared, expected) in cases {
             let limits = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".to_string(), name.to_string());
+            let ctx = plexspaces_actor::RequestContext::new_without_auth(
+                "acme".to_string(),
+                name.to_string(),
+            );
             manager
-                .register(&ctx, Box::new(RecordsStopLimit { name, declared, limits: limits.clone() }))
+                .register(
+                    &ctx,
+                    Box::new(RecordsStopLimit {
+                        name,
+                        declared,
+                        limits: limits.clone(),
+                    }),
+                )
                 .await
                 .unwrap();
             manager.start(&ctx, name).await.unwrap();
@@ -504,10 +563,7 @@ mod tests {
         fn version(&self) -> &str {
             "1.0.0"
         }
-        async fn start(
-            &mut self,
-            _node: Arc<dyn ApplicationNode>,
-        ) -> Result<(), AppError> {
+        async fn start(&mut self, _node: Arc<dyn ApplicationNode>) -> Result<(), AppError> {
             Ok(())
         }
         async fn stop(&mut self, _limit: Duration) -> Result<(), AppError> {
@@ -533,7 +589,16 @@ mod tests {
         let manager = Arc::new(ApplicationManagerImpl::new());
         manager.set_node_context(Arc::new(NoopNode)).await;
         locator.register_application_manager(manager.clone()).await;
-        (ApplicationServiceImpl::new(locator, None, GRACE, std::sync::Arc::new(plexspaces_actor::NoMetricScopes)).with_application_manager(manager.clone()), manager)
+        (
+            ApplicationServiceImpl::new(
+                locator,
+                None,
+                GRACE,
+                std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+            )
+            .with_application_manager(manager.clone()),
+            manager,
+        )
     }
 
     fn undeploy_request(tenant: &str, application_id: &str) -> Request<UndeployApplicationRequest> {
@@ -673,13 +738,22 @@ mod tests {
             plexspaces_actor::RequestContext::new_without_auth("acme".to_string(), name.to_string())
         };
         manager
-            .register(&ctx("db"), Box::new(Dependent { name: "db", dependencies: vec![] }))
+            .register(
+                &ctx("db"),
+                Box::new(Dependent {
+                    name: "db",
+                    dependencies: vec![],
+                }),
+            )
             .await
             .unwrap();
         manager
             .register(
                 &ctx("web"),
-                Box::new(Dependent { name: "web", dependencies: vec!["db".to_string()] }),
+                Box::new(Dependent {
+                    name: "web",
+                    dependencies: vec!["db".to_string()],
+                }),
             )
             .await
             .unwrap();
@@ -694,11 +768,13 @@ mod tests {
         assert_eq!(response.stopped_applications, ["web", "db"]);
         // Only the undeployed application is unregistered; its dependent stays, stopped.
         assert_eq!(
-            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &ctx("web"), "web").await,
+            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &ctx("web"), "web")
+                .await,
             Some(plexspaces_proto::v1::application::ApplicationState::ApplicationStateStopped)
         );
         assert_eq!(
-            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &ctx("db"), "db").await,
+            plexspaces_actor::ApplicationManager::get_state(manager.as_ref(), &ctx("db"), "db")
+                .await,
             None
         );
     }

@@ -16,45 +16,29 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Monitor and link state management.
+//! Monitor and link state: who watches whom, and the messages sent when an actor ends.
 //!
-//! This module provides:
-//! - [`CTRL_MSG_PREFIX`] / [`is_ctrl_message`]: control-message convention (`__` prefix)
-//! - [`MonitorLink`]: records a monitoring relationship (who receives `__DOWN__`)
-//! - [`ActorMonitor`]: owns all monitor and link state; CRUD operations for both
-//! - [`create_down_message`]: builds the `__DOWN__` mailbox message
-//! - [`create_exit_message`]: builds the `__EXIT__` mailbox message
-//! - [`create_ping_message`] / [`create_pong_message`]: liveness probe messages
-//! - [`exit_reason_to_string`]: converts `ExitReason` to header string
-//! - [`LocalOnlyActorService`]: no-op ActorService for tests / early startup
-//! - [`start_monitor_gc_task`]: background GC that prunes stale remote monitor entries
+//! - A **monitor** is a one-way watch. When the watched actor ends for any reason, the watcher
+//!   gets one `__DOWN__` message. Nothing else happens; the watcher decides what to do.
+//! - A **link** is two-way. When either actor ends with an error, the other gets an `__EXIT__`
+//!   message. Normal and shutdown exits do not travel over links (as in Erlang).
 //!
-//! # Design: Erlang-style semantics, message-passing delivery
+//! Both notifications are ordinary mailbox messages (control messages, see [`CTRL_MSG_PREFIX`]),
+//! not a separate signal channel. `ActorRegistry` owns one [`ActorMonitor`], delegates the
+//! add/remove calls to it and runs the notification dispatch itself.
 //!
-//! Monitor and link follow **Erlang/OTP** ideas (one-way watch vs bidirectional
-//! propagation on abnormal exit), but **all** notifications are ordinary **mailbox
-//! messages** (`__DOWN__`, `__EXIT__`) delivered through the same path as other
-//! actor traffic — there is no separate OS signal or out-of-band “signal plane”
-//! as in some Erlang implementations.
+//! Invariants:
+//! - State is keyed by tenant and actor (`ScopedActorKey`), so tenants that reuse an actor id
+//!   never see, watch or notify each other's actors.
+//! - A monitor keeps the `RequestContext` of the call that created it and replays it when the
+//!   `__DOWN__` is delivered, so tenant and namespace follow the same rules as other
+//!   cross-node traffic.
+//! - Every table is bounded (`MAX_*` constants) because watchers can be guest code or remote
+//!   supervisors.
 //!
-//! A **monitor** is a one-way, unidirectional watch.  When the watched actor
-//! terminates for *any* reason (normal, error, killed), a single `__DOWN__`
-//! message is delivered to the monitoring actor's mailbox.  There is no default
-//! kill behaviour — the monitoring actor decides what to do.
-//!
-//! Each monitor stores the [`RequestContext`] from the **call that established the
-//! monitor** (gRPC metadata + JWT via [`crate::request_context_from_grpc_request`], or
-//! an explicit caller context). That context is replayed on outbound delivery so
-//! tenant and namespace follow the same design as other cross-node actor traffic.
-//!
-//! A **link** is bidirectional: when either linked actor terminates with an
-//! *error* exit, the other receives an `__EXIT__` message.  Normal / Shutdown
-//! exits do **not** propagate over links (Erlang semantics).
-//!
-//! All state (monitors map, links map) lives here in [`ActorMonitor`], keyed by tenant and actor
-//! (`ScopedActorKey`): tenants that run actors with the same id never see, watch or receive
-//! notifications for each other's actors. `ActorRegistry` delegates monitor/link CRUD
-//! operations to an embedded `ActorMonitor` instance and owns the notification dispatch logic.
+//! Also here: builders for `__DOWN__`, `__EXIT__`, `__PING__` and `__PONG__` messages,
+//! [`exit_reason_to_string`], a no-op [`LocalOnlyActorService`] for tests and early startup, and
+//! the stale-monitor GC from `remote_states` ([`start_monitor_gc_task`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -66,8 +50,6 @@ use crate::{ActorId, RequestContext, RequestContextExt};
 use plexspaces_proto::common::v1::Message;
 use plexspaces_service_traits::SpawnedActorRef;
 use ulid::Ulid;
-
-// ─── Control-message convention ──────────────────────────────────────────────
 
 /// Message types whose names start with this prefix are **control messages**.
 ///
@@ -141,8 +123,6 @@ impl From<LinkError> for crate::actor_registry::ActorRegistryError {
     }
 }
 
-// ─── Data types ──────────────────────────────────────────────────────────────
-
 /// A single monitoring relationship.
 ///
 /// Stored per monitored actor in [`ActorMonitor`].  When the monitored actor
@@ -157,8 +137,6 @@ pub struct MonitorLink {
     /// Request scope from the monitor-establishing call (JWT tenant, request namespace, etc.).
     pub monitoring_context: RequestContext,
 }
-
-// ─── ActorMonitor ─────────────────────────────────────────────────────────────
 
 /// Owns all monitor and link state for a node.
 ///
@@ -179,7 +157,8 @@ pub struct ActorMonitor {
     /// (tenant, local watcher) → monitors whose remote call is still running; each accepts at most
     /// one DOWN that overtakes its reply (the peer picks the reference; docs/security.md).
     /// Std mutex, never held across an await. Lock order: `outgoing` first.
-    pending_outgoing: Arc<std::sync::Mutex<HashMap<ScopedActorKey, HashMap<ActorId, PendingMonitors>>>>,
+    pending_outgoing:
+        Arc<std::sync::Mutex<HashMap<ScopedActorKey, HashMap<ActorId, PendingMonitors>>>>,
 }
 
 /// The remote monitor calls of one (watcher, target) that have not returned yet.
@@ -253,8 +232,12 @@ impl ActorMonitor {
 
     /// Locks the recorded outgoing monitors; a poisoned lock still holds consistent data (every
     /// critical section is a plain map update).
-    fn lock_outgoing(&self) -> std::sync::MutexGuard<'_, HashMap<ScopedActorKey, HashSet<(ActorId, String)>>> {
-        self.outgoing.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_outgoing(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<ScopedActorKey, HashSet<(ActorId, String)>>> {
+        self.outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Announces a remote monitor call of `watcher_id` on `target_id` before it is made, so a DOWN
@@ -269,13 +252,23 @@ impl ActorMonitor {
     ) -> Result<(), MonitorError> {
         let key = ScopedActorKey::new(ctx, watcher_id);
         let outgoing = self.lock_outgoing();
-        let mut pending = self.pending_outgoing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .pending_outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recorded = outgoing.get(&key).map_or(0, HashSet::len);
-        let announced = pending.get(&key).map_or(0, |targets| targets.values().map(|p| p.calls).sum());
+        let announced = pending
+            .get(&key)
+            .map_or(0, |targets| targets.values().map(|p| p.calls).sum());
         if recorded + announced >= MAX_MONITORED_TARGETS_PER_WATCHER {
             return Err(MonitorError::WatcherLimit);
         }
-        pending.entry(key).or_default().entry(target_id.clone()).or_default().calls += 1;
+        pending
+            .entry(key)
+            .or_default()
+            .entry(target_id.clone())
+            .or_default()
+            .calls += 1;
         Ok(())
     }
 
@@ -295,21 +288,37 @@ impl ActorMonitor {
         // Nothing is recorded for a call whose announcement is gone (the watcher stopped) or that
         // a DOWN already answered, whatever reference the reply carries.
         if let (Some(monitor_ref), true, false) = (monitor_ref, announced, answered) {
-            outgoing.entry(key).or_default().insert((target_id.clone(), monitor_ref.to_string()));
+            outgoing
+                .entry(key)
+                .or_default()
+                .insert((target_id.clone(), monitor_ref.to_string()));
         }
     }
 
     /// Closes a call announced by [`Self::begin_outgoing_monitor`] whose peer call failed, so
     /// nothing is recorded.
-    pub fn abandon_outgoing_monitor(&self, ctx: &RequestContext, watcher_id: &ActorId, target_id: &ActorId) {
+    pub fn abandon_outgoing_monitor(
+        &self,
+        ctx: &RequestContext,
+        watcher_id: &ActorId,
+        target_id: &ActorId,
+    ) {
         self.close_call(&ScopedActorKey::new(ctx, watcher_id), target_id, None);
     }
 
     /// Takes one call out of the announcement of (`key`, `target_id`). Returns whether the
     /// announcement existed and whether a DOWN had answered this call: the one with the reply's
     /// reference, or else any DOWN beyond what the remaining calls can own.
-    fn close_call(&self, key: &ScopedActorKey, target_id: &ActorId, monitor_ref: Option<&str>) -> (bool, bool) {
-        let mut pending = self.pending_outgoing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn close_call(
+        &self,
+        key: &ScopedActorKey,
+        target_id: &ActorId,
+        monitor_ref: Option<&str>,
+    ) -> (bool, bool) {
+        let mut pending = self
+            .pending_outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut announced, mut answered) = (false, false);
         if let Some(targets) = pending.get_mut(key) {
             if let Some(entry) = targets.get_mut(target_id) {
@@ -374,7 +383,10 @@ impl ActorMonitor {
             }
         }
         // A DOWN that overtook the reply of a monitor call still running for this pair.
-        let mut pending = self.pending_outgoing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .pending_outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending
             .get_mut(&key)
             .and_then(|targets| targets.get_mut(target_id))
@@ -387,8 +399,6 @@ impl ActorMonitor {
                 true
             })
     }
-
-    // ── Monitor CRUD ──────────────────────────────────────────────────────────
 
     /// Register a one-way watch: `monitor_id` will receive `__DOWN__` when
     /// `target_id` terminates. The watch lives in the tenant of `monitoring_context`.
@@ -422,10 +432,16 @@ impl ActorMonitor {
             return Err(MonitorError::TargetLimit);
         }
         let watched = table.by_watcher.get(&watcher);
-        if watched.is_some_and(|targets| !targets.contains(&target) && targets.len() >= MAX_MONITORED_TARGETS_PER_WATCHER) {
+        if watched.is_some_and(|targets| {
+            !targets.contains(&target) && targets.len() >= MAX_MONITORED_TARGETS_PER_WATCHER
+        }) {
             return Err(MonitorError::WatcherLimit);
         }
-        table.by_target.entry(target.clone()).or_default().push(link);
+        table
+            .by_target
+            .entry(target.clone())
+            .or_default()
+            .push(link);
         table.by_watcher.entry(watcher).or_default().insert(target);
         drop(table);
         tracing::debug!(
@@ -451,9 +467,8 @@ impl ActorMonitor {
         let Some(links) = table.by_target.get_mut(&target) else {
             return;
         };
-        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(links)
-            .into_iter()
-            .partition(|link| {
+        let (removed, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(links).into_iter().partition(|link| {
                 link.monitor_ref == monitor_ref && link.monitoring_actor_id == *watcher_id
             });
         *links = kept;
@@ -490,7 +505,11 @@ impl ActorMonitor {
     /// Remove the monitors on the actors `target_ids` of `tenant_id`. Used by the stale-monitor
     /// GC, whose liveness answer is per tenant and actor id: another tenant's monitors on an
     /// actor with the same id stay.
-    pub(crate) async fn remove_monitors_for_targets(&self, tenant_id: &str, target_ids: &[ActorId]) {
+    pub(crate) async fn remove_monitors_for_targets(
+        &self,
+        tenant_id: &str,
+        target_ids: &[ActorId],
+    ) {
         if target_ids.is_empty() {
             return;
         }
@@ -507,7 +526,10 @@ impl ActorMonitor {
     pub async fn cleanup_monitors_for_actor(&self, ctx: &RequestContext, actor_id: &ActorId) {
         let own = ScopedActorKey::new(ctx, actor_id);
         self.lock_outgoing().remove(&own);
-        self.pending_outgoing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&own);
+        self.pending_outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&own);
         let mut table = self.monitors.write().await;
         // As the target (the common path).
         table.remove_target(&own);
@@ -543,8 +565,6 @@ impl ActorMonitor {
         self.monitors.read().await.by_watcher.len()
     }
 
-    // ── Link CRUD ─────────────────────────────────────────────────────────────
-
     /// Add a bidirectional link between two actors of the tenant of `ctx`, bounded by
     /// [`MAX_LINKS_PER_ACTOR`]. Returns whether this call added a link (`false`: it existed).
     pub async fn add_link(
@@ -559,11 +579,14 @@ impl ActorMonitor {
         let mut links = self.links.write().await;
         let key1 = ScopedActorKey::new(ctx, actor1_id);
         let key2 = ScopedActorKey::new(ctx, actor2_id);
-        let has = |links: &HashMap<ScopedActorKey, Vec<ActorId>>, key: &ScopedActorKey, peer: &ActorId| {
-            links.get(key).is_some_and(|v| v.contains(peer))
-        };
+        let has =
+            |links: &HashMap<ScopedActorKey, Vec<ActorId>>,
+             key: &ScopedActorKey,
+             peer: &ActorId| { links.get(key).is_some_and(|v| v.contains(peer)) };
         let full = |links: &HashMap<ScopedActorKey, Vec<ActorId>>, key: &ScopedActorKey| {
-            links.get(key).is_some_and(|v| v.len() >= MAX_LINKS_PER_ACTOR)
+            links
+                .get(key)
+                .is_some_and(|v| v.len() >= MAX_LINKS_PER_ACTOR)
         };
         let add1 = !has(&links, &key1, actor2_id);
         let add2 = !has(&links, &key2, actor1_id);
@@ -582,7 +605,12 @@ impl ActorMonitor {
 
     /// Remove the bidirectional link between two actors of the tenant of `ctx`. Returns whether
     /// a link existed.
-    pub async fn remove_link(&self, ctx: &RequestContext, actor1_id: &ActorId, actor2_id: &ActorId) -> bool {
+    pub async fn remove_link(
+        &self,
+        ctx: &RequestContext,
+        actor1_id: &ActorId,
+        actor2_id: &ActorId,
+    ) -> bool {
         let mut links = self.links.write().await;
         let mut removed = false;
         for (actor, peer) in [(actor1_id, actor2_id), (actor2_id, actor1_id)] {
@@ -634,8 +662,6 @@ impl Default for ActorMonitor {
         Self::new()
     }
 }
-
-// ─── Message constructors ────────────────────────────────────────────────────
 
 /// Build a `__DOWN__` message (Erlang-style `{'DOWN', Ref, process, Pid, Reason}`).
 ///
@@ -779,8 +805,6 @@ pub fn create_pong_message(ping: &Message) -> Message {
         ..Default::default()
     }
 }
-
-// ─── LocalOnlyActorService ────────────────────────────────────────────────────
 
 /// No-op `ActorService` used when no real service is available (tests, early startup).
 ///
@@ -941,30 +965,62 @@ mod tests {
     async fn cleaning_up_a_terminated_actor_removes_it_as_target_and_as_watcher_only() {
         let monitor = ActorMonitor::new();
         let (a, b, c) = (actor("a", "n"), actor("b", "n"), actor("c", "n"));
-        monitor.add_monitor(&b, &a, "a-watches-b".into(), scope("t1")).await.unwrap();
-        monitor.add_monitor(&c, &a, "a-watches-c".into(), scope("t1")).await.unwrap();
-        monitor.add_monitor(&c, &b, "b-watches-c".into(), scope("t1")).await.unwrap();
-        monitor.add_monitor(&a, &c, "c-watches-a".into(), scope("t1")).await.unwrap();
-        monitor.add_monitor(&a, &c, "other-tenant".into(), scope("t2")).await.unwrap();
+        monitor
+            .add_monitor(&b, &a, "a-watches-b".into(), scope("t1"))
+            .await
+            .unwrap();
+        monitor
+            .add_monitor(&c, &a, "a-watches-c".into(), scope("t1"))
+            .await
+            .unwrap();
+        monitor
+            .add_monitor(&c, &b, "b-watches-c".into(), scope("t1"))
+            .await
+            .unwrap();
+        monitor
+            .add_monitor(&a, &c, "c-watches-a".into(), scope("t1"))
+            .await
+            .unwrap();
+        monitor
+            .add_monitor(&a, &c, "other-tenant".into(), scope("t2"))
+            .await
+            .unwrap();
 
         monitor.cleanup_monitors_for_actor(&scope("t1"), &a).await;
 
-        assert!(monitor.get_monitors(&scope("t1"), &a).await.is_empty(), "a as target");
-        assert!(monitor.get_monitors(&scope("t1"), &b).await.is_empty(), "a no longer watches b");
+        assert!(
+            monitor.get_monitors(&scope("t1"), &a).await.is_empty(),
+            "a as target"
+        );
+        assert!(
+            monitor.get_monitors(&scope("t1"), &b).await.is_empty(),
+            "a no longer watches b"
+        );
         let on_c = monitor.get_monitors(&scope("t1"), &c).await;
         assert_eq!(on_c.len(), 1, "only b still watches c");
         assert_eq!(on_c[0].monitoring_actor_id, b);
-        assert_eq!(monitor.get_monitors(&scope("t2"), &a).await.len(), 1, "other tenants are untouched");
+        assert_eq!(
+            monitor.get_monitors(&scope("t2"), &a).await.len(),
+            1,
+            "other tenants are untouched"
+        );
     }
 
     #[tokio::test]
     async fn only_the_watcher_that_set_a_monitor_can_remove_it() {
         let monitor = ActorMonitor::new();
         let (a, b, c) = (actor("a", "n"), actor("b", "n"), actor("c", "n"));
-        monitor.add_monitor(&b, &a, "one".into(), scope("t1")).await.unwrap();
+        monitor
+            .add_monitor(&b, &a, "one".into(), scope("t1"))
+            .await
+            .unwrap();
 
         monitor.remove_monitor(&scope("t1"), &b, &c, "one").await;
-        assert_eq!(monitor.get_monitors(&scope("t1"), &b).await.len(), 1, "c is not the watcher");
+        assert_eq!(
+            monitor.get_monitors(&scope("t1"), &b).await.len(),
+            1,
+            "c is not the watcher"
+        );
 
         monitor.remove_monitor(&scope("t1"), &b, &a, "one").await;
         assert!(monitor.get_monitors(&scope("t1"), &b).await.is_empty());
@@ -974,17 +1030,34 @@ mod tests {
     async fn the_reverse_index_does_not_leak_after_demonitor_and_cleanup() {
         let monitor = ActorMonitor::new();
         let (a, b) = (actor("a", "n"), actor("b", "n"));
-        monitor.add_monitor(&b, &a, "one".into(), scope("t1")).await.unwrap();
-        monitor.add_monitor(&b, &a, "two".into(), scope("t1")).await.unwrap();
+        monitor
+            .add_monitor(&b, &a, "one".into(), scope("t1"))
+            .await
+            .unwrap();
+        monitor
+            .add_monitor(&b, &a, "two".into(), scope("t1"))
+            .await
+            .unwrap();
 
         monitor.remove_monitor(&scope("t1"), &b, &a, "one").await;
-        assert_eq!(monitor.indexed_watchers().await, 1, "a still watches b through the second monitor");
+        assert_eq!(
+            monitor.indexed_watchers().await,
+            1,
+            "a still watches b through the second monitor"
+        );
         monitor.remove_monitor(&scope("t1"), &b, &a, "two").await;
         assert_eq!(monitor.indexed_watchers().await, 0);
 
-        monitor.add_monitor(&b, &a, "three".into(), scope("t1")).await.unwrap();
+        monitor
+            .add_monitor(&b, &a, "three".into(), scope("t1"))
+            .await
+            .unwrap();
         monitor.cleanup_monitors_for_actor(&scope("t1"), &b).await;
-        assert_eq!(monitor.indexed_watchers().await, 0, "removing the target drops its watchers' index entries");
+        assert_eq!(
+            monitor.indexed_watchers().await,
+            0,
+            "removing the target drops its watchers' index entries"
+        );
     }
 
     #[tokio::test]
@@ -992,7 +1065,10 @@ mod tests {
         let monitor = ActorMonitor::new();
         let (a, b) = (actor("a", "n"), actor("b", "n"));
         for _ in 0..3 {
-            monitor.add_monitor(&b, &a, "one".into(), scope("t1")).await.unwrap();
+            monitor
+                .add_monitor(&b, &a, "one".into(), scope("t1"))
+                .await
+                .unwrap();
         }
         assert_eq!(monitor.get_monitors(&scope("t1"), &b).await.len(), 1);
     }
@@ -1002,19 +1078,42 @@ mod tests {
         let monitor = ActorMonitor::new();
         let watcher = actor("watcher", "n");
         for i in 0..MAX_MONITORED_TARGETS_PER_WATCHER {
-            monitor.add_monitor(&actor(&format!("t{i}"), "n"), &watcher, "r".into(), scope("t1")).await.unwrap();
+            monitor
+                .add_monitor(
+                    &actor(&format!("t{i}"), "n"),
+                    &watcher,
+                    "r".into(),
+                    scope("t1"),
+                )
+                .await
+                .unwrap();
         }
-        let refused = monitor.add_monitor(&actor("one-more", "n"), &watcher, "r".into(), scope("t1")).await;
+        let refused = monitor
+            .add_monitor(&actor("one-more", "n"), &watcher, "r".into(), scope("t1"))
+            .await;
         assert_eq!(refused, Err(MonitorError::WatcherLimit));
         // A further watch on a target it already watches is not a new target.
-        monitor.add_monitor(&actor("t0", "n"), &watcher, "r2".into(), scope("t1")).await.unwrap();
+        monitor
+            .add_monitor(&actor("t0", "n"), &watcher, "r2".into(), scope("t1"))
+            .await
+            .unwrap();
 
         let target = actor("popular", "n");
         for i in 0..MAX_WATCHERS_PER_TARGET {
-            monitor.add_monitor(&target, &actor(&format!("w{i}"), "n"), "r".into(), scope("t1")).await.unwrap();
+            monitor
+                .add_monitor(
+                    &target,
+                    &actor(&format!("w{i}"), "n"),
+                    "r".into(),
+                    scope("t1"),
+                )
+                .await
+                .unwrap();
         }
         assert_eq!(
-            monitor.add_monitor(&target, &actor("late", "n"), "r".into(), scope("t1")).await,
+            monitor
+                .add_monitor(&target, &actor("late", "n"), "r".into(), scope("t1"))
+                .await,
             Err(MonitorError::TargetLimit)
         );
     }
@@ -1023,7 +1122,9 @@ mod tests {
     async fn an_outgoing_monitor_is_consumed_once_and_only_by_its_own_triple() {
         let monitor = ActorMonitor::new();
         let (watcher, target, other) = (actor("w", "n"), actor("t", "n"), actor("o", "n"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r1"));
 
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &other, "r1"));
@@ -1040,7 +1141,9 @@ mod tests {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "n"));
 
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r1"));
 
         assert!(monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
@@ -1052,7 +1155,9 @@ mod tests {
         let watcher = actor("w", "n");
         for i in 0..MAX_MONITORED_TARGETS_PER_WATCHER {
             let target = actor(&format!("t{i}"), "n");
-            monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+            monitor
+                .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+                .unwrap();
             monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r"));
         }
         assert_eq!(
@@ -1060,15 +1165,21 @@ mod tests {
             Err(MonitorError::WatcherLimit)
         );
 
-        monitor.cleanup_monitors_for_actor(&scope("t1"), &watcher).await;
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &actor("more", "n")).unwrap();
+        monitor
+            .cleanup_monitors_for_actor(&scope("t1"), &watcher)
+            .await;
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &actor("more", "n"))
+            .unwrap();
     }
 
     #[tokio::test]
     async fn a_second_down_with_the_same_reference_in_the_reply_window_is_refused() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         assert!(monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
     }
@@ -1077,7 +1188,9 @@ mod tests {
     async fn one_announced_call_accepts_one_overtaking_down_whatever_its_reference() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         assert!(monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "forged"));
         // The reply carries another reference, but the call was already answered by a DOWN.
@@ -1089,8 +1202,12 @@ mod tests {
     async fn a_call_finishing_after_its_watcher_stopped_records_nothing() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
-        monitor.cleanup_monitors_for_actor(&scope("t1"), &watcher).await;
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
+        monitor
+            .cleanup_monitors_for_actor(&scope("t1"), &watcher)
+            .await;
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r1"));
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
         assert!(monitor.lock_outgoing().is_empty());
@@ -1100,13 +1217,23 @@ mod tests {
     async fn cancelling_an_outgoing_monitor_removes_only_a_recorded_one_and_opens_no_down_window() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         // A call is running: a demonitor must not take the call's one DOWN slot.
         monitor.cancel_outgoing_monitor(&scope("t1"), &watcher, &target, "r9");
-        assert!(monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"), "the slot is free");
-        assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r2"), "and was one");
+        assert!(
+            monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"),
+            "the slot is free"
+        );
+        assert!(
+            !monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r2"),
+            "and was one"
+        );
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r1"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r1"));
         monitor.cancel_outgoing_monitor(&scope("t1"), &watcher, &target, "r1");
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
@@ -1116,7 +1243,9 @@ mod tests {
     async fn an_abandoned_announcement_is_closed_without_recording() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         monitor.abandon_outgoing_monitor(&scope("t1"), &watcher, &target);
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
         assert!(monitor.pending_outgoing.lock().unwrap().is_empty());
@@ -1126,7 +1255,9 @@ mod tests {
     async fn the_window_of_one_pair_does_not_accept_a_down_of_another_pair() {
         let monitor = ActorMonitor::new();
         let (watcher, target, other) = (actor("w", "n"), actor("t", "other"), actor("o", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &other, "r1"));
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &actor("w2", "n"), &target, "r1"));
         assert!(!monitor.forget_outgoing_monitor(&scope("t2"), &watcher, &target, "r1"));
@@ -1137,7 +1268,9 @@ mod tests {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
         for _ in 0..2 {
-            monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+            monitor
+                .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+                .unwrap();
         }
         let accepted = |reference: &'static str| {
             let (monitor, watcher, target) = (&monitor, &watcher, &target);
@@ -1155,7 +1288,9 @@ mod tests {
     async fn a_down_that_overtakes_the_monitor_reply_is_accepted_once_and_not_recorded() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         // The DOWN arrives before the call returns the reference.
         assert!(monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r1"));
@@ -1166,11 +1301,15 @@ mod tests {
     async fn a_failed_monitor_call_leaves_nothing_behind_and_a_finished_one_is_recorded() {
         let monitor = ActorMonitor::new();
         let (watcher, target) = (actor("w", "n"), actor("t", "other"));
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, None);
         assert!(!monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r1"));
 
-        monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &target).unwrap();
+        monitor
+            .begin_outgoing_monitor(&scope("t1"), &watcher, &target)
+            .unwrap();
         monitor.finish_outgoing_monitor(&scope("t1"), &watcher, &target, Some("r2"));
         assert!(monitor.forget_outgoing_monitor(&scope("t1"), &watcher, &target, "r2"));
     }
@@ -1180,7 +1319,9 @@ mod tests {
         let monitor = ActorMonitor::new();
         let watcher = actor("w", "n");
         for i in 0..MAX_MONITORED_TARGETS_PER_WATCHER {
-            monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &actor(&format!("t{i}"), "x")).unwrap();
+            monitor
+                .begin_outgoing_monitor(&scope("t1"), &watcher, &actor(&format!("t{i}"), "x"))
+                .unwrap();
         }
         assert_eq!(
             monitor.begin_outgoing_monitor(&scope("t1"), &watcher, &actor("more", "x")),
@@ -1193,13 +1334,35 @@ mod tests {
         let monitor = ActorMonitor::new();
         let hub = actor("hub", "n");
         for i in 0..MAX_LINKS_PER_ACTOR {
-            assert!(monitor.add_link(&scope("t1"), &hub, &actor(&format!("p{i}"), "n")).await.unwrap());
+            assert!(monitor
+                .add_link(&scope("t1"), &hub, &actor(&format!("p{i}"), "n"))
+                .await
+                .unwrap());
         }
-        assert!(!monitor.add_link(&scope("t1"), &hub, &actor("p0", "n")).await.unwrap());
-        assert_eq!(monitor.add_link(&scope("t1"), &hub, &actor("late", "n")).await, Err(LinkError::LimitReached));
-        assert_eq!(monitor.add_link(&scope("t1"), &hub, &hub).await, Err(LinkError::SelfLink));
-        assert!(monitor.remove_link(&scope("t1"), &hub, &actor("p0", "n")).await);
-        assert!(!monitor.remove_link(&scope("t1"), &hub, &actor("p0", "n")).await);
+        assert!(!monitor
+            .add_link(&scope("t1"), &hub, &actor("p0", "n"))
+            .await
+            .unwrap());
+        assert_eq!(
+            monitor
+                .add_link(&scope("t1"), &hub, &actor("late", "n"))
+                .await,
+            Err(LinkError::LimitReached)
+        );
+        assert_eq!(
+            monitor.add_link(&scope("t1"), &hub, &hub).await,
+            Err(LinkError::SelfLink)
+        );
+        assert!(
+            monitor
+                .remove_link(&scope("t1"), &hub, &actor("p0", "n"))
+                .await
+        );
+        assert!(
+            !monitor
+                .remove_link(&scope("t1"), &hub, &actor("p0", "n"))
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1215,6 +1378,10 @@ mod tests {
         assert!(monitor.get_links(&scope("t1"), &a).await.is_empty());
         assert_eq!(monitor.get_links(&scope("t1"), &b).await, vec![c.clone()]);
         assert_eq!(monitor.get_links(&scope("t1"), &c).await, vec![b.clone()]);
-        assert_eq!(monitor.get_links(&scope("t2"), &b).await, vec![a], "other tenants are untouched");
+        assert_eq!(
+            monitor.get_links(&scope("t2"), &b).await,
+            vec![a],
+            "other tenants are untouched"
+        );
     }
 }

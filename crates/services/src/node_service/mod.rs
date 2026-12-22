@@ -16,23 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! NodeService - gRPC service for node management
+//! gRPC `NodeService`: registration and discovery, health and metrics, capacity, application
+//! listing and connect/disconnect. Reaches the node through the `ServiceLocator`.
 //!
-//! ## Purpose
-//! Provides centralized node management operations including:
-//! - Node registration and discovery
-//! - Health and metrics reporting
-//! - Capacity calculation
-//! - Application listing
-//!
-//! ## Design
-//! - Uses ServiceLocator for accessing required services
-//! - Replaces direct Node methods with gRPC service
-//! - Supports pagination and streaming for scalability
-//!
-//! ## Security
-//! - Masks secrets in ReleaseSpec responses (passwords, API keys, tokens)
-//! - Uses `plexspaces_actor::mask_release_spec` for consistent masking
+//! `ReleaseSpec` responses go through `plexspaces_actor::mask_release_spec`, so passwords, API
+//! keys and tokens never leave the node.
 //!
 //! ## Layout
 //! - `service`: [`NodeServiceImpl`], its constructors and shared helpers.

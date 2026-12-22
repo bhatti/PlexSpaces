@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots GameRoom after each message.
+// MarshalStateWASM snapshots GameRoom for a checkpoint.
 func (a *GameRoom) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"room_id":             a.RoomID,

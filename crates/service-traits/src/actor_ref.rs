@@ -18,10 +18,8 @@
 
 //! Lightweight actor reference.
 //!
-//! `SpawnedActorRef` is a pure data type — it carries only the structured identity
-//! of an actor and has no service dependencies. Methods that need to actually
-//! communicate with the actor live in `plexspaces-actor`'s richer `ActorRef`
-//! implementation (which wraps a mailbox and message sender).
+//! `SpawnedActorRef` is data only (an `ActorId`). To send messages use `plexspaces-actor`'s
+//! `ActorRef`, which wraps the mailbox or transport.
 
 use crate::{ActorId, ActorIdError};
 use serde::{Deserialize, Serialize};

@@ -30,12 +30,8 @@ use serde_json::Value;
 use super::config::{config_priority, default_metadata};
 use crate::ServiceLocator;
 
-/// Factory for creating BlobStorageFacet instances.
-///
-/// ## Purpose
-/// Creates facets over the node's blob service. The blob service is registered after the
-/// facet factories at node start, so it is looked up when a facet is created (an actor
-/// attaches only after start), not when the factory is built.
+/// Builds `BlobStorageFacet`s over the node's blob service. The service registers after the
+/// factories at node start, so it is looked up per facet (actors attach only after start).
 pub struct BlobStorageFacetFactory {
     service_locator: Arc<dyn ServiceLocator>,
 }

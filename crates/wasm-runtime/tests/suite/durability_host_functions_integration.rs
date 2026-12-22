@@ -83,7 +83,10 @@ mod tests {
 
         // Tenant B starts from an empty journal and has no checkpoint of its own.
         assert_eq!(
-            durability_b.get_sequence(test_context("", "")).await.unwrap(),
+            durability_b
+                .get_sequence(test_context("", ""))
+                .await
+                .unwrap(),
             0
         );
         assert_eq!(
@@ -94,7 +97,10 @@ mod tests {
             1
         );
         assert_eq!(
-            durability_a.get_sequence(test_context("", "")).await.unwrap(),
+            durability_a
+                .get_sequence(test_context("", ""))
+                .await
+                .unwrap(),
             2
         );
         assert_eq!(

@@ -25,15 +25,23 @@ async fn test_init_called_before_message_loop() {
     let actor_impl = ComprehensiveLifecycleActor::new();
     let init_called = actor_impl.init_called.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -52,15 +60,23 @@ async fn test_init_called_only_once() {
     let actor_impl = ComprehensiveLifecycleActor::new();
     let init_call_count = actor_impl.init_call_count.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -80,15 +96,23 @@ async fn test_init_failure_prevents_start() {
     let actor_impl = ComprehensiveLifecycleActor::new()
         .with_init_error("init failed: database connection error".to_string());
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let result = actor.start().await;
@@ -103,15 +127,23 @@ async fn test_init_failure_prevents_start() {
 async fn test_init_success_allows_start() {
     let actor_impl = ComprehensiveLifecycleActor::new();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let result = actor.start().await;
@@ -131,15 +163,23 @@ async fn test_init_called_before_any_messages() {
     let actor_impl = ComprehensiveLifecycleActor::new();
     let init_called = actor_impl.init_called.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");

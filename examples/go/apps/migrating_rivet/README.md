@@ -2,6 +2,8 @@
 
 Game matchmaking service demonstrating Rivet-style virtual actors for multiplayer game rooms.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Purpose
 
 This example demonstrates:
@@ -159,3 +161,7 @@ Granularity:         9.0x (compute/coordinate)
 - [Rivet Documentation](https://github.com/rivet-dev/rivet)
 - [PlexSpaces VirtualActorFacet](../../../../crates/journaling/src/virtual_actor_facet.rs)
 - [PlexSpaces DurabilityFacet](../../../../crates/journaling/src/durability_facet/mod.rs)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

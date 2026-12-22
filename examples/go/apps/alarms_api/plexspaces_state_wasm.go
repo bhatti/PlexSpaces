@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots RequestQueue after each message.
+// MarshalStateWASM snapshots RequestQueue for a checkpoint.
 func (a *RequestQueue) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"items":             stateEnc_Slice_QueueItem(a.Items),

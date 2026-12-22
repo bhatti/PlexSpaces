@@ -16,119 +16,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Mailbox API
+// Per-actor message queue: configuration, priority levels, backpressure, deduplication and
+// TTL, plus stats and admin messages.
 //
-// ## Purpose
-// Manages message queuing and delivery for actors with configurable semantics.
-// Mailboxes provide the messaging substrate that enables asynchronous actor
-// communication with backpressure, priority, and deduplication support.
-//
-// ## Architecture Context
-// This proto file supports **Pillar 2 (Erlang/OTP Philosophy)** of PlexSpaces.
-// It provides the messaging foundation that enables:
-// - Asynchronous message delivery (fire-and-forget)
-// - Priority-based message processing (system > high > normal > low)
-// - Bounded queues with backpressure (prevent memory exhaustion)
-// - Message deduplication (at-most-once semantics)
-// - Message expiration (TTL to prevent stale messages)
-//
-// ### Integration with Other Pillars
-// - **Pillar 1 (TupleSpace)**: Alternative to direct messaging for decoupled communication
-// - **Pillar 3 (Durability)**: Mailbox operations journaled for replay after failures
-// - **Pillar 4 (WASM)**: WASM actors have mailboxes just like native actors
-// - **Pillar 5 (Firecracker)**: Mailboxes can span VM boundaries for isolation
-//
-// ## Component Interactions
-// - **Used by**: All actors for receiving messages
-// - **Depends on**: common.proto (actor IDs, metadata, QoS levels)
-// - **Provides**: Message queue abstraction for actor communication
-//
-// ## Design Decisions
-// - **Why four mailbox types**:
-//   - FIFO: Predictable ordering (most common, default)
-//   - PRIORITY: Urgent messages first (system messages, control plane)
-//   - BOUNDED: Memory safety (prevents OOM from message floods)
-//   - UNBOUNDED: Simplest (development, low-traffic scenarios)
-//
-// - **Why six priority levels**:
-//   - SYSTEM (10): Lifecycle, supervision (always processed first)
-//   - HIGHEST (5): Critical business operations
-//   - HIGH (4): Important but not critical
-//   - NORMAL (3): Default priority (most messages)
-//   - LOW (2): Background tasks, cleanup
-//   - LOWEST (1): Bulk operations, analytics
-//
-// - **Why three backpressure strategies** (consolidated in common.proto):
-//   - ERROR: Explicit failure (caller handles overflow; default)
-//   - DROP_OLDEST: Time-sensitive data (latest is most valuable)
-//   - DROP_NEWEST: Queue-like semantics (preserve order)
-//
-// - **Why message deduplication**:
-//   - Network retries can create duplicates
-//   - At-most-once semantics without complex protocols
-//   - Configurable window (balance memory vs accuracy)
-//
-// - **Why message TTL**:
-//   - Prevents processing stale messages (e.g., 5-minute-old price quote)
-//   - Automatic cleanup of unprocessed messages
-//   - Bounded memory growth
-//
-// ## Mailbox Type Comparison
-//
-// ### FIFO (Default)
-// ```
-// Enqueue: [A, B, C, D]
-// Dequeue: A → B → C → D (strict order)
-//
-// Use when: Order matters (e.g., event processing, state machines)
-// ```
-//
-// ### PRIORITY
-// ```
-// Enqueue: [normal:A, high:B, system:C, low:D]
-// Dequeue: C → B → A → D (priority order)
-//
-// Use when: Some messages more urgent (e.g., health checks, shutdown signals)
-// ```
-//
-// ### BOUNDED (capacity=3)
-// ```
-// Current: [A, B, C] (full)
-// Enqueue D: Apply backpressure strategy
-//   - ERROR: Return error to sender (default)
-//   - DROP_OLDEST: Remove A, add D → [B, C, D]
-//   - DROP_NEWEST: Reject D → [A, B, C]
-//
-// Use when: Memory safety critical (prevent OOM)
-// ```
-//
-// ### UNBOUNDED
-// ```
-// Enqueue: [A, B, C, D, ... unlimited]
-//
-// Use when: Development, low traffic, controlled environments
-// WARNING: Can cause OOM in production
-// ```
-//
-// ## Backpressure Strategy Comparison
-//
-// ### ERROR (Default for bounded)
-// - Returns error immediately to the sender
-// - Pro: Explicit failure handling, no deadlock risk
-// - Con: Caller must handle retry logic
-// - Use: When sender needs to know about overflow and decide how to proceed
-//
-// ### DROP_OLDEST
-// - Remove oldest message, add new one
-// - Pro: Always accepts new messages
-// - Con: Can lose important old messages
-// - Use: Real-time data (sensor readings, prices)
-//
-// ### DROP_NEWEST
-// - Reject new message, keep queue unchanged
-// - Pro: Preserves FIFO order
-// - Con: New messages rejected
-// - Use: Sequential processing where order critical
+// Design notes:
+// - Mailbox types: FIFO (default, strict order), PRIORITY (urgent first, e.g. control and
+//   shutdown signals), BOUNDED (fixed capacity, protects memory) and UNBOUNDED (simplest;
+//   can run out of memory under load, so avoid it in production).
+// - Priority levels, highest first: SYSTEM (10, lifecycle and supervision, always first),
+//   HIGHEST (5), HIGH (4), NORMAL (3, default), LOW (2), LOWEST (1).
+// - Backpressure when a bounded queue is full (defined in common.proto): ERROR (default,
+//   the sender sees the failure and decides), DROP_OLDEST (keep the latest, for real-time
+//   data) or DROP_NEWEST (reject the new message, keeps FIFO order).
+// - Deduplication drops retried duplicates within a configurable window (memory vs accuracy).
+// - TTL discards messages that went stale before being processed (a 5-minute-old quote).
 
 // Code generated by protoc-gen-go. DO NOT EDIT.
 // versions:
@@ -346,17 +247,9 @@ func (OrderingStrategy) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_mailbox_mailbox_proto_rawDescGZIP(), []int{2}
 }
 
-// Mailbox error types
-//
-// ## Purpose
-// Defines error types for mailbox operations.
-// Used in error responses and for error handling in mailbox service.
-// Mailbox error types
-//
-// ## Client handling
-//   - MAILBOX_ERROR_FULL: transient; retry after `retry-after-ms` gRPC trailer (default 100 ms).
-//     Maps to gRPC RESOURCE_EXHAUSTED (code 8) which is in the default retry list.
-//   - All other errors: non-retryable unless otherwise noted.
+// Mailbox error codes. MAILBOX_ERROR_FULL is transient: retry after the `retry-after-ms`
+// gRPC trailer (default 100 ms); it maps to RESOURCE_EXHAUSTED (code 8), which is in the
+// default retry list. All other errors are not retryable unless noted.
 type MailboxError int32
 
 const (
@@ -438,25 +331,16 @@ func (MailboxError) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_mailbox_mailbox_proto_rawDescGZIP(), []int{3}
 }
 
-// Mailbox configuration
+// Mailbox configuration.
 //
-// ## Bounded-queue semantics
-// When `capacity` > 0 and the in-memory channel is used, the mailbox is bounded.
-// Calls to `tell()` or `ask()` that arrive when the queue is full receive
-// gRPC status `RESOURCE_EXHAUSTED` (code 8) with `retry_after_ms` set in the
-// trailing metadata so clients know how long to back off.
+// Bounded queues: when `capacity` > 0 and the in-memory channel is used, `tell()` and `ask()`
+// on a full queue fail with gRPC `RESOURCE_EXHAUSTED` (code 8) and `retry_after_ms` in the
+// trailing metadata so clients know how long to back off. Persistent backends (Redis, Kafka,
+// SQS) are unbounded by default; set `capacity` there only if the backend supports it.
 //
-// Persistent backends (Redis, Kafka, SQS) are inherently unbounded by default;
-// set `capacity` there only if the backend supports it.
-//
-// ## Environment variable overrides
-// All numeric limits can be overridden at runtime via environment variables:
-//
-//	PLEXSPACES_MAILBOX_CAPACITY          → capacity
-//	PLEXSPACES_MAILBOX_MAX_CAPACITY      → max_capacity (hard upper bound)
-//	PLEXSPACES_MAILBOX_RETRY_AFTER_MS    → retry_after_ms (backpressure hint)
-//
-// These are read once at node startup. Useful in k8s/Docker via the env: block.
+// Environment overrides, read once at node start: PLEXSPACES_MAILBOX_CAPACITY (capacity),
+// PLEXSPACES_MAILBOX_MAX_CAPACITY (hard upper bound) and PLEXSPACES_MAILBOX_RETRY_AFTER_MS
+// (backpressure hint).
 type MailboxConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Type of mailbox

@@ -18,7 +18,6 @@
 
 //! # Object Registry gRPC Service Handler
 //!
-//! ## Purpose
 //! Implements the `ObjectRegistry` tonic service trait so the registry is
 //! accessible over the network from SDKs, WIT components, and peer nodes.
 //!
@@ -26,23 +25,22 @@
 //! - `register`: supports `enforce_unique_alias`; returns `existing_grpc_address`
 //!   and `existing_object_id` on alias conflict so callers can forward directly.
 //! - `lookup`: routes to alias-based lookup when `alias` is set in the request.
-//! - `discover`: maps DiscoverRequest fields to the service-trait `discover()`.
+//! - `discover`: maps DiscoverRequest fields (including the namespace filter and keyset cursor) to the service-trait `discover()`.
 //! - `heartbeat` / `batch_heartbeat`: update `last_heartbeat` and reset failure count.
 //! - `list_object_types`: returns exact per-type counts by paging through `discover`.
 
 use async_trait::async_trait;
-use plexspaces_actor::object_registry::ObjectRegistryError;
-use plexspaces_actor::{DiscoverCursor, DiscoverOptions, ServiceLocator as ServiceLocatorTrait};
-use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_actor::grpc_request_context::{
     authorize, authorize_if_canonical, derive, listable_namespaces,
 };
+use plexspaces_actor::object_registry::ObjectRegistryError;
+use plexspaces_actor::{DiscoverCursor, DiscoverOptions, ServiceLocator as ServiceLocatorTrait};
+use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::object_registry::v1::{
     object_registry_server::ObjectRegistry as ObjectRegistryGrpc, BatchHeartbeatRequest,
-    BatchHeartbeatResponse, DiscoverRequest, DiscoverResponse, HeartbeatRequest,
-    HeartbeatResponse, ListObjectTypesRequest, ListObjectTypesResponse, LookupRequest,
-    LookupResponse, ObjectType, ObjectTypeSummary, RegisterRequest, RegisterResponse,
-    UnregisterRequest, UnregisterResponse,
+    BatchHeartbeatResponse, DiscoverRequest, DiscoverResponse, HeartbeatRequest, HeartbeatResponse,
+    ListObjectTypesRequest, ListObjectTypesResponse, LookupRequest, LookupResponse, ObjectType,
+    ObjectTypeSummary, RegisterRequest, RegisterResponse, UnregisterRequest, UnregisterResponse,
 };
 use plexspaces_service_traits::{DiscoverPage, DiscoverQuery, ObjectRegistry, RegisterResult};
 use std::sync::Arc;
@@ -95,7 +93,9 @@ async fn count_by_type(
 /// anything else is internal.
 fn registry_status(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Status {
     match error.downcast_ref::<ObjectRegistryError>() {
-        Some(ObjectRegistryError::InvalidInput(message)) => Status::invalid_argument(message.clone()),
+        Some(ObjectRegistryError::InvalidInput(message)) => {
+            Status::invalid_argument(message.clone())
+        }
         // The backend's own text (table names, connection details) stays in the log.
         _ => {
             tracing::error!(%error, "object registry call failed");
@@ -114,6 +114,7 @@ pub struct ObjectRegistryServiceImpl {
 }
 
 impl ObjectRegistryServiceImpl {
+    /// A handler serving `registry`; `service_locator` resolves request contexts.
     pub fn new(
         registry: Arc<dyn ObjectRegistry>,
         service_locator: Arc<dyn ServiceLocatorTrait>,
@@ -179,7 +180,11 @@ impl ObjectRegistryServiceImpl {
         )
         .await
         .map_err(|e| {
-            plexspaces_actor::request_context_status(&e, plexspaces_actor::FallbackStatus::Unauthenticated, "")
+            plexspaces_actor::request_context_status(
+                &e,
+                plexspaces_actor::FallbackStatus::Unauthenticated,
+                "",
+            )
         })
     }
 
@@ -220,7 +225,10 @@ impl ObjectRegistryServiceImpl {
         authorize_named(&caller, body)?;
         let named = named_namespace(&caller, body.namespace);
         if !named.is_empty() {
-            return Ok((in_body_tenant(derive(&caller, named)?, body.tenant_id), None));
+            return Ok((
+                in_body_tenant(derive(&caller, named)?, body.tenant_id),
+                None,
+            ));
         }
         let scope = listable_namespaces(&caller);
         Ok((in_body_tenant(caller, body.tenant_id), scope))
@@ -275,7 +283,9 @@ fn authorize_named(caller: &RequestContext, body: &Named<'_>) -> Result<(), Stat
     if !body.namespace.is_empty() {
         authorize(caller, body.namespace)?;
     }
-    body.object_ids.iter().try_for_each(|id| authorize_if_canonical(caller, id))
+    body.object_ids
+        .iter()
+        .try_for_each(|id| authorize_if_canonical(caller, id))
 }
 
 #[async_trait]
@@ -375,10 +385,12 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
             // The typed error decides, never its text: a storage failure whose message happens
             // to say "not found" must not read as a successful no-op.
             Err(e) => match e.downcast_ref::<ObjectRegistryError>() {
-                Some(ObjectRegistryError::ObjectNotFound(_)) => Ok(Response::new(UnregisterResponse {
-                    request_id: body.request_id.clone(),
-                    unregistered: false,
-                })),
+                Some(ObjectRegistryError::ObjectNotFound(_)) => {
+                    Ok(Response::new(UnregisterResponse {
+                        request_id: body.request_id.clone(),
+                        unregistered: false,
+                    }))
+                }
                 _ => Err(registry_status(e.as_ref())),
             },
         }
@@ -462,11 +474,18 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
             .list_scope(
                 &metadata,
                 &extensions,
-                &Named { tenant_id: &body.tenant_id, namespace: &body.namespace, object_ids: &[] },
+                &Named {
+                    tenant_id: &body.tenant_id,
+                    namespace: &body.namespace,
+                    object_ids: &[],
+                },
             )
             .await?;
 
-        let DiscoverQuery { mut options, page_size } = DiscoverQuery::from_request(&body)
+        let DiscoverQuery {
+            mut options,
+            page_size,
+        } = DiscoverQuery::from_request(&body)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let (ctx, namespaces) = scope;
         options.namespaces = namespaces;
@@ -595,14 +614,22 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
             .list_scope(
                 &metadata,
                 &extensions,
-                &Named { tenant_id: &body.tenant_id, namespace: &body.namespace, object_ids: &[] },
+                &Named {
+                    tenant_id: &body.tenant_id,
+                    namespace: &body.namespace,
+                    object_ids: &[],
+                },
             )
             .await?;
         let (ctx, namespaces) = scope;
-        let (type_counts, total_count) =
-            count_by_type(self.registry.as_ref(), &ctx, namespaces.as_deref(), OBJECT_TYPE_COUNT_PAGE)
-                .await
-                .map_err(|e| registry_status(e.as_ref()))?;
+        let (type_counts, total_count) = count_by_type(
+            self.registry.as_ref(),
+            &ctx,
+            namespaces.as_deref(),
+            OBJECT_TYPE_COUNT_PAGE,
+        )
+        .await
+        .map_err(|e| registry_status(e.as_ref()))?;
 
         let summaries = type_counts
             .into_iter()
@@ -642,11 +669,17 @@ mod tests {
         build_service(auth_enabled, true).await
     }
 
-    async fn build_service(auth_enabled: bool, with_node_config: bool) -> ObjectRegistryServiceImpl {
+    async fn build_service(
+        auth_enabled: bool,
+        with_node_config: bool,
+    ) -> ObjectRegistryServiceImpl {
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry = Arc::new(ObjectRegistryImpl::new(repo));
         let locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
@@ -715,7 +748,10 @@ mod tests {
         let svc = make_service().await;
         let ctx = RequestContext::new_without_auth("t1".to_string(), "ns1".to_string());
         for n in 0..5 {
-            svc.registry.register(&ctx, reg(&format!("actor-{n}"), "t1", "ns1")).await.unwrap();
+            svc.registry
+                .register(&ctx, reg(&format!("actor-{n}"), "t1", "ns1"))
+                .await
+                .unwrap();
         }
         let mut service = reg("svc-1", "t1", "ns1");
         service.object_type = ObjectType::ObjectTypeService as i32;
@@ -723,7 +759,9 @@ mod tests {
 
         // Page size 2 does not divide 6, and 3 does: both must count every entry once.
         for page_size in [2, 3, 100] {
-            let (counts, total) = count_by_type(svc.registry.as_ref(), &ctx, None, page_size).await.unwrap();
+            let (counts, total) = count_by_type(svc.registry.as_ref(), &ctx, None, page_size)
+                .await
+                .unwrap();
             assert_eq!(total, 6, "page size {page_size}");
             assert_eq!(counts[&(ObjectType::ObjectTypeActor as i32)], 5);
             assert_eq!(counts[&(ObjectType::ObjectTypeService as i32)], 1);
@@ -943,7 +981,10 @@ mod tests {
             token = page.next_page_token;
         }
 
-        assert_eq!(seen, ["actor-0", "actor-1", "actor-2", "actor-3", "actor-4"]);
+        assert_eq!(
+            seen,
+            ["actor-0", "actor-1", "actor-2", "actor-3", "actor-4"]
+        );
     }
 
     #[tokio::test]
@@ -952,8 +993,9 @@ mod tests {
         let svc = make_service().await;
         let tenant = "t".repeat(MAX_KEY_FIELD_LEN);
         let namespace = "n".repeat(MAX_KEY_FIELD_LEN);
-        let ids: Vec<String> =
-            (0..3).map(|i| format!("{i}{}", "x".repeat(MAX_KEY_FIELD_LEN - 1))).collect();
+        let ids: Vec<String> = (0..3)
+            .map(|i| format!("{i}{}", "x".repeat(MAX_KEY_FIELD_LEN - 1)))
+            .collect();
         for id in &ids {
             svc.register(Request::new(RegisterRequest {
                 registration: Some(reg(id, &tenant, &namespace)),
@@ -987,7 +1029,10 @@ mod tests {
 
         assert_eq!(seen, ids);
         // Three maximal fields, a one-digit type: the token is close to, never over, the bound.
-        assert!(longest > 2 * 3 * MAX_KEY_FIELD_LEN && longest <= MAX_TOKEN_LEN, "{longest}");
+        assert!(
+            longest > 2 * 3 * MAX_KEY_FIELD_LEN && longest <= MAX_TOKEN_LEN,
+            "{longest}"
+        );
         let cursor = DiscoverCursor::from_token(&token).unwrap();
         assert_eq!(cursor.key().unwrap().object_id, ids[1]);
     }
@@ -1022,7 +1067,11 @@ mod tests {
                 }))
                 .await
                 .unwrap_err();
-            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{sort_by} {descending}");
+            assert_eq!(
+                status.code(),
+                tonic::Code::InvalidArgument,
+                "{sort_by} {descending}"
+            );
         }
     }
 
@@ -1062,7 +1111,11 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        let ids: Vec<_> = page.registrations.iter().map(|r| r.object_id.as_str()).collect();
+        let ids: Vec<_> = page
+            .registrations
+            .iter()
+            .map(|r| r.object_id.as_str())
+            .collect();
         assert_eq!(ids, ["actor-0", "actor-1", "actor-2"]);
     }
 
@@ -1091,7 +1144,7 @@ mod tests {
     // ---- Namespace authorization through the real entry points ----
 
     use plexspaces_actor::namespace_test_callers::{
-        assert_outcome, denied_message, request, Case, Caller, CALLERS, OTHER, OWN, TENANT,
+        assert_outcome, denied_message, request, Caller, Case, CALLERS, OTHER, OWN, TENANT,
     };
     use tonic::Code;
 
@@ -1119,7 +1172,8 @@ mod tests {
     fn unscoped<T>(caller: &Caller, grant: Option<&str>, message: T) -> Request<T> {
         let mut call = request(caller, Case::Empty, message);
         if let Some(grant) = grant {
-            call.metadata_mut().insert("x-allowed-namespaces", grant.parse().unwrap());
+            call.metadata_mut()
+                .insert("x-allowed-namespaces", grant.parse().unwrap());
         }
         call
     }
@@ -1159,7 +1213,12 @@ mod tests {
             for case in Case::ALL {
                 let svc = seeded(&[OWN, OTHER], 1).await;
                 let label = format!("{} / {case:?}", caller.name);
-                assert_outcome(&label, call(svc, caller, case).await, caller.is_denied(case), reached);
+                assert_outcome(
+                    &label,
+                    call(svc, caller, case).await,
+                    caller.is_denied(case),
+                    reached,
+                );
             }
         }
     }
@@ -1179,14 +1238,28 @@ mod tests {
         let reached = [Code::Ok, Code::InvalidArgument];
         for_each_caller_reaching(&reached, |svc, caller, case| async move {
             let registration = Some(reg("actor-new", TENANT, case.body()));
-            svc.register(request(caller, case, RegisterRequest { registration, ..Default::default() }))
-                .await
+            svc.register(request(
+                caller,
+                case,
+                RegisterRequest {
+                    registration,
+                    ..Default::default()
+                },
+            ))
+            .await
         })
         .await;
         for_each_caller(|svc, caller, case| async move {
             let registration = Some(reg(&embedded_id(case), TENANT, ""));
-            svc.register(request(caller, case, RegisterRequest { registration, ..Default::default() }))
-                .await
+            svc.register(request(
+                caller,
+                case,
+                RegisterRequest {
+                    registration,
+                    ..Default::default()
+                },
+            ))
+            .await
         })
         .await;
     }
@@ -1203,10 +1276,17 @@ mod tests {
         };
         let register = |row: ObjectRegistration| async move {
             let svc = seeded(&[OWN], 0).await;
-            let message = RegisterRequest { registration: Some(row), ..Default::default() };
-            svc.register(request(wildcard, Case::Own, message)).await.map(drop)
+            let message = RegisterRequest {
+                registration: Some(row),
+                ..Default::default()
+            };
+            svc.register(request(wildcard, Case::Own, message))
+                .await
+                .map(drop)
         };
-        register(application(OWN_NODE, OWN_NODE_ADDRESS)).await.unwrap();
+        register(application(OWN_NODE, OWN_NODE_ADDRESS))
+            .await
+            .unwrap();
         register(application("", OWN_NODE_ADDRESS)).await.unwrap();
         for (node_id, address) in [
             ("node2", OWN_NODE_ADDRESS),
@@ -1214,22 +1294,39 @@ mod tests {
             ("", "http://evil:9"),
         ] {
             let refused = register(application(node_id, address)).await.unwrap_err();
-            assert_eq!(refused.code(), Code::PermissionDenied, "{node_id} {address}");
+            assert_eq!(
+                refused.code(),
+                Code::PermissionDenied,
+                "{node_id} {address}"
+            );
         }
     }
 
     #[tokio::test]
     async fn a_tenant_never_registers_a_node_row() {
         let svc = seeded(&[OWN], 0).await;
-        for (node_id, address) in [("", ""), (OWN_NODE, OWN_NODE_ADDRESS), ("node2", "http://evil:9")]
-        {
+        for (node_id, address) in [
+            ("", ""),
+            (OWN_NODE, OWN_NODE_ADDRESS),
+            ("node2", "http://evil:9"),
+        ] {
             let mut row = reg("node@x", TENANT, OWN);
             row.object_type = ObjectType::ObjectTypeNode as i32;
             row.node_id = node_id.to_string();
             row.grpc_address = address.to_string();
-            let message = RegisterRequest { registration: Some(row), ..Default::default() };
-            let refused = svc.register(request(&CALLERS[1], Case::Own, message)).await.unwrap_err();
-            assert_eq!(refused.code(), Code::PermissionDenied, "{node_id} {address}");
+            let message = RegisterRequest {
+                registration: Some(row),
+                ..Default::default()
+            };
+            let refused = svc
+                .register(request(&CALLERS[1], Case::Own, message))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code(),
+                Code::PermissionDenied,
+                "{node_id} {address}"
+            );
         }
     }
 
@@ -1238,7 +1335,10 @@ mod tests {
         let svc = build_service(true, false).await;
         let mut row = reg("app@x", TENANT, OWN);
         row.object_type = ObjectType::ObjectTypeApplication as i32;
-        let message = RegisterRequest { registration: Some(row), ..Default::default() };
+        let message = RegisterRequest {
+            registration: Some(row),
+            ..Default::default()
+        };
         let refused = svc
             .register(request(&CALLERS[1], Case::Own, message))
             .await
@@ -1291,13 +1391,17 @@ mod tests {
         let health = |svc: &ObjectRegistryServiceImpl| {
             let (registry, own) = (svc.registry.clone(), own.clone());
             async move {
-                let found = registry.lookup(&own, "actor-0", Some(ObjectType::ObjectTypeActor)).await;
+                let found = registry
+                    .lookup(&own, "actor-0", Some(ObjectType::ObjectTypeActor))
+                    .await;
                 found.unwrap().unwrap().health_status
             }
         };
         let restricted = &CALLERS[0];
 
-        let refused = svc.batch_heartbeat(request(restricted, Case::Own, batch(&[OWN, OTHER]))).await;
+        let refused = svc
+            .batch_heartbeat(request(restricted, Case::Own, batch(&[OWN, OTHER])))
+            .await;
         assert_outcome("refused batch", refused, true, &[]);
         assert_eq!(
             health(&svc).await,
@@ -1305,7 +1409,10 @@ mod tests {
             "the permitted entry of a refused batch was not applied"
         );
 
-        let accepted = svc.batch_heartbeat(request(restricted, Case::Own, batch(&[OWN]))).await.unwrap();
+        let accepted = svc
+            .batch_heartbeat(request(restricted, Case::Own, batch(&[OWN])))
+            .await
+            .unwrap();
         assert_eq!(accepted.into_inner().success_count, 1);
         assert_eq!(
             health(&svc).await,
@@ -1318,15 +1425,22 @@ mod tests {
         let svc = seeded(&[OTHER], 1).await;
         let restricted = &CALLERS[0];
         let registered = svc
-            .register(request(restricted, Case::Other, RegisterRequest {
-                registration: Some(reg("fresh", TENANT, OTHER)),
-                ..Default::default()
-            }))
+            .register(request(
+                restricted,
+                Case::Other,
+                RegisterRequest {
+                    registration: Some(reg("fresh", TENANT, OTHER)),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(registered.message(), denied_message());
         let other = RequestContext::new_without_auth(TENANT.to_string(), OTHER.to_string());
-        let stored = svc.registry.lookup(&other, "fresh", Some(ObjectType::ObjectTypeActor)).await;
+        let stored = svc
+            .registry
+            .lookup(&other, "fresh", Some(ObjectType::ObjectTypeActor))
+            .await;
         assert!(stored.unwrap().is_none());
 
         // The registry holds actor-0 in OTHER, not "ghost": the refusal is the same for both.
@@ -1334,8 +1448,14 @@ mod tests {
         let mut missing = lookup_of(Case::Other);
         existing.object_id = "actor-0".to_string();
         missing.object_id = "ghost".to_string();
-        let a = svc.lookup(request(restricted, Case::Other, existing)).await.unwrap_err();
-        let b = svc.lookup(request(restricted, Case::Other, missing)).await.unwrap_err();
+        let a = svc
+            .lookup(request(restricted, Case::Other, existing))
+            .await
+            .unwrap_err();
+        let b = svc
+            .lookup(request(restricted, Case::Other, missing))
+            .await
+            .unwrap_err();
         assert_eq!((a.code(), a.message()), (b.code(), b.message()));
         assert_eq!(a.code(), Code::PermissionDenied);
     }
@@ -1355,7 +1475,11 @@ mod tests {
                 page_token: token.clone(),
                 ..Default::default()
             };
-            let page = svc.discover(unscoped(caller, grant, message)).await.unwrap().into_inner();
+            let page = svc
+                .discover(unscoped(caller, grant, message))
+                .await
+                .unwrap()
+                .into_inner();
             token = page.next_page_token.clone();
             let more = page.has_more;
             pages.push(page);
@@ -1368,7 +1492,11 @@ mod tests {
     fn page_ids(pages: &[DiscoverResponse]) -> Vec<(String, String)> {
         pages
             .iter()
-            .flat_map(|p| p.registrations.iter().map(|r| (r.namespace.clone(), r.object_id.clone())))
+            .flat_map(|p| {
+                p.registrations
+                    .iter()
+                    .map(|r| (r.namespace.clone(), r.object_id.clone()))
+            })
             .collect()
     }
 
@@ -1379,11 +1507,21 @@ mod tests {
 
         let pages = discover_all(&svc, restricted, Some("ns-a,ns-c"), 2).await;
 
-        let sizes: Vec<_> = pages.iter().map(|p| (p.registrations.len(), p.has_more)).collect();
-        assert_eq!(sizes, [(2, true), (2, true), (2, false)], "ns-b rows never shorten a page");
+        let sizes: Vec<_> = pages
+            .iter()
+            .map(|p| (p.registrations.len(), p.has_more))
+            .collect();
+        assert_eq!(
+            sizes,
+            [(2, true), (2, true), (2, false)],
+            "ns-b rows never shorten a page"
+        );
         let ids = page_ids(&pages);
         assert_eq!(ids.len(), 6);
-        assert!(ids.iter().all(|(ns, _)| ns == "ns-a" || ns == "ns-c"), "{ids:?}");
+        assert!(
+            ids.iter().all(|(ns, _)| ns == "ns-a" || ns == "ns-c"),
+            "{ids:?}"
+        );
     }
 
     #[tokio::test]
@@ -1394,7 +1532,12 @@ mod tests {
             let pages = discover_all(&svc, caller, None, 100).await;
 
             let mut shown: Vec<String> = page_ids(&pages).into_iter().map(|(ns, _)| ns).collect();
-            assert_eq!(shown.len(), 3 * caller.visible(&namespaces).len(), "{}", caller.name);
+            assert_eq!(
+                shown.len(),
+                3 * caller.visible(&namespaces).len(),
+                "{}",
+                caller.name
+            );
             shown.sort_unstable();
             shown.dedup();
             assert_eq!(shown, caller.visible(&namespaces), "{}", caller.name);
@@ -1409,7 +1552,11 @@ mod tests {
             let svc = svc.clone();
             async move {
                 let call = unscoped(caller, grant, ListObjectTypesRequest::default());
-                svc.list_object_types(call).await.unwrap().into_inner().total_count
+                svc.list_object_types(call)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .total_count
             }
         };
         assert_eq!(count(&CALLERS[0], Some("ns-a,ns-c")).await, 6);
@@ -1418,10 +1565,14 @@ mod tests {
             assert_eq!(count(caller, None).await, expected, "{}", caller.name);
         }
         // A named namespace outside the grant is refused, not filtered.
-        let named = request(&CALLERS[0], Case::Own, ListObjectTypesRequest {
-            namespace: OTHER.to_string(),
-            ..Default::default()
-        });
+        let named = request(
+            &CALLERS[0],
+            Case::Own,
+            ListObjectTypesRequest {
+                namespace: OTHER.to_string(),
+                ..Default::default()
+            },
+        );
         assert_outcome("named", svc.list_object_types(named).await, true, &[]);
     }
 
@@ -1437,7 +1588,11 @@ mod tests {
     }
 
     fn namespaces_of(page: &DiscoverResponse) -> Vec<String> {
-        let mut namespaces: Vec<String> = page.registrations.iter().map(|r| r.namespace.clone()).collect();
+        let mut namespaces: Vec<String> = page
+            .registrations
+            .iter()
+            .map(|r| r.namespace.clone())
+            .collect();
         namespaces.sort();
         namespaces
     }
@@ -1448,21 +1603,37 @@ mod tests {
         let (restricted, wildcard) = (&CALLERS[0], &CALLERS[1]);
 
         // Own namespace in the body: its rows only.
-        let own = svc.discover(request(restricted, Case::Own, discover_in(OWN))).await.unwrap().into_inner();
+        let own = svc
+            .discover(request(restricted, Case::Own, discover_in(OWN)))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(namespaces_of(&own), [OWN, OWN]);
 
         // A body namespace outside the grant is refused even though the header names an allowed
         // one (refused, not silently re-routed).
-        let other = svc.discover(request(restricted, Case::Own, discover_in(OTHER))).await;
+        let other = svc
+            .discover(request(restricted, Case::Own, discover_in(OTHER)))
+            .await;
         assert_outcome("body other", other, true, &[]);
 
         // A header outside the grant is refused as well.
-        let header = svc.discover(sent_in(restricted, OTHER, discover_in(""))).await;
+        let header = svc
+            .discover(sent_in(restricted, OTHER, discover_in("")))
+            .await;
         assert_outcome("header other", header, true, &[]);
 
         // A caller that reaches both: the header wins over the body, so the rows are the header's.
-        let routed = svc.discover(request(wildcard, Case::Other, discover_in(OTHER))).await.unwrap().into_inner();
-        assert_eq!(namespaces_of(&routed), [OWN, OWN], "header {OWN}, body {OTHER}");
+        let routed = svc
+            .discover(request(wildcard, Case::Other, discover_in(OTHER)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            namespaces_of(&routed),
+            [OWN, OWN],
+            "header {OWN}, body {OTHER}"
+        );
     }
 
     /// `message` sent by `caller` with the `x-namespace` header `namespace` ("" = none).
@@ -1504,10 +1675,14 @@ mod tests {
         };
         // Each of the two names alone is enough to refuse.
         for (body, embedded) in [(OWN, OTHER), (OTHER, OWN), (OTHER, OTHER)] {
-            let result = svc.unregister(request(restricted, Case::Own, unregister(body, embedded))).await;
+            let result = svc
+                .unregister(request(restricted, Case::Own, unregister(body, embedded)))
+                .await;
             assert_outcome(&format!("body {body}, id {embedded}"), result, true, &[]);
         }
-        let allowed = svc.unregister(request(restricted, Case::Own, unregister(OWN, OWN))).await;
+        let allowed = svc
+            .unregister(request(restricted, Case::Own, unregister(OWN, OWN)))
+            .await;
         assert_outcome("both own", allowed, false, &[Code::Ok]);
     }
 
@@ -1530,28 +1705,50 @@ mod tests {
         let restricted = &CALLERS[0];
 
         let own = svc
-            .lookup(request(restricted, Case::Own, LookupRequest {
-                alias: alias_of(OWN, 0),
-                ..Default::default()
-            }))
+            .lookup(request(
+                restricted,
+                Case::Own,
+                LookupRequest {
+                    alias: alias_of(OWN, 0),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
         assert!(own.found);
         let registration = own.registration.unwrap();
-        assert_eq!((registration.namespace.as_str(), registration.object_id.as_str()), (OWN, "actor-0"));
+        assert_eq!(
+            (
+                registration.namespace.as_str(),
+                registration.object_id.as_str()
+            ),
+            (OWN, "actor-0")
+        );
 
         // The alias exists, but in a namespace the caller's context does not work in: it reads
         // as absent, and naming that namespace is refused instead.
-        let foreign = LookupRequest { alias: alias_of(OTHER, 0), ..Default::default() };
-        let absent = svc.lookup(request(restricted, Case::Own, foreign)).await.unwrap().into_inner();
+        let foreign = LookupRequest {
+            alias: alias_of(OTHER, 0),
+            ..Default::default()
+        };
+        let absent = svc
+            .lookup(request(restricted, Case::Own, foreign))
+            .await
+            .unwrap()
+            .into_inner();
         assert!(!absent.found);
         let named = LookupRequest {
             alias: alias_of(OTHER, 0),
             namespace: OTHER.to_string(),
             ..Default::default()
         };
-        assert_outcome("alias of other", svc.lookup(request(restricted, Case::Own, named)).await, true, &[]);
+        assert_outcome(
+            "alias of other",
+            svc.lookup(request(restricted, Case::Own, named)).await,
+            true,
+            &[],
+        );
     }
 
     #[tokio::test]
@@ -1560,8 +1757,10 @@ mod tests {
         // An admin without a tenant is what the system scope looks like in metadata; the layer
         // only grants it to an internal node call, and this service reads no such proof.
         let mut call = Request::new(lookup_of(Case::Own));
-        call.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
-        call.metadata_mut().insert("x-admin", "true".parse().unwrap());
+        call.extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(true));
+        call.metadata_mut()
+            .insert("x-admin", "true".parse().unwrap());
         let status = svc.lookup(call).await.unwrap_err();
         assert_eq!(status.code(), Code::Unauthenticated);
     }
@@ -1571,7 +1770,12 @@ mod tests {
         let svc = make_service().await;
         for (tenant, ns) in [("t1", "ns-a"), ("t1", "ns-b"), ("t2", "ns-a")] {
             let registration = Some(reg("actor-0", tenant, ns));
-            svc.register(Request::new(RegisterRequest { registration, ..Default::default() })).await.unwrap();
+            svc.register(Request::new(RegisterRequest {
+                registration,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
         }
         let discover = |tenant: &str, ns: &str| {
             let mut message = discover_in(ns);
@@ -1581,15 +1785,24 @@ mod tests {
 
         let all_of_t1 = svc.discover(discover("t1", "")).await.unwrap().into_inner();
         assert_eq!(namespaces_of(&all_of_t1), ["ns-a", "ns-b"]);
-        let one = svc.discover(discover("t1", "ns-b")).await.unwrap().into_inner();
+        let one = svc
+            .discover(discover("t1", "ns-b"))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(namespaces_of(&one), ["ns-b"]);
         let t2 = svc.discover(discover("t2", "")).await.unwrap().into_inner();
         assert_eq!(namespaces_of(&t2), ["ns-a"]);
 
         // A layer that is switched off marks the request the same way.
         let mut marked = discover("t2", "");
-        marked.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
-        assert_eq!(namespaces_of(&svc.discover(marked).await.unwrap().into_inner()), ["ns-a"]);
+        marked
+            .extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(false));
+        assert_eq!(
+            namespaces_of(&svc.discover(marked).await.unwrap().into_inner()),
+            ["ns-a"]
+        );
     }
 
     #[tokio::test]
@@ -1598,13 +1811,22 @@ mod tests {
         /// A tenant admin of another tenant than the seeded one.
         fn foreign_admin<T>(message: T) -> Request<T> {
             let mut call = request(&CALLERS[2], Case::Empty, message);
-            call.metadata_mut().insert("x-tenant-id", "t-other".parse().unwrap());
+            call.metadata_mut()
+                .insert("x-tenant-id", "t-other".parse().unwrap());
             call
         }
 
-        let found = svc.lookup(foreign_admin(lookup_of(Case::Own))).await.unwrap().into_inner();
+        let found = svc
+            .lookup(foreign_admin(lookup_of(Case::Own)))
+            .await
+            .unwrap()
+            .into_inner();
         assert!(!found.found, "the object of another tenant reads as absent");
-        let listed = svc.discover(foreign_admin(discover_in(""))).await.unwrap().into_inner();
+        let listed = svc
+            .discover(foreign_admin(discover_in("")))
+            .await
+            .unwrap()
+            .into_inner();
         assert!(listed.registrations.is_empty());
 
         let unregistered = svc
@@ -1619,7 +1841,10 @@ mod tests {
             .into_inner();
         assert!(!unregistered.unregistered);
         let own = RequestContext::new_without_auth(TENANT.to_string(), OWN.to_string());
-        let still = svc.registry.lookup(&own, "actor-0", Some(ObjectType::ObjectTypeActor)).await;
+        let still = svc
+            .registry
+            .lookup(&own, "actor-0", Some(ObjectType::ObjectTypeActor))
+            .await;
         assert!(still.unwrap().is_some());
     }
 
@@ -1631,20 +1856,31 @@ mod tests {
         // The token's tenant wins over the body's.
         let mut lookup = lookup_of(Case::Own);
         lookup.tenant_id = "t-other".to_string();
-        let found = svc.lookup(request(restricted, Case::Own, lookup)).await.unwrap().into_inner();
+        let found = svc
+            .lookup(request(restricted, Case::Own, lookup))
+            .await
+            .unwrap()
+            .into_inner();
         assert!(found.found);
 
         // A registration naming another tenant is invalid input and stores nothing.
         let status = svc
-            .register(request(restricted, Case::Own, RegisterRequest {
-                registration: Some(reg("fresh", "t-other", OWN)),
-                ..Default::default()
-            }))
+            .register(request(
+                restricted,
+                Case::Own,
+                RegisterRequest {
+                    registration: Some(reg("fresh", "t-other", OWN)),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument);
         let own = RequestContext::new_without_auth(TENANT.to_string(), OWN.to_string());
-        let stored = svc.registry.lookup(&own, "fresh", Some(ObjectType::ObjectTypeActor)).await;
+        let stored = svc
+            .registry
+            .lookup(&own, "fresh", Some(ObjectType::ObjectTypeActor))
+            .await;
         assert!(stored.unwrap().is_none());
     }
 
@@ -1653,21 +1889,45 @@ mod tests {
         let svc = seeded(&["ns-a", "ns-b", "ns-c"], 1).await;
         let restricted = &CALLERS[0];
         let with_grant = |namespace: &str, body: &str| {
-            let mut call = sent_in(restricted, namespace, LookupRequest {
-                namespace: body.to_string(),
-                ..lookup_of(Case::Own)
-            });
-            call.metadata_mut().insert("x-allowed-namespaces", "ns-a,ns-c".parse().unwrap());
+            let mut call = sent_in(
+                restricted,
+                namespace,
+                LookupRequest {
+                    namespace: body.to_string(),
+                    ..lookup_of(Case::Own)
+                },
+            );
+            call.metadata_mut()
+                .insert("x-allowed-namespaces", "ns-a,ns-c".parse().unwrap());
             call
         };
 
         for reached in ["ns-a", "ns-c"] {
-            let found = svc.lookup(with_grant(reached, "")).await.unwrap().into_inner();
+            let found = svc
+                .lookup(with_grant(reached, ""))
+                .await
+                .unwrap()
+                .into_inner();
             assert!(found.found, "{reached}");
         }
-        assert_outcome("header ns-b", svc.lookup(with_grant("ns-b", "")).await, true, &[]);
-        assert_outcome("body ns-b", svc.lookup(with_grant("ns-a", "ns-b")).await, true, &[]);
-        assert_outcome("no namespace", svc.lookup(with_grant("", "")).await, true, &[]);
+        assert_outcome(
+            "header ns-b",
+            svc.lookup(with_grant("ns-b", "")).await,
+            true,
+            &[],
+        );
+        assert_outcome(
+            "body ns-b",
+            svc.lookup(with_grant("ns-a", "ns-b")).await,
+            true,
+            &[],
+        );
+        assert_outcome(
+            "no namespace",
+            svc.lookup(with_grant("", "")).await,
+            true,
+            &[],
+        );
     }
 
     #[tokio::test]
@@ -1676,10 +1936,14 @@ mod tests {
         let restricted = &CALLERS[0];
         let id = "worker@host";
         let registered = svc
-            .register(request(restricted, Case::Own, RegisterRequest {
-                registration: Some(reg(id, TENANT, "")),
-                ..Default::default()
-            }))
+            .register(request(
+                restricted,
+                Case::Own,
+                RegisterRequest {
+                    registration: Some(reg(id, TENANT, "")),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1688,31 +1952,43 @@ mod tests {
         let point = |id: &str| (id.to_string(), ObjectType::ObjectTypeActor as i32);
         let (object_id, object_type) = point(id);
         let found = svc
-            .lookup(request(restricted, Case::Own, LookupRequest {
-                object_id: object_id.clone(),
-                object_type,
-                ..Default::default()
-            }))
+            .lookup(request(
+                restricted,
+                Case::Own,
+                LookupRequest {
+                    object_id: object_id.clone(),
+                    object_type,
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
         assert!(found.found);
         let beat = svc
-            .heartbeat(request(restricted, Case::Own, HeartbeatRequest {
-                object_id: object_id.clone(),
-                object_type,
-                ..Default::default()
-            }))
+            .heartbeat(request(
+                restricted,
+                Case::Own,
+                HeartbeatRequest {
+                    object_id: object_id.clone(),
+                    object_type,
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
         assert!(beat.accepted);
         let removed = svc
-            .unregister(request(restricted, Case::Own, UnregisterRequest {
-                object_id,
-                object_type,
-                ..Default::default()
-            }))
+            .unregister(request(
+                restricted,
+                Case::Own,
+                UnregisterRequest {
+                    object_id,
+                    object_type,
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1732,7 +2008,10 @@ mod tests {
                     page_token: token,
                     ..Default::default()
                 };
-                svc.discover(unscoped(caller, grant, message)).await.unwrap().into_inner()
+                svc.discover(unscoped(caller, grant, message))
+                    .await
+                    .unwrap()
+                    .into_inner()
             }
         };
 
@@ -1743,7 +2022,10 @@ mod tests {
                 page_size: 2,
                 ..Default::default()
             };
-            svc.discover(unscoped(wildcard, None, message)).await.unwrap().into_inner()
+            svc.discover(unscoped(wildcard, None, message))
+                .await
+                .unwrap()
+                .into_inner()
         };
         assert_eq!(first.registrations.len(), 2);
 
@@ -1760,7 +2042,10 @@ mod tests {
                 page_size: 2,
                 ..Default::default()
             };
-            svc.discover(unscoped(restricted, Some("ns-a,ns-c"), message)).await.unwrap().into_inner()
+            svc.discover(unscoped(restricted, Some("ns-a,ns-c"), message))
+                .await
+                .unwrap()
+                .into_inner()
         };
         let continued = page(restricted, Some("ns-b"), restricted_first.next_page_token).await;
         assert_eq!(namespaces_of(&continued), ["ns-b", "ns-b", "ns-b"]);

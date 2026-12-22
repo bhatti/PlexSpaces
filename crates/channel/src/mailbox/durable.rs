@@ -132,7 +132,10 @@ impl DurableLink {
 
     /// Record `id` as held; false when a copy is already held.
     fn begin(&self, id: &str) -> bool {
-        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string())
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_string())
     }
 
     /// Release `id` after it was acked, nacked, or discarded; true when the pump had claimed it.
@@ -140,12 +143,18 @@ impl DurableLink {
     /// False means the message never came from the channel (a control message, or one already
     /// settled), so there is no channel claim to ack or nack.
     pub(crate) fn finish(&self, id: &str) -> bool {
-        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
     }
 
     /// Why the channel cannot persist any more, if it cannot.
     pub(crate) fn failure(&self) -> Option<String> {
-        self.failure.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn fail(&self, reason: String) {
@@ -227,15 +236,27 @@ async fn run_writer(
 }
 
 /// Persist `message`, retrying transient failures; true when it is in the backend.
-async fn persist(channel: &dyn Channel, message: ProtoMessage, link: &DurableLink, metrics: &MailboxMetrics) -> bool {
+async fn persist(
+    channel: &dyn Channel,
+    message: ProtoMessage,
+    link: &DurableLink,
+    metrics: &MailboxMetrics,
+) -> bool {
     let id = message.id.clone();
     let mut pending = Some(message);
     let mut backoff = BACKOFF_START;
     for attempt in 1..=PERSIST_ATTEMPTS {
         let last = attempt == PERSIST_ATTEMPTS;
         // `send` consumes the message, so every try but the last sends a copy.
-        let try_message = if last { pending.take() } else { pending.clone() };
-        match channel.send(try_message.expect("the message is kept until the last attempt")).await {
+        let try_message = if last {
+            pending.take()
+        } else {
+            pending.clone()
+        };
+        match channel
+            .send(try_message.expect("the message is kept until the last attempt"))
+            .await
+        {
             Ok(_) => return true,
             Err(ChannelError::ChannelClosed(name)) => {
                 let reason = format!("channel '{name}' is closed");
@@ -344,7 +365,11 @@ impl Pump {
             if !self.admit(&message).await {
                 continue;
             }
-            let outcome = if message.delivery_count > 0 { Delivery::Redelivered } else { Delivery::Delivered };
+            let outcome = if message.delivery_count > 0 {
+                Delivery::Redelivered
+            } else {
+                Delivery::Delivered
+            };
             let id = message.id.clone();
             self.depth.fetch_add(1, Ordering::Relaxed);
             if self.lane.send(message).await.is_err() {

@@ -32,7 +32,10 @@ fn spec_with(mtls: MtlsConfig, db: &TestDb) -> ReleaseSpec {
                 auto_migrate: true,
                 ..Default::default()
             }),
-            security: Some(SecurityConfig { mtls: Some(mtls), ..Default::default() }),
+            security: Some(SecurityConfig {
+                mtls: Some(mtls),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
         ..Default::default()
@@ -50,14 +53,22 @@ async fn node_with(mtls: MtlsConfig, db: &TestDb) -> Arc<Node> {
     )
 }
 
-fn generated_pki() -> (tempfile::TempDir, plexspaces_grpc_middleware::CertificatePaths) {
+fn generated_pki() -> (
+    tempfile::TempDir,
+    plexspaces_grpc_middleware::CertificatePaths,
+) {
     let dir = tempfile::tempdir().unwrap();
     let generator = plexspaces_grpc_middleware::CertificateGenerator::new(dir.path()).unwrap();
-    let paths = generator.generate_all("localhost", vec!["localhost".to_string()]).unwrap();
+    let paths = generator
+        .generate_all("localhost", vec!["localhost".to_string()])
+        .unwrap();
     (dir, paths)
 }
 
-fn tls_config(mode: InboundTlsMode, paths: Option<&plexspaces_grpc_middleware::CertificatePaths>) -> MtlsConfig {
+fn tls_config(
+    mode: InboundTlsMode,
+    paths: Option<&plexspaces_grpc_middleware::CertificatePaths>,
+) -> MtlsConfig {
     let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
     MtlsConfig {
         inbound_tls_mode: mode as i32,
@@ -81,7 +92,10 @@ async fn off_and_an_absent_setting_leave_the_listeners_plain() {
 async fn tls_and_mutual_tls_load_the_certificate_the_outbound_side_uses() {
     let db = TestDb::new();
     let (_dir, paths) = generated_pki();
-    for mode in [InboundTlsMode::InboundTlsModeTls, InboundTlsMode::InboundTlsModeMtls] {
+    for mode in [
+        InboundTlsMode::InboundTlsModeTls,
+        InboundTlsMode::InboundTlsModeMtls,
+    ] {
         let node = node_with(tls_config(mode.clone(), Some(&paths)), &db).await;
         assert!(node.inbound_tls().await.unwrap().is_some(), "{mode:?}");
     }
@@ -94,7 +108,10 @@ async fn a_mode_without_its_files_is_a_startup_error_naming_the_key() {
     let mut no_ca = tls_config(InboundTlsMode::InboundTlsModeMtls, Some(&paths));
     no_ca.ca_certificate_path.clear();
     for (mtls, key) in [
-        (tls_config(InboundTlsMode::InboundTlsModeTls, None), "server_certificate_path"),
+        (
+            tls_config(InboundTlsMode::InboundTlsModeTls, None),
+            "server_certificate_path",
+        ),
         (no_ca, "ca_certificate_path"),
     ] {
         let node = node_with(mtls, &db).await;
@@ -133,11 +150,24 @@ async fn crl_paths_are_refused_without_mutual_tls_and_a_crl_less_file_is_refused
     let mut tls = tls_config(InboundTlsMode::InboundTlsModeTls, Some(&paths));
     tls.crl_paths = crl_paths.clone();
     let error = node_with(tls, &db).await.inbound_tls().await.err().unwrap();
-    assert!(error.to_string().contains("crl_paths only apply to mode mtls"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("crl_paths only apply to mode mtls"),
+        "{error}"
+    );
 
     // With mTLS the node reads the list: a file with no list must not silently disable revocation.
     let mut mtls = tls_config(InboundTlsMode::InboundTlsModeMtls, Some(&paths));
     mtls.crl_paths = crl_paths;
-    let error = node_with(mtls, &db).await.inbound_tls().await.err().unwrap();
-    assert!(error.to_string().contains("holds no PEM `X509 CRL` block"), "{error}");
+    let error = node_with(mtls, &db)
+        .await
+        .inbound_tls()
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("holds no PEM `X509 CRL` block"),
+        "{error}"
+    );
 }

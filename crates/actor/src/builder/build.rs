@@ -27,22 +27,17 @@ use crate::ActorId;
 use crate::ActorInstance as ActorStruct;
 
 impl ActorBuilder {
-    /// Build the actor with the configured options
+    /// Builds the actor without starting or registering it. Use [`Self::spawn`] to run it.
     ///
-    /// ## Returns
-    /// * `Result<Actor, std::io::Error>` - The configured actor instance, or an error if the
-    ///   actor id is invalid or a facet fails to attach
+    /// Defaults: a ULID name if none was set, namespace `default`, and a mailbox sized from
+    /// `config.max_mailbox_size` when set. Facets are attached after the actor exists.
     ///
-    /// ## Requirements
-    /// - Namespace: Defaults to `default`; set it via `with_namespace()`
+    /// # Errors
+    /// The actor id is invalid, the mailbox cannot be created, or a facet fails to attach.
     ///
-    /// ## Defaults
-    /// - Actor ID: Generated ULID if not provided
-    /// - Mailbox: derived from `ActorSpawnSpec.config.max_mailbox_size` when present
-    ///
-    /// ## Example
+    /// # Examples
     /// ```rust,ignore
-    /// let actor = ActorBuilder::new(MyBehavior::new())
+    /// let actor = ActorBuilder::new(Box::new(MyBehavior::new()))
     ///     .with_name("my-actor")
     ///     .with_namespace("production")
     ///     .build(service_locator, node_id)
@@ -58,7 +53,7 @@ impl ActorBuilder {
         Ok(actor)
     }
 
-    /// Attach `facets` to `actor`; a facet reads the actor id, tenant and namespace when it is
+    /// Attaches `facets` to `actor`; a facet reads the actor id, tenant and namespace when it is
     /// attached, so the actor must already carry its final ones.
     pub(super) async fn attach_facets(
         actor: &ActorStruct,
@@ -98,8 +93,8 @@ impl ActorBuilder {
         } else {
             spawn_spec.namespace.clone()
         };
-        let actor_id = ActorId::new(actor_name, actor_type, namespace.clone(), node_id)
-            .map_err(|e| {
+        let actor_id =
+            ActorId::new(actor_name, actor_type, namespace.clone(), node_id).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("failed to construct actor id: {e}"),
@@ -108,13 +103,24 @@ impl ActorBuilder {
         let tenant_id = spawn_spec.tenant_id.clone();
 
         let mut mailbox_config = plexspaces_channel::mailbox::mailbox_config_default();
-        if let Some(config) = spawn_spec.config.as_ref().filter(|c| c.max_mailbox_size > 0) {
+        if let Some(config) = spawn_spec
+            .config
+            .as_ref()
+            .filter(|c| c.max_mailbox_size > 0)
+        {
             mailbox_config.capacity = config.max_mailbox_size;
         }
         let mailbox_id = format!("mailbox_{actor_id}");
-        let mailbox_pair = Mailbox::new(mailbox_config, mailbox_id, String::new(), String::new(), None, None)
-            .await
-            .map_err(|e| std::io::Error::other(format!("Failed to create mailbox: {e}")))?;
+        let mailbox_pair = Mailbox::new(
+            mailbox_config,
+            mailbox_id,
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| std::io::Error::other(format!("Failed to create mailbox: {e}")))?;
 
         let context = crate::ActorContext::new(
             node_id.to_string(),

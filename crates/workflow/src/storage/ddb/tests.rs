@@ -59,8 +59,14 @@ fn step_ids_carry_the_execution_they_belong_to() {
         DynamoDBWorkflowStorage::execution_id_of_step("01EXEC:01STEP"),
         Some("01EXEC")
     );
-    assert_eq!(DynamoDBWorkflowStorage::execution_id_of_step("no-separator"), None);
-    assert_eq!(DynamoDBWorkflowStorage::execution_id_of_step(":01STEP"), None);
+    assert_eq!(
+        DynamoDBWorkflowStorage::execution_id_of_step("no-separator"),
+        None
+    );
+    assert_eq!(
+        DynamoDBWorkflowStorage::execution_id_of_step(":01STEP"),
+        None
+    );
 }
 
 #[test]
@@ -91,7 +97,10 @@ fn items_without_a_heartbeat_have_none_and_with_one_expose_it() {
     let without = DynamoDBWorkflowStorage::item_to_execution(&item).unwrap();
     assert!(without.last_heartbeat.is_none());
 
-    item.insert("last_heartbeat".to_string(), AttributeValue::N("1700000000".to_string()));
+    item.insert(
+        "last_heartbeat".to_string(),
+        AttributeValue::N("1700000000".to_string()),
+    );
     let with = DynamoDBWorkflowStorage::item_to_execution(&item).unwrap();
     assert_eq!(with.last_heartbeat.unwrap().seconds, 1_700_000_000);
 }
@@ -103,7 +112,9 @@ fn status_updates_set_the_timestamps_their_status_implies() {
     let pending = expression(&ExecutionStatus::ExecutionStatusPending);
     assert!(!pending.contains("completed_at") && !pending.contains("last_heartbeat"));
     let running = expression(&ExecutionStatus::ExecutionStatusRunning);
-    assert!(running.contains("last_heartbeat = :now") && running.contains("if_not_exists(started_at"));
+    assert!(
+        running.contains("last_heartbeat = :now") && running.contains("if_not_exists(started_at")
+    );
     for finished in [
         ExecutionStatus::ExecutionStatusCompleted,
         ExecutionStatus::ExecutionStatusFailed,
@@ -133,7 +144,10 @@ fn an_exhaustion_stores_its_reason_leaves_both_indexes_and_clears_the_owner() {
         "{with_reason}"
     );
     let without = DynamoDBWorkflowStorage::status_update_expression(&failed, false);
-    assert!(!without.contains("error") && !without.contains("node_id"), "{without}");
+    assert!(
+        !without.contains("error") && !without.contains("node_id"),
+        "{without}"
+    );
 }
 
 #[test]
@@ -174,14 +188,23 @@ fn index_keys_sort_by_creation_time_then_id_and_round_trip() {
     // Padding makes byte order numeric order
     assert!(created_key(9, "z") < created_key(10, "a"));
     assert!(created_key(10, "a") < created_key(10, "b"));
-    assert_eq!(created_key_parts(&created_key(1_700_000_000, "01E")), Some((1_700_000_000, "01E")));
+    assert_eq!(
+        created_key_parts(&created_key(1_700_000_000, "01E")),
+        Some((1_700_000_000, "01E"))
+    );
     for bad in ["", "x#id", "-1#id", "12", "-000000000000000001#id"] {
         assert_eq!(created_key_parts(bad), None, "{bad}");
     }
     let scope = ctx("t", "ns");
     let running = ExecutionStatus::ExecutionStatusRunning;
-    assert_eq!(DynamoDBWorkflowStorage::status_scope(&scope, &running).unwrap(), "t#ns#RUNNING");
-    assert_eq!(DynamoDBWorkflowStorage::node_owner(&scope, "n#1").unwrap(), "t#ns#n#1");
+    assert_eq!(
+        DynamoDBWorkflowStorage::status_scope(&scope, &running).unwrap(),
+        "t#ns#RUNNING"
+    );
+    assert_eq!(
+        DynamoDBWorkflowStorage::node_owner(&scope, "n#1").unwrap(),
+        "t#ns#n#1"
+    );
     assert!(matches!(
         DynamoDBWorkflowStorage::node_owner(&ctx("", "ns"), "n"),
         Err(WorkflowError::PermissionDenied)
@@ -194,18 +217,24 @@ fn stale_token(groups: &[[&str; STALE_CURSOR_FIELDS]]) -> Vec<u8> {
 }
 
 fn in_flight() -> Vec<ExecutionStatus> {
-    vec![ExecutionStatus::ExecutionStatusPending, ExecutionStatus::ExecutionStatusRunning]
+    vec![
+        ExecutionStatus::ExecutionStatusPending,
+        ExecutionStatus::ExecutionStatusRunning,
+    ]
 }
 
 #[test]
 fn stale_cursors_round_trip_and_must_fit_the_query() {
     let id = "01EXEC0001";
-    let shard = DynamoDBWorkflowStorage::recovery_shard(&ExecutionStatus::ExecutionStatusRunning, id).unwrap();
+    let shard =
+        DynamoDBWorkflowStorage::recovery_shard(&ExecutionStatus::ExecutionStatusRunning, id)
+            .unwrap();
     let token = stale_token(&[
         [shard.as_str(), "1700", "t", "ns", id],
         ["PENDING#3", "", "", "", ""],
     ]);
-    let cursors = DynamoDBWorkflowStorage::stale_cursors(&token, Some(("t", "ns")), &in_flight()).unwrap();
+    let cursors =
+        DynamoDBWorkflowStorage::stale_cursors(&token, Some(("t", "ns")), &in_flight()).unwrap();
     assert_eq!(cursors.len(), 2);
     assert_eq!(cursors[0].after.as_ref().unwrap().heartbeat, 1700);
     assert_eq!(cursors[1].after, None);
@@ -213,20 +242,59 @@ fn stale_cursors_round_trip_and_must_fit_the_query() {
 
     let malformed = |token: Vec<u8>, scope: Option<(&str, &str)>, wanted: &[ExecutionStatus]| {
         let error = DynamoDBWorkflowStorage::stale_cursors(&token, scope, wanted).unwrap_err();
-        assert!(matches!(&error, WorkflowError::InvalidDefinition(m) if m.contains("malformed")), "{error:?}");
+        assert!(
+            matches!(&error, WorkflowError::InvalidDefinition(m) if m.contains("malformed")),
+            "{error:?}"
+        );
     };
     // a shard of a status that is not wanted, or that does not exist
-    malformed(stale_token(&[["COMPLETED#1", "", "", "", ""]]), None, &in_flight());
-    malformed(stale_token(&[["RUNNING#99", "", "", "", ""]]), None, &in_flight());
-    malformed(stale_token(&[["PENDING#1", "", "", "", ""]]), None, &[ExecutionStatus::ExecutionStatusRunning]);
+    malformed(
+        stale_token(&[["COMPLETED#1", "", "", "", ""]]),
+        None,
+        &in_flight(),
+    );
+    malformed(
+        stale_token(&[["RUNNING#99", "", "", "", ""]]),
+        None,
+        &in_flight(),
+    );
+    malformed(
+        stale_token(&[["PENDING#1", "", "", "", ""]]),
+        None,
+        &[ExecutionStatus::ExecutionStatusRunning],
+    );
     // the same shard twice
-    malformed(stale_token(&[["PENDING#1", "", "", "", ""], ["PENDING#1", "", "", "", ""]]), None, &in_flight());
+    malformed(
+        stale_token(&[["PENDING#1", "", "", "", ""], ["PENDING#1", "", "", "", ""]]),
+        None,
+        &in_flight(),
+    );
     // a heartbeat that is no number, a key that hashes to another shard, an unusable scope
-    malformed(stale_token(&[[shard.as_str(), "x", "t", "ns", id]]), None, &in_flight());
-    let other_shard = if shard == "RUNNING#0" { "RUNNING#1" } else { "RUNNING#0" };
-    malformed(stale_token(&[[other_shard, "5", "t", "ns", id]]), None, &in_flight());
-    malformed(stale_token(&[[shard.as_str(), "5", "t#x", "ns", id]]), None, &in_flight());
-    malformed(stale_token(&[[shard.as_str(), "5", "", "ns", id]]), None, &in_flight());
+    malformed(
+        stale_token(&[[shard.as_str(), "x", "t", "ns", id]]),
+        None,
+        &in_flight(),
+    );
+    let other_shard = if shard == "RUNNING#0" {
+        "RUNNING#1"
+    } else {
+        "RUNNING#0"
+    };
+    malformed(
+        stale_token(&[[other_shard, "5", "t", "ns", id]]),
+        None,
+        &in_flight(),
+    );
+    malformed(
+        stale_token(&[[shard.as_str(), "5", "t#x", "ns", id]]),
+        None,
+        &in_flight(),
+    );
+    malformed(
+        stale_token(&[[shard.as_str(), "5", "", "ns", id]]),
+        None,
+        &in_flight(),
+    );
     // a field count that is no multiple of the cursor size
     malformed(encode_key(&["RUNNING#1", "5"]), None, &in_flight());
     // another tenant with only_scope is the shared scope error, not a malformed token
@@ -247,7 +315,10 @@ fn next_cursors_follow_what_each_shard_gave_the_page() {
         namespace: "ns".into(),
         execution_id: format!("e{heartbeat}"),
     };
-    let cursor = |shard: &str, after: Option<StaleKey>| StaleCursor { shard: shard.into(), after };
+    let cursor = |shard: &str, after: Option<StaleKey>| StaleCursor {
+        shard: shard.into(),
+        after,
+    };
     let outcome = |last_emitted: Option<StaleKey>, left, horizon: Option<StaleKey>| StreamOutcome {
         last_emitted,
         left,
@@ -261,16 +332,26 @@ fn next_cursors_follow_what_each_shard_gave_the_page() {
         cursor("e", None),
     ];
     let streams = [
-        outcome(Some(key(5)), 2, None),       // took some, more left: after the last taken
-        outcome(None, 3, None),               // took none, items left: unchanged
-        outcome(None, 0, Some(key(9))),       // cut short, nothing to give: where the read reached
-        outcome(Some(key(7)), 0, None),       // took the last it had: finished
+        outcome(Some(key(5)), 2, None), // took some, more left: after the last taken
+        outcome(None, 3, None),         // took none, items left: unchanged
+        outcome(None, 0, Some(key(9))), // cut short, nothing to give: where the read reached
+        outcome(Some(key(7)), 0, None), // took the last it had: finished
         outcome(Some(key(8)), 0, Some(key(9))), // took all but was cut short: after the last taken
     ];
     let next = next_stale_cursors(&cursors, &streams);
-    let summary: Vec<(&str, Option<i64>)> =
-        next.iter().map(|c| (c.shard.as_str(), c.after.as_ref().map(|k| k.heartbeat))).collect();
-    assert_eq!(summary, [("a", Some(5)), ("b", Some(1)), ("c", Some(9)), ("e", Some(8))]);
+    let summary: Vec<(&str, Option<i64>)> = next
+        .iter()
+        .map(|c| (c.shard.as_str(), c.after.as_ref().map(|k| k.heartbeat)))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("a", Some(5)),
+            ("b", Some(1)),
+            ("c", Some(9)),
+            ("e", Some(8))
+        ]
+    );
 }
 
 #[test]
@@ -329,7 +410,10 @@ fn only_in_flight_statuses_are_in_the_recovery_index() {
         };
         assert!(removed.ends_with(expected), "{removed}");
         assert!(!removed.contains(":recovery_shard"), "{removed}");
-        assert_eq!(DynamoDBWorkflowStorage::recovery_shard(&other, "01EXEC"), None);
+        assert_eq!(
+            DynamoDBWorkflowStorage::recovery_shard(&other, "01EXEC"),
+            None
+        );
     }
 }
 
@@ -368,12 +452,18 @@ fn a_new_execution_item_is_indexed_for_recovery_and_keeps_its_labels() {
     .unwrap();
     assert_eq!(
         item["recovery_shard"].as_s().unwrap(),
-        &DynamoDBWorkflowStorage::recovery_shard(&ExecutionStatus::ExecutionStatusPending, "01EXEC")
-            .unwrap()
+        &DynamoDBWorkflowStorage::recovery_shard(
+            &ExecutionStatus::ExecutionStatusPending,
+            "01EXEC"
+        )
+        .unwrap()
     );
     assert_eq!(item["last_heartbeat"].as_n().unwrap(), "1700000000");
     // The status and node indexes: partitions by status and owner, one immutable sort key
-    assert_eq!(item["created_key"].as_s().unwrap(), "00000000001700000000#01EXEC");
+    assert_eq!(
+        item["created_key"].as_s().unwrap(),
+        "00000000001700000000#01EXEC"
+    );
     assert_eq!(item["status_scope"].as_s().unwrap(), "t#ns#PENDING");
     assert_eq!(item["node_owner"].as_s().unwrap(), "t#ns#node-1");
     assert!(!item.contains_key("node_heartbeat") && !item.contains_key("status_created"));
@@ -391,7 +481,10 @@ fn a_new_execution_item_is_indexed_for_recovery_and_keeps_its_labels() {
     )
     .unwrap();
     assert!(!unlabelled.contains_key("labels"));
-    assert!(DynamoDBWorkflowStorage::item_to_execution(&unlabelled).unwrap().labels.is_empty());
+    assert!(DynamoDBWorkflowStorage::item_to_execution(&unlabelled)
+        .unwrap()
+        .labels
+        .is_empty());
 }
 
 #[test]
@@ -442,17 +535,27 @@ fn definition_references_are_keyed_by_scope_id_and_version() {
     };
     assert_eq!(reference("t", "wf", "1.0").unwrap(), "t#ns#wf#1.0");
     // Another tenant, id or version never shares the partition
-    for other in [reference("u", "wf", "1.0"), reference("t", "wf2", "1.0"), reference("t", "wf", "2.0")] {
+    for other in [
+        reference("u", "wf", "1.0"),
+        reference("t", "wf2", "1.0"),
+        reference("t", "wf", "2.0"),
+    ] {
         assert_ne!(other.unwrap(), "t#ns#wf#1.0");
     }
     // A delimiter or an empty part could make two references the same string
     for (id, version) in [("a#b", "1"), ("a", "b#c"), ("", "1"), ("a", "")] {
         assert!(
-            matches!(reference("t", id, version), Err(WorkflowError::InvalidDefinition(_))),
+            matches!(
+                reference("t", id, version),
+                Err(WorkflowError::InvalidDefinition(_))
+            ),
             "{id:?} {version:?}"
         );
     }
-    assert!(matches!(reference("", "wf", "1.0"), Err(WorkflowError::PermissionDenied)));
+    assert!(matches!(
+        reference("", "wf", "1.0"),
+        Err(WorkflowError::PermissionDenied)
+    ));
 }
 
 #[test]
@@ -468,12 +571,20 @@ fn a_new_execution_item_names_the_definition_version_it_runs() {
             1_700_000_000,
         )
     };
-    assert_eq!(new_item("t", "1.0").unwrap()["definition_ref"].as_s().unwrap(), "t#ns#wf#1.0");
+    assert_eq!(
+        new_item("t", "1.0").unwrap()["definition_ref"]
+            .as_s()
+            .unwrap(),
+        "t#ns#wf#1.0"
+    );
     assert_ne!(
         new_item("u", "1.0").unwrap()["definition_ref"],
         new_item("t", "1.0").unwrap()["definition_ref"]
     );
-    assert!(matches!(new_item("t", "1#0"), Err(WorkflowError::InvalidDefinition(_))));
+    assert!(matches!(
+        new_item("t", "1#0"),
+        Err(WorkflowError::InvalidDefinition(_))
+    ));
 }
 
 fn item(pairs: &[(&str, AttributeValue)]) -> HashMap<String, AttributeValue> {
@@ -511,7 +622,10 @@ fn attributes_of_the_wrong_type_fail_to_convert_instead_of_defaulting() {
         ("error", n("7")),
         ("input_json", n("7")),
         ("labels", s("not a map")),
-        ("labels", AttributeValue::M(HashMap::from([("k".to_string(), n("1"))]))),
+        (
+            "labels",
+            AttributeValue::M(HashMap::from([("k".to_string(), n("1"))])),
+        ),
     ] {
         let converted = DynamoDBWorkflowStorage::item_to_execution(&with(bad.clone()));
         assert!(
@@ -531,9 +645,15 @@ fn attributes_of_the_wrong_type_fail_to_convert_instead_of_defaulting() {
         ])
     };
     let converted = DynamoDBWorkflowStorage::item_to_step_execution(&step(("attempt", s("two"))));
-    assert!(matches!(converted, Err(WorkflowError::Serialization(_))), "{converted:?}");
+    assert!(
+        matches!(converted, Err(WorkflowError::Serialization(_))),
+        "{converted:?}"
+    );
     let converted = DynamoDBWorkflowStorage::item_to_step_execution(&step(("attempt", n("-1"))));
-    assert!(matches!(converted, Err(WorkflowError::Serialization(_))), "{converted:?}");
+    assert!(
+        matches!(converted, Err(WorkflowError::Serialization(_))),
+        "{converted:?}"
+    );
     let converted = DynamoDBWorkflowStorage::item_to_step_execution(&step(("attempt", n("3"))));
     assert_eq!(converted.unwrap().attempt, 3);
 }
@@ -550,7 +670,10 @@ fn stale_entries_need_a_complete_scope_and_a_heartbeat() {
         ("last_heartbeat", n("1700000000")),
     ]);
     let (seen, scope, execution) = DynamoDBWorkflowStorage::stale_entry(&complete).unwrap();
-    assert_eq!((seen, scope.tenant_id(), scope.namespace()), (1_700_000_000, "t", "ns"));
+    assert_eq!(
+        (seen, scope.tenant_id(), scope.namespace()),
+        (1_700_000_000, "t", "ns")
+    );
     assert_eq!(execution.execution_id, "e1");
 
     for missing in ["tenant_id", "namespace"] {
@@ -580,7 +703,10 @@ fn stale_entries_need_a_complete_scope_and_a_heartbeat() {
 #[test]
 fn a_definition_item_without_its_payload_fails_to_convert() {
     let converted = DynamoDBWorkflowStorage::item_to_definition(&item(&[("pk", s("t#ns#wf"))]));
-    assert!(matches!(converted, Err(WorkflowError::Serialization(_))), "{converted:?}");
+    assert!(
+        matches!(converted, Err(WorkflowError::Serialization(_))),
+        "{converted:?}"
+    );
     let corrupt = item(&[("definition_json", s("%%%not base64%%%"))]);
     assert!(matches!(
         DynamoDBWorkflowStorage::item_to_definition(&corrupt),
@@ -634,9 +760,9 @@ fn described_including(
     }
     let projection = Projection::builder()
         .projection_type(projection)
-        .set_non_key_attributes((!included.is_empty()).then(|| {
-            included.iter().map(|name| name.to_string()).collect()
-        }))
+        .set_non_key_attributes(
+            (!included.is_empty()).then(|| included.iter().map(|name| name.to_string()).collect()),
+        )
         .build();
     index.projection(projection).build()
 }
@@ -647,7 +773,10 @@ fn recovery_description(
 ) -> GlobalSecondaryIndexDescription {
     described_including(
         RECOVERY_INDEX,
-        &[("recovery_shard", KeyType::Hash), ("last_heartbeat", KeyType::Range)],
+        &[
+            ("recovery_shard", KeyType::Hash),
+            ("last_heartbeat", KeyType::Range),
+        ],
         projection,
         included,
     )
@@ -658,7 +787,11 @@ fn an_existing_table_must_have_every_index_with_its_keys_and_projection() {
     let check = |existing: &[GlobalSecondaryIndexDescription]| {
         DynamoDBWorkflowStorage::check_indexes("t-executions", existing, &[RECOVERY_INDEX_SPEC])
     };
-    check(&[recovery_description(ProjectionType::Include, &["not_before"])]).unwrap();
+    check(&[recovery_description(
+        ProjectionType::Include,
+        &["not_before"],
+    )])
+    .unwrap();
     // The keys-only index of an earlier build lacks `not_before`, and so does an index that
     // includes another attribute
     for wrong in [
@@ -669,22 +802,34 @@ fn an_existing_table_must_have_every_index_with_its_keys_and_projection() {
     }
 
     let missing = check(&[]).unwrap_err();
-    assert!(matches!(&missing, WorkflowError::Storage(m) if m.contains(RECOVERY_INDEX)), "{missing:?}");
+    assert!(
+        matches!(&missing, WorkflowError::Storage(m) if m.contains(RECOVERY_INDEX)),
+        "{missing:?}"
+    );
     // The index of an earlier build (keyed by status, projecting everything) is not accepted
     let old = described(
         RECOVERY_INDEX,
-        &[("status", KeyType::Hash), ("last_heartbeat", KeyType::Range)],
+        &[
+            ("status", KeyType::Hash),
+            ("last_heartbeat", KeyType::Range),
+        ],
         ProjectionType::All,
     );
     assert!(matches!(check(&[old]), Err(WorkflowError::Storage(_))));
     let wrong_projection = recovery_description(ProjectionType::All, &[]);
-    assert!(matches!(check(&[wrong_projection]), Err(WorkflowError::Storage(_))));
+    assert!(matches!(
+        check(&[wrong_projection]),
+        Err(WorkflowError::Storage(_))
+    ));
     let no_sort_key = described(
         RECOVERY_INDEX,
         &[("recovery_shard", KeyType::Hash)],
         ProjectionType::Include,
     );
-    assert!(matches!(check(&[no_sort_key]), Err(WorkflowError::Storage(_))));
+    assert!(matches!(
+        check(&[no_sort_key]),
+        Err(WorkflowError::Storage(_))
+    ));
 }
 
 #[test]
@@ -692,22 +837,38 @@ fn the_definition_index_must_be_keyed_by_reference_and_project_keys_only() {
     let check = |existing: &[GlobalSecondaryIndexDescription]| {
         DynamoDBWorkflowStorage::check_indexes("t-executions", existing, &[DEFINITION_INDEX_SPEC])
     };
-    let description = |keys: &[(&str, KeyType)], projection| described(DEFINITION_INDEX, keys, projection);
+    let description =
+        |keys: &[(&str, KeyType)], projection| described(DEFINITION_INDEX, keys, projection);
     let expected_keys = [("definition_ref", KeyType::Hash), ("pk", KeyType::Range)];
     check(&[description(&expected_keys, ProjectionType::KeysOnly)]).unwrap();
 
     // A table created before the index existed
     let missing = check(&[]).unwrap_err();
-    assert!(matches!(&missing, WorkflowError::Storage(m) if m.contains(DEFINITION_INDEX)), "{missing:?}");
+    assert!(
+        matches!(&missing, WorkflowError::Storage(m) if m.contains(DEFINITION_INDEX)),
+        "{missing:?}"
+    );
     let wrong_projection = description(&expected_keys, ProjectionType::All);
-    assert!(matches!(check(&[wrong_projection]), Err(WorkflowError::Storage(_))));
+    assert!(matches!(
+        check(&[wrong_projection]),
+        Err(WorkflowError::Storage(_))
+    ));
     let wrong_sort_key = description(
         &[("definition_ref", KeyType::Hash), ("sk", KeyType::Range)],
         ProjectionType::KeysOnly,
     );
-    assert!(matches!(check(&[wrong_sort_key]), Err(WorkflowError::Storage(_))));
-    let no_sort_key = description(&[("definition_ref", KeyType::Hash)], ProjectionType::KeysOnly);
-    assert!(matches!(check(&[no_sort_key]), Err(WorkflowError::Storage(_))));
+    assert!(matches!(
+        check(&[wrong_sort_key]),
+        Err(WorkflowError::Storage(_))
+    ));
+    let no_sort_key = description(
+        &[("definition_ref", KeyType::Hash)],
+        ProjectionType::KeysOnly,
+    );
+    assert!(matches!(
+        check(&[no_sort_key]),
+        Err(WorkflowError::Storage(_))
+    ));
 }
 
 #[tokio::test]
@@ -747,5 +908,8 @@ async fn a_failing_job_fails_the_bounded_run() {
             }
         })
         .collect();
-    assert!(matches!(run_bounded(jobs, 2).await, Err(WorkflowError::Storage(_))));
+    assert!(matches!(
+        run_bounded(jobs, 2).await,
+        Err(WorkflowError::Storage(_))
+    ));
 }

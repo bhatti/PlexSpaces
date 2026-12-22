@@ -97,11 +97,8 @@ message Node {
   // Security: Only for local development. Production should use proper cert management.
   bool auto_generate_certs = 13;
 
-  // Cluster name for grouping nodes that share UDP/ZeroMQ channels
-  //
-  // Nodes with the same cluster_name can communicate via UDP multicast
-  // or ZeroMQ channels. Used for service discovery and channel configuration.
-  // If empty, node is not part of any cluster.
+  // Nodes sharing a cluster_name can reach each other over UDP multicast or ZeroMQ channels.
+  // Empty means the node is in no cluster.
   string cluster_name = 14;
 }
 
@@ -158,22 +155,8 @@ message NodeResourceHints {
   uint32 available_cores = 3;
 }
 
-// Node metrics (combined resource usage and operational metrics)
-//
-// ## Purpose
-// Comprehensive metrics for a PlexSpaces node, including both resource usage
-// (CPU, memory) and operational metrics (messages, actors, connections).
-//
-// ## Design
-// Proto-first design: All node metrics are defined in proto for:
-// - Wire compatibility (gRPC metrics APIs)
-// - Language-agnostic observability
-// - Consistent metrics semantics across implementations
-//
-// ## Metrics Categories
-// - Resource metrics: CPU, memory, uptime
-// - Operational metrics: Messages routed, actors, connections
-// - All combined in one message for efficient querying
+// Resource usage (CPU, memory, uptime) and operational counters (messages routed, actors,
+// connections) for one node, returned together so a single query is enough.
 message NodeMetrics {
   // Resource usage metrics
   uint64 memory_used_bytes = 1;
@@ -431,19 +414,8 @@ message DiscoverNodesResponse {
 // NODE SERVICE - Node Management gRPC Service
 // ============================================================================
 
-// NodeService provides node management operations
-//
-// ## Purpose
-// Centralized service for:
-// - Node registration and discovery
-// - Health and metrics reporting
-// - Capacity calculation
-// - Application listing on nodes
-//
-// ## Design
-// - Replaces direct Node methods with gRPC service
-// - Uses ServiceLocator for accessing required services
-// - Supports pagination and streaming for scalability
+// NodeService: node registration, health and metrics reporting, capacity, and the node-to-node
+// SWIM and connect/disconnect calls.
 service NodeService {
   // Get release specification for a node
   rpc GetReleaseSpec(GetReleaseSpecRequest) returns (GetReleaseSpecResponse) {
@@ -536,11 +508,8 @@ service NodeService {
     };
   }
 
-  // ============================================================================
-  // SWIM Protocol RPCs - Scalable Failure Detection
-  // ============================================================================
-  // These RPCs implement the SWIM protocol for robust node discovery without
-  // requiring a shared database. Based on the SWIM paper (Das et al., 2002).
+  // SWIM failure detection: nodes probe each other, so no shared database is needed
+  // (Das et al., 2002).
 
   // Direct ping - Primary failure detection
   // Used to check if a node is alive. Fast, low-overhead.
@@ -569,37 +538,13 @@ service NodeService {
     };
   }
 
-  // ============================================================================
-  // Node Connectivity RPCs - Erlang-style Connect/Disconnect
-  // ============================================================================
-  // These RPCs provide manual node connection management, similar to Erlang's
-  // net_adm:ping/1 and erlang:disconnect_node/1. Useful for:
-  // - Dynamic cluster formation without shared database
-  // - Bootstrap node discovery
-  // - Testing multi-node scenarios
-  // - Building process groups across nodes
+  // Manual connect/disconnect, like Erlang net_adm:ping and erlang:disconnect_node. Used to
+  // form a cluster without a shared database and to build multi-node tests.
 
-  // ConnectNodes - Connect to remote nodes (Erlang-style net_adm:ping)
+  // ConnectNodes pings each address to learn the node id, then adds the node to SWIM membership.
   //
-  // ## Purpose
-  // Establishes connections to remote nodes by address. For each address:
-  // 1. Attempts gRPC Ping to verify node is alive and get node_id
-  // 2. Registers node in NodeRegistry for SWIM protocol membership
-  // 3. SWIM protocol handles ongoing failure detection
-  //
-  // ## Semantics
-  // - Idempotent: connecting to already-connected node succeeds
-  // - Partial success: some connections may succeed while others fail
-  // - Returns map of successful connections (node_id -> address)
-  //
-  // ## Example
-  // ```
-  // ConnectNodesRequest { node_addresses: ["node2:8000", "node3:8000"] }
-  // ConnectNodesResponse {
-  //   connected: {"node2": "node2:8000", "node3": "node3:8000"},
-  //   failed: {}
-  // }
-  // ```
+  // Idempotent: an already-connected node succeeds. Partial success is normal: the response
+  // maps node_id to address for the nodes that connected and lists the rest as failed.
   rpc ConnectNodes(ConnectNodesRequest) returns (ConnectNodesResponse) {
     option (google.api.http) = {
       post: "/api/v1/nodes:connect"
@@ -629,24 +574,10 @@ service NodeService {
     };
   }
 
-  // DisconnectNodes - Disconnect from nodes (Erlang-style erlang:disconnect_node)
+  // DisconnectNodes removes nodes from the local membership (marked Left, no longer probed).
   //
-  // ## Purpose
-  // Removes nodes from the local node's membership. The disconnected nodes:
-  // 1. Are marked as 'Left' in SWIM protocol
-  // 2. Are removed from NodeRegistry
-  // 3. Will no longer receive gossip or be probed
-  //
-  // ## Semantics
-  // - Idempotent: disconnecting from unknown node succeeds
-  // - Does NOT notify remote node (they will detect via SWIM timeout)
-  // - Partial success: some disconnections may succeed while others fail
-  //
-  // ## Example
-  // ```
-  // DisconnectNodesRequest { node_ids: ["node2", "node3"] }
-  // DisconnectNodesResponse { disconnected: ["node2", "node3"], failed: {} }
-  // ```
+  // Idempotent: an unknown node succeeds. The remote node is not told; it notices through
+  // SWIM timeouts. Partial success is normal.
   rpc DisconnectNodes(DisconnectNodesRequest) returns (DisconnectNodesResponse) {
     option (google.api.http) = {
       post: "/api/v1/nodes:disconnect"
@@ -906,24 +837,8 @@ enum MemberState {
 // Node Connectivity Messages - ConnectNodes/DisconnectNodes
 // ============================================================================
 
-// ConnectNodes request - Erlang-style net_adm:ping
-//
-// ## Purpose
-// Connects to remote nodes by address. Each address is pinged to verify
-// connectivity and retrieve the node's ID before adding to membership.
-//
-// ## Address Format
-// Addresses should be in the format "host:port" (e.g., "node2:8000", "192.168.1.10:8000").
-// The protocol (http/https) is determined by node configuration.
-//
-// ## Example
-// ```json
-// {
-//   "node_addresses": ["node2:8000", "192.168.1.10:8000"],
-//   "cluster": "production",
-//   "timeout": "5s"
-// }
-// ```
+// ConnectNodes request. Each address is "host:port" (for example "node2:8000"); the scheme
+// comes from node configuration.
 message ConnectNodesRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -965,11 +880,8 @@ message ConnectNodesRequest {
   }];
 }
 
-// ConnectNodes response
-//
-// ## Partial Success
-// Some connections may succeed while others fail. Check both maps.
-// A request is considered successful if at least one node connected.
+// ConnectNodes response. Some addresses may connect while others fail, so check both maps.
+// The call counts as successful if at least one node connected.
 message ConnectNodesResponse {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -992,19 +904,7 @@ message ConnectNodesResponse {
   google.protobuf.Duration total_time = 4;
 }
 
-// DisconnectNodes request - Erlang-style erlang:disconnect_node
-//
-// ## Purpose
-// Disconnects from nodes by their node_id. The nodes are removed from
-// SWIM membership and will no longer be probed or receive gossip.
-//
-// ## Example
-// ```json
-// {
-//   "node_ids": ["node2", "node3"],
-//   "notify_remote": false
-// }
-// ```
+// DisconnectNodes request: node ids to drop from SWIM membership.
 message DisconnectNodesRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {

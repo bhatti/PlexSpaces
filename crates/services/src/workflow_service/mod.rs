@@ -16,12 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Workflow Service gRPC implementation
-//!
-//! ## Purpose
-//! Implements the gRPC WorkflowService for workflow orchestration.
-//! Delegates to the `WorkflowStorage` trait object for metadata operations and WorkflowExecutor
-//! for execution operations.
+//! gRPC `WorkflowService`: definitions and executions. Metadata goes to the `WorkflowStorage`
+//! trait object, execution to the `WorkflowExecutor`.
 //!
 //! ## Layout
 //! - `service`: [`WorkflowServiceImpl`], request-context extraction and error mapping.

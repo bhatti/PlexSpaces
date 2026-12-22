@@ -20,10 +20,10 @@ use plexspaces_proto::actor::v1::{ActorState, DeleteActorRequest, LinkActorReque
 use plexspaces_proto::node::v1::node_service_server::NodeServiceServer;
 use plexspaces_proto::node::v1::{NodeRegistration, PingRequest};
 use plexspaces_proto::v1::actor::{AskReplyRequest, SendMessageRequest};
+use plexspaces_service_traits::{ActorTransportClient, NodeTransportClient};
 use plexspaces_services::actor_service::ActorServiceImpl;
 use plexspaces_services::node_service::NodeServiceImpl;
 use plexspaces_test_utils::test_db::TestDb;
-use plexspaces_service_traits::{ActorTransportClient, NodeTransportClient};
 use serial_test::serial;
 
 use super::test_helpers::{register_actor_for_tenant, test_runtime_actor_id};
@@ -60,7 +60,8 @@ async fn serve_node2(node2: &Arc<plexspaces_node::Node>, key: &Arc<JwtKeyPair>) 
         node2.id().as_str().to_string(),
         tokio::time::Instant::now(),
         host_metrics,
-        process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+        process_sampler,
+        std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     );
     let state = GrpcAuthState {
         auth_disabled: false,
@@ -102,12 +103,22 @@ async fn cluster(token: Node1Token) -> Cluster {
         Node1Token::Missing => None,
     };
     if let Some(signing_key) = signing_key {
-        let connections = node1.service_locator().get_grpc_connection_manager().await.unwrap();
+        let connections = node1
+            .service_locator()
+            .get_grpc_connection_manager()
+            .await
+            .unwrap();
         // Plaintext loopback test cluster: the opt-in applies and node2 is a configured seed.
-        assert!(connections.enable_node_auth(Arc::new(NodeTokenMinter::new(signing_key, "auth-node1")), true));
+        assert!(connections.enable_node_auth(
+            Arc::new(NodeTokenMinter::new(signing_key, "auth-node1")),
+            true
+        ));
         connections.trust_peer(&node2_address);
     }
-    let system = node1.service_locator().request_context_for_system_operations().await;
+    let system = node1
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     node1
         .service_locator()
         .get_node_registry()
@@ -123,14 +134,23 @@ async fn cluster(token: Node1Token) -> Cluster {
         )
         .await
         .unwrap();
-    Cluster { node1, node2, node2_address, cluster_key, _db: db }
+    Cluster {
+        node1,
+        node2,
+        node2_address,
+        cluster_key,
+        _db: db,
+    }
 }
 
 fn tenant_ctx(tenant: &str, namespace: &str) -> RequestContext {
     RequestContext::new_without_auth(tenant.to_string(), namespace.to_string())
 }
 
-fn tell_request(actor_id: &plexspaces_actor::ActorId, ctx: &RequestContext) -> tonic::Request<SendMessageRequest> {
+fn tell_request(
+    actor_id: &plexspaces_actor::ActorId,
+    ctx: &RequestContext,
+) -> tonic::Request<SendMessageRequest> {
     let mut request = tonic::Request::new(SendMessageRequest {
         request_id: ulid::Ulid::new().to_string(),
         namespace: actor_id.namespace().to_string(),
@@ -159,7 +179,9 @@ fn ping_request() -> PingRequest {
 /// the kernel queues connections in arrival order, so a dial that happened earlier would be
 /// accepted first. This needs no wait and no timing, unlike polling `accept` once.
 async fn assert_nothing_dialled(listener: &tokio::net::TcpListener) {
-    let probe = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let probe = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
     let (_, first) = listener.accept().await.unwrap();
     assert_eq!(
         first,
@@ -176,21 +198,36 @@ async fn delegated_calls_between_authenticated_nodes_keep_tenant_and_namespace()
     let connections = sl.get_grpc_connection_manager().await.unwrap();
 
     let actor_id = test_runtime_actor_id("worker", "auth-node2");
-    let (mailbox, mut rx) = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let (mailbox, mut rx) = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     register_actor_for_tenant(&c.node2, TENANT_A, &actor_id, Arc::new(mailbox)).await;
 
     // GetActorStates: the owning tenant sees the actor, another tenant does not.
     let states = GrpcRemoteActorStates::new(sl.get_node_registry().await.unwrap(), connections);
     let ids = vec![actor_id.to_string()];
     let own = states
-        .actor_states(&tenant_ctx(TENANT_A, actor_id.namespace()), "auth-node2", &ids)
+        .actor_states(
+            &tenant_ctx(TENANT_A, actor_id.namespace()),
+            "auth-node2",
+            &ids,
+        )
         .await
         .expect("authenticated GetActorStates");
     assert_ne!(own[&ids[0]], ActorState::ActorStateTerminated as i32);
     let foreign = states
-        .actor_states(&tenant_ctx(TENANT_B, actor_id.namespace()), "auth-node2", &ids)
+        .actor_states(
+            &tenant_ctx(TENANT_B, actor_id.namespace()),
+            "auth-node2",
+            &ids,
+        )
         .await
         .expect("authenticated GetActorStates");
     assert_eq!(
@@ -199,14 +236,24 @@ async fn delegated_calls_between_authenticated_nodes_keep_tenant_and_namespace()
         "tenant isolation holds across nodes"
     );
 
-    let (actor_transport, node_transport) = sl.get_clients_manager().await.unwrap().grpc_transport_clients();
+    let (actor_transport, node_transport) = sl
+        .get_clients_manager()
+        .await
+        .unwrap()
+        .grpc_transport_clients();
 
     // tell: delivered into the owning tenant's mailbox.
     actor_transport
-        .send_message("auth-node2", tell_request(&actor_id, &tenant_ctx(TENANT_A, actor_id.namespace())))
+        .send_message(
+            "auth-node2",
+            tell_request(&actor_id, &tenant_ctx(TENANT_A, actor_id.namespace())),
+        )
         .await
         .expect("authenticated tell");
-    assert!(rx.dequeue().await.is_some(), "message reached the actor of tenant-a");
+    assert!(
+        rx.dequeue().await.is_some(),
+        "message reached the actor of tenant-a"
+    );
 
     // ask: only the authentication outcome is asserted, on an actor that does not exist.
     let mut ask = tonic::Request::new(AskReplyRequest {
@@ -218,8 +265,14 @@ async fn delegated_calls_between_authenticated_nodes_keep_tenant_and_namespace()
         http_method: "POST".to_string(),
         ..Default::default()
     });
-    apply_request_context_to_grpc_metadata(&tenant_ctx(TENANT_A, actor_id.namespace()), ask.metadata_mut());
-    let status = actor_transport.ask_reply("auth-node2", ask).await.unwrap_err();
+    apply_request_context_to_grpc_metadata(
+        &tenant_ctx(TENANT_A, actor_id.namespace()),
+        ask.metadata_mut(),
+    );
+    let status = actor_transport
+        .ask_reply("auth-node2", ask)
+        .await
+        .unwrap_err();
     assert_eq!(
         status.code(),
         tonic::Code::NotFound,
@@ -228,7 +281,12 @@ async fn delegated_calls_between_authenticated_nodes_keep_tenant_and_namespace()
 
     // Internal ping: no tenant at all.
     node_transport
-        .ping("auth-node2", &c.node2_address, ping_request(), std::time::Duration::from_secs(5))
+        .ping(
+            "auth-node2",
+            &c.node2_address,
+            ping_request(),
+            std::time::Duration::from_secs(5),
+        )
         .await
         .expect("internal ping is authorised without a tenant");
 }
@@ -240,27 +298,50 @@ async fn a_node_without_a_token_or_with_a_foreign_key_is_unauthenticated() {
         let c = cluster(token).await;
         let sl = c.node1.service_locator();
         let actor_id = test_runtime_actor_id("worker", "auth-node2");
-        let (actor_transport, node_transport) = sl.get_clients_manager().await.unwrap().grpc_transport_clients();
+        let (actor_transport, node_transport) = sl
+            .get_clients_manager()
+            .await
+            .unwrap()
+            .grpc_transport_clients();
 
         let tell = actor_transport
-            .send_message("auth-node2", tell_request(&actor_id, &tenant_ctx(TENANT_A, actor_id.namespace())))
+            .send_message(
+                "auth-node2",
+                tell_request(&actor_id, &tenant_ctx(TENANT_A, actor_id.namespace())),
+            )
             .await
             .unwrap_err();
         assert_eq!(tell.code(), tonic::Code::Unauthenticated);
         let ping = node_transport
-            .ping("auth-node2", &c.node2_address, ping_request(), std::time::Duration::from_secs(5))
+            .ping(
+                "auth-node2",
+                &c.node2_address,
+                ping_request(),
+                std::time::Duration::from_secs(5),
+            )
             .await;
         let ping = ping.unwrap_err();
-        let status = ping.downcast_ref::<tonic::Status>().expect("the refusal stays a Status");
+        let status = ping
+            .downcast_ref::<tonic::Status>()
+            .expect("the refusal stays a Status");
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
-        assert!(status.message().starts_with("Ping to 'auth-node2' failed: "), "{status}");
+        assert!(
+            status
+                .message()
+                .starts_with("Ping to 'auth-node2' failed: "),
+            "{status}"
+        );
 
         let states = GrpcRemoteActorStates::new(
             sl.get_node_registry().await.unwrap(),
             sl.get_grpc_connection_manager().await.unwrap(),
         );
         assert!(states
-            .actor_states(&tenant_ctx(TENANT_A, actor_id.namespace()), "auth-node2", &[actor_id.to_string()])
+            .actor_states(
+                &tenant_ctx(TENANT_A, actor_id.namespace()),
+                "auth-node2",
+                &[actor_id.to_string()]
+            )
             .await
             .is_none());
     }
@@ -272,12 +353,19 @@ async fn a_node_token_cannot_be_used_for_the_wrong_kind_of_call() {
     let c = cluster(Node1Token::ClusterKey).await;
     let sl = c.node1.service_locator();
     let actor_id = test_runtime_actor_id("worker", "auth-node2");
-    let (actor_transport, _) = sl.get_clients_manager().await.unwrap().grpc_transport_clients();
+    let (actor_transport, _) = sl
+        .get_clients_manager()
+        .await
+        .unwrap()
+        .grpc_transport_clients();
 
     // An internal (system scope) call on a method that is only delegable.
     let mut internal_tell = tell_request(&actor_id, &tenant_ctx(TENANT_A, actor_id.namespace()));
     NodeCallKind::Internal.apply(internal_tell.metadata_mut());
-    let status = actor_transport.send_message("auth-node2", internal_tell).await.unwrap_err();
+    let status = actor_transport
+        .send_message("auth-node2", internal_tell)
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::PermissionDenied);
 
     // A delegated call without a tenant.
@@ -286,7 +374,10 @@ async fn a_node_token_cannot_be_used_for_the_wrong_kind_of_call() {
         ..Default::default()
     });
     NodeCallKind::Delegated.apply(tenantless.metadata_mut());
-    let status = actor_transport.send_message("auth-node2", tenantless).await.unwrap_err();
+    let status = actor_transport
+        .send_message("auth-node2", tenantless)
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
@@ -304,9 +395,13 @@ async fn a_plaintext_peer_that_is_not_a_trusted_seed_never_receives_the_node_tok
         .get_node_service_connection("attacker", &attacker_address)
         .await
         .unwrap();
-    let mut client = plexspaces_proto::node::v1::node_service_client::NodeServiceClient::new(channel);
+    let mut client =
+        plexspaces_proto::node::v1::node_service_client::NodeServiceClient::new(channel);
 
-    let status = client.ping(internal_request(ping_request())).await.unwrap_err();
+    let status = client
+        .ping(internal_request(ping_request()))
+        .await
+        .unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
     assert_nothing_dialled(&attacker).await;
@@ -320,7 +415,12 @@ async fn a_user_cannot_make_a_node_dial_an_address_of_their_choosing() {
     use plexspaces_proto::node::v1::ConnectNodesRequest;
 
     let db = TestDb::new();
-    let node2 = Arc::new(NodeBuilder::new("auth-node2").with_shared_db_connection_string(db.url()).build().await);
+    let node2 = Arc::new(
+        NodeBuilder::new("auth-node2")
+            .with_shared_db_connection_string(db.url())
+            .build()
+            .await,
+    );
     let key = Arc::new(JwtKeyPair::generate_es256().unwrap());
     let address = serve_node2(&node2, &key).await;
     let attacker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -346,15 +446,24 @@ async fn a_user_cannot_make_a_node_dial_an_address_of_their_choosing() {
         node_addresses: vec![attacker.local_addr().unwrap().to_string()],
         ..Default::default()
     });
-    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
 
     let status = client.connect_nodes(request).await.unwrap_err();
 
-    assert_eq!(status.code(), tonic::Code::PermissionDenied, "even a tenant admin is refused");
+    assert_eq!(
+        status.code(),
+        tonic::Code::PermissionDenied,
+        "even a tenant admin is refused"
+    );
     assert_nothing_dialled(&attacker).await;
 }
 
-fn delete_request(actor_id: &plexspaces_actor::ActorId, ctx: &RequestContext) -> tonic::Request<DeleteActorRequest> {
+fn delete_request(
+    actor_id: &plexspaces_actor::ActorId,
+    ctx: &RequestContext,
+) -> tonic::Request<DeleteActorRequest> {
     let mut request = tonic::Request::new(DeleteActorRequest {
         request_id: ulid::Ulid::new().to_string(),
         actor_id: actor_id.to_string(),
@@ -385,23 +494,48 @@ async fn a_delegated_remote_stop_reaches_the_callers_tenant_only() {
     let c = cluster(Node1Token::ClusterKey).await;
     let sl = c.node1.service_locator();
     let actor_id = test_runtime_actor_id("worker", "auth-node2");
-    let (mailbox, _rx) = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let (mailbox, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     register_actor_for_tenant(&c.node2, TENANT_A, &actor_id, Arc::new(mailbox)).await;
     let registry = c.node2.service_locator().actor_registry().await.unwrap();
     let owner = tenant_ctx(TENANT_A, actor_id.namespace());
     let stranger = tenant_ctx(TENANT_B, actor_id.namespace());
-    let channel = sl.get_clients_manager().await.unwrap().actor_service_client("auth-node2").await.unwrap();
+    let channel = sl
+        .get_clients_manager()
+        .await
+        .unwrap()
+        .actor_service_client("auth-node2")
+        .await
+        .unwrap();
     let mut client = plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
 
     // Another tenant's delegated stop names the actor and does not touch it.
-    let status = client.delete_actor(delete_request(&actor_id, &stranger)).await.unwrap_err();
+    let status = client
+        .delete_actor(delete_request(&actor_id, &stranger))
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
-    assert!(registry.is_actor_registered(&owner, &actor_id).await, "the foreign stop left the actor");
+    assert!(
+        registry.is_actor_registered(&owner, &actor_id).await,
+        "the foreign stop left the actor"
+    );
 
-    client.delete_actor(delete_request(&actor_id, &owner)).await.expect("the owner's delegated stop");
-    assert!(!registry.is_actor_registered(&owner, &actor_id).await, "the owner's stop removed the actor");
+    client
+        .delete_actor(delete_request(&actor_id, &owner))
+        .await
+        .expect("the owner's delegated stop");
+    assert!(
+        !registry.is_actor_registered(&owner, &actor_id).await,
+        "the owner's stop removed the actor"
+    );
 }
 
 #[tokio::test]
@@ -414,30 +548,56 @@ async fn only_a_delegated_node_call_is_admitted_to_the_peer_link_and_the_stop() 
     let actor_id = test_runtime_actor_id("worker", "auth-node2");
     let other_id = test_runtime_actor_id("other-worker", "auth-node2");
     for id in [&actor_id, &other_id] {
-        let (mailbox, _rx) = Mailbox::new(MailboxConfig::default(), id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+        let (mailbox, _rx) = Mailbox::new(
+            MailboxConfig::default(),
+            id.to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         register_actor_for_tenant(&c.node2, TENANT_A, id, Arc::new(mailbox)).await;
     }
     let owner = tenant_ctx(TENANT_A, actor_id.namespace());
-    let channel = sl.get_clients_manager().await.unwrap().actor_service_client("auth-node2").await.unwrap();
-    let mut node_client = plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
+    let channel = sl
+        .get_clients_manager()
+        .await
+        .unwrap()
+        .actor_service_client("auth-node2")
+        .await
+        .unwrap();
+    let mut node_client =
+        plexspaces_actor::grpc_client!(plexspaces_proto::ActorServiceClient, channel);
 
     // Control: a delegated peer link of two distinct actors is admitted, so the refusals below
     // come from the caller's kind and not from the request.
-    node_client.peer_link_actor(peer_link_request(&actor_id, &other_id, &owner)).await.expect("a delegated peer link");
+    node_client
+        .peer_link_actor(peer_link_request(&actor_id, &other_id, &owner))
+        .await
+        .expect("a delegated peer link");
     let registry = c.node2.service_locator().actor_registry().await.unwrap();
-    assert_eq!(registry.get_links(&owner, &actor_id).await, vec![other_id.clone()]);
+    assert_eq!(
+        registry.get_links(&owner, &actor_id).await,
+        vec![other_id.clone()]
+    );
 
     // A node token with the internal kind: the stop and the peer link are delegated-only.
     let mut internal_stop = delete_request(&actor_id, &owner);
     NodeCallKind::Internal.apply(internal_stop.metadata_mut());
     let status = node_client.delete_actor(internal_stop).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
-    assert!(registry.is_actor_registered(&owner, &actor_id).await, "the refused stop left the actor");
+    assert!(
+        registry.is_actor_registered(&owner, &actor_id).await,
+        "the refused stop left the actor"
+    );
     let mut internal_link = peer_link_request(&actor_id, &other_id, &owner);
     NodeCallKind::Internal.apply(internal_link.metadata_mut());
-    let status = node_client.peer_link_actor(internal_link).await.unwrap_err();
+    let status = node_client
+        .peer_link_actor(internal_link)
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
 
     // A user token, even an admin's, never reaches the peer RPCs.
@@ -458,13 +618,17 @@ async fn only_a_delegated_node_call_is_admitted_to_the_peer_link_and_the_stop() 
         },
     )
     .unwrap();
-    let mut user_client = plexspaces_proto::ActorServiceClient::connect(c.node2_address.clone()).await.unwrap();
+    let mut user_client = plexspaces_proto::ActorServiceClient::connect(c.node2_address.clone())
+        .await
+        .unwrap();
     let mut user_link = tonic::Request::new(LinkActorRequest {
         request_id: ulid::Ulid::new().to_string(),
         actor_id: actor_id.to_string(),
         linked_actor_id: other_id.to_string(),
     });
-    user_link.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    user_link
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
     let status = user_client.peer_link_actor(user_link).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
 }

@@ -8,11 +8,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_actor::{
     GrpcConnectionManager, GrpcNodeTransportClient, NodeRegistryTrait,
     ObjectRegistry as CoreObjectRegistry, ServiceLocator,
 };
-use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, node_service_server::NodeServiceServer,
     ConnectNodesRequest, ListConnectedNodesRequest, NodeConfig, ReleaseSpec, SecurityConfig,
@@ -123,7 +123,8 @@ async fn spawn_gossip_node(
             release,
             tokio::time::Instant::now(),
             host_metrics,
-            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+            process_sampler,
+            std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     } else {
         NodeServiceImpl::new(
@@ -131,7 +132,8 @@ async fn spawn_gossip_node(
             node_id.to_string(),
             tokio::time::Instant::now(),
             host_metrics,
-            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+            process_sampler,
+            std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     };
 
@@ -242,11 +244,18 @@ async fn a_seed_that_starts_after_the_connect_is_found_by_the_probe_loop(
             request_id: ulid::Ulid::new().to_string(),
             node_addresses: vec![seed_addr.to_string()],
             cluster: "heat".into(),
-            timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+            timeout: Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
         }))
         .await?
         .into_inner();
-    assert_eq!(connect.failed.len(), 1, "the seed is not up yet: {connect:?}");
+    assert_eq!(
+        connect.failed.len(),
+        1,
+        "the seed is not up yet: {connect:?}"
+    );
 
     observer.node_registry.start_gossip_protocol();
     let _peer = spawn_gossip_node("node-b", &seed_addr.to_string(), "heat", Some("heat")).await?;
@@ -274,7 +283,10 @@ async fn a_seed_that_starts_after_the_connect_is_found_by_the_probe_loop(
     })
     .await
     .unwrap_or(Ok(false))?;
-    assert!(found, "the probe loop should find node-b once it listens on the seed address");
+    assert!(
+        found,
+        "the probe loop should find node-b once it listens on the seed address"
+    );
 
     observer.node_registry.stop_gossip_protocol().await;
     Ok(())
@@ -296,7 +308,10 @@ async fn a_live_peer_is_probed_again_and_again(
             request_id: ulid::Ulid::new().to_string(),
             node_addresses: vec![peer.grpc_addr.to_string()],
             cluster: "heat".into(),
-            timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+            timeout: Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
         }))
         .await?
         .into_inner();
@@ -318,7 +333,12 @@ async fn a_live_peer_is_probed_again_and_again(
     })
     .await?;
 
-    let member = observer.node_registry.swim().get_member("node-b").await.unwrap();
+    let member = observer
+        .node_registry
+        .swim()
+        .get_member("node-b")
+        .await
+        .unwrap();
     let last = member.last_probe_success.expect("node-b answered a probe");
     assert!(first.map_or(true, |first| last > first));
     assert_eq!(member.state, NodeState::Alive);

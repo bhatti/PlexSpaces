@@ -145,15 +145,25 @@ mod tests {
     async fn create_test_context_and_message(
         mut message: Message,
         correlation_id: Option<String>,
-    ) -> (Arc<ActorContext>, Message, Arc<plexspaces_channel::mailbox::Mailbox>) {
+    ) -> (
+        Arc<ActorContext>,
+        Message,
+        Arc<plexspaces_channel::mailbox::Mailbox>,
+    ) {
         use crate::ActorId;
         use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 
         // Create a mailbox for the reply channel
-        let (mailbox_inner, _receiver) =
-            Mailbox::new(MailboxConfig::default(), "test-actor@test-node".to_string(), String::new(), String::new(), None, None)
-                .await
-                .expect("Failed to create mailbox");
+        let (mailbox_inner, _receiver) = Mailbox::new(
+            MailboxConfig::default(),
+            "test-actor@test-node".to_string(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("Failed to create mailbox");
         let mailbox = Arc::new(mailbox_inner);
 
         let node_id = "test-node".to_string();
@@ -166,8 +176,8 @@ mod tests {
             node_id.clone(),
         )
         .expect("genserver test actor id should be valid");
-        let self_ref =
-            crate::SpawnedActorRef::new(actor_id).expect("genserver test ActorContext self_ref should be valid");
+        let self_ref = crate::SpawnedActorRef::new(actor_id)
+            .expect("genserver test ActorContext self_ref should be valid");
 
         // Create context with ServiceLocator and spawned-actor self_ref.
         let ctx = Arc::new(
@@ -247,7 +257,9 @@ mod tests {
 
         // Handle should return error
         let result = behavior.handle_message(&*ctx, msg_actual).await;
-        assert!(matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Simulated error"));
+        assert!(
+            matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Simulated error")
+        );
         assert_eq!(behavior.call_count, 1); // State was still mutated
     }
 

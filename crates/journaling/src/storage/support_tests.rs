@@ -52,11 +52,17 @@ fn request(offset: i32, limit: i32) -> PageRequest {
 #[test]
 fn page_window_defaults_and_clamps_the_limit() {
     let w = PageWindow::from_request(&request(0, 0)).unwrap();
-    assert_eq!((w.skip, w.size), (0, plexspaces_common::DEFAULT_PAGE_SIZE as i64));
+    assert_eq!(
+        (w.skip, w.size),
+        (0, plexspaces_common::DEFAULT_PAGE_SIZE as i64)
+    );
     let w = PageWindow::from_request(&request(0, 7)).unwrap();
     assert_eq!(w.size, 7);
     let w = PageWindow::from_request(&request(3, 5000)).unwrap();
-    assert_eq!((w.skip, w.size), (3, plexspaces_common::MAX_PAGE_SIZE as i64));
+    assert_eq!(
+        (w.skip, w.size),
+        (3, plexspaces_common::MAX_PAGE_SIZE as i64)
+    );
 }
 
 #[test]
@@ -75,14 +81,19 @@ fn page_window_rejects_a_negative_offset_or_limit() {
 fn page_window_finish_reports_next_offset_and_has_next() {
     let events: Vec<ActorEvent> = (1..=5).map(|s| event(s, s as i64)).collect();
     // Backends fetch size + 1 rows after skipping `offset`.
-    let (page, resp) =
-        PageWindow::from_request(&request(1, 2)).unwrap().finish(events[1..4].to_vec());
-    assert_eq!(page.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![2, 3]);
+    let (page, resp) = PageWindow::from_request(&request(1, 2))
+        .unwrap()
+        .finish(events[1..4].to_vec());
+    assert_eq!(
+        page.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
     assert!(resp.has_next);
     assert_eq!((resp.offset, resp.limit), (3, 2));
 
-    let (page, resp) =
-        PageWindow::from_request(&request(3, 10)).unwrap().finish(events[3..].to_vec());
+    let (page, resp) = PageWindow::from_request(&request(3, 10))
+        .unwrap()
+        .finish(events[3..].to_vec());
     assert_eq!(page.len(), 2);
     assert!(!resp.has_next);
     assert_eq!(resp.offset, 5);
@@ -91,7 +102,12 @@ fn page_window_finish_reports_next_offset_and_has_next() {
 #[test]
 fn history_bounds_from_events_uses_first_and_last_timestamps() {
     let events = vec![event(1, 10), event(2, 20), event(7, 30)];
-    let history = actor_history("a", events.clone(), HistoryBounds::from_events(&events), None);
+    let history = actor_history(
+        "a",
+        events.clone(),
+        HistoryBounds::from_events(&events),
+        None,
+    );
     assert_eq!(history.latest_sequence, 7);
     assert_eq!(history.created_at.unwrap().seconds, 10);
     assert_eq!(history.updated_at.unwrap().seconds, 30);
@@ -146,7 +162,10 @@ fn proto_timestamp_round_trips_through_ms() {
 
 #[test]
 fn proto_timestamp_beyond_the_millisecond_range_is_an_error_not_a_wrap() {
-    let ts = Some(Timestamp { seconds: i64::MAX, nanos: 0 });
+    let ts = Some(Timestamp {
+        seconds: i64::MAX,
+        nanos: 0,
+    });
     assert!(matches!(
         proto_timestamp_to_unix_ms(&ts),
         Err(JournalError::Configuration(_))

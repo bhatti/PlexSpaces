@@ -18,18 +18,11 @@
 
 //! # Application Deployment Builder
 //!
-//! ## Purpose
-//! Provides a fluent, builder-style API for deploying entire applications to Firecracker VMs.
-//! This simplifies the developer experience for deploying applications with strong isolation.
+//! Builder that creates, starts and boots one VM for an application. The intended isolation unit
+//! is one VM per application, but nothing installs or runs the application inside the VM yet:
+//! `deploy()` returns a booted bare VM and the application id is not used.
 //!
-//! ## Design Principles
-//! - **Simplicity**: Sensible defaults, minimal required configuration
-//! - **Application-Level**: Deploys entire applications (framework + actors), not individual actors
-//! - **Firecracker Integration**: Uses Firecracker VMs for strong isolation
-//!
-//! ## Examples
-//!
-//! ### Simple Application Deployment
+//! ## Example
 //! ```rust,no_run
 //! use plexspaces_firecracker::{ApplicationDeployment, VmConfig};
 //!
@@ -47,7 +40,6 @@ use crate::{FirecrackerVm, VmConfig};
 
 /// Builder for deploying applications to Firecracker VMs
 ///
-/// ## Purpose
 /// Simplifies deployment of entire applications to Firecracker microVMs.
 /// An application includes the PlexSpaces framework runtime and all actors.
 ///
@@ -63,15 +55,6 @@ pub struct ApplicationDeployment {
 
 impl ApplicationDeployment {
     /// Create a new application deployment builder
-    ///
-    /// ## Arguments
-    /// * `application_id` - Unique identifier for the application
-    ///
-    /// ## Example
-    /// ```rust
-    /// use plexspaces_firecracker::ApplicationDeployment;
-    /// let deployment = ApplicationDeployment::new("my-app");
-    /// ```
     pub fn new(application_id: impl Into<String>) -> Self {
         Self {
             application_id: application_id.into(),
@@ -80,20 +63,6 @@ impl ApplicationDeployment {
     }
 
     /// Set the VM configuration for this application
-    ///
-    /// ## Arguments
-    /// * `config` - Firecracker VM configuration
-    ///
-    /// ## Example
-    /// ```rust
-    /// use plexspaces_firecracker::{ApplicationDeployment, VmConfig};
-    /// let deployment = ApplicationDeployment::new("my-app")
-    ///     .with_vm_config(VmConfig {
-    ///         vcpu_count: 2,
-    ///         mem_size_mib: 512,
-    ///         ..Default::default()
-    ///     });
-    /// ```
     pub fn with_vm_config(mut self, config: VmConfig) -> Self {
         self.vm_config = Some(config);
         self
@@ -101,24 +70,9 @@ impl ApplicationDeployment {
 
     /// Deploy the application to a Firecracker VM
     ///
-    /// ## Returns
-    /// `Ok(FirecrackerVm)` - The deployed VM instance
-    ///
     /// ## Errors
     /// - [`FirecrackerError::ConfigurationError`]: Invalid VM configuration
     /// - [`FirecrackerError::VmCreationFailed`]: Failed to create VM
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// use plexspaces_firecracker::{ApplicationDeployment, VmConfig};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let vm = ApplicationDeployment::new("my-app")
-    ///     .with_vm_config(VmConfig::default())
-    ///     .deploy()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn deploy(self) -> FirecrackerResult<FirecrackerVm> {
         let vm_config = self.vm_config.ok_or_else(|| {
             FirecrackerError::ConfigurationError(

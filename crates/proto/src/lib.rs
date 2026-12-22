@@ -16,9 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! PlexSpaces Protocol Buffers
-//!
-//! Generated protobuf definitions for PlexSpaces
+//! Rust types and gRPC stubs generated from `proto/plexspaces/**`; one module per proto package.
 
 // Allow clippy warnings that fire on generated code
 #![allow(clippy::doc_lazy_continuation)]
@@ -32,22 +30,16 @@
 // Re-export prost_types for test usage
 pub use prost_types;
 
-/// The serialized `google.protobuf.FileDescriptorSet` of every proto file (no source info).
+/// Serialized `FileDescriptorSet` of every proto (no source info), for run-time schema checks.
 ///
-/// # Purpose
-/// Lets code and tests read the proto schema at run time: guard tests walk the request messages
-/// of the gRPC methods to check which carry a namespace, tenant or actor-id field.
-///
-/// # Architecture Context
-/// Written by `buf build` in the `proto-buf` Makefile target next to the generated Rust, so it
-/// always describes the protos the Rust types were generated from. Decode with
-/// `prost_types::FileDescriptorSet::decode`.
+/// Written by `buf build` (Makefile `proto-buf`) beside the generated Rust, so it always matches
+/// these types. Decode with `prost_types::FileDescriptorSet::decode`.
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("generated/descriptor.bin");
 
 pub mod json_value;
 pub mod jwt_serde;
 
-// Include generated modules - these match the buf generated file names
+// Module paths mirror the proto package names; file names come from buf.
 pub mod common {
     pub mod v1 {
         include!("generated/plexspaces/common/v1/plexspaces.common.v1.rs");
@@ -261,7 +253,6 @@ pub mod config {
 pub mod v1 {
     include!("generated/plexspaces/v1/plexspaces.v1.rs");
 
-    // Re-export sub-modules
     pub use super::actor::v1 as actor;
     pub use super::application::v1 as application;
     pub use super::channel::v1 as channel;
@@ -286,7 +277,7 @@ pub mod v1 {
     pub use super::workflow::v1 as workflow;
 }
 
-// Re-export v1 actor service for convenience
+// Convenience re-exports; the gRPC halves exist only with the `grpc` feature.
 #[cfg(feature = "grpc")]
 pub use v1::actor::{
     actor_lifecycle_event,
@@ -315,7 +306,6 @@ pub use v1::actor::{
     ActorTerminated, DemonitorActorRequest, MonitorActorRequest, MonitorActorResponse,
 };
 
-// Re-export v1 tuplespace service for convenience
 #[cfg(feature = "grpc")]
 pub use v1::tuplespace::{
     tuple_space_service_client::TupleSpaceServiceClient,
@@ -323,7 +313,6 @@ pub use v1::tuplespace::{
     tuple_space_service_server::TupleSpaceServiceServer,
 };
 
-// Re-export v1 process groups types and service for convenience
 #[cfg(feature = "grpc")]
 pub use v1::processgroups::{
     process_group_service_client::ProcessGroupServiceClient,
@@ -333,7 +322,6 @@ pub use v1::processgroups::{
 #[cfg(not(feature = "grpc"))]
 pub use v1::processgroups::{GroupMembership, ProcessGroup};
 
-// Re-export v1 channel service for convenience
 #[cfg(feature = "grpc")]
 pub use v1::channel::{
     channel_service_client::ChannelServiceClient,
@@ -347,11 +335,8 @@ mod tests {
 
     #[test]
     fn test_proto_modules_exist() {
-        // Simple test to ensure modules are accessible
-        // The actual types are tested in integration tests
         use v1::common::Message;
 
-        // Verify basic types exist
         let _ = Message::default();
     }
 }

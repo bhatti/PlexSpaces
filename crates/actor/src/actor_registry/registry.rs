@@ -27,7 +27,9 @@ use tokio::sync::RwLock;
 use crate::actor_context::ActorService;
 use crate::pending_asks::PendingAsks;
 use crate::Service;
-use crate::{ActorFactory, ActorId, MessageSender, RequestContext, RequestContextExt, VirtualActorManager};
+use crate::{
+    ActorFactory, ActorId, MessageSender, RequestContext, RequestContextExt, VirtualActorManager,
+};
 use plexspaces_common::ServiceNameExt;
 
 /// Type index: (tenant_id, namespace, actor_type) mapped to the actor IDs of that type.
@@ -37,24 +39,37 @@ use plexspaces_common::ServiceNameExt;
 pub(super) type ActorTypeIndex =
     Arc<RwLock<HashMap<(String, String, String), indexmap::IndexSet<ActorId>>>>;
 
-/// ## Actor Data Storage
-/// ActorRegistry is the single source of truth for all actor-related data:
-/// - Local actor senders and instances
-/// - Facets (for facet access)
-/// - Virtual actor metadata
-/// - Monitoring links
-/// - Actor links
-/// - Actor configurations
-/// - Lifecycle event subscribers
+/// The node's table of running actors and the entry point for sending messages to them.
+///
+/// It owns the actor senders, facets, links/monitors, supervision hierarchy, configs,
+/// lifecycle subscribers and pending `ask` replies. Messages to local actors go straight to
+/// the mailbox; messages to actors on other nodes go through the [`ActorService`].
+///
+/// Each map has its own lock. Never hold one map's lock while awaiting another subsystem.
+///
+/// # Examples
+/// ```rust,no_run
+/// # use plexspaces_actor::{ActorRegistry, NoMetricScopes};
+/// # use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let clock = std::sync::Arc::new(plexspaces_common::clock::SystemClock);
+/// let repo = std::sync::Arc::new(SqliteObjectRegistryRepository::new(":memory:", clock).await?);
+/// let registry = ActorRegistry::new(
+///     "node1".to_string(),
+///     std::sync::Arc::new(ObjectRegistryImpl::new(repo)),
+///     std::sync::Arc::new(NoMetricScopes),
+/// );
+/// # Ok(())
+/// # }
+/// ```
 pub struct ActorRegistry {
-    /// Local actor senders keyed by tenant/namespace scope plus actor id.
-    /// Virtual actors may be absent while passivated and are re-instantiated
-    /// from VirtualActorManager metadata on demand.
+    /// Live actor senders. Passivated virtual actors are absent and re-created on demand
+    /// from `VirtualActorManager` metadata.
     pub(super) actors: Arc<RwLock<HashMap<ScopedActorKey, Arc<dyn MessageSender>>>>,
-    /// Current node ID
+    /// This node's id.
     pub(super) local_node_id: String,
 
-    /// FacetManager for facet storage and management
+    /// Stores each actor's facets.
     pub(super) facet_manager: Arc<FacetManager>,
     /// ActorFactory used to instantiate virtual actors and temporary senders.
     pub(super) actor_factory: Arc<RwLock<Option<Arc<dyn ActorFactory>>>>,
@@ -69,7 +84,7 @@ pub struct ActorRegistry {
     pub(super) metric_scope_admission: Arc<dyn crate::MetricScopeAdmission>,
     /// Object registry the teardown of an actor unregisters it from.
     pub(super) object_registry: Arc<dyn crate::actor_context::ObjectRegistry>,
-    /// PendingAsks tracks in-flight local ask() correlations via oneshot channels.
+    /// In-flight local `ask()` calls, matched to replies by correlation id.
     pub(super) pending_asks: Arc<PendingAsks>,
     /// Monitor and link state (see actor_monitor module).
     pub(super) actor_monitor: Arc<crate::actor_monitor::ActorMonitor>,
@@ -79,30 +94,24 @@ pub struct ActorRegistry {
     /// Actor configurations for resource-aware scheduling, keyed by actor scope.
     pub(super) actor_configs:
         Arc<RwLock<HashMap<ScopedActorKey, plexspaces_proto::v1::actor::ActorConfig>>>,
-    /// Scope-aware registered actor inventory.
-    ///
-    /// This includes actors that are known to the system even when no live sender
-    /// currently exists, such as passivated virtual actors retained for discovery.
+    /// Every known actor, including ones with no live sender (passivated virtual actors).
     pub(super) registered_actor_entries: Arc<RwLock<HashSet<ScopedActorKey>>>,
     /// Per-tenant cap on the inventory above (see `quota`).
     pub(super) actor_quota: super::quota::TenantActorQuota,
-    /// ActorService for routing messages to remote actors.
-    /// Initialized with `LocalOnlyActorService`; replaced by `set_actor_service()` during
-    /// node startup once a real service is available.  Always non-None so routing code
-    /// never checks for an Optional.
+    /// Routes messages to remote actors. Starts as `LocalOnlyActorService` and is replaced by
+    /// `set_actor_service()` at node startup; never optional, so routing code needs no check.
     pub(super) actor_service: Arc<RwLock<Arc<dyn ActorService>>>,
     /// Dialable HTTP base (`http://listen_addr`) for remote `NotifyActorDown` when the
     /// supervisor is on another node. Set via [`Self::set_local_listen_addr`] during node startup.
     pub(super) local_listen_addr: Arc<RwLock<String>>,
-    /// Efficient actor-type lookup: (tenant_id, namespace, actor_type) -> actor ids.
-    /// Used for FaaS-style actor request routing to quickly find actors by type; maintained in
-    /// sync with the actors map.
+    /// Actor ids by (tenant, namespace, type), for routing a request to any actor of a type.
+    /// Kept in sync with `actors`.
     pub(super) actor_type_index: ActorTypeIndex,
     /// Supervision hierarchy: parent -> children. A supervisor and its children always share
     /// one scope, so only the parent is scoped.
     pub(super) parent_to_children: Arc<RwLock<HashMap<ScopedActorKey, Vec<ActorId>>>>,
 
-    /// Supervision hierarchy: child -> parent (quick parent lookup for cascading shutdown).
+    /// Supervision hierarchy: child -> parent (for cascading shutdown).
     pub(super) child_to_parent: Arc<RwLock<HashMap<ScopedActorKey, ActorId>>>,
 
     /// Actor pairs with a link or unlink in flight on this node (see `links_monitors`).
@@ -142,7 +151,7 @@ impl ScopedActorKey {
 pub struct ActorRegistrationParams {
     /// The actor's unique identifier.
     pub actor_id: ActorId,
-    /// Message sender for the running actor.
+    /// Mailbox sender of the running actor.
     pub sender: Arc<dyn MessageSender>,
     /// Actor type string used for dashboard visibility and type-index lookups.
     pub actor_type: String,
@@ -155,31 +164,11 @@ pub struct ActorRegistrationParams {
 }
 
 impl ActorRegistry {
-    /// ## Arguments
-    /// * `local_node_id` - ID of the local node
-    /// * `object_registry` - registry the teardown of an actor unregisters it from; required at
-    ///   construction so that termination cleanup cannot be forgotten
-    /// * `metric_scope_admission` - receives the scope of every registering actor, so the
-    ///   metrics service gives it its own series ([`crate::NoMetricScopes`] without one)
+    /// Creates an empty registry for node `local_node_id`.
     ///
-    /// ## Returns
-    /// New ActorRegistry instance
-    ///
-    /// ## Example
-    /// ```rust,no_run
-    /// # use plexspaces_actor::{ActorRegistry, NoMetricScopes};
-    /// # use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let clock = std::sync::Arc::new(plexspaces_common::clock::SystemClock);
-    /// let repo = std::sync::Arc::new(SqliteObjectRegistryRepository::new(":memory:", clock).await?);
-    /// let registry = ActorRegistry::new(
-    ///     "node1".to_string(),
-    ///     std::sync::Arc::new(ObjectRegistryImpl::new(repo)),
-    ///     std::sync::Arc::new(NoMetricScopes),
-    /// );
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// `object_registry` is required up front so actor teardown cannot forget to unregister.
+    /// `metric_scope_admission` receives each registering actor's scope; pass
+    /// [`crate::NoMetricScopes`] if there is none.
     pub fn new(
         local_node_id: String,
         object_registry: Arc<dyn crate::actor_context::ObjectRegistry>,
@@ -233,7 +222,10 @@ impl ActorRegistry {
         actor_ids: &[ActorId],
     ) -> Result<(), super::ActorRegistryError> {
         let inventory = self.registered_actor_entries.read().await;
-        let new_entries = actor_ids.iter().filter(|id| !inventory.contains(&ScopedActorKey::new(ctx, id))).count();
+        let new_entries = actor_ids
+            .iter()
+            .filter(|id| !inventory.contains(&ScopedActorKey::new(ctx, id)))
+            .count();
         self.actor_quota.check(ctx.tenant_id(), new_entries)
     }
 
@@ -242,7 +234,11 @@ impl ActorRegistry {
     ///
     /// # Errors
     /// `LimitReached` (RESOURCE_EXHAUSTED, fixed text).
-    pub fn ensure_actor_capacity(&self, ctx: &RequestContext, new_actors: usize) -> Result<(), super::ActorRegistryError> {
+    pub fn ensure_actor_capacity(
+        &self,
+        ctx: &RequestContext,
+        new_actors: usize,
+    ) -> Result<(), super::ActorRegistryError> {
         self.actor_quota.check(ctx.tenant_id(), new_actors)
     }
 
@@ -251,7 +247,7 @@ impl ActorRegistry {
         *self.local_listen_addr.write().await = addr;
     }
 
-    /// Set the ActorFactory used to spawn new actors from spec.
+    /// Sets the ActorFactory used to instantiate virtual actors and temporary senders.
     pub async fn set_actor_factory(&self, actor_factory: Arc<dyn ActorFactory>) {
         *self.actor_factory.write().await = Some(actor_factory);
     }
@@ -283,23 +279,22 @@ impl ActorRegistry {
         self.local_listen_addr.read().await.clone()
     }
 
-    /// Get FacetManager
+    /// The facet store.
     pub fn facet_manager(&self) -> &Arc<FacetManager> {
         &self.facet_manager
     }
 
-    /// Get local node ID
+    /// This node's id.
     pub fn local_node_id(&self) -> &str {
         &self.local_node_id
     }
 
-    /// Get the ActorMonitor (monitor/link state owner).
+    /// The owner of monitor and link state.
     pub fn actor_monitor(&self) -> &Arc<crate::actor_monitor::ActorMonitor> {
         &self.actor_monitor
     }
 }
 
-// Implement Service trait for ActorRegistry
 impl Service for ActorRegistry {
     fn service_name(&self) -> String {
         crate::ServiceName::ServiceNameActorRegistry
@@ -307,10 +302,6 @@ impl Service for ActorRegistry {
             .to_string()
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ActorStateChecker impl for ActorRegistry
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[async_trait::async_trait]
 impl plexspaces_service_traits::ActorStateChecker for ActorRegistry {

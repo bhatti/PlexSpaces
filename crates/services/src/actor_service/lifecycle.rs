@@ -25,9 +25,7 @@ use tonic::{Request, Response, Status};
 
 use plexspaces_actor::ServiceLocator as _;
 use plexspaces_actor::{ActorFactory, ActorId, ActorSpawnSpec, RequestContext, RequestContextExt};
-use plexspaces_proto::actor::v1::{
-    DeleteActorRequest, SpawnActorRequest, SpawnActorResponse,
-};
+use plexspaces_proto::actor::v1::{DeleteActorRequest, SpawnActorRequest, SpawnActorResponse};
 use plexspaces_proto::common::v1::{ActorIdentity, Empty};
 
 use super::effective_or;
@@ -75,7 +73,8 @@ impl ActorServiceImpl {
 
         let facet_boxes = self.facets_from_proto(&actor_id, &spec.facets).await?;
 
-        let spawn_spec = Self::build_spawn_spec(&effective_ctx, &actor_id, &actor_type, &spec, init_args);
+        let spawn_spec =
+            Self::build_spawn_spec(&effective_ctx, &actor_id, &actor_type, &spec, init_args);
 
         let spawned_actor_id = self
             .spawn_with_factory(&effective_ctx, &spawn_spec, facet_boxes, &actor_id)
@@ -264,7 +263,8 @@ impl ActorServiceImpl {
         // Record metrics for facet attachment
         if facet_count > 0 {
             metrics::counter!("plexspaces_actor_spawn_with_facets_total").increment(1);
-            metrics::counter!("plexspaces_actor_facets_attached_total").increment(facet_count as u64);
+            metrics::counter!("plexspaces_actor_facets_attached_total")
+                .increment(facet_count as u64);
         }
 
         Ok(spawned_actor_ref
@@ -370,7 +370,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<Empty>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
 
         let req = request.into_inner();

@@ -52,9 +52,9 @@ pub fn default_node_config() -> plexspaces_proto::node::v1::NodeConfig {
         heartbeat_interval_ms: 0, // resolved by config_manager::initialize()
         clustering_enabled: true,
         metadata: HashMap::new(),
-        node_registry: None,         // Use defaults from NodeRegistryRuntimeConfig
+        node_registry: None, // Use defaults from NodeRegistryRuntimeConfig
         grpc_address: String::new(), // Derived from listen_addr if empty
-        blob_http_port: 0,           // 0 = derive as grpc_port + 100
+        blob_http_port: 0,   // 0 = derive as grpc_port + 100
         max_thin_sessions_per_tenant: 0,
         max_thin_sessions: 0,
         actor_quota: None,
@@ -97,8 +97,14 @@ mod tests {
     #[test]
     fn a_full_node_id_in_the_thin_namespace_is_refused_at_startup() {
         assert!(validate_full_node_id("node-1").is_ok());
-        assert!(validate_full_node_id("thinner").is_ok(), "only the prefix is reserved");
+        assert!(
+            validate_full_node_id("thinner").is_ok(),
+            "only the prefix is reserved"
+        );
         let refused = validate_full_node_id(&plexspaces_common::thin_node_id("acme", "c1"));
-        assert!(matches!(refused, Err(NodeError::ConfigError(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(NodeError::ConfigError(_))),
+            "{refused:?}"
+        );
     }
 }

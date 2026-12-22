@@ -102,7 +102,11 @@ mod tests {
             assert_eq!(recorder.counter(name, "t1", "app-a"), Some(1.0), "{name}");
         }
         assert_eq!(
-            recorder.counter("plexspaces_application_supervisor_tree_init_errors_total", "t1", "app-a"),
+            recorder.counter(
+                "plexspaces_application_supervisor_tree_init_errors_total",
+                "t1",
+                "app-a"
+            ),
             None
         );
     }
@@ -118,15 +122,27 @@ mod tests {
         with_gauge_recorder(&recorder, async { report.emit("t1", "app-a") });
 
         assert_eq!(
-            recorder.counter("plexspaces_application_supervisor_tree_init_errors_total", "t1", "app-a"),
+            recorder.counter(
+                "plexspaces_application_supervisor_tree_init_errors_total",
+                "t1",
+                "app-a"
+            ),
             Some(1.0)
         );
         assert_eq!(
-            recorder.counter("plexspaces_application_supervisor_shutdown_errors_total", "t1", "app-a"),
+            recorder.counter(
+                "plexspaces_application_supervisor_shutdown_errors_total",
+                "t1",
+                "app-a"
+            ),
             Some(1.0)
         );
         assert_eq!(
-            recorder.counter("plexspaces_application_supervisor_tree_init_success_total", "t1", "app-a"),
+            recorder.counter(
+                "plexspaces_application_supervisor_tree_init_success_total",
+                "t1",
+                "app-a"
+            ),
             None
         );
     }
@@ -134,9 +150,15 @@ mod tests {
     #[test]
     fn empty_report_emits_nothing() {
         let recorder = GaugeRecorder::default();
-        with_gauge_recorder(&recorder, async { LifecycleReport::default().emit("t1", "app-a") });
+        with_gauge_recorder(&recorder, async {
+            LifecycleReport::default().emit("t1", "app-a")
+        });
         assert_eq!(
-            recorder.counter("plexspaces_application_supervisor_tree_init_total", "t1", "app-a"),
+            recorder.counter(
+                "plexspaces_application_supervisor_tree_init_total",
+                "t1",
+                "app-a"
+            ),
             None
         );
     }

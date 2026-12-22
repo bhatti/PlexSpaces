@@ -50,7 +50,10 @@ fn recorded_operations(scenario: impl Future<Output = ()>) -> HashMap<String, u6
         let DebugValue::Counter(count) = value else {
             panic!("operations_total must be a counter");
         };
-        counts.insert(format!("{}/{}", labels["operation"], labels["outcome"]), count);
+        counts.insert(
+            format!("{}/{}", labels["operation"], labels["outcome"]),
+            count,
+        );
     }
     counts
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots auditEventActor after each message.
+// MarshalStateWASM snapshots auditEventActor for a checkpoint.
 func (a *auditEventActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id": a.ApplicationID,
@@ -30,7 +30,7 @@ func (a *auditEventActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots channelActor after each message.
+// MarshalStateWASM snapshots channelActor for a checkpoint.
 func (a *channelActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id":   a.ApplicationID,
@@ -61,7 +61,7 @@ func (a *channelActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots connectionFSM after each message.
+// MarshalStateWASM snapshots connectionFSM for a checkpoint.
 func (a *connectionFSM) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"session_id":       a.SessionID,
@@ -84,7 +84,7 @@ func (a *connectionFSM) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots fanoutActor after each message.
+// MarshalStateWASM snapshots fanoutActor for a checkpoint.
 func (a *fanoutActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id": a.ApplicationID,
@@ -105,7 +105,7 @@ func (a *fanoutActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots guildActor after each message.
+// MarshalStateWASM snapshots guildActor for a checkpoint.
 func (a *guildActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id": a.ApplicationID,
@@ -130,7 +130,7 @@ func (a *guildActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots messageStoreActor after each message.
+// MarshalStateWASM snapshots messageStoreActor for a checkpoint.
 func (a *messageStoreActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id":   a.ApplicationID,
@@ -155,7 +155,7 @@ func (a *messageStoreActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots moderationWorkflow after each message.
+// MarshalStateWASM snapshots moderationWorkflow for a checkpoint.
 func (a *moderationWorkflow) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id": a.ApplicationID,
@@ -186,7 +186,7 @@ func (a *moderationWorkflow) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots presenceActor after each message.
+// MarshalStateWASM snapshots presenceActor for a checkpoint.
 func (a *presenceActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id":     a.ApplicationID,
@@ -213,7 +213,7 @@ func (a *presenceActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots sessionActor after each message.
+// MarshalStateWASM snapshots sessionActor for a checkpoint.
 func (a *sessionActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"application_id":    a.ApplicationID,

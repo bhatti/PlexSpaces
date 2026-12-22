@@ -16,17 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Dashboard Service Implementation
-//!
-//! ## Purpose
-//! Provides aggregated metrics and metadata for dashboard visualization.
-//! Aggregates data from all nodes in the cluster with filtering and pagination support.
-//!
-//! ## Architecture Context
-//! - Aggregates metrics from local node and remote nodes (via ServiceLocator)
-//! - Supports tenant filtering (admin vs non-admin)
-//! - Provides pagination for large datasets
-//! - Production-ready error handling and validation
+//! Dashboard read API: aggregates metrics and metadata from this node and, through the
+//! `ServiceLocator`, from peer nodes. Reads are tenant-scoped (admins see all tenants) and paged.
 //!
 //! ## Layout
 //! One file per concern, each adding an `impl DashboardServiceImpl` block:

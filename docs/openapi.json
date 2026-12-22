@@ -1083,8 +1083,7 @@
     },
     "/api/v1/applications": {
       "get": {
-        "summary": "List deployed applications",
-        "description": "## Purpose\nGet list of all applications deployed on this node.",
+        "summary": "List the caller's tenant's applications on this node.",
         "operationId": "ListApplications",
         "responses": {
           "200": {
@@ -1131,8 +1130,7 @@
         ]
       },
       "post": {
-        "summary": "Deploy an application (like AWS Lambda deploy)",
-        "description": "## Purpose\nDeploy an entire application to the node. Handles:\n- WASM module deployment (if WASM application)\n- Application configuration parsing\n- Supervisor tree initialization\n- Application registration and startup\n\n## Workflow\n1. Load WASM module (if provided)\n2. Parse application config\n3. Initialize supervisor tree\n4. Start root supervisor\n5. Register application with ApplicationManager",
+        "summary": "Deploy a whole application (like a Lambda deploy): load the WASM module if given, parse the config,\nbuild and start the supervisor tree, and register it with the ApplicationManager.",
         "operationId": "DeployApplication",
         "responses": {
           "200": {
@@ -1165,8 +1163,7 @@
     },
     "/api/v1/applications/{applicationId}": {
       "delete": {
-        "summary": "Undeploy an application (graceful shutdown)",
-        "description": "## Purpose\nGracefully shutdown an application:\n- Stop accepting new work\n- Drain in-flight messages\n- Shutdown supervisor tree (top-down)\n- Cleanup resources\n- Unregister application\n\n## Timeout\nUses graceful shutdown timeout from application config (default: 30s).\nIf exceeded, may force kill the application.",
+        "summary": "Stop an application gracefully: drain mailboxes, stop the supervision tree, unregister it.",
         "operationId": "UndeployApplication",
         "responses": {
           "200": {
@@ -1211,8 +1208,7 @@
     },
     "/api/v1/applications/{applicationId}/status": {
       "get": {
-        "summary": "Get application status",
-        "description": "## Purpose\nGet detailed status of a specific application.",
+        "summary": "Status of one application.",
         "operationId": "GetApplicationStatus",
         "responses": {
           "200": {
@@ -3189,8 +3185,7 @@
     },
     "/api/v1/firecracker/vms/{vmId}/applications": {
       "post": {
-        "summary": "Deploy application to VM (entire application, not individual actors)",
-        "description": "## Purpose\nDeploys a complete PlexSpaces application (framework + actors) to a VM.\nThis aligns with AWS Lambda model: one VM per application/tenant.\n\n## Design Notes\n- Application includes: framework runtime, WASM modules, configuration\n- VM contains entire application, not individual actors\n- Actor deployment is handled by application layer, not VM layer",
+        "summary": "Intended: run a whole application (framework runtime, WASM modules, config) in a VM, one VM per\napplication or tenant. Today the runtime boots the VM but does not install the application.",
         "operationId": "DeployApplication",
         "responses": {
           "200": {
@@ -3229,8 +3224,7 @@
     },
     "/api/v1/firecracker/vms/{vmId}/applications/{applicationId}": {
       "delete": {
-        "summary": "Undeploy application from VM",
-        "description": "## Purpose\nRemoves application from VM, stopping all actors and cleaning up resources.",
+        "summary": "Remove the application from the VM, stopping its actors.",
         "operationId": "UndeployApplication",
         "responses": {
           "200": {
@@ -4972,7 +4966,7 @@
     "/api/v1/process-groups": {
       "get": {
         "summary": "List all groups (Erlang pg2 which_groups)",
-        "description": "## Purpose\nReturns all groups matching the filter criteria. Supports pagination for\nlarge deployments.\n\n## Filters\n- tenant_id: Required (prevents cross-tenant access)\n- namespace: Optional (filter by namespace)\n- name_pattern: Optional (glob pattern, e.g., \"config-*\")\n\n## Example\n```\nListGroupsRequest { tenant_id: \"acme\", namespace: \"prod\" }\n// Returns: [\"config-updates\", \"user-events\", \"cluster-nodes\"]\n```",
+        "description": "Returns all groups matching the filter criteria. Supports pagination for\nlarge deployments.\n\n## Filters\n- tenant_id: Required (prevents cross-tenant access)\n- namespace: Optional (filter by namespace)\n- name_pattern: Optional (glob pattern, e.g., \"config-*\")",
         "operationId": "ListGroups",
         "responses": {
           "200": {
@@ -5029,8 +5023,7 @@
         ]
       },
       "post": {
-        "summary": "Create a new process group",
-        "description": "## Purpose\nCreates a named group for pub/sub coordination. Groups must be created before\nactors can join them.\n\n## Semantics\n- Group names must be unique within tenant + namespace\n- Empty groups are allowed (no members)\n- Returns error if group already exists\n\n## Example\n```\nCreateGroupRequest { group_name: \"config-updates\", tenant_id: \"acme\", namespace: \"prod\" }\n```",
+        "summary": "Create a named group. The name must be unique within the tenant and namespace; creating an\nexisting group is an error. Groups must exist before actors can join, and may be empty.",
         "operationId": "CreateGroup",
         "responses": {
           "200": {
@@ -5064,7 +5057,7 @@
     "/api/v1/process-groups/{groupName}": {
       "delete": {
         "summary": "Delete a process group",
-        "description": "## Purpose\nRemoves a group and all its membership data. All members are automatically\nremoved from the group.\n\n## Semantics\n- Idempotent (deleting non-existent group succeeds)\n- All memberships removed atomically\n- Published messages pending delivery may still be delivered\n\n## REST\nThe group name is the last path segment, and a REST gateway reads the text after the LAST\nliteral `:` of the last segment as a custom verb (`:publish`). A group name that contains\n`:` (\"channel:general\") must therefore be sent with the colon percent-encoded\n(`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be\nread as the group `channel` and the verb `general`. Routes where the name is not the last\nsegment (`.../members`) accept a literal `:`.\n\n## Example\n```\nDeleteGroupRequest { group_name: \"config-updates\", tenant_id: \"acme\" }\n```",
+        "description": "Removes a group and all its membership data. All members are automatically\nremoved from the group.\n\n## Semantics\n- Idempotent (deleting non-existent group succeeds)\n- All memberships removed atomically\n- Published messages pending delivery may still be delivered\n\n## REST\nThe group name is the last path segment, and a REST gateway reads the text after the LAST\nliteral `:` of the last segment as a custom verb (`:publish`). A group name that contains\n`:` (\"channel:general\") must therefore be sent with the colon percent-encoded\n(`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be\nread as the group `channel` and the verb `general`. Routes where the name is not the last\nsegment (`.../members`) accept a literal `:`.",
         "operationId": "DeleteGroup",
         "responses": {
           "200": {
@@ -5103,7 +5096,7 @@
     "/api/v1/process-groups/{groupName}/local-members": {
       "get": {
         "summary": "Get local members of a group (this node only)",
-        "description": "## Purpose\nReturns only actor IDs hosted on the local node. Faster than GetMembers for\nlocal-only operations (no network round-trips).\n\n## Use Cases\n- Local metrics collection\n- Node-local coordination\n- Optimized local broadcast\n\n## Example\n```\nGetLocalMembersRequest { group_name: \"metrics-reporters\", tenant_id: \"acme\" }\n// Returns only actors on this node\n```",
+        "description": "Returns only actor IDs hosted on the local node. Faster than GetMembers for\nlocal-only operations (no network round-trips).",
         "operationId": "GetLocalMembers",
         "responses": {
           "200": {
@@ -5142,7 +5135,7 @@
     "/api/v1/process-groups/{groupName}/members": {
       "get": {
         "summary": "Get all members of a group (cluster-wide)",
-        "description": "## Purpose\nReturns all actor IDs in the group across all nodes in the cluster.\n\n## Performance\nO(n) where n = total members across cluster. For large groups, use pagination.\n\n## Example\n```\nGetMembersRequest { group_name: \"config-updates\", tenant_id: \"acme\" }\n// Returns: [\"actor-1\", \"actor-2\", \"actor-3\"]\n```",
+        "description": "Returns all actor IDs in the group across all nodes in the cluster.",
         "operationId": "GetMembers",
         "responses": {
           "200": {
@@ -5192,8 +5185,7 @@
         ]
       },
       "post": {
-        "summary": "Join a process group",
-        "description": "## Purpose\nAdds an actor to a group. The actor will receive messages published to the group.\n\n## Semantics (Erlang pg2 compatible)\n- Actor can join same group multiple times (join_count tracked)\n- Must leave equal number of times to fully remove\n- Topics filter which messages actor receives (empty = all)\n- Returns error if group doesn't exist\n\n## Example\n```\nJoinGroupRequest { group_name: \"events\", actor_id: \"handler-1\", topics: [\"user.login\"] }\n```",
+        "summary": "Add an actor to a group (pg2-style): joining the same group again increments `join_count`,\nand the actor must leave as many times to be removed. `topics` filters what it receives (empty\n= all). Error if the group does not exist.",
         "operationId": "JoinGroup",
         "responses": {
           "200": {
@@ -5232,8 +5224,7 @@
     },
     "/api/v1/process-groups/{groupName}/members/{actorId}": {
       "delete": {
-        "summary": "Leave a process group",
-        "description": "## Purpose\nRemoves an actor from a group. Decrements join_count; actor fully removed when\njoin_count reaches 0.\n\n## Semantics (Erlang pg2 compatible)\n- Decrements join_count by 1\n- Actor removed when join_count reaches 0\n- Returns error if actor not in group\n\n## Example\n```\nLeaveGroupRequest { group_name: \"events\", actor_id: \"handler-1\" }\n```",
+        "summary": "Remove an actor from a group: decrements `join_count` and removes the actor at 0. Error if the\nactor is not in the group.",
         "operationId": "LeaveGroup",
         "responses": {
           "200": {
@@ -5279,7 +5270,7 @@
     "/api/v1/process-groups/{groupName}:publish": {
       "post": {
         "summary": "Publish a message to all group members",
-        "description": "## Purpose\nBroadcasts a message to all actors in the group. Handles routing to both\nlocal and remote actors automatically.\n\n## Semantics\n- Best-effort delivery (async, may retry based on TTL)\n- Topic filtering: Only members subscribed to topic receive message\n- Empty topic: All members receive message\n- Returns count of recipients and failures\n\n## Performance\n- Messages batched per remote node for efficiency\n- Local delivery bypasses gRPC layer\n\n## REST\n`POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST\nliteral `:` of the last path segment, so a group name containing `:` is unambiguous here\n(`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the\npercent-encoded form `channel%3Ageneral:publish` means the same). This is the one route\nwhere a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.\n\n## Example\n```\nPublishToGroupRequest {\n  group_name: \"config-updates\",\n  topic: \"database\",\n  message: Message { payload: config_bytes, ... }\n}\n// Returns: { recipients_count: 5, failures_count: 0 }\n```",
+        "description": "Broadcasts a message to all actors in the group. Handles routing to both\nlocal and remote actors automatically.\n\n## Semantics\n- Best-effort delivery (async, may retry based on TTL)\n- Topic filtering: Only members subscribed to topic receive message\n- Empty topic: All members receive message\n- Returns count of recipients and failures\n\n## REST\n`POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST\nliteral `:` of the last path segment, so a group name containing `:` is unambiguous here\n(`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the\npercent-encoded form `channel%3Ageneral:publish` means the same). This is the one route\nwhere a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.",
         "operationId": "PublishToGroup",
         "responses": {
           "200": {
@@ -7140,7 +7131,7 @@
         "parameters": [
           {
             "name": "body",
-            "description": "## Purpose\nInitiates graceful shutdown sequence:\n1. Set health to NOT_SERVING (Kubernetes removes from service)\n2. Drain in-flight requests\n3. Prepare for final shutdown\n\n## Kubernetes Behavior\n- Readiness probe fails immediately (removed from load balancer)\n- No new requests routed to this pod\n- Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped\n  manifests use 45s, above the node's 30s global shutdown bound)",
+            "description": "Begin shutdown request: sets health to NOT_SERVING so Kubernetes stops routing traffic (the\nreadiness probe fails at once), then drains in-flight requests. Kubernetes waits\nterminationGracePeriodSeconds before SIGKILL (default 30s; the shipped manifests use 45s,\nabove the node's 30s global shutdown bound).",
             "in": "body",
             "required": true,
             "schema": {
@@ -7175,7 +7166,7 @@
         "parameters": [
           {
             "name": "body",
-            "description": "## Purpose\nSignals that node initialization is complete and the node is ready to\ntransition from NOT_SERVING (startup) to SERVING.\n\n## When to Use\nAfter all initialization steps complete:\n- gRPC server started\n- TupleSpace backend connected\n- Actor registry initialized\n- Initial actors spawned",
+            "description": "Mark startup complete request: moves the node from NOT_SERVING to SERVING once the gRPC\nserver, backends and registry are initialized.",
             "in": "body",
             "required": true,
             "schema": {
@@ -8155,7 +8146,7 @@
         "parameters": [
           {
             "name": "body",
-            "description": "## Purpose\nUploads a WASM module to the cluster registry and optionally pre-warms\nnodes by pushing the module to their caches.\n\n## Why This Exists\n- **Hybrid Distribution**: Push announces availability, nodes can pull\n- **Pre-warming**: Reduce cold start latency by pre-fetching modules\n- **Version Management**: Deploy new versions without disrupting running actors\n\n## Design Notes\n- Module stored in cluster registry (e.g., S3, Redis, etcd)\n- Nodes notified of new module (can pre-fetch if heuristics match)\n- Idempotent: Re-deploying same module (same hash) is no-op",
+            "description": "Uploads a module to the node that receives the request, which compiles and caches it by hash.\nRe-deploying the same bytes (same hash) is a no-op, and running actors keep their old module.\npre_warm and pre_warm_tags are accepted but the runtime does not act on them yet: only the receiving\nnode is warmed (nodes_pre_warmed is 1 on success).",
             "in": "body",
             "required": true,
             "schema": {
@@ -10055,7 +10046,7 @@
         "ACTIVATION_STRATEGY_PREWARM"
       ],
       "default": "ACTIVATION_STRATEGY_UNSPECIFIED",
-      "description": "Activation strategy for virtual actors (single definition used by actor_runtime and node.release).\n\nUsed by VirtualActorConfig (actor_runtime), DefaultVirtualActorConfig (release), and Rust\nVirtualActorFacet. Define here so it is not duplicated across protos or crates.\n\n - ACTIVATION_STRATEGY_UNSPECIFIED: Treated as LAZY\n - ACTIVATION_STRATEGY_LAZY: Activate on first message (default)\n - ACTIVATION_STRATEGY_EAGER: Activate immediately on creation\n - ACTIVATION_STRATEGY_PREWARM: Pre-activate based on schedule"
+      "description": "How a virtual actor is activated. One definition shared by actor_runtime, node.release\nand the Rust VirtualActorFacet.\n\n - ACTIVATION_STRATEGY_UNSPECIFIED: Treated as LAZY\n - ACTIVATION_STRATEGY_LAZY: Activate on first message (default)\n - ACTIVATION_STRATEGY_EAGER: Activate immediately on creation\n - ACTIVATION_STRATEGY_PREWARM: Pre-activate based on schedule"
     },
     "Actor": {
       "type": "object",
@@ -10104,12 +10095,11 @@
         "actorStateSchemaVersion": {
           "type": "integer",
           "format": "int64",
-          "description": "## Purpose\nEnables safe actor state evolution across deployments and restarts.\nActors may be inactive for extended periods (days/weeks/months) and must\nsafely load old state when reactivated with newer actor code.\n\n## Why This Exists\n- Actor state schemas evolve over time (new fields, removed fields, type changes)\n- Actors persist state to disk via checkpoints (see journaling.proto)\n- Actors may migrate between nodes with different code versions\n- Loading incompatible state causes corruption or panics\n- Prevents data loss during rolling upgrades\n\n## Version Rules\n- **Version 0** = unversioned (assume version 1, best-effort deserialization)\n- **Version \u003e= 1** = explicit schema version tracked with actor state\n- **Same version** (e.g., both v2) → Load directly, no migration needed\n- **Older version** (state v1, actor v2) → Attempt migration if migration exists, else reject\n- **Newer version** (state v3, actor v2) → **REJECT** with error (upgrade actor code first)\n\n## Migration Strategy\n```\nVersion 1 → 2: Add new field with default value (no migration needed)\nVersion 2 → 3: Remove field (no migration needed)\nVersion 3 → 4: Change field type (BREAKING - requires explicit migration function)\nVersion 4 → 5: Restructure nested fields (BREAKING - requires migration)\n```\n\n## Example Usage\n```rust\n// Actor implementation defines current schema version\nimpl CounterActor {\n    const SCHEMA_VERSION: u32 = 2;\n\n    fn save_state(\u0026self) -\u003e Result\u003cActor, PersistenceError\u003e {\n        Ok(Actor {\n            actor_id: self.id.clone(),\n            actor_state: serialize(\u0026self.internal_state)?,\n            actor_state_schema_version: Self::SCHEMA_VERSION,\n            // ... other fields ...\n        })\n    }\n\n    fn load_state(actor: \u0026Actor) -\u003e Result\u003cSelf, PersistenceError\u003e {\n        // Version compatibility check\n        match actor.actor_state_schema_version {\n            // Same version - direct load\n            v if v == Self::SCHEMA_VERSION =\u003e {\n                let state: CounterState = deserialize(\u0026actor.actor_state)?;\n                Ok(Self::from_state(state))\n            }\n\n            // Older version - migrate forward\n            v if v \u003c Self::SCHEMA_VERSION =\u003e {\n                let migrated = migrate_counter_state(\n                    \u0026actor.actor_state,\n                    v,\n                    Self::SCHEMA_VERSION,\n                )?;\n                let state: CounterState = deserialize(\u0026migrated)?;\n                Ok(Self::from_state(state))\n            }\n\n            // Newer version - reject (cannot load future state)\n            v =\u003e Err(PersistenceError::IncompatibleSchemaVersion {\n                actor_version: Self::SCHEMA_VERSION,\n                state_version: v,\n                message: format!(\n                    \"Actor state v{} is newer than actor code v{}. Upgrade actor first.\",\n                    v, Self::SCHEMA_VERSION\n                ),\n            }),\n        }\n    }\n}\n```\n\n## Integration with Checkpointing\nThis field works in conjunction with `Checkpoint.state_schema_version` from journaling.proto:\n- **Actor.actor_state_schema_version**: Version of in-memory actor state (current)\n- **Checkpoint.state_schema_version**: Version of checkpointed actor state (persistent)\n\nWhen creating checkpoint:\n```rust\nlet checkpoint = Checkpoint {\n    actor_id: actor.actor_id.clone(),\n    state_data: actor.actor_state.clone(),\n    state_schema_version: actor.actor_state_schema_version,  // Copy version\n    // ...\n};\n```\n\n## See Also\n- `proto/plexspaces/v1/journaling.proto` - Checkpoint.state_schema_version (lines 241-321)\n- `docs/SCHEMA_VERSIONING_REVIEW.md` - Complete versioning strategy\n- Migration registry pattern for centralized v1→v2→v3 transitions",
-          "title": "Schema version of actor_state serialization for format evolution"
+          "description": "Schema version of the serialized `actor_state`, so old state can be loaded after an upgrade.\n0 means unversioned (treated as 1). Same version: load directly. Older state than the actor\ncode: migrate if a migration exists, else reject. Newer state than the code: reject (upgrade\nthe actor code first)."
         },
         "errorMessage": {
           "type": "string",
-          "description": "## Purpose\nProvides error details when actor.state == ACTOR_STATE_FAILED.\nUsed for debugging, logging, and supervisor restart decisions.\n\n## Usage\n- Only populated when state == ACTOR_STATE_FAILED\n- Empty string when state != ACTOR_STATE_FAILED\n- Contains error message from actor crash or failure",
+          "description": "Provides error details when actor.state == ACTOR_STATE_FAILED.\nUsed for debugging, logging, and supervisor restart decisions.",
           "title": "Error message when actor is in FAILED state",
           "readOnly": true
         },
@@ -10131,8 +10121,7 @@
     },
     "ActorActivated": {
       "type": "object",
-      "description": "## Purpose\nEmitted after actor's message loop starts and on_activate() hook completes.\n\n## State Transition\nStarting -\u003e Activated\n\n## Supervisor Action\nNone (actor running normally)\n\nReserved for future metadata",
-      "title": "Actor activated (ready to process messages)"
+      "description": "Message loop is running and the on_activate hook finished. State: Starting -\u003e Activated.\n\nNo fields."
     },
     "ActorConfig.RestartPolicy": {
       "type": "string",
@@ -10147,8 +10136,7 @@
     },
     "ActorCreated": {
       "type": "object",
-      "description": "## Purpose\nEmitted after Actor::new() completes successfully.\n\n## State Transition\n[none] -\u003e Created\n\n## Supervisor Action\nNone (waiting for activation)\n\nReserved for future metadata",
-      "title": "Actor created (construction complete, not yet started)"
+      "description": "Actor constructed but not started. State: none -\u003e Created. No supervisor action.\n\nNo fields."
     },
     "ActorDeactivated": {
       "type": "object",
@@ -10158,8 +10146,7 @@
           "title": "Why deactivation occurred"
         }
       },
-      "description": "## Purpose\nEmitted after on_deactivate() hook completes. Actor can be reactivated.\n\n## State Transition\nDeactivating -\u003e Deactivated\n\n## Supervisor Action\nNone (actor cleanly stopped, can be restarted if needed)",
-      "title": "Actor deactivated (shutdown complete, but not destroyed)"
+      "description": "Shutdown finished and the on_deactivate hook ran; the actor can be reactivated. State: Deactivating -\u003e Deactivated."
     },
     "ActorDeactivating": {
       "type": "object",
@@ -10169,8 +10156,7 @@
           "title": "Why deactivation was initiated\nExamples: \"supervisor_shutdown\", \"manual_stop\", \"timeout_idle\""
         }
       },
-      "description": "## Purpose\nEmitted when actor receives shutdown signal or supervisor requests stop.\n\n## State Transition\nActivated -\u003e Deactivating\n\n## Supervisor Action\nNone (expected shutdown)",
-      "title": "Actor deactivating (graceful shutdown initiated)"
+      "description": "Graceful shutdown began (shutdown signal or supervisor stop). State: Activated -\u003e Deactivating."
     },
     "ActorDownNotification": {
       "type": "object",
@@ -10213,8 +10199,7 @@
           "title": "Optional: Stack trace for debugging"
         }
       },
-      "description": "## Purpose\nEmitted when actor's task panics or returns error. Triggers supervision\nrestart logic and monitoring callbacks.\n\n## State Transition\nActivated -\u003e Failed\n\n## Supervisor Action\n- Apply restart strategy (OneForOne, OneForAll, RestForOne)\n- Notify all monitors with error details\n- Increment failure counter for escalation\n\n## Design Notes\n- error: Full panic/error message for debugging\n- Supervision tree decides whether to restart based on restart strategy",
-      "title": "Actor failed (crashed, needs supervision action)",
+      "description": "Actor crashed (panic or error return). Triggers the supervisor's restart logic and monitors.\n\nState: Activated -\u003e Failed. Supervisor: applies the restart strategy, notifies monitors with\nthe error and increments the failure counter used for escalation.\n`error` is the full panic or error message, for debugging.",
       "required": [
         "error"
       ]
@@ -10382,8 +10367,7 @@
           "title": "Target node where actor is migrating"
         }
       },
-      "description": "## Purpose\nEmitted when mobile agent starts migration to another node.\n\n## State Transition\nActivated -\u003e Migrating\n\n## Supervisor Action\n- Update actor location in registry\n- If migration fails, restart on original node\n\n## Design Notes\n- target_node: Destination node address (e.g., \"node2\")\n- Future: Add migration_id for tracking migration progress",
-      "title": "Actor migrating (moving to different node)",
+      "description": "A mobile actor started moving to another node. `target_node` is the destination.\n\nState: Activated -\u003e Migrating. The registry location is updated; if migration fails the actor\nrestarts on its original node.",
       "required": [
         "targetNode"
       ]
@@ -10483,15 +10467,14 @@
           "description": "Placement strategy for distributed actor placement (default: PREFER_LOCAL)."
         }
       },
-      "description": "Complete specification for spawning or reactivating any actor.\n\n## Purpose\nSingle source of truth for all information needed to spawn an actor, whether\nfrom TOML app-config, SDK annotations, gRPC, or virtual actor reactivation.\nReplaces the fragmented triple of (init_config_template, initial_state, labels)\nand the VirtualActorDefinitionRegistration intermediary.\n\n## Design\n- node_id is NOT included: ActorFactory always resolves local_node_id at spawn time.\n- tenant_id is overridden from JWT at request time if available.\n- args map is the canonical user-supplied init payload: becomes \"args\" key in WASM init().\n- facets carry the full facet declaration (type, config, priority) verbatim from ChildSpec.\n\n## Usage\n- TOML ChildSpec → ActorSpawnSpec via actor_spawn_spec_from_child_spec()\n- SDK annotations → ActorSpawnSpec built from behavior + declared facets\n- VirtualActorMetadata stores ActorSpawnSpec as its spec field\n- ActorBuilder.from_spec() accepts ActorSpawnSpec\n- ActorFactory.spawn_actor() accepts ActorSpawnSpec",
+      "description": "Everything needed to spawn or reactivate an actor, whether from TOML app-config, SDK\nannotations, gRPC or virtual-actor reactivation.\n\n- `node_id` is absent: ActorFactory always uses the local node at spawn time.\n- `tenant_id` is overridden from the JWT at request time when available.\n- `args` is the user-supplied init payload; it becomes the \"args\" key in the WASM guest's init().\n- `facets` carries the declared facets (type, config, priority) as written in ChildSpec.",
       "required": [
         "identity"
       ]
     },
     "ActorStarting": {
       "type": "object",
-      "description": "## Purpose\nEmitted when Actor::start() is called, before tokio::spawn().\n\n## State Transition\nCreated -\u003e Starting\n\n## Supervisor Action\nNone (normal startup)\n\nReserved for future metadata",
-      "title": "Actor starting (spawning message processing task)"
+      "description": "Actor is spawning its message-processing task. State: Created -\u003e Starting. No supervisor action.\n\nNo fields."
     },
     "ActorState": {
       "type": "string",
@@ -10508,7 +10491,7 @@
         "ACTOR_STATE_TERMINATED"
       ],
       "default": "ACTOR_STATE_UNSPECIFIED",
-      "description": "Actor lifecycle states.\n\n## Purpose\nDefines the state machine for actor lifecycle management and supervision.\n\n## Why This Exists\n- Enables supervision to track actor health and make restart decisions\n- Supports graceful activation/deactivation (Orbit-inspired auto-activation)\n- Allows migration state tracking for mobile agents\n- Provides clear state transitions for debugging and monitoring\n\n## State Transitions\n```\nCREATING -\u003e ACTIVATING -\u003e ACTIVE -\u003e DEACTIVATING -\u003e INACTIVE\n                       \\-\u003e MIGRATING -\u003e ACTIVE (on new node)\n                       \\-\u003e FAILED -\u003e (supervisor restarts)\n                       \\-\u003e TERMINATED (permanent stop)\n```\n\n## Design Notes\n- UNSPECIFIED should never occur in valid states (indicates error)\n- ACTIVATING/DEACTIVATING enable graceful lifecycle management\n- MIGRATING supports actor mobility between nodes\n- FAILED triggers supervisor restart policies\n- FAILED state includes error message for debugging (see Actor message for error details)\n\n - ACTOR_STATE_CREATING: Actor is created but not yet started (replaces \"Initializing\")\n - ACTOR_STATE_ACTIVE: Actor is running and processing messages\n - ACTOR_STATE_INACTIVE: Actor is suspended/not processing (replaces \"Suspended\")\n - ACTOR_STATE_ACTIVATING: Actor is activating (loading state, running on_activate)\n - ACTOR_STATE_DEACTIVATING: Actor is deactivating (saving state, running on_deactivate)\n - ACTOR_STATE_STOPPING: Actor is stopping (shutdown in progress)\n - ACTOR_STATE_MIGRATING: Actor is migrating to another node\n - ACTOR_STATE_FAILED: Actor has crashed (error message in Actor.error_message field)\n - ACTOR_STATE_TERMINATED: Actor has permanently stopped (replaces \"Stopped\")"
+      "description": "Actor lifecycle states.\n\nDefines the state machine for actor lifecycle management and supervision.\n\n## State Transitions\n```\nCREATING -\u003e ACTIVATING -\u003e ACTIVE -\u003e DEACTIVATING -\u003e INACTIVE\n                       \\-\u003e MIGRATING -\u003e ACTIVE (on new node)\n                       \\-\u003e FAILED -\u003e (supervisor restarts)\n                       \\-\u003e TERMINATED (permanent stop)\n```\n\n## Design Notes\n- UNSPECIFIED should never occur in valid states (indicates error)\n- ACTIVATING/DEACTIVATING enable graceful lifecycle management\n- MIGRATING supports actor mobility between nodes\n- FAILED triggers supervisor restart policies\n- FAILED state includes error message for debugging (see Actor message for error details)\n\n - ACTOR_STATE_CREATING: Actor is created but not yet started (replaces \"Initializing\")\n - ACTOR_STATE_ACTIVE: Actor is running and processing messages\n - ACTOR_STATE_INACTIVE: Actor is suspended/not processing (replaces \"Suspended\")\n - ACTOR_STATE_ACTIVATING: Actor is activating (loading state, running on_activate)\n - ACTOR_STATE_DEACTIVATING: Actor is deactivating (saving state, running on_deactivate)\n - ACTOR_STATE_STOPPING: Actor is stopping (shutdown in progress)\n - ACTOR_STATE_MIGRATING: Actor is migrating to another node\n - ACTOR_STATE_FAILED: Actor has crashed (error message in Actor.error_message field)\n - ACTOR_STATE_TERMINATED: Actor has permanently stopped (replaces \"Stopped\")"
     },
     "ActorTerminated": {
       "type": "object",
@@ -10518,8 +10501,7 @@
           "title": "Termination reason\n\"normal\": Graceful shutdown\n\"shutdown\": Supervisor-initiated\n\"killed\": Forcefully terminated"
         }
       },
-      "description": "## Purpose\nEmitted when actor's task completes normally (loop exits without error).\nTriggers monitoring callbacks (NotifyActorDown).\n\n## State Transition\nActivated|Deactivating -\u003e Terminated\n\n## Supervisor Action\n- If restart strategy allows, restart actor\n- Notify all monitors (local + remote via NotifyActorDown RPC)\n\n## Design Notes\n- reason=\"normal\": Graceful shutdown completed\n- reason=\"shutdown\": Supervisor-initiated shutdown\n- reason=\"killed\": Forcefully terminated",
-      "title": "Actor terminated (permanently stopped, not restartable)",
+      "description": "Actor stopped for good (not restartable). Triggers monitor callbacks (NotifyActorDown).\n\nState: Activated or Deactivating -\u003e Terminated. Supervisor: restarts per strategy if allowed\nand notifies all monitors, local and remote.\n`reason` is \"normal\" (graceful), \"shutdown\" (supervisor-initiated) or \"killed\" (forced).",
       "required": [
         "reason"
       ]
@@ -10533,8 +10515,7 @@
         "ACTOR_VISIBILITY_PRIVATE"
       ],
       "default": "ACTOR_VISIBILITY_UNSPECIFIED",
-      "description": "## Purpose\nSpawns an actor on a specified remote node using pre-deployed actor type.\nReturns an ActorRef for location-transparent messaging.\n\n## Erlang Philosophy\nIn Erlang:\n```erlang\n% Local spawn (current node)\nPid = spawn(Module, Function, Args)\n\n% Remote spawn (specific node)\nPid = spawn(Node, Module, Function, Args)\n```\n- Node: Target node (atom, e.g., 'worker@host1')\n- Module: Pre-compiled module on remote node (e.g., 'gen_server')\n- Function: Exported function to run (e.g., 'start_link')\n- Args: Arguments to function (e.g., [initial_state])\n- Returns: Pid that works for local and remote sends (location transparent)\n\n## PlexSpaces Approach\n```rust\n// Local spawn (current node)\nlet actor = node.spawn_actor(\"worker\", state, config).await?;\n\n// Remote spawn (specific node)\nlet actor_ref = node.spawn_remote(\"node2\", \"worker\", state, config).await?;\n```\n- target_node_id: Target node (string, e.g., \"node2\")\n- actor_type: Pre-deployed actor type on remote node (string, e.g., \"worker\")\n- initial_state: Serialized initial state (bytes)\n- config: Actor configuration\n- Returns: ActorRef in format \"actor_id@node_id\" for location-transparent messaging\n\n## Key Assumptions (Erlang-Compatible)\n1. **Code Pre-Deployed**: The actor_type must already exist on the target node\n   - Like Erlang: Module must be loaded on remote node\n   - Use CreateActor first to deploy actor type, or ensure it's in node's registry\n2. **Location Transparency**: Returned ActorRef works the same for local and remote sends\n   - Like Erlang: Pid works for both local send (Pid ! Msg) and remote send\n   - ActorRef.tell() / ActorRef.ask() automatically routes to correct node\n\n## Extensibility for WASM (Future - Week 11-12)\nPhase 6 will add dynamic WASM deployment support via reserved fields:\n```protobuf\noneof code_source {\n  string actor_type = 2;        // Pre-deployed type (current)\n  WasmModule wasm_module = 10;  // Deploy WASM on-the-fly (future)\n  string wasm_url = 11;         // Fetch WASM from URL (future)\n}\n```\nThis enables:\n- **Pre-deployed**: spawn_remote(\"node2\", \"worker\", ...) - code already on node2\n- **Dynamic WASM**: spawn_remote_wasm(\"node2\", wasm_bytes, ...) - deploy code + spawn\n- **URL-based**: spawn_remote_url(\"node2\", \"https://cdn/worker.wasm\", ...) - fetch + deploy + spawn\n\n## Use Cases\n1. **Distributed Testing**: Spawn Byzantine generals on specific nodes\n   ```rust\n   for (i, node) in nodes.iter().enumerate() {\n       node.spawn_remote(\u0026node.id, \"general\", state, config).await?;\n   }\n   ```\n2. **Load Distribution**: Explicitly place workers across cluster\n   ```rust\n   let worker_node = pick_least_loaded_node();\n   worker_node.spawn_remote(\u0026worker_node.id, \"worker\", state, config).await?;\n   ```\n3. **Data Locality**: Spawn actor near data source\n   ```rust\n   let db_node = find_node_with_shard(shard_id);\n   db_node.spawn_remote(\u0026db_node.id, \"processor\", state, config).await?;\n   ```\n4. **Affinity**: Co-locate related actors on same node\n   ```rust\n   let parent_node = get_actor_node(\u0026parent_id);\n   parent_node.spawn_remote(\u0026parent_node.id, \"child\", state, config).await?;\n   ```\n\n## Comparison to CreateActor\n| Feature | CreateActor | SpawnActor |\n|---------|-------------|------------------|\n| Node selection | Placement strategy / current node | Explicit target node |\n| Use case | General actor creation | Explicit remote placement |\n| Fallback | Can fall back to other nodes | Fails if target unavailable |\n| Erlang equivalent | spawn/3 (local) | spawn/4 (remote) |\n| Code deployment | Any node can have code | Target node must have code |\n\n## Implementation Flow\nWhen node1 calls SpawnRemoteActor targeting node2:\n1. node1 validates target_node_id exists in registry\n2. node1 sends gRPC SpawnRemoteActor request to node2\n3. node2 validates actor_type exists in local registry\n4. node2 spawns actor locally: Actor::spawn(actor_type, state, config)\n5. node2 returns ActorRef with format \"actor-123@node2\"\n6. node1 caches remote ActorRef for future messaging\n7. Subsequent tell/ask automatically routes via gRPC to node2\n\nWho may invoke tell/ask on the spawned actor (enforced in ActorRef).\nUNSPECIFIED is treated as PUBLIC by the runtime.\n\n - ACTOR_VISIBILITY_PUBLIC: Any tenant and namespace may message this actor.\n - ACTOR_VISIBILITY_PROTECTED: Only callers in the same tenant_id may message; namespace may differ within the tenant.\n - ACTOR_VISIBILITY_PRIVATE: Only callers matching both tenant_id and namespace may message.",
-      "title": "Request to spawn an actor on a specific remote node (Erlang spawn/4 equivalent)"
+      "description": "Who may send tell/ask to an actor (enforced in ActorRef). UNSPECIFIED is treated as PUBLIC.\n\n - ACTOR_VISIBILITY_PUBLIC: Any tenant and namespace may message this actor.\n - ACTOR_VISIBILITY_PROTECTED: Only callers in the same tenant_id may message; namespace may differ within the tenant.\n - ACTOR_VISIBILITY_PRIVATE: Only callers matching both tenant_id and namespace may message."
     },
     "AdaptiveConfig": {
       "type": "object",
@@ -10862,8 +10843,7 @@
           "title": "Environment variables"
         }
       },
-      "description": "## Purpose\nRepresents runtime state of a running application.",
-      "title": "Application state (runtime) - for deployment service"
+      "description": "Runtime state of a deployed application, as reported by the deployment service."
     },
     "ApplicationServiceLinkRequirement": {
       "type": "object",
@@ -10976,8 +10956,7 @@
           "description": "What the node does when the supervision tree of this running application loses a child for\ngood (a restart budget of the tree is spent or a replacement cannot start). Unset: the\napplication is marked failed and stays so until it is redeployed."
         }
       },
-      "description": "## Purpose\nComplete definition of a PlexSpaces application. Analogous to\nErlang .app files, defines metadata, dependencies, supervision tree,\nand deployment configuration (enabled, auto_start, shutdown settings).\n\n## Why This Exists\n- Reusable components with clear boundaries\n- Dependency management (start in correct order)\n- Declarative supervision tree\n- Supports both library and active applications\n\n## Configuration keys\nThe release YAML (`applications:` entries) reads name, version, description, enabled,\nauto_start, dependencies, start_timeout_seconds, shutdown_timeout_seconds and\nrequired_service_links. A WASM application's `app-config.toml` reads these top-level keys\nand rejects any other key (docs/wasm-deployment.md lists every key of every table):\n```toml\nversion = \"1.0.0\"\ndescription = \"Chat rooms\"\nseed_nodes = [\"host:8000\"]\ndependencies = [\"database\"]   # registered applications of the same tenant, not libraries\nstart_timeout_seconds = 120   # limit for one start; unset or 0 means the default\nshutdown_timeout_seconds = 30 # own limit for stopping at node shutdown\nenv = { LOG = \"debug\" }\n```\nplus the `[supervisor]`, `[static]` and `[[required_service_links]]` tables. A `tenant_id`\nkey is only valid in an apps-directory file (the directory loader's tenant check); API\ndeploys take the tenant from the token and reject the key.",
-      "title": "Application specification (Erlang/OTP .app file equivalent)"
+      "description": "Complete definition of an application, like an Erlang .app file: metadata, dependencies, a declarative\nsupervision tree and deployment settings (enabled, auto_start, shutdown). Supports library and active apps.\n\n## Configuration keys\nThe release YAML (`applications:` entries) reads name, version, description, enabled,\nauto_start, dependencies, start_timeout_seconds, shutdown_timeout_seconds and\nrequired_service_links. A WASM application's `app-config.toml` reads these top-level keys\nand rejects any other key (docs/wasm-deployment.md lists every key of every table):\n```toml\nversion = \"1.0.0\"\ndescription = \"Chat rooms\"\nseed_nodes = [\"host:8000\"]\ndependencies = [\"database\"]   # registered applications of the same tenant, not libraries\nstart_timeout_seconds = 120   # limit for one start; unset or 0 means the default\nshutdown_timeout_seconds = 30 # own limit for stopping at node shutdown\nenv = { LOG = \"debug\" }\n```\nplus the `[supervisor]`, `[static]` and `[[required_service_links]]` tables. A `tenant_id`\nkey is only valid in an apps-directory file (the directory loader's tenant check); API\ndeploys take the tenant from the token and reject the key."
     },
     "ApplicationStatus": {
       "type": "string",
@@ -11310,8 +11289,7 @@
           "title": "Override default drain timeout"
         }
       },
-      "description": "## Purpose\nInitiates graceful shutdown sequence:\n1. Set health to NOT_SERVING (Kubernetes removes from service)\n2. Drain in-flight requests\n3. Prepare for final shutdown\n\n## Kubernetes Behavior\n- Readiness probe fails immediately (removed from load balancer)\n- No new requests routed to this pod\n- Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped\n  manifests use 45s, above the node's 30s global shutdown bound)",
-      "title": "Begin shutdown request"
+      "description": "Begin shutdown request: sets health to NOT_SERVING so Kubernetes stops routing traffic (the\nreadiness probe fails at once), then drains in-flight requests. Kubernetes waits\nterminationGracePeriodSeconds before SIGKILL (default 30s; the shipped manifests use 45s,\nabove the node's 30s global shutdown bound)."
     },
     "BeginShutdownResponse": {
       "type": "object",
@@ -11408,6 +11386,21 @@
         "azureAccountKey": {
           "type": "string",
           "title": "Azure-specific: Account key"
+        },
+        "expirySweepIntervalSeconds": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Seconds between sweeps that reclaim expired blobs; 0 selects the default (3600).\nReads and listings hide an expired blob immediately, so this only bounds how long its\nbytes and metadata row remain."
+        },
+        "expirySweepBatchSize": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most blobs one sweep batch reclaims; 0 selects the default (500). A sweep repeats\nbatches until none are left."
+        },
+        "expirySweepJitterPercent": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Random spread of each sweep delay, as a percent of the interval (delay = interval +-\npercent). Unset selects the default (10); 0 turns the spread off. It keeps the nodes of a\ncluster, which start together, from sweeping the same rows in lockstep."
         }
       },
       "description": "Configuration for blob storage backend",
@@ -11519,7 +11512,7 @@
           "title": "Path to initrd image (optional)"
         }
       },
-      "description": "## Purpose\nSpecifies kernel image and boot parameters for VM.\n\n## Why This Exists\n- Different VMs may use different kernels\n- Boot args customize VM behavior\n- Initrd optional for faster boot",
+      "description": "Specifies kernel image and boot parameters for VM.",
       "title": "Boot source configuration (kernel + initrd)"
     },
     "BootVmBody": {
@@ -12039,8 +12032,7 @@
           "description": "Per-actor mailbox configuration. When unset, inherits the node default (IN_MEMORY).\nSet channel_provider = SQLITE or POSTGRES to use the shared node DB pool for\na durable, DB-backed mailbox (no per-actor pool; uses node-wide shared connection)."
         }
       },
-      "description": "## Erlang/OTP Equivalent\nThis maps to Erlang's child_spec:\n```erlang\n#{id =\u003e ChildId,\n  start =\u003e {Module, Function, Args},\n  restart =\u003e permanent | temporary | transient,\n  shutdown =\u003e brutal_kill | Timeout | infinity,\n  type =\u003e worker | supervisor,\n  modules =\u003e [Module]}\n```\n\nIdentity uses `ActorIdentity` (name + actor_type). The canonical `ActorId`\nstring is derived at runtime when namespace and node_id are known.\n\nThis is the canonical merged definition covering both supervision (metadata)\nand application-level deployment (role, args, behavior_kind, nested supervisor).",
-      "title": "Child specification"
+      "description": "Specification of one supervised child (Erlang child_spec).\n\nIdentity is `ActorIdentity` (name + actor_type); the canonical ActorId string is derived at\nruntime once namespace and node_id are known. One definition covers supervision (restart\npolicy, shutdown) and application deployment (role, args, behavior_kind, nested supervisor)."
     },
     "CircuitBreakerHealthMetrics": {
       "type": "object",
@@ -12085,7 +12077,7 @@
           "title": "Duration in current state"
         }
       },
-      "description": "## Purpose\nKey metrics from circuit breaker for health monitoring dashboard.\nFull metrics available via circuit breaker service if needed.",
+      "description": "Key metrics from circuit breaker for health monitoring dashboard.\nFull metrics available via circuit breaker service if needed.",
       "title": "Circuit breaker health metrics (subset of full CircuitBreakerMetrics)"
     },
     "ClientTransportPolicy": {
@@ -12167,7 +12159,7 @@
             "type": "integer",
             "format": "int64"
           },
-          "title": "Active actors by type (supports all actor types: \"counter\", \"worker\", \"virtual_actor\", \"genserver\", \"workflow\", etc.)\nKey: actor type (string), Value: count of active actors of that type\nExamples:\n  - \"counter\" -\u003e 10\n  - \"worker\" -\u003e 50\n  - \"virtual_actor\" -\u003e 100\n  - \"genserver\" -\u003e 25\n  - \"workflow\" -\u003e 5"
+          "description": "Active actors per actor type, e.g. {\"counter\": 10, \"worker\": 50}."
         },
         "activeVms": {
           "type": "integer",
@@ -12190,8 +12182,7 @@
           "title": "Number of active transactions"
         }
       },
-      "description": "## Purpose\nTracks PlexSpaces-specific component counts and sizes.\n\n## Design\nUses maps to support extensible actor types and component types without schema changes.\nActor types are strings (e.g., \"counter\", \"worker\", \"virtual_actor\", \"genserver\", \"workflow\").\n\n## Prometheus Mapping\n- `plexspaces_components_active_actors_by_type{actor_type=\"counter\"}` (gauge)\n- `plexspaces_components_active_actors_by_type{actor_type=\"worker\"}` (gauge)\n- `plexspaces_components_active_vms` (gauge)\n- `plexspaces_components_tuplespace_size` (gauge)\n- `plexspaces_components_active_subscriptions` (gauge)\n- `plexspaces_components_active_transactions` (gauge)",
-      "title": "Component metrics (PlexSpaces-specific)"
+      "description": "Counts and sizes of PlexSpaces components. Actor types are free-form strings, so new types need no\nschema change."
     },
     "ConcurrencyConfig": {
       "type": "object",
@@ -12424,7 +12415,6 @@
           "title": "Number of active processes"
         }
       },
-      "description": "## Prometheus Mapping\n- `plexspaces_system_cpu_usage_percent` (gauge)\n- `plexspaces_system_cpu_load_average_1m` (gauge)\n- `plexspaces_system_cpu_load_average_5m` (gauge)\n- `plexspaces_system_cpu_load_average_15m` (gauge)\n- `plexspaces_system_cpu_active_processes` (gauge)",
       "title": "CPU performance metrics"
     },
     "CreateApiTokenRequest": {
@@ -12932,8 +12922,7 @@
           "title": "Circuit breaker information (if circuit breaker is enabled)"
         }
       },
-      "description": "## Purpose\nRepresents a health check for a specific dependency (database, external service, etc.)\nSupports critical vs non-critical dependencies for partial failure scenarios.\n\n## Design Notes\n- Critical dependencies block readiness/startup if unhealthy\n- Non-critical dependencies allow partial failure (circuit breaker fallback)\n- Each dependency has a name and check function\n- Circuit breaker integration tracks state transitions",
-      "title": "Dependency health check"
+      "description": "Health check of one dependency (database, external service). A critical dependency that is\nunhealthy blocks readiness and startup; a non-critical one only degrades the node."
     },
     "DependencyCircuitBreakerInfo": {
       "type": "object",
@@ -12952,8 +12941,7 @@
           "title": "Circuit breaker metrics (if available)\nNote: This is a reference to circuitbreaker.prv.CircuitBreakerMetrics\nWe store key metrics here for dashboard display"
         }
       },
-      "description": "## Purpose\nTracks circuit breaker state and metrics for dependency health monitoring.\nThis allows the dashboard and monitoring systems to see circuit breaker state\ntransitions and understand why a dependency is in degraded mode.\n\n## Design Notes\n- Circuit breaker state indicates if dependency is available (closed), unavailable (open),\n  or testing recovery (half-open)\n- Metrics provide visibility into failure patterns and recovery attempts",
-      "title": "Circuit breaker information for a dependency"
+      "description": "Circuit breaker state of a dependency, shown on the dashboard: closed (available), open\n(unavailable) or half-open (testing recovery), plus failure and recovery counters."
     },
     "DeployWasmModuleRequest": {
       "type": "object",
@@ -12966,19 +12954,17 @@
           "$ref": "#/definitions/WasmModule"
         },
         "preWarm": {
-          "$ref": "#/definitions/PreWarmStrategy",
-          "title": "How to distribute module to nodes"
+          "$ref": "#/definitions/PreWarmStrategy"
         },
         "targetNodeTags": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "title": "Node tags for PUSH_TAGGED strategy (e.g., [\"us-east-1\", \"production\"])"
+          "description": "Node tags for PUSH_TAGGED (e.g., [\"us-east-1\"])."
         }
       },
-      "description": "## Purpose\nUploads a WASM module to the cluster registry and optionally pre-warms\nnodes by pushing the module to their caches.\n\n## Why This Exists\n- **Hybrid Distribution**: Push announces availability, nodes can pull\n- **Pre-warming**: Reduce cold start latency by pre-fetching modules\n- **Version Management**: Deploy new versions without disrupting running actors\n\n## Design Notes\n- Module stored in cluster registry (e.g., S3, Redis, etcd)\n- Nodes notified of new module (can pre-fetch if heuristics match)\n- Idempotent: Re-deploying same module (same hash) is no-op",
-      "title": "Deploy WASM module request",
+      "description": "Uploads a module to the node that receives the request, which compiles and caches it by hash.\nRe-deploying the same bytes (same hash) is a no-op, and running actors keep their old module.\npre_warm and pre_warm_tags are accepted but the runtime does not act on them yet: only the receiving\nnode is warmed (nodes_pre_warmed is 1 on success).",
       "required": [
         "module"
       ]
@@ -12988,24 +12974,23 @@
       "properties": {
         "requestId": {
           "type": "string",
-          "title": "Was deployment successful?"
+          "description": "True if the module was compiled and cached."
         },
         "success": {
           "type": "boolean"
         },
         "moduleHash": {
           "type": "string",
-          "title": "Module hash (for cache lookup)"
+          "description": "Hex SHA-256 of the module bytes; the cache key."
         },
         "nodesPreWarmed": {
           "type": "integer",
           "format": "int64",
-          "title": "Number of nodes that received the module (for pre-warming)"
+          "description": "Nodes that now hold the module (1 today: the receiving node)."
         },
         "error": {
           "$ref": "#/definitions/WasmError",
-          "description": "If deployment succeeded, this field is not set (code = OK).\nIf deployment failed, code indicates failure reason.",
-          "title": "Error details if deployment failed (replaces error_message)"
+          "description": "Set only when deployment failed; code says why."
         }
       },
       "title": "Deploy WASM module response"
@@ -13042,7 +13027,7 @@
           "title": "Whether any non-critical dependencies are unhealthy (for observability)"
         }
       },
-      "description": "## Purpose\nExtends HealthCheck to include dependency checks for detailed diagnostics.",
+      "description": "Extends HealthCheck to include dependency checks for detailed diagnostics.",
       "title": "Health check result with dependency breakdown"
     },
     "DirectorySecrets": {
@@ -13207,7 +13192,6 @@
           "title": "Disk write operations per second"
         }
       },
-      "description": "## Prometheus Mapping\n- `plexspaces_system_disk_total_bytes` (gauge)\n- `plexspaces_system_disk_used_bytes` (gauge)\n- `plexspaces_system_disk_free_bytes` (gauge)\n- `plexspaces_system_disk_usage_percent` (gauge)\n- `plexspaces_system_disk_read_ops_per_sec` (gauge)\n- `plexspaces_system_disk_write_ops_per_sec` (gauge)",
       "title": "Disk performance metrics"
     },
     "DlqConfig": {
@@ -13297,7 +13281,7 @@
           "title": "Rate limiter for I/O throttling"
         }
       },
-      "description": "## Purpose\nDefines disk drives attached to VM (root filesystem, data volumes).\n\n## Why This Exists\n- VMs need persistent storage\n- Separate system (rootfs) from data drives\n- Support read-only drives (immutable infrastructure)\n- Enable drive snapshots",
+      "description": "Defines disk drives attached to VM (root filesystem, data volumes).",
       "title": "Drive configuration (rootfs, data drives)"
     },
     "DropPolicy": {
@@ -13427,7 +13411,7 @@
       "properties": {
         "type": {
           "type": "string",
-          "title": "Facet type identifier (e.g., \"virtual_actor\", \"otp_genserver\", \"durable_execution\")"
+          "title": "Facet type name as registered on the node, e.g. \"virtual_actor\", \"durability\", \"metrics\""
         },
         "config": {
           "type": "object",
@@ -13487,8 +13471,7 @@
           }
         }
       },
-      "description": "## Purpose\nStructured error information for VM operations.\n\n## Why This Exists\n- Type-safe error handling\n- Localized error messages\n- Error categorization\n- Debugging context",
-      "title": "Firecracker error"
+      "description": "Structured error for VM operations."
     },
     "FirecrackerErrorCode": {
       "type": "string",
@@ -13522,8 +13505,7 @@
         "applicationBundle": {
           "type": "string",
           "format": "byte",
-          "description": "Contains:\n- Framework runtime binary\n- WASM modules (actor implementations)\n- Application configuration\n- Dependencies",
-          "title": "Application bundle (framework + actors + config)"
+          "description": "Application bundle: framework runtime binary, WASM modules, config and dependencies."
         },
         "applicationConfigJson": {
           "type": "string",
@@ -13531,8 +13513,7 @@
           "title": "Application configuration (optional, can be in bundle)"
         }
       },
-      "description": "## Purpose\nDeploys a complete PlexSpaces application to a VM.\nApplication includes framework runtime, WASM modules, and configuration.",
-      "title": "DeployApplication request",
+      "description": "DeployApplication request: see the RPC for what the runtime does today.",
       "required": [
         "applicationId",
         "applicationBundle"
@@ -14818,8 +14799,7 @@
           "items": {
             "type": "string"
           },
-          "description": "## Purpose\nEnables topic-based pub/sub filtering (Erlang pg2 pattern).\nActor only receives messages published to subscribed topics.\n\n## Semantics\n- Empty list: Actor receives all messages (no filtering)\n- Non-empty list: Actor only receives messages for specified topics\n- Topics are hierarchical (e.g., \"config.database\", \"events.user.login\")\n- Actor can subscribe to multiple topics in single join call\n\n## Examples\n- [\"config.database\"] → only database config updates\n- [\"events.user.login\", \"events.user.logout\"] → only user login/logout events\n- [] → all messages (default)",
-          "title": "Topics to subscribe to within the group (optional - empty = all topics)"
+          "description": "Topics to subscribe to in this group. Empty leaves existing subscriptions unchanged; a member\nwith none receives all messages. Matching is exact string equality."
         }
       },
       "required": [
@@ -15763,8 +15743,7 @@
           "type": "string"
         }
       },
-      "description": "## Purpose\nSignals that node initialization is complete and the node is ready to\ntransition from NOT_SERVING (startup) to SERVING.\n\n## When to Use\nAfter all initialization steps complete:\n- gRPC server started\n- TupleSpace backend connected\n- Actor registry initialized\n- Initial actors spawned",
-      "title": "Mark startup complete request"
+      "description": "Mark startup complete request: moves the node from NOT_SERVING to SERVING once the gRPC\nserver, backends and registry are initialized."
     },
     "MarkStartupCompleteResponse": {
       "type": "object",
@@ -15853,7 +15832,6 @@
           "title": "Memory usage percentage (0.0 to 100.0)"
         }
       },
-      "description": "## Prometheus Mapping\n- `plexspaces_system_memory_total_bytes` (gauge)\n- `plexspaces_system_memory_used_bytes` (gauge)\n- `plexspaces_system_memory_free_bytes` (gauge)\n- `plexspaces_system_memory_cached_bytes` (gauge)\n- `plexspaces_system_memory_usage_percent` (gauge)",
       "title": "Memory performance metrics"
     },
     "Message": {
@@ -16084,7 +16062,7 @@
           "description": "Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9]."
         }
       },
-      "description": "Prometheus exposition settings for `metrics` histograms.\n\n## Purpose\nHistograms render as summaries; every quantile is a separate series per label set.\nDefaults keep only p50 and p90; a wider set applies to all histograms.\n\nThe recorder is process-global and installed once; the first installer's config wins."
+      "description": "Prometheus exposition settings for `metrics` histograms.\n\nHistograms render as summaries; every quantile is a separate series per label set.\nDefaults keep only p50 and p90; a wider set applies to all histograms.\n\nThe recorder is process-global and installed once; the first installer's config wins."
     },
     "MonitorActorRequest": {
       "type": "object",
@@ -16368,7 +16346,7 @@
           "title": "TX rate limiter"
         }
       },
-      "description": "## Purpose\nDefines TAP device attachment for VM networking.\n\n## Why This Exists\n- VMs need network connectivity\n- TAP devices provide L2 bridging\n- MAC address for ARP/DHCP\n- Rate limiting for fair sharing",
+      "description": "Defines TAP device attachment for VM networking.",
       "title": "Network interface configuration"
     },
     "NetworkMetrics": {
@@ -16400,7 +16378,6 @@
           "title": "Number of active network connections"
         }
       },
-      "description": "## Prometheus Mapping\n- `plexspaces_system_network_bytes_received_per_sec` (gauge)\n- `plexspaces_system_network_bytes_sent_per_sec` (gauge)\n- `plexspaces_system_network_packets_received_per_sec` (gauge)\n- `plexspaces_system_network_packets_sent_per_sec` (gauge)\n- `plexspaces_system_network_active_connections` (gauge)",
       "title": "Network performance metrics"
     },
     "Node": {
@@ -16465,8 +16442,7 @@
         },
         "clusterName": {
           "type": "string",
-          "description": "Nodes with the same cluster_name can communicate via UDP multicast\nor ZeroMQ channels. Used for service discovery and channel configuration.\nIf empty, node is not part of any cluster.",
-          "title": "Cluster name for grouping nodes that share UDP/ZeroMQ channels"
+          "description": "Nodes sharing a cluster_name can reach each other over UDP multicast or ZeroMQ channels.\nEmpty means the node is in no cluster."
         }
       },
       "description": "Runtime host for actors",
@@ -16662,7 +16638,7 @@
           "description": "Bounds of the scheduler's work per sweep. Absent = built-in defaults."
         }
       },
-      "description": "## Purpose\nDefines node identity, cluster membership, and runtime operational settings.",
+      "description": "Defines node identity, cluster membership, and runtime operational settings.",
       "title": "Node configuration"
     },
     "NodeHealthStatus": {
@@ -16760,8 +16736,7 @@
           "title": "Cluster name for this node (from node config)"
         }
       },
-      "description": "## Purpose\nComprehensive metrics for a PlexSpaces node, including both resource usage\n(CPU, memory) and operational metrics (messages, actors, connections).\n\n## Design\nProto-first design: All node metrics are defined in proto for:\n- Wire compatibility (gRPC metrics APIs)\n- Language-agnostic observability\n- Consistent metrics semantics across implementations\n\n## Metrics Categories\n- Resource metrics: CPU, memory, uptime\n- Operational metrics: Messages routed, actors, connections\n- All combined in one message for efficient querying",
-      "title": "Node metrics (combined resource usage and operational metrics)"
+      "description": "Resource usage (CPU, memory, uptime) and operational counters (messages routed, actors,\nconnections) for one node, returned together so a single query is enough."
     },
     "NodePlacement": {
       "type": "object",
@@ -16874,8 +16849,7 @@
           "title": "Required nodes not connected"
         }
       },
-      "description": "## Purpose\nDetailed breakdown of readiness checks to help diagnose why a node is not ready.\n\n## Why This Exists\n- Readiness probe just returns SERVING/NOT_SERVING\n- This message explains WHY the node is not ready\n- Useful for debugging and observability\n\n## Usage\n- Exposed via custom GetNodeReadiness RPC (optional)\n- Not used by Kubernetes probes (those use standard Health service)",
-      "title": "Node readiness status (detailed)"
+      "description": "Why a node is or is not ready. Readiness probes only return SERVING/NOT_SERVING; this\nbreakdown is for debugging and is returned by GetNodeReadiness, not used by Kubernetes."
     },
     "NodeRegistration": {
       "type": "object",
@@ -17863,8 +17837,7 @@
         "PUSH_TAGGED"
       ],
       "default": "PRE_WARM_STRATEGY_UNSPECIFIED",
-      "description": "- NONE: No pre-warming - nodes fetch on-demand (lazy)\n - ANNOUNCE: Announce to all nodes - they decide whether to pre-fetch\n - PUSH_ALL: Push to all nodes immediately (eager)\n - PUSH_TAGGED: Push to subset of nodes (e.g., based on tags)",
-      "title": "Pre-warm strategy"
+      "description": "How a module would be spread to other nodes (not yet acted on; see the message comment).\n\n - NONE: Nodes fetch on demand.\n - ANNOUNCE: Announce to all nodes; each decides whether to pre-fetch.\n - PUSH_ALL: Push to all nodes immediately.\n - PUSH_TAGGED: Push to the nodes matching pre_warm_tags."
     },
     "ProcessGroup": {
       "type": "object",
@@ -17872,8 +17845,7 @@
         "groupName": {
           "type": "string",
           "example": "config-updates",
-          "description": "Group identifier",
-          "title": "Unique group name (within tenant + namespace)"
+          "description": "Group identifier"
         },
         "tenantId": {
           "type": "string",
@@ -17968,13 +17940,11 @@
         "topic": {
           "type": "string",
           "example": "config.database",
-          "description": "Topic within group (optional - empty = all members)",
-          "title": "Topic within the group (optional - if not specified, publishes to all members)"
+          "description": "Topic within group (optional - empty = all members)"
         },
         "message": {
           "$ref": "#/definitions/Message",
-          "description": "Uses existing Message type from actor_runtime.proto:\n- sender_id: Actor publishing the message\n- receiver_id: Will be set to each member's actor_id\n- message_type: Type of broadcast (e.g., \"config_update\", \"event\")\n- payload: Message content\n- priority: Message priority (system=75, high=50, normal=25, low=0)\n- ttl: How long to retry failed deliveries",
-          "title": "Message to broadcast to all members"
+          "description": "Message to broadcast. `receiver_id` is set per member; `ttl` bounds retries of failed\ndeliveries; `priority` follows the standard scale (system 75, high 50, normal 25, low 0)."
         }
       },
       "required": [
@@ -18140,8 +18110,7 @@
           "title": "Operations limit (ops/second)"
         }
       },
-      "description": "## Purpose\nImplements token bucket rate limiting for network/disk I/O.\n\n## Why This Exists\n- Prevent noisy neighbor problems\n- Fair resource sharing\n- QoS guarantees",
-      "title": "Rate limiter configuration (token bucket algorithm)"
+      "description": "Token-bucket rate limit for network or disk I/O, so one VM cannot starve its neighbours."
     },
     "ReadRequest": {
       "type": "object",
@@ -18700,8 +18669,7 @@
           "title": "Shutdown configuration (Erlang/OTP-inspired)"
         }
       },
-      "description": "## Purpose\nComplete system definition for a PlexSpaces node. Analogous to\nErlang .rel files, defines which applications to include and\nhow to configure the runtime.\n\n## Why This Exists\n- Single source of truth for node configuration\n- Supports multiple applications per node (Erlang model)\n- Enables declarative deployment (Docker, k8s)\n- Provides graceful shutdown specifications",
-      "title": "Release specification (Erlang/OTP-inspired)"
+      "description": "Release specification: the single declarative description of a node (Docker/k8s friendly),\nnaming the applications to run and how to configure the runtime and shutdown."
     },
     "ReminderRegistration": {
       "type": "object",
@@ -18991,8 +18959,7 @@
         },
         "db": {
           "$ref": "#/definitions/SharedDbConfig",
-          "description": "Used by all components that use relational database:\n- scheduler (crates/scheduler/migrations)\n- workflow (crates/workflow/migrations)\n- journaling (crates/journaling/migrations)\n- blob (crates/blob/migrations)\n- keyvalue (crates/keyvalue/migrations)\n- locks (crates/locks/migrations)\n- channel (crates/channel/migrations)\n- tuplespace (crates/tuplespace/migrations)\n\nConvention: All these components share the same database by default.",
-          "title": "Shared database configuration"
+          "description": "Shared relational database for the scheduler, workflow, journaling, blob, keyvalue, locks,\nchannel and tuplespace components. They all use it unless one overrides it."
         },
         "locksProvider": {
           "$ref": "#/definitions/StorageProviderConfig",
@@ -19116,7 +19083,7 @@
           "description": "Per-scope limits on background tasks; unset means every default of TaskQuotaConfig."
         }
       },
-      "description": "## Purpose\nDefines runtime services (gRPC, health monitoring, security, blob storage,\nand unified storage backends).",
+      "description": "Defines runtime services (gRPC, health monitoring, security, blob storage,\nand unified storage backends).",
       "title": "Runtime configuration"
     },
     "ScaleBody": {
@@ -19490,7 +19457,7 @@
           "description": "Names each tenant may read. A tenant without a grant reads nothing."
         }
       },
-      "description": "Read-only, tenant-scoped secrets.\n\n## Purpose\nOne provider and the names each tenant may read. A name that is not granted is NOT_FOUND,\nthe same as a missing one, so a caller cannot probe which secrets exist."
+      "description": "Read-only, tenant-scoped secrets.\n\nOne provider and the names each tenant may read. A name that is not granted is NOT_FOUND,\nthe same as a missing one, so a caller cannot probe which secrets exist."
     },
     "SecurityConfig": {
       "type": "object",
@@ -19542,8 +19509,7 @@
           "description": "Addresses (\"host:port\") an application deployed through the API may list in its\nApplicationSpec.seed_nodes (default: none). A deploy names addresses the node dials, so a\ntenant deployer may name only addresses the operator vetted here (plus none of its own\nchoosing); any other address is PERMISSION_DENIED. A system administrator, the operator path\nand a node without authentication are not restricted. Matching is exact on the text, after\nthe release loader checks each entry is \"host:port\". Decision: docs/security.md\n\"Application seed nodes\"."
         }
       },
-      "description": "## Purpose\nDefines authentication and authorization settings for the node.\nEach node can have its own security configuration (secrets/keys).\n\n## Design\n- Service-to-service: mTLS with X.509 certificates\n- Public APIs: JWT authentication\n- No static API keys: tokens are signed JWTs\n\n## Security Best Practices\n- Store secrets in environment variables or secret management systems\n- Use file paths for certificates (not inline in config)\n- Rotate certificates regularly\n- Auth enabled by default (can disable for local testing)",
-      "title": "Security configuration"
+      "description": "Security configuration of a node (each node may carry its own secrets and keys).\n\nNode-to-node: mTLS with X.509 certificates. Public APIs: signed JWTs, no static API keys.\nKeep secrets in environment variables or a secret manager, give certificates as file paths,\nand rotate them. Authentication is on by default and can be turned off for local testing."
     },
     "SelectionStrategy": {
       "type": "string",
@@ -19868,8 +19834,7 @@
         "SERVING_STATUS_UNKNOWN"
       ],
       "default": "SERVING_STATUS_UNSPECIFIED",
-      "description": "## Purpose\nSimplified serving status compatible with standard gRPC Health Protocol.\n\n## Values\n- SERVING: Node is healthy and accepting requests\n- NOT_SERVING: Node is not ready (startup, shutdown, overload, or dead)\n- UNKNOWN: Health status cannot be determined\n\n - SERVING_STATUS_SERVING: Ready to serve requests\n - SERVING_STATUS_NOT_SERVING: Not ready (various reasons)\n - SERVING_STATUS_UNKNOWN: Cannot determine status",
-      "title": "Serving status (matches grpc.health.v1.ServingStatus)"
+      "description": "Serving status, matching grpc.health.v1.ServingStatus: SERVING (accepting requests),\nNOT_SERVING (starting, shutting down, overloaded or dead), UNKNOWN (cannot be determined).\n\n - SERVING_STATUS_SERVING: Ready to serve requests\n - SERVING_STATUS_NOT_SERVING: Not ready (various reasons)\n - SERVING_STATUS_UNKNOWN: Cannot determine status"
     },
     "SetConfigRequest": {
       "type": "object",
@@ -20105,8 +20070,7 @@
           "title": "Migration paths (default: auto-discover from crates/*/migrations)\nPaths are relative to workspace root or absolute"
         }
       },
-      "description": "## Purpose\nConfiguration for components that use a shared relational database:\n- scheduler (crates/scheduler/migrations)\n- workflow (crates/workflow/migrations)\n- object-registry (via KeyValueStore SQL backend)\n- journaling (crates/journaling/migrations)\n- blob (crates/blob/migrations)\n- locks (crates/locks/migrations)\n- channel (crates/channel/migrations)\n- keyvalue (crates/keyvalue/migrations)\n- tuplespace (crates/tuplespace/migrations)\n\n## Convention\nAll these components share the same database connection by default.\nCan be overridden per-component if needed.\n\n## Environment Variables\n- PLEXSPACES_DATABASE_URL: Connection string (can use ${VAR} syntax)\n- PLEXSPACES_DATABASE_POOL_SIZE: Connection pool size (default: 10)\n- PLEXSPACES_DATABASE_AUTO_MIGRATE: Auto-migrate on startup (default: true)",
-      "title": "Shared database configuration",
+      "description": "Connection settings for components that share one relational database: scheduler,\nworkflow, object registry (via the KeyValueStore SQL backend), journaling, blob, locks,\nchannel, keyvalue and tuplespace. They share one connection by default and each can be\noverridden. `PLEXSPACES_DATABASE_URL` sets the connection string (`${VAR}` is expanded).",
       "required": [
         "connectionString"
       ]
@@ -20130,7 +20094,7 @@
           "description": "Cap, in seconds, on waiting for in-flight requests to finish after the node reports\nNOT_SERVING (default 10). The wait ends as soon as none are in flight."
         }
       },
-      "description": "## Purpose\nTime limits of a graceful node shutdown. The limits nest: global \u003e grace and drain.\nFor every field 0 (or unset) means the default and the maximum is 3600 seconds. The release\nloader rejects grace or drain above global; the node also warns at startup when grace is\nbelow 10 seconds.",
+      "description": "Time limits of a graceful node shutdown. The limits nest: global \u003e grace and drain.\nFor every field 0 (or unset) means the default and the maximum is 3600 seconds. The release\nloader rejects grace or drain above global; the node also warns at startup when grace is\nbelow 10 seconds.",
       "title": "Shutdown configuration (node-level)"
     },
     "ShutdownPhase": {
@@ -20147,8 +20111,7 @@
         "SHUTDOWN_PHASE_COMPLETE"
       ],
       "default": "SHUTDOWN_PHASE_UNSPECIFIED",
-      "description": "## Purpose\nTracks progress through graceful shutdown sequence.\n\n## State Machine\nRUNNING → HEALTH_NOT_SERVING → DRAINING → STOPPING_ACTORS →\nCLOSING_CONNECTIONS → SHUTTING_DOWN_TUPLESPACE → FINAL_CLEANUP → COMPLETE\n\n## Observability\nEach phase transition is logged and can be monitored via GetShutdownStatus RPC.\n\n - SHUTDOWN_PHASE_RUNNING: Normal operation\n - SHUTDOWN_PHASE_HEALTH_NOT_SERVING: Health set to NOT_SERVING\n - SHUTDOWN_PHASE_DRAINING: Draining in-flight requests\n - SHUTDOWN_PHASE_STOPPING_ACTORS: Stopping all actors\n - SHUTDOWN_PHASE_CLOSING_CONNECTIONS: Closing gRPC connections\n - SHUTDOWN_PHASE_SHUTTING_DOWN_TUPLESPACE: Shutting down TupleSpace\n - SHUTDOWN_PHASE_FINAL_CLEANUP: Final cleanup tasks\n - SHUTDOWN_PHASE_COMPLETE: Shutdown complete",
-      "title": "Shutdown phase tracking"
+      "description": "Phases of a graceful shutdown, in order: RUNNING, HEALTH_NOT_SERVING, DRAINING,\nSTOPPING_ACTORS, CLOSING_CONNECTIONS, SHUTTING_DOWN_TUPLESPACE, FINAL_CLEANUP, COMPLETE.\nGetShutdownStatus currently reports only RUNNING and DRAINING (DRAINING means a shutdown is in\nprogress); the other values are reserved for finer reporting.\n\n - SHUTDOWN_PHASE_RUNNING: Normal operation\n - SHUTDOWN_PHASE_HEALTH_NOT_SERVING: Health set to NOT_SERVING\n - SHUTDOWN_PHASE_DRAINING: Draining in-flight requests\n - SHUTDOWN_PHASE_STOPPING_ACTORS: Stopping all actors\n - SHUTDOWN_PHASE_CLOSING_CONNECTIONS: Closing gRPC connections\n - SHUTDOWN_PHASE_SHUTTING_DOWN_TUPLESPACE: Shutting down TupleSpace\n - SHUTDOWN_PHASE_FINAL_CLEANUP: Final cleanup tasks\n - SHUTDOWN_PHASE_COMPLETE: Shutdown complete"
     },
     "ShutdownPhaseStatus": {
       "type": "object",
@@ -20184,8 +20147,7 @@
           "title": "Phase-specific details (JSON)"
         }
       },
-      "description": "## Purpose\nTracks status of individual shutdown phase.",
-      "title": "Per-phase shutdown status"
+      "description": "Status of one shutdown phase. Not populated yet."
     },
     "ShutdownRequest": {
       "type": "object",
@@ -20226,8 +20188,7 @@
         "SHUTDOWN_SIGNAL_SIGHUP"
       ],
       "default": "SHUTDOWN_SIGNAL_UNSPECIFIED",
-      "description": "## Purpose\nRepresents OS signals that trigger graceful shutdown.\n\n## Mapping\n- SIGTERM → Graceful shutdown (K8s default)\n- SIGINT → Interrupt (Ctrl+C)\n- SIGHUP → Reload/restart\n\n - SHUTDOWN_SIGNAL_SIGTERM: Graceful shutdown (K8s sends this)\n - SHUTDOWN_SIGNAL_SIGINT: Interrupt (Ctrl+C)\n - SHUTDOWN_SIGNAL_SIGHUP: Hangup (reload config, graceful restart)",
-      "title": "Shutdown signal received from OS"
+      "description": "OS signal that triggers shutdown: SIGTERM (Kubernetes default) and SIGINT (Ctrl+C) shut down\ngracefully; SIGHUP is reload/restart.\n\n - SHUTDOWN_SIGNAL_SIGTERM: Graceful shutdown (K8s sends this)\n - SHUTDOWN_SIGNAL_SIGINT: Interrupt (Ctrl+C)\n - SHUTDOWN_SIGNAL_SIGHUP: Hangup (reload config, graceful restart)"
     },
     "ShutdownStatus": {
       "type": "object",
@@ -20277,8 +20238,7 @@
           "title": "Error if shutdown failed"
         }
       },
-      "description": "## Purpose\nProvides detailed status of ongoing shutdown process.\n\n## Why This Exists\n- Observability: Monitor shutdown progress\n- Debugging: Understand where shutdown is stuck\n- Metrics: Track shutdown duration per phase\n\n## Usage\nCall GetShutdownStatus RPC to check shutdown progress.",
-      "title": "Shutdown status (observability)"
+      "description": "Shutdown progress as the node reports it today: phase is RUNNING or DRAINING,\nshutdown_started_at and elapsed come from the health state, and completed is true when no\nshutdown is in progress. signal, error and the per-phase *_status fields are not filled in yet."
     },
     "SignalExecutionBody": {
       "type": "object",
@@ -20640,7 +20600,7 @@
           "title": "Local filesystem directory to serve (must exist at startup)"
         }
       },
-      "description": "A single static file directory mount.\n\n## Purpose\nMaps a URL mount path to a local filesystem directory for static file serving."
+      "description": "A single static file directory mount.\n\nMaps a URL mount path to a local filesystem directory for static file serving."
     },
     "Status": {
       "type": "object",
@@ -20695,7 +20655,7 @@
         },
         "onError": {
           "type": "string",
-          "title": "Step ID to run on error (compensation/saga)"
+          "description": "Step ID to run on error. Stored but not acted on: no compensation runs and a failed step fails the execution."
         },
         "config": {
           "title": "Type-specific configuration (any JSON value)"
@@ -20852,8 +20812,7 @@
           "title": "DynamoDB configuration"
         }
       },
-      "description": "## Purpose\nConfiguration for components that support multiple storage providers.\nUses provider pattern (similar to Kubernetes StorageClass) for cleaner design.\n\n## Industry Best Practices\n- Provider-based: One provider per config (not oneof with all options)\n- Explicit: Must specify provider (no magic defaults)\n- Extensible: Easy to add new providers without breaking changes\n\n## Backend Selection Logic\n1. Provider must be explicitly specified (no auto-detection)\n2. If provider is UNSPECIFIED, config_manager sets defaults:\n   - locks: REDIS (if available), else use shared db\n3. Validation: Fail if provider not available (feature flags)\n\n## Environment Variables\n- PLEXSPACES_{COMPONENT}_PROVIDER: Provider type (e.g., \"redis\", \"postgres\")\n- Provider-specific env vars follow pattern: PLEXSPACES_{COMPONENT}_{PROVIDER}_{SETTING}",
-      "title": "Storage provider configuration"
+      "description": "Provider choice for components that support several backends (one provider per config,\nlike a Kubernetes StorageClass). The provider must be named explicitly: there is no\nauto-detection, except that an UNSPECIFIED locks provider defaults to REDIS when available,\nelse the shared database. Startup fails if the chosen provider's feature is not compiled in.\nEnv: `PLEXSPACES_{COMPONENT}_PROVIDER` (for example \"redis\", \"postgres\"); provider\nsettings use `PLEXSPACES_{COMPONENT}_{PROVIDER}_{SETTING}`."
     },
     "StorageStats": {
       "type": "object",
@@ -21538,11 +21497,10 @@
         "refillTime": {
           "type": "string",
           "format": "uint64",
-          "title": "Refill rate (tokens per millisecond)"
+          "description": "Milliseconds to refill the whole bucket (Firecracker's refill_time)."
         }
       },
-      "description": "## Purpose\nDefines token bucket parameters for rate limiting.\n\n## Why This Exists\n- Industry standard algorithm (used by Linux tc)\n- Allows bursts while limiting average rate",
-      "title": "Token bucket for rate limiting"
+      "description": "Token bucket: allows bursts up to `size` while limiting the average rate."
     },
     "TracingEntry": {
       "type": "object",
@@ -22120,8 +22078,7 @@
           "title": "Track dirty pages for live migration"
         }
       },
-      "description": "## Purpose\nDefines complete configuration for a Firecracker microVM including\nresources, boot parameters, and networking.\n\n## Why This Exists\n- Type-safe VM specification\n- Version-compatible VM configs\n- Enables VM templates\n- Supports resource quotas\n\n## Design Notes\n- vm_id uses ULID for sortability\n- vcpu_count limited to 1-32 (Firecracker limit)\n- mem_size_mib limited to 128-32768 (practical limits)",
-      "title": "VM configuration specification",
+      "description": "Complete microVM configuration: resources, boot parameters and networking.\nLimits: vcpu_count 1-32 (Firecracker's), mem_size_mib 128-32768 (practical).",
       "required": [
         "vmId"
       ]
@@ -22166,8 +22123,7 @@
         },
         "applicationId": {
           "type": "string",
-          "description": "## Purpose\nTracks which application is running in this VM.\nVMs contain entire applications, not individual actors.",
-          "title": "Application deployed to this VM (if any)"
+          "description": "Application deployed to this VM, if any."
         },
         "resourceUsage": {
           "$ref": "#/definitions/firecracker.v1.ResourceUsage",
@@ -22178,8 +22134,7 @@
           "title": "Last error (if state == FAILED)"
         }
       },
-      "description": "## Purpose\nRepresents a running or stopped VM instance with full state.\n\n## Why This Exists\n- Track VM lifecycle\n- Monitor resource usage\n- Enable VM discovery\n- Support debugging",
-      "title": "VM instance metadata"
+      "description": "A VM instance, running or stopped, with its full state."
     },
     "VmState": {
       "type": "string",
@@ -22194,40 +22149,35 @@
         "VM_STATE_FAILED"
       ],
       "default": "VM_STATE_UNSPECIFIED",
-      "description": "## Purpose\nTracks VM lifecycle state for management and monitoring.\n\n## State Transitions\nCreated -\u003e Booting -\u003e Running -\u003e [Paused -\u003e Running]\n                               -\u003e [Stopping -\u003e Stopped]\n                               -\u003e [Failed]\n\n - VM_STATE_CREATED: VM created, not yet booted\n - VM_STATE_BOOTING: Kernel loading\n - VM_STATE_RUNNING: Fully operational\n - VM_STATE_PAUSED: Execution paused (can resume)\n - VM_STATE_STOPPING: Shutdown in progress\n - VM_STATE_STOPPED: Fully stopped\n - VM_STATE_FAILED: Failed to boot or crashed",
-      "title": "VM state enumeration"
+      "description": "VM lifecycle: Created -\u003e Booting -\u003e Running -\u003e (Paused \u003c-\u003e Running) -\u003e Stopping -\u003e Stopped, or Failed.\n\n - VM_STATE_CREATED: VM created, not yet booted\n - VM_STATE_BOOTING: Kernel loading\n - VM_STATE_RUNNING: Fully operational\n - VM_STATE_PAUSED: Execution paused (can resume)\n - VM_STATE_STOPPING: Shutdown in progress\n - VM_STATE_STOPPED: Fully stopped\n - VM_STATE_FAILED: Failed to boot or crashed"
     },
     "WasmError": {
       "type": "object",
       "properties": {
         "code": {
-          "$ref": "#/definitions/WasmErrorCode",
-          "title": "Error code category"
+          "$ref": "#/definitions/WasmErrorCode"
         },
         "message": {
           "type": "string",
-          "description": "Format: Brief description suitable for logging and user display\nExample: \"Module compilation failed: invalid opcode at offset 0x1234\"",
-          "title": "Human-readable error message"
+          "description": "Short human-readable description for logs and display."
         },
         "details": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Common keys:\n- \"actor_id\": Actor that failed\n- \"module_name\": Module that failed\n- \"module_hash\": Module hash for integrity errors\n- \"stack_trace\": Stack trace if available\n- \"resource\": Resource type (memory, fuel, cpu_time)\n- \"limit\": Resource limit value\n- \"actual\": Actual resource usage",
-          "title": "Additional context for debugging"
+          "description": "Free-form context. Common keys: actor_id, module_name, module_hash, stack_trace, resource, limit, actual."
         },
         "expectedHash": {
           "type": "string",
-          "title": "For HASH_MISMATCH: expected hash (SHA-256 hex)"
+          "description": "HASH_MISMATCH only: the expected hash (SHA-256 hex)."
         },
         "actualHash": {
           "type": "string",
-          "title": "For HASH_MISMATCH: actual hash (SHA-256 hex)"
+          "description": "HASH_MISMATCH only: the computed hash (SHA-256 hex)."
         }
       },
-      "description": "## Purpose\nProvides structured error information for debugging and error handling.\nReplaces simple string error messages with typed, actionable error data.\n\n## Why This Exists\n- **Debugging**: Details map provides context (module name, actor ID, stack trace)\n- **Client Handling**: Clients can programmatically handle specific error codes\n- **Observability**: Error metrics can be tracked by code\n- **Hash Mismatch**: Special fields for integrity check failures\n\n## Design Notes\n- Compatible with gRPC Status (code + message + details)\n- Details map is extensible (add any key-value metadata)\n- expected_hash/actual_hash only populated for HASH_MISMATCH errors\n\n## Examples\n```\nWasmError {\n  code: RESOURCE_LIMIT_EXCEEDED,\n  message: \"Memory limit exceeded: 18MB \u003e 16MB\",\n  details: {\n    \"actor_id\": \"calc-001@node2\",\n    \"limit\": \"16777216\",\n    \"actual\": \"18874368\",\n    \"resource\": \"memory\"\n  }\n}\n```",
-      "title": "WASM error details"
+      "description": "Structured WASM error: a code, a message and free-form context, shaped like a gRPC Status.\nexpected_hash and actual_hash are set only for HASH_MISMATCH."
     },
     "WasmErrorCode": {
       "type": "string",
@@ -22243,64 +22193,56 @@
         "WASM_ERROR_CODE_HASH_MISMATCH",
         "WASM_ERROR_CODE_MODULE_NOT_FOUND",
         "WASM_ERROR_CODE_SERIALIZATION_ERROR",
-        "WASM_ERROR_CODE_WASMTIME_ERROR"
+        "WASM_ERROR_CODE_WASMTIME_ERROR",
+        "WASM_ERROR_CODE_GUEST_TRAPPED"
       ],
       "default": "WASM_ERROR_CODE_OK",
-      "description": "## Purpose\nDefines error categories for WASM operations. Used for gRPC status codes\nand error reporting across language boundaries.\n\n## Why This Exists\n- **Proto-First**: Errors are part of the API contract (not Rust-only)\n- **Multi-Language**: Error types available in all supported languages (TypeScript, Python SDKs)\n- **gRPC Compatibility**: Maps to gRPC status codes for proper error handling\n- **Structured Errors**: Clients can handle specific error types programmatically\n\n## Design Notes\n- Error codes are stable (don't reorder or change values)\n- New error codes can be added at the end\n- OK = 0 for consistency with gRPC conventions\n\n - WASM_ERROR_CODE_OK: Success (not an error)\n - WASM_ERROR_CODE_COMPILATION_FAILED: Module compilation failed\n\nCauses: Invalid WASM bytecode, unsupported features, syntax errors\nRecovery: Fix WASM module, use compatible toolchain\n - WASM_ERROR_CODE_INSTANTIATION_FAILED: Module instantiation failed\n\nCauses: Import resolution errors, initialization errors, memory allocation failure\nRecovery: Check module dependencies, ensure host functions available\n - WASM_ERROR_CODE_RESOURCE_LIMIT_EXCEEDED: Resource limit exceeded (memory, fuel, CPU time)\n\nCauses: Actor exceeded memory/fuel/time quota\nRecovery: Increase limits or optimize actor code\n - WASM_ERROR_CODE_CAPABILITY_DENIED: Capability denied (missing permission)\n\nCauses: Actor attempted unauthorized operation (filesystem, network, spawn)\nRecovery: Grant capability or remove unauthorized code\n - WASM_ERROR_CODE_HOST_FUNCTION_ERROR: Host function call failed\n\nCauses: Host function error (send_message failed, tuplespace_write failed)\nRecovery: Check host function arguments, retry\n - WASM_ERROR_CODE_ACTOR_FUNCTION_ERROR: Actor function call failed\n\nCauses: Actor's exported function (init, handle_message) threw error or trapped\nRecovery: Fix actor code, check logs\n - WASM_ERROR_CODE_CACHE_ERROR: Module cache error\n\nCauses: Cache lookup failed, eviction error, storage backend error\nRecovery: Retry, check cache backend health\n - WASM_ERROR_CODE_HASH_MISMATCH: Module hash mismatch (integrity check failed)\n\nCauses: Module bytes corrupted during transfer, malicious modification\nRecovery: Re-deploy module, check network integrity\n - WASM_ERROR_CODE_MODULE_NOT_FOUND: Module not found\n\nCauses: Module not deployed, evicted from cache, wrong name/version\nRecovery: Deploy module first, check name/version\n - WASM_ERROR_CODE_SERIALIZATION_ERROR: Serialization/deserialization error\n\nCauses: Invalid protobuf, incompatible schema version\nRecovery: Check message format, ensure compatible versions\n - WASM_ERROR_CODE_WASMTIME_ERROR: Internal wasmtime runtime error\n\nCauses: wasmtime internal error, runtime bug\nRecovery: Check logs, report bug, try different wasmtime version",
-      "title": "WASM runtime error codes"
+      "description": "Error categories for WASM operations, available to every SDK so clients can branch on them.\nNumbers are stable; add new codes at the end. OK = 0 follows gRPC convention.\n\n - WASM_ERROR_CODE_OK: Success, not an error.\n - WASM_ERROR_CODE_COMPILATION_FAILED: Compilation failed: invalid bytecode or an unsupported feature.\n - WASM_ERROR_CODE_INSTANTIATION_FAILED: Instantiation failed: an unresolved import, init error or memory allocation failure.\n - WASM_ERROR_CODE_RESOURCE_LIMIT_EXCEEDED: A resource limit (memory, fuel, time) was exceeded; raise the limit or optimize the actor.\n - WASM_ERROR_CODE_CAPABILITY_DENIED: The guest tried an operation the host does not allow.\n - WASM_ERROR_CODE_HOST_FUNCTION_ERROR: A host function failed (e.g. send or tuplespace write); check its arguments and retry.\n - WASM_ERROR_CODE_ACTOR_FUNCTION_ERROR: An exported guest function (init, handle) returned an error or trapped.\n - WASM_ERROR_CODE_CACHE_ERROR: Module cache lookup, eviction or storage error; retry.\n - WASM_ERROR_CODE_HASH_MISMATCH: Computed hash differs from the supplied one: bytes were corrupted or altered in transit; re-deploy.\n - WASM_ERROR_CODE_MODULE_NOT_FOUND: Module not deployed, evicted from the cache, or wrong name/version.\n - WASM_ERROR_CODE_SERIALIZATION_ERROR: Invalid protobuf or incompatible schema version.\n - WASM_ERROR_CODE_WASMTIME_ERROR: Internal wasmtime error; check logs.\n - WASM_ERROR_CODE_GUEST_TRAPPED: A guest call trapped (out of fuel or memory, unreachable); that instance cannot run again and its supervisor restarts the actor with a fresh one."
     },
     "WasmModule": {
       "type": "object",
       "properties": {
         "name": {
           "type": "string",
-          "description": "Used for human-readable identification and registry lookups.",
-          "title": "Module name (e.g., \"counter-actor\", \"chat-room-actor\")"
+          "description": "Module name (e.g., \"counter-actor\"); for humans and registry lookups."
         },
         "version": {
           "type": "string",
-          "description": "Enables gradual rollout and rollback of actor code.",
-          "title": "Module version (semantic versioning: \"1.2.3\")"
+          "description": "Semantic version (\"1.2.3\"); lets you roll code out and back."
         },
         "moduleBytes": {
           "type": "string",
           "format": "byte",
-          "description": "This is the actual WASM binary that will be loaded and instantiated.\nMust be a valid WASM Component Model module (not legacy WASM).",
-          "title": "Compiled WebAssembly Component Model bytes"
+          "description": "Compiled WASM bytes. Must be a Component Model component, not a core WASM module."
         },
         "moduleHash": {
           "type": "string",
-          "description": "Format: hex-encoded 64-character string\nExample: \"a1b2c3d4e5f6...\"\n\nWhy content-addressed:\n- Deduplication: Same module hash = same module, cache once\n- Verification: Ensure module integrity during distribution\n- Efficient lookup: Nodes can check cache before downloading",
-          "title": "SHA-256 hash of module_bytes (for content-addressable caching)"
+          "description": "SHA-256 of module_bytes as 64 hex characters. The cache key and integrity check: the same hash is\ncached once, and nodes check their cache by hash before downloading."
         },
         "witInterface": {
           "type": "string",
-          "description": "Human-readable interface for tooling, debugging, and documentation.\nNot required for runtime (Component Model is self-describing).",
-          "title": "WIT (WebAssembly Interface Types) interface definition (optional)"
+          "description": "Optional WIT (WebAssembly Interface Types) text for tooling; the runtime does not need it."
         },
         "sourceLanguages": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Indicates source language for debugging and tooling.",
-          "title": "Supported languages (e.g., \"rust\", \"javascript\", \"go\")"
+          "description": "Source languages (e.g., \"rust\", \"go\"), informational."
         },
         "metadata": {
           "$ref": "#/definitions/Metadata",
-          "description": "Examples:\n- tags: [\"production\", \"stateless\", \"compute-intensive\"]\n- labels: {\"team\": \"backend\", \"service\": \"payment\"}",
-          "title": "Module metadata (tags, labels, annotations)"
+          "description": "Tags, labels and annotations."
         },
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "title": "Upload timestamp (when module was first deployed to registry)"
+          "description": "When the module was first deployed."
         },
         "sizeBytes": {
           "type": "string",
           "format": "uint64",
-          "description": "Used for bandwidth estimation and pre-warming decisions.",
-          "title": "Module size in bytes (uncompressed)"
+          "description": "Module size in bytes, used for the module cache's byte budget."
         },
         "versionNumber": {
           "type": "integer",
@@ -22308,8 +22250,7 @@
           "title": "Schema version for forward compatibility"
         }
       },
-      "description": "## Purpose\nRepresents a compiled WebAssembly module that can be deployed to nodes\nand instantiated as actors. Modules are immutable and content-addressed\nfor caching and deduplication.\n\n## Why This Exists\n- Enables dynamic code deployment (like Java classloader)\n- Content-addressed hash allows efficient caching across nodes\n- Metadata enables version management and dependency tracking\n- Separation of code (module) and state (actor instance) enables fast migration\n\n## Design Notes\n- `module_bytes` is the compiled WASM binary (Component Model format)\n- `module_hash` is SHA-256 for cache lookup and verification\n- `wit_interface` is optional WIT definition for tooling/debugging\n- Modules are immutable - updates create new versions with different hashes",
-      "title": "WebAssembly module definition"
+      "description": "A compiled WebAssembly Component Model module that can be deployed to nodes and instantiated as actors.\nModules are immutable and content-addressed (SHA-256), so nodes cache and deduplicate by hash and an\nupdate is a new module with a new hash. Code is separate from actor state, which makes migration cheap."
     },
     "WorkflowDefinition": {
       "type": "object",
@@ -22553,7 +22494,7 @@
           "description": "Most branches of one parallel step. Default 256."
         }
       },
-      "description": "Settings of the node's workflow runner.\n\n## Purpose\nThe runner owns the workflow executions a node runs: it creates them owned by the node, keeps\ntheir heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases\nits own executions when the node shuts down. These values tune that.\n\n## Defaults\nEvery field left at 0 takes its default, filled in by RunnerConfig::from_proto (the workflow\ncrate; the YAML/config layer passes the zeros through), not by proto3:\nstale_threshold_seconds 300; scan_interval_seconds stale_threshold / 2; heartbeat_interval_seconds\nstale_threshold / 3 capped at 30; max_concurrent_runs 256; max_concurrent_resumes 16;\ndrain_seconds 0 (abort the runs at once when the node stops); max_resume_attempts 5;\nresume_backoff_initial_seconds stale_threshold; resume_backoff_max_seconds 3600, or the\ninitial wait when that is longer.\n\n## Validation (at node start)\nA heartbeat interval at or above the stale threshold (in whole seconds, as the storage compares\nit) is refused (a live run would be claimed away from under itself). The check runs BEFORE the\nworkflow storage is opened, so a bad block refuses the start on a node without workflow storage\ntoo. A threshold below 3 x the heartbeat interval is accepted with a\nwarning (one late or lost beat is then enough to get a live run claimed). A backoff initial\nabove an explicit backoff maximum is refused; an unset maximum is raised to the initial wait.\n\n## Poison executions\nEach takeover is counted in the execution row and delays the next one (the model of a queue's\nmaximum receive count plus visibility timeout). An execution taken over max_resume_attempts\ntimes is marked FAILED with the reason in its error field, loses its owner (so the node that\nlast ran it stops at its next heartbeat) and is never recovered again. The\ncount is reset when a run outlives its backoff (a heartbeat after the wait) or the node\nreleases the execution on a graceful stop. Existing workflow databases and tables must be\nrecreated for the two new columns."
+      "description": "Settings of the node's workflow runner.\n\nThe runner owns the workflow executions a node runs: it creates them owned by the node, keeps\ntheir heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases\nits own executions when the node shuts down. These values tune that.\n\n## Defaults\nEvery field left at 0 takes its default, filled in by RunnerConfig::from_proto (the workflow\ncrate; the YAML/config layer passes the zeros through), not by proto3:\nstale_threshold_seconds 300; scan_interval_seconds stale_threshold / 2; heartbeat_interval_seconds\nstale_threshold / 3 capped at 30; max_concurrent_runs 256; max_concurrent_resumes 16;\ndrain_seconds 0 (abort the runs at once when the node stops); max_resume_attempts 5;\nresume_backoff_initial_seconds stale_threshold; resume_backoff_max_seconds 3600, or the\ninitial wait when that is longer.\n\n## Validation (at node start)\nA heartbeat interval at or above the stale threshold (in whole seconds, as the storage compares\nit) is refused (a live run would be claimed away from under itself). The check runs BEFORE the\nworkflow storage is opened, so a bad block refuses the start on a node without workflow storage\ntoo. A threshold below 3 x the heartbeat interval is accepted with a\nwarning (one late or lost beat is then enough to get a live run claimed). A backoff initial\nabove an explicit backoff maximum is refused; an unset maximum is raised to the initial wait.\n\n## Poison executions\nEach takeover is counted in the execution row and delays the next one (the model of a queue's\nmaximum receive count plus visibility timeout). An execution taken over max_resume_attempts\ntimes is marked FAILED with the reason in its error field, loses its owner (so the node that\nlast ran it stops at its next heartbeat) and is never recovered again. The\ncount is reset when a run outlives its backoff (a heartbeat after the wait) or the node\nreleases the execution on a graceful stop."
     },
     "WriteRequest": {
       "type": "object",
@@ -22657,8 +22598,7 @@
         "configSchemaVersion": {
           "type": "integer",
           "format": "int64",
-          "description": "## Purpose\nEnables safe evolution of actor configuration across deployments.\nThe `properties` map (field 7) contains opaque configuration that may\nchange as actor types evolve, requiring versioning for compatibility.\n\n## Why This Exists\n- Actor configuration schemas evolve (new config options, deprecated settings)\n- Actors may be created with old config and reactivated with new code\n- Configuration migration needed during rolling upgrades\n- Prevents invalid configuration causing actor startup failures\n\n## Version Rules\n- **Version 0** = unversioned (assume version 1)\n- **Version \u003e= 1** = explicit config schema version\n- **Same version** → Use config directly\n- **Older version** → Migrate config forward (e.g., add new defaults, remove deprecated)\n- **Newer version** → REJECT (upgrade actor code first)\n\n## Example Migration\n```rust\n// Version 1: Simple timeout config\nproperties: {\"timeout_ms\": 5000}\n\n// Version 2: Added retry config\nproperties: {\n    \"timeout_ms\": 5000,\n    \"max_retries\": 3,      // NEW: defaults to 3\n    \"retry_backoff_ms\": 100 // NEW: defaults to 100ms\n}\n\n// Migration v1→v2: Add defaults for new fields\nfn migrate_config_v1_to_v2(config: \u0026mut ActorConfig) {\n    config.properties.entry(\"max_retries\").or_insert(Any::from(3u32));\n    config.properties.entry(\"retry_backoff_ms\").or_insert(Any::from(100u32));\n    config.config_schema_version = 2;\n}\n```\n\n## See Also\n- `Actor.actor_state_schema_version` - For actor state versioning\n- `docs/SCHEMA_VERSIONING_REVIEW.md` - Complete versioning strategy",
-          "title": "Schema version of properties map for configuration evolution"
+          "description": "Schema version of the `properties` map, with the same rules as `actor_state_schema_version`:\n0 means unversioned (treated as 1), older is migrated forward, newer is rejected."
         }
       },
       "description": "Configuration for actor behavior",
@@ -22856,8 +22796,7 @@
           "title": "VM idle timeout (stop if idle)"
         }
       },
-      "description": "## Purpose\nEnforces resource limits on VMs to prevent resource exhaustion.\n\n## Why This Exists\n- Multi-tenancy requires isolation\n- Prevent single VM from consuming all resources\n- Enable capacity planning",
-      "title": "Resource limits and quotas"
+      "description": "Per-VM quotas so one tenant's VM cannot consume the host."
     },
     "firecracker.v1.ResourceUsage": {
       "type": "object",
@@ -22897,8 +22836,7 @@
           "title": "Uptime"
         }
       },
-      "description": "## Purpose\nTracks actual resource consumption by VM.\n\n## Why This Exists\n- Capacity planning\n- Cost allocation\n- Anomaly detection\n- Scaling decisions",
-      "title": "Resource usage metrics"
+      "description": "Measured resource use of a VM."
     },
     "firecracker.v1.UndeployApplicationResponse": {
       "type": "object",
@@ -23037,8 +22975,7 @@
           "title": "Failed shard operations"
         }
       },
-      "description": "## Purpose\nTracks actor lifecycle and message routing/delivery metrics that can be updated by ActorRegistry\nwithout depending on Node. These metrics are also synced to NodeMetrics via NodeMetricsUpdater.\n\n## Design\nProto-first design: All actor/message metrics are defined in proto for:\n- Wire compatibility (gRPC metrics APIs)\n- Language-agnostic observability\n- Consistent metrics semantics across implementations\n\n## Metrics Categories\n- Actor lifecycle: Spawned, active, errors\n- Message routing: Total messages routed\n- Delivery metrics: Local, remote, and failed deliveries",
-      "title": "Actor and message routing/delivery metrics"
+      "description": "Actor lifecycle and message delivery counters. ActorRegistry updates them without depending on Node;\nthey are also synced into NodeMetrics by NodeMetricsUpdater."
     },
     "metrics.v1.GetMetricsResponse": {
       "type": "object",
@@ -23260,15 +23197,13 @@
       "properties": {
         "requestId": {
           "type": "string",
-          "description": "Includes:\n- tuple_count: Number of tuples currently stored\n- memory_bytes: Memory usage (approximate for distributed backends)\n- total_operations: Total operations since start\n- read_operations: Count of read operations\n- write_operations: Count of write operations\n- take_operations: Count of take operations\n- avg_latency_ms: Average operation latency in milliseconds",
-          "title": "Storage statistics (from tuplespace_storage.proto)"
+          "description": "Storage statistics (see StorageStats in tuplespace_storage.proto): tuple count, memory use\n(approximate for distributed backends), operation counts and average latency in ms."
         },
         "stats": {
           "$ref": "#/definitions/StorageStats"
         }
       },
-      "description": "## Purpose\nReturns TupleSpace storage statistics for monitoring and performance analysis.\n\n## Why This Exists\n- Enables monitoring dashboards to track TupleSpace health\n- Provides metrics for auto-scaling decisions\n- Helps identify performance bottlenecks\n\n## Design Notes\n- Uses StorageStats from tuplespace_storage.proto\n- All storage backends (Memory, Redis, PostgreSQL, SQLite) populate these stats",
-      "title": "Response message for GetStats RPC"
+      "description": "TupleSpace storage statistics for dashboards and capacity planning. All storage backends\n(memory, Redis, PostgreSQL, SQLite) populate them."
     },
     "tuplespace.v1.SubscribeRequest": {
       "type": "object",
@@ -23322,8 +23257,7 @@
     },
     "v1.Empty": {
       "type": "object",
-      "description": "Used for RPC methods that don't return a meaningful value.\nWe define our own instead of using plexspaces.common.v1.Empty because\nprost_types doesn't include it.",
-      "title": "Empty message (replacement for plexspaces.common.v1.Empty)"
+      "description": "Empty request/response for RPCs with nothing to say (defined here because prost_types\nhas no `Empty`)."
     },
     "v1.RestartPolicy": {
       "type": "string",

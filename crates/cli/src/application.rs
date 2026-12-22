@@ -18,11 +18,7 @@
 
 //! Application deployment commands (like AWS Lambda)
 //!
-//! ## Purpose
-//! Simple application deployment workflow:
-//! - `deploy` - Deploy an application (handles WASM module + supervisor tree + config)
-//! - `undeploy` - Gracefully shutdown application
-//! - `list` - List deployed applications
+//! `deploy` (module, supervisor tree and config in one call), `undeploy` (graceful) and `list`.
 
 use anyhow::{Context, Result};
 use plexspaces_proto::application::v1::{
@@ -101,7 +97,10 @@ fn print_deploy_result(response: &DeployApplicationResponse) -> Result<()> {
     if !response.success {
         anyhow::bail!(
             "Deployment failed: {}",
-            response.error.as_deref().unwrap_or("the node gave no reason")
+            response
+                .error
+                .as_deref()
+                .unwrap_or("the node gave no reason")
         );
     }
 
@@ -297,7 +296,9 @@ fn build_app_zip(wasm_bytes: &[u8], config: Option<&str>) -> Result<Vec<u8>> {
     writer
         .start_file(ZIP_WASM_NAME, options)
         .context("Failed to start the app zip")?;
-    writer.write_all(wasm_bytes).context("Failed to write the WASM module to the app zip")?;
+    writer
+        .write_all(wasm_bytes)
+        .context("Failed to write the WASM module to the app zip")?;
     if let Some(config) = config {
         writer
             .start_file(ZIP_CONFIG_NAME, options)
@@ -306,7 +307,10 @@ fn build_app_zip(wasm_bytes: &[u8], config: Option<&str>) -> Result<Vec<u8>> {
             .write_all(config.as_bytes())
             .context("Failed to write the configuration to the app zip")?;
     }
-    let zip = writer.finish().context("Failed to finish the app zip")?.into_inner();
+    let zip = writer
+        .finish()
+        .context("Failed to finish the app zip")?
+        .into_inner();
     if zip.len() > MAX_APP_ZIP_BYTES {
         anyhow::bail!(
             "app zip is {} bytes, over the node's {} byte limit. \
@@ -318,7 +322,7 @@ fn build_app_zip(wasm_bytes: &[u8], config: Option<&str>) -> Result<Vec<u8>> {
     Ok(zip)
 }
 
-/// Deploy application via HTTP multipart upload (for large files >5MB, up to 100MB)
+/// Deploys over the HTTP zip route, for modules that do not fit one gRPC message.
 ///
 /// Sends the same request the node's deploy route reads: a single `app_file` zip plus the
 /// `application_id` and `version` fields, authenticated with `PLEXSPACES_TOKEN` and
@@ -626,7 +630,12 @@ mod upload_tests {
         if authorization.is_none() {
             return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
         }
-        let field = |name: &str| fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
         let Some(application_id) = field("application_id") else {
             return (StatusCode::BAD_REQUEST, "application_id is required").into_response();
         };
@@ -708,7 +717,10 @@ mod upload_tests {
             zip_entries(&zip),
             vec![
                 ("app.wasm".to_string(), WASM.to_vec()),
-                ("app-config.toml".to_string(), b"version = \"1.0.0\"\n".to_vec()),
+                (
+                    "app-config.toml".to_string(),
+                    b"version = \"1.0.0\"\n".to_vec()
+                ),
             ]
         );
         let without_config = build_app_zip(WASM, None).unwrap();
@@ -729,12 +741,25 @@ mod upload_tests {
         assert_eq!(seen.authorization.as_deref(), Some("Bearer tok-1"));
         let names: Vec<&str> = seen.fields.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["application_id", "version", "app_file"]);
-        let field = |name: &str| seen.fields.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        let field = |name: &str| {
+            seen.fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap()
+                .1
+                .clone()
+        };
         assert_eq!(field("application_id"), b"app-1");
         assert_eq!(field("version"), b"2.0.0");
         let entries = zip_entries(&field("app_file"));
         assert_eq!(entries[0], ("app.wasm".to_string(), WASM.to_vec()));
-        assert_eq!(entries[1], ("app-config.toml".to_string(), b"version = \"1.0.0\"\n".to_vec()));
+        assert_eq!(
+            entries[1],
+            (
+                "app-config.toml".to_string(),
+                b"version = \"1.0.0\"\n".to_vec()
+            )
+        );
     }
 
     #[tokio::test]
@@ -748,7 +773,10 @@ mod upload_tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("401") && error.contains("PLEXSPACES_TOKEN"), "{error}");
+        assert!(
+            error.contains("401") && error.contains("PLEXSPACES_TOKEN"),
+            "{error}"
+        );
         assert_eq!(seen.lock().unwrap().authorization, None);
     }
 
@@ -814,11 +842,17 @@ mod upload_tests {
         let error = upload_app(&http, "a", "1", "/nonexistent/x.wasm", None)
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "Failed to read WASM file: /nonexistent/x.wasm");
+        assert_eq!(
+            error.to_string(),
+            "Failed to read WASM file: /nonexistent/x.wasm"
+        );
         let error = upload_app(&http, "a", "1", &wasm_path, Some("/nonexistent/c.toml"))
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "Failed to read config file: /nonexistent/c.toml");
+        assert_eq!(
+            error.to_string(),
+            "Failed to read config file: /nonexistent/c.toml"
+        );
         assert_eq!(seen.lock().unwrap().requests, 0);
     }
 }
@@ -852,13 +886,25 @@ mod deploy_request_tests {
         let spec = build_app_spec("web", None, Some(&path)).unwrap();
         let request = build_deploy_request("app-1", spec, Some(vec![1, 2, 3]));
 
-        assert_eq!((request.application_id.as_str(), request.version.as_str()), ("app-1", "2.0.0"));
+        assert_eq!(
+            (request.application_id.as_str(), request.version.as_str()),
+            ("app-1", "2.0.0")
+        );
         let module = request.wasm_module.unwrap();
-        assert_eq!((module.name.as_str(), module.version.as_str()), ("web", "2.0.0"));
+        assert_eq!(
+            (module.name.as_str(), module.version.as_str()),
+            ("web", "2.0.0")
+        );
         assert_eq!(module.module_bytes, [1, 2, 3]);
         let config = request.config.unwrap();
-        assert_eq!(config.tenant_id, "", "the tenant comes from the token, never from the CLI");
-        assert_eq!((config.name.as_str(), config.version.as_str()), ("web", "2.0.0"));
+        assert_eq!(
+            config.tenant_id, "",
+            "the tenant comes from the token, never from the CLI"
+        );
+        assert_eq!(
+            (config.name.as_str(), config.version.as_str()),
+            ("web", "2.0.0")
+        );
         assert_eq!(config.description, "Shop");
         assert_eq!(config.dependencies, ["db"]);
         assert_eq!(config.start_timeout.map(|limit| limit.seconds), Some(30));
@@ -892,7 +938,10 @@ mod deploy_request_tests {
         assert_eq!(version(None, &without_version).unwrap(), "1.0.0");
 
         let conflict = chain(&version(Some("9.9.9"), &with_version).unwrap_err());
-        assert!(conflict.contains("9.9.9") && conflict.contains("2.0.0"), "{conflict}");
+        assert!(
+            conflict.contains("9.9.9") && conflict.contains("2.0.0"),
+            "{conflict}"
+        );
     }
 
     #[tokio::test]
@@ -910,7 +959,10 @@ mod deploy_request_tests {
                 .await
                 .unwrap_err();
             let message = chain(&error);
-            assert!(message.contains(&format!("Invalid config file {path}")), "{message}");
+            assert!(
+                message.contains(&format!("Invalid config file {path}")),
+                "{message}"
+            );
             assert!(message.contains(expected), "{message}");
             assert!(!message.contains("Failed to connect"), "{message}");
         }
@@ -923,14 +975,25 @@ mod deploy_request_tests {
     #[tokio::test]
     async fn an_unreadable_module_or_no_input_fails_before_any_connection() {
         let (_dir, path) = config_file("version = \"1.0.0\"\n");
-        let unreadable = deploy(UNREACHABLE, "a", None, Some("/nonexistent/x.wasm"), Some(&path))
-            .await
-            .unwrap_err();
+        let unreadable = deploy(
+            UNREACHABLE,
+            "a",
+            None,
+            Some("/nonexistent/x.wasm"),
+            Some(&path),
+        )
+        .await
+        .unwrap_err();
         let message = chain(&unreadable);
         assert!(message.contains("Failed to read WASM file"), "{message}");
 
-        let nothing = deploy(UNREACHABLE, "a", None, None, None).await.unwrap_err();
-        assert_eq!(nothing.to_string(), "Either wasm_file or config_file must be provided");
+        let nothing = deploy(UNREACHABLE, "a", None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            nothing.to_string(),
+            "Either wasm_file or config_file must be provided"
+        );
     }
 
     #[test]
@@ -980,7 +1043,9 @@ mod deploy_request_tests {
         let largest = GRPC_MAX_MESSAGE_BYTES - GRPC_FRAME_HEADER_BYTES;
         let module_len = largest - default_len - 16;
         assert_eq!(
-            choose_route(request_with_module(default_app_spec("web", "1.0.0"), module_len).encoded_len()),
+            choose_route(
+                request_with_module(default_app_spec("web", "1.0.0"), module_len).encoded_len()
+            ),
             DeployRoute::Grpc
         );
         assert_eq!(
@@ -999,14 +1064,30 @@ mod deploy_request_tests {
         let mut request = request_with_module(spec, largest - overhead - 32);
         let mut routes = Vec::new();
         for module_len in (largest - overhead - 32)..=(largest - overhead + 8) {
-            request.wasm_module.as_mut().unwrap().module_bytes.resize(module_len, 0);
+            request
+                .wasm_module
+                .as_mut()
+                .unwrap()
+                .module_bytes
+                .resize(module_len, 0);
             routes.push((request.encoded_len(), choose_route(request.encoded_len())));
         }
-        let first_http = routes.iter().position(|(_, route)| *route == DeployRoute::Http).unwrap();
+        let first_http = routes
+            .iter()
+            .position(|(_, route)| *route == DeployRoute::Http)
+            .unwrap();
         assert!(first_http > 0, "the shortest module fits");
-        assert!(routes[..first_http].iter().all(|(_, route)| *route == DeployRoute::Grpc));
-        assert!(routes[first_http..].iter().all(|(_, route)| *route == DeployRoute::Http));
-        assert_eq!(routes[first_http - 1].0, largest, "the last gRPC request is exactly the limit");
+        assert!(routes[..first_http]
+            .iter()
+            .all(|(_, route)| *route == DeployRoute::Grpc));
+        assert!(routes[first_http..]
+            .iter()
+            .all(|(_, route)| *route == DeployRoute::Http));
+        assert_eq!(
+            routes[first_http - 1].0,
+            largest,
+            "the last gRPC request is exactly the limit"
+        );
         assert_eq!(routes[first_http].0, largest + 1);
     }
 }
@@ -1029,10 +1110,14 @@ mod list_json_tests {
     #[test]
     fn list_applications_json_names_the_status_instead_of_its_number() {
         let info = ApplicationInfo {
-            status: plexspaces_proto::application::v1::ApplicationStatus::ApplicationStatusRunning as i32,
+            status: plexspaces_proto::application::v1::ApplicationStatus::ApplicationStatusRunning
+                as i32,
             ..Default::default()
         };
-        assert_eq!(application_info_to_json(&info)["status"], "APPLICATION_STATUS_RUNNING");
+        assert_eq!(
+            application_info_to_json(&info)["status"],
+            "APPLICATION_STATUS_RUNNING"
+        );
     }
 
     #[test]

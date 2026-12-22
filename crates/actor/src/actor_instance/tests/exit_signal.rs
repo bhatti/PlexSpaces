@@ -41,7 +41,11 @@ struct LinkedBehavior {
 
 #[async_trait]
 impl crate::Actor for LinkedBehavior {
-    async fn handle_message(&mut self, _ctx: &ActorContext, message: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        message: Message,
+    ) -> Result<(), BehaviorError> {
         let _ = self.handled.send(message);
         Ok(())
     }
@@ -57,10 +61,16 @@ impl crate::Actor for LinkedBehavior {
         _reason: &ExitReason,
     ) -> Result<ExitAction, ActorError> {
         let _ = self.exits.send(from.clone());
-        self.on_exit.clone().map_err(|()| ActorError::BehaviorError("exit handler failed".to_string()))
+        self.on_exit
+            .clone()
+            .map_err(|()| ActorError::BehaviorError("exit handler failed".to_string()))
     }
 
-    async fn terminate(&mut self, _ctx: &ActorContext, reason: &ExitReason) -> Result<(), ActorError> {
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        reason: &ExitReason,
+    ) -> Result<(), ActorError> {
         self.terminate_calls.fetch_add(1, Ordering::SeqCst);
         *self.terminated_with.lock().unwrap() = Some(reason.clone());
         Ok(())
@@ -78,7 +88,11 @@ struct Linked {
 
 /// Starts an actor with a durability facet (so recorder installation is observable) and a probe
 /// facet. The caller installs its metrics recorder first.
-async fn started_linked(trap_exit: bool, on_exit: Result<ExitAction, ()>, probe: Option<ProbeFacet>) -> Linked {
+async fn started_linked(
+    trap_exit: bool,
+    on_exit: Result<ExitAction, ()>,
+    probe: Option<ProbeFacet>,
+) -> Linked {
     let (handled_tx, handled) = mpsc::unbounded_channel();
     let (exits_tx, exits) = mpsc::unbounded_channel();
     let terminated_with = Arc::new(std::sync::Mutex::new(None));
@@ -106,7 +120,14 @@ async fn started_linked(trap_exit: bool, on_exit: Result<ExitAction, ()>, probe:
         actor.attach_facet(Box::new(probe)).await.unwrap();
     }
     let handle = actor.start().await.unwrap();
-    Linked { actor, handle, handled, exits, terminated_with, terminate_calls }
+    Linked {
+        actor,
+        handle,
+        handled,
+        exits,
+        terminated_with,
+        terminate_calls,
+    }
 }
 
 fn exit_from_peer(reason: &str) -> Message {
@@ -122,13 +143,22 @@ async fn an_actor_that_does_not_trap_exits_is_torn_down_with_a_linked_reason() {
 
     linked.actor.send(exit_from_peer("shutdown")).await.unwrap();
 
-    tokio::time::timeout(EVENT_TIMEOUT, linked.handle).await.unwrap().unwrap();
+    tokio::time::timeout(EVENT_TIMEOUT, linked.handle)
+        .await
+        .unwrap()
+        .unwrap();
     assert_torn_down(&linked.actor, &recorder, "linked_exit").await;
     assert_eq!(linked.terminate_calls.load(Ordering::SeqCst), 1);
     let expected = linked_exit_reason(runtime_actor_id("peer"), ExitReason::Shutdown);
-    assert_eq!(*linked.actor.exit_reason().read().await, Some(expected.clone()));
+    assert_eq!(
+        *linked.actor.exit_reason().read().await,
+        Some(expected.clone())
+    );
     assert_eq!(*linked.terminated_with.lock().unwrap(), Some(expected));
-    assert_eq!(recorder.counter_sum("plexspaces_actor_exit_propagated_total", &[]), 1);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_exit_propagated_total", &[]),
+        1
+    );
 }
 
 #[tokio::test]
@@ -139,9 +169,18 @@ async fn an_exit_driven_termination_is_immediate_and_does_not_drain() {
 
     linked.actor.send(exit_from_peer("shutdown")).await.unwrap();
 
-    tokio::time::timeout(EVENT_TIMEOUT, linked.handle).await.unwrap().unwrap();
-    assert!(!linked.actor.mailbox().is_intake_closed(), "only a graceful stop drains and closes the mailbox");
-    assert_eq!(recorder.counter_sum("plexspaces_actor_drain_dropped_total", &[]), 0);
+    tokio::time::timeout(EVENT_TIMEOUT, linked.handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !linked.actor.mailbox().is_intake_closed(),
+        "only a graceful stop drains and closes the mailbox"
+    );
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_drain_dropped_total", &[]),
+        0
+    );
     assert_eq!(linked.actor.state().await, ActorState::ActorStateTerminated);
 }
 
@@ -152,13 +191,23 @@ async fn a_trapping_actor_that_handles_the_exit_keeps_running() {
     let mut linked = started_linked(true, Ok(ExitAction::ExitActionHandle), None).await;
 
     linked.actor.send(exit_from_peer("normal")).await.unwrap();
-    linked.actor.send(create_test_message(b"still-here".to_vec())).await.unwrap();
+    linked
+        .actor
+        .send(create_test_message(b"still-here".to_vec()))
+        .await
+        .unwrap();
 
     assert_eq!(next_event(&mut linked.handled).await.payload, b"still-here");
     assert_eq!(linked.terminate_calls.load(Ordering::SeqCst), 0);
     assert_eq!(*linked.actor.exit_reason().read().await, None);
     assert_running_with_durability(&linked.actor).await;
-    assert_eq!(recorder.counter_sum("plexspaces_actor_exit_handled_total", &[("action", "handle")]), 1);
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_exit_handled_total",
+            &[("action", "handle")]
+        ),
+        1
+    );
     linked.actor.stop().await.unwrap();
 }
 
@@ -170,10 +219,19 @@ async fn a_trapping_actor_that_propagates_is_torn_down_with_the_original_reason(
 
     linked.actor.send(exit_from_peer("killed")).await.unwrap();
 
-    tokio::time::timeout(EVENT_TIMEOUT, linked.handle).await.unwrap().unwrap();
+    tokio::time::timeout(EVENT_TIMEOUT, linked.handle)
+        .await
+        .unwrap()
+        .unwrap();
     assert_torn_down(&linked.actor, &recorder, "linked_exit").await;
-    assert_eq!(*linked.actor.exit_reason().read().await, Some(ExitReason::Killed));
-    assert_eq!(*linked.terminated_with.lock().unwrap(), Some(ExitReason::Killed));
+    assert_eq!(
+        *linked.actor.exit_reason().read().await,
+        Some(ExitReason::Killed)
+    );
+    assert_eq!(
+        *linked.terminated_with.lock().unwrap(),
+        Some(ExitReason::Killed)
+    );
 }
 
 #[tokio::test]
@@ -184,7 +242,10 @@ async fn a_failing_exit_handler_tears_the_actor_down_with_an_error_reason() {
 
     linked.actor.send(exit_from_peer("killed")).await.unwrap();
 
-    tokio::time::timeout(EVENT_TIMEOUT, linked.handle).await.unwrap().unwrap();
+    tokio::time::timeout(EVENT_TIMEOUT, linked.handle)
+        .await
+        .unwrap()
+        .unwrap();
     assert_torn_down(&linked.actor, &recorder, "exit_handler_failed").await;
     assert_eq!(linked.terminate_calls.load(Ordering::SeqCst), 1);
     let stored = linked.actor.exit_reason().read().await.clone();
@@ -192,16 +253,30 @@ async fn a_failing_exit_handler_tears_the_actor_down_with_an_error_reason() {
         matches!(&stored, Some(ExitReason::Error(text)) if text.contains("exit handler failed")),
         "links must learn the actor died of the handler failure, got {stored:?}"
     );
-    assert_eq!(recorder.counter_sum("plexspaces_actor_exit_handle_errors_total", &[("reason", "BehaviorError")]), 1);
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_exit_handle_errors_total",
+            &[("reason", "BehaviorError")]
+        ),
+        1
+    );
 }
 
 #[tokio::test]
 async fn an_exit_from_a_non_canonical_sender_reaches_the_handler_under_the_fallback_identity() {
     let mut linked = started_linked(true, Ok(ExitAction::ExitActionHandle), None).await;
 
-    linked.actor.send(create_exit_message("not-a-canonical-id".to_string(), "normal")).await.unwrap();
+    linked
+        .actor
+        .send(create_exit_message(
+            "not-a-canonical-id".to_string(),
+            "normal",
+        ))
+        .await
+        .unwrap();
 
-    let fallback = ActorId::new("unknown", "system", "default", "unknown").expect("the fallback identity is a valid id");
+    let fallback = ActorId::new("unknown", "system", "default", "unknown")
+        .expect("the fallback identity is a valid id");
     assert_eq!(next_event(&mut linked.exits).await, fallback);
     linked.actor.stop().await.unwrap();
 }
@@ -215,10 +290,17 @@ async fn a_failing_facet_exit_hook_is_counted_without_a_per_count_label() {
     let mut linked = started_linked(true, Ok(ExitAction::ExitActionHandle), Some(probe)).await;
 
     linked.actor.send(exit_from_peer("normal")).await.unwrap();
-    linked.actor.send(create_test_message(b"after".to_vec())).await.unwrap();
+    linked
+        .actor
+        .send(create_test_message(b"after".to_vec()))
+        .await
+        .unwrap();
 
     assert_eq!(next_event(&mut linked.handled).await.payload, b"after");
-    assert_eq!(recorder.counter_sum("plexspaces_actor_facet_exit_errors_total", &[]), 1);
+    assert_eq!(
+        recorder.counter_sum("plexspaces_actor_facet_exit_errors_total", &[]),
+        1
+    );
     let series: Vec<_> = recorder
         .counters()
         .into_iter()
@@ -231,9 +313,18 @@ async fn a_failing_facet_exit_hook_is_counted_without_a_per_count_label() {
 
 #[test]
 fn exit_actions_map_to_metric_labels_and_loop_control() {
-    assert_eq!(classify_exit_action(&Ok(ExitAction::ExitActionPropagate)), ("propagate", LoopControl::Exit));
-    assert_eq!(classify_exit_action(&Ok(ExitAction::ExitActionUnspecified)), ("propagate", LoopControl::Exit));
-    assert_eq!(classify_exit_action(&Ok(ExitAction::ExitActionHandle)), ("handle", LoopControl::Continue));
+    assert_eq!(
+        classify_exit_action(&Ok(ExitAction::ExitActionPropagate)),
+        ("propagate", LoopControl::Exit)
+    );
+    assert_eq!(
+        classify_exit_action(&Ok(ExitAction::ExitActionUnspecified)),
+        ("propagate", LoopControl::Exit)
+    );
+    assert_eq!(
+        classify_exit_action(&Ok(ExitAction::ExitActionHandle)),
+        ("handle", LoopControl::Continue)
+    );
     let failed = Err(ActorError::BehaviorError("boom".to_string()));
     assert_eq!(classify_exit_action(&failed), ("error", LoopControl::Exit));
 }

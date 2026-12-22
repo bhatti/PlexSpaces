@@ -60,8 +60,7 @@ use plexspaces_proto::node::v1::service_link_service_server::{
 };
 use plexspaces_proto::node::v1::{
     AddServiceLinkRequest, AddServiceLinkResponse, GetServiceLinkRequest, GetServiceLinkResponse,
-    ListServiceLinksRequest, ListServiceLinksResponse, RemoveServiceLinkRequest,
-    ServiceLinkConfig,
+    ListServiceLinksRequest, ListServiceLinksResponse, RemoveServiceLinkRequest, ServiceLinkConfig,
 };
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -111,19 +110,30 @@ impl StubPeer {
             .expect("the loopback interface must be able to bind a port");
         let address = format!(
             "http://{}",
-            listener.local_addr().expect("a bound listener has a local address")
+            listener
+                .local_addr()
+                .expect("a bound listener has a local address")
         );
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let state = Arc::new(PeerState { config, calls: Arc::clone(&calls) });
+        let state = Arc::new(PeerState {
+            config,
+            calls: Arc::clone(&calls),
+        });
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(ApplicationServiceServer::new(StubApplications(Arc::clone(&state))))
+                .add_service(ApplicationServiceServer::new(StubApplications(Arc::clone(
+                    &state,
+                ))))
                 .add_service(ServiceLinkServiceServer::new(StubServiceLinks(state)))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .expect("the stub peer serves until it is stopped");
         });
-        Self { address, calls, server: Some(server) }
+        Self {
+            address,
+            calls,
+            server: Some(server),
+        }
     }
 
     /// The address to register as the peer's node address (`http://127.0.0.1:<port>`).
@@ -133,7 +143,10 @@ impl StubPeer {
 
     /// Every call received so far, in arrival order.
     pub fn calls(&self) -> Vec<PeerCall> {
-        self.calls.lock().expect("the call log is never poisoned").clone()
+        self.calls
+            .lock()
+            .expect("the call log is never poisoned")
+            .clone()
     }
 
     /// The `subject` of every received call of `method`, in arrival order.
@@ -171,11 +184,14 @@ struct PeerState {
 
 impl PeerState {
     fn record<T>(&self, method: &'static str, subject: String, request: &Request<T>) {
-        self.calls.lock().expect("the call log is never poisoned").push(PeerCall {
-            method,
-            subject,
-            metadata: request.metadata().clone(),
-        });
+        self.calls
+            .lock()
+            .expect("the call log is never poisoned")
+            .push(PeerCall {
+                method,
+                subject,
+                metadata: request.metadata().clone(),
+            });
     }
 }
 
@@ -209,7 +225,8 @@ impl ApplicationService for StubApplications {
         request: Request<GetApplicationStatusRequest>,
     ) -> Result<Response<GetApplicationStatusResponse>, Status> {
         let application_id = request.get_ref().application_id.clone();
-        self.0.record("GetApplicationStatus", application_id.clone(), &request);
+        self.0
+            .record("GetApplicationStatus", application_id.clone(), &request);
         let info = self
             .0
             .config
@@ -232,14 +249,18 @@ impl ServiceLinkService for StubServiceLinks {
         &self,
         _: Request<AddServiceLinkRequest>,
     ) -> Result<Response<AddServiceLinkResponse>, Status> {
-        Err(Status::unimplemented("the stub peer keeps no writable links"))
+        Err(Status::unimplemented(
+            "the stub peer keeps no writable links",
+        ))
     }
 
     async fn remove_service_link(
         &self,
         _: Request<RemoveServiceLinkRequest>,
     ) -> Result<Response<()>, Status> {
-        Err(Status::unimplemented("the stub peer keeps no writable links"))
+        Err(Status::unimplemented(
+            "the stub peer keeps no writable links",
+        ))
     }
 
     async fn get_service_link(
@@ -268,8 +289,11 @@ impl ServiceLinkService for StubServiceLinks {
             None if index == 0 => Vec::new(),
             None => return Err(Status::invalid_argument("unknown page token")),
         };
-        let next_page_token =
-            if index + 1 < pages.len() { (index + 1).to_string() } else { String::new() };
+        let next_page_token = if index + 1 < pages.len() {
+            (index + 1).to_string()
+        } else {
+            String::new()
+        };
         Ok(Response::new(ListServiceLinksResponse {
             request_id: request.into_inner().request_id,
             links,
@@ -285,7 +309,10 @@ mod tests {
     use plexspaces_proto::node::v1::service_link_service_client::ServiceLinkServiceClient;
 
     fn link(name: &str) -> ServiceLinkConfig {
-        ServiceLinkConfig { name: name.to_string(), ..Default::default() }
+        ServiceLinkConfig {
+            name: name.to_string(),
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -293,7 +320,10 @@ mod tests {
         let config = StubPeerConfig {
             applications: HashMap::from([(
                 "billing".to_string(),
-                ApplicationInfo { version: "7".to_string(), ..Default::default() },
+                ApplicationInfo {
+                    version: "7".to_string(),
+                    ..Default::default()
+                },
             )]),
             ..Default::default()
         };
@@ -317,9 +347,15 @@ mod tests {
             .await
             .expect_err("an unknown application is not found");
 
-        assert_eq!(known.into_inner().application.expect("the row").version, "7");
+        assert_eq!(
+            known.into_inner().application.expect("the row").version,
+            "7"
+        );
         assert_eq!(unknown.code(), tonic::Code::NotFound);
-        assert_eq!(peer.subjects_of("GetApplicationStatus"), ["billing", "ledger"]);
+        assert_eq!(
+            peer.subjects_of("GetApplicationStatus"),
+            ["billing", "ledger"]
+        );
     }
 
     #[tokio::test]
@@ -333,7 +369,10 @@ mod tests {
             .await
             .expect("the peer accepts connections");
 
-        let first = client.list_service_links(ListServiceLinksRequest::default()).await.unwrap();
+        let first = client
+            .list_service_links(ListServiceLinksRequest::default())
+            .await
+            .unwrap();
         let first = first.into_inner();
         let second = client
             .list_service_links(ListServiceLinksRequest {
@@ -365,7 +404,10 @@ mod tests {
 
         peer.shutdown().await;
 
-        let refused = ApplicationServiceClient::connect(address).await.err().unwrap();
+        let refused = ApplicationServiceClient::connect(address)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(refused.to_string(), "transport error");
     }
 }

@@ -30,7 +30,7 @@ pub use deploy_routes::deploy_router;
 pub use node_routes::node_router;
 pub use ws_routes::{ws_router, WsRouteState};
 
-/// Shared registry mapping `{tenant_id}/{application_id}` (see [`static_mount_key`]) → static
+/// Shared registry mapping `{tenant_id}/{application_id}` (see `static_mount_key`) → static
 /// directory on disk.
 ///
 /// Filled when a deploy's staged files are published and cleared at undeploy; the
@@ -58,7 +58,9 @@ pub fn all_http_routes(
     auth_state: Option<AuthRouteState>,
     ws_state: WsRouteState,
     static_registry: StaticRegistry,
-    tracing_service: Option<Arc<plexspaces_services::tracing_control_service::TracingControlServiceImpl>>,
+    tracing_service: Option<
+        Arc<plexspaces_services::tracing_control_service::TracingControlServiceImpl>,
+    >,
 ) -> Router {
     let tenant_repo = auth_state.as_ref().map(|s| s.tenant_repo.clone());
     let key_configured = jwt_key_pair.is_some();
@@ -124,7 +126,11 @@ async fn lookup_app_dir(
     tenant_id: &str,
     app_id: &str,
 ) -> Option<PathBuf> {
-    registry.read().await.get(&static_mount_key(tenant_id, app_id)).cloned()
+    registry
+        .read()
+        .await
+        .get(&static_mount_key(tenant_id, app_id))
+        .cloned()
 }
 
 /// Serves `relative` from the static directory `dir` of an app. The one file-serving path of
@@ -213,9 +219,18 @@ async fn redirect_to_slash(
 /// read per request, so an add or removal takes effect at once.
 fn static_apps_router(registry: StaticRegistry) -> Router {
     Router::new()
-        .route(policy_gate::APPS_REDIRECT.path, axum::routing::get(redirect_to_slash))
-        .route(policy_gate::APPS_INDEX.path, axum::routing::get(serve_index))
-        .route(policy_gate::APPS_FILE.path, axum::routing::get(serve_static))
+        .route(
+            policy_gate::APPS_REDIRECT.path,
+            axum::routing::get(redirect_to_slash),
+        )
+        .route(
+            policy_gate::APPS_INDEX.path,
+            axum::routing::get(serve_index),
+        )
+        .route(
+            policy_gate::APPS_FILE.path,
+            axum::routing::get(serve_static),
+        )
         .with_state(registry)
         .layer(axum::middleware::map_response(sandbox_headers))
 }
@@ -318,15 +333,26 @@ mod static_serve_unit_tests {
                 .uri(path)
                 .body(axum::body::Body::empty())
                 .unwrap();
-            let resp = static_apps_router(registry.clone()).oneshot(request).await.unwrap();
+            let resp = static_apps_router(registry.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
             let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
             assert_eq!(
                 header("content-security-policy"),
                 Some("sandbox allow-scripts; frame-ancestors 'none'"),
                 "{method} {path}"
             );
-            assert_eq!(header("x-content-type-options"), Some("nosniff"), "{method} {path}");
-            assert_eq!(header("referrer-policy"), Some("no-referrer"), "{method} {path}");
+            assert_eq!(
+                header("x-content-type-options"),
+                Some("nosniff"),
+                "{method} {path}"
+            );
+            assert_eq!(
+                header("referrer-policy"),
+                Some("no-referrer"),
+                "{method} {path}"
+            );
         }
     }
 
@@ -407,18 +433,27 @@ mod static_serve_unit_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let app_dir = tmp.path().join("app");
         tokio::fs::create_dir(&app_dir).await.unwrap();
-        tokio::fs::write(app_dir.join("inside.txt"), b"in").await.unwrap();
-        tokio::fs::write(tmp.path().join("secret.txt"), b"secret").await.unwrap();
+        tokio::fs::write(app_dir.join("inside.txt"), b"in")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("secret.txt"), b"secret")
+            .await
+            .unwrap();
         std::os::unix::fs::symlink(tmp.path().join("secret.txt"), app_dir.join("escape.txt"))
             .unwrap();
         let registry: StaticRegistry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-        registry.write().await.insert("t/my-app".to_string(), app_dir);
+        registry
+            .write()
+            .await
+            .insert("t/my-app".to_string(), app_dir);
         let resp = static_apps_router(registry)
             .oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
         let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, body.to_vec())
     }
 
@@ -429,7 +464,10 @@ mod static_serve_unit_tests {
     #[tokio::test]
     async fn test_static_path_checks() {
         let (status, body) = response_of("/apps/t/my-app/inside.txt").await;
-        assert_eq!((status, body.as_slice()), (StatusCode::OK, b"in".as_slice()));
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"in".as_slice())
+        );
 
         let missing = response_of("/apps/t/my-app/missing.txt").await;
         assert_eq!(missing, (StatusCode::NOT_FOUND, b"Not Found".to_vec()));
@@ -451,19 +489,30 @@ mod static_serve_unit_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let app_dir = tmp.path().join("app");
         tokio::fs::create_dir(&app_dir).await.unwrap();
-        tokio::fs::write(tmp.path().join("secret.txt"), b"secret").await.unwrap();
+        tokio::fs::write(tmp.path().join("secret.txt"), b"secret")
+            .await
+            .unwrap();
         std::os::unix::fs::symlink(tmp.path().join("secret.txt"), app_dir.join("index.html"))
             .unwrap();
         let registry: StaticRegistry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-        registry.write().await.insert("t/my-app".to_string(), app_dir);
+        registry
+            .write()
+            .await
+            .insert("t/my-app".to_string(), app_dir);
 
         let resp = static_apps_router(registry)
-            .oneshot(Request::get("/apps/t/my-app/").body(axum::body::Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/apps/t/my-app/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(body.as_ref(), b"Not Found");
     }
 }

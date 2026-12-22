@@ -21,8 +21,8 @@
 use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
 use plexspaces_common::{RequestContext, MAX_PAGE_SIZE};
 use plexspaces_workflow::storage::{CursorPageRequest, WorkflowStorage};
-use plexspaces_workflow::{RunnerError, WorkflowRunner};
 use plexspaces_workflow::types::*;
+use plexspaces_workflow::{RunnerError, WorkflowRunner};
 use std::sync::Arc;
 use tonic::{Request, Status};
 
@@ -154,7 +154,10 @@ impl WorkflowServiceImpl {
                 .await
                 .map_err(Self::workflow_error_to_status)?;
             for version in page.items {
-                if latest.as_ref().map_or(true, |best| version_order(&version, best).is_ge()) {
+                if latest
+                    .as_ref()
+                    .map_or(true, |best| version_order(&version, best).is_ge())
+                {
                     latest = Some(version);
                 }
             }
@@ -169,7 +172,10 @@ impl WorkflowServiceImpl {
     /// The storage page request for a client's `page_size` and `page_token`: the size is
     /// clamped (0 is the default, above the maximum is the maximum) and a negative size is
     /// `INVALID_ARGUMENT`. A bad token is reported by the storage call as `INVALID_ARGUMENT` too.
-    pub(super) fn page_request(page_size: i32, page_token: &str) -> Result<CursorPageRequest, Status> {
+    pub(super) fn page_request(
+        page_size: i32,
+        page_token: &str,
+    ) -> Result<CursorPageRequest, Status> {
         CursorPageRequest::from_client(page_size, page_token)
             .map_err(|error| Status::invalid_argument(error.to_string()))
     }
@@ -177,7 +183,9 @@ impl WorkflowServiceImpl {
     /// Convert WorkflowError to gRPC Status
     pub(super) fn workflow_error_to_status(error: WorkflowError) -> Status {
         match error {
-            WorkflowError::Storage(msg) => crate::internal_failure::internal_failure("workflow storage", &msg),
+            WorkflowError::Storage(msg) => {
+                crate::internal_failure::internal_failure("workflow storage", &msg)
+            }
             // Transient backend condition: clients retry UNAVAILABLE with backoff.
             error @ WorkflowError::StorageUnavailable(_) => Status::unavailable(error.to_string()),
             WorkflowError::Serialization(msg) => {
@@ -187,7 +195,9 @@ impl WorkflowServiceImpl {
             WorkflowError::InvalidDefinition(msg) => {
                 Status::invalid_argument(format!("Invalid definition: {}", msg))
             }
-            WorkflowError::Execution(msg) => crate::internal_failure::internal_failure("workflow execution", &msg),
+            WorkflowError::Execution(msg) => {
+                crate::internal_failure::internal_failure("workflow execution", &msg)
+            }
             WorkflowError::ConcurrentUpdate(msg) => {
                 Status::failed_precondition(format!("Concurrent update: {}", msg))
             }

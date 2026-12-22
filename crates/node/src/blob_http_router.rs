@@ -18,7 +18,6 @@
 
 //! Authenticated HTTP server for the blob REST endpoints
 //!
-//! ## Purpose
 //! Serves `plexspaces_blob`'s upload/download router on the node's blob HTTP port, behind the
 //! same authentication as the node's other HTTP routes.
 //!
@@ -27,9 +26,9 @@
 //! headers and the `AuthLayerApplied` marker (see `plexspaces_blob::server::context`, which
 //! authorizes the request's namespace against the grant and refuses a request without the
 //! marker), so it is only ever served through [`blob_router`], which wraps it in
-//! [`authenticate`]; the layer marks every request it processes:
+//! `authenticate`; the layer marks every request it processes:
 //! - auth enabled: the JWT (bearer header or session cookie) is verified with
-//!   [`verify_request_claims`], the same check as the node's HTTP auth middleware including API
+//!   `verify_request_claims`, the same check as the node's HTTP auth middleware including API
 //!   token revocation, and the tenant and user headers are **replaced** with the verified claims,
 //!   discarding whatever the client sent. A missing, invalid, expired or revoked credential is
 //!   rejected with 401 (503 when no JWT key is configured) before the blob handlers run.
@@ -43,8 +42,8 @@
 //! The blob REST server is started only for the `s3`, `gcp`, `azure` and `local` backends. With
 //! the default `embedded` backend the embedded object store itself owns the blob HTTP port.
 
-use std::sync::Arc;
 use plexspaces_grpc_middleware::JwtClaimsExt as _;
+use std::sync::Arc;
 
 use axum::{
     extract::{Request, State},
@@ -90,7 +89,8 @@ async fn authenticate(State(auth): State<BlobHttpAuth>, mut req: Request, next: 
     // the wire, but a layer placed above this one could have planted one: it is replaced, on the
     // authentication-off path and on the authenticated path alike.
     req.extensions_mut().remove::<AuthLayerApplied>();
-    req.extensions_mut().insert(AuthLayerApplied::new(!auth.auth_disabled));
+    req.extensions_mut()
+        .insert(AuthLayerApplied::new(!auth.auth_disabled));
     if auth.auth_disabled {
         AuthDecision::report(req.extensions(), false);
         crate::grpc_auth::strip_privileged_headers(req.headers_mut());
@@ -311,8 +311,13 @@ mod tests {
         let outside = [auth.clone(), ("x-namespace", "zzz".to_string())];
         let response = router.clone().oneshot(upload(&outside)).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert!(!String::from_utf8_lossy(&body).contains("\"a\""), "the grant is not listed");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&body).contains("\"a\""),
+            "the grant is not listed"
+        );
 
         let inside = [auth, ("x-namespace", "a".to_string())];
         let response = router.oneshot(upload(&inside)).await.unwrap();
@@ -383,7 +388,10 @@ mod tests {
         let response = blob.oneshot(valid).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         let ok = from_peer(HttpRequest::get("/ok").body(Body::empty()).unwrap());
-        assert_eq!(main.oneshot(ok).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            main.oneshot(ok).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -453,13 +461,24 @@ mod tests {
         let kp = Arc::new(JwtKeyPair::generate_es256().unwrap());
         let (service, _dir) = service().await;
         let router = blob_router(service, enabled(&kp));
-        let cookie = ("cookie", format!("plexspaces_token={}", token(&kp, "alice")));
+        let cookie = (
+            "cookie",
+            format!("plexspaces_token={}", token(&kp, "alice")),
+        );
 
         // A cross-site form post carries the cookie automatically but never the bearer header.
-        let response = router.clone().oneshot(upload(&[cookie.clone()])).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(upload(&[cookie.clone()]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        let response = router.clone().oneshot(upload(&[bearer(&kp, "alice")])).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(upload(&[bearer(&kp, "alice")]))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let blob_id = blob_id_of(response).await;
 
@@ -542,17 +561,28 @@ mod tests {
             seen.sort_unstable();
             seen.join(",")
         }
-        let auth = BlobHttpAuth { auth_disabled: true, jwt_key_pair: None, token_repo: None };
+        let auth = BlobHttpAuth {
+            auth_disabled: true,
+            jwt_key_pair: None,
+            token_repo: None,
+        };
         let router = Router::new()
             .route("/probe", axum::routing::get(echo))
             .layer(from_fn_with_state(auth, authenticate));
         let mut forged = HttpRequest::get("/probe").body(Body::empty()).unwrap();
-        for name in IDENTITY_HEADERS.iter().chain([&plexspaces_actor::NODE_CALL_KIND_HEADER]) {
-            forged.headers_mut().insert(*name, "forged".parse().unwrap());
+        for name in IDENTITY_HEADERS
+            .iter()
+            .chain([&plexspaces_actor::NODE_CALL_KIND_HEADER])
+        {
+            forged
+                .headers_mut()
+                .insert(*name, "forged".parse().unwrap());
         }
 
         let response = router.oneshot(forged).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
 
         assert_eq!(body.as_ref(), b"x-tenant-id,x-user-id");
     }
@@ -568,14 +598,20 @@ mod tests {
         let auth = [bearer(&kp, "alice")];
 
         // The uploads run first: a download needs the id of the blob the last upload stored.
-        let uploads = BLOB_HTTP_ROUTES.iter().filter(|r| r.method == axum::http::Method::POST);
-        let downloads = BLOB_HTTP_ROUTES.iter().filter(|r| r.method != axum::http::Method::POST);
+        let uploads = BLOB_HTTP_ROUTES
+            .iter()
+            .filter(|r| r.method == axum::http::Method::POST);
+        let downloads = BLOB_HTTP_ROUTES
+            .iter()
+            .filter(|r| r.method != axum::http::Method::POST);
         let mut blob_id = String::new();
         for route in uploads.chain(downloads) {
             assert!(route.requires_token(), "{} {}", route.method, route.path);
             let uri = route.path.replace("{blob_id}", &blob_id);
             let request = |headers: &[(&str, String)]| {
-                let mut builder = HttpRequest::builder().method(route.method.clone()).uri(&uri);
+                let mut builder = HttpRequest::builder()
+                    .method(route.method.clone())
+                    .uri(&uri);
                 let mut body = String::new();
                 if route.method == axum::http::Method::POST {
                     builder = builder.header(

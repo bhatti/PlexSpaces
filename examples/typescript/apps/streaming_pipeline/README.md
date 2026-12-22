@@ -68,3 +68,7 @@ cd examples/typescript/apps/streaming_pipeline
 - This is a synthetic benchmark, not a real log or telemetry integration.
 - Workers simulate filter, enrich, and transform stages and write tuple-space batch summaries.
 - The leader combines application-status deltas and tuple-space artifacts into the final report.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

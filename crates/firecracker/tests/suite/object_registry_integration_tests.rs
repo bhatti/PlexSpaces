@@ -3,9 +3,9 @@
 //
 // Tests for VM Object Registry Integration
 
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_firecracker::{VmRegistry, VmRegistryEntry, VmState};
-use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::object_registry::v1::ObjectType;
 use std::sync::Arc;
 

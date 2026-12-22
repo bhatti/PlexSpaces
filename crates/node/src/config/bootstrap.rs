@@ -16,21 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Configuration Bootstrap (Erlang/OTP-inspired)
-//!
-//! ## Purpose
-//! Provides Erlang/OTP-style configuration loading with environment variable overrides.
-//! Reduces boilerplate in examples and applications.
-//!
-//! ## Design
-//! - Load from release.toml (application config)
-//! - Override with environment variables (12-factor app)
-//! - Fallback to Default trait
-//!
-//! ## Precedence (Highest to Lowest)
-//! 1. Environment variables
-//! 2. release.toml (if exists)
-//! 3. Default::default()
+//! Loads an application config type from env vars, `release.toml`, or `Default`, in that order.
+//! The first source that deserializes wins as a whole; sources are not merged field by field.
 
 use serde::de::DeserializeOwned;
 use std::env;
@@ -53,16 +40,7 @@ pub enum ConfigError {
     #[error("Environment variable error: {0}")]
     Env(String),
 
-    /// Configuration not found
-    ///
-    /// ## Context
-    /// The requested configuration file or key was not found.
-    /// Check that the file exists and the path is correct.
-    ///
-    /// ## Suggestions
-    /// - Verify the configuration file path
-    /// - Check that environment variables are set correctly
-    /// - Ensure the configuration key exists in the file
+    /// No config file was found at any searched location.
     #[error("Config not found: {0}. Hint: Check that the file exists and the path is correct.")]
     NotFound(String),
 }
@@ -98,18 +76,7 @@ impl ConfigError {
 pub struct ConfigBootstrap;
 
 impl ConfigBootstrap {
-    /// Load configuration with precedence: env > release.toml > defaults
-    ///
-    /// ## Precedence
-    /// 1. Environment variables (highest priority)
-    /// 2. release.toml (if exists in current directory or APP_CONFIG_PATH)
-    /// 3. Default::default() (lowest priority)
-    ///
-    /// ## Arguments
-    /// * `T` - Type that implements DeserializeOwned and Default
-    ///
-    /// ## Returns
-    /// Loaded config or error
+    /// Loads with precedence env, then `release.toml` (cwd or `APP_CONFIG_PATH`), then `Default`.
     pub fn load<T: DeserializeOwned + Default>() -> Result<T, ConfigError> {
         // Try environment variables first (12-factor app)
         if let Ok(config) = Self::load_from_env::<T>() {
@@ -125,15 +92,8 @@ impl ConfigBootstrap {
         Ok(T::default())
     }
 
-    /// Load configuration from release.toml
-    ///
-    /// ## File Locations (checked in order)
-    /// 1. Path from APP_CONFIG_PATH environment variable
-    /// 2. ./release.toml (current directory)
-    /// 3. ../release.toml (parent directory)
-    ///
-    /// ## Returns
-    /// Config or error if file not found or invalid
+    /// Loads `release.toml`, looked up via `APP_CONFIG_PATH`, then `./release.toml`, then
+    /// `../release.toml`. `NotFound` if none exists.
     pub fn load_from_release_toml<T: DeserializeOwned>() -> Result<T, ConfigError> {
         // Check APP_CONFIG_PATH first
         let config_path = env::var("APP_CONFIG_PATH").ok().or_else(|| {
@@ -154,36 +114,16 @@ impl ConfigBootstrap {
         }
     }
 
-    /// Load configuration from specific file
-    ///
-    /// ## Arguments
-    /// * `path` - Path to TOML config file
-    ///
-    /// ## Returns
-    /// Parsed config or error
+    /// Parses the TOML file at `path`.
     pub fn load_from_file<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
         let content = fs::read_to_string(path)?;
         let config: T = toml::from_str(&content)?;
         Ok(config)
     }
 
-    /// Load configuration from environment variables
-    ///
-    /// ## How It Works
-    /// Uses `config` crate to load from environment variables with automatic type conversion.
-    /// Environment variables are converted to config keys by:
-    /// - Converting to lowercase
-    /// - Replacing `_` with `.` (nested keys)
-    /// - Using `__` for literal underscores
-    ///
-    /// ## Examples
-    /// - `HTTP_PORT=8080` → `http.port = 8080`
-    /// - `DB_HOST=localhost` → `db.host = "localhost"`
-    /// - `DB_POOL_SIZE=20` → `db.pool_size = 20`
-    /// - `ENABLE_METRICS=true` → `enable_metrics = true`
-    ///
-    /// ## Returns
-    /// Config or error if required env vars missing
+    /// Deserializes the whole process environment (no prefix) via the `config` crate.
+    /// Names are lowercased and `__` separates nested keys (`DB__HOST` becomes `db.host`);
+    /// values are parsed into numbers/bools and `,` splits lists.
     pub fn load_from_env<T: DeserializeOwned>() -> Result<T, ConfigError> {
         use config::{Config, Environment};
 
@@ -204,12 +144,10 @@ impl ConfigBootstrap {
             .map_err(|e| ConfigError::Env(format!("Failed to deserialize config: {}", e)))
     }
 
-    /// Load configuration with environment variable prefix
+    /// Like [`Self::load_from_env`] but only reads variables starting with `prefix` + `_`
+    /// (`MY_APP` reads `MY_APP_PORT`).
     ///
-    /// ## Arguments
-    /// * `prefix` - Prefix for environment variables (e.g., "MY_APP" for `MY_APP_PORT`)
-    ///
-    /// ## Examples
+    /// # Examples
     /// ```rust
     /// use plexspaces_node::config::{ConfigBootstrap, ConfigError};
     /// use serde::Deserialize;
@@ -247,15 +185,7 @@ impl ConfigBootstrap {
             .map_err(|e| ConfigError::Env(format!("Failed to deserialize config: {}", e)))
     }
 
-    /// Load configuration with explicit precedence
-    ///
-    /// ## Arguments
-    /// * `file_path` - Optional path to config file
-    /// * `use_env` - Whether to check environment variables
-    /// * `use_defaults` - Whether to fallback to Default
-    ///
-    /// ## Returns
-    /// Config loaded according to specified precedence
+    /// Loads from `file_path`, then env if `use_env`, then `Default` if `use_defaults`.
     pub fn load_with_options<T: DeserializeOwned + Default>(
         file_path: Option<&str>,
         use_env: bool,

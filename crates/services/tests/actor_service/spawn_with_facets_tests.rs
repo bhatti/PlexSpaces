@@ -21,13 +21,13 @@ use tonic::Request;
 /// Helper to create a test service locator with required services
 async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_actor::{
         ActorRegistry, FacetManager, FacetManagerServiceWrapper, FacetRegistryServiceWrapper,
         VirtualActorManager,
     };
     use plexspaces_facet::FacetRegistry;
     use plexspaces_node::create_default_service_locator;
-    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 
     // Create object registry adapter (using SQLite :memory:)
     let object_repo = Arc::new(
@@ -37,7 +37,11 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
     );
     let _object_registry_impl = Arc::new(ObjectRegistryImpl::new(object_repo));
 
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
@@ -45,7 +49,10 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
         .await;
 
     // Register VirtualActorManager
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+        actor_registry.clone(),
+        Arc::new(plexspaces_common::ManualClock::new()),
+    ));
     service_locator
         .register_virtual_actor_manager(virtual_actor_manager)
         .await;
@@ -73,9 +80,9 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
                 .and_then(|v| v.as_i64())
                 .map(|p| p as i32)
                 .unwrap_or(100);
-            Ok(Box::new(plexspaces_journaling::VirtualActorFacet::new(
-                config, priority,
-            ).unwrap()))
+            Ok(Box::new(
+                plexspaces_journaling::VirtualActorFacet::new(config, priority).unwrap(),
+            ))
         }
 
         fn metadata(&self) -> plexspaces_facet::FacetMetadata {
@@ -100,7 +107,9 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
 
     // Register ActorFactory
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        None,
+    )
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -167,7 +176,9 @@ async fn test_spawn_actor_with_virtual_actor_facet() {
     grpc_request
         .metadata_mut()
         .insert("x-allowed-namespaces", "*".parse().unwrap());
-    grpc_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    grpc_request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
 
     // Spawn actor via gRPC handler
     use plexspaces_proto::v1::actor::actor_service_server::ActorService as ActorServiceTrait;
@@ -273,7 +284,9 @@ async fn test_spawn_actor_with_multiple_facets() {
     grpc_request
         .metadata_mut()
         .insert("x-allowed-namespaces", "*".parse().unwrap());
-    grpc_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    grpc_request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
 
     use plexspaces_proto::v1::actor::actor_service_server::ActorService as ActorServiceTrait;
     let wrapper = ActorServiceWrapper::new(Arc::new(actor_service));
@@ -341,7 +354,9 @@ async fn test_spawn_actor_without_facets() {
     grpc_request
         .metadata_mut()
         .insert("x-allowed-namespaces", "*".parse().unwrap());
-    grpc_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    grpc_request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
 
     use plexspaces_proto::v1::actor::actor_service_server::ActorService as ActorServiceTrait;
     let wrapper = ActorServiceWrapper::new(Arc::new(actor_service));

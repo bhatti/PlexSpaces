@@ -219,7 +219,10 @@ pub async fn test_multi_tenancy_isolation(service: Arc<BlobService>, _temp_dir: 
     );
 }
 
-pub async fn test_same_name_upload_replaces_the_previous_blob(service: Arc<BlobService>, _temp_dir: &Path) {
+pub async fn test_same_name_upload_replaces_the_previous_blob(
+    service: Arc<BlobService>,
+    _temp_dir: &Path,
+) {
     let ctx = create_test_context("tenant-1", "ns-1");
 
     let old = upload(&service, &ctx, "report.txt", b"v1").await.unwrap();
@@ -233,10 +236,7 @@ pub async fn test_same_name_upload_replaces_the_previous_blob(service: Arc<BlobS
             .unwrap(),
         b"v2"
     );
-    assert_blob_not_found(
-        service.get_metadata(&ctx, &old.blob_id).await,
-        &old.blob_id,
-    );
+    assert_blob_not_found(service.get_metadata(&ctx, &old.blob_id).await, &old.blob_id);
     let (_, total) = service
         .list_blobs(&ctx, &ListFilters::default(), 10, 0)
         .await

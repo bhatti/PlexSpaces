@@ -163,7 +163,8 @@ async fn the_guest_journals_charges_reads_them_back_and_compacts_through_the_hos
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap())
@@ -176,23 +177,36 @@ async fn the_guest_journals_charges_reads_them_back_and_compacts_through_the_hos
     deploy(&service, build_wasm()).await;
 
     for (i, order) in ["order-1", "order-2"].into_iter().enumerate() {
-        let charged =
-            ask(&actor_service, serde_json::json!({"op": "charge", "order_id": order, "cents": 500}))
-                .await;
+        let charged = ask(
+            &actor_service,
+            serde_json::json!({"op": "charge", "order_id": order, "cents": 500}),
+        )
+        .await;
         assert_eq!(charged["ok"], true, "{charged}");
         assert_eq!(charged["sequence"], i as u64 + 1, "{charged}");
-        assert_eq!(charged["receipt"]["charge_id"], format!("ch-{order}"), "{charged}");
+        assert_eq!(
+            charged["receipt"]["charge_id"],
+            format!("ch-{order}"),
+            "{charged}"
+        );
     }
 
     // The side effect reached the facet's journal (the recorder is the durable one), and the
     // guest's own events did not: the facet journal holds only its own entries.
-    let storage = node.service_locator().get_journal_storage().await.expect("journal storage");
+    let storage = node
+        .service_locator()
+        .get_journal_storage()
+        .await
+        .expect("journal storage");
     let scope = plexspaces_common::RequestContext::new_without_auth(
         "default".to_string(),
         APP_ID.to_string(),
     );
     let actor_id = format!("ledger//durable_journal_wasm::{APP_ID}@test-node");
-    let entries = storage.replay_from(&scope, &actor_id, 0).await.expect("replay");
+    let entries = storage
+        .replay_from(&scope, &actor_id, 0)
+        .await
+        .expect("replay");
     let effects: Vec<&str> = entries
         .iter()
         .filter_map(|e| match &e.entry {
@@ -204,23 +218,60 @@ async fn the_guest_journals_charges_reads_them_back_and_compacts_through_the_hos
         .collect();
     assert_eq!(effects, ["gateway-charge", "gateway-charge"], "{entries:?}");
 
-    let history = ask(&actor_service, serde_json::json!({"op": "history", "from": 0})).await;
+    let history = ask(
+        &actor_service,
+        serde_json::json!({"op": "history", "from": 0}),
+    )
+    .await;
     let events = history["events"].as_array().expect("events");
     let kinds: Vec<(&str, u64)> = events
         .iter()
-        .map(|e| (e["event_type"].as_str().unwrap(), e["sequence"].as_u64().unwrap()))
+        .map(|e| {
+            (
+                e["event_type"].as_str().unwrap(),
+                e["sequence"].as_u64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(kinds, [("charged", 1), ("charged", 2)], "{history}");
-    assert!(events[1]["data"].as_str().unwrap().contains("ch-order-2"), "{history}");
+    assert!(
+        events[1]["data"].as_str().unwrap().contains("ch-order-2"),
+        "{history}"
+    );
     assert_eq!(history["next_sequence"], 0, "{history}");
 
     let status = ask(&actor_service, serde_json::json!({"op": "status"})).await;
-    assert_eq!((status["last_sequence"].clone(), status["is_replaying"].clone()), (2.into(), false.into()), "{status}");
+    assert_eq!(
+        (
+            status["last_sequence"].clone(),
+            status["is_replaying"].clone()
+        ),
+        (2.into(), false.into()),
+        "{status}"
+    );
 
-    let compacted = ask(&actor_service, serde_json::json!({"op": "compact", "through": 1})).await;
+    let compacted = ask(
+        &actor_service,
+        serde_json::json!({"op": "compact", "through": 1}),
+    )
+    .await;
     assert_eq!(compacted["deleted"], 1, "{compacted}");
-    let refused = ask(&actor_service, serde_json::json!({"op": "compact", "through": 2})).await;
-    assert!(refused["error"].as_str().unwrap().starts_with("invalid-argument"), "{refused}");
-    let rest = ask(&actor_service, serde_json::json!({"op": "history", "from": 0})).await;
+    let refused = ask(
+        &actor_service,
+        serde_json::json!({"op": "compact", "through": 2}),
+    )
+    .await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid-argument"),
+        "{refused}"
+    );
+    let rest = ask(
+        &actor_service,
+        serde_json::json!({"op": "history", "from": 0}),
+    )
+    .await;
     assert_eq!(rest["events"].as_array().unwrap().len(), 1, "{rest}");
 }

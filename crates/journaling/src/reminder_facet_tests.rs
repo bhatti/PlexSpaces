@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Unit tests for `ReminderFacet` and `ReminderFacetFactory`.
 //!
 //! The facet only validates and persists; delivery is covered by `reminder_service_tests`.
@@ -97,12 +96,24 @@ async fn registered_reminder_carries_the_facet_scope_and_owner() {
 
     facet.register_reminder(input).await.unwrap();
 
-    let stored = facet.storage.load_reminders(&ctx(), &actor_id()).await.unwrap();
+    let stored = facet
+        .storage
+        .load_reminders(&ctx(), &actor_id())
+        .await
+        .unwrap();
     let stored = stored[0].registration.as_ref().unwrap();
     assert_eq!(stored.actor_id, actor_id());
-    assert_eq!((stored.tenant_id.as_str(), stored.namespace.as_str()), ("tenant-a", "ns-a"));
+    assert_eq!(
+        (stored.tenant_id.as_str(), stored.namespace.as_str()),
+        ("tenant-a", "ns-a")
+    );
     let other = RequestContext::new_without_auth("tenant-b".to_string(), "ns-a".to_string());
-    assert!(facet.storage.load_reminders(&other, &actor_id()).await.unwrap().is_empty());
+    assert!(facet
+        .storage
+        .load_reminders(&other, &actor_id())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -120,7 +131,10 @@ async fn registering_for_another_owner_is_rejected() {
 
     for foreign in [other_actor, other_tenant, other_namespace] {
         let result = facet.register_reminder(foreign).await;
-        assert!(matches!(result, Err(ReminderError::InvalidRegistration(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(ReminderError::InvalidRegistration(_))),
+            "{result:?}"
+        );
     }
     assert!(facet.list_reminders().await.unwrap().is_empty());
 
@@ -137,27 +151,50 @@ async fn operations_before_attach_fail() {
         facet.register_reminder(registration("r", 1, 0)).await,
         Err(ReminderError::NotAttached)
     ));
-    assert!(matches!(facet.unregister_reminder("r").await, Err(ReminderError::NotAttached)));
-    assert!(matches!(facet.list_reminders().await, Err(ReminderError::NotAttached)));
+    assert!(matches!(
+        facet.unregister_reminder("r").await,
+        Err(ReminderError::NotAttached)
+    ));
+    assert!(matches!(
+        facet.list_reminders().await,
+        Err(ReminderError::NotAttached)
+    ));
 }
 
 #[tokio::test]
 async fn register_lists_and_unregisters() {
     let facet = attached_facet().await;
-    assert_eq!(facet.register_reminder(registration("r1", 1, 0)).await.unwrap(), "r1");
+    assert_eq!(
+        facet
+            .register_reminder(registration("r1", 1, 0))
+            .await
+            .unwrap(),
+        "r1"
+    );
     let reminders = facet.list_reminders().await.unwrap();
     assert_eq!(reminders.len(), 1);
-    assert_eq!(reminders[0].registration.as_ref().unwrap().reminder_name, "r1");
+    assert_eq!(
+        reminders[0].registration.as_ref().unwrap().reminder_name,
+        "r1"
+    );
 
     facet.unregister_reminder("r1").await.unwrap();
     assert!(facet.list_reminders().await.unwrap().is_empty());
-    assert!(facet.storage.load_reminders(&ctx(), &actor_id()).await.unwrap().is_empty());
+    assert!(facet
+        .storage
+        .load_reminders(&ctx(), &actor_id())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn duplicate_and_unknown_names_are_rejected() {
     let facet = attached_facet().await;
-    facet.register_reminder(registration("r", 1, 0)).await.unwrap();
+    facet
+        .register_reminder(registration("r", 1, 0))
+        .await
+        .unwrap();
 
     let duplicate = facet.register_reminder(registration("r", 2, 0)).await;
     assert!(matches!(duplicate, Err(ReminderError::ReminderExists(name)) if name == "r"));
@@ -171,7 +208,10 @@ async fn duplicate_and_unknown_names_are_rejected() {
 async fn invalid_registrations_are_rejected() {
     let facet = attached_facet().await;
     let rejected = |result: Result<String, ReminderError>| {
-        assert!(matches!(result, Err(ReminderError::InvalidRegistration(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(ReminderError::InvalidRegistration(_))),
+            "{result:?}"
+        );
     };
 
     rejected(facet.register_reminder(registration("r", 0, 0)).await);
@@ -179,18 +219,32 @@ async fn invalid_registrations_are_rejected() {
     rejected(facet.register_reminder(registration("", 1, 0)).await);
     rejected(facet.register_reminder(registration("r", 1, -1)).await);
     // Above the proto Duration maximum a later `now + interval` could overflow the clock.
-    rejected(facet.register_reminder(registration("r", 315_576_000_001, 0)).await);
-    rejected(facet.register_reminder(registration("r", i64::MAX, 0)).await);
+    rejected(
+        facet
+            .register_reminder(registration("r", 315_576_000_001, 0))
+            .await,
+    );
+    rejected(
+        facet
+            .register_reminder(registration("r", i64::MAX, 0))
+            .await,
+    );
     let mut missing_interval = registration("r", 1, 0);
     missing_interval.interval = None;
     rejected(facet.register_reminder(missing_interval).await);
     let mut far_future = registration("r", 1, 0);
-    far_future.first_fire_time = Some(prost_types::Timestamp { seconds: i64::MAX, nanos: 0 });
+    far_future.first_fire_time = Some(prost_types::Timestamp {
+        seconds: i64::MAX,
+        nanos: 0,
+    });
     rejected(facet.register_reminder(far_future).await);
 
     assert!(facet.list_reminders().await.unwrap().is_empty());
     // The largest legal interval is accepted.
-    facet.register_reminder(registration("max", 315_576_000_000, 0)).await.unwrap();
+    facet
+        .register_reminder(registration("max", 315_576_000_000, 0))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -199,7 +253,10 @@ async fn registration_wakes_the_dispatcher() {
     let mut facet = facet_with(storage().await, wake.clone());
     facet.on_attach(&actor_id(), scope_config()).await.unwrap();
 
-    facet.register_reminder(registration("r", 1, 0)).await.unwrap();
+    facet
+        .register_reminder(registration("r", 1, 0))
+        .await
+        .unwrap();
 
     // The wake-up is stored as a permit, so waiting for it completes without any delay.
     tokio::time::timeout(Duration::ZERO, wake.notified())
@@ -245,12 +302,23 @@ async fn multiple_reminders_are_independent() {
 #[tokio::test]
 async fn detach_keeps_reminders_stored() {
     let mut facet = attached_facet().await;
-    facet.register_reminder(registration("r", 1, 0)).await.unwrap();
+    facet
+        .register_reminder(registration("r", 1, 0))
+        .await
+        .unwrap();
 
     facet.on_detach(&actor_id()).await.unwrap();
 
     assert!(facet.actor_id.is_none());
-    assert_eq!(facet.storage.load_reminders(&ctx(), &actor_id()).await.unwrap().len(), 1);
+    assert_eq!(
+        facet
+            .storage
+            .load_reminders(&ctx(), &actor_id())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -258,7 +326,10 @@ async fn attach_sees_reminders_stored_by_an_earlier_activation() {
     let storage = storage().await;
     let mut first = facet_with(storage.clone(), Arc::new(Notify::new()));
     first.on_attach(&actor_id(), scope_config()).await.unwrap();
-    first.register_reminder(registration("kept", 1, 0)).await.unwrap();
+    first
+        .register_reminder(registration("kept", 1, 0))
+        .await
+        .unwrap();
     first.on_detach(&actor_id()).await.unwrap();
 
     let mut second = facet_with(storage, Arc::new(Notify::new()));
@@ -266,18 +337,34 @@ async fn attach_sees_reminders_stored_by_an_earlier_activation() {
 
     let reminders = second.list_reminders().await.unwrap();
     assert_eq!(reminders.len(), 1);
-    assert_eq!(reminders[0].registration.as_ref().unwrap().reminder_name, "kept");
+    assert_eq!(
+        reminders[0].registration.as_ref().unwrap().reminder_name,
+        "kept"
+    );
 }
 
 #[tokio::test]
 async fn exit_and_down_notifications_leave_reminders_firing() {
     let mut facet = attached_facet().await;
-    facet.register_reminder(registration("r", 1, 0)).await.unwrap();
+    facet
+        .register_reminder(registration("r", 1, 0))
+        .await
+        .unwrap();
 
-    facet.on_exit(&actor_id(), "peer", &ExitReason::Normal).await.unwrap();
-    facet.on_down(&actor_id(), "peer", &ExitReason::Normal).await.unwrap();
+    facet
+        .on_exit(&actor_id(), "peer", &ExitReason::Normal)
+        .await
+        .unwrap();
+    facet
+        .on_down(&actor_id(), "peer", &ExitReason::Normal)
+        .await
+        .unwrap();
 
-    let stored = facet.storage.load_reminders(&ctx(), &actor_id()).await.unwrap();
+    let stored = facet
+        .storage
+        .load_reminders(&ctx(), &actor_id())
+        .await
+        .unwrap();
     assert_eq!(stored.len(), 1);
     assert!(stored[0].is_active);
 }
@@ -286,7 +373,10 @@ async fn exit_and_down_notifications_leave_reminders_firing() {
 async fn factory_applies_config_priority_and_default() {
     let factory = ReminderFacetFactory::new(storage().await, Arc::new(Notify::new()));
 
-    let facet = factory.create(serde_json::json!({"priority": 80})).await.unwrap();
+    let facet = factory
+        .create(serde_json::json!({"priority": 80}))
+        .await
+        .unwrap();
     assert_eq!(facet.facet_type(), "reminder");
     assert_eq!(facet.get_priority(), 80);
 

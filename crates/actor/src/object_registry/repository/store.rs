@@ -25,51 +25,26 @@ use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, Ob
 use plexspaces_service_traits::{HeartbeatFailureOutcome, StaleObservation};
 use std::fmt::Debug;
 
-/// Object Registry Repository trait
+/// Storage backend of the object registry (SQLite, PostgreSQL, DynamoDB).
 ///
-/// ## Purpose
-/// Provides storage abstraction for object registrations with indexed columns
-/// for efficient queries.
-///
-/// ## Design
-/// - **Primary key**: (tenant_id, namespace, object_type, object_id), so a node and an actor
-///   with the same id are different objects
-/// - **Indexed columns**: object_type, node_id, health_status, last_heartbeat, object_category
-/// - **Blob storage**: Full ObjectRegistration preserved for complete data
-///
-/// ## Multi-tenancy
-/// All operations are scoped to tenant_id and namespace from RequestContext.
+/// Primary key is (tenant_id, namespace, object_type, object_id), so a node and an actor with the
+/// same id are different objects. Indexed columns (type, node, health, heartbeat, category) serve
+/// queries and the full `ObjectRegistration` is kept as a blob. Every call is scoped to the
+/// tenant and namespace of the `RequestContext`.
 #[async_trait]
 pub trait ObjectRegistryRepository: Send + Sync + Debug {
-    /// Store or update an object registration
+    /// Upserts a registration.
     ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `registration` - ObjectRegistration to store
-    ///
-    /// ## Behavior
-    /// - Upsert: creates if not exists, updates if exists
-    /// - Extracts indexed fields from registration for fast queries
-    /// - Stores full registration as blob
-    /// - A non-empty alias is unique within the tenant and namespace: another object holding
-    ///   it fails the call with [`RepositoryError::AlreadyExists`](super::RepositoryError)
-    ///   atomically, so two concurrent registrations can never both win
+    /// A non-empty alias is unique within the tenant and namespace: if another object holds it,
+    /// the call fails atomically with [`RepositoryError::AlreadyExists`](super::RepositoryError),
+    /// so two concurrent registrations cannot both win.
     async fn put(
         &self,
         ctx: &RequestContext,
         registration: &ObjectRegistration,
     ) -> RepositoryResult<()>;
 
-    /// Get an object registration by ID
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `object_type` - Kind of object; ids are unique per kind only
-    /// * `object_id` - Object identifier
-    ///
-    /// ## Returns
-    /// - `Ok(Some(registration))` if found
-    /// - `Ok(None)` if not found
+    /// Returns the registration of `object_id`, or `None`. Ids are unique per `object_type` only.
     async fn get(
         &self,
         ctx: &RequestContext,
@@ -77,16 +52,7 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         object_id: &str,
     ) -> RepositoryResult<Option<ObjectRegistration>>;
 
-    /// Delete an object registration
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `object_type` - Kind of object
-    /// * `object_id` - Object identifier
-    ///
-    /// ## Returns
-    /// - `Ok(())` on success (idempotent - succeeds even if not found); the object's alias, if
-    ///   any, is released with it
+    /// Deletes a registration and releases its alias. Succeeds if it does not exist.
     async fn delete(
         &self,
         ctx: &RequestContext,
@@ -94,19 +60,8 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         object_id: &str,
     ) -> RepositoryResult<()>;
 
-    /// Discover objects matching filter criteria
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `filter` - Filter criteria (object_type, health_status, etc.)
-    /// * `offset` - Number of results to skip
-    /// * `limit` - Maximum number of results to return
-    ///
-    /// ## Returns
-    /// Vector of matching ObjectRegistrations
-    ///
-    /// ## Performance
-    /// Uses indexed columns for efficient filtering. O(log n + k) where k = results.
+    /// Returns registrations matching `filter`, skipping `offset` and returning at most `limit`.
+    /// Served from indexed columns.
     async fn discover(
         &self,
         ctx: &RequestContext,
@@ -115,21 +70,12 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         limit: usize,
     ) -> RepositoryResult<Vec<ObjectRegistration>>;
 
-    /// Record a successful heartbeat: set the heartbeat timestamp, clear the failure count and
-    /// mark the object HEALTHY, in one write.
+    /// Records a successful heartbeat in one write: sets the heartbeat time to `timestamp`
+    /// (Unix seconds), clears the failure count and marks the object HEALTHY. Updates indexed
+    /// columns only, without touching the blob.
     ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `object_type` - Kind of object
-    /// * `object_id` - Object identifier
-    /// * `timestamp` - New heartbeat timestamp (Unix seconds)
-    ///
-    /// ## Returns
-    /// - `Ok(())` on success
-    /// - `Err(NotFound)` if object doesn't exist; a heartbeat never creates an object
-    ///
-    /// ## Performance
-    /// Single update on indexed columns - no blob read/write required.
+    /// # Errors
+    /// `NotFound` if the object does not exist; a heartbeat never creates one.
     async fn record_heartbeat(
         &self,
         ctx: &RequestContext,
@@ -138,17 +84,10 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         timestamp: i64,
     ) -> RepositoryResult<()>;
 
-    /// Update health status for an object
+    /// Sets the health status.
     ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `object_type` - Kind of object
-    /// * `object_id` - Object identifier
-    /// * `status` - New health status
-    ///
-    /// ## Returns
-    /// - `Ok(())` on success
-    /// - `Err(NotFound)` if object doesn't exist
+    /// # Errors
+    /// `NotFound` if the object does not exist.
     async fn update_health_status(
         &self,
         ctx: &RequestContext,
@@ -157,23 +96,12 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         status: HealthStatus,
     ) -> RepositoryResult<()>;
 
-    /// Count objects matching filter criteria
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `filter` - Filter criteria
-    ///
-    /// ## Returns
-    /// Count of matching objects
+    /// Counts registrations matching `filter`.
     async fn count(&self, ctx: &RequestContext, filter: &DiscoverFilter)
         -> RepositoryResult<usize>;
 
-    /// List distinct tenant ids for registrations of the given object type.
-    ///
-    /// ## Purpose
-    /// Provides a storage-backed source of truth for administrative tenant discovery.
-    /// When auth is enabled for a non-admin caller, the current tenant is returned
-    /// directly instead of querying cross-tenant state.
+    /// Lists distinct tenant ids that have registrations of `object_type`. For admin tenant
+    /// discovery; a non-admin caller with auth enabled gets only its own tenant.
     async fn list_tenant_ids_by_object_type(
         &self,
         ctx: &RequestContext,
@@ -189,15 +117,7 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         object_type: ObjectType,
     ) -> RepositoryResult<usize>;
 
-    /// Check if an object exists
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `object_type` - Kind of object
-    /// * `object_id` - Object identifier
-    ///
-    /// ## Returns
-    /// true if exists, false otherwise
+    /// Whether the object exists.
     async fn exists(
         &self,
         ctx: &RequestContext,
@@ -205,29 +125,20 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         object_id: &str,
     ) -> RepositoryResult<bool>;
 
-    /// Lookup an object registration by alias (identity-based placement key).
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext with tenant_id and namespace
-    /// * `alias` - Alias string (e.g. "{actor_type}:{name}:{namespace}:{tenant_id}")
-    ///
-    /// ## Returns
-    /// - `Ok(Some(registration))` if alias is registered
-    /// - `Ok(None)` if not found
+    /// Returns the registration holding `alias` (for example
+    /// `{actor_type}:{name}:{namespace}:{tenant_id}`), or `None`.
     async fn get_by_alias(
         &self,
         ctx: &RequestContext,
         alias: &str,
     ) -> RepositoryResult<Option<ObjectRegistration>>;
 
-    /// Record a missed heartbeat: count the failure and move the object to DEGRADED, or to DEAD
-    /// once the count reaches its failure budget.
+    /// Counts a missed heartbeat and moves the object to DEGRADED, or to DEAD once the count
+    /// reaches its failure budget.
     ///
-    /// The count and the transition are one atomic update, so a concurrent
-    /// [`record_heartbeat`](Self::record_heartbeat) is either applied before it (the failure
-    /// counts from zero) or after it (the object ends HEALTHY); a stale read-modify-write can
-    /// never overwrite the restored health. A missing object is `Err(NotFound)`; the call never
-    /// creates one.
+    /// Count and transition are one atomic update, so a concurrent
+    /// [`record_heartbeat`](Self::record_heartbeat) wins cleanly either way and a stale
+    /// read-modify-write cannot overwrite restored health. A missing object is `Err(NotFound)`.
     async fn record_heartbeat_failure(
         &self,
         ctx: &RequestContext,
@@ -251,46 +162,28 @@ pub trait ObjectRegistryRepository: Send + Sync + Debug {
         observed: StaleObservation,
     ) -> RepositoryResult<HeartbeatFailureOutcome>;
 
-    /// The clock every timestamp of this repository comes from (`updated_at`, the staleness
-    /// cut-off). `ObjectRegistryImpl` reads time through this accessor, so a registry and its
-    /// repository cannot disagree about "now".
+    /// The clock behind every timestamp of this repository (`updated_at`, the staleness cut-off).
+    /// `ObjectRegistryImpl` reads time here too, so both agree on "now".
     fn clock(&self) -> &dyn Clock;
 
-    /// Mark all objects hosted on a given node as DEAD (cascading health on node failure).
+    /// Marks every object hosted on `node_id` DEAD and returns how many were updated.
     ///
-    /// ## Scope
-    /// - The system scope (`ctx.is_system_admin()`) cascades across every tenant and, when
-    ///   its namespace is empty, every namespace: a node's death is a node-wide fact.
-    /// - Any other context only marks the objects of its own tenant and namespace.
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext
-    /// * `node_id` - The node that went DEAD
-    ///
-    /// ## Returns
-    /// Number of objects that were updated.
+    /// The system scope (`ctx.is_system_admin()`) cascades across every tenant and, with an empty
+    /// namespace, every namespace, because a node's death is a node-wide fact. Any other context
+    /// only marks objects of its own tenant and namespace.
     async fn mark_dead_by_node_id(
         &self,
         ctx: &RequestContext,
         node_id: &str,
     ) -> RepositoryResult<u64>;
 
-    /// Find registrations with stale heartbeats (last_heartbeat older than threshold).
+    /// Finds HEALTHY or DEGRADED registrations whose heartbeat is older than
+    /// `now - threshold_seconds`, at most `limit` per scan. `object_type`, if set, is applied in
+    /// the query before `limit`.
     ///
-    /// Only returns objects in HEALTHY or DEGRADED state (not already DEAD/STOPPING).
-    ///
-    /// ## Multi-tenancy contract
-    /// - `ctx.is_system_admin()` (admin with an empty tenant) → cross-tenant scan, returns
-    ///   stale entries across all tenants. Used by `HeartbeatMonitor`.
-    /// - Any other context → scoped to its tenant, and to its namespace when it names one (an
-    ///   empty namespace covers every namespace of the tenant). Every backend applies this
-    ///   rule, the same one `discover` uses.
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext; the system scope for a cross-tenant scan
-    /// * `threshold_seconds` - Heartbeat older than (now - threshold_seconds) is stale
-    /// * `object_type` - Only this type when set; applied in the query, before `limit`
-    /// * `limit` - Maximum objects to return per scan
+    /// Scope: the system scope scans all tenants (used by `HeartbeatMonitor`). Any other context
+    /// is limited to its tenant, and to its namespace when it names one. Every backend follows
+    /// the same rule as `discover`.
     async fn find_stale_heartbeats(
         &self,
         ctx: &RequestContext,

@@ -16,34 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Object Registry Capability Facet
+//! Object-registry facet: service discovery through messages the facet answers itself.
 //!
-//! ## Purpose
-//! Provides service discovery capabilities to actors as a runtime-attachable facet.
-//! This follows the same pattern as KeyValueFacet and LockFacet - actors send messages
-//! with specific message types, and the facet intercepts and handles them using the
-//! real ObjectRegistry backend.
+//! Message types: `register_object`, `unregister_object`, `lookup_object`, `discover_objects`
+//! (`offset` then `limit`, like `ObjectRegistry`). Operations run under the tenant and namespace
+//! injected at attach (`_tenant_id` non-empty, `_namespace` present) or attach fails.
 //!
-//! ## Design Pattern
-//! - **Message Interception**: Facet intercepts messages with types like `"register_object"`, `"lookup_object"`, etc.
-//! - **Short-Circuit Handling**: Facet handles the operation and returns result without calling the actor
-//! - **Works for Rust and WASM**: Both Rust and WASM actors send messages, facet handles them uniformly
-//! - **Uses Real Backend**: Wraps the node's ObjectRegistry (based on node config)
-//!
-//! ## Message Types
-//! - `"register_object"`: Register an object in the registry
-//! - `"unregister_object"`: Unregister an object
-//! - `"lookup_object"`: Lookup an object by ID
-//! - `"discover_objects"`: Discover objects with filters (`offset`, then `limit`, same as ObjectRegistry)
-//!
-//! ## Tenant scope
-//! Operations run under the tenant and namespace of the actor the facet is attached to
-//! (`_tenant_id` / `_namespace` in the `on_attach` config). Attaching without a non-empty
-//! `_tenant_id` (or without `_namespace`) is rejected.
-//!
-//! ## Metrics
-//! `plexspaces_facet_registry_operations_total{operation, outcome, tenant_id, namespace}`
-//! where `operation` is one of the four message types above and `outcome` is `ok` or `error`.
+//! Metric: `plexspaces_facet_registry_operations_total{operation, outcome, tenant_id, namespace}`.
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -557,7 +536,10 @@ mod tests {
 
         // Attach to actor
         facet
-            .on_attach("test-actor", serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}))
+            .on_attach(
+                "test-actor",
+                serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}),
+            )
             .await
             .unwrap();
 
@@ -618,7 +600,10 @@ mod tests {
         let registry = Arc::new(TestObjectRegistry::new());
         let mut facet = RegistryFacet::new(registry, serde_json::json!({}), 50, false);
         facet
-            .on_attach("test-actor", serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}))
+            .on_attach(
+                "test-actor",
+                serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}),
+            )
             .await
             .unwrap();
         let args = serde_json::json!({
@@ -628,14 +613,21 @@ mod tests {
         });
 
         let error = match facet
-            .before_method("register_object", serde_json::to_vec(&args).unwrap().as_slice(), &std::collections::HashMap::new())
+            .before_method(
+                "register_object",
+                serde_json::to_vec(&args).unwrap().as_slice(),
+                &std::collections::HashMap::new(),
+            )
             .await
         {
             Err(error) => error,
             Ok(_) => panic!("an unknown object type must fail"),
         };
 
-        assert!(matches!(error, FacetError::InvalidConfig(ref m) if m.contains("Servce")), "{error}");
+        assert!(
+            matches!(error, FacetError::InvalidConfig(ref m) if m.contains("Servce")),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -645,7 +637,10 @@ mod tests {
         let mut facet = RegistryFacet::new(registry, serde_json::json!({}), 50, false);
 
         facet
-            .on_attach("test-actor", serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}))
+            .on_attach(
+                "test-actor",
+                serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}),
+            )
             .await
             .unwrap();
 
@@ -720,7 +715,10 @@ mod tests {
         let mut facet = RegistryFacet::new(registry, serde_json::json!({}), 50, false);
 
         facet
-            .on_attach("test-actor", serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}))
+            .on_attach(
+                "test-actor",
+                serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"}),
+            )
             .await
             .unwrap();
 
@@ -848,6 +846,9 @@ mod tests {
     #[test]
     fn health_parsing_defaults() {
         assert_eq!(parse_health_status("dead"), HealthStatus::HealthStatusDead);
-        assert_eq!(parse_health_status("???"), HealthStatus::HealthStatusUnknown);
+        assert_eq!(
+            parse_health_status("???"),
+            HealthStatus::HealthStatusUnknown
+        );
     }
 }

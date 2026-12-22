@@ -16,18 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Atomic WASM File Saver
-//!
-//! ## Purpose
-//! Provides atomic file operations for saving WASM applications to disk.
-//! Uses temp file + atomic move pattern to prevent half-completed files.
-//!
-//! ## Design
-//! - Writes to temp file first (e.g., app.wasm.tmp)
-//! - Atomically moves temp file to final location (e.g., app.wasm)
-//! - Creates directory structure if needed
-//! - Saves both WASM file and ApplicationSpec config
-//! - Only saves if save_wasm_apps is enabled
+//! Saves a deployed WASM app and its spec to disk. Each file is written to a `.tmp` sibling and
+//! then renamed, so a crash never leaves a half-written file. Does nothing unless
+//! `save_wasm_apps` is enabled.
 //!
 //! ## File Structure
 //! ```text
@@ -35,7 +26,7 @@
 //!   <tenant>/
 //!     <application_id>/
 //!       app.wasm              # WASM module
-//!       application-spec.toml  # ApplicationSpec config, including tenant_id
+//!       app-config.toml       # ApplicationSpec config, including tenant_id
 //! ```
 
 use plexspaces_proto::application::v1::ApplicationSpec;
@@ -46,26 +37,12 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-/// Save WASM module and ApplicationSpec to apps directory atomically
+/// Saves the module and spec under `wasm_apps_dir/<tenant_id>/<app_name>/` as `app.wasm` and
+/// `app-config.toml` (which carries the `tenant_id`). `save_wasm_apps` is
+/// `RuntimeConfig.save_wasm_apps`.
 ///
-/// ## Arguments
-/// * `wasm_apps_dir` - Base directory for WASM apps (e.g., "/app/data/apps")
-/// * `tenant_id` - Owning tenant (first directory level, and the persisted `tenant_id`)
-/// * `app_name` - Application id (second directory level)
-/// * `wasm_bytes` - WASM module bytes
-/// * `application_spec` - ApplicationSpec to save as TOML config
-/// * `save_wasm_apps` - Whether to save (from RuntimeConfig.save_wasm_apps)
-///
-/// ## Returns
-/// Ok(()) if saved successfully, Err if save failed (non-fatal - deployment continues)
-///
-/// ## File Structure
-/// ```text
-/// wasm_apps_dir/
-///   <tenant>/<application_id>/
-///     app.wasm              # WASM file (atomically moved from app.wasm.tmp)
-///     application-spec.toml # ApplicationSpec config (atomically moved from application-spec.toml.tmp)
-/// ```
+/// # Errors
+/// A failed save is non-fatal for the caller: deployment continues without persistence.
 pub fn save_wasm_app_atomically(
     wasm_apps_dir: &str,
     tenant_id: &str,
@@ -103,8 +80,8 @@ pub fn save_wasm_app_atomically(
     )?;
 
     // Save ApplicationSpec as TOML atomically
-    let spec_temp = app_dir.join("application-spec.toml.tmp");
-    let spec_final = app_dir.join("application-spec.toml");
+    let spec_temp = app_dir.join("app-config.toml.tmp");
+    let spec_final = app_dir.join("app-config.toml");
 
     write_atomically(
         &spec_temp,
@@ -133,9 +110,10 @@ fn create_app_dir(
     tenant_id: &str,
     app_name: &str,
 ) -> Result<std::path::PathBuf, String> {
-    let app_dir = plexspaces_common::app_storage_dir(base_path, tenant_id, app_name).map_err(|e| {
-        format!("Refusing to save application '{app_name}' of tenant '{tenant_id}': {e}")
-    })?;
+    let app_dir =
+        plexspaces_common::app_storage_dir(base_path, tenant_id, app_name).map_err(|e| {
+            format!("Refusing to save application '{app_name}' of tenant '{tenant_id}': {e}")
+        })?;
 
     if let Err(e) = fs::create_dir_all(base_path) {
         return Err(format!(
@@ -431,12 +409,12 @@ mod tests {
         assert!(wasm_file.exists(), "WASM file should exist");
 
         // Config file should exist
-        let config_file = app_dir.join("application-spec.toml");
+        let config_file = app_dir.join("app-config.toml");
         assert!(config_file.exists(), "Config file should exist");
 
         // Temp files should not exist (moved atomically)
         let wasm_temp = app_dir.join("app.wasm.tmp");
-        let config_temp = app_dir.join("application-spec.toml.tmp");
+        let config_temp = app_dir.join("app-config.toml.tmp");
         assert!(
             !wasm_temp.exists(),
             "WASM temp file should not exist after atomic move"
@@ -472,7 +450,12 @@ mod tests {
         let base = temp_dir.path().join("apps");
         let spec = create_test_spec();
 
-        for (tenant, app) in [("acme", "../victim"), ("acme", "/etc"), ("..", "app"), ("", "app")] {
+        for (tenant, app) in [
+            ("acme", "../victim"),
+            ("acme", "/etc"),
+            ("..", "app"),
+            ("", "app"),
+        ] {
             let result = save_wasm_app_atomically(
                 base.to_str().unwrap(),
                 tenant,
@@ -520,7 +503,10 @@ mod tests {
             }),
             role: role.to_string(),
             restart: RestartPolicy::RestartPolicyPermanent as i32,
-            shutdown_timeout: Some(prost_types::Duration { seconds: 10, nanos: 0 }),
+            shutdown_timeout: Some(prost_types::Duration {
+                seconds: 10,
+                nanos: 0,
+            }),
             args: std::collections::HashMap::from([("role".to_string(), role.to_string())]),
             ..Default::default()
         }
@@ -566,7 +552,10 @@ mod tests {
     fn declared_dependencies_and_start_timeout_survive_save_and_reload() {
         let spec = ApplicationSpec {
             dependencies: vec!["db".to_string(), "cache".to_string()],
-            start_timeout: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+            start_timeout: Some(prost_types::Duration {
+                seconds: 120,
+                nanos: 0,
+            }),
             ..Default::default()
         };
 
@@ -576,7 +565,8 @@ mod tests {
 
         assert_eq!(reparsed.dependencies, ["db", "cache"]);
         assert_eq!(reparsed.start_timeout.map(|limit| limit.seconds), Some(120));
-        let unset = serialize_application_spec_to_toml("acme", &ApplicationSpec::default()).unwrap();
+        let unset =
+            serialize_application_spec_to_toml("acme", &ApplicationSpec::default()).unwrap();
         assert!(!unset.contains("start_timeout"), "{unset}");
     }
 
@@ -584,7 +574,10 @@ mod tests {
     fn description_shutdown_timeout_and_env_survive_save_and_reload() {
         let spec = ApplicationSpec {
             description: "Shop \"front\"\nend".to_string(),
-            shutdown_timeout: Some(prost_types::Duration { seconds: 30, nanos: 0 }),
+            shutdown_timeout: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
             env: std::collections::HashMap::from([
                 ("REGION".to_string(), "eu-1".to_string()),
                 ("EMPTY".to_string(), String::new()),
@@ -599,13 +592,22 @@ mod tests {
             plexspaces_node::wasm_apps_loader::parse_app_config_toml(&toml, "web").unwrap();
 
         assert_eq!(reparsed.description, spec.description);
-        assert_eq!(reparsed.shutdown_timeout.map(|limit| limit.seconds), Some(30));
+        assert_eq!(
+            reparsed.shutdown_timeout.map(|limit| limit.seconds),
+            Some(30)
+        );
         assert_eq!(reparsed.env, spec.env);
-        assert_eq!(reparsed.static_mount, "", "the mount is deliberately not persisted");
+        assert_eq!(
+            reparsed.static_mount, "",
+            "the mount is deliberately not persisted"
+        );
 
         let unset = serialize_application_spec_to_toml("acme", &create_test_spec()).unwrap();
         for key in ["description", "shutdown_timeout", "env"] {
-            assert!(!unset.contains(key), "{key} must be omitted when unset: {unset}");
+            assert!(
+                !unset.contains(key),
+                "{key} must be omitted when unset: {unset}"
+            );
         }
     }
 
@@ -742,17 +744,23 @@ mod tests {
                 "required_service_links",
             ];
             assert!(
-                top_level_keys.iter().all(|key| TOP_LEVEL_KEYS.contains(key)),
+                top_level_keys
+                    .iter()
+                    .all(|key| TOP_LEVEL_KEYS.contains(key)),
                 "unexpected top-level keys {top_level_keys:?} for {hostile:?}"
             );
 
-            let reparsed = plexspaces_node::wasm_apps_loader::parse_app_config_toml(&toml, "test-app")
-                .unwrap();
+            let reparsed =
+                plexspaces_node::wasm_apps_loader::parse_app_config_toml(&toml, "test-app")
+                    .unwrap();
             assert_eq!(reparsed.tenant_id, "acme");
             assert_eq!(reparsed.seed_nodes, spec.seed_nodes);
             assert_eq!(reparsed.description, hostile);
             assert_eq!(reparsed.dependencies, spec.dependencies);
-            assert_eq!(reparsed.env, spec.env, "env keys needing quotes survive: {hostile:?}");
+            assert_eq!(
+                reparsed.env, spec.env,
+                "env keys needing quotes survive: {hostile:?}"
+            );
             assert_eq!(reparsed.required_service_links, spec.required_service_links);
             let child = &reparsed.supervisor.unwrap().children[0];
             let original = &spec.supervisor.as_ref().unwrap().children[0];
@@ -798,7 +806,10 @@ mod tests {
         let spec = ApplicationSpec {
             description: "Shop \"front\"\nend".to_string(),
             dependencies: vec!["db".to_string()],
-            shutdown_timeout: Some(prost_types::Duration { seconds: 45, nanos: 0 }),
+            shutdown_timeout: Some(prost_types::Duration {
+                seconds: 45,
+                nanos: 0,
+            }),
             env: std::collections::HashMap::from([
                 ("REGION".to_string(), "eu=1".to_string()),
                 ("a.b".to_string(), "dotted".to_string()),
@@ -825,6 +836,12 @@ mod tests {
         assert_eq!(reloaded.description, spec.description);
         assert_eq!(reloaded.dependencies, spec.dependencies);
         assert_eq!(reloaded.env, spec.env);
-        assert_eq!(reloaded.shutdown_timeout.as_ref().map(|limit| limit.seconds), Some(45));
+        assert_eq!(
+            reloaded
+                .shutdown_timeout
+                .as_ref()
+                .map(|limit| limit.seconds),
+            Some(45)
+        );
     }
 }

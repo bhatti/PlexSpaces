@@ -24,15 +24,14 @@ use std::collections::HashMap;
 use plexspaces_scheduler::{RoutingStrategy, TaskRouterError};
 use tonic::{Request, Response, Status};
 
-use plexspaces_actor::parallel::shard_group_config;
 use plexspaces_actor::monitoring::record_node_shard_messages_sent;
+use plexspaces_actor::parallel::shard_group_config;
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, AllReduceShardGroupResponse, BarrierShardGroupRequest,
     BarrierShardGroupResponse, BroadcastShardGroupRequest, BroadcastShardGroupResponse,
     BulkUpdateShardGroupRequest, BulkUpdateShardGroupResponse, CreateShardGroupRequest,
-    CreateShardGroupResponse, DeleteShardGroupRequest, GetShardGroupRequest,
-    GetShardGroupResponse, ListShardGroupsRequest, ListShardGroupsResponse, LoadBalancingStrategy,
-    MapShardGroupRequest,
+    CreateShardGroupResponse, DeleteShardGroupRequest, GetShardGroupRequest, GetShardGroupResponse,
+    ListShardGroupsRequest, ListShardGroupsResponse, LoadBalancingStrategy, MapShardGroupRequest,
     MapShardGroupResponse, ReduceShardGroupRequest, ReduceShardGroupResponse,
     ScaleShardGroupRequest, ScaleShardGroupResponse, ScatterGatherRequest, ScatterGatherResponse,
     SendToShardRequest, SendToShardResponse, ShardGroup, ShardGroupState, SpawnActorsRequest,
@@ -76,7 +75,10 @@ enum ShardSelector {
 /// names neither none, so both are `INVALID_ARGUMENT`.
 fn send_to_shard_selector(req: &SendToShardRequest) -> Result<ShardSelector, Status> {
     let strategy = LoadBalancingStrategy::try_from(req.load_balancing).map_err(|_| {
-        Status::invalid_argument(format!("Unknown load_balancing value {}", req.load_balancing))
+        Status::invalid_argument(format!(
+            "Unknown load_balancing value {}",
+            req.load_balancing
+        ))
     })?;
     let routing = match strategy {
         LoadBalancingStrategy::LoadBalancingUnspecified => None,
@@ -103,7 +105,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<CreateShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
 
         let req = request.into_inner();
@@ -120,7 +126,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<SpawnActorsResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = plexspaces_actor::actor_context::ActorService::spawn_actors(self, &ctx, req)
@@ -135,7 +145,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<BulkUpdateShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = self
@@ -151,7 +165,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<MapShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let group_id = req.group_id.clone();
@@ -172,7 +190,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<ScatterGatherResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = self
@@ -188,7 +210,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<BroadcastShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = self
@@ -204,7 +230,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<ReduceShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = self
@@ -220,7 +250,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<AllReduceShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = self
@@ -236,7 +270,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<BarrierShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let resp = self
@@ -252,7 +290,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<Empty>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
 
         let req = request.into_inner();
@@ -384,7 +426,10 @@ impl ActorServiceImpl {
                 continue;
             }
             if let Some(depth) = registry.queue_depth(ctx, &id).await {
-                depths.insert(shard_actor_id.clone(), u32::try_from(depth).unwrap_or(u32::MAX));
+                depths.insert(
+                    shard_actor_id.clone(),
+                    u32::try_from(depth).unwrap_or(u32::MAX),
+                );
             }
         }
         depths
@@ -418,7 +463,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<GetShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
 
@@ -436,7 +485,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<ScaleShardGroupResponse>, Status> {
         self.check_accepting_requests().await?;
         let _ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let _req = request.into_inner();
 
@@ -449,7 +502,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<ListShardGroupsResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
 
@@ -510,17 +567,23 @@ impl ActorServiceImpl {
     ) -> Result<Response<SendToShardResponse>, Status> {
         self.check_accepting_requests().await?;
         let ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         Self::authorize_messages(&ctx, req.message.iter())?;
 
         let (shard_id, shard_actor_id) = match send_to_shard_selector(&req)? {
             ShardSelector::PartitionKey => {
-                self.shard_for_partition_key(&ctx, &req.group_id, &req.partition_key).await?
+                self.shard_for_partition_key(&ctx, &req.group_id, &req.partition_key)
+                    .await?
             }
             ShardSelector::LoadBalancing(strategy) => {
-                self.shard_for_load_balancing(&ctx, &req.group_id, strategy).await?
+                self.shard_for_load_balancing(&ctx, &req.group_id, strategy)
+                    .await?
             }
         };
 
@@ -530,7 +593,10 @@ impl ActorServiceImpl {
             .ok_or_else(|| Status::invalid_argument("message is required"))?;
         message.receiver_id = shard_actor_id.clone();
 
-        let timeout = req.timeout.as_ref().map(plexspaces_actor::parallel::clamp_proto_timeout);
+        let timeout = req
+            .timeout
+            .as_ref()
+            .map(plexspaces_actor::parallel::clamp_proto_timeout);
 
         let response_message = if req.wait_for_response {
             let (_, response) = self
@@ -569,15 +635,27 @@ mod tests {
 
     #[test]
     fn a_key_alone_routes_by_key() {
-        assert_eq!(send_to_shard_selector(&request(b"k", 0)).unwrap(), ShardSelector::PartitionKey);
+        assert_eq!(
+            send_to_shard_selector(&request(b"k", 0)).unwrap(),
+            ShardSelector::PartitionKey
+        );
     }
 
     #[test]
     fn a_strategy_alone_routes_by_load() {
         for (value, expected) in [
-            (LoadBalancingStrategy::LoadBalancingRoundRobin, RoutingStrategy::RoundRobin),
-            (LoadBalancingStrategy::LoadBalancingLeastLoaded, RoutingStrategy::LeastLoaded),
-            (LoadBalancingStrategy::LoadBalancingRandom, RoutingStrategy::Random),
+            (
+                LoadBalancingStrategy::LoadBalancingRoundRobin,
+                RoutingStrategy::RoundRobin,
+            ),
+            (
+                LoadBalancingStrategy::LoadBalancingLeastLoaded,
+                RoutingStrategy::LeastLoaded,
+            ),
+            (
+                LoadBalancingStrategy::LoadBalancingRandom,
+                RoutingStrategy::Random,
+            ),
         ] {
             assert_eq!(
                 send_to_shard_selector(&request(b"", value as i32)).unwrap(),
@@ -589,7 +667,11 @@ mod tests {
     #[test]
     fn both_or_neither_or_an_unknown_strategy_is_invalid_argument() {
         let round_robin = LoadBalancingStrategy::LoadBalancingRoundRobin as i32;
-        for req in [request(b"k", round_robin), request(b"", 0), request(b"", 99)] {
+        for req in [
+            request(b"k", round_robin),
+            request(b"", 0),
+            request(b"", 99),
+        ] {
             let status = send_to_shard_selector(&req).expect_err("must be rejected");
             assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
         }

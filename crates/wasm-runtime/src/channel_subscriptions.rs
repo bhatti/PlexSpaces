@@ -5,7 +5,6 @@
 
 //! Topic subscriptions of one WASM actor, shared by the native-actor and `actor-world` hosts.
 //!
-//! ## Purpose
 //! The guest ABI cannot be called back, so a topic message reaches a subscriber the way every
 //! other message does: it is sent to the actor's own mailbox and handled by its `handle-message`
 //! with the publisher's message type. Each subscription is a pump task from the channel
@@ -81,7 +80,10 @@ pub(crate) struct ChannelSubscriptions {
 
 impl ChannelSubscriptions {
     pub(crate) fn new(actor_id: ActorId) -> Self {
-        Self { actor_id, pumps: HashMap::new() }
+        Self {
+            actor_id,
+            pumps: HashMap::new(),
+        }
     }
 
     /// Subscribes the actor to `topic`; returns the subscription id (a ULID).
@@ -155,8 +157,8 @@ mod tests {
     use crate::{GuestMessageSender, GuestSendError, SendErrorKind};
     use plexspaces_actor::RequestContext;
     use plexspaces_channel::ChannelServiceImpl;
-    use plexspaces_common::RequestContextExt as _;
     use plexspaces_common::channel_service::ChannelService;
+    use plexspaces_common::RequestContextExt as _;
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -178,11 +180,23 @@ mod tests {
             message_type: &str,
             message: &[u8],
         ) -> Result<(), GuestSendError> {
-            let _ = self.0.send((from.into(), to.into(), message_type.into(), message.to_vec()));
+            let _ = self.0.send((
+                from.into(),
+                to.into(),
+                message_type.into(),
+                message.to_vec(),
+            ));
             Ok(())
         }
 
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
+        async fn ask(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: u64,
+        ) -> Result<Vec<u8>, GuestSendError> {
             Err(UNUSED.into())
         }
 
@@ -222,14 +236,27 @@ mod tests {
 
     #[async_trait::async_trait]
     impl GuestMessageSender for FullMailbox {
-        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
+        async fn send_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), GuestSendError> {
             Err(GuestSendError::new(
                 SendErrorKind::ResourceExhausted,
                 "RESOURCE_EXHAUSTED: mailbox full (retry_after_ms=10)",
             ))
         }
 
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
+        async fn ask(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: u64,
+        ) -> Result<Vec<u8>, GuestSendError> {
             Err(UNUSED.into())
         }
 
@@ -273,8 +300,11 @@ mod tests {
         service: &Arc<ChannelServiceImpl>,
         sender: Arc<dyn GuestMessageSender>,
     ) -> HostFunctions {
-        HostFunctions::with_services(Some(sender), Some(service.clone() as Arc<dyn ChannelService>))
-            .with_tenant(TENANT.to_string(), NAMESPACE.to_string())
+        HostFunctions::with_services(
+            Some(sender),
+            Some(service.clone() as Arc<dyn ChannelService>),
+        )
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string())
     }
 
     fn scope() -> RequestContext {
@@ -290,7 +320,10 @@ mod tests {
         assert!(all.matches("anything"));
         assert!(exact.matches("order.created") && !exact.matches("order.created.v2"));
         assert!(prefix.matches("order.created") && !prefix.matches("invoice.created"));
-        assert!(TypeFilter::parse("order.*.created").is_err());
+        assert_eq!(
+            TypeFilter::parse("order.*.created").unwrap_err().code,
+            ChannelErrorCode::ChannelErrorInvalidConfiguration
+        );
     }
 
     #[tokio::test]
@@ -300,15 +333,29 @@ mod tests {
         let host = host(&service, Arc::new(ChannelSender(tx)));
         let mut subscriptions = ChannelSubscriptions::new(actor());
 
-        subscriptions.subscribe(&host, "events", "order.*").await.unwrap();
-        host.publish_to_topic("events", "invoice.paid", b"skipped".to_vec()).await.unwrap();
-        host.publish_to_topic("events", "order.created", b"kept".to_vec()).await.unwrap();
+        subscriptions
+            .subscribe(&host, "events", "order.*")
+            .await
+            .unwrap();
+        host.publish_to_topic("events", "invoice.paid", b"skipped".to_vec())
+            .await
+            .unwrap();
+        host.publish_to_topic("events", "order.created", b"kept".to_vec())
+            .await
+            .unwrap();
 
         let (from, to, message_type, payload) = delivered.recv().await.unwrap();
         let own = actor().to_string();
         assert_eq!((from, to), (own.clone(), own));
-        assert_eq!((message_type.as_str(), payload.as_slice()), ("order.created", &b"kept"[..]));
-        assert!(delivered.try_recv().is_err(), "the filtered message is not delivered");
+        assert_eq!(
+            (message_type.as_str(), payload.as_slice()),
+            ("order.created", &b"kept"[..])
+        );
+        assert_eq!(
+            delivered.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty,
+            "the filtered message is not delivered"
+        );
     }
 
     #[tokio::test]
@@ -320,8 +367,13 @@ mod tests {
         let id = subscriptions.subscribe(&host, "events", "").await.unwrap();
 
         assert!(subscriptions.unsubscribe(&id));
-        assert!(!subscriptions.unsubscribe(&id), "a second unsubscribe is a miss");
-        host.publish_to_topic("events", "late", vec![]).await.unwrap();
+        assert!(
+            !subscriptions.unsubscribe(&id),
+            "a second unsubscribe is a miss"
+        );
+        host.publish_to_topic("events", "late", vec![])
+            .await
+            .unwrap();
         drop(host);
 
         // The pump is aborted, so the sender (held by it) is dropped and the channel closes.
@@ -353,7 +405,10 @@ mod tests {
             subscriptions.subscribe(&host, "events", "").await.unwrap();
         }
 
-        let refused = subscriptions.subscribe(&host, "events", "").await.unwrap_err();
+        let refused = subscriptions
+            .subscribe(&host, "events", "")
+            .await
+            .unwrap_err();
 
         assert_eq!(refused.code, ChannelErrorCode::ChannelErrorFull);
     }
@@ -365,14 +420,27 @@ mod tests {
             .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
         let mut subscriptions = ChannelSubscriptions::new(actor());
 
-        let refused = subscriptions.subscribe(&no_sender, "events", "").await.unwrap_err();
+        let refused = subscriptions
+            .subscribe(&no_sender, "events", "")
+            .await
+            .unwrap_err();
         assert_eq!(refused.code, ChannelErrorCode::ChannelErrorNotSupported);
 
         let (tx, _delivered) = mpsc::unbounded_channel();
         let host = host(&service, Arc::new(ChannelSender(tx)));
-        let invalid = subscriptions.subscribe(&host, "events", "a*b").await.unwrap_err();
-        assert_eq!(invalid.code, ChannelErrorCode::ChannelErrorInvalidConfiguration);
-        assert_eq!(service.channel_count(), 0, "a refused subscription opens nothing");
+        let invalid = subscriptions
+            .subscribe(&host, "events", "a*b")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid.code,
+            ChannelErrorCode::ChannelErrorInvalidConfiguration
+        );
+        assert_eq!(
+            service.channel_count(),
+            0,
+            "a refused subscription opens nothing"
+        );
     }
 
     #[tokio::test]
@@ -380,11 +448,18 @@ mod tests {
         let service = Arc::new(ChannelServiceImpl::new());
         let host = host(&service, Arc::new(FullMailbox));
         let mut subscriptions = ChannelSubscriptions::new(actor());
-        let mut probe = service.subscribe_to_topic(&scope(), "events").await.unwrap();
+        let mut probe = service
+            .subscribe_to_topic(&scope(), "events")
+            .await
+            .unwrap();
         subscriptions.subscribe(&host, "events", "").await.unwrap();
 
-        host.publish_to_topic("events", "one", vec![]).await.unwrap();
-        host.publish_to_topic("events", "two", vec![]).await.unwrap();
+        host.publish_to_topic("events", "one", vec![])
+            .await
+            .unwrap();
+        host.publish_to_topic("events", "two", vec![])
+            .await
+            .unwrap();
 
         // The other subscriber of the topic still sees both: the full mailbox blocked no one.
         assert_eq!(probe.next().await.unwrap().message_type, "one");
@@ -399,6 +474,11 @@ mod filter_limit_tests {
     #[test]
     fn a_filter_longer_than_the_cap_is_refused() {
         assert!(TypeFilter::parse(&"a".repeat(MAX_FILTER_LEN)).is_ok());
-        assert!(TypeFilter::parse(&"a".repeat(MAX_FILTER_LEN + 1)).is_err());
+        assert_eq!(
+            TypeFilter::parse(&"a".repeat(MAX_FILTER_LEN + 1))
+                .unwrap_err()
+                .code,
+            ChannelErrorCode::ChannelErrorInvalidConfiguration
+        );
     }
 }

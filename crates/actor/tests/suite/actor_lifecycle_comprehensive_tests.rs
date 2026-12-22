@@ -30,8 +30,8 @@ use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorError, ActorId, BehaviorError, BehaviorType,
     ExitAction, ExitReason, Message,
 };
-use plexspaces_facet::{Facet, FacetError};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
+use plexspaces_facet::{Facet, FacetError};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -270,15 +270,23 @@ async fn test_init_called_before_message_loop() {
     let actor_impl = TestLifecycleActor::new();
     let init_called = actor_impl.init_called.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -296,15 +304,23 @@ async fn test_init_called_before_message_loop() {
 async fn test_init_failure_prevents_start() {
     let actor_impl = TestLifecycleActor::new().with_init_error("init failed".to_string());
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let result = actor.start().await;
@@ -321,15 +337,23 @@ async fn test_terminate_called_on_stop() {
     let terminate_called = actor_impl.terminate_called.clone();
     let terminate_reason = actor_impl.terminate_reason.clone();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -397,15 +421,23 @@ async fn test_handle_exit_called_when_linked_actor_dies() {
 async fn test_metrics_emitted_on_init_success() {
     let actor_impl = ObservabilityTestActor::new();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -422,20 +454,31 @@ async fn test_metrics_emitted_on_init_success() {
 
 #[tokio::test]
 async fn test_metrics_emitted_on_init_failure() {
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(FailingInitActor),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let result = actor.start().await;
     let error = result.expect_err("Actor start should fail");
-    assert!(matches!(&error, ActorError::InvalidState(m) if m == "init failed"), "{error:?}");
+    assert!(
+        matches!(&error, ActorError::InvalidState(m) if m == "init failed"),
+        "{error:?}"
+    );
 
     let state = actor.state().await;
     assert!(
@@ -448,15 +491,23 @@ async fn test_metrics_emitted_on_init_failure() {
 async fn test_metrics_emitted_on_terminate() {
     let actor_impl = ObservabilityTestActor::new();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -476,15 +527,23 @@ async fn test_metrics_emitted_on_terminate() {
 async fn test_logging_on_lifecycle_events() {
     let actor_impl = ObservabilityTestActor::new();
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         "test-actor".to_string(),
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
@@ -552,15 +611,23 @@ async fn test_multiple_facets_attachment_order() {
         Arc::new(AtomicU32::new(0)),
     );
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         format!("test-actor-{}", Ulid::new()),
         Box::new(SimpleActor),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     actor.attach_facet(Box::new(facet1)).await.unwrap();
@@ -570,7 +637,6 @@ async fn test_multiple_facets_attachment_order() {
     let handle_result = actor.start().await;
 
     if handle_result.is_ok() {
-
         assert_eq!(
             facet1_attach.load(Ordering::SeqCst),
             1,
@@ -689,9 +755,16 @@ async fn test_multiple_facets_detachment_order() {
         facet3_detach.clone(),
     );
 
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), format!("mailbox-{}", Ulid::new()), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        format!("mailbox-{}", Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut actor = actor_with_default_service_locator(
         format!("test-actor-{}", Ulid::new()),
         Box::new(SimpleActorWithTerminate {
@@ -699,7 +772,8 @@ async fn test_multiple_facets_detachment_order() {
         }),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string())
+        "namespace".to_string(),
+    )
     .await;
 
     actor.attach_facet(Box::new(facet1)).await.unwrap();
@@ -749,4 +823,3 @@ async fn test_multiple_facets_detachment_order() {
         );
     }
 }
-

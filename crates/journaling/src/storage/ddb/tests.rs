@@ -28,14 +28,17 @@ use super::items::{
 };
 use super::metrics::DdbMetrics;
 use super::reminders::{reminder_item, DUE_BUCKETS};
+use crate::storage::support::Scope;
 use crate::{ActorEvent, JournalEntry, ReminderRegistration, ReminderState};
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::AttributeValue;
 use plexspaces_proto::prost_types::Timestamp;
-use crate::storage::support::Scope;
 use plexspaces_service_traits::JournalError;
 
-const SCOPE: Scope<'static> = Scope { tenant: "tenant", namespace: "ns" };
+const SCOPE: Scope<'static> = Scope {
+    tenant: "tenant",
+    namespace: "ns",
+};
 
 #[test]
 fn entry_item_uses_zero_padded_sequence_sort_key() {
@@ -74,7 +77,10 @@ fn event_item_carries_type_payload_and_millisecond_time() {
     let event = ActorEvent {
         actor_id: "a1".to_string(),
         event_type: "Deposited".to_string(),
-        timestamp: Some(Timestamp { seconds: 5, nanos: 250_000_000 }),
+        timestamp: Some(Timestamp {
+            seconds: 5,
+            nanos: 250_000_000,
+        }),
         ..Default::default()
     };
     let item = event.item(SCOPE, 3).unwrap();
@@ -86,11 +92,17 @@ fn event_item_carries_type_payload_and_millisecond_time() {
 
 #[test]
 fn oversized_item_is_rejected_with_the_limit_in_the_message() {
-    let item = Item::from([("blob".to_string(), AttributeValue::B(Blob::new(vec![0u8; 401 * 1024])))]);
+    let item = Item::from([(
+        "blob".to_string(),
+        AttributeValue::B(Blob::new(vec![0u8; 401 * 1024])),
+    )]);
     let error = ensure_fits(&item, "checkpoint").unwrap_err();
     assert!(matches!(error, JournalError::Unsupported(_)));
     assert!(error.to_string().contains("409600"), "{error}");
-    let small = Item::from([("blob".to_string(), AttributeValue::B(Blob::new(vec![0u8; 1024])))]);
+    let small = Item::from([(
+        "blob".to_string(),
+        AttributeValue::B(Blob::new(vec![0u8; 1024])),
+    )]);
     ensure_fits(&small, "checkpoint").unwrap();
 }
 
@@ -114,7 +126,10 @@ fn reminder_item_requires_registration() {
 fn only_active_scheduled_reminders_enter_the_sparse_due_index() {
     let scheduled = ReminderState {
         registration: registration("a1", "r"),
-        next_fire_time: Some(Timestamp { seconds: 7, nanos: 123_000_000 }),
+        next_fire_time: Some(Timestamp {
+            seconds: 7,
+            nanos: 123_000_000,
+        }),
         is_active: true,
         ..Default::default()
     };
@@ -124,11 +139,17 @@ fn only_active_scheduled_reminders_enter_the_sparse_due_index() {
     let bucket: u64 = item["due_bucket"].as_n().unwrap().parse().unwrap();
     assert!(bucket < DUE_BUCKETS);
 
-    let inactive = ReminderState { is_active: false, ..scheduled.clone() };
+    let inactive = ReminderState {
+        is_active: false,
+        ..scheduled.clone()
+    };
     let item = reminder_item(SCOPE, &inactive).unwrap();
     assert!(item.contains_key("next_fire_ms") && !item.contains_key("due_bucket"));
 
-    let unscheduled = ReminderState { next_fire_time: None, ..scheduled };
+    let unscheduled = ReminderState {
+        next_fire_time: None,
+        ..scheduled
+    };
     let item = reminder_item(SCOPE, &unscheduled).unwrap();
     assert!(!item.contains_key("next_fire_ms") && !item.contains_key("due_bucket"));
 }
@@ -142,12 +163,16 @@ fn due_bucket_is_stable_per_actor_and_spreads_actors() {
             is_active: true,
             ..Default::default()
         };
-        reminder_item(SCOPE, &state).unwrap()["due_bucket"].as_n().unwrap().to_string()
+        reminder_item(SCOPE, &state).unwrap()["due_bucket"]
+            .as_n()
+            .unwrap()
+            .to_string()
     };
     assert_eq!(bucket_of("actor-1"), bucket_of("actor-1"));
     // Pinned so a hash change (which would orphan indexed reminders) fails loudly.
     assert_eq!(bucket_of("actor-1"), "4");
-    let buckets: std::collections::HashSet<String> = (0..64).map(|i| bucket_of(&format!("actor-{i}"))).collect();
+    let buckets: std::collections::HashSet<String> =
+        (0..64).map(|i| bucket_of(&format!("actor-{i}"))).collect();
     assert_eq!(buckets.len() as u64, DUE_BUCKETS);
 }
 
@@ -163,25 +188,39 @@ fn partition_key_encoding_is_injective_across_awkward_scopes() {
                 let scope = Scope { tenant, namespace };
                 let pk = ActorKey::new(scope, actor).pk;
                 let previous = seen.insert(pk.clone(), (tenant, namespace, actor));
-                assert!(previous.is_none(), "{pk} produced by {previous:?} and {:?}", (tenant, namespace, actor));
+                assert!(
+                    previous.is_none(),
+                    "{pk} produced by {previous:?} and {:?}",
+                    (tenant, namespace, actor)
+                );
             }
         }
     }
-    let first = scope_key(Scope { tenant: "a", namespace: "b/c" });
-    let second = scope_key(Scope { tenant: "a/b", namespace: "c" });
+    let first = scope_key(Scope {
+        tenant: "a",
+        namespace: "b/c",
+    });
+    let second = scope_key(Scope {
+        tenant: "a/b",
+        namespace: "c",
+    });
     assert_eq!(first, "1.a/3.b/c");
     assert_ne!(first, second);
 }
 
 #[test]
 fn scope_shard_is_stable_and_bounded() {
-    let scope = Scope { tenant: "t", namespace: "n" };
+    let scope = Scope {
+        tenant: "t",
+        namespace: "n",
+    };
     assert_eq!(scope_shard(scope, 3), "1.t/1.n#3");
     assert_eq!(scope_shard(scope, 3), scope_shard(scope, 3));
     let first = entry_item_for("actor-1");
     assert_eq!(first, entry_item_for("actor-1"));
-    let shards: std::collections::HashSet<String> =
-        (0..64).map(|i| entry_item_for(&format!("actor-{i}"))).collect();
+    let shards: std::collections::HashSet<String> = (0..64)
+        .map(|i| entry_item_for(&format!("actor-{i}")))
+        .collect();
     assert!(shards.len() > 1 && shards.len() as u64 <= SCOPE_SHARDS);
     for shard in &shards {
         assert!(shard.starts_with("6.tenant/2.ns#"), "{shard}");
@@ -189,14 +228,26 @@ fn scope_shard_is_stable_and_bounded() {
 }
 
 fn entry_item_for(actor: &str) -> String {
-    let entry = JournalEntry { actor_id: actor.to_string(), ..Default::default() };
-    entry.item(SCOPE, 1).unwrap()["scope_shard"].as_s().unwrap().clone()
+    let entry = JournalEntry {
+        actor_id: actor.to_string(),
+        ..Default::default()
+    };
+    entry.item(SCOPE, 1).unwrap()["scope_shard"]
+        .as_s()
+        .unwrap()
+        .clone()
 }
 
 #[test]
 fn items_carry_tenant_namespace_and_scope_shard() {
-    let entry = JournalEntry { actor_id: "a1".to_string(), ..Default::default() };
-    let event = ActorEvent { actor_id: "a1".to_string(), ..Default::default() };
+    let entry = JournalEntry {
+        actor_id: "a1".to_string(),
+        ..Default::default()
+    };
+    let event = ActorEvent {
+        actor_id: "a1".to_string(),
+        ..Default::default()
+    };
     let state = ReminderState {
         registration: registration("a1", "r"),
         ..Default::default()
@@ -209,7 +260,10 @@ fn items_carry_tenant_namespace_and_scope_shard() {
     for item in items {
         assert_eq!(item["tenant_id"].as_s().unwrap(), "tenant");
         assert_eq!(item["namespace"].as_s().unwrap(), "ns");
-        assert!(item["scope_shard"].as_s().unwrap().starts_with("6.tenant/2.ns#"));
+        assert!(item["scope_shard"]
+            .as_s()
+            .unwrap()
+            .starts_with("6.tenant/2.ns#"));
         assert!(item["pk"].as_s().unwrap().starts_with("6.tenant/2.ns/"));
     }
 }

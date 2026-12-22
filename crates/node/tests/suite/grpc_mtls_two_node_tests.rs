@@ -23,7 +23,9 @@ use plexspaces_grpc_middleware::CertificateGenerator;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::node::v1::node_service_client::NodeServiceClient;
 use plexspaces_proto::node::v1::node_service_server::NodeServiceServer;
-use plexspaces_proto::node::v1::{PingRequest, PingResponse, ReleaseSpec, RuntimeConfig, SecurityConfig};
+use plexspaces_proto::node::v1::{
+    PingRequest, PingResponse, ReleaseSpec, RuntimeConfig, SecurityConfig,
+};
 use plexspaces_proto::security::v1::MtlsConfig;
 use plexspaces_services::node_service::NodeServiceImpl;
 use plexspaces_test_utils::test_db::TestDb;
@@ -60,7 +62,10 @@ fn cert_set_valid_between(san: &str, not_before: SystemTime, not_after: SystemTi
     cert_set_from(dir, paths)
 }
 
-fn cert_set_from(dir: tempfile::TempDir, paths: plexspaces_grpc_middleware::CertificatePaths) -> CertSet {
+fn cert_set_from(
+    dir: tempfile::TempDir,
+    paths: plexspaces_grpc_middleware::CertificatePaths,
+) -> CertSet {
     let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
     CertSet {
         ca: path(&paths.ca_cert),
@@ -95,7 +100,8 @@ async fn serve_peer(server: &CertSet, client_ca: &CertSet) -> Peer {
         "mtls-node2".to_string(),
         tokio::time::Instant::now(),
         host_metrics,
-        process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+        process_sampler,
+        std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     );
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
@@ -119,7 +125,12 @@ async fn serve_peer(server: &CertSet, client_ca: &CertSet) -> Peer {
             .add_service(NodeServiceServer::new(nodes))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    Peer { address, calls, _node: node, _db: db }
+    Peer {
+        address,
+        calls,
+        _node: node,
+        _db: db,
+    }
 }
 
 /// Node 1 with outbound mTLS configured from the release spec: trusts `ca`, presents `cert`/`key`.
@@ -163,8 +174,15 @@ fn ping_request() -> PingRequest {
 
 /// Node 1 pings `address` through the pooled connection manager its production wiring built.
 async fn ping_from(node1: &Node, address: &str) -> Result<PingResponse, tonic::Status> {
-    let connections = node1.service_locator().get_grpc_connection_manager().await.unwrap();
-    assert!(connections.has_mtls(), "the release spec's mtls section reached the manager");
+    let connections = node1
+        .service_locator()
+        .get_grpc_connection_manager()
+        .await
+        .unwrap();
+    assert!(
+        connections.has_mtls(),
+        "the release spec's mtls section reached the manager"
+    );
     let channel = connections
         .get_node_service_connection("mtls-node2", address)
         .await
@@ -181,7 +199,9 @@ async fn a_node_with_a_certificate_of_the_peers_ca_reaches_the_peer() {
     let peer = serve_peer(&certs, &certs).await;
     let (node1, _db) = node_with_mtls(&certs.ca, &certs.cert, &certs.key).await;
 
-    let response = ping_from(&node1, &peer.address).await.expect("mutual TLS call succeeds");
+    let response = ping_from(&node1, &peer.address)
+        .await
+        .expect("mutual TLS call succeeds");
 
     assert_eq!(response.node_id, "mtls-node2");
     assert_eq!(response.sequence_number, 7);
@@ -193,7 +213,11 @@ async fn a_node_with_a_certificate_of_the_peers_ca_reaches_the_peer() {
 /// reports as `Unknown`; the code is the contract, not tonic's rendering of the error.
 fn assert_refused_at_handshake(status: &tonic::Status, peer: &Peer) {
     assert_eq!(status.code(), tonic::Code::Unknown, "{status}");
-    assert_eq!(peer.calls.load(Ordering::SeqCst), 0, "no call passed the handshake");
+    assert_eq!(
+        peer.calls.load(Ordering::SeqCst),
+        0,
+        "no call passed the handshake"
+    );
 }
 
 #[tokio::test]
@@ -243,14 +267,20 @@ async fn a_node_refuses_a_peer_whose_certificate_does_not_name_the_verified_host
     let status = ping_from(&node1, &peer.address).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
-    assert_eq!(peer.calls.load(Ordering::SeqCst), 0, "node 1 never sent a call to the peer");
+    assert_eq!(
+        peer.calls.load(Ordering::SeqCst),
+        0,
+        "node 1 never sent a call to the peer"
+    );
 }
 
 const DAY: Duration = Duration::from_secs(86_400);
 
 /// Node 1 trusts the server's CA and presents `client` (issued by the CA the peer trusts for
 /// clients); the peer's server certificate is valid, so only the client certificate can fail.
-async fn ping_with_client_certificate(client: &CertSet) -> (Result<PingResponse, tonic::Status>, Peer) {
+async fn ping_with_client_certificate(
+    client: &CertSet,
+) -> (Result<PingResponse, tonic::Status>, Peer) {
     let server = cert_set(VERIFIED_NAME);
     let peer = serve_peer(&server, client).await;
     let (node1, _db) = node_with_mtls(&server.ca, &client.cert, &client.key).await;
@@ -290,7 +320,11 @@ async fn a_node_refuses_a_peer_whose_certificate_has_expired() {
     let status = ping_from(&node1, &peer.address).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
-    assert_eq!(peer.calls.load(Ordering::SeqCst), 0, "node 1 never sent a call to the peer");
+    assert_eq!(
+        peer.calls.load(Ordering::SeqCst),
+        0,
+        "node 1 never sent a call to the peer"
+    );
 }
 
 #[tokio::test]
@@ -304,7 +338,11 @@ async fn a_node_does_not_trust_a_peer_whose_certificate_is_of_another_ca() {
     let status = ping_from(&node1, &peer.address).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
-    assert_eq!(peer.calls.load(Ordering::SeqCst), 0, "node 1 never sent a call to the impostor");
+    assert_eq!(
+        peer.calls.load(Ordering::SeqCst),
+        0,
+        "node 1 never sent a call to the impostor"
+    );
 }
 
 /// Node 2 as a real node: `Node::start` with `inbound_tls: mtls` terminates TLS in its own
@@ -357,8 +395,15 @@ async fn start_real_peer(server: &CertSet, client_ca: &CertSet) -> RealPeer {
         let node = node.clone();
         async move { node.start().await }
     });
-    node.wait_ready().await.expect("the node with inbound mTLS becomes ready");
-    RealPeer { address: format!("https://127.0.0.1:{port}"), node, task, _db: db }
+    node.wait_ready()
+        .await
+        .expect("the node with inbound mTLS becomes ready");
+    RealPeer {
+        address: format!("https://127.0.0.1:{port}"),
+        node,
+        task,
+        _db: db,
+    }
 }
 
 impl RealPeer {
@@ -374,7 +419,9 @@ async fn a_real_node_with_inbound_mtls_serves_a_peer_with_a_certificate_of_its_c
     let peer = start_real_peer(&certs, &certs).await;
     let (node1, _db) = node_with_mtls(&certs.ca, &certs.cert, &certs.key).await;
 
-    let response = ping_from(&node1, &peer.address).await.expect("mutual TLS call succeeds");
+    let response = ping_from(&node1, &peer.address)
+        .await
+        .expect("mutual TLS call succeeds");
 
     assert_eq!(response.node_id, "mtls-node2");
     assert_eq!(response.sequence_number, 7);

@@ -39,13 +39,13 @@ pub use plexspaces_actor as actor; // Pillar 2: Erlang/OTP actors
 pub use plexspaces_actor as core; // Core types (ActorId, ActorContext, etc.) — merged into actor
 pub use plexspaces_actor::behavior; // OTP-style behaviors
 pub use plexspaces_actor::supervisor as supervision; // Pillar 2: Fault tolerance (merged into actor crate)
-pub use plexspaces_facet as facet; // Dynamic behavior composition
-pub use plexspaces_keyvalue as keyvalue;
-pub use plexspaces_tuplespace::crdt as lattice;
 pub use plexspaces_channel::mailbox; // Actor mailboxes
-pub use plexspaces_node as node; // Distribution and clustering
+pub use plexspaces_facet as facet; // Dynamic behavior composition
 pub use plexspaces_journaling as journal; // Pillar 3: Durable execution
-pub use plexspaces_tuplespace as tuplespace; // Pillar 1: Universal coordination // Storage backend for registry and coordination
+pub use plexspaces_keyvalue as keyvalue;
+pub use plexspaces_node as node; // Distribution and clustering
+pub use plexspaces_tuplespace as tuplespace;
+pub use plexspaces_tuplespace::crdt as lattice; // Pillar 1: Universal coordination // Storage backend for registry and coordination
 
 // Re-export proto definitions from the proto crate (if available)
 pub use plexspaces_proto as proto;

@@ -18,7 +18,6 @@
 
 //! Service initialization for [`ServiceLocatorImpl`].
 //!
-//! ## Purpose
 //! Builds and registers every service a node needs (storage backends, journaling,
 //! actor registry/factory/service, facet registry, tuplespace, gRPC connection manager,
 //! metrics) from a `ReleaseSpec`. Split out of `service_locator.rs` so each initialization
@@ -51,25 +50,29 @@ use tokio::sync::Notify;
 
 use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
 use plexspaces_actor::facet_factories::{
-    EventEmitterFacetFactory, HttpClientFacetFactory, KeyValueFacetFactory,
-    BlobStorageFacetFactory, SecretsFacetFactory, StatelessWorkerFacetFactory, StreamingFacetFactory, TransactionFacetFactory, LocatorOutboundHttpClient, LockFacetFactory, LoggingFacetFactory, MetricsFacetFactory, ProcessGroupFacetFactory,
-    RegistryFacetFactory,
+    BlobStorageFacetFactory, EventEmitterFacetFactory, HttpClientFacetFactory,
+    KeyValueFacetFactory, LocatorOutboundHttpClient, LockFacetFactory, LoggingFacetFactory,
+    MetricsFacetFactory, ProcessGroupFacetFactory, RegistryFacetFactory, SecretsFacetFactory,
+    StatelessWorkerFacetFactory, StreamingFacetFactory, TransactionFacetFactory,
 };
 use plexspaces_actor::facet_service_wrapper::{
     FacetManagerServiceWrapper, FacetRegistryServiceWrapper,
 };
+use plexspaces_actor::object_registry::ObjectRegistryImpl;
 use plexspaces_actor::process_groups::ProcessGroupRegistry;
-use plexspaces_actor::{ActorFactory, ActorRegistry, ClientsManager, GrpcConnectionManager, ObjectRegistry, ServiceLocator, VirtualActorManager};
+use plexspaces_actor::{
+    ActorFactory, ActorRegistry, ClientsManager, GrpcConnectionManager, ObjectRegistry,
+    ServiceLocator, VirtualActorManager,
+};
 use plexspaces_common::KeyValueStore;
 use plexspaces_common::RequestContextExt;
 use plexspaces_facet::FacetRegistry;
 use plexspaces_journaling::{
-    create_journal_storage_from_shared_db, DurabilityFacetFactory,
-    ExecutionTraceFacetFactory, JournalStorage, ReminderFacetFactory, ReminderService,
-    SchemaValidationFacetFactory, TimerFacetFactory, VirtualActorFacetFactory,
+    create_journal_storage_from_shared_db, DurabilityFacetFactory, ExecutionTraceFacetFactory,
+    JournalStorage, ReminderFacetFactory, ReminderService, SchemaValidationFacetFactory,
+    TimerFacetFactory, VirtualActorFacetFactory,
 };
 use plexspaces_keyvalue::locks::LockManager;
-use plexspaces_actor::object_registry::ObjectRegistryImpl;
 use plexspaces_proto::node::v1::{NodeConfig, ReleaseSpec, RuntimeConfig};
 use plexspaces_proto::storage::v1::SharedDbConfig;
 
@@ -188,7 +191,12 @@ async fn init_stores(
 
     let kv_store = plexspaces_keyvalue::create_keyvalue_store_from_runtime(runtime)
         .await
-        .unwrap_or_else(|e| fatal("Failed to initialize KeyValue store from RuntimeConfig.db", e));
+        .unwrap_or_else(|e| {
+            fatal(
+                "Failed to initialize KeyValue store from RuntimeConfig.db",
+                e,
+            )
+        });
 
     // The repository owns the locator's clock; the registry reads time through it.
     let repo = plexspaces_actor::object_registry::create_repository_from_shared_db(
@@ -196,7 +204,12 @@ async fn init_stores(
         locator.clock(),
     )
     .await
-    .unwrap_or_else(|e| fatal("Failed to initialize Object Registry from RuntimeConfig.db", e));
+    .unwrap_or_else(|e| {
+        fatal(
+            "Failed to initialize Object Registry from RuntimeConfig.db",
+            e,
+        )
+    });
     let object_registry = Arc::new(ObjectRegistryImpl::new(repo));
     let object_registry_trait: Arc<dyn ObjectRegistry> = object_registry.clone();
 
@@ -277,19 +290,29 @@ async fn init_actor_registry(
 ) -> Arc<ActorRegistry> {
     let limits = actor_quota_limits(actor_quota);
     let actor_registry = Arc::new(
-        ActorRegistry::new(node_id.to_string(), stores.object_registry_trait.clone(), metrics_service)
-            .with_actor_quota(limits),
+        ActorRegistry::new(
+            node_id.to_string(),
+            stores.object_registry_trait.clone(),
+            metrics_service,
+        )
+        .with_actor_quota(limits),
     );
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), locator.clock()));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+        actor_registry.clone(),
+        locator.clock(),
+    ));
     let facet_manager = actor_registry.facet_manager().clone();
     actor_registry
         .set_virtual_actor_manager(virtual_actor_manager.clone())
         .await;
     let facet_manager_wrapper = Arc::new(FacetManagerServiceWrapper::new(facet_manager));
 
-    locator.register_object_registry(stores.object_registry_trait.clone())
+    locator
+        .register_object_registry(stores.object_registry_trait.clone())
         .await;
-    locator.register_actor_registry(actor_registry.clone()).await;
+    locator
+        .register_actor_registry(actor_registry.clone())
+        .await;
     locator
         .register_virtual_actor_manager(virtual_actor_manager)
         .await;
@@ -312,9 +335,9 @@ async fn init_node_registry(
         Some(locator_trait),
         locator.clock(),
     ));
-    node_registry.swim().set_reachability(plexspaces_common::reachability::ReachabilitySink::spawn(
-        locator.event_bus(),
-    ));
+    node_registry.swim().set_reachability(
+        plexspaces_common::reachability::ReachabilitySink::spawn(locator.event_bus()),
+    );
     locator.register_node_registry(node_registry).await;
     tracing::info!("NodeRegistry initialized for node discovery and SWIM protocol");
 }
@@ -329,8 +352,7 @@ async fn init_actor_services(
     metrics_service: Arc<crate::metrics_service::MetricsServiceImpl>,
 ) -> ActorServices {
     let locator_trait: Arc<dyn ServiceLocator> = locator.clone();
-    let actor_factory_impl =
-        ActorFactoryImpl::new_arc(locator_trait, channel_repository).await;
+    let actor_factory_impl = ActorFactoryImpl::new_arc(locator_trait, channel_repository).await;
     locator
         .register_actor_factory_impl(actor_factory_impl.clone())
         .await;
@@ -343,9 +365,10 @@ async fn init_actor_services(
     // `ActorRegistry::tell` routes remote IDs through the embedded `ActorService`, forwarding
     // the caller `RequestContext` on gRPC metadata. Wiring the same instance used by the
     // locator makes registry-initiated delivery work without `Node::start()`.
-    actor_registry.set_actor_service(actor_service.clone()).await;
-    locator.register_actor_service(actor_service.clone())
+    actor_registry
+        .set_actor_service(actor_service.clone())
         .await;
+    locator.register_actor_service(actor_service.clone()).await;
     tracing::trace!(node_id = %node_id, "ActorServiceImpl registered for message routing");
 
     // Created here, not by the node, because the process-group facet factory needs it when the
@@ -396,44 +419,46 @@ fn register_core_facet_factories(
     registry.register("keyvalue".into(), Arc::new(KeyValueFacetFactory));
     registry.register(
         "http_client".into(),
-        Arc::new(HttpClientFacetFactory::new(Arc::new(LocatorOutboundHttpClient::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
-        )))),
+        Arc::new(HttpClientFacetFactory::new(Arc::new(
+            LocatorOutboundHttpClient::new(
+                locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
+            ),
+        ))),
     );
     registry.register(
         "blob_storage".into(),
         Arc::new(BlobStorageFacetFactory::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
         )),
     );
     registry.register(
         "secrets".into(),
         Arc::new(SecretsFacetFactory::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
         )),
     );
     registry.register(
         "transaction".into(),
         Arc::new(TransactionFacetFactory::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
         )),
     );
     registry.register(
         "streaming".into(),
         Arc::new(StreamingFacetFactory::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
         )),
     );
     registry.register(
         "stateless_worker".into(),
         Arc::new(StatelessWorkerFacetFactory::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
         )),
     );
     registry.register(
         "event_emitter".into(),
         Arc::new(EventEmitterFacetFactory::new(
-            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
         )),
     );
     registry.register("logging".into(), Arc::new(LoggingFacetFactory));
@@ -511,7 +536,8 @@ async fn init_facet_registry(
     register_journaling_facet_factories(&mut facet_registry, stores, actors, reminder_wake);
 
     let facet_registry = Arc::new(facet_registry);
-    locator.register_facet_registry(Arc::new(FacetRegistryServiceWrapper::new(
+    locator
+        .register_facet_registry(Arc::new(FacetRegistryServiceWrapper::new(
             facet_registry.clone(),
         )))
         .await;
@@ -526,8 +552,7 @@ async fn init_tuplespace(locator: &Arc<ServiceLocatorImpl>, runtime: &RuntimeCon
     let factory = plexspaces_tuplespace::create_tuplespace_factory_from_runtime(runtime)
         .await
         .unwrap_or_else(|e| fatal("failed to create TupleSpace factory", e));
-    locator.register_tuplespace_factory(Arc::new(factory))
-        .await;
+    locator.register_tuplespace_factory(Arc::new(factory)).await;
     tracing::trace!("TupleSpaceFactory registered");
 }
 
@@ -539,12 +564,18 @@ async fn init_elastic_pool(
     actors: &ActorServices,
     runtime: &RuntimeConfig,
 ) {
-    let templates = runtime.pools.iter().filter_map(|t| t.pool.clone()).collect();
+    let templates = runtime
+        .pools
+        .iter()
+        .filter_map(|t| t.pool.clone())
+        .collect();
     let quota = plexspaces_elastic_pool::PoolQuota::from_config(runtime.pool_quota.as_ref());
     let registry =
         plexspaces_elastic_pool::PoolRegistry::new(actors.factory.clone(), templates, quota)
             .unwrap_or_else(|e| fatal("Invalid RuntimeConfig.pools", e));
-    locator.register_elastic_pool_service(Arc::new(registry)).await;
+    locator
+        .register_elastic_pool_service(Arc::new(registry))
+        .await;
 }
 
 /// Registers the secrets provider of `RuntimeConfig.secrets` (behind the allow-list); a node
@@ -564,9 +595,16 @@ async fn init_outbound_http_client(clients: &ClientsManager, runtime: &RuntimeCo
         return;
     }
     let client = plexspaces_http_client::ResilientOutboundHttpClient::from_runtime_config(runtime)
-        .unwrap_or_else(|e| fatal("Invalid RuntimeConfig.service_links for outbound HTTP client", e));
+        .unwrap_or_else(|e| {
+            fatal(
+                "Invalid RuntimeConfig.service_links for outbound HTTP client",
+                e,
+            )
+        });
     if !client.is_empty() {
-        clients.register_outbound_http_client(Arc::new(client)).await;
+        clients
+            .register_outbound_http_client(Arc::new(client))
+            .await;
         tracing::info!(
             count = runtime.service_links.len(),
             "Registered outbound HTTP client from RuntimeConfig.service_links"
@@ -576,18 +614,18 @@ async fn init_outbound_http_client(clients: &ClientsManager, runtime: &RuntimeCo
 
 /// Publishes service links with `publish_to_registry` to the object registry so they can be
 /// discovered by link name.
-async fn publish_service_links(
-    stores: &Stores,
-    runtime: &RuntimeConfig,
-    node_id: &str,
-) {
+async fn publish_service_links(stores: &Stores, runtime: &RuntimeConfig, node_id: &str) {
     // system-scope: startup publication under the reserved internal tenant
     // `INTERNAL_PUBLICATION_TENANT` (see `RESERVED_TENANT_NAMES`), which no caller can hold.
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
         plexspaces_common::INTERNAL_PUBLICATION_TENANT.to_string(),
         "runtime".to_string(),
     );
-    for link in runtime.service_links.iter().filter(|l| l.publish_to_registry) {
+    for link in runtime
+        .service_links
+        .iter()
+        .filter(|l| l.publish_to_registry)
+    {
         if link.name.is_empty() || link.base_url.is_empty() {
             tracing::warn!("service_links: skip object-registry publish (empty name or base_url)");
             continue;
@@ -600,7 +638,9 @@ async fn publish_service_links(
         )
         .await
         {
-            Ok(()) => tracing::info!(link = %link.name, "Published service link to object-registry"),
+            Ok(()) => {
+                tracing::info!(link = %link.name, "Published service link to object-registry")
+            }
             Err(e) => tracing::warn!(
                 link = %link.name,
                 error = %e,
@@ -686,7 +726,11 @@ fn build_connection_manager(
         }
         return Arc::new(new_manager());
     }
-    match new_manager().with_mtls(&paths.ca_certificate, &paths.certificate, &paths.private_key) {
+    match new_manager().with_mtls(
+        &paths.ca_certificate,
+        &paths.certificate,
+        &paths.private_key,
+    ) {
         Ok(manager) => Arc::new(manager),
         Err(e) => {
             tracing::warn!(error = %e, "mTLS cert load failed, using plain gRPC");
@@ -721,16 +765,23 @@ pub(crate) async fn initialize_services_impl(
     let stores = init_stores(&locator, &config.runtime, shared_db, &node_id).await;
     let channel_repository = init_channel_repository(shared_db).await;
     if let Some(repository) = &channel_repository {
-        locator.register_channel_repository(repository.clone()).await;
+        locator
+            .register_channel_repository(repository.clone())
+            .await;
     }
 
     // Built before the actor registry, which admits the scope of every registering actor.
     let metrics_service = Arc::new(crate::metrics_service::MetricsServiceImpl::new(
         prometheus_handle,
     ));
-    let actor_registry =
-        init_actor_registry(&locator, &stores, &node_id, metrics_service.clone(), config.node.actor_quota.as_ref())
-            .await;
+    let actor_registry = init_actor_registry(
+        &locator,
+        &stores,
+        &node_id,
+        metrics_service.clone(),
+        config.node.actor_quota.as_ref(),
+    )
+    .await;
     init_node_registry(&locator, &stores, &config.node).await;
     let actors = init_actor_services(
         &locator,
@@ -751,7 +802,14 @@ pub(crate) async fn initialize_services_impl(
         init.register_security_config(security).await;
     }
     let auth_enabled = !locator.is_auth_disabled().await;
-    init_facet_registry(&locator, &stores, &actors, reminder_wake.clone(), auth_enabled).await;
+    init_facet_registry(
+        &locator,
+        &stores,
+        &actors,
+        reminder_wake.clone(),
+        auth_enabled,
+    )
+    .await;
     init_tuplespace(&locator, &config.runtime).await;
 
     init.register_node_config(config.node.clone()).await;
@@ -773,7 +831,8 @@ pub(crate) async fn initialize_services_impl(
         compression,
         config.runtime.security.as_ref(),
     );
-    init.register_grpc_connection_manager(connection_manager.clone()).await;
+    init.register_grpc_connection_manager(connection_manager.clone())
+        .await;
     let clients = Arc::new(ClientsManager::new(
         stores.object_registry_trait.clone(),
         locator
@@ -808,7 +867,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let generated = plexspaces_grpc_middleware::CertificateGenerator::new(dir.path())
             .unwrap()
-            .generate_server_cert("plexspaces.local", vec!["plexspaces.local".to_string()], None)
+            .generate_server_cert(
+                "plexspaces.local",
+                vec!["plexspaces.local".to_string()],
+                None,
+            )
             .unwrap();
         let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
         Certs {
@@ -836,10 +899,16 @@ mod tests {
         build_connection_manager(1, plexspaces_actor::GrpcCompression::default(), security)
     }
 
-    fn quota(default_max_actors: u32, overrides: &[(&str, u32)]) -> plexspaces_proto::node::v1::ActorQuota {
+    fn quota(
+        default_max_actors: u32,
+        overrides: &[(&str, u32)],
+    ) -> plexspaces_proto::node::v1::ActorQuota {
         plexspaces_proto::node::v1::ActorQuota {
             default_max_actors,
-            tenant_overrides: overrides.iter().map(|(tenant, max)| (tenant.to_string(), *max)).collect(),
+            tenant_overrides: overrides
+                .iter()
+                .map(|(tenant, max)| (tenant.to_string(), *max))
+                .collect(),
         }
     }
 
@@ -864,15 +933,24 @@ mod tests {
             provider: Some(Provider::Directory(DirectorySecrets {
                 path: dir.path().display().to_string(),
             })),
-            grants: vec![SecretGrant { tenant_id: "acme".into(), names: vec!["granted".into()] }],
+            grants: vec![SecretGrant {
+                tenant_id: "acme".into(),
+                names: vec!["granted".into()],
+            }],
         });
         init_secrets(&locator, &runtime).await;
         let provider = locator.get_secrets_provider().await.unwrap();
         let ctx = RequestContext::new_without_auth("acme".into(), "ns".into());
-        assert_eq!(provider.get(&ctx, "granted").await.unwrap().expose(), b"yes");
+        assert_eq!(
+            provider.get(&ctx, "granted").await.unwrap().expose(),
+            b"yes"
+        );
         let hidden = provider.get(&ctx, "hidden").await.unwrap_err();
         assert!(
-            matches!(hidden, plexspaces_common::secrets::SecretsError::NotFound(_)),
+            matches!(
+                hidden,
+                plexspaces_common::secrets::SecretsError::NotFound(_)
+            ),
             "the allow-list wraps the provider: {hidden:?}"
         );
     }

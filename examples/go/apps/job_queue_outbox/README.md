@@ -3,6 +3,8 @@
 Demonstrates the outbox pattern with AIMD concurrency control for reliable,
 flow-controlled message delivery from a coordinator to worker actors.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Features
 
 - **Outbox Dispatch** — Send messages to multiple targets via `host.Outbox().Dispatch()`
@@ -82,7 +84,7 @@ batchSize := plexspaces.WasmJSONExtractInt(payloadJSON, "batch_size")
 actorID := plexspaces.WasmJSONExtractStr(configJSON, "actor_id")
 ```
 
-See [TinyGo WASM Safety Rules](../../../../docs/polyglot.md#️-tinygo-wasm-json-and-fmt-safety-rules) for the full guide.
+See [TinyGo WASM Safety Rules](../../../../docs/polyglot.md#tinygo-rules) for the full guide.
 
 ## State Persistence
 

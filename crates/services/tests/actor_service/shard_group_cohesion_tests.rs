@@ -18,13 +18,13 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_actor::Message;
 use plexspaces_actor::{
     actor_context::ObjectRegistry as ObjectRegistryTrait, Actor as ActorTrait, ActorContext,
-    ActorRegistry, BehaviorError, BehaviorType, NodeRegistryTrait,
-    RequestContext, RequestContextExt,
+    ActorRegistry, BehaviorError, BehaviorType, NodeRegistryTrait, RequestContext,
+    RequestContextExt,
 };
-use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, CreateShardGroupRequest,
 };
@@ -136,7 +136,8 @@ fn test_request<T>(inner: T) -> Request<T> {
     // As the gRPC auth layer stamps it for a token that reaches every namespace.
     req.metadata_mut()
         .insert("x-allowed-namespaces", "*".parse().unwrap());
-    req.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    req.extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
     req
 }
 

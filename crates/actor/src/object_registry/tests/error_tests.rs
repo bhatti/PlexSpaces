@@ -23,10 +23,7 @@ use super::*;
 #[test]
 fn repository_errors_map_to_registry_errors() {
     let cases = [
-        (
-            RepositoryError::NotFound("a".into()),
-            "Object not found: a",
-        ),
+        (RepositoryError::NotFound("a".into()), "Object not found: a"),
         (
             RepositoryError::AlreadyExists("b".into()),
             "Object already registered: b",
@@ -43,6 +40,9 @@ fn repository_errors_map_to_registry_errors() {
         ),
     ];
     for (repository_error, expected) in cases {
-        assert_eq!(ObjectRegistryError::from(repository_error).to_string(), expected);
+        assert_eq!(
+            ObjectRegistryError::from(repository_error).to_string(),
+            expected
+        );
     }
 }

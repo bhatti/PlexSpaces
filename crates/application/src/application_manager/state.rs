@@ -46,7 +46,10 @@ pub(super) struct AppKey {
 
 impl AppKey {
     pub(super) fn new(tenant_id: &str, name: &str) -> Self {
-        Self { tenant_id: tenant_id.to_string(), name: name.to_string() }
+        Self {
+            tenant_id: tenant_id.to_string(),
+            name: name.to_string(),
+        }
     }
 }
 
@@ -87,7 +90,9 @@ impl RestartBudget {
             return Ok(None);
         };
         let duration = |field: &str, value: Option<&prost_types::Duration>, default| {
-            let Some(value) = value else { return Ok(default) };
+            let Some(value) = value else {
+                return Ok(default);
+            };
             let valid = value.nanos == 0
                 && (0..=Self::MAX_DURATION.as_secs() as i64).contains(&value.seconds);
             if !valid {
@@ -110,7 +115,8 @@ impl RestartBudget {
 
     /// Takes one restart if the window has room, and says whether it did.
     pub(super) fn take(&mut self, now: tokio::time::Instant) -> bool {
-        self.taken.retain(|at| now.saturating_duration_since(*at) < self.window);
+        self.taken
+            .retain(|at| now.saturating_duration_since(*at) < self.window);
         if self.taken.len() >= self.max_restarts as usize {
             return false;
         }
@@ -175,7 +181,8 @@ pub struct ApplicationManagerImpl {
     /// The node's metrics service, which gives a registered application's scope its own series.
     /// Set once by the node after service initialization (the manager is built before the
     /// metrics service exists); until then, and in tests, no scope is admitted.
-    pub(super) metric_admission: Arc<std::sync::OnceLock<Arc<dyn plexspaces_actor::MetricScopeAdmission>>>,
+    pub(super) metric_admission:
+        Arc<std::sync::OnceLock<Arc<dyn plexspaces_actor::MetricScopeAdmission>>>,
     /// Last gauge values published per application, in `GAUGE_NAMES` order.
     pub(super) published_gauges: Arc<std::sync::Mutex<HashMap<AppKey, [f64; GAUGE_NAMES.len()]>>>,
     /// Source of [`ApplicationInstance::sequence`].
@@ -253,12 +260,8 @@ impl ApplicationManagerImpl {
 
     /// Get node context (for behavior re-registration during reactivation)
     ///
-    /// ## Purpose
     /// Returns the ApplicationNode stored in node_context, which is needed
     /// to call register_behaviors_from_supervisor_tree during actor reactivation.
-    ///
-    /// ## Returns
-    /// Some(ApplicationNode) if set, None otherwise
     pub async fn get_node_context(&self) -> Option<Arc<dyn ApplicationNode>> {
         let ctx = self.node_context.read().await;
         ctx.clone()
@@ -266,17 +269,8 @@ impl ApplicationManagerImpl {
 
     /// Access application instance for downcasting (node-specific functionality)
     ///
-    /// ## Purpose
     /// Allows node-specific code to access the application instance for downcasting
     /// to SpecApplication or WasmApplication.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only applications of its tenant are visible
-    /// * `name` - Application name
-    /// * `f` - Closure that receives the application as `&dyn Application`
-    ///
-    /// ## Returns
-    /// Result of the closure, or None if the tenant has no such application
     pub async fn with_application<F, R>(&self, ctx: &RequestContext, name: &str, f: F) -> Option<R>
     where
         F: FnOnce(&dyn Application) -> Option<R>,
@@ -318,20 +312,28 @@ mod restart_budget_tests {
         window: Option<prost_types::Duration>,
         backoff: Option<prost_types::Duration>,
     ) -> ApplicationRestartPolicy {
-        ApplicationRestartPolicy { max_restarts, window, backoff }
+        ApplicationRestartPolicy {
+            max_restarts,
+            window,
+            backoff,
+        }
     }
 
     #[test]
     fn no_policy_or_zero_restarts_means_no_budget() {
         assert!(RestartBudget::resolve("app", None).unwrap().is_none());
         let none_allowed = policy(0, secs(5, 0), None);
-        assert!(RestartBudget::resolve("app", Some(&none_allowed)).unwrap().is_none());
+        assert!(RestartBudget::resolve("app", Some(&none_allowed))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn a_missing_or_zero_duration_takes_the_default() {
         for declared in [policy(1, None, None), policy(1, secs(0, 0), secs(0, 0))] {
-            let budget = RestartBudget::resolve("app", Some(&declared)).unwrap().unwrap();
+            let budget = RestartBudget::resolve("app", Some(&declared))
+                .unwrap()
+                .unwrap();
             assert_eq!(budget.window, Duration::from_secs(60));
             assert_eq!(budget.backoff, Duration::from_secs(1));
         }
@@ -341,7 +343,10 @@ mod restart_budget_tests {
     fn an_hour_is_accepted_and_a_second_more_is_refused() {
         let ok = RestartBudget::resolve("app", Some(&policy(1, secs(3600, 0), secs(3600, 0))));
         assert_eq!(ok.unwrap().unwrap().window, Duration::from_secs(3600));
-        for bad in [policy(1, secs(3601, 0), None), policy(1, None, secs(3601, 0))] {
+        for bad in [
+            policy(1, secs(3601, 0), None),
+            policy(1, None, secs(3601, 0)),
+        ] {
             assert!(matches!(
                 RestartBudget::resolve("app", Some(&bad)),
                 Err(ApplicationError::ConfigError(_))
@@ -359,8 +364,9 @@ mod restart_budget_tests {
 
     #[tokio::test(start_paused = true)]
     async fn restarts_are_taken_until_the_window_is_full_and_again_once_it_slides() {
-        let mut budget =
-            RestartBudget::resolve("app", Some(&policy(2, secs(10, 0), None))).unwrap().unwrap();
+        let mut budget = RestartBudget::resolve("app", Some(&policy(2, secs(10, 0), None)))
+            .unwrap()
+            .unwrap();
         let start = tokio::time::Instant::now();
 
         assert!(budget.take(start));

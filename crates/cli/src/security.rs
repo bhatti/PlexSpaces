@@ -27,17 +27,9 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-/// Generate mTLS certificates
+/// Writes a CA and a server certificate for node-to-node mTLS.
 ///
-/// ## Purpose
-/// Generates CA and server certificates for mTLS authentication.
-/// Uses rcgen to create proper X.509 certificates.
-///
-/// ## Arguments
-/// * `output_dir` - Directory to save certificates (default: ./certs)
-/// * `ca_common_name` - Common name for CA certificate (default: "PlexSpaces CA")
-/// * `server_common_name` - Common name for server certificate (default: "PlexSpaces Server")
-/// * `validity_days` - Validity in days for server certificate (default: 90)
+/// Defaults: `./certs`, CA name "PlexSpaces CA", server name "PlexSpaces Server", 90 days.
 pub async fn generate_mtls_certificates(
     output_dir: Option<PathBuf>,
     ca_common_name: Option<String>,
@@ -85,30 +77,38 @@ fn print_mtls_usage(
 ) {
     println!("\n✅ mTLS certificates generated successfully!");
     println!("\nTo use these certificates, set environment variables:");
-    println!("  export PLEXSPACES_MTLS_CA_CERT=\"{}\"", ca_cert_path.display());
-    println!("  export PLEXSPACES_MTLS_SERVER_CERT=\"{}\"", server_cert_path.display());
-    println!("  export PLEXSPACES_MTLS_SERVER_KEY=\"{}\"", server_key_path.display());
+    println!(
+        "  export PLEXSPACES_MTLS_CA_CERT=\"{}\"",
+        ca_cert_path.display()
+    );
+    println!(
+        "  export PLEXSPACES_MTLS_SERVER_CERT=\"{}\"",
+        server_cert_path.display()
+    );
+    println!(
+        "  export PLEXSPACES_MTLS_SERVER_KEY=\"{}\"",
+        server_key_path.display()
+    );
     println!("\nOr configure in release.yaml (the file wins over the environment):");
     println!("  runtime:");
     println!("    security:");
     println!("      mtls:");
     println!("        enable_mtls: true");
     println!("        ca_certificate: \"{}\"", ca_cert_path.display());
-    println!("        client_certificate: \"{}\"", server_cert_path.display());
-    println!("        client_private_key: \"{}\"", server_key_path.display());
+    println!(
+        "        client_certificate: \"{}\"",
+        server_cert_path.display()
+    );
+    println!(
+        "        client_private_key: \"{}\"",
+        server_key_path.display()
+    );
 }
 
-/// Generate default release configuration
+/// Writes a default release config YAML to edit.
 ///
-/// ## Purpose
-/// Generates a default ReleaseSpec configuration file in YAML format that can be customized.
-///
-/// ## Arguments
-/// * `output_path` - Path to save release config (default: release.yaml)
-/// * `release_name` - Release name (default: "plexspaces-cluster")
-/// * `release_version` - Release version (default: "1.0.0")
-/// * `node_id` - Node ID (default: "node-1")
-/// * `listen_addr` - Listen address (default: "0.0.0.0:8000")
+/// Defaults: `release.yaml`, release "plexspaces-cluster" 1.0.0, node "node-1", listen
+/// `0.0.0.0:8000`.
 pub async fn generate_release_config(
     output_path: Option<PathBuf>,
     release_name: Option<String>,
@@ -293,7 +293,8 @@ mod tests {
         let claims = spec(&["a", "*"]).into_claims(chrono::Utc::now()).unwrap();
         let token = plexspaces_grpc_middleware::sign_jwt_with_keypair(&key, &claims).unwrap();
 
-        let decoded = plexspaces_grpc_middleware::validate_jwt_token_with_keypair(&key, &token).unwrap();
+        let decoded =
+            plexspaces_grpc_middleware::validate_jwt_token_with_keypair(&key, &token).unwrap();
 
         assert_eq!(decoded.namespaces, vec!["a".to_string(), "*".to_string()]);
         assert_eq!(decoded.tenant_id, "tenant-1");
@@ -304,7 +305,10 @@ mod tests {
         for hours in [0, u32::MAX] {
             let mut token = spec(&[]);
             token.exp_hours = hours;
-            let error = token.into_claims(chrono::Utc::now()).unwrap_err().to_string();
+            let error = token
+                .into_claims(chrono::Utc::now())
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("--exp-hours"), "{hours}: {error}");
         }
     }
@@ -345,7 +349,10 @@ mod tests {
         let mut empty = spec(&[]);
         empty.tenant_id = String::new();
         let err = empty.into_claims(chrono::Utc::now()).unwrap_err();
-        assert_eq!(err.root_cause().downcast_ref::<ScopeNameError>(), Some(&ScopeNameError::Empty));
+        assert_eq!(
+            err.root_cause().downcast_ref::<ScopeNameError>(),
+            Some(&ScopeNameError::Empty)
+        );
     }
 
     #[test]
@@ -428,10 +435,17 @@ mod tests {
         );
         let yaml = build_release_config_yaml(&release_spec, "node-1", "0.0.0.0:8000", "/app/certs");
 
-        for key in ["global_timeout_seconds", "grace_period_seconds", "grpc_drain_timeout_seconds"] {
+        for key in [
+            "global_timeout_seconds",
+            "grace_period_seconds",
+            "grpc_drain_timeout_seconds",
+        ] {
             assert!(yaml.contains(key), "{key}");
         }
-        assert!(yaml.contains("grace_period_seconds: 25"), "default grace period");
+        assert!(
+            yaml.contains("grace_period_seconds: 25"),
+            "default grace period"
+        );
         assert!(!yaml.contains("graceful_timeout_seconds"));
         assert!(!yaml.contains("force_timeout_seconds"));
         assert!(!yaml.contains("PLEXSPACES_JWT_SECRET"));
@@ -476,16 +490,8 @@ fn load_signing_key(
         .context("Failed to load JWT key pair from private key file")
 }
 
-/// Create a JWT token for API authentication
-///
-/// ## Purpose
-/// Generates a JWT with tenant_id, roles, groups, and is_admin for use with
-/// HTTP (Authorization: Bearer) or gRPC metadata. Token is signed with the
-/// ES256 private key and validated by the same key pair on the node.
-///
-/// ## Arguments
-/// * `spec` - The claims to put in the token (see [`JwtTokenSpec`])
-/// * `private_key_file` - Path to ES256 PEM file (from --private-key-file or PLEXSPACES_JWT_PRIVATE_KEY_FILE)
+/// Prints an ES256-signed JWT for `Authorization: Bearer` or gRPC metadata; the node verifies it
+/// with the same key pair. `private_key_file` overrides `PLEXSPACES_JWT_PRIVATE_KEY_FILE`.
 pub async fn create_jwt_token(spec: JwtTokenSpec, private_key_file: Option<String>) -> Result<()> {
     let key_pair = load_signing_key(private_key_file)?;
     let claims = spec.into_claims(chrono::Utc::now())?;

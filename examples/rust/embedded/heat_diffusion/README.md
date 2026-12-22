@@ -64,14 +64,14 @@ cd examples/rust/embedded/heat_diffusion
 ./test.sh
 ```
 
-Optional: pass a port or list of `host:port` for multi-node convention (see [Multi-node and realistic benchmarks](../../../README.md#multi-node-and-realistic-benchmarks-plan)):
+Optional: pass a port or list of `host:port` for the multi-node convention (see [Scaling benchmark conventions](../../../README.md#scaling-benchmark-conventions)):
 
 ```bash
 ./test.sh 8091
 ./test.sh "localhost:8091 localhost:8094"
 ```
 
-Currently the example runs a single in-process node; `PLEXSPACES_PEERS` is set when a list is given for future use. Run directly: `cargo run`
+Currently the example runs a single in-process node; `PLEXSPACES_PEERS` is set when a list is given but the binary does not read it. Run directly: `cargo run`
 
 ## Multi-node: one run, work split across nodes (leader-worker / data-parallel)
 
@@ -85,9 +85,9 @@ Multi-node parallelization means **one** simulation run with work **split across
 
 Today all 8 regions run on **one node**. True multi-node would be: **one** run, with regions **placed on different nodes** (e.g. regions 0–2 on node A, 3–5 on node B, 6–7 on node C). The driver (or a leader) would spawn region actors on the right nodes (via **remote spawn**: `ActorService.SpawnActor` on each node’s gRPC channel), then send compute to each region’s canonical actor ID such as `region-3//grid_region::heat@node-b`. TupleSpace would need shared backing across nodes (shared DB) or be replaced with direct message passing between neighbor regions.
 
-### Testing with multiple nodes (future)
+### Testing with multiple nodes
 
-The test script accepts an optional **host:port list** and sets **`PLEXSPACES_PEERS`** for a future binary that connects to other nodes (e.g. **ConnectNodes**), spawns region actors on those nodes, and runs the **same** single simulation with work split across nodes. See [What multi-node parallelization means](../../../README.md#what-multi-node-parallelization-means-one-run-work-split) and [Multi-node and realistic benchmarks](../../../README.md#multi-node-and-realistic-benchmarks-plan).
+The test script accepts an optional **host:port list** and sets **`PLEXSPACES_PEERS`** for a binary that would connect to other nodes (e.g. **ConnectNodes**), spawns region actors on those nodes, and runs the **same** single simulation with work split across nodes.
 
 ## Expected Output
 
@@ -149,7 +149,7 @@ Step 2: Run diffusion with TupleSpace ghost cell exchange
 
 ## Design Principles
 
-- **Abstractions/APIs**: Uses SDK only (see [Example evaluation](../../../README.md#example-evaluation-right-abstractions--apis--sdks)): `#[gen_server_actor]`, `spawn()`, `GenServerRef`, TupleSpace; no ActorFactory or manual `Message::new`.
+- **Abstractions/APIs**: Uses SDK only: `#[gen_server_actor]`, `spawn()`, `GenServerRef`, TupleSpace; no ActorFactory or manual `Message::new`.
 - **SDK Patterns**: Use annotations and helpers, not low-level APIs
 - **Tenant Isolation**: Explicit RequestContext with tenant/namespace
 - **Observability**: CoordinationComputeTracker for metrics

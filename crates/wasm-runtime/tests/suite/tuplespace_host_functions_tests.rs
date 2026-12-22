@@ -27,7 +27,10 @@ mod tests {
 
     fn create_test_tuplespace() -> Arc<dyn plexspaces_actor::TupleSpaceProvider> {
         // Create an in-memory tuplespace for testing
-        Arc::new(TupleSpace::with_tenant_namespace("test-tenant", "test-namespace"))
+        Arc::new(TupleSpace::with_tenant_namespace(
+            "test-tenant",
+            "test-namespace",
+        ))
     }
 
     #[tokio::test]
@@ -359,8 +362,7 @@ mod tests {
         // ARRANGE
         let tuplespace_provider = create_test_tuplespace();
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
-        let mut tuplespace_impl =
-            TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id);
+        let mut tuplespace_impl = TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id);
 
         // ACT: write every WIT field type; the host converts it to the internal tuple
         let wit_tuple = vec![
@@ -400,8 +402,7 @@ mod tests {
         // ARRANGE
         let tuplespace_provider = create_test_tuplespace();
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
-        let mut tuplespace_impl =
-            TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id);
+        let mut tuplespace_impl = TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id);
         // Matches the pattern below: exact, anything, then an integer
         tuplespace_provider
             .write(Tuple::new(vec![

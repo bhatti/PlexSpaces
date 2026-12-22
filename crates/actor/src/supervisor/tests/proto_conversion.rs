@@ -200,7 +200,10 @@ fn a_restart_window_outside_one_second_to_one_hour_is_refused() {
         let mut s = spec(ProtoStrategy::SupervisionStrategyOneForOne as i32);
         s.max_restart_window = Some(prost_types::Duration { seconds, nanos: 0 });
         assert!(
-            matches!(SupervisionStrategy::try_from(&s), Err(SupervisorError::ConfigError(_))),
+            matches!(
+                SupervisionStrategy::try_from(&s),
+                Err(SupervisorError::ConfigError(_))
+            ),
             "{seconds}"
         );
     }
@@ -214,18 +217,37 @@ fn a_backoff_with_a_bad_duration_or_multiplier_is_refused() {
         exponential_backoff: Some(backoff),
         ..Default::default()
     };
-    let negative = prost_types::Duration { seconds: -1, nanos: 0 };
-    let huge = prost_types::Duration { seconds: i64::MAX, nanos: 0 };
+    let negative = prost_types::Duration {
+        seconds: -1,
+        nanos: 0,
+    };
+    let huge = prost_types::Duration {
+        seconds: i64::MAX,
+        nanos: 0,
+    };
     let cases = [
-        ExponentialBackoff { initial_delay: Some(negative), ..Default::default() },
-        ExponentialBackoff { max_delay: Some(huge), ..Default::default() },
-        ExponentialBackoff { backoff_multiplier: f64::NAN, ..Default::default() },
-        ExponentialBackoff { backoff_multiplier: 0.5, ..Default::default() },
+        ExponentialBackoff {
+            initial_delay: Some(negative),
+            ..Default::default()
+        },
+        ExponentialBackoff {
+            max_delay: Some(huge),
+            ..Default::default()
+        },
+        ExponentialBackoff {
+            backoff_multiplier: f64::NAN,
+            ..Default::default()
+        },
+        ExponentialBackoff {
+            backoff_multiplier: 0.5,
+            ..Default::default()
+        },
     ];
     for backoff in cases {
-        assert!(
-            matches!(RestartPolicy::try_from(&child(backoff)), Err(SupervisorError::ConfigError(_)))
-        );
+        assert!(matches!(
+            RestartPolicy::try_from(&child(backoff)),
+            Err(SupervisorError::ConfigError(_))
+        ));
     }
     // An unset (0) multiplier takes the default
     let unset = ExponentialBackoff::default();

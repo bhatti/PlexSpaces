@@ -23,17 +23,16 @@ use super::*;
 impl WorkflowExecutor {
     /// Execute choice step - conditional branching based on input
     ///
-    /// ## Implementation
     /// - Evaluates choices in order until one matches
     /// - Supports operators: equals, greater_than, less_than
     /// - Supports JSONPath-style variable extraction ($.field_name)
     /// - Takes default path if no choice matches
     /// - Completes workflow if no match and no default
     ///
-    /// ## Returns
+    /// # Returns
     /// Input value (choice doesn't transform data, just controls flow)
     ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if choice config is invalid; the step is recorded as failed
     pub(super) async fn execute_choice_step(
         &self,
@@ -43,17 +42,19 @@ impl WorkflowExecutor {
         input: Value,
         log: &ResumeLog,
     ) -> Result<StepOutcome, WorkflowError> {
-        let step_exec_id =
-            match self.begin_step(ctx, execution_id, step, &input, log).await? {
-                // A skipped choice re-derives its path from the decision it recorded
-                Begun::Reused(decision) => {
-                    return Ok(StepOutcome {
-                        output: input,
-                        decision: Some(decision),
-                    })
-                }
-                Begun::Started(id) => id,
-            };
+        let step_exec_id = match self
+            .begin_step(ctx, execution_id, step, &input, log)
+            .await?
+        {
+            // A skipped choice re-derives its path from the decision it recorded
+            Begun::Reused(decision) => {
+                return Ok(StepOutcome {
+                    output: input,
+                    decision: Some(decision),
+                })
+            }
+            Begun::Started(id) => id,
+        };
 
         match Self::select_branch(&step_config_value(step), &input) {
             Ok(decision) => {
@@ -148,5 +149,4 @@ impl WorkflowExecutor {
             ))),
         }
     }
-
 }

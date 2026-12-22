@@ -18,13 +18,11 @@
 
 //! Chooses and opens the workflow storage a node's runtime configuration names
 //!
-//! ## Purpose
 //! The node configures storage with `RuntimeConfig.db` (the shared database) and an optional
 //! `RuntimeConfig.workflow_provider` ([`StorageProviderConfig`]).
 //! [`create_workflow_storage_from_runtime`] turns either into an `Arc<dyn WorkflowStorage>`, so
-//! the callers (the dashboard service today) never name a backend.
+//! the callers (the dashboard service) never name a backend.
 //!
-//! ## Architecture Context
 //! The same resolution as the key-value factory (`plexspaces_keyvalue::config`): an unset
 //! provider means the shared `db`; `sqlite` and `postgres` use the connection the provider
 //! carries, or the shared `db` when it carries none; `dynamodb` needs a build with the
@@ -107,12 +105,16 @@ fn backend_from_db(
     match resolve_shared_db_backend(db)
         .map_err(|error| configuration_error(format!("invalid database: {error}")))?
     {
-        SharedDbBackend::Sqlite { connection_string, .. } => {
-            Ok(WorkflowBackend::Sqlite { connection_string, own_connection })
-        }
-        SharedDbBackend::Postgres { connection_string } => {
-            Ok(WorkflowBackend::Postgres { connection_string, own_connection })
-        }
+        SharedDbBackend::Sqlite {
+            connection_string, ..
+        } => Ok(WorkflowBackend::Sqlite {
+            connection_string,
+            own_connection,
+        }),
+        SharedDbBackend::Postgres { connection_string } => Ok(WorkflowBackend::Postgres {
+            connection_string,
+            own_connection,
+        }),
     }
 }
 
@@ -183,7 +185,9 @@ fn backend_from_provider(
 ) -> Result<WorkflowBackend, WorkflowError> {
     use storage_provider_config::Config;
     let missing = |kind: &str| {
-        configuration_error(format!("a {kind} workflow provider requires its {kind} block"))
+        configuration_error(format!(
+            "a {kind} workflow provider requires its {kind} block"
+        ))
     };
     match effective_storage_provider(provider) {
         StorageProvider::StorageProviderSqlite => match provider.config.as_ref() {
@@ -264,9 +268,14 @@ pub async fn create_workflow_storage_from_runtime(
 /// # Errors
 /// `WorkflowError::Storage` if the database cannot be migrated or reached, or if DynamoDB
 /// was not compiled in.
-pub async fn open_backend(backend: WorkflowBackend) -> Result<Arc<dyn WorkflowStorage>, WorkflowError> {
+pub async fn open_backend(
+    backend: WorkflowBackend,
+) -> Result<Arc<dyn WorkflowStorage>, WorkflowError> {
     match backend {
-        WorkflowBackend::Sqlite { connection_string, own_connection } => {
+        WorkflowBackend::Sqlite {
+            connection_string,
+            own_connection,
+        } => {
             // Opened first: it creates the file and its directory, which the migrator does not
             let storage = SqlWorkflowStorage::new_sqlite(&connection_string).await?;
             // Decision: an in-memory database is NOT migrated. The
@@ -279,16 +288,21 @@ pub async fn open_backend(backend: WorkflowBackend) -> Result<Arc<dyn WorkflowSt
             }
             Ok(Arc::new(storage))
         }
-        WorkflowBackend::Postgres { connection_string, own_connection } => {
+        WorkflowBackend::Postgres {
+            connection_string,
+            own_connection,
+        } => {
             let storage = SqlWorkflowStorage::new_postgres(&connection_string).await?;
             if own_connection {
                 migrate(&connection_string).await?;
             }
             Ok(Arc::new(storage))
         }
-        WorkflowBackend::DynamoDb { region, table_prefix, endpoint_url } => {
-            open_dynamodb(region, table_prefix, endpoint_url).await
-        }
+        WorkflowBackend::DynamoDb {
+            region,
+            table_prefix,
+            endpoint_url,
+        } => open_dynamodb(region, table_prefix, endpoint_url).await,
     }
 }
 
@@ -301,7 +315,9 @@ fn is_in_memory(connection_string: &str) -> bool {
 async fn migrate(connection_string: &str) -> Result<(), WorkflowError> {
     plexspaces_db::run_migrations(connection_string)
         .await
-        .map_err(|error| WorkflowError::Storage(format!("Workflow storage migration failed: {error}")))
+        .map_err(|error| {
+            WorkflowError::Storage(format!("Workflow storage migration failed: {error}"))
+        })
 }
 
 #[cfg(feature = "ddb-backend")]
@@ -340,19 +356,27 @@ mod tests {
         }
     }
 
-    fn provider(kind: StorageProvider, config: Option<storage_provider_config::Config>) -> StorageProviderConfig {
-        StorageProviderConfig { provider: kind as i32, config }
+    fn provider(
+        kind: StorageProvider,
+        config: Option<storage_provider_config::Config>,
+    ) -> StorageProviderConfig {
+        StorageProviderConfig {
+            provider: kind as i32,
+            config,
+        }
     }
 
     fn dynamodb() -> StorageProviderConfig {
         provider(
             StorageProvider::StorageProviderDynamodb,
-            Some(storage_provider_config::Config::Dynamodb(DynamoDbBackendConfig {
-                region: "us-east-1".to_string(),
-                table_prefix: "wf".to_string(),
-                endpoint_url: "http://localhost:8000".to_string(),
-                ..Default::default()
-            })),
+            Some(storage_provider_config::Config::Dynamodb(
+                DynamoDbBackendConfig {
+                    region: "us-east-1".to_string(),
+                    table_prefix: "wf".to_string(),
+                    endpoint_url: "http://localhost:8000".to_string(),
+                    ..Default::default()
+                },
+            )),
         )
     }
 
@@ -365,7 +389,10 @@ mod tests {
 
     #[test]
     fn an_unset_provider_selects_the_shared_database() {
-        let runtime = RuntimeConfig { db: Some(shared("sqlite:///tmp/x.db")), ..Default::default() };
+        let runtime = RuntimeConfig {
+            db: Some(shared("sqlite:///tmp/x.db")),
+            ..Default::default()
+        };
         assert_eq!(
             resolve_backend(&runtime).unwrap(),
             WorkflowBackend::Sqlite {
@@ -373,13 +400,22 @@ mod tests {
                 own_connection: false
             }
         );
-        let runtime = RuntimeConfig { db: Some(shared("postgres://u@h/db")), ..Default::default() };
+        let runtime = RuntimeConfig {
+            db: Some(shared("postgres://u@h/db")),
+            ..Default::default()
+        };
         assert!(matches!(
             resolve_backend(&runtime).unwrap(),
-            WorkflowBackend::Postgres { own_connection: false, .. }
+            WorkflowBackend::Postgres {
+                own_connection: false,
+                ..
+            }
         ));
         let error = message(resolve_backend(&RuntimeConfig::default()).unwrap_err());
-        assert!(error.contains("requires runtime.db or runtime.workflow_provider"), "{error}");
+        assert!(
+            error.contains("requires runtime.db or runtime.workflow_provider"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -388,10 +424,12 @@ mod tests {
             db: Some(shared("sqlite:///tmp/shared.db")),
             workflow_provider: Some(provider(
                 StorageProvider::StorageProviderSqlite,
-                Some(storage_provider_config::Config::Sqlite(SqliteBackendConfig {
-                    database_path: "/tmp/workflow.db".to_string(),
-                    ..Default::default()
-                })),
+                Some(storage_provider_config::Config::Sqlite(
+                    SqliteBackendConfig {
+                        database_path: "/tmp/workflow.db".to_string(),
+                        ..Default::default()
+                    },
+                )),
             )),
             ..Default::default()
         };
@@ -414,10 +452,15 @@ mod tests {
         };
         assert!(matches!(
             resolve_backend(&with_db).unwrap(),
-            WorkflowBackend::Sqlite { own_connection: false, .. }
+            WorkflowBackend::Sqlite {
+                own_connection: false,
+                ..
+            }
         ));
-        let without_db =
-            RuntimeConfig { workflow_provider: Some(untyped), ..Default::default() };
+        let without_db = RuntimeConfig {
+            workflow_provider: Some(untyped),
+            ..Default::default()
+        };
         assert!(message(resolve_backend(&without_db).unwrap_err()).contains("requires runtime.db"));
 
         let no_block = RuntimeConfig {
@@ -429,7 +472,10 @@ mod tests {
 
     #[test]
     fn a_dynamodb_provider_selects_dynamodb_with_its_settings() {
-        let runtime = RuntimeConfig { workflow_provider: Some(dynamodb()), ..Default::default() };
+        let runtime = RuntimeConfig {
+            workflow_provider: Some(dynamodb()),
+            ..Default::default()
+        };
         assert_eq!(
             resolve_backend(&runtime).unwrap(),
             WorkflowBackend::DynamoDb {
@@ -460,16 +506,27 @@ mod tests {
     #[cfg(not(feature = "ddb-backend"))]
     #[tokio::test]
     async fn dynamodb_without_the_feature_is_a_configuration_error() {
-        let runtime = RuntimeConfig { workflow_provider: Some(dynamodb()), ..Default::default() };
-        let error = create_workflow_storage_from_runtime(&runtime).await.err().unwrap();
+        let runtime = RuntimeConfig {
+            workflow_provider: Some(dynamodb()),
+            ..Default::default()
+        };
+        let error = create_workflow_storage_from_runtime(&runtime)
+            .await
+            .err()
+            .unwrap();
         assert!(message(error).contains("ddb-backend"));
     }
 
     #[tokio::test]
     async fn the_shared_database_opens_a_working_storage() {
         use plexspaces_actor::{RequestContext, RequestContextExt};
-        let runtime = RuntimeConfig { db: Some(shared("sqlite::memory:")), ..Default::default() };
-        let storage = create_workflow_storage_from_runtime(&runtime).await.unwrap();
+        let runtime = RuntimeConfig {
+            db: Some(shared("sqlite::memory:")),
+            ..Default::default()
+        };
+        let storage = create_workflow_storage_from_runtime(&runtime)
+            .await
+            .unwrap();
         let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
         assert!(storage
             .list_definitions(&ctx, None, crate::CursorPageRequest::first(10))
@@ -546,10 +603,12 @@ mod tests {
                 db: Some(shared("sqlite::memory:")),
                 workflow_provider: Some(provider(
                     StorageProvider::StorageProviderSqlite,
-                    Some(storage_provider_config::Config::Sqlite(SqliteBackendConfig {
-                        database_path: path.to_string(),
-                        ..Default::default()
-                    })),
+                    Some(storage_provider_config::Config::Sqlite(
+                        SqliteBackendConfig {
+                            database_path: path.to_string(),
+                            ..Default::default()
+                        },
+                    )),
                 )),
                 ..Default::default()
             };
@@ -573,19 +632,26 @@ mod tests {
         let runtime = RuntimeConfig {
             workflow_provider: Some(provider(
                 StorageProvider::StorageProviderSqlite,
-                Some(storage_provider_config::Config::Sqlite(SqliteBackendConfig {
-                    database_path: ":memory:".to_string(),
-                    ..Default::default()
-                })),
+                Some(storage_provider_config::Config::Sqlite(
+                    SqliteBackendConfig {
+                        database_path: ":memory:".to_string(),
+                        ..Default::default()
+                    },
+                )),
             )),
             ..Default::default()
         };
         // `own_connection` is true; the storage works on the schema it built itself
         assert!(matches!(
             resolve_backend(&runtime).unwrap(),
-            WorkflowBackend::Sqlite { own_connection: true, .. }
+            WorkflowBackend::Sqlite {
+                own_connection: true,
+                ..
+            }
         ));
-        let storage = create_workflow_storage_from_runtime(&runtime).await.unwrap();
+        let storage = create_workflow_storage_from_runtime(&runtime)
+            .await
+            .unwrap();
         let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
         assert!(storage
             .list_definitions(&ctx, None, crate::CursorPageRequest::first(10))
@@ -603,14 +669,18 @@ mod tests {
         let runtime = RuntimeConfig {
             workflow_provider: Some(provider(
                 StorageProvider::StorageProviderSqlite,
-                Some(storage_provider_config::Config::Sqlite(SqliteBackendConfig {
-                    database_path: file.display().to_string(),
-                    ..Default::default()
-                })),
+                Some(storage_provider_config::Config::Sqlite(
+                    SqliteBackendConfig {
+                        database_path: file.display().to_string(),
+                        ..Default::default()
+                    },
+                )),
             )),
             ..Default::default()
         };
-        let storage = create_workflow_storage_from_runtime(&runtime).await.unwrap();
+        let storage = create_workflow_storage_from_runtime(&runtime)
+            .await
+            .unwrap();
         let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
         // The tables exist: the workflow tables come from the migrations, not the in-memory schema
         assert!(storage

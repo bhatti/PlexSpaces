@@ -48,12 +48,16 @@ impl MemKv {
     /// Decodes the JSON value stored at `key`.
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         let data = self.data.lock().unwrap();
-        data.get(key).and_then(|bytes| serde_json::from_slice(bytes).ok())
+        data.get(key)
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
     }
 
     /// Stores raw bytes at `key`, bypassing the trait.
     pub(crate) fn set_raw(&self, key: &str, value: &[u8]) {
-        self.data.lock().unwrap().insert(key.to_string(), value.to_vec());
+        self.data
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), value.to_vec());
     }
 
     /// The TTL passed to `put_with_ttl` for `key`, if any.
@@ -80,7 +84,9 @@ impl KeyValueStore for MemKv {
         key: &str,
     ) -> Result<Option<Vec<u8>>, KeyValueStoreError> {
         if self.fail_gets.load(Ordering::SeqCst) {
-            return Err(KeyValueStoreError::StorageError("injected get failure".to_string()));
+            return Err(KeyValueStoreError::StorageError(
+                "injected get failure".to_string(),
+            ));
         }
         Ok(self.data.lock().unwrap().get(key).cloned())
     }
@@ -112,11 +118,7 @@ impl KeyValueStore for MemKv {
         Ok(())
     }
 
-    async fn exists(
-        &self,
-        _ctx: &RequestContext,
-        key: &str,
-    ) -> Result<bool, KeyValueStoreError> {
+    async fn exists(&self, _ctx: &RequestContext, key: &str) -> Result<bool, KeyValueStoreError> {
         Ok(self.data.lock().unwrap().contains_key(key))
     }
 

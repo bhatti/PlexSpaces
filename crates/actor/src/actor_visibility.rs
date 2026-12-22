@@ -3,7 +3,7 @@
 //
 // This file is part of PlexSpaces.
 
-//! Spawn [`ActorVisibility`](plexspaces_proto::actor::v1::ActorVisibility) policy helpers.
+//! Spawn [`ActorVisibility`] policy helpers.
 //!
 //! Enforcement runs on `ActorRef` `tell` / `ask` only (see `enforce_visibility_for_actor_ref_messaging`).
 //! The actor registry does not run a separate visibility pass; local delivery uses senders that enforce on send.
@@ -127,9 +127,11 @@ mod tests {
         ] {
             assert_eq!(
                 check_actor_visibility_for_messaging(visibility, "t1", "ns1", "t2", "ns1"),
-                Err("Tenant isolation violation: the actor belongs to a different tenant than the \
+                Err(
+                    "Tenant isolation violation: the actor belongs to a different tenant than the \
                      caller ('t2')"
-                    .to_string()),
+                        .to_string()
+                ),
                 "visibility {visibility} must not cross tenants"
             );
         }
@@ -137,9 +139,14 @@ mod tests {
 
     #[test]
     fn the_refusal_does_not_name_the_actors_tenant() {
-        let error =
-            check_actor_visibility_for_messaging(PUBLIC, "owner-tenant", "ns1", "caller-tenant", "ns1")
-                .unwrap_err();
+        let error = check_actor_visibility_for_messaging(
+            PUBLIC,
+            "owner-tenant",
+            "ns1",
+            "caller-tenant",
+            "ns1",
+        )
+        .unwrap_err();
         assert!(error.contains("caller-tenant"), "{error}");
         assert!(!error.contains("owner-tenant"), "{error}");
     }
@@ -160,22 +167,35 @@ mod tests {
 
     #[test]
     fn the_sender_grant_decides_which_namespaces_are_reachable() {
-        let guest = RequestContext::deployed_code("t1".into(), "own".into(), &["extra".to_string()]);
+        let guest =
+            RequestContext::deployed_code("t1".into(), "own".into(), &["extra".to_string()]);
         assert!(namespace_reachable_for_messaging(&guest, "own"));
         assert!(namespace_reachable_for_messaging(&guest, "extra"));
         assert!(!namespace_reachable_for_messaging(&guest, "other"));
         assert!(!namespace_reachable_for_messaging(&guest, ""));
         let unrestricted = RequestContext::new_without_auth("t1".into(), "own".into());
         assert!(namespace_reachable_for_messaging(&unrestricted, "other"));
-        assert!(namespace_reachable_for_messaging(&RequestContext::system_admin(), "other"));
-        assert!(namespace_reachable_for_messaging(&guest.with_internal(true), "other"));
+        assert!(namespace_reachable_for_messaging(
+            &RequestContext::system_admin(),
+            "other"
+        ));
+        assert!(namespace_reachable_for_messaging(
+            &guest.with_internal(true),
+            "other"
+        ));
     }
 
     #[test]
     fn a_claimed_sender_outside_the_grant_is_refused() {
         let guest = RequestContext::deployed_code("t1".into(), "own".into(), &[]);
-        assert!(claimed_sender_reachable_for_messaging(&guest, "a//worker::own@n1"));
-        assert!(!claimed_sender_reachable_for_messaging(&guest, "a//worker::other@n1"));
+        assert!(claimed_sender_reachable_for_messaging(
+            &guest,
+            "a//worker::own@n1"
+        ));
+        assert!(!claimed_sender_reachable_for_messaging(
+            &guest,
+            "a//worker::other@n1"
+        ));
         assert!(claimed_sender_reachable_for_messaging(&guest, ""));
     }
 
@@ -189,9 +209,11 @@ mod tests {
                 "ns1",
                 ActorVisibility::ActorVisibilityPublic
             ),
-            Err("Tenant isolation violation: the actor belongs to a different tenant than the \
+            Err(
+                "Tenant isolation violation: the actor belongs to a different tenant than the \
                  caller ('t2')"
-                .to_string())
+                    .to_string()
+            )
         );
 
         let admin = RequestContext::system_admin();

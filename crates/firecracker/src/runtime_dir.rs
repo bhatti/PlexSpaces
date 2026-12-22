@@ -18,7 +18,6 @@
 
 //! # Per-node runtime directory
 //!
-//! ## Purpose
 //! Owns every host path a Firecracker VM creates: the API socket, the pid file, the process
 //! log and the TAP name claims. All of them live under one directory that only the node's
 //! user can enter, so no other local user can pre-create, swap or read them, and the code
@@ -410,7 +409,9 @@ fn verify_private_dir(path: &Path) -> FirecrackerResult<()> {
     }
     let mode = meta.mode() & 0o777;
     if mode & 0o077 != 0 {
-        return Err(refuse(format!("mode {mode:o} lets other users in, expected 700")));
+        return Err(refuse(format!(
+            "mode {mode:o} lets other users in, expected 700"
+        )));
     }
     Ok(())
 }
@@ -480,15 +481,24 @@ mod tests {
         let (_tmp, runtime) = dir();
         for id in ["../x", "/abs", "a/b", "", "é", &"x".repeat(65), ".."] {
             assert!(
-                matches!(runtime.vm_paths(id), Err(FirecrackerError::InvalidId { .. })),
+                matches!(
+                    runtime.vm_paths(id),
+                    Err(FirecrackerError::InvalidId { .. })
+                ),
                 "{id:?}"
             );
             assert!(
-                matches!(runtime.prepare_vm_dir(id), Err(FirecrackerError::InvalidId { .. })),
+                matches!(
+                    runtime.prepare_vm_dir(id),
+                    Err(FirecrackerError::InvalidId { .. })
+                ),
                 "{id:?}"
             );
             assert!(
-                matches!(runtime.trusted_socket(id), Err(FirecrackerError::InvalidId { .. })),
+                matches!(
+                    runtime.trusted_socket(id),
+                    Err(FirecrackerError::InvalidId { .. })
+                ),
                 "{id:?}"
             );
         }
@@ -630,7 +640,10 @@ mod tests {
         fs::remove_file(&paths.socket).unwrap();
 
         let _listener = UnixListener::bind(&paths.socket).unwrap();
-        assert_eq!(runtime.trusted_socket("vm-1").unwrap(), Some(paths.socket.clone()));
+        assert_eq!(
+            runtime.trusted_socket("vm-1").unwrap(),
+            Some(paths.socket.clone())
+        );
 
         // A symlink to a genuine socket elsewhere is not trusted.
         let outside = tmp.path().join("o.sock");
@@ -688,7 +701,11 @@ mod tests {
             PathBuf::from("/srv/fc")
         );
         assert_eq!(
-            resolve_root(env(&[("XDG_RUNTIME_DIR", "/run/user/1"), ("HOME", "/home/u")])).unwrap(),
+            resolve_root(env(&[
+                ("XDG_RUNTIME_DIR", "/run/user/1"),
+                ("HOME", "/home/u")
+            ]))
+            .unwrap(),
             PathBuf::from("/run/user/1/plexspaces/firecracker")
         );
         assert_eq!(

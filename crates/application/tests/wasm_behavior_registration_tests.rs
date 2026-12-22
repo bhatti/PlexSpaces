@@ -4,12 +4,12 @@
 // Tests for behavior registration patterns (embedded and WASM)
 
 use async_trait::async_trait;
-use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor, BehaviorFactory, BehaviorRegistry, Message, RequestContext, RequestContextExt,
     ServiceLocator,
 };
 use plexspaces_node::NodeBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 
 /// Test that embedded applications can register behaviors explicitly
@@ -50,9 +50,7 @@ async fn test_embedded_application_explicit_behavior_registration() {
     let behavior_registry = service_locator.get_behavior_registry().await.unwrap();
     behavior_registry
         .register_simple(&scope, "app", "worker", || {
-            Box::pin(async move {
-                Ok(Box::new(TestWorker) as Box<dyn plexspaces_actor::Actor>)
-            })
+            Box::pin(async move { Ok(Box::new(TestWorker) as Box<dyn plexspaces_actor::Actor>) })
         })
         .await
         .unwrap();
@@ -113,18 +111,14 @@ async fn test_behavior_registry_arc_interior_mutability() {
     // Register behaviors using Arc (no mutable access needed, async-only)
     registry
         .register_simple(&scope, "app", "actor1", || {
-            Box::pin(async move {
-                Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>)
-            })
+            Box::pin(async move { Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>) })
         })
         .await
         .unwrap();
 
     registry
         .register_simple(&scope, "app", "actor2", || {
-            Box::pin(async move {
-                Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>)
-            })
+            Box::pin(async move { Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>) })
         })
         .await
         .unwrap();

@@ -68,7 +68,9 @@ async fn test_queue_message() {
     let ctx = test_ctx();
 
     let actor_id = test_actor_id("test-actor");
-    let _queued = manager.queue_message(&ctx, &actor_id, queued("msg1")).unwrap();
+    let _queued = manager
+        .queue_message(&ctx, &actor_id, queued("msg1"))
+        .unwrap();
 
     let messages = manager.take_pending_messages(&ctx, &actor_id);
     assert_eq!(messages.len(), 1);
@@ -81,8 +83,12 @@ async fn dropping_the_queue_handle_withdraws_only_its_message() {
     let ctx = test_ctx();
     let actor_id = test_actor_id("test-actor");
 
-    let kept = manager.queue_message(&ctx, &actor_id, queued("kept")).unwrap();
-    let withdrawn = manager.queue_message(&ctx, &actor_id, queued("withdrawn")).unwrap();
+    let kept = manager
+        .queue_message(&ctx, &actor_id, queued("kept"))
+        .unwrap();
+    let withdrawn = manager
+        .queue_message(&ctx, &actor_id, queued("withdrawn"))
+        .unwrap();
     drop(withdrawn);
 
     let messages = manager.take_pending_messages(&ctx, &actor_id);
@@ -107,7 +113,10 @@ async fn messages_with_the_same_or_no_id_are_withdrawn_one_each() {
 
     let messages = manager.take_pending_messages(&ctx, &actor_id);
     assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0.payload, b"first", "the other empty-id message is untouched");
+    assert_eq!(
+        messages[0].0.payload, b"first",
+        "the other empty-id message is untouched"
+    );
     drop(kept);
 }
 
@@ -119,11 +128,17 @@ async fn the_activation_queue_of_an_instance_is_bounded() {
     let actor_id = test_actor_id("test-actor");
 
     let handles: Vec<_> = (0..MAX_PENDING_MESSAGES_PER_INSTANCE)
-        .map(|n| manager.queue_message(&ctx, &actor_id, queued(&format!("m{n}"))).unwrap())
+        .map(|n| {
+            manager
+                .queue_message(&ctx, &actor_id, queued(&format!("m{n}")))
+                .unwrap()
+        })
         .collect();
     let overflow = manager.queue_message(&ctx, &actor_id, queued("overflow"));
 
-    assert!(matches!(overflow, Err(VirtualActorError::ActivationFailed(m)) if m.contains("already queued")));
+    assert!(
+        matches!(overflow, Err(VirtualActorError::ActivationFailed(m)) if m.contains("already queued"))
+    );
     // Another instance has a queue of its own.
     let other = manager.queue_message(&ctx, &test_actor_id("other-actor"), queued("fits"));
     assert!(other.is_ok());

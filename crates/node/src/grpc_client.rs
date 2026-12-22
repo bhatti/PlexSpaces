@@ -18,8 +18,7 @@
 
 //! gRPC client for remote actor communication
 //!
-//! Provides low-level client for sending messages to actors on remote nodes.
-//! This is the foundation for the future high-level SDK.
+//! Low-level gRPC client for actors on remote nodes.
 
 use plexspaces_actor::{apply_request_context_to_grpc_metadata, RequestContext};
 use plexspaces_proto::{
@@ -77,29 +76,7 @@ impl RemoteClientError {
 
 /// Client for communicating with remote actor nodes via gRPC
 ///
-/// ## Purpose
 /// Low-level wrapper over gRPC ActorServiceClient for remote actor communication.
-/// Future high-level SDK will build on top of this.
-///
-/// ## Examples
-/// ```no_run
-/// # use plexspaces_node::grpc_client::RemoteActorClient;
-/// # use plexspaces_proto::common::v1::Message as ProtoMessage;
-/// # async fn example() -> Result<(), plexspaces_node::grpc_client::RemoteClientError> {
-/// let mut client = RemoteActorClient::connect("http://localhost:8000").await?;
-///
-/// let message = ProtoMessage {
-///     id: "msg-1".to_string(),
-///     receiver_id: "gen_server".to_string(),
-///     message_type: "call".to_string(),
-///     payload: vec![1, 2, 3],
-///     ..Default::default()
-/// };
-///
-/// client.send_message(message).await?;
-/// # Ok(())
-/// # }
-/// ```
 #[derive(Clone)] // Safe because tonic clients are Arc-based internally
 pub struct RemoteActorClient {
     /// Node address
@@ -150,18 +127,15 @@ impl RemoteActorClient {
     /// callers outside the cluster (add a user token with [`Self::with_bearer_token`]; nodes use
     /// the manager they already have via [`Self::from_channel`]).
     ///
-    /// ## Arguments
-    /// * `node_address` - Address of the remote node (e.g., "http://localhost:8000")
-    ///
     /// ## Errors
     /// - Invalid address format
     pub async fn connect(node_address: &str) -> Result<Self, RemoteClientError> {
-        let endpoint = if node_address.starts_with("http://") || node_address.starts_with("https://")
-        {
-            node_address.to_string()
-        } else {
-            format!("http://{}", node_address)
-        };
+        let endpoint =
+            if node_address.starts_with("http://") || node_address.starts_with("https://") {
+                node_address.to_string()
+            } else {
+                format!("http://{}", node_address)
+            };
         let connections = plexspaces_actor::GrpcConnectionManager::new(Some(1));
         let channel = connections
             .get_actor_service_connection(&endpoint, &endpoint)
@@ -171,12 +145,6 @@ impl RemoteActorClient {
     }
 
     /// Send a message to a remote actor
-    ///
-    /// ## Arguments
-    /// * `message` - Proto message to send
-    ///
-    /// ## Returns
-    /// Message ID on success or error message
     ///
     /// ## Errors
     /// - Actor not found
@@ -225,49 +193,16 @@ impl RemoteActorClient {
 
     /// Spawn an actor on the remote node
     ///
-    /// ## Purpose
     /// Creates a new actor on the remote node and returns an SpawnedActorRef for location-transparent messaging.
-    ///
-    /// ## Arguments
-    /// * `target_node_id` - ID of the target node (where actor will be created)
-    /// * `actor_type` - Type/name of the actor to spawn
-    /// * `init_args` - String key/value arguments for [`ActorSpawnSpec::args`] (structured init; no JSON bytes)
-    /// * `config` - Optional actor configuration
-    /// * `labels` - Optional labels for the actor
     ///
     /// ## Note
     /// This helper leaves [`ActorSpawnSpec::role`] empty. For virtual definitions or dispatch
     /// roles, call `ActorServiceClient::spawn_actor` with a fully built `SpawnActorRequest`.
     ///
-    /// ## Returns
-    /// SpawnedActorRef for the newly created remote actor
-    ///
     /// ## Errors
     /// - Connection failures
     /// - Invalid request
     /// - Actor creation failures
-    ///
-    /// ## Example
-    /// ```no_run
-    /// # use plexspaces_node::grpc_client::RemoteActorClient;
-    /// # use plexspaces_proto::v1::actor::ActorConfig;
-    /// # async fn example() -> Result<(), plexspaces_node::grpc_client::RemoteClientError> {
-    /// let mut client = RemoteActorClient::connect("http://localhost:8000").await?;
-    ///
-    /// let actor_ref = client
-    ///     .spawn_actor(
-    ///         "node2",
-    ///         "my-actor",
-    ///         std::collections::HashMap::new(),
-    ///         Some(ActorConfig::default()),
-    ///         std::collections::HashMap::new(),
-    ///     )
-    ///     .await?;
-    ///
-    /// // Use actor_ref for location-transparent messaging
-    /// # Ok(())
-    /// # }
-    /// ```
     pub async fn spawn_actor(
         &mut self,
         _target_node_id: &str,
@@ -425,8 +360,13 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_node_is_reported_as_unavailable() {
         // Channels connect lazily, so the first call reports the failure.
-        let mut client = RemoteActorClient::connect("http://127.0.0.1:1").await.unwrap();
-        let message = ProtoMessage { receiver_id: "nobody".into(), ..Default::default() };
+        let mut client = RemoteActorClient::connect("http://127.0.0.1:1")
+            .await
+            .unwrap();
+        let message = ProtoMessage {
+            receiver_id: "nobody".into(),
+            ..Default::default()
+        };
 
         let error = client.send_message(message).await.unwrap_err();
 
@@ -435,12 +375,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_configured_user_token_is_sent_as_a_bearer_authorization() {
-        let client = RemoteActorClient::connect("http://127.0.0.1:1").await.unwrap();
+        let client = RemoteActorClient::connect("http://127.0.0.1:1")
+            .await
+            .unwrap();
         let plain = client.authorize(Request::new(()));
         assert!(plain.metadata().get("authorization").is_none());
 
         let authorized = client.with_bearer_token("abc");
         let request = authorized.authorize(Request::new(()));
-        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer abc");
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer abc"
+        );
     }
 }

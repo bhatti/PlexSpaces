@@ -112,9 +112,15 @@ mod tests {
         let mut extensions = http::Extensions::new();
         assert_eq!(AuthLayerApplied::of(&extensions), None);
         extensions.insert(AuthLayerApplied::new(false));
-        assert_eq!(AuthLayerApplied::of(&extensions).map(|m| m.auth_enabled()), Some(false));
+        assert_eq!(
+            AuthLayerApplied::of(&extensions).map(|m| m.auth_enabled()),
+            Some(false)
+        );
         extensions.insert(AuthLayerApplied::new(true));
-        assert_eq!(AuthLayerApplied::of(&extensions), Some(AuthLayerApplied::new(true)));
+        assert_eq!(
+            AuthLayerApplied::of(&extensions),
+            Some(AuthLayerApplied::new(true))
+        );
     }
 
     /// Records every decision it is told about.

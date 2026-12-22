@@ -5,8 +5,8 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
     use crate::suite::test_ctx;
+    use plexspaces_facet::Facet;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -86,7 +86,10 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Restart actor
@@ -98,7 +101,10 @@ mod sqlite_tests {
             .unwrap();
 
         // Verify checkpoint was loaded
-        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let loaded_checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(
             loaded_checkpoint.sequence, 10,
             "Checkpoint should be at sequence 10"
@@ -109,7 +115,10 @@ mod sqlite_tests {
         );
 
         // Verify replay started from after checkpoint (no entries to replay)
-        let entries_after_checkpoint = storage.replay_from(&test_ctx(), actor_id, 11).await.unwrap();
+        let entries_after_checkpoint = storage
+            .replay_from(&test_ctx(), actor_id, 11)
+            .await
+            .unwrap();
         assert_eq!(
             entries_after_checkpoint.len(),
             0,
@@ -174,7 +183,10 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Process 5 more messages (sequences 11-20)
@@ -203,14 +215,20 @@ mod sqlite_tests {
             .unwrap();
 
         // Verify checkpoint was loaded (should be at sequence 10, not 20, since we disabled auto-checkpointing)
-        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let loaded_checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(
             loaded_checkpoint.sequence, 10,
             "Checkpoint should be at sequence 10"
         );
 
         // Verify delta entries exist (sequences 11-20)
-        let delta_entries = storage.replay_from(&test_ctx(), actor_id, 11).await.unwrap();
+        let delta_entries = storage
+            .replay_from(&test_ctx(), actor_id, 11)
+            .await
+            .unwrap();
         assert_eq!(
             delta_entries.len(),
             10,
@@ -350,7 +368,10 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint1).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint1)
+            .await
+            .unwrap();
 
         // Process 5 more messages (sequences 11-20) - second checkpoint
         for i in 6..=10 {
@@ -379,7 +400,10 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint2).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint2)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Restart actor
@@ -391,7 +415,10 @@ mod sqlite_tests {
             .unwrap();
 
         // Verify latest checkpoint was loaded (sequence 20)
-        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let loaded_checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(
             loaded_checkpoint.sequence, 20,
             "Should load latest checkpoint at sequence 20"
@@ -402,7 +429,10 @@ mod sqlite_tests {
         );
 
         // Verify replay starts from after latest checkpoint (sequence 21)
-        let delta_entries = storage.replay_from(&test_ctx(), actor_id, 21).await.unwrap();
+        let delta_entries = storage
+            .replay_from(&test_ctx(), actor_id, 21)
+            .await
+            .unwrap();
         assert_eq!(
             delta_entries.len(),
             0,
@@ -469,7 +499,10 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Restart actor
@@ -487,7 +520,10 @@ mod sqlite_tests {
             .unwrap();
 
         // Verify checkpoint exists (even if corrupted)
-        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let loaded_checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert_eq!(loaded_checkpoint.sequence, 10, "Checkpoint should exist");
 
         // Verify all entries still exist for full replay fallback

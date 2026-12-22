@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots JobProcessor after each message.
+// MarshalStateWASM snapshots JobProcessor for a checkpoint.
 func (a *JobProcessor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"queue_id":         a.QueueID,

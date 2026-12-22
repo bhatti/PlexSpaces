@@ -19,18 +19,16 @@
 //! Paging of the workflow storage lists: the request every list takes and the key encoding of
 //! its tokens.
 //!
-//! ## Purpose
 //! Every list of [`WorkflowStorage`](super::WorkflowStorage) takes a [`CursorPageRequest`] and
-//! returns a [`Page`](plexspaces_common::paging::Page); an unbounded read is a defect, not a
+//! returns a [`Page`]; an unbounded read is a defect, not a
 //! feature. This module is the part of that contract both backends share: how a caller asks for
 //! a page, how the storage validates the ask, and how a key is written into a token and read
 //! back.
 //!
-//! ## Architecture Context
 //! The token codec, the page size policy, the scope check and the over-fetch rule live in
 //! [`plexspaces_common::paging`] and are used unchanged (the object registry uses them too). A
 //! storage defines only its own typed key. Each key carries the caller's tenant and namespace so
-//! that [`require_token_scope`] can reject a token that was issued for another scope.
+//! that `require_token_scope` can reject a token that was issued for another scope.
 //!
 //! ## Design decisions
 //! - **Keyset, not offset.** A token names the last key read; the next page starts strictly
@@ -49,7 +47,7 @@
 //!   a foreign token (it would tell a caller that a token exists in another scope).
 //! - **Fields are escaped, and control characters are refused.** A key is NUL-separated fields,
 //!   so `%` and NUL are escaped (`%25`, `%00`) in every field; this costs nothing for real ids
-//!   and is sized at three times the worst-case size ([`MAX_PAGE_TOKEN_LEN`]). A field that
+//!   and is sized at three times the worst-case size (`MAX_PAGE_TOKEN_LEN`). A field that
 //!   DECODES to a control character is a malformed token: ids with
 //!   such a byte are refused when used, so no issued token holds one, and a forged one must not
 //!   reach a backend (PostgreSQL rejects NUL in a text parameter). See `unescape_field`.
@@ -121,14 +119,15 @@ pub(crate) const MAX_STALE_CURSORS: usize = 16;
 /// exists).
 #[cfg(any(test, feature = "ddb-backend"))]
 pub(crate) const MAX_STALE_TOKEN_LEN: usize = max_token_len(
-    MAX_STALE_CURSORS * (STALE_CURSOR_FIELDS * MAX_KEY_FIELD_LEN * ESCAPE_EXPANSION + STALE_CURSOR_FIELDS),
+    MAX_STALE_CURSORS
+        * (STALE_CURSOR_FIELDS * MAX_KEY_FIELD_LEN * ESCAPE_EXPANSION + STALE_CURSOR_FIELDS),
 );
 
 /// What a caller asks of a list: how many items, and where to continue.
 ///
 /// Built by the caller (a service from the client's clamped `page_size` and `page_token`, an
 /// internal reader such as the resume log from a named constant). The storage validates it
-/// ([`Self::resolve`]) and does not correct it.
+/// (`Self::resolve`) and does not correct it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorPageRequest {
     /// Items to return, `1..=MAX_PAGE_SIZE`. A storage rejects 0 and anything above the maximum.
@@ -163,7 +162,10 @@ impl CursorPageRequest {
 
     /// The page after `next`, or `None` when the previous page was the last.
     pub fn following(limit: usize, next: Option<String>) -> Option<Self> {
-        next.map(|token| Self { limit, after: Some(token) })
+        next.map(|token| Self {
+            limit,
+            after: Some(token),
+        })
     }
 
     /// Validates the request: the limit, then the token's version, length and hex. Returns the
@@ -249,7 +251,10 @@ fn unescape_field(field: &str) -> Result<String, WorkflowError> {
 /// `InvalidDefinition` ("invalid page token: malformed") for a key whose field count is not a
 /// multiple of `size`, or that is empty.
 #[cfg(any(test, feature = "ddb-backend"))]
-pub(crate) fn decode_key_groups(key: &[u8], size: usize) -> Result<Vec<Vec<String>>, WorkflowError> {
+pub(crate) fn decode_key_groups(
+    key: &[u8],
+    size: usize,
+) -> Result<Vec<Vec<String>>, WorkflowError> {
     paging::split_key_field_groups(key, size)
         .map_err(token_error)?
         .into_iter()
@@ -277,7 +282,10 @@ pub(crate) fn scoped_fields(
 /// drops it, and `next` stays the token of the last row READ, so a dropped row still advances
 /// the cursor.
 pub(crate) fn map_page<T, U>(page: Page<T>, convert: impl FnMut(T) -> Option<U>) -> Page<U> {
-    Page { items: page.items.into_iter().filter_map(convert).collect(), next: page.next }
+    Page {
+        items: page.items.into_iter().filter_map(convert).collect(),
+        next: page.next,
+    }
 }
 
 /// Fails unless the token key's tenant and namespace lie inside the scope of `ctx`.
@@ -353,7 +361,10 @@ mod tests {
         assert_eq!(token.len(), MAX_PAGE_TOKEN_LEN);
         let request = CursorPageRequest::continuing(1, &token);
         let (_, decoded) = request.resolve().unwrap();
-        assert_eq!(decode_key(&decoded.unwrap(), MAX_KEY_FIELDS).unwrap(), fields);
+        assert_eq!(
+            decode_key(&decoded.unwrap(), MAX_KEY_FIELDS).unwrap(),
+            fields
+        );
     }
 
     #[test]
@@ -365,7 +376,14 @@ mod tests {
 
     #[test]
     fn a_control_character_in_any_field_is_a_malformed_token() {
-        for bad in ["a\0b", "\0", "tab\there", "new\nline", "bell\u{7}", "del\u{7f}"] {
+        for bad in [
+            "a\0b",
+            "\0",
+            "tab\there",
+            "new\nline",
+            "bell\u{7}",
+            "del\u{7f}",
+        ] {
             let key = encode_key(&["tenant", bad]);
             let message = invalid(decode_key(&key, 2).unwrap_err());
             assert!(message.contains("malformed"), "{bad:?}: {message}");
@@ -380,14 +398,28 @@ mod tests {
 
     #[test]
     fn grouped_keys_round_trip_and_reject_a_partial_group() {
-        let fields = ["RUNNING#1", "7", "t", "ns", "id%", "PENDING#0", "", "", "", ""];
+        let fields = [
+            "RUNNING#1",
+            "7",
+            "t",
+            "ns",
+            "id%",
+            "PENDING#0",
+            "",
+            "",
+            "",
+            "",
+        ];
         let key = encode_key(&fields);
         let groups = decode_key_groups(&key, STALE_CURSOR_FIELDS).unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0], ["RUNNING#1", "7", "t", "ns", "id%"]);
         assert_eq!(groups[1][0], "PENDING#0");
         let partial = encode_key(&fields[..4]);
-        assert!(invalid(decode_key_groups(&partial, STALE_CURSOR_FIELDS).unwrap_err()).contains("malformed"));
+        assert!(
+            invalid(decode_key_groups(&partial, STALE_CURSOR_FIELDS).unwrap_err())
+                .contains("malformed")
+        );
         assert!(invalid(decode_key_groups(&[0xff], 1).unwrap_err()).contains("malformed"));
     }
 
@@ -397,9 +429,21 @@ mod tests {
         let cursor = [worst.as_str(); STALE_CURSOR_FIELDS];
         let fields: Vec<&str> = (0..MAX_STALE_CURSORS).flat_map(|_| cursor).collect();
         let token = encode_token(&encode_key(&fields));
-        assert!(token.len() <= MAX_STALE_TOKEN_LEN, "{} > {}", token.len(), MAX_STALE_TOKEN_LEN);
-        assert!(CursorPageRequest::continuing(1, &token).resolve_up_to(MAX_STALE_TOKEN_LEN).is_ok());
-        assert!(invalid(CursorPageRequest::continuing(1, &token).resolve().unwrap_err()).contains("too long"));
+        assert!(
+            token.len() <= MAX_STALE_TOKEN_LEN,
+            "{} > {}",
+            token.len(),
+            MAX_STALE_TOKEN_LEN
+        );
+        assert!(CursorPageRequest::continuing(1, &token)
+            .resolve_up_to(MAX_STALE_TOKEN_LEN)
+            .is_ok());
+        assert!(invalid(
+            CursorPageRequest::continuing(1, &token)
+                .resolve()
+                .unwrap_err()
+        )
+        .contains("too long"));
     }
 
     #[test]
@@ -419,7 +463,10 @@ mod tests {
             assert!(message.contains("limit"), "{limit}: {message}");
         }
         for limit in [1, 500, MAX_PAGE_SIZE] {
-            assert_eq!(CursorPageRequest::first(limit).resolve().unwrap(), (limit, None));
+            assert_eq!(
+                CursorPageRequest::first(limit).resolve().unwrap(),
+                (limit, None)
+            );
         }
     }
 
@@ -431,7 +478,11 @@ mod tests {
             ("garbage", "unknown version"),
             ("v1.zz", "malformed"),
         ] {
-            let message = invalid(CursorPageRequest::continuing(1, token).resolve().unwrap_err());
+            let message = invalid(
+                CursorPageRequest::continuing(1, token)
+                    .resolve()
+                    .unwrap_err(),
+            );
             assert!(message.contains(expected), "{token}: {message}");
         }
     }
@@ -458,17 +509,26 @@ mod tests {
         );
         assert_eq!(
             CursorPageRequest::from_client(5, "v1.00").unwrap(),
-            CursorPageRequest { limit: 5, after: Some("v1.00".into()) }
+            CursorPageRequest {
+                limit: 5,
+                after: Some("v1.00".into())
+            }
         );
     }
 
     #[test]
     fn the_empty_token_is_the_first_page_and_following_ends_with_the_last_page() {
-        assert_eq!(CursorPageRequest::continuing(5, ""), CursorPageRequest::first(5));
+        assert_eq!(
+            CursorPageRequest::continuing(5, ""),
+            CursorPageRequest::first(5)
+        );
         assert_eq!(CursorPageRequest::following(5, None), None);
         assert_eq!(
             CursorPageRequest::following(5, Some("v1.00".into())),
-            Some(CursorPageRequest { limit: 5, after: Some("v1.00".into()) })
+            Some(CursorPageRequest {
+                limit: 5,
+                after: Some("v1.00".into())
+            })
         );
     }
 

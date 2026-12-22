@@ -86,7 +86,10 @@ async fn start_until_ready(
         .await
         .expect("the node must become ready within the hang guard");
     if let Err(not_ready) = ready {
-        panic!("node not ready: {not_ready}; start returned {:?}", start_handle.await);
+        panic!(
+            "node not ready: {not_ready}; start returned {:?}",
+            start_handle.await
+        );
     }
     start_handle
 }
@@ -128,7 +131,8 @@ async fn create_dashboard_service(node: Arc<Node>) -> DashboardServiceImpl {
         host_metrics,
         process_sampler,
         None,
-        tokio::time::Instant::now(), std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+        tokio::time::Instant::now(),
+        std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 
@@ -210,13 +214,16 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
     use plexspaces_services::application_service::{
         ApplicationDeployServiceImpl, ApplicationServiceImpl,
     };
-    let app_service = ApplicationDeployServiceImpl::new(ApplicationServiceImpl::new(
-        node.service_locator().clone(),
-        None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
-    )
-    .with_application_manager(node.application_manager())
-    .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap()));
+    let app_service = ApplicationDeployServiceImpl::new(
+        ApplicationServiceImpl::new(
+            node.service_locator().clone(),
+            None,
+            node.configured_shutdown_grace().await,
+            std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        )
+        .with_application_manager(node.application_manager())
+        .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap()),
+    );
 
     let wasm_module = WasmModule {
         name: "test-wasm-app".to_string(),
@@ -238,8 +245,11 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
     // ACT: Deploy application
     // An API request is one the auth layer processed; this node runs without authentication.
     let mut api_request = Request::new(deploy_request);
-    api_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
-    let deploy_response = ApplicationDeployService::deploy_application(&app_service, api_request).await;
+    api_request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(false));
+    let deploy_response =
+        ApplicationDeployService::deploy_application(&app_service, api_request).await;
     let deploy_result = deploy_response
         .expect("deploying the calculator component must succeed")
         .into_inner();
@@ -346,7 +356,11 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
         .iter()
         .map(|actor| actor.actor_id.as_str())
         .collect();
-    assert_eq!(listed.len(), 2, "GetActors for the worker type returned {listed:?}");
+    assert_eq!(
+        listed.len(),
+        2,
+        "GetActors for the worker type returned {listed:?}"
+    );
     for worker in ["worker-1", "worker-2"] {
         assert!(
             listed.iter().any(|id| id.contains(worker)),
@@ -608,8 +622,10 @@ async fn test_dashboard_wasm_deployment_flow() {
             .applications
             .len()
     };
-    let removed = wait_until(HANG_GUARD, || async { applications().await == initial_app_count })
-        .await;
+    let removed = wait_until(HANG_GUARD, || async {
+        applications().await == initial_app_count
+    })
+    .await;
     assert!(
         removed,
         "Application count should return to initial value after undeploy"

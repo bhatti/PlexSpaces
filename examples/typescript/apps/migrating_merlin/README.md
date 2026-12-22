@@ -39,3 +39,7 @@ cd examples/typescript/apps/migrating_merlin
 
 - [Python migrating_merlin](../../../python/apps/migrating_merlin/README.md) for full comparison and metrics.
 - [TypeScript SDK](../../../../sdks/typescript/README.md)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [TypeScript recipe](../../../../docs/agents/wasm-actor-typescript.md)

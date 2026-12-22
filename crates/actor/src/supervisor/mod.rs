@@ -16,16 +16,23 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Supervision module for fault tolerance
+//! Supervision trees: a supervisor starts child actors (and child supervisors), watches them,
+//! and restarts them when they fail.
 //!
-//! Implements Erlang/OTP-inspired supervision trees with
-//! elevated abstractions for adaptive recovery.
+//! Terms used in this module:
+//! - Restart strategy: `OneForOne` restarts only the failed child, `OneForAll` restarts every
+//!   child, `RestForOne` restarts the failed child and the ones started after it.
+//! - Restart policy: `Permanent` always restarts, `Transient` restarts only after a failure,
+//!   `Temporary` never restarts.
+//! - Restart intensity: at most `max_restarts` restarts within `within_seconds`. When a child
+//!   goes over that budget it is given up on and the failure escalates to the parent supervisor.
 //!
-//! ## Proto-First Design
-//! All data models and errors are defined in `proto/plexspaces/v1/supervision.proto`:
-//! - `SupervisionStrategy`, `ChildType` (enums)
-//! - `ChildSpec`, `SupervisorSpec`, `SupervisorState` (messages)
-//! - `SupervisionErrorCode`, `SupervisionError` (error types)
+//! Callers: the application and node layers build supervisors from `ChildSpec` protos.
+//! Depends on `ActorRegistry` (where children register) and `FacetRegistry` (facets declared
+//! on a child spec). Data models live in `proto/plexspaces/v1/supervision/supervision.proto`.
+//!
+//! Invariants: failures are handled one at a time (the restart turn), and shutdown stops
+//! children in the reverse of their start order.
 //!
 //! ## Module map
 //! - `strategy`: [`SupervisionStrategy`].

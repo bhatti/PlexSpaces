@@ -67,6 +67,7 @@ struct UserInfo {
 pub struct OidcState {
     discovery: OidcDiscovery,
     http_client: reqwest::Client,
+    /// The operator's OIDC settings.
     pub config: OidcConfig,
     user_repo: Arc<dyn UserRepository>,
     tenant_repo: Arc<dyn TenantRepository>,
@@ -119,7 +120,9 @@ pub async fn build_oidc_state(
 /// Query parameters for the OIDC callback.
 #[derive(Debug, Deserialize)]
 pub struct OidcCallbackParams {
+    /// One-time authorization code from the identity provider.
     pub code: String,
+    /// CSRF state echoed back; must match one issued by the login redirect.
     pub state: String,
 }
 
@@ -239,7 +242,10 @@ async fn do_callback(
 /// user's group takes effect at the next login and the user row stays the only persisted
 /// grant. Rejected alternative: persisting the union on the user row, which would make a
 /// revoked mapping outlive its config entry.
-fn login_namespaces(config: &OidcConfig, user: &plexspaces_proto::security::v1::User) -> Vec<String> {
+fn login_namespaces(
+    config: &OidcConfig,
+    user: &plexspaces_proto::security::v1::User,
+) -> Vec<String> {
     let mut union: std::collections::BTreeSet<String> =
         user.allowed_namespaces.iter().cloned().collect();
     for group in &user.groups {
@@ -393,12 +399,16 @@ fn redirect_to_dashboard_with_cookie(cookie: String) -> Response {
 
 // ─── Error types ──────────────────────────────────────────────────────────────
 
+/// Failure while setting up OIDC at node start.
 #[derive(Debug, thiserror::Error)]
 pub enum OidcError {
+    /// No OIDC settings were provided.
     #[error("OIDC not configured")]
     NotConfigured,
+    /// The settings are invalid.
     #[error("Configuration error: {0}")]
     Configuration(String),
+    /// Fetching or reading the provider's discovery document failed.
     #[error("Discovery error: {0}")]
     Discovery(String),
 }
@@ -416,13 +426,20 @@ impl std::fmt::Display for OidcCallbackError {
     }
 }
 
+/// Failure while handling the OIDC callback; each maps to an HTTP error response.
 #[derive(Debug)]
 pub enum OidcCallbackError {
+    /// The CSRF state is unknown or expired.
     InvalidState,
+    /// The provider's token endpoint rejected the code.
     TokenExchange(String),
+    /// The ID token's signature or claims did not verify.
     ClaimVerification(String),
+    /// The ID token carries no email claim.
     MissingEmail,
+    /// Creating or loading the local user or tenant failed.
     UserCreation(String),
+    /// Signing the PlexSpaces session JWT failed.
     JwtCreation(String),
 }
 
@@ -439,7 +456,9 @@ impl IntoResponse for OidcCallbackError {
                 // toward the failed-auth limiter; provider and server faults do not.
                 // docs/security.md, "Failed-auth limiter".
                 let mut response = Redirect::temporary("/api/v1/auth/oidc/login").into_response();
-                response.extensions_mut().insert(plexspaces_common::CountedAuthFailure);
+                response
+                    .extensions_mut()
+                    .insert(plexspaces_common::CountedAuthFailure);
                 response
             }
             Self::ClaimVerification(_) => (
@@ -480,7 +499,12 @@ mod tests {
             group_namespaces: mappings
                 .iter()
                 .map(|(group, namespaces)| {
-                    (group.to_string(), NamespaceList { namespaces: strings(namespaces) })
+                    (
+                        group.to_string(),
+                        NamespaceList {
+                            namespaces: strings(namespaces),
+                        },
+                    )
                 })
                 .collect(),
             ..Default::default()
@@ -488,25 +512,40 @@ mod tests {
     }
 
     fn user(groups: &[&str], allowed: &[&str]) -> User {
-        User { groups: strings(groups), allowed_namespaces: strings(allowed), ..Default::default() }
+        User {
+            groups: strings(groups),
+            allowed_namespaces: strings(allowed),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn a_valid_cookie_redirects_to_the_dashboard() {
-        let response = redirect_to_dashboard_with_cookie("plexspaces_token=abc; Path=/".to_string());
+        let response =
+            redirect_to_dashboard_with_cookie("plexspaces_token=abc; Path=/".to_string());
         assert_eq!(response.status(), axum::http::StatusCode::FOUND);
-        assert_eq!(response.headers()[axum::http::header::LOCATION], "/dashboard");
+        assert_eq!(
+            response.headers()[axum::http::header::LOCATION],
+            "/dashboard"
+        );
     }
 
     #[test]
     fn a_cookie_that_is_not_a_valid_header_value_is_a_server_error_not_a_panic() {
         let response = redirect_to_dashboard_with_cookie("plexspaces_token=a\nb".to_string());
-        assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]
     fn login_namespaces_unite_user_row_and_group_mappings_sorted_and_deduplicated() {
-        let config = config_with(&[("devs", &["b", "a"]), ("ops", &["c", "a"]), ("other", &["z"])]);
+        let config = config_with(&[
+            ("devs", &["b", "a"]),
+            ("ops", &["c", "a"]),
+            ("other", &["z"]),
+        ]);
         let got = login_namespaces(&config, &user(&["ops", "devs"], &["d", "a"]));
         assert_eq!(got, strings(&["a", "b", "c", "d"]));
     }
@@ -522,7 +561,11 @@ mod tests {
     fn only_failures_made_by_the_callers_state_and_code_count_against_the_limiter() {
         use plexspaces_common::CountedAuthFailure;
         let counted = |error: OidcCallbackError| {
-            error.into_response().extensions().get::<CountedAuthFailure>().is_some()
+            error
+                .into_response()
+                .extensions()
+                .get::<CountedAuthFailure>()
+                .is_some()
         };
         assert!(counted(OidcCallbackError::InvalidState));
         assert!(counted(OidcCallbackError::TokenExchange("bad code".into())));
@@ -535,6 +578,9 @@ mod tests {
     #[test]
     fn a_mapped_wildcard_is_kept_as_an_entry() {
         let config = config_with(&[("admins", &["*"])]);
-        assert_eq!(login_namespaces(&config, &user(&["admins"], &["a"])), strings(&["*", "a"]));
+        assert_eq!(
+            login_namespaces(&config, &user(&["admins"], &["a"])),
+            strings(&["*", "a"])
+        );
     }
 }

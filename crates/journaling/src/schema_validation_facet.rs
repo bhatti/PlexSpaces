@@ -18,16 +18,12 @@
 
 //! Schema validation facet — validates handler input against JSON Schema (draft-7).
 //!
-//! ## Purpose
 //! Intercepts actor method calls **before** they reach the actor and validates the
 //! input bytes against a registered JSON Schema for that method.  Invalid inputs are
 //! rejected at the infrastructure layer; the actor never sees them.
 //!
-//! This is a **general-purpose** primitive.  It works for any actor handler:
-//! payment transfers, API gateways, tool registries, order processors, etc.
-//! There is no coupling to agent/LLM semantics.
+//! Works for any actor handler; nothing here is agent/LLM specific.
 //!
-//! ## Priority
 //! Default priority is **95** — runs after `VirtualActorFacet` (100) and before
 //! `DurabilityFacet` (90), so invalid messages are never journaled.
 //!
@@ -154,16 +150,11 @@ impl std::fmt::Debug for SchemaValidationFacet {
 }
 
 impl SchemaValidationFacet {
-    /// Create a new `SchemaValidationFacet`.
+    /// Create the facet from config (shape in the module docs); `priority` is normally
+    /// `SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY`.
     ///
-    /// ## Arguments
-    /// * `config` — JSON configuration (see module-level docs for shape).
-    /// * `priority` — Facet priority; use `SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY`.
-    ///
-    /// ## Errors
-    /// Returns `Err(FacetError::InvalidConfig)` if any schema string in
-    /// `method_schemas` is not valid JSON or cannot be compiled as JSON Schema.
-    /// **Schema errors fail loudly — they are never silently swallowed.**
+    /// Errors with `FacetError::InvalidConfig` if any `method_schemas` entry is not valid JSON or
+    /// does not compile as JSON Schema; schema errors are never swallowed.
     pub fn new(config: Value, priority: i32) -> Result<Self, FacetError> {
         let validation_mode = match config.get("validation_mode") {
             None | Some(Value::Null) => ValidationMode::Strict,
@@ -318,7 +309,10 @@ impl Facet for SchemaValidationFacet {
                     "SchemaValidationFacet: rejecting invalid input"
                 );
                 self.counters.rejections.increment(1);
-                Ok(InterceptResult::Reject(Self::rejection(method, &violation.detail)))
+                Ok(InterceptResult::Reject(Self::rejection(
+                    method,
+                    &violation.detail,
+                )))
             }
             ValidationMode::Warn => {
                 tracing::warn!(
@@ -343,12 +337,8 @@ impl Facet for SchemaValidationFacet {
     }
 }
 
-/// Factory for creating `SchemaValidationFacet` instances.
-///
-/// ## Purpose
-/// Creates `SchemaValidationFacet` instances for method-keyed JSON Schema validation.
-/// No external runtime dependencies — schemas are compiled from config at construction
-/// time and fail loudly on invalid JSON or bad schema syntax.
+/// Creates `SchemaValidationFacet`s; schemas are compiled from config at construction and fail
+/// loudly on invalid JSON or schema syntax.
 pub struct SchemaValidationFacetFactory;
 
 #[async_trait]

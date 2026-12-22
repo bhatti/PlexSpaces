@@ -24,112 +24,55 @@ use plexspaces_proto::common::v1::Message;
 use super::message_type::{MessageType, MessageTypeExt};
 use crate::{Actor, BehaviorError, RequestContextExt};
 
-/// Workflow behavior trait (Restate-inspired)
+/// Durable-workflow behavior with three entry points: `run`, `signal` and `query`.
 ///
-/// ## Design Philosophy
-/// This trait extends ActorBehavior for durable workflow patterns inspired by:
-/// - **Restate**: run/signal/query handlers for workflows
-/// - **Temporal**: Workflow execution with signals and queries
-/// - **Cloudflare Durable Objects**: Durable state with fetch pattern
+/// `run` is the main body, `signal` delivers an outside event that may change state, and
+/// `query` reads state without changing it. The actor handles one message at a time, so these
+/// never overlap. The trait only routes messages; to survive crashes, attach a durability
+/// facet (see `docs/detailed-design.md`). Implement [`Actor::handle_message`] to call
+/// [`Self::route_workflow_message`].
 ///
-/// ## Handler Types
-/// - `run`: Main workflow execution (exclusive, one at a time)
-/// - `signal`: External events that modify workflow state
-/// - `query`: Read-only queries (can be concurrent)
+/// # Examples
+/// ```rust,no_run
+/// use async_trait::async_trait;
+/// use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Workflow};
+/// use plexspaces_proto::common::v1::Message;
 ///
-/// ## Proto-First Design
-/// This trait implements the contract defined in proto/plexspaces/v1/behaviors.proto:
-/// ```protobuf
-/// service WorkflowService {
-///   rpc Run(WorkflowRunRequest) returns (WorkflowRunResponse);
-///   rpc Signal(WorkflowSignalRequest) returns (google.protobuf.Empty);
-///   rpc Query(WorkflowQueryRequest) returns (WorkflowQueryResponse);
-/// }
-/// ```
+/// struct Approval;
 ///
-/// ## Example
-/// ```rust,ignore
-/// struct MyWorkflow {
-///     state: WorkflowState,
-/// }
-///
-/// impl Actor for MyWorkflow {
-///     async fn handle_message(&mut self, ctx: BehaviorContext) -> Result<(), BehaviorError> {
-///         self.route_workflow_message(ctx).await
+/// #[async_trait]
+/// impl Actor for Approval {
+///     async fn handle_message(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
+///         self.route_workflow_message(ctx, msg).await
 ///     }
-///
 ///     fn behavior_type(&self) -> BehaviorType {
 ///         BehaviorType::Workflow
 ///     }
 /// }
 ///
-/// impl Workflow for MyWorkflow {
-///     async fn run(&mut self, input: Message, ctx: &BehaviorContext) -> Result<Message, BehaviorError> {
-///         // Main workflow execution
+/// #[async_trait]
+/// impl Workflow for Approval {
+///     async fn run(&mut self, _ctx: &ActorContext, input: Message) -> Result<Message, BehaviorError> {
+///         Ok(input)
 ///     }
-///
-///     async fn signal(&mut self, name: String, data: Message, ctx: &BehaviorContext) -> Result<(), BehaviorError> {
-///         // Handle external signals
+///     async fn signal(&mut self, _ctx: &ActorContext, _name: String, _data: Message) -> Result<(), BehaviorError> {
+///         Ok(())
 ///     }
-///
-///     async fn query(&self, name: String, params: Message, ctx: &BehaviorContext) -> Result<Message, BehaviorError> {
-///         // Read-only queries
+///     async fn query(&self, _ctx: &ActorContext, _name: String, params: Message) -> Result<Message, BehaviorError> {
+///         Ok(params)
 ///     }
 /// }
 /// ```
 #[async_trait]
-/// Workflow trait - OTP-inspired durable workflow behavior
-///
-/// ## Purpose
-/// Trait for implementing workflow-style actors that handle durable execution patterns.
-/// This is what you implement to create a Workflow actor.
-///
-/// ## Note
-/// Previously called `WorkflowBehavior` - renamed to `Workflow` for consistency
-/// with the Actor trait (removed Behavior suffix).
 pub trait Workflow: Actor {
-    /// Run the workflow (exclusive, one at a time)
-    ///
-    /// ## Semantics
-    /// - Main workflow execution
-    /// - Always exclusive (only one run() at a time)
-    /// - Returns workflow result
-    ///
-    /// ## Similar To
-    /// - Restate: `workflow.run()`
-    /// - Temporal: Workflow execution function
-    /// - Cloudflare: Durable Object main handler
-    ///
-    /// ## Proto Definition
-    /// Workflow behavior is defined in workflow.proto (source of truth).
-    /// This trait maps to workflow execution patterns (run/signal/query).
-    ///
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by the message.
+    /// Main workflow body; the returned message is sent back to the caller.
     async fn run(
         &mut self,
         ctx: &crate::ActorContext,
         input: Message,
     ) -> Result<Message, BehaviorError>;
 
-    /// Handle workflow signal (modifies state)
-    ///
-    /// ## Semantics
-    /// - External events that modify workflow state
-    /// - Can be called while workflow is running
-    /// - Fire-and-forget (no return value)
-    ///
-    /// ## Similar To
-    /// - Restate: `workflow.signal()`
-    /// - Temporal: Signal handlers
-    /// - Event-driven state modifications
-    ///
-    /// ## Proto Definition
-    /// Workflow behavior is defined in workflow.proto (source of truth).
-    /// This maps to SignalExecution RPC in workflow.proto.
-    ///
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by name and data.
+    /// Handles an outside event named `name`; may change state. No reply is sent.
     async fn signal(
         &mut self,
         ctx: &crate::ActorContext,
@@ -137,24 +80,7 @@ pub trait Workflow: Actor {
         data: Message,
     ) -> Result<(), BehaviorError>;
 
-    /// Handle workflow query (read-only)
-    ///
-    /// ## Semantics
-    /// - Read-only queries (does not modify state)
-    /// - Can be concurrent (multiple queries at once)
-    /// - Returns query result
-    ///
-    /// ## Similar To
-    /// - Restate: `workflow.query()`
-    /// - Temporal: Query handlers
-    /// - Read-only state inspection
-    ///
-    /// ## Proto Definition
-    /// Workflow behavior is defined in workflow.proto (source of truth).
-    /// This maps to QueryExecution RPC in workflow.proto.
-    ///
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by name and params.
+    /// Answers a read-only question named `name`; takes `&self` so it cannot change state.
     async fn query(
         &self,
         ctx: &crate::ActorContext,
@@ -162,14 +88,9 @@ pub trait Workflow: Actor {
         params: Message,
     ) -> Result<Message, BehaviorError>;
 
-    /// Route workflow message to appropriate handler
-    ///
-    /// Default implementation routes based on MessageType:
-    /// - `MessageType::WorkflowRun` → `run()`
-    /// - `MessageType::WorkflowSignal(name)` → `signal(name, ...)`
-    /// - `MessageType::WorkflowQuery(name)` → `query(name, ...)`
-    /// ## Go-Style Signature
-    /// Context is the first parameter (Go convention), followed by the message.
+    /// Routes by message type: `workflow_run` to `run`, `workflow_signal:<name>` to `signal`,
+    /// `workflow_query:<name>` to `query`. Anything else is `UnsupportedMessage`. Run and query
+    /// results are sent back to the message's sender.
     async fn route_workflow_message(
         &mut self,
         ctx: &crate::ActorContext,
@@ -295,7 +216,10 @@ async fn send_workflow_reply(
         .map_err(|e| {
             count_reply_error(ctx, label, "send_failed");
             tracing::error!(error = %e, reply_type = label, "Failed to send workflow reply");
-            BehaviorError::ProcessingError(format!("Failed to send workflow {} reply: {}", label, e))
+            BehaviorError::ProcessingError(format!(
+                "Failed to send workflow {} reply: {}",
+                label, e
+            ))
         })?;
     if tracing::enabled!(tracing::Level::DEBUG) {
         match kind {

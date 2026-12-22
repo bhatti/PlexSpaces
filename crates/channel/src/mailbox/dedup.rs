@@ -64,7 +64,12 @@ impl Deduplicator {
         namespace: String,
         mailbox_id: String,
     ) -> Self {
-        Self { store, tenant_id, namespace, mailbox_id }
+        Self {
+            store,
+            tenant_id,
+            namespace,
+            mailbox_id,
+        }
     }
 
     fn store_key(&self, key: &str) -> String {
@@ -73,7 +78,11 @@ impl Deduplicator {
 
     /// Atomically claim `key` for an incoming message.
     pub(crate) async fn claim(&self, key: &str) -> Admission {
-        match self.store.claim(&self.tenant_id, &self.namespace, &self.store_key(key)).await {
+        match self
+            .store
+            .claim(&self.tenant_id, &self.namespace, &self.store_key(key))
+            .await
+        {
             Ok(IdempotencyClaim::NewClaim) => Admission::Claimed,
             Ok(IdempotencyClaim::InFlight | IdempotencyClaim::Completed(_)) => Admission::Duplicate,
             Err(e) => {
@@ -90,7 +99,11 @@ impl Deduplicator {
     /// read-only lookup: it never records the key, so a message that was not skipped leaves no
     /// trace that a later retry could mistake for a duplicate.
     pub(crate) async fn is_completed(&self, key: &str) -> bool {
-        match self.store.peek(&self.tenant_id, &self.namespace, &self.store_key(key)).await {
+        match self
+            .store
+            .peek(&self.tenant_id, &self.namespace, &self.store_key(key))
+            .await
+        {
             Ok(Some(IdempotencyStatus::Completed(_))) => true,
             Ok(_) => false,
             Err(e) => {
@@ -102,14 +115,22 @@ impl Deduplicator {
 
     /// Mark `key` as handled.
     pub(crate) async fn complete(&self, key: &str) {
-        if let Err(e) = self.store.complete_record(&self.tenant_id, &self.namespace, &self.store_key(key), None).await {
+        if let Err(e) = self
+            .store
+            .complete_record(&self.tenant_id, &self.namespace, &self.store_key(key), None)
+            .await
+        {
             tracing::warn!(error = %e, "idempotency store could not complete record");
         }
     }
 
     /// Release `key` because its message will not be processed.
     pub(crate) async fn abort(&self, key: &str) {
-        if let Err(e) = self.store.abort_record(&self.tenant_id, &self.namespace, &self.store_key(key)).await {
+        if let Err(e) = self
+            .store
+            .abort_record(&self.tenant_id, &self.namespace, &self.store_key(key))
+            .await
+        {
             tracing::warn!(error = %e, "idempotency store could not release record");
         }
     }

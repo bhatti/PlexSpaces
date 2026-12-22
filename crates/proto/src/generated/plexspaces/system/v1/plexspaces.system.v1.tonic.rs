@@ -149,16 +149,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Get detailed health with dependency checks
-
- ## Purpose
- Returns detailed health status including dependency checks for observability.
- Useful for debugging why a node is not ready.
-
- ## Design Notes
- - Includes both critical and non-critical dependency checks
- - Supports partial failure scenarios (non-critical dependencies can fail)
- - HTTP endpoint: GET /api/v1/system/health/detailed
+        /** Get detailed health including dependency checks (critical and non-critical), to see why a
+ node is not ready. HTTP: GET /api/v1/system/health/detailed
 */
         pub async fn get_detailed_health(
             &mut self,
@@ -189,16 +181,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Liveness probe endpoint (HTTP)
-
- ## Purpose
- HTTP endpoint for Kubernetes liveness probe.
- Returns 200 if node is alive, 503 if not.
-
- ## Design Notes
- - Lightweight check (ping, shutdown status)
- - Does not check dependencies (only basic liveness)
- - HTTP endpoint: GET /health/live
+        /** Liveness probe: 200 if the node is alive, 503 if not. Cheap (ping and shutdown status only);
+ does not check dependencies. HTTP: GET /health/live
 */
         pub async fn liveness_probe(
             &mut self,
@@ -229,16 +213,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Readiness probe endpoint (HTTP)
-
- ## Purpose
- HTTP endpoint for Kubernetes readiness probe.
- Returns 200 if node is ready, 503 if not.
-
- ## Design Notes
- - Checks critical dependencies
- - Non-critical dependencies can fail without blocking readiness
- - HTTP endpoint: GET /health/ready
+        /** Readiness probe: 200 if ready, 503 if not. Fails on unhealthy critical dependencies;
+ non-critical ones do not block it. HTTP: GET /health/ready
 */
         pub async fn readiness_probe(
             &mut self,
@@ -269,16 +245,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Startup probe endpoint (HTTP)
-
- ## Purpose
- HTTP endpoint for Kubernetes startup probe.
- Returns 200 if startup is complete, 503 if still starting.
-
- ## Design Notes
- - Checks if initialization is complete
- - Checks critical dependencies required for startup
- - HTTP endpoint: GET /health/startup
+        /** Startup probe: 200 once initialization and critical startup dependencies are done, 503
+ while still starting. HTTP: GET /health/startup
 */
         pub async fn startup_probe(
             &mut self,
@@ -306,15 +274,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Get node readiness (detailed readiness status for debugging)
-
- ## Purpose
- Returns detailed readiness information beyond simple SERVING/NOT_SERVING.
- Useful for debugging why a node is not ready.
-
- ## Design Note
- This is a custom PlexSpaces RPC. For Kubernetes probes, use the standard
- grpc.health.v1.Health service instead.
+        /** Get node readiness: the breakdown behind SERVING/NOT_SERVING, for debugging. A PlexSpaces
+ RPC; Kubernetes probes use the standard grpc.health.v1.Health service.
 */
         pub async fn get_node_readiness(
             &mut self,
@@ -345,16 +306,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Mark startup complete (optional control RPC)
-
- ## Purpose
- Manually trigger startup complete transition (NOT_SERVING → SERVING).
- Normally called automatically by PlexSpacesNode after initialization.
-
- ## Use Cases
- - Manual testing
- - Custom startup sequences
- - External orchestration
+        /** Mark startup complete (NOT_SERVING -> SERVING). The node does this itself after
+ initialization; call it only for manual testing or external orchestration.
 */
         pub async fn mark_startup_complete(
             &mut self,
@@ -385,18 +338,8 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Begin shutdown (graceful shutdown with draining)
-
- ## Purpose
- Initiate graceful shutdown sequence:
- 1. Set health to NOT_SERVING (K8s removes from service)
- 2. Drain in-flight requests (configurable timeout)
- 3. Return when ready for final shutdown
-
- ## Use Cases
- - Manual shutdown testing
- - Custom shutdown orchestration
- - Drain verification
+        /** Begin shutdown: set health to NOT_SERVING and drain in-flight requests, then return when the
+ node is ready for final shutdown. For manual shutdown testing and drain checks.
 */
         pub async fn begin_shutdown(
             &mut self,
@@ -658,15 +601,7 @@ pub mod system_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Get shutdown status (observability)
-
- ## Purpose
- Returns detailed status of ongoing or completed shutdown.
-
- ## Use Cases
- - Monitor shutdown progress
- - Debug stuck shutdown phases
- - Metrics collection (shutdown duration per phase)
+        /** Get shutdown status: phase and progress of an ongoing or completed shutdown.
 */
         pub async fn get_shutdown_status(
             &mut self,
@@ -728,16 +663,8 @@ pub mod system_service_server {
             tonic::Response<super::GetHealthResponse>,
             tonic::Status,
         >;
-        /** Get detailed health with dependency checks
-
- ## Purpose
- Returns detailed health status including dependency checks for observability.
- Useful for debugging why a node is not ready.
-
- ## Design Notes
- - Includes both critical and non-critical dependency checks
- - Supports partial failure scenarios (non-critical dependencies can fail)
- - HTTP endpoint: GET /api/v1/system/health/detailed
+        /** Get detailed health including dependency checks (critical and non-critical), to see why a
+ node is not ready. HTTP: GET /api/v1/system/health/detailed
 */
         async fn get_detailed_health(
             &self,
@@ -746,16 +673,8 @@ pub mod system_service_server {
             tonic::Response<super::GetDetailedHealthResponse>,
             tonic::Status,
         >;
-        /** Liveness probe endpoint (HTTP)
-
- ## Purpose
- HTTP endpoint for Kubernetes liveness probe.
- Returns 200 if node is alive, 503 if not.
-
- ## Design Notes
- - Lightweight check (ping, shutdown status)
- - Does not check dependencies (only basic liveness)
- - HTTP endpoint: GET /health/live
+        /** Liveness probe: 200 if the node is alive, 503 if not. Cheap (ping and shutdown status only);
+ does not check dependencies. HTTP: GET /health/live
 */
         async fn liveness_probe(
             &self,
@@ -764,16 +683,8 @@ pub mod system_service_server {
             tonic::Response<super::LivenessProbeResponse>,
             tonic::Status,
         >;
-        /** Readiness probe endpoint (HTTP)
-
- ## Purpose
- HTTP endpoint for Kubernetes readiness probe.
- Returns 200 if node is ready, 503 if not.
-
- ## Design Notes
- - Checks critical dependencies
- - Non-critical dependencies can fail without blocking readiness
- - HTTP endpoint: GET /health/ready
+        /** Readiness probe: 200 if ready, 503 if not. Fails on unhealthy critical dependencies;
+ non-critical ones do not block it. HTTP: GET /health/ready
 */
         async fn readiness_probe(
             &self,
@@ -782,16 +693,8 @@ pub mod system_service_server {
             tonic::Response<super::ReadinessProbeResponse>,
             tonic::Status,
         >;
-        /** Startup probe endpoint (HTTP)
-
- ## Purpose
- HTTP endpoint for Kubernetes startup probe.
- Returns 200 if startup is complete, 503 if still starting.
-
- ## Design Notes
- - Checks if initialization is complete
- - Checks critical dependencies required for startup
- - HTTP endpoint: GET /health/startup
+        /** Startup probe: 200 once initialization and critical startup dependencies are done, 503
+ while still starting. HTTP: GET /health/startup
 */
         async fn startup_probe(
             &self,
@@ -800,15 +703,8 @@ pub mod system_service_server {
             tonic::Response<super::StartupProbeResponse>,
             tonic::Status,
         >;
-        /** Get node readiness (detailed readiness status for debugging)
-
- ## Purpose
- Returns detailed readiness information beyond simple SERVING/NOT_SERVING.
- Useful for debugging why a node is not ready.
-
- ## Design Note
- This is a custom PlexSpaces RPC. For Kubernetes probes, use the standard
- grpc.health.v1.Health service instead.
+        /** Get node readiness: the breakdown behind SERVING/NOT_SERVING, for debugging. A PlexSpaces
+ RPC; Kubernetes probes use the standard grpc.health.v1.Health service.
 */
         async fn get_node_readiness(
             &self,
@@ -817,16 +713,8 @@ pub mod system_service_server {
             tonic::Response<super::GetNodeReadinessResponse>,
             tonic::Status,
         >;
-        /** Mark startup complete (optional control RPC)
-
- ## Purpose
- Manually trigger startup complete transition (NOT_SERVING → SERVING).
- Normally called automatically by PlexSpacesNode after initialization.
-
- ## Use Cases
- - Manual testing
- - Custom startup sequences
- - External orchestration
+        /** Mark startup complete (NOT_SERVING -> SERVING). The node does this itself after
+ initialization; call it only for manual testing or external orchestration.
 */
         async fn mark_startup_complete(
             &self,
@@ -835,18 +723,8 @@ pub mod system_service_server {
             tonic::Response<super::MarkStartupCompleteResponse>,
             tonic::Status,
         >;
-        /** Begin shutdown (graceful shutdown with draining)
-
- ## Purpose
- Initiate graceful shutdown sequence:
- 1. Set health to NOT_SERVING (K8s removes from service)
- 2. Drain in-flight requests (configurable timeout)
- 3. Return when ready for final shutdown
-
- ## Use Cases
- - Manual shutdown testing
- - Custom shutdown orchestration
- - Drain verification
+        /** Begin shutdown: set health to NOT_SERVING and drain in-flight requests, then return when the
+ node is ready for final shutdown. For manual shutdown testing and drain checks.
 */
         async fn begin_shutdown(
             &self,
@@ -928,15 +806,7 @@ pub mod system_service_server {
             tonic::Response<super::ShutdownResponse>,
             tonic::Status,
         >;
-        /** Get shutdown status (observability)
-
- ## Purpose
- Returns detailed status of ongoing or completed shutdown.
-
- ## Use Cases
- - Monitor shutdown progress
- - Debug stuck shutdown phases
- - Metrics collection (shutdown duration per phase)
+        /** Get shutdown status: phase and progress of an ongoing or completed shutdown.
 */
         async fn get_shutdown_status(
             &self,

@@ -179,13 +179,24 @@ mod tests {
 
     #[tokio::test]
     async fn killing_the_guard_ends_a_running_child_and_reaps_it() {
-        let mut child = ChildGuard(Command::new("sleep").arg("600").kill_on_drop(true).spawn().unwrap());
+        let mut child = ChildGuard(
+            Command::new("sleep")
+                .arg("600")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
         let pid = child.id().unwrap();
 
         child.kill().await;
 
         // A reaped child leaves no process behind, so signal 0 finds nothing.
-        let alive = std::process::Command::new("kill").args(["-0", &pid.to_string()]).output().unwrap().status.success();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success();
         assert!(!alive);
     }
 

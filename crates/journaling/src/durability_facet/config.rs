@@ -137,7 +137,10 @@ mod tests {
         assert!(config.checkpoint_timeout.is_none());
         assert!(config.replay_on_activation);
         assert!(config.cache_side_effects);
-        assert_eq!(config.compression, CompressionType::CompressionTypeNone as i32);
+        assert_eq!(
+            config.compression,
+            CompressionType::CompressionTypeNone as i32
+        );
         assert_eq!(config.state_schema_version, 1);
         assert_eq!(config.checkpoint_retention_count, 2);
         assert!(!config.auto_truncate);
@@ -167,17 +170,38 @@ mod tests {
     #[test]
     fn invalid_values_are_rejected() {
         for (config, reason) in [
-            (json!({"checkpoint_interval": -1}), "'checkpoint_interval' must be a non-negative"),
-            (json!({"checkpoint_interval": "100"}), "'checkpoint_interval' must be a non-negative"),
+            (
+                json!({"checkpoint_interval": -1}),
+                "'checkpoint_interval' must be a non-negative",
+            ),
+            (
+                json!({"checkpoint_interval": "100"}),
+                "'checkpoint_interval' must be a non-negative",
+            ),
             (
                 json!({"checkpoint_timeout_secs": -5}),
                 "'checkpoint_timeout_secs' must be a non-negative",
             ),
-            (json!({"replay_on_activation": "yes"}), "'replay_on_activation' must be a boolean"),
-            (json!({"cache_side_effects": 1}), "'cache_side_effects' must be a boolean"),
-            (json!({"auto_truncate": "true"}), "'auto_truncate' must be a boolean"),
-            (json!({"state_schema_version": 0}), "'state_schema_version' starts at 1"),
-            (json!({"state_schema_version": -1}), "'state_schema_version' must be a non-negative"),
+            (
+                json!({"replay_on_activation": "yes"}),
+                "'replay_on_activation' must be a boolean",
+            ),
+            (
+                json!({"cache_side_effects": 1}),
+                "'cache_side_effects' must be a boolean",
+            ),
+            (
+                json!({"auto_truncate": "true"}),
+                "'auto_truncate' must be a boolean",
+            ),
+            (
+                json!({"state_schema_version": 0}),
+                "'state_schema_version' starts at 1",
+            ),
+            (
+                json!({"state_schema_version": -1}),
+                "'state_schema_version' must be a non-negative",
+            ),
             (
                 json!({"state_schema_version": 4_294_967_296_u64}),
                 "'state_schema_version' is too large",
@@ -186,8 +210,14 @@ mod tests {
                 json!({"checkpoint_retention_count": -2}),
                 "'checkpoint_retention_count' must be a non-negative",
             ),
-            (json!({"compression": 99}), "'compression' is not a CompressionType value: 99"),
-            (json!({"compression": -1}), "'compression' must be a non-negative"),
+            (
+                json!({"compression": 99}),
+                "'compression' is not a CompressionType value: 99",
+            ),
+            (
+                json!({"compression": -1}),
+                "'compression' must be a non-negative",
+            ),
         ] {
             let error = parse_config(&config).expect_err(&format!("accepted {config}"));
             assert!(error.contains(reason), "{config}: {error}");
@@ -196,7 +226,8 @@ mod tests {
 
     #[test]
     fn compression_requires_its_feature() {
-        let zstd = parse_config(&json!({"compression": CompressionType::CompressionTypeZstd as i32}));
+        let zstd =
+            parse_config(&json!({"compression": CompressionType::CompressionTypeZstd as i32}));
         assert_eq!(zstd.is_ok(), cfg!(feature = "compression-zstd"));
         let snappy =
             parse_config(&json!({"compression": CompressionType::CompressionTypeSnappy as i32}));
@@ -205,17 +236,20 @@ mod tests {
 
     #[test]
     fn checkpoint_config_follows_the_facet_config() {
-        let disabled = checkpoint_config(&parse_config(&json!({"checkpoint_interval": 0})).unwrap());
+        let disabled =
+            checkpoint_config(&parse_config(&json!({"checkpoint_interval": 0})).unwrap());
         assert!(!disabled.enabled);
 
         let timed = checkpoint_config(
-            &parse_config(&json!({"checkpoint_interval": 0, "checkpoint_timeout_secs": 9})).unwrap(),
+            &parse_config(&json!({"checkpoint_interval": 0, "checkpoint_timeout_secs": 9}))
+                .unwrap(),
         );
         assert!(timed.enabled);
         assert_eq!(timed.time_interval.unwrap().seconds, 9);
 
         let config = checkpoint_config(
-            &parse_config(&json!({"checkpoint_retention_count": 4, "auto_truncate": true})).unwrap(),
+            &parse_config(&json!({"checkpoint_retention_count": 4, "auto_truncate": true}))
+                .unwrap(),
         );
         assert_eq!(config.retention_count, 4);
         assert!(config.auto_truncate);

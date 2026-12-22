@@ -16,53 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! TupleSpaceProvider trait and capability system
+//! Provider abstraction over tuplespace backends, with a capability map.
 //!
-//! ## Purpose
-//! Defines the provider abstraction that allows different TupleSpace implementations
-//! (Redis, SQLite, InMemory, etc.) to declare their intrinsic capabilities and be
-//! discovered via ObjectRegistry (replaces TupleSpaceRegistry).
-//!
-//! ## Design Principle
-//! Unlike Actor Facets (which are additive/composable), TupleSpace capabilities are
-//! **intrinsic properties** of the implementation. You cannot mix Redis + SQLite storage,
-//! or have both eventual and strong consistency - these are mutually exclusive choices
-//! determined by the provider implementation.
-//!
-//! ## Capabilities vs Facets
-//! - **Actor Facets**: Additive (actor + mobility + metrics + tracing all on same actor)
-//! - **TupleSpace Capabilities**: Intrinsic (provider IS Redis OR SQLite, not both)
-//!
-//! ## Multi-Tenancy
-//! Each TupleSpace instance is scoped to a tenant + namespace:
-//! - `tenant`: Organizational boundary (e.g., "company-a", "company-b")
-//! - `namespace`: Environment/purpose (e.g., "production", "staging", "test")
-//!
-//! This allows:
-//! - Tenant isolation (company-a cannot access company-b's tuples)
-//! - Namespace isolation (production vs staging data separation)
-//! - Resource quotas per tenant
-//!
-//! ## Example
-//! ```rust
-//! use plexspaces_tuplespace::provider::TupleSpaceProvider;
-//! use std::collections::HashMap;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Provider declares its capabilities
-//! let provider = create_redis_provider().await?;
-//! let caps = provider.capabilities();
-//!
-//! assert_eq!(caps.get("storage"), Some(&"redis".to_string()));
-//! assert_eq!(caps.get("storage.persistent"), Some(&"true".to_string()));
-//! assert_eq!(caps.get("storage.distributed"), Some(&"true".to_string()));
-//! assert_eq!(caps.get("replication"), Some(&"eventual".to_string()));
-//! # Ok(())
-//! # }
-//! # async fn create_redis_provider() -> Result<Box<dyn TupleSpaceProvider>, Box<dyn std::error::Error>> {
-//! #     unimplemented!()
-//! # }
-//! ```
+//! Capabilities are intrinsic to a provider (it is Redis or SQLite, never both), unlike actor
+//! facets, which stack. Each provider instance is scoped to one tenant and namespace, so
+//! tenants never see each other's tuples.
 
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -70,92 +28,28 @@ use std::sync::Arc;
 
 use crate::{Pattern, PatternField, Tuple, TupleSpaceError, TupleSpaceStats};
 
-/// TupleSpaceProvider trait - abstraction over different TupleSpace implementations
+/// A tuplespace backend scoped to one tenant and namespace.
 ///
-/// ## Purpose
-/// Allows different storage backends (Redis, SQLite, InMemory, PostgreSQL) to implement
-/// the same TupleSpace interface while declaring their intrinsic capabilities.
-///
-/// ## Capabilities Map
-/// The `capabilities()` method returns a HashMap describing what this provider can do:
-///
-/// ### Storage Capabilities
-/// - `"storage"`: Backend type ("redis", "sqlite", "memory", "postgresql")
-/// - `"storage.persistent"`: "true" or "false" (survives restarts)
-/// - `"storage.distributed"`: "true" or "false" (multi-node)
-///
-/// ### Replication Capabilities
-/// - `"replication"`: Strategy ("none", "eventual", "strong", "quorum")
-/// - `"replication.factor"`: Number of replicas (e.g., "3")
-///
-/// ### Feature Capabilities
-/// - `"leases"`: "enabled" or "disabled" (TTL-based expiration)
-/// - `"indexing"`: "none", "pattern", "spatial" (query optimization)
-/// - `"transactions"`: "enabled" or "disabled" (atomic multi-tuple ops)
-///
-/// ## Example Implementations
-/// ```rust
-/// # use async_trait::async_trait;
-/// # use std::collections::HashMap;
-/// # use plexspaces_tuplespace::provider::TupleSpaceProvider;
-/// # use plexspaces_tuplespace::{Tuple, Pattern, TupleSpaceError};
-/// # struct RedisTupleSpace;
-/// #[async_trait]
-/// impl TupleSpaceProvider for RedisTupleSpace {
-///     fn capabilities(&self) -> HashMap<String, String> {
-///         let mut caps = HashMap::new();
-///         caps.insert("storage".to_string(), "redis".to_string());
-///         caps.insert("storage.persistent".to_string(), "true".to_string());
-///         caps.insert("storage.distributed".to_string(), "true".to_string());
-///         caps.insert("replication".to_string(), "eventual".to_string());
-///         caps.insert("leases".to_string(), "enabled".to_string());
-///         caps
-///     }
-///
-///     // ... implement read/write/take methods
-/// #   async fn read(&self, _pattern: &Pattern) -> Result<Vec<Tuple>, TupleSpaceError> { Ok(vec![]) }
-/// #   async fn write(&self, _tuple: Tuple) -> Result<(), TupleSpaceError> { Ok(()) }
-/// #   async fn write_batch(&self, _tuples: Vec<Tuple>) -> Result<(), TupleSpaceError> { Ok(()) }
-/// #   async fn take(&self, _pattern: &Pattern) -> Result<Option<Tuple>, TupleSpaceError> { Ok(None) }
-/// #   fn tenant(&self) -> &str { "default" }
-/// #   fn namespace(&self) -> &str { "default" }
-/// }
-/// ```
+/// `capabilities()` is a string map so new keys need no trait change. Keys in use:
+/// `storage` (redis, sqlite, memory, postgresql), `storage.persistent` / `storage.distributed`
+/// ("true"/"false"), `replication` (none, eventual, strong, quorum), `replication.factor`,
+/// `leases` / `transactions` ("enabled"/"disabled") and `indexing` (none, pattern, spatial).
+/// [`CapabilityHelpers`] reads them.
 #[async_trait]
 pub trait TupleSpaceProvider: Send + Sync {
-    /// Returns the capabilities of this TupleSpace provider
-    ///
-    /// Capabilities are intrinsic properties that cannot be changed at runtime.
-    /// Examples:
-    /// - Storage backend type (redis, sqlite, memory)
-    /// - Persistence (true/false)
-    /// - Distribution (true/false)
-    /// - Replication strategy (none, eventual, strong)
-    /// - Feature support (leases, indexing)
+    /// Fixed for the provider's lifetime; callers may cache it.
     fn capabilities(&self) -> HashMap<String, String>;
 
-    /// Tenant this TupleSpace instance belongs to
-    ///
-    /// Provides organizational isolation. Different tenants cannot access each other's tuples.
-    /// Example: "company-a", "company-b", "user-123"
+    /// Tenant boundary: tuples are never visible across tenants.
     fn tenant(&self) -> &str;
 
-    /// Namespace within the tenant
-    ///
-    /// Provides environment/purpose isolation within a tenant.
-    /// Example: "production", "staging", "test", "feature-branch-1"
+    /// Namespace within the tenant (for example production vs staging).
     fn namespace(&self) -> &str;
 
-    /// Read tuples matching pattern (non-blocking)
-    ///
-    /// Returns all tuples that match the given pattern without removing them.
-    /// If no matches found, returns empty Vec.
+    /// All tuples matching `pattern`, without removing them; empty if none.
     async fn read(&self, pattern: &Pattern) -> Result<Vec<Tuple>, TupleSpaceError>;
 
-    /// Write a tuple to the space
-    ///
-    /// Inserts a new tuple. If provider supports replication, tuple will be
-    /// replicated according to the replication capability.
+    /// Inserts one tuple; replication follows the provider's `replication` capability.
     async fn write(&self, tuple: Tuple) -> Result<(), TupleSpaceError>;
 
     /// Writes every tuple or none.
@@ -164,62 +58,41 @@ pub trait TupleSpaceProvider: Send + Sync {
     /// new provider cannot silently lose the all-or-nothing promise `TupleService.Write` makes.
     async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<(), TupleSpaceError>;
 
-    /// Take a tuple matching pattern (blocking with timeout)
-    ///
-    /// Atomically reads and removes the first tuple matching the pattern.
-    /// Returns None if no match found within timeout.
+    /// Atomically removes and returns the first match, or `None`. Does not wait for a match.
     async fn take(&self, pattern: &Pattern) -> Result<Option<Tuple>, TupleSpaceError>;
 
-    /// Count tuples matching pattern
-    ///
-    /// Returns the number of tuples matching the pattern without reading them.
-    /// Useful for checking if tuples exist without transferring data.
+    /// Number of tuples matching `pattern`. The default reads them all, so providers with a cheaper
+    /// count should override it.
     async fn count(&self, pattern: &Pattern) -> Result<usize, TupleSpaceError> {
-        // Default implementation using read
         let tuples = self.read(pattern).await?;
         Ok(tuples.len())
     }
 
-    /// Clean up expired tuples (if leases supported)
-    ///
-    /// Removes tuples that have exceeded their TTL.
-    /// Only works if capabilities include `"leases": "enabled"`.
+    /// Removes tuples past their TTL and returns how many; a no-op unless `leases` is enabled.
     async fn cleanup_expired(&self) -> Result<usize, TupleSpaceError> {
-        // Default: no-op (providers with lease support override this)
         Ok(0)
     }
 
-    /// Clear all tuples from the space
-    ///
-    /// Removes all tuples. Use with caution in production.
+    /// Removes every tuple in this scope. The default takes one at a time, so override it for
+    /// large spaces.
     async fn clear(&self) -> Result<(), TupleSpaceError> {
-        // Default implementation: use wildcard pattern to take all tuples
-        // This is inefficient but works for all providers
         let wildcard_pattern = Pattern::new(vec![PatternField::Wildcard]);
-        while self.take(&wildcard_pattern).await?.is_some() {
-            // Continue taking until no more tuples
-        }
+        while self.take(&wildcard_pattern).await?.is_some() {}
         Ok(())
     }
 
-    /// Get statistics about the TupleSpace
-    ///
-    /// Returns statistics including operation counts and current size.
-    /// Default implementation returns basic stats.
+    /// Operation counts and size; the default returns zeros, so providers should override it.
     async fn stats(&self) -> Result<TupleSpaceStats, TupleSpaceError> {
-        // Default implementation: return default stats
-        // Providers should override this for accurate statistics
         Ok(TupleSpaceStats::default())
     }
 }
 
-/// Helper functions for working with capabilities
+/// Typed readers over the capability map.
 pub struct CapabilityHelpers;
 
 impl CapabilityHelpers {
-    /// Check if provider has a specific capability
+    /// True if `key` is present with exactly `value`.
     ///
-    /// ## Example
     /// ```rust
     /// # use std::collections::HashMap;
     /// # use plexspaces_tuplespace::provider::CapabilityHelpers;
@@ -235,36 +108,36 @@ impl CapabilityHelpers {
         caps.get(key).map(|v| v == value).unwrap_or(false)
     }
 
-    /// Check if provider is persistent
+    /// Survives restarts.
     pub fn is_persistent(caps: &HashMap<String, String>) -> bool {
         Self::has_capability(caps, "storage.persistent", "true")
     }
 
-    /// Check if provider is distributed
+    /// Shared across nodes.
     pub fn is_distributed(caps: &HashMap<String, String>) -> bool {
         Self::has_capability(caps, "storage.distributed", "true")
     }
 
-    /// Check if provider supports leases (TTL)
+    /// Supports tuple TTLs.
     pub fn supports_leases(caps: &HashMap<String, String>) -> bool {
         Self::has_capability(caps, "leases", "enabled")
     }
 
-    /// Get replication strategy
+    /// Replication strategy, if declared.
     pub fn replication_strategy(caps: &HashMap<String, String>) -> Option<&str> {
         caps.get("replication").map(|s| s.as_str())
     }
 
-    /// Get storage backend type
+    /// Backend name, if declared.
     pub fn storage_type(caps: &HashMap<String, String>) -> Option<&str> {
         caps.get("storage").map(|s| s.as_str())
     }
 }
 
-/// Type alias for boxed providers
+/// Owned provider.
 pub type BoxedProvider = Box<dyn TupleSpaceProvider>;
 
-/// Type alias for Arc-wrapped providers (for sharing across threads)
+/// Provider shared across tasks.
 pub type SharedProvider = Arc<dyn TupleSpaceProvider>;
 
 #[cfg(test)]

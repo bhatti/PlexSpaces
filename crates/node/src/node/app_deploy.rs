@@ -184,7 +184,10 @@ mod loader_health_tests {
         }
 
         health.record(0);
-        assert!(health.check(&ctx).await.is_ok(), "a clean run clears the degraded state");
+        assert!(
+            health.check(&ctx).await.is_ok(),
+            "a clean run clears the degraded state"
+        );
         assert!(!health.is_critical());
         assert_eq!(health.name(), "wasm-apps-loader");
     }
@@ -203,7 +206,10 @@ mod loader_health_tests {
             outcome: LoadOutcome::StartFailed("path /etc/secret".to_string()),
         };
         let report = LoaderReport {
-            apps: vec![failed("tenant-secret", "app-secret"), failed("other-tenant", "other-app")],
+            apps: vec![
+                failed("tenant-secret", "app-secret"),
+                failed("other-tenant", "other-app"),
+            ],
         };
         finish_loader_run(&health, Ok(Ok(report)));
 
@@ -218,7 +224,10 @@ mod loader_health_tests {
     fn a_failed_run_is_reported_without_any_detail() {
         let health = AppsLoaderHealth::default();
         health.record_run_failed();
-        assert_eq!(message(&health).as_deref(), Some("the apps directory loader did not complete"));
+        assert_eq!(
+            message(&health).as_deref(),
+            Some("the apps directory loader did not complete")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -231,7 +240,10 @@ mod loader_health_tests {
         reporter.mark_startup_complete(None).await;
         let (ready, text) = reporter.check_readiness().await;
         assert!(ready);
-        assert_eq!(text, "Degraded mode: non-critical dependencies unhealthy: wasm-apps-loader");
+        assert_eq!(
+            text,
+            "Degraded mode: non-critical dependencies unhealthy: wasm-apps-loader"
+        );
 
         let detached = register_loader_health(None).await;
         detached.record(1);
@@ -244,10 +256,15 @@ mod loader_health_tests {
         let failed = AppsLoaderHealth::default();
         let loader_error = WasmAppsLoaderError::Deployment("secret path /etc".into());
         finish_loader_run(&failed, Ok(Err(loader_error)));
-        assert_eq!(message(&failed).as_deref(), Some("the apps directory loader did not complete"));
+        assert_eq!(
+            message(&failed).as_deref(),
+            Some("the apps directory loader did not complete")
+        );
 
         let panicked = AppsLoaderHealth::default();
-        let join_error = tokio::spawn(async { panic!("loader bug") }).await.unwrap_err();
+        let join_error = tokio::spawn(async { panic!("loader bug") })
+            .await
+            .unwrap_err();
         assert!(join_error.is_panic());
         finish_loader_run(&panicked, Err(join_error));
         assert_eq!(
@@ -272,7 +289,10 @@ mod loader_health_tests {
         let (ready, message) = reporter.check_readiness().await;
 
         assert!(ready, "a non-critical failure leaves the node ready");
-        assert_eq!(message, "Degraded mode: non-critical dependencies unhealthy: wasm-apps-loader");
+        assert_eq!(
+            message,
+            "Degraded mode: non-critical dependencies unhealthy: wasm-apps-loader"
+        );
     }
 }
 
@@ -306,7 +326,10 @@ fn log_release_start(report: &StartReport) {
     if report.is_success() {
         tracing::info!(started, "Auto-started applications from release config");
     } else {
-        tracing::warn!(started, "Auto-start of the release finished with failed dependency groups");
+        tracing::warn!(
+            started,
+            "Auto-start of the release finished with failed dependency groups"
+        );
     }
 }
 
@@ -342,7 +365,10 @@ impl Node {
         // tenant-source: the tenant of the release spec entry (or the no-auth tenant); an
         // application id is a namespace, so the name is the namespace. Release start and stop
         // serve no request.
-        Some(RequestContext::new_without_auth(tenant, app_config.name.clone()))
+        Some(RequestContext::new_without_auth(
+            tenant,
+            app_config.name.clone(),
+        ))
     }
 
     /// Auto-start applications from Release if configured.

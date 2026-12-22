@@ -23,13 +23,10 @@
 //! resource view that heartbeats publish for placement decisions.
 
 use super::definition::Node;
+use plexspaces_actor::list_all_nodes;
 use plexspaces_proto::node::v1::NodeMetrics;
 use plexspaces_proto::{common::v1::ResourceSpec, node::v1::NodeCapacity};
-use plexspaces_actor::list_all_nodes;
 use std::sync::Arc;
-
-// Note: NodeMetrics is from proto crate, so we can't add methods to it
-// Use direct field access: metrics.active_actors (u32) instead of usize
 
 // Helper function to create default NodeMetrics (can't impl Default for external type)
 pub(super) fn default_node_metrics(node_id: &str, cluster_name: &str) -> NodeMetrics {
@@ -174,7 +171,7 @@ impl Node {
             cpu_cores: (total_cpu_cores - allocated_resources.cpu_cores).max(0.0),
             memory_bytes: total_memory_bytes.saturating_sub(allocated_resources.memory_bytes),
             disk_bytes: total_disk_bytes.saturating_sub(allocated_resources.disk_bytes),
-            gpu_count: 0u32.saturating_sub(allocated_resources.gpu_count), // Assuming 0 total GPUs for now, use saturating_sub to avoid overflow
+            gpu_count: 0u32.saturating_sub(allocated_resources.gpu_count), // GPUs are not tracked, so none are available; saturating_sub avoids overflow
             gpu_type: String::new(),
         };
 
@@ -182,7 +179,7 @@ impl Node {
             total: Some(total_resources),
             allocated: Some(allocated_resources),
             available: Some(available_resources),
-            labels: self.config.metadata.clone(), // Using node metadata as labels for now
+            labels: self.config.metadata.clone(), // The node's metadata map is reported as the capacity labels
         }
     }
 

@@ -16,15 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Capability Provider Facets
-//!
-//! This module implements WasmCloud-style capability providers as facets,
-//! providing a unified extension model for actors.
-//!
-//! ## Design Note
-//! Capabilities are just facets with I/O focus. There's no separate `CapabilityFacet` trait;
-//! all capabilities implement the standard `Facet` trait. If namespace/contract information
-//! is needed, it can be stored in facet metadata/config.
+//! Capability facets: facets whose job is I/O (key-value, locks, registry, blobs, HTTP, ...).
+//! There is no separate capability trait; each one implements [`crate::Facet`].
 
 pub mod blob_storage;
 pub mod http_client;

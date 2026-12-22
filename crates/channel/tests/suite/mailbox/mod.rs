@@ -5,11 +5,11 @@ mod backpressure;
 mod common;
 mod control_lane;
 mod dequeue;
+#[cfg(feature = "mailbox-sqlite")]
+mod durable;
 mod footprint;
 mod idempotency;
 mod metrics;
 mod ordering;
 mod overwrite;
 mod shutdown;
-#[cfg(feature = "mailbox-sqlite")]
-mod durable;

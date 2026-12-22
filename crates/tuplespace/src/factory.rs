@@ -59,7 +59,9 @@ pub async fn create_tuplespace_factory_from_storage_config(
             StorageProvider::StorageProviderDynamodb => dynamodb_storage(provider).await?,
             StorageProvider::StorageProviderSqlite
             | StorageProvider::StorageProviderPostgres
-            | StorageProvider::StorageProviderUnspecified => sql_storage(provider, shared_db).await?,
+            | StorageProvider::StorageProviderUnspecified => {
+                sql_storage(provider, shared_db).await?
+            }
         };
     Ok(TupleSpaceFactory::with_storage(storage))
 }
@@ -186,7 +188,9 @@ async fn dynamodb_storage(
         format!("{}tuples", ddb.table_prefix)
     };
     let endpoint = (!ddb.endpoint_url.is_empty()).then(|| ddb.endpoint_url.clone());
-    Ok(Arc::new(DynamoDBStorage::new(region, table, endpoint).await?))
+    Ok(Arc::new(
+        DynamoDBStorage::new(region, table, endpoint).await?,
+    ))
 }
 
 #[cfg(not(feature = "ddb-backend"))]
@@ -224,7 +228,12 @@ impl TupleSpaceFactory {
     /// Returns the space for `tenant` and `namespace`, creating it if this is the first request.
     pub fn space(&self, tenant: &str, namespace: &str) -> Arc<TupleSpace> {
         let key = (tenant.to_string(), namespace.to_string());
-        if let Some(space) = self.spaces.read().expect("tuple space map poisoned").get(&key) {
+        if let Some(space) = self
+            .spaces
+            .read()
+            .expect("tuple space map poisoned")
+            .get(&key)
+        {
             return Arc::clone(space);
         }
         let mut spaces = self.spaces.write().expect("tuple space map poisoned");
@@ -276,13 +285,34 @@ mod tests {
             .write(Tuple::new(vec![TupleField::from("kept")]))
             .await
             .unwrap();
-        assert_eq!(factory.space("tenant-b", "ns").count(any_one_field()).await.unwrap(), 0);
+        assert_eq!(
+            factory
+                .space("tenant-b", "ns")
+                .count(any_one_field())
+                .await
+                .unwrap(),
+            0
+        );
 
         let reopened = create_tuplespace_factory_from_storage_config(Some(&provider), None)
             .await
             .unwrap();
-        assert_eq!(reopened.space("tenant-a", "ns").count(any_one_field()).await.unwrap(), 1);
-        assert_eq!(reopened.space("tenant-b", "ns").count(any_one_field()).await.unwrap(), 0);
+        assert_eq!(
+            reopened
+                .space("tenant-a", "ns")
+                .count(any_one_field())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .space("tenant-b", "ns")
+                .count(any_one_field())
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[cfg(feature = "sql-backend")]
@@ -301,7 +331,10 @@ mod tests {
             .await
             .unwrap();
         let space = factory.space("t", "n");
-        space.write(Tuple::new(vec![TupleField::from(1_i64)])).await.unwrap();
+        space
+            .write(Tuple::new(vec![TupleField::from(1_i64)]))
+            .await
+            .unwrap();
         assert_eq!(space.count(any_one_field()).await.unwrap(), 1);
 
         assert!(matches!(
@@ -328,7 +361,10 @@ mod tests {
         let factory = create_tuplespace_factory_from_runtime(&RuntimeConfig::default())
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&factory.space("t", "n"), &factory.space("t", "n")));
+        assert!(Arc::ptr_eq(
+            &factory.space("t", "n"),
+            &factory.space("t", "n")
+        ));
     }
 
     #[test]

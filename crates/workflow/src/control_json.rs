@@ -18,12 +18,10 @@
 
 //! Proto3 JSON of the workflow control messages
 //!
-//! ## Purpose
 //! The [`WorkflowControlActor`](crate::WorkflowControlActor) is asked with JSON payloads (what
 //! actors and WASM guests send). This module is the one definition of how
 //! `WorkflowControlRequest` and `WorkflowControlReply` map to and from that JSON.
 //!
-//! ## Architecture Context
 //! Decision: a small hand-written codec in the workflow crate, so the JSON is exactly the
 //! proto3 JSON mapping (lowerCamelCase field names, a oneof member as the only key
 //! `{"start": {...}}`, enums as their proto names, default values omitted, `google.protobuf.Value`
@@ -35,7 +33,6 @@
 //! or original name, an unknown field is refused, an enum is a name or a number. Every failure is
 //! a `WorkflowError::Serialization` that names the problem.
 //!
-//! ## Examples
 //! ```
 //! use plexspaces_workflow::control_json::request_from_json;
 //! use serde_json::json;
@@ -53,9 +50,7 @@ use plexspaces_proto::workflow::v1::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::types::{
-    json_value_to_prost_value, ExecutionStatus, WorkflowError, WorkflowErrorProto,
-};
+use crate::types::{json_value_to_prost_value, ExecutionStatus, WorkflowError, WorkflowErrorProto};
 use plexspaces_proto::json_value::prost_value_to_json;
 
 /// A field as `(lowerCamelCase name, original proto name)`; the parsers accept both.
@@ -100,7 +95,10 @@ fn object<'a>(
         .as_object()
         .ok_or_else(|| malformed(format!("{what} must be a JSON object")))?;
     for key in object.keys() {
-        if !allowed.iter().any(|(camel, original)| key == camel || key == original) {
+        if !allowed
+            .iter()
+            .any(|(camel, original)| key == camel || key == original)
+        {
             return Err(malformed(format!("unknown field '{key}' in {what}")));
         }
     }
@@ -132,7 +130,10 @@ fn required_string(
         .filter(|text| !text.is_empty())
         .ok_or_else(|| malformed(format!("'{}' must be a non-empty string", field.0)))?;
     if text.len() > max {
-        return Err(malformed(format!("'{}' is longer than {max} bytes", field.0)));
+        return Err(malformed(format!(
+            "'{}' is longer than {max} bytes",
+            field.0
+        )));
     }
     Ok(text.to_string())
 }
@@ -142,7 +143,9 @@ fn optional_value(
     object: &Map<String, Value>,
     field: Field,
 ) -> Result<Option<prost_types::Value>, WorkflowError> {
-    get(object, field)?.map(json_value_to_prost_value).transpose()
+    get(object, field)?
+        .map(json_value_to_prost_value)
+        .transpose()
 }
 
 /// Parses a message payload as the proto3 JSON of a `WorkflowControlRequest`.
@@ -160,7 +163,11 @@ pub fn request_from_slice(payload: &[u8]) -> Result<WorkflowControlRequest, Work
 /// `Serialization` when `value` is not an object holding exactly one known operation with
 /// valid fields.
 pub fn request_from_json(value: &Value) -> Result<WorkflowControlRequest, WorkflowError> {
-    let top = object(value, "the request", &[START, QUERY, CANCEL, SIGNAL, RESUME])?;
+    let top = object(
+        value,
+        "the request",
+        &[START, QUERY, CANCEL, SIGNAL, RESUME],
+    )?;
     let mut members = top.iter();
     let (name, body) = match (members.next(), members.next()) {
         (Some(only), None) => only,
@@ -198,12 +205,18 @@ pub fn request_from_json(value: &Value) -> Result<WorkflowControlRequest, Workfl
             })
         }
     };
-    Ok(WorkflowControlRequest { request: Some(request) })
+    Ok(WorkflowControlRequest {
+        request: Some(request),
+    })
 }
 
 /// The `executionId` of a request body that carries nothing else.
 fn execution_id_of(body: &Value, what: &str) -> Result<String, WorkflowError> {
-    required_string(object(body, what, &[EXECUTION_ID])?, EXECUTION_ID, MAX_EXECUTION_ID)
+    required_string(
+        object(body, what, &[EXECUTION_ID])?,
+        EXECUTION_ID,
+        MAX_EXECUTION_ID,
+    )
 }
 
 /// The proto3 JSON of a request, for Rust callers that build one (guests write the JSON by hand).
@@ -286,11 +299,15 @@ fn enum_json(number: i32, name: fn(i32) -> Option<&'static str>) -> Value {
 }
 
 fn status_name(number: i32) -> Option<&'static str> {
-    ExecutionStatus::try_from(number).ok().map(|status| status.as_str_name())
+    ExecutionStatus::try_from(number)
+        .ok()
+        .map(|status| status.as_str_name())
 }
 
 fn code_name(number: i32) -> Option<&'static str> {
-    WorkflowErrorProto::try_from(number).ok().map(|code| code.as_str_name())
+    WorkflowErrorProto::try_from(number)
+        .ok()
+        .map(|code| code.as_str_name())
 }
 
 /// An enum given as its proto name or its number.
@@ -307,7 +324,10 @@ fn enum_number(
             .as_i64()
             .and_then(|number| i32::try_from(number).ok())
             .ok_or_else(|| malformed(format!("'{}' is not an enum number", field.0))),
-        Some(_) => Err(malformed(format!("'{}' must be an enum name or number", field.0))),
+        Some(_) => Err(malformed(format!(
+            "'{}' must be an enum name or number",
+            field.0
+        ))),
     }
 }
 
@@ -343,7 +363,10 @@ pub fn reply_from_json(value: &Value) -> Result<WorkflowControlReply, WorkflowEr
             let status = enum_number(body, STATUS, |name| {
                 ExecutionStatus::from_str_name(name).map(|status| status as i32)
             })?;
-            Reply::Status(WorkflowControlStatus { status, output: optional_value(body, OUTPUT)? })
+            Reply::Status(WorkflowControlStatus {
+                status,
+                output: optional_value(body, OUTPUT)?,
+            })
         }
         "cancelled" => Reply::Cancelled(done("cancelled")?),
         "signalSent" | "signal_sent" => Reply::SignalSent(done("signalSent")?),
@@ -353,8 +376,10 @@ pub fn reply_from_json(value: &Value) -> Result<WorkflowControlReply, WorkflowEr
             let code = enum_number(body, CODE, |name| {
                 WorkflowErrorProto::from_str_name(name).map(|code| code as i32)
             })?;
-            let message =
-                get(body, MESSAGE)?.and_then(Value::as_str).unwrap_or_default().to_string();
+            let message = get(body, MESSAGE)?
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             Reply::Failure(WorkflowControlFailure { code, message })
         }
     };
@@ -380,10 +405,15 @@ mod tests {
 
         let request = request_from_json(&json).unwrap();
 
-        let Some(Request::Start(start)) = &request.request else { panic!("{request:?}") };
+        let Some(Request::Start(start)) = &request.request else {
+            panic!("{request:?}")
+        };
         assert_eq!(start.definition_id, "order");
         assert_eq!(start.definition_version, "1.0");
-        assert_eq!(prost_value_to_json(start.input.as_ref().unwrap()), json!({"n": 7}));
+        assert_eq!(
+            prost_value_to_json(start.input.as_ref().unwrap()),
+            json!({"n": 7})
+        );
         assert_eq!(request_to_json(&request), json);
     }
 
@@ -431,14 +461,22 @@ mod tests {
         assert!(rejected(long).contains("longer than 40"));
         let huge = json!({"start": {"definitionId": "d", "definitionVersion": "1",
             "input": 9_007_199_254_740_993_i64}});
-        assert!(matches!(request_from_json(&huge), Err(WorkflowError::Serialization(_))));
+        assert!(matches!(
+            request_from_json(&huge),
+            Err(WorkflowError::Serialization(_))
+        ));
     }
 
     #[test]
     fn replies_print_as_proto3_json_with_defaults_omitted() {
         let reply = |reply| WorkflowControlReply { reply: Some(reply) };
-        let started = reply(Reply::Started(WorkflowControlStarted { execution_id: "e1".into() }));
-        assert_eq!(reply_to_json(&started), json!({"started": {"executionId": "e1"}}));
+        let started = reply(Reply::Started(WorkflowControlStarted {
+            execution_id: "e1".into(),
+        }));
+        assert_eq!(
+            reply_to_json(&started),
+            json!({"started": {"executionId": "e1"}})
+        );
         let status = reply(Reply::Status(WorkflowControlStatus {
             status: ExecutionStatus::ExecutionStatusCompleted as i32,
             output: Some(prost_types::Value {
@@ -449,7 +487,10 @@ mod tests {
             reply_to_json(&status),
             json!({"status": {"status": "EXECUTION_STATUS_COMPLETED", "output": "ok"}})
         );
-        let running = reply(Reply::Status(WorkflowControlStatus { status: 2, output: None }));
+        let running = reply(Reply::Status(WorkflowControlStatus {
+            status: 2,
+            output: None,
+        }));
         assert_eq!(
             reply_to_json(&running),
             json!({"status": {"status": "EXECUTION_STATUS_RUNNING"}})
@@ -459,7 +500,10 @@ mod tests {
         assert_eq!(reply_to_json(&cancelled), json!({"cancelled": {}}));
         let signalled = reply(Reply::SignalSent(done.clone()));
         assert_eq!(reply_to_json(&signalled), json!({"signalSent": {}}));
-        assert_eq!(reply_to_json(&reply(Reply::Resumed(done))), json!({"resumed": {}}));
+        assert_eq!(
+            reply_to_json(&reply(Reply::Resumed(done))),
+            json!({"resumed": {}})
+        );
         let failure = reply(Reply::Failure(WorkflowControlFailure {
             code: WorkflowErrorProto::WorkflowErrorNotFound as i32,
             message: "gone".into(),
@@ -468,7 +512,10 @@ mod tests {
             reply_to_json(&failure),
             json!({"failure": {"code": "WORKFLOW_ERROR_NOT_FOUND", "message": "gone"}})
         );
-        assert_eq!(reply_to_json(&WorkflowControlReply { reply: None }), json!({}));
+        assert_eq!(
+            reply_to_json(&WorkflowControlReply { reply: None }),
+            json!({})
+        );
     }
 
     #[test]

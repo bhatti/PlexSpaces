@@ -30,9 +30,6 @@ use std::sync::Arc;
 /// file-backed default database in `/tmp`, because repeated initialization can
 /// race on migrations and leak state across runs.
 ///
-/// ## Returns
-/// `Arc<ServiceLocatorImpl>` - the concrete type for accessing inherent methods like `get_actor_factory()`
-///
 /// ## Design
 /// Returns concrete type instead of trait object because:
 /// - ServiceLocatorImpl is the only production implementation
@@ -90,8 +87,7 @@ pub async fn create_default_service_locator(
         .initialize_services(Some(effective_release))
         .await;
 
-    // Note: ActorFactoryImpl, facet factories, ActorServiceImpl, and TupleSpaceFactory are now
-    // created automatically by ServiceLocator::initialize_services() since services crate depends on actor crate.
+    // Actor factory, facet factories, ActorServiceImpl and TupleSpaceFactory are created by initialize_services().
 
     service_locator_impl
 }

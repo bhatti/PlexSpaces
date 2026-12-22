@@ -31,8 +31,8 @@
 //! available); the SQLite run of the same scenarios (`sqlite_conformance_tests.rs`) is the one
 //! that has.
 
-use super::storage_scenarios::{epoch_now, storage_scenarios, Harness, StorageControl};
 use super::storage_scenarios as scenarios;
+use super::storage_scenarios::{epoch_now, storage_scenarios, Harness, StorageControl};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::types::AttributeValue;
 use plexspaces_actor::{RequestContext, RequestContextExt};
@@ -49,7 +49,12 @@ struct DynamoControl {
 
 impl DynamoControl {
     fn key(ctx: &RequestContext, execution_id: &str) -> AttributeValue {
-        AttributeValue::S(format!("{}#{}#{}", ctx.tenant_id(), ctx.namespace(), execution_id))
+        AttributeValue::S(format!(
+            "{}#{}#{}",
+            ctx.tenant_id(),
+            ctx.namespace(),
+            execution_id
+        ))
     }
 }
 
@@ -62,7 +67,10 @@ impl StorageControl for DynamoControl {
             .key("pk", Self::key(ctx, execution_id))
             .key("sk", AttributeValue::S("EXEC".to_string()))
             .update_expression("SET last_heartbeat = :at")
-            .expression_attribute_values(":at", AttributeValue::N((epoch_now() - seconds_ago).to_string()))
+            .expression_attribute_values(
+                ":at",
+                AttributeValue::N((epoch_now() - seconds_ago).to_string()),
+            )
             .send()
             .await
             .expect("backdating the heartbeat");
@@ -93,7 +101,10 @@ impl StorageControl for DynamoControl {
             .key("pk", Self::key(ctx, execution_id))
             .key("sk", AttributeValue::S("EXEC".to_string()))
             .update_expression("SET updated_at = :at REMOVE last_heartbeat")
-            .expression_attribute_values(":at", AttributeValue::N((epoch_now() - seconds_ago).to_string()))
+            .expression_attribute_values(
+                ":at",
+                AttributeValue::N((epoch_now() - seconds_ago).to_string()),
+            )
             .send()
             .await
             .expect("removing the heartbeat");
@@ -120,7 +131,9 @@ impl StorageControl for DynamoControl {
             .send()
             .await;
         if let Err(error) = moved {
-            let missing = error.as_service_error().is_some_and(|e| e.is_conditional_check_failed_exception());
+            let missing = error
+                .as_service_error()
+                .is_some_and(|e| e.is_conditional_check_failed_exception());
             assert!(missing, "aging the backoff: {error:?}");
         }
     }
@@ -166,7 +179,9 @@ async fn open() -> Harness {
         .await;
     Harness {
         storage: Arc::new(storage),
-        control: Arc::new(DynamoControl { client: aws_sdk_dynamodb::Client::new(&config) }),
+        control: Arc::new(DynamoControl {
+            client: aws_sdk_dynamodb::Client::new(&config),
+        }),
     }
 }
 

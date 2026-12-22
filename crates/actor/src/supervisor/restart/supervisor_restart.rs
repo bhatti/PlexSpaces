@@ -93,10 +93,22 @@ async fn next_restart_action(
     // child supervisor failing once a day does not stay at the maximum delay; the reported
     // restart_count stays the lifetime total.
     Some(match (&supervised.restart, action) {
-        (RestartPolicy::ExponentialBackoff { initial_delay_ms, max_delay_ms, factor }, _) => {
+        (
+            RestartPolicy::ExponentialBackoff {
+                initial_delay_ms,
+                max_delay_ms,
+                factor,
+            },
+            _,
+        ) => {
             let recent = supervised.restart_timestamps.len().saturating_sub(1) as u32;
             RestartAction::Restart {
-                delay_ms: calculate_backoff_delay(recent, *initial_delay_ms, *max_delay_ms, *factor),
+                delay_ms: calculate_backoff_delay(
+                    recent,
+                    *initial_delay_ms,
+                    *max_delay_ms,
+                    *factor,
+                ),
                 restart_count: supervised.restart_count,
             }
         }
@@ -146,7 +158,8 @@ impl Supervisor {
         let action = {
             let _turn = self.restart_turn.lock().await;
             let exit_reason = crate::ExitReason::Error(reason.clone());
-            self.record_failure(supervisor_id, &reason, Some(&exit_reason)).await;
+            self.record_failure(supervisor_id, &reason, Some(&exit_reason))
+                .await;
             next_restart_action(
                 &self.child_supervisors,
                 supervisor_id,
@@ -155,7 +168,8 @@ impl Supervisor {
             )
             .await
         };
-        self.carry_out_supervisor_restart(supervisor_id, action).await
+        self.carry_out_supervisor_restart(supervisor_id, action)
+            .await
     }
 
     /// Restart a failed child supervisor within the given restart budget.
@@ -178,7 +192,8 @@ impl Supervisor {
             Duration::from_secs(within_seconds),
         )
         .await;
-        self.carry_out_supervisor_restart(supervisor_id, action).await
+        self.carry_out_supervisor_restart(supervisor_id, action)
+            .await
     }
 
     /// Executes the decision of `next_restart_action`, without holding any lock while waiting.
@@ -205,7 +220,9 @@ impl Supervisor {
                 restart_count,
             }) => {
                 if delay_ms > 0
-                    && !self.sleep_unless_shut_down(Duration::from_millis(delay_ms)).await
+                    && !self
+                        .sleep_unless_shut_down(Duration::from_millis(delay_ms))
+                        .await
                 {
                     return Ok(());
                 }

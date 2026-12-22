@@ -27,7 +27,8 @@ use crate::{ActorId, RequestContext, RequestContextExt};
 
 /// Why an operand outside the caller's namespace is refused; it depends on names only, so an
 /// existing and a missing actor look alike.
-pub(super) const OWN_NAMESPACE_ONLY: &str = "link and monitor operands must be in the caller's own namespace";
+pub(super) const OWN_NAMESPACE_ONLY: &str =
+    "link and monitor operands must be in the caller's own namespace";
 
 /// Why a peer's half of a link or unlink is refused for an actor of another node: it is recorded
 /// here, never relayed.
@@ -35,7 +36,8 @@ const PEER_HALF_IS_LOCAL: &str = "a peer-originated link or unlink must name an 
 
 /// Why a peer's half without a delegated tenant is refused: a link belongs to one tenant, and
 /// the system scope has none.
-const PEER_HALF_NEEDS_TENANT: &str = "a peer-originated link or unlink must carry the caller's tenant";
+const PEER_HALF_NEEDS_TENANT: &str =
+    "a peer-originated link or unlink must carry the caller's tenant";
 
 /// Why the watcher of a remote monitor is refused: only a registered actor of this node can
 /// receive the DOWN.
@@ -66,7 +68,13 @@ impl OpenAnnouncement {
         watcher: ActorId,
         target: ActorId,
     ) -> Self {
-        Self { monitor, ctx, watcher, target, armed: true }
+        Self {
+            monitor,
+            ctx,
+            watcher,
+            target,
+            armed: true,
+        }
     }
 
     /// The caller closes the announcement itself from here on.
@@ -78,7 +86,8 @@ impl OpenAnnouncement {
 impl Drop for OpenAnnouncement {
     fn drop(&mut self) {
         if self.armed {
-            self.monitor.abandon_outgoing_monitor(&self.ctx, &self.watcher, &self.target);
+            self.monitor
+                .abandon_outgoing_monitor(&self.ctx, &self.watcher, &self.target);
         }
     }
 }
@@ -94,7 +103,10 @@ struct PairGuard {
 
 impl Drop for PairGuard {
     fn drop(&mut self) {
-        self.pairs.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -113,7 +125,11 @@ impl ActorRegistry {
         } else {
             (actor2_id, actor1_id)
         };
-        let key = (ctx.tenant_id().to_string(), first.to_string(), second.to_string());
+        let key = (
+            ctx.tenant_id().to_string(),
+            first.to_string(),
+            second.to_string(),
+        );
         let claimed = self
             .pairs_in_flight
             .lock()
@@ -122,7 +138,10 @@ impl ActorRegistry {
         if !claimed {
             return Err(ActorRegistryError::OperationInProgress);
         }
-        Ok(PairGuard { pairs: self.pairs_in_flight.clone(), key })
+        Ok(PairGuard {
+            pairs: self.pairs_in_flight.clone(),
+            key,
+        })
     }
 
     /// Authorizes a peer's half of a link or unlink for the actor of this node it names, with the
@@ -135,12 +154,17 @@ impl ActorRegistry {
     ) -> Result<(), ActorRegistryError> {
         Self::authorize_operand_namespaces(ctx, &[actor_id, linked_actor_id])?;
         if ctx.tenant_id().is_empty() {
-            return Err(ActorRegistryError::LinkMonitorDenied(PEER_HALF_NEEDS_TENANT.to_string()));
+            return Err(ActorRegistryError::LinkMonitorDenied(
+                PEER_HALF_NEEDS_TENANT.to_string(),
+            ));
         }
         if !actor_id.is_on_node(&self.local_node_id) {
-            return Err(ActorRegistryError::LinkMonitorDenied(PEER_HALF_IS_LOCAL.to_string()));
+            return Err(ActorRegistryError::LinkMonitorDenied(
+                PEER_HALF_IS_LOCAL.to_string(),
+            ));
         }
-        self.validate_link_monitor_operand_scope(ctx, &[actor_id, linked_actor_id]).await
+        self.validate_link_monitor_operand_scope(ctx, &[actor_id, linked_actor_id])
+            .await
     }
 
     /// Records this node's half of a link a peer issued, and calls nobody back. Holds the pair
@@ -156,7 +180,9 @@ impl ActorRegistry {
             return Err(LinkError::SelfLink.into());
         }
         let _pair = self.begin_pair_operation(ctx, actor_id, linked_actor_id)?;
-        self.local_link(ctx, actor_id, linked_actor_id).await.map(|_| ())
+        self.local_link(ctx, actor_id, linked_actor_id)
+            .await
+            .map(|_| ())
     }
 
     /// Removes this node's half of a link a peer removed, and calls nobody back. Holds the pair
@@ -169,7 +195,9 @@ impl ActorRegistry {
     ) -> Result<(), ActorRegistryError> {
         self.admit_peer_half(ctx, actor_id, linked_actor_id).await?;
         let _pair = self.begin_pair_operation(ctx, actor_id, linked_actor_id)?;
-        self.local_unlink(ctx, actor_id, linked_actor_id).await.map(|_| ())
+        self.local_unlink(ctx, actor_id, linked_actor_id)
+            .await
+            .map(|_| ())
     }
 
     /// Authorizes every operand, local or remote, before anything is forwarded: inside the
@@ -187,7 +215,9 @@ impl ActorRegistry {
             if unrestricted || id.namespace() == ctx.namespace() {
                 Ok(())
             } else {
-                Err(ActorRegistryError::LinkMonitorDenied(OWN_NAMESPACE_ONLY.to_string()))
+                Err(ActorRegistryError::LinkMonitorDenied(
+                    OWN_NAMESPACE_ONLY.to_string(),
+                ))
             }
         })
     }
@@ -243,8 +273,8 @@ impl ActorRegistry {
         )))
     }
 
-    /// Add a bidirectional link between two **local** actors. Delegates to `ActorMonitor`, and
-    /// says whether this call added the link (`false`: it existed already).
+    /// Adds a two-way link between two **local** actors (delegates to `ActorMonitor`). Returns
+    /// `false` if the link already existed.
     ///
     /// An error or kill exit propagates over the link; a normal or shutdown exit does not. A linked
     /// actor with `trap_exit` receives the EXIT as a message, any other terminates.
@@ -254,20 +284,26 @@ impl ActorRegistry {
         actor1_id: &ActorId,
         actor2_id: &ActorId,
     ) -> Result<bool, ActorRegistryError> {
-        Ok(self.actor_monitor.add_link(ctx, actor1_id, actor2_id).await?)
+        Ok(self
+            .actor_monitor
+            .add_link(ctx, actor1_id, actor2_id)
+            .await?)
     }
 
-    /// Remove the bidirectional link between two **local** actors, and say whether one existed.
+    /// Removes the two-way link between two **local** actors; returns whether one existed.
     pub async fn local_unlink(
         &self,
         ctx: &RequestContext,
         actor1_id: &ActorId,
         actor2_id: &ActorId,
     ) -> Result<bool, ActorRegistryError> {
-        Ok(self.actor_monitor.remove_link(ctx, actor1_id, actor2_id).await)
+        Ok(self
+            .actor_monitor
+            .remove_link(ctx, actor1_id, actor2_id)
+            .await)
     }
 
-    /// Return all actors linked to `actor_id` in the tenant of `ctx`.  Delegates to `ActorMonitor`.
+    /// All actors linked to `actor_id` in the tenant of `ctx` (delegates to `ActorMonitor`).
     pub async fn get_links(&self, ctx: &RequestContext, actor_id: &ActorId) -> Vec<ActorId> {
         self.actor_monitor.get_links(ctx, actor_id).await
     }
@@ -344,9 +380,12 @@ impl ActorRegistry {
             if !supervisor_id.is_on_node(&self.local_node_id)
                 || !self.is_actor_registered(ctx, supervisor_id).await
             {
-                return Err(ActorRegistryError::LinkMonitorDenied(WATCHER_MUST_BE_LOCAL.to_string()));
+                return Err(ActorRegistryError::LinkMonitorDenied(
+                    WATCHER_MUST_BE_LOCAL.to_string(),
+                ));
             }
-            self.actor_monitor.begin_outgoing_monitor(ctx, supervisor_id, actor_id)?;
+            self.actor_monitor
+                .begin_outgoing_monitor(ctx, supervisor_id, actor_id)?;
             // Decision: a detached task owns the call, so a caller that drops this future cannot
             // leave a monitor on the peer that nobody can name. Rejected: a caller-chosen
             // reference (proto change) and a drop guard alone (the peer's reference is unknown).
@@ -362,7 +401,10 @@ impl ActorRegistry {
             ));
             match reply_rx.await {
                 Ok(reply) => reply.map_err(|e| Self::remote_hop_error(actor_id, e)),
-                Err(_) => Err(Self::remote_hop_error(actor_id, "the monitor call ended without an answer")),
+                Err(_) => Err(Self::remote_hop_error(
+                    actor_id,
+                    "the monitor call ended without an answer",
+                )),
             }
         }
     }
@@ -383,10 +425,19 @@ impl ActorRegistry {
         // The call runs in its own task so a panic in the transport is a failed call here (the
         // announcement is still closed) and a timeout can abort it.
         let mut call = tokio::spawn({
-            let (svc, ctx, target, watcher) = (svc.clone(), ctx.clone(), target.clone(), watcher.clone());
-            async move { svc.monitor_actor(&ctx, target.as_str(), watcher.as_str(), &callback).await }
+            let (svc, ctx, target, watcher) =
+                (svc.clone(), ctx.clone(), target.clone(), watcher.clone());
+            async move {
+                svc.monitor_actor(&ctx, target.as_str(), watcher.as_str(), &callback)
+                    .await
+            }
         });
-        let mut open = OpenAnnouncement::new(monitor.clone(), ctx.clone(), watcher.clone(), target.clone());
+        let mut open = OpenAnnouncement::new(
+            monitor.clone(),
+            ctx.clone(),
+            watcher.clone(),
+            target.clone(),
+        );
         let outcome = match tokio::time::timeout(REMOTE_MONITOR_TIMEOUT, &mut call).await {
             Ok(Ok(result)) => result.map_err(|error| error.to_string()),
             Ok(Err(_)) => Err("the monitor call panicked".to_string()),
@@ -407,12 +458,15 @@ impl ActorRegistry {
                 monitor.finish_outgoing_monitor(&ctx, &watcher, &target, Some(&monitor_ref));
                 if reply_tx.send(Ok(monitor_ref.clone())).is_err() {
                     monitor.cancel_outgoing_monitor(&ctx, &watcher, &target, &monitor_ref);
-                    let demonitor = svc.demonitor_actor(&ctx, target.as_str(), watcher.as_str(), &monitor_ref);
+                    let demonitor =
+                        svc.demonitor_actor(&ctx, target.as_str(), watcher.as_str(), &monitor_ref);
                     match tokio::time::timeout(ORPHAN_DEMONITOR_TIMEOUT, demonitor).await {
                         Ok(Err(error)) => {
                             tracing::debug!(target = %target, error = %error, "demonitor of a dropped monitor failed");
                         }
-                        Err(_) => tracing::debug!(target = %target, "demonitor of a dropped monitor timed out"),
+                        Err(_) => {
+                            tracing::debug!(target = %target, "demonitor of a dropped monitor timed out")
+                        }
                         Ok(Ok(())) => {}
                     }
                 }
@@ -432,13 +486,15 @@ impl ActorRegistry {
         if actor_id.is_on_node(&self.local_node_id) {
             self.validate_link_monitor_operand_scope(ctx, &[actor_id, supervisor_id])
                 .await?;
-            self.local_demonitor(ctx, actor_id, supervisor_id, monitor_ref).await
+            self.local_demonitor(ctx, actor_id, supervisor_id, monitor_ref)
+                .await
         } else {
             let svc = self.actor_service.read().await.clone();
             svc.demonitor_actor(ctx, actor_id.as_str(), supervisor_id.as_str(), monitor_ref)
                 .await
                 .map_err(|e| Self::remote_hop_error(actor_id, e))?;
-            self.actor_monitor.cancel_outgoing_monitor(ctx, supervisor_id, actor_id, monitor_ref);
+            self.actor_monitor
+                .cancel_outgoing_monitor(ctx, supervisor_id, actor_id, monitor_ref);
             Ok(())
         }
     }
@@ -475,8 +531,14 @@ impl ActorRegistry {
                     .map_err(|e| Self::remote_hop_error(actor1_id, e))?;
                 // A refusal by the second peer undoes the first. The peer does not say whether
                 // its half is new, so the undo is unconditional; the peer side is idempotent.
-                if let Err(e) = svc.peer_link_actor(ctx, actor2_id.as_str(), actor1_id.as_str()).await {
-                    if let Err(rollback) = svc.peer_unlink_actor(ctx, actor1_id.as_str(), actor2_id.as_str()).await {
+                if let Err(e) = svc
+                    .peer_link_actor(ctx, actor2_id.as_str(), actor1_id.as_str())
+                    .await
+                {
+                    if let Err(rollback) = svc
+                        .peer_unlink_actor(ctx, actor1_id.as_str(), actor2_id.as_str())
+                        .await
+                    {
                         tracing::warn!(error = %rollback, "could not roll back the first half of a remote link");
                     }
                     return Err(Self::remote_hop_error(actor2_id, e));
@@ -497,7 +559,10 @@ impl ActorRegistry {
     ) -> Result<(), ActorRegistryError> {
         let added = self.local_link(ctx, local, remote).await?;
         let svc = self.actor_service.read().await.clone();
-        if let Err(e) = svc.peer_link_actor(ctx, remote.as_str(), local.as_str()).await {
+        if let Err(e) = svc
+            .peer_link_actor(ctx, remote.as_str(), local.as_str())
+            .await
+        {
             if added {
                 if let Err(rollback) = self.local_unlink(ctx, local, remote).await {
                     tracing::warn!(error = %rollback, "could not undo the local half of a refused link");
@@ -518,7 +583,10 @@ impl ActorRegistry {
     ) -> Result<(), ActorRegistryError> {
         let removed = self.local_unlink(ctx, local, remote).await?;
         let svc = self.actor_service.read().await.clone();
-        if let Err(e) = svc.peer_unlink_actor(ctx, remote.as_str(), local.as_str()).await {
+        if let Err(e) = svc
+            .peer_unlink_actor(ctx, remote.as_str(), local.as_str())
+            .await
+        {
             if removed {
                 if let Err(rollback) = self.local_link(ctx, local, remote).await {
                     tracing::warn!(error = %rollback, "could not restore the local half of a refused unlink");
@@ -542,7 +610,10 @@ impl ActorRegistry {
         let _pair = self.begin_pair_operation(ctx, actor1_id, actor2_id)?;
         let local = &self.local_node_id;
         match (actor1_id.is_on_node(local), actor2_id.is_on_node(local)) {
-            (true, true) => self.local_unlink(ctx, actor1_id, actor2_id).await.map(|_| ()),
+            (true, true) => self
+                .local_unlink(ctx, actor1_id, actor2_id)
+                .await
+                .map(|_| ()),
             (true, false) => self.unlink_with_remote(ctx, actor1_id, actor2_id).await,
             (false, true) => self.unlink_with_remote(ctx, actor2_id, actor1_id).await,
             (false, false) => {

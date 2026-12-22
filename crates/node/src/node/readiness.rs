@@ -59,23 +59,23 @@ pub(super) struct StartupGuard(Node);
 
 impl Drop for StartupGuard {
     fn drop(&mut self) {
-        self.0.end_startup("start() ended before the node was serving");
+        self.0
+            .end_startup("start() ended before the node was serving");
     }
 }
 
 impl Node {
     /// Waits until the node is ready to serve requests.
     ///
-    /// ## Purpose
     /// A deterministic readiness signal for a process that hosts the node (the CLI, a test):
     /// it replaces a fixed pause after spawning [`Node::start`]. It resolves when every listener
     /// is bound and the node serves, see the module documentation.
     ///
-    /// ## Returns
-    /// * `Ok(())` - the node is ready (also when called after it became ready)
-    /// * `Err(NodeError::NotReady)` - startup failed or ended, or a shutdown began before the
-    ///   node became ready; the error names which. It never waits for a node that will not
-    ///   become ready.
+    /// Also returns `Ok(())` when called after the node became ready.
+    ///
+    /// # Errors
+    /// `NodeError::NotReady` when startup failed or ended, or a shutdown began before the node
+    /// became ready; the error names which. It never waits for a node that will not become ready.
     ///
     /// Cancel-safe; any number of callers may wait.
     ///

@@ -55,7 +55,10 @@ impl OperationTimer {
     }
 
     /// Await `work` and record its duration under the matching outcome.
-    pub(super) async fn time<T>(&self, work: impl Future<Output = JournalResult<T>>) -> JournalResult<T> {
+    pub(super) async fn time<T>(
+        &self,
+        work: impl Future<Output = JournalResult<T>>,
+    ) -> JournalResult<T> {
         let start = Instant::now();
         let result = work.await;
         let histogram = if result.is_ok() {

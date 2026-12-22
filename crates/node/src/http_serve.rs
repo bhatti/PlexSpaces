@@ -270,15 +270,19 @@ pub(crate) async fn serve_connections(
                 Some(acceptor) => {
                     let secured = async {
                         let _handshake = handshakes.acquire_owned().await.ok()?;
-                        acceptor.accept(stream).await.map_err(|error| {
-                            tracing::debug!(%error, %peer, "TLS handshake failed");
-                        })
-                        .ok()
+                        acceptor
+                            .accept(stream)
+                            .await
+                            .map_err(|error| {
+                                tracing::debug!(%error, %peer, "TLS handshake failed");
+                            })
+                            .ok()
                     };
                     match tokio::time::timeout_at(deadline, secured).await {
                         // What is left of the budget is what the client has to show its protocol.
                         Ok(Some(secured)) => {
-                            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            let left =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
                             connection.serve(secured, left).await
                         }
                         Ok(None) => {}
@@ -481,10 +485,9 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (stop, stop_rx) = oneshot::channel::<()>();
-            let task =
-                tokio::spawn(serve_connections(listener, app, limits, tls, async move {
-                    let _ = stop_rx.await;
-                }));
+            let task = tokio::spawn(serve_connections(listener, app, limits, tls, async move {
+                let _ = stop_rx.await;
+            }));
             Self { addr, stop, task }
         }
 
@@ -757,8 +760,11 @@ mod tests {
     impl Pki {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let generator = plexspaces_grpc_middleware::CertificateGenerator::new(dir.path()).unwrap();
-            let paths = generator.generate_all("localhost", vec!["localhost".to_string()]).unwrap();
+            let generator =
+                plexspaces_grpc_middleware::CertificateGenerator::new(dir.path()).unwrap();
+            let paths = generator
+                .generate_all("localhost", vec!["localhost".to_string()])
+                .unwrap();
             Self { _dir: dir, paths }
         }
 
@@ -800,9 +806,10 @@ mod tests {
                 .unwrap()
                 .with_root_certificates(roots);
             let mut config = if let Some(identity) = identity {
-                let chain = rustls_pemfile::certs(&mut read(&identity.paths.server_cert).as_slice())
-                    .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-                    .unwrap();
+                let chain =
+                    rustls_pemfile::certs(&mut read(&identity.paths.server_cert).as_slice())
+                        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
+                        .unwrap();
                 let key: PrivateKeyDer<'static> =
                     rustls_pemfile::private_key(&mut read(&identity.paths.server_key).as_slice())
                         .unwrap()
@@ -825,7 +832,8 @@ mod tests {
         let tcp = TcpStream::connect(addr).await?;
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut tls = connector.connect(name, tcp).await?;
-        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
         let mut response = Vec::new();
         tokio::time::timeout(HANG_GUARD, tls.read_to_end(&mut response))
             .await
@@ -863,12 +871,22 @@ mod tests {
 
         replace.send_replace(new.acceptor(false));
 
-        assert!(https_get(server.addr, &new.connector(None)).await.unwrap().starts_with("HTTP/1.1 200"));
-        let refused = https_get(server.addr, &old.connector(None)).await.unwrap_err();
+        assert!(https_get(server.addr, &new.connector(None))
+            .await
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        let refused = https_get(server.addr, &old.connector(None))
+            .await
+            .unwrap_err();
         assert!(refused.to_string().contains("certificate"), "{refused}");
-        open.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        open.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut response = Vec::new();
-        tokio::time::timeout(HANG_GUARD, open.read_to_end(&mut response)).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_GUARD, open.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
         server.stop().await;
     }
@@ -937,9 +955,18 @@ mod tests {
             .await
             .unwrap();
 
-        let (mut socket, _) = tokio_tungstenite::client_async("wss://localhost/ws", tls).await.unwrap();
-        socket.send(tokio_tungstenite::tungstenite::Message::text("ping")).await.unwrap();
-        let reply = tokio::time::timeout(HANG_GUARD, socket.next()).await.unwrap().unwrap().unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async("wss://localhost/ws", tls)
+            .await
+            .unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::text("ping"))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(HANG_GUARD, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
 
         assert_eq!(reply.into_text().unwrap().as_str(), "ping");
         socket.close(None).await.unwrap();
@@ -956,7 +983,10 @@ mod tests {
         )
         .await;
         let mut client = TcpStream::connect(server.addr).await.unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\nHost: node\r\n\r\n").await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: node\r\n\r\n")
+            .await
+            .unwrap();
 
         let answer = closed_by_server(&mut client).await;
 
@@ -985,7 +1015,9 @@ mod tests {
                 | io::ErrorKind::BrokenPipe
         );
         assert!(alert, "{error:?}");
-        let served = https_get(server.addr, &pki.connector(Some(&pki))).await.unwrap();
+        let served = https_get(server.addr, &pki.connector(Some(&pki)))
+            .await
+            .unwrap();
         assert!(served.starts_with("HTTP/1.1 200"), "{served}");
         server.stop().await;
     }

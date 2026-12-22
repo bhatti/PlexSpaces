@@ -3,17 +3,16 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::Message;
 use plexspaces_actor::ActorBuilder;
-use plexspaces_test_utils::test_db::TestDb;
+use plexspaces_actor::Message;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    RequestContextExt,
+    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType, RequestContextExt,
 };
 use plexspaces_journaling::{
     CheckpointStore, DurabilityFacet, SqliteJournalStorage, VirtualActorFacet,
 };
 use plexspaces_node::NodeBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,7 +55,6 @@ impl CounterActor {
             count: Arc::new(tokio::sync::Mutex::new(0)),
         }
     }
-
 }
 
 #[async_trait]
@@ -128,9 +126,7 @@ impl GenServer for CounterActor {
                 reply_msg,
             )
             .await
-            .map_err(|e| {
-                BehaviorError::ProcessingError(format!("Failed to send reply: {}", e))
-            })?;
+            .map_err(|e| BehaviorError::ProcessingError(format!("Failed to send reply: {}", e)))?;
         }
         Ok(())
     }
@@ -154,13 +150,22 @@ async fn test_suspend_active_virtual_actor_then_ask() {
 
     // CRITICAL: Register CounterActor in BehaviorRegistry so it can be rebuilt after suspension
     use plexspaces_actor::ServiceLocator;
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     registry
-        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
-            Box::pin(async move {
-                Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
-            })
-        })
+        .register_simple(
+            &super::test_helpers::default_behavior_scope(),
+            "test",
+            "gen_server",
+            || {
+                Box::pin(async move {
+                    Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+                })
+            },
+        )
         .await
         .unwrap();
 
@@ -176,7 +181,10 @@ async fn test_suspend_active_virtual_actor_then_ask() {
         .with_name(actor_id.name().to_string())
         .with_tenant_id("default")
         .with_namespace("default")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -185,7 +193,8 @@ async fn test_suspend_active_virtual_actor_then_ask() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     // Attach DurabilityFacet (StateLoader will be set after actor is created and we have access to it)
@@ -315,13 +324,22 @@ async fn test_suspend_active_virtual_actor_then_tell() {
 
     use plexspaces_actor::ServiceLocator;
     // actor_type is "GenServer" (extracted from behavior.behavior_type())
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     registry
-        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
-            Box::pin(async move {
-                Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
-            })
-        })
+        .register_simple(
+            &super::test_helpers::default_behavior_scope(),
+            "test",
+            "gen_server",
+            || {
+                Box::pin(async move {
+                    Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+                })
+            },
+        )
         .await
         .unwrap();
     let actor_id = test_runtime_actor_id("counter-suspend-tell", "test-node");
@@ -330,7 +348,10 @@ async fn test_suspend_active_virtual_actor_then_tell() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -338,7 +359,8 @@ async fn test_suspend_active_virtual_actor_then_tell() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -427,7 +449,10 @@ async fn an_explicit_stop_of_a_virtual_actor_waits_for_the_activation_guard() {
         .with_name(actor_id.name().to_string())
         .with_tenant_id("default")
         .with_namespace("default")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     let virtual_facet = VirtualActorFacet::new(
@@ -437,10 +462,17 @@ async fn an_explicit_stop_of_a_virtual_actor_waits_for_the_activation_guard() {
     .unwrap();
     actor.attach_facet(Box::new(virtual_facet)).await.unwrap();
     let _actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
-    let ctx = plexspaces_actor::RequestContext::new_without_auth("default".to_string(), "default".to_string());
+    let ctx = plexspaces_actor::RequestContext::new_without_auth(
+        "default".to_string(),
+        "default".to_string(),
+    );
 
     // Somebody else holds the activation guard of the actor (an activation, or another stop).
-    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+    let manager = node
+        .service_locator()
+        .virtual_actor_manager()
+        .await
+        .unwrap();
     let ActivationAttempt::Winner(guard) = manager.try_acquire_activation(&ctx, &actor_id) else {
         panic!("nobody else holds the guard yet");
     };
@@ -452,7 +484,10 @@ async fn an_explicit_stop_of_a_virtual_actor_waits_for_the_activation_guard() {
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
-    assert!(!stop.is_finished(), "the stop waits for the guard instead of racing the holder");
+    assert!(
+        !stop.is_finished(),
+        "the stop waits for the guard instead of racing the holder"
+    );
     let (_, is_active, _) = check_virtual_actor_exists_triplet(node.as_ref(), &actor_id).await;
     assert!(is_active, "the actor keeps running while the guard is held");
 

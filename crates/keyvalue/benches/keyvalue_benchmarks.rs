@@ -53,8 +53,8 @@
 //! - Expect higher latency than a trivial HashMap; tune targets against your baseline.
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_common::KeyValueStore;
+use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_keyvalue::sql::SqlKVStore;
 use std::sync::Arc;
 use std::time::Duration;

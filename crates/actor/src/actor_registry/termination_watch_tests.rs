@@ -94,7 +94,9 @@ mod watcher {
     use crate::recording_sender::RecordingSender;
 
     use super::super::{ActorRegistrationParams, ActorRegistry, WatchedActor};
-    use crate::{ActorId, ActorStateHandle, ExitReason, MessageSender, RequestContext, RequestContextExt};
+    use crate::{
+        ActorId, ActorStateHandle, ExitReason, MessageSender, RequestContext, RequestContextExt,
+    };
 
     struct Handle;
 
@@ -139,7 +141,8 @@ mod watcher {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     async fn register(registry: &ActorRegistry, tenant: &str) -> Arc<RecordingSender> {
@@ -151,7 +154,12 @@ mod watcher {
     /// An actor task that ends when the returned sender fires.
     fn task() -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         let (end, ended) = oneshot::channel::<()>();
-        (end, tokio::spawn(async move { ended.await.ok(); }))
+        (
+            end,
+            tokio::spawn(async move {
+                ended.await.ok();
+            }),
+        )
     }
 
     fn watched(tenant: &str, join_handle: tokio::task::JoinHandle<()>) -> WatchedActor {
@@ -179,7 +187,11 @@ mod watcher {
 
     #[tokio::test]
     async fn an_actor_that_ends_on_its_own_is_torn_down_and_its_watcher_removed() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let (end, task) = task();
         let exit = registry.watch_actor_termination(watched("t1", task)).await;
@@ -199,7 +211,11 @@ mod watcher {
         use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
 
         let objects = crate::in_memory_object_registry().await;
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), objects.clone(), Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            objects.clone(),
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
         let object_id = id().to_string();
@@ -241,7 +257,11 @@ mod watcher {
 
     #[tokio::test]
     async fn a_crashing_actor_reports_the_panic_and_its_monitors_get_down() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let mut downs = monitor_from_observer(&registry, "t1").await;
         let (crash, ended) = oneshot::channel::<()>();
@@ -264,7 +284,11 @@ mod watcher {
 
     #[tokio::test]
     async fn a_requested_stop_supplies_the_reason_and_monitors_hear_it_once() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let mut downs = monitor_from_observer(&registry, "t1").await;
         let (end, task) = task();
@@ -288,12 +312,19 @@ mod watcher {
         registry
             .complete_stop(&scope("t1"), &id(), None, ExitReason::Shutdown)
             .await;
-        assert!(matches!(downs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            downs.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
     async fn the_first_stop_request_wins() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let (end, task) = task();
         let exit = registry.watch_actor_termination(watched("t1", task)).await;
@@ -307,7 +338,11 @@ mod watcher {
 
     #[tokio::test]
     async fn stopping_an_actor_without_a_watcher_tears_it_down_directly() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let mut downs = monitor_from_observer(&registry, "t1").await;
 
@@ -318,19 +353,30 @@ mod watcher {
             .await;
 
         assert!(registry.lookup_actor(&scope("t1"), &id()).await.is_none());
-        assert_eq!(downs.recv().await.unwrap().headers["down_reason"], "shutdown");
+        assert_eq!(
+            downs.recv().await.unwrap().headers["down_reason"],
+            "shutdown"
+        );
         assert_eq!(registry.armed_watchers(), 0);
     }
 
     #[tokio::test]
     async fn a_stop_in_one_tenant_leaves_the_actor_of_another_tenant_alone() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         register(&registry, "t2").await;
         let (end_a, task_a) = task();
         let (_end_b, task_b) = task();
-        let exit_a = registry.watch_actor_termination(watched("t1", task_a)).await;
-        let _exit_b = registry.watch_actor_termination(watched("t2", task_b)).await;
+        let exit_a = registry
+            .watch_actor_termination(watched("t1", task_a))
+            .await;
+        let _exit_b = registry
+            .watch_actor_termination(watched("t2", task_b))
+            .await;
 
         let ticket = registry.request_stop(&scope("t1"), &id(), ExitReason::Shutdown);
         end_a.send(()).unwrap();
@@ -346,7 +392,11 @@ mod watcher {
 
     #[tokio::test]
     async fn a_replacement_registered_before_the_old_task_ends_survives_the_old_watcher() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let mut downs = monitor_from_observer(&registry, "t1").await;
         let (end, task) = task();
@@ -357,9 +407,15 @@ mod watcher {
         end.send(()).unwrap();
         exit.await.unwrap();
 
-        let current = registry.lookup_actor(&scope("t1"), &id()).await.expect("registered");
+        let current = registry
+            .lookup_actor(&scope("t1"), &id())
+            .await
+            .expect("registered");
         let replacement: Arc<dyn MessageSender> = replacement;
-        assert!(Arc::ptr_eq(&current, &replacement), "the replacement stays registered");
+        assert!(
+            Arc::ptr_eq(&current, &replacement),
+            "the replacement stays registered"
+        );
         assert_eq!(
             registry
                 .discover_actors_by_type(&scope("t1"), "worker")
@@ -377,7 +433,11 @@ mod watcher {
 
     #[tokio::test]
     async fn a_restart_triggered_by_the_exit_report_is_not_undone_by_the_old_watcher() {
-        let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+        let registry = Arc::new(ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        ));
         register(&registry, "t1").await;
         let (end, first) = task();
         let exit = registry.watch_actor_termination(watched("t1", first)).await;
@@ -389,9 +449,14 @@ mod watcher {
         assert!(registry.lookup_actor(&scope("t1"), &id()).await.is_none());
         let replacement = register(&registry, "t1").await;
         let (_end, second) = task();
-        let _exit = registry.watch_actor_termination(watched("t1", second)).await;
+        let _exit = registry
+            .watch_actor_termination(watched("t1", second))
+            .await;
 
-        let current = registry.lookup_actor(&scope("t1"), &id()).await.expect("registered");
+        let current = registry
+            .lookup_actor(&scope("t1"), &id())
+            .await
+            .expect("registered");
         let replacement: Arc<dyn MessageSender> = replacement;
         assert!(Arc::ptr_eq(&current, &replacement));
         assert_eq!(registry.armed_watchers(), 1);

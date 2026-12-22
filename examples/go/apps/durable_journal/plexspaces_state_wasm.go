@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots Ledger after each message.
+// MarshalStateWASM snapshots Ledger for a checkpoint.
 func (a *Ledger) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"gateway_calls": int64(a.GatewayCalls),

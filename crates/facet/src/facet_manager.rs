@@ -16,17 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Facet Manager - Centralized facet management
-//!
-//! ## Purpose
-//! Provides centralized management of actor facets, including storage, access,
-//! and lifecycle operations. This module separates facet concerns from ActorRegistry
-//! and makes facet management available to ActorFactory without Node dependency.
-//!
-//! ## Design
-//! - Stores facets for all actors (normal and virtual)
-//! - Provides facet access via get_facet()
-//! - Independent of Node - can be used by ActorFactory
+//! [`FacetManager`]: stores every actor's [`crate::FacetContainer`] (normal and virtual), keyed by
+//! actor id string. It lives here, not in `ActorRegistry`, so `ActorFactory` can use it without a
+//! dependency on the node.
 
 use std::collections::HashMap;
 use std::sync::Arc;

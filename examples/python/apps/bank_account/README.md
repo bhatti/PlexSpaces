@@ -23,9 +23,6 @@ class BankAccount:
         return {"balance": self.balance}
 ```
 
-**Before SDK**: 150+ lines with manual WIT interface  
-**After SDK**: ~90 lines with decorators
-
 ## Durability Configuration
 
 ### WASM vs Rust Durability

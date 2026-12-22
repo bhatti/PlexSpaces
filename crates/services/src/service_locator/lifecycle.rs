@@ -22,37 +22,14 @@ use super::ServiceLocatorImpl;
 use std::sync::Arc;
 
 impl ServiceLocatorImpl {
-    /// Check if node is shutting down
-    ///
-    /// ## Purpose
-    /// Components can check this flag to determine if they should accept new requests.
-    /// During shutdown, components should:
-    /// - Stop accepting new requests
-    /// - Complete in-progress requests
-    /// - Send replies for completed requests
-    ///
-    /// ## Returns
-    /// `true` if shutdown is in progress, `false` otherwise
-    ///
-    /// ## Note
-    /// HealthService (PlexSpacesHealthReporter) is the source of truth for shutdown.
-    /// HealthService.begin_shutdown() updates this flag via set_shutdown().
-    /// This method reads the local flag which is kept in sync by HealthService.
+    /// True once graceful shutdown began: stop accepting requests, finish in-flight ones and
+    /// still send their replies. Reads a local copy; `PlexSpacesHealthReporter` is the source
+    /// of truth and updates it through `set_shutdown`.
     pub async fn is_shutting_down(&self) -> bool {
-        // HealthService (PlexSpacesHealthReporter) is the source of truth
-        // It updates this flag via set_shutdown() when begin_shutdown() is called
         *self.shutdown_flag.read().await
     }
 
-    /// Set shutdown flag (called by HealthService during graceful shutdown)
-    ///
-    /// ## Purpose
-    /// Called by HealthService when graceful shutdown begins. All components should
-    /// check `is_shutting_down()` before accepting new requests.
-    ///
-    /// ## Note
-    /// HealthService should be the source of truth. This method is called by
-    /// HealthService.begin_shutdown() to update the ServiceLocator flag.
+    /// Sets the shutdown flag; only the health reporter's `begin_shutdown` should call it.
     pub async fn set_shutdown(&self, shutdown: bool) {
         {
             let mut flag = self.shutdown_flag.write().await;

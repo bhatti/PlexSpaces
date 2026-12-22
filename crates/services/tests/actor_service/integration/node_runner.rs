@@ -14,8 +14,8 @@
 //! Example:
 //!   node_runner node1 9001
 
-use plexspaces_actor::{ActorRegistry, RequestContextExt};
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::{ActorRegistry, RequestContextExt};
 use plexspaces_proto::object_registry::v1::{
     ObjectRegistration as ProtoObjectRegistration, ObjectType,
 };
@@ -80,7 +80,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Register this node for discovery
     register_node(&object_registry_impl, node_id, port).await?;
 
-    let actor_registry = Arc::new(ActorRegistry::new(node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        node_id.to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Create ServiceLocator and register services manually
     // Note: For binaries, we can't use create_default_service_locator from node crate
@@ -112,7 +116,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register VirtualActorManager
     use plexspaces_actor::VirtualActorManager;
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+        actor_registry.clone(),
+        Arc::new(plexspaces_common::ManualClock::new()),
+    ));
     service_locator_impl
         .register_virtual_actor_manager(virtual_actor_manager)
         .await;

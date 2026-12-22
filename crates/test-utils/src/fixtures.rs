@@ -21,7 +21,10 @@ pub fn calculator_wasm_path() -> PathBuf {
 /// Reads a checked-in fixture; a missing one is a broken checkout, so it fails the test.
 fn read_fixture(path: PathBuf) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| {
-        panic!("checked-in fixture {} is missing or unreadable: {e}", path.display())
+        panic!(
+            "checked-in fixture {} is missing or unreadable: {e}",
+            path.display()
+        )
     })
 }
 
@@ -57,13 +60,19 @@ mod tests {
     fn calculator_fixture_is_a_wasm_binary() {
         let bytes = calculator_wasm_bytes();
         assert_eq!(&bytes[..4], b"\0asm");
-        assert!(std::ptr::eq(bytes, calculator_wasm_bytes()), "bytes are cached");
+        assert!(
+            std::ptr::eq(bytes, calculator_wasm_bytes()),
+            "bytes are cached"
+        );
     }
 
     #[test]
     fn dispatch_test_fixture_is_a_wasm_binary() {
         let bytes = dispatch_test_wasm_bytes();
         assert_eq!(&bytes[..4], b"\0asm");
-        assert!(std::ptr::eq(bytes, dispatch_test_wasm_bytes()), "bytes are cached");
+        assert!(
+            std::ptr::eq(bytes, dispatch_test_wasm_bytes()),
+            "bytes are cached"
+        );
     }
 }

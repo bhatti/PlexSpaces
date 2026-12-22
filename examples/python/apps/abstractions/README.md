@@ -16,3 +16,7 @@ Run it against a running node:
 ./build.sh
 ./test.sh 8091
 ```
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md) · [Durability](../../../../docs/durability.md)

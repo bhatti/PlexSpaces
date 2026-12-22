@@ -65,15 +65,8 @@ class BackupStatus(betterproto.Enum):
 
 class ServingStatus(betterproto.Enum):
     """
-    Serving status (matches grpc.health.v1.ServingStatus)
-
-     ## Purpose
-     Simplified serving status compatible with standard gRPC Health Protocol.
-
-     ## Values
-     - SERVING: Node is healthy and accepting requests
-     - NOT_SERVING: Node is not ready (startup, shutdown, overload, or dead)
-     - UNKNOWN: Health status cannot be determined
+    Serving status, matching grpc.health.v1.ServingStatus: SERVING (accepting requests),
+     NOT_SERVING (starting, shutting down, overloaded or dead), UNKNOWN (cannot be determined).
     """
 
     UNSPECIFIED = 0
@@ -84,20 +77,11 @@ class ServingStatus(betterproto.Enum):
 
 class ProbeType(betterproto.Enum):
     """
-    Probe type (Kubernetes-style)
-
-     ## Purpose
-     Distinguishes between the three types of health probes used in Kubernetes.
-
-     ## Probe Types
-     - **STARTUP**: Is the application started? (NOT_SERVING → SERVING transition)
-     - **LIVENESS**: Is the application alive? (should Kubernetes restart the pod?)
-     - **READINESS**: Is the application ready? (should Kubernetes route traffic?)
-
-     ## Design Notes
-     - All three probes use the same gRPC Health service
-     - Logic differs based on what each probe checks
-     - See https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+    Kubernetes probe kinds. All three use the same gRPC Health service; each checks different
+     things.
+     - STARTUP: has the node finished starting?
+     - LIVENESS: is it alive, or should Kubernetes restart the pod?
+     - READINESS: should Kubernetes route traffic to it?
     """
 
     UNSPECIFIED = 0
@@ -108,15 +92,8 @@ class ProbeType(betterproto.Enum):
 
 class ShutdownSignal(betterproto.Enum):
     """
-    Shutdown signal received from OS
-
-     ## Purpose
-     Represents OS signals that trigger graceful shutdown.
-
-     ## Mapping
-     - SIGTERM → Graceful shutdown (K8s default)
-     - SIGINT → Interrupt (Ctrl+C)
-     - SIGHUP → Reload/restart
+    OS signal that triggers shutdown: SIGTERM (Kubernetes default) and SIGINT (Ctrl+C) shut down
+     gracefully; SIGHUP is reload/restart.
     """
 
     UNSPECIFIED = 0
@@ -127,17 +104,10 @@ class ShutdownSignal(betterproto.Enum):
 
 class ShutdownPhase(betterproto.Enum):
     """
-    Shutdown phase tracking
-
-     ## Purpose
-     Tracks progress through graceful shutdown sequence.
-
-     ## State Machine
-     RUNNING → HEALTH_NOT_SERVING → DRAINING → STOPPING_ACTORS →
-     CLOSING_CONNECTIONS → SHUTTING_DOWN_TUPLESPACE → FINAL_CLEANUP → COMPLETE
-
-     ## Observability
-     Each phase transition is logged and can be monitored via GetShutdownStatus RPC.
+    Phases of a graceful shutdown, in order: RUNNING, HEALTH_NOT_SERVING, DRAINING,
+     STOPPING_ACTORS, CLOSING_CONNECTIONS, SHUTTING_DOWN_TUPLESPACE, FINAL_CLEANUP, COMPLETE.
+     GetShutdownStatus currently reports only RUNNING and DRAINING (DRAINING means a shutdown is in
+     progress); the other values are reserved for finer reporting.
     """
 
     UNSPECIFIED = 0
@@ -253,28 +223,11 @@ class GetHealthResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class NodeHealthState(betterproto.Message):
     """
-    Node Health State for Kubernetes-style probes
+    Node health state behind Kubernetes-style startup/liveness/readiness probes.
 
-     ## Purpose
-     Tracks the current health state of a PlexSpaces node using Kubernetes
-     startup/liveness/readiness probe semantics.
-
-     ## Why This Exists
-     - Kubernetes requires health probes to determine when to restart pods (liveness)
-       and when to route traffic (readiness)
-     - Standard gRPC Health Protocol (grpc.health.v1.Health) provides the transport,
-       but we need to track the internal state
-     - Enables graceful shutdown with request draining
-
-     ## Design Notes
-     - This message is stored internally in PlexSpacesHealthReporter
-     - Not directly exposed via gRPC (use grpc.health.v1.Health.Check instead)
-     - Maps to ServingStatus: SERVING or NOT_SERVING
-
-     ## Health State Machine
-     ```
-     NOT_SERVING (startup) → SERVING (ready) → NOT_SERVING (shutdown/overload)
-     ```
+     Kept inside PlexSpacesHealthReporter and not returned by an RPC; remote probes use the
+     standard grpc.health.v1.Health service. Lifecycle: NOT_SERVING (startup) -> SERVING (ready)
+     -> NOT_SERVING (shutdown or overload), which lets shutdown drain requests first.
     """
 
     serving_status: "ServingStatus" = betterproto.enum_field(1)
@@ -305,19 +258,8 @@ class NodeHealthState(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class NodeReadinessStatus(betterproto.Message):
     """
-    Node readiness status (detailed)
-
-     ## Purpose
-     Detailed breakdown of readiness checks to help diagnose why a node is not ready.
-
-     ## Why This Exists
-     - Readiness probe just returns SERVING/NOT_SERVING
-     - This message explains WHY the node is not ready
-     - Useful for debugging and observability
-
-     ## Usage
-     - Exposed via custom GetNodeReadiness RPC (optional)
-     - Not used by Kubernetes probes (those use standard Health service)
+    Why a node is or is not ready. Readiness probes only return SERVING/NOT_SERVING; this
+     breakdown is for debugging and is returned by GetNodeReadiness, not used by Kubernetes.
     """
 
     is_ready: bool = betterproto.bool_field(1)
@@ -344,15 +286,7 @@ class NodeReadinessStatus(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class HealthProbeConfig(betterproto.Message):
     """
-    Health probe configuration
-
-     ## Purpose
-     Configuration for health probe behavior (thresholds, timeouts, etc.)
-
-     ## Why This Exists
-     - Makes health probe behavior configurable
-     - Can be adjusted based on deployment environment
-     - Allows tuning for different workload characteristics
+    Health probe tuning (thresholds, timeouts), adjustable per deployment.
     """
 
     monitoring_interval: timedelta = betterproto.message_field(1)
@@ -374,33 +308,16 @@ class HealthProbeConfig(betterproto.Message):
         6
     )
     """
-    Automatic dependency registration configuration
-    
-     ## Purpose
-     Configures automatic registration of health checkers for dependencies
-     discovered via object-registry by name/type.
-    
-     ## Design Notes
-     - Dependencies are registered automatically at startup
-     - Uses object-registry to discover services by name/type
-     - Supports both critical and non-critical dependencies
+    Health checkers registered at startup for dependencies found in the object registry by
+     name/type. Critical and non-critical dependencies are both supported.
     """
 
     circuit_breaker_config: "DependencyCircuitBreakerConfig" = (
         betterproto.message_field(7)
     )
     """
-    Circuit breaker configuration for dependency health checks
-    
-     ## Purpose
-     Configures circuit breaker behavior for dependency health monitoring.
-     When enabled, dependencies are wrapped with circuit breakers to track
-     state transitions and support degraded mode.
-    
-     ## Design Notes
-     - Circuit breakers prevent cascading failures
-     - Support degraded mode for non-critical dependencies
-     - Auto-recovery through half-open state testing
+    Circuit breakers around dependency health checks. They stop failures cascading, allow a
+     degraded mode for non-critical dependencies, and recover through half-open probing.
     """
 
 
@@ -409,7 +326,6 @@ class DependencyCircuitBreakerConfig(betterproto.Message):
     """
     Circuit breaker configuration for dependency health checks
 
-     ## Purpose
      Configures how circuit breakers are applied to dependency health checkers.
     """
 
@@ -442,7 +358,6 @@ class DependencyRegistrationConfig(betterproto.Message):
     """
     Dependency registration configuration
 
-     ## Purpose
      Configures automatic registration of health checkers for dependencies
      discovered via object-registry.
     """
@@ -460,17 +375,8 @@ class DependencyRegistrationConfig(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class DependencyCheck(betterproto.Message):
     """
-    Dependency health check
-
-     ## Purpose
-     Represents a health check for a specific dependency (database, external service, etc.)
-     Supports critical vs non-critical dependencies for partial failure scenarios.
-
-     ## Design Notes
-     - Critical dependencies block readiness/startup if unhealthy
-     - Non-critical dependencies allow partial failure (circuit breaker fallback)
-     - Each dependency has a name and check function
-     - Circuit breaker integration tracks state transitions
+    Health check of one dependency (database, external service). A critical dependency that is
+     unhealthy blocks readiness and startup; a non-critical one only degrades the node.
     """
 
     name: str = betterproto.string_field(1)
@@ -507,17 +413,8 @@ class DependencyCheck(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class DependencyCircuitBreakerInfo(betterproto.Message):
     """
-    Circuit breaker information for a dependency
-
-     ## Purpose
-     Tracks circuit breaker state and metrics for dependency health monitoring.
-     This allows the dashboard and monitoring systems to see circuit breaker state
-     transitions and understand why a dependency is in degraded mode.
-
-     ## Design Notes
-     - Circuit breaker state indicates if dependency is available (closed), unavailable (open),
-       or testing recovery (half-open)
-     - Metrics provide visibility into failure patterns and recovery attempts
+    Circuit breaker state of a dependency, shown on the dashboard: closed (available), open
+     (unavailable) or half-open (testing recovery), plus failure and recovery counters.
     """
 
     circuit_name: str = betterproto.string_field(1)
@@ -543,7 +440,6 @@ class CircuitBreakerHealthMetrics(betterproto.Message):
     """
     Circuit breaker health metrics (subset of full CircuitBreakerMetrics)
 
-     ## Purpose
      Key metrics from circuit breaker for health monitoring dashboard.
      Full metrics available via circuit breaker service if needed.
     """
@@ -578,7 +474,6 @@ class DetailedHealthCheck(betterproto.Message):
     """
     Health check result with dependency breakdown
 
-     ## Purpose
      Extends HealthCheck to include dependency checks for detailed diagnostics.
     """
 
@@ -603,18 +498,8 @@ class DetailedHealthCheck(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class MarkStartupCompleteRequest(betterproto.Message):
     """
-    Mark startup complete request
-
-     ## Purpose
-     Signals that node initialization is complete and the node is ready to
-     transition from NOT_SERVING (startup) to SERVING.
-
-     ## When to Use
-     After all initialization steps complete:
-     - gRPC server started
-     - TupleSpace backend connected
-     - Actor registry initialized
-     - Initial actors spawned
+    Mark startup complete request: moves the node from NOT_SERVING to SERVING once the gRPC
+     server, backends and registry are initialized.
     """
 
     request_id: str = betterproto.string_field(1)
@@ -636,19 +521,10 @@ class MarkStartupCompleteResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class BeginShutdownRequest(betterproto.Message):
     """
-    Begin shutdown request
-
-     ## Purpose
-     Initiates graceful shutdown sequence:
-     1. Set health to NOT_SERVING (Kubernetes removes from service)
-     2. Drain in-flight requests
-     3. Prepare for final shutdown
-
-     ## Kubernetes Behavior
-     - Readiness probe fails immediately (removed from load balancer)
-     - No new requests routed to this pod
-     - Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped
-       manifests use 45s, above the node's 30s global shutdown bound)
+    Begin shutdown request: sets health to NOT_SERVING so Kubernetes stops routing traffic (the
+     readiness probe fails at once), then drains in-flight requests. Kubernetes waits
+     terminationGracePeriodSeconds before SIGKILL (default 30s; the shipped manifests use 45s,
+     above the node's 30s global shutdown bound).
     """
 
     request_id: str = betterproto.string_field(1)
@@ -677,7 +553,6 @@ class GetNodeReadinessRequest(betterproto.Message):
     """
     Get node readiness request (custom health check)
 
-     ## Purpose
      Get detailed readiness status for debugging (beyond simple SERVING/NOT_SERVING)
     """
 
@@ -891,13 +766,10 @@ class ShutdownRequest(betterproto.Message):
     """
     Asks the node to run its full shutdown sequence (SystemOnly).
 
-     The sequence always is the graceful one and its limits come from the node's release
-     configuration (`shutdown` section: global, grace and drain bounds). The request carries no
-     `graceful` flag and no `timeout`: the RPC ignored both, and a per-call timeout would be a
-     hidden way around the operator's budget. `BeginShutdown` is the drain-only call.
-
-     The request has only `request_id` (1) and `reason` (2); the proto carries no `reserved`
-     entries (pre-release rule), so clients are generated from this file.
+     The sequence is always the graceful one and its limits come from the node's release
+     configuration (`shutdown` section: global, grace and drain bounds). There is no `graceful`
+     flag or per-call `timeout`, because a per-call timeout would bypass the operator's budget.
+     `BeginShutdown` is the drain-only call.
     """
 
     request_id: str = betterproto.string_field(1)
@@ -927,18 +799,9 @@ class ShutdownResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class ShutdownStatus(betterproto.Message):
     """
-    Shutdown status (observability)
-
-     ## Purpose
-     Provides detailed status of ongoing shutdown process.
-
-     ## Why This Exists
-     - Observability: Monitor shutdown progress
-     - Debugging: Understand where shutdown is stuck
-     - Metrics: Track shutdown duration per phase
-
-     ## Usage
-     Call GetShutdownStatus RPC to check shutdown progress.
+    Shutdown progress as the node reports it today: phase is RUNNING or DRAINING,
+     shutdown_started_at and elapsed come from the health state, and completed is true when no
+     shutdown is in progress. signal, error and the per-phase *_status fields are not filled in yet.
     """
 
     phase: "ShutdownPhase" = betterproto.enum_field(1)
@@ -972,12 +835,7 @@ class ShutdownStatus(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class ShutdownPhaseStatus(betterproto.Message):
-    """
-    Per-phase shutdown status
-
-     ## Purpose
-     Tracks status of individual shutdown phase.
-    """
+    """Status of one shutdown phase. Not populated yet."""
 
     phase: "ShutdownPhase" = betterproto.enum_field(1)
     """Phase name"""

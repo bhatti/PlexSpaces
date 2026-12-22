@@ -117,7 +117,13 @@ impl WorkflowServiceImpl {
         // request's labels are recorded on the execution and returned by `GetExecution`.
         let execution_id = self
             .runner
-            .start(&ctx, &req.definition_id, &version, input, req.labels.clone())
+            .start(
+                &ctx,
+                &req.definition_id,
+                &version,
+                input,
+                req.labels.clone(),
+            )
             .await
             .map_err(Self::runner_error_to_status)?;
 
@@ -159,7 +165,10 @@ impl WorkflowServiceImpl {
 
         // The storage cannot filter by label or start time yet; answering unfiltered pages would
         // pass every execution off as a match.
-        if !req.label_filter.is_empty() || req.started_after.is_some() || req.started_before.is_some() {
+        if !req.label_filter.is_empty()
+            || req.started_after.is_some()
+            || req.started_before.is_some()
+        {
             return Err(Status::invalid_argument(
                 "label_filter, started_after and started_before are not supported yet",
             ));

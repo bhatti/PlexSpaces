@@ -16,10 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Service-availability guards for integration tests with Docker services
-//!
-//! Provides utilities to check if Docker services (DynamoDB Local, LocalStack, NATS, Kafka, etc.)
-//! are available before running integration tests. The AWS local environment setup is
+//! Probes that let an integration test skip when its Docker service (DynamoDB Local,
+//! LocalStack, NATS, Kafka, ...) is not running. The AWS local environment setup is
 //! [`crate::env::setup_aws_local_env`].
 //!
 //! ## Usage
@@ -231,7 +229,7 @@ pub fn get_dynamodb_endpoint() -> String {
         .unwrap_or_else(|_| "http://localhost:8000".to_string())
 }
 
-/// Converts an HTTP(S) base URL to a `host:port` string for [`check_tcp_port`].
+/// Converts an HTTP(S) base URL to a `host:port` string for `check_tcp_port`.
 ///
 /// DynamoDB Local does not reliably return HTTP 2xx on `GET /`, so integration tests
 /// use a short TCP connect to the configured endpoint instead of an HTTP health probe.

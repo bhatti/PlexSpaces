@@ -16,22 +16,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Actor Factory trait - for spawning and activating actors
+//! Re-export of the `ActorFactory` trait: the way components spawn, activate and stop actors
+//! without depending on `Node`.
 //!
-//! ## Purpose
-//! Provides a trait for spawning actors without depending on Node directly.
-//! This allows VirtualActorManager, ActorService, and other components to spawn actors
-//! without tight coupling to Node.
+//! The trait lives in `plexspaces-service-traits` so low-level crates can use it;
+//! [`ActorFactoryImpl`](crate::ActorFactoryImpl) implements it here. Users normally spawn
+//! through the SDK helpers (`spawn`, `spawn_with_facets`), which call the factory for them.
 //!
-//! ## Design
-//! - Trait defined in actor crate (can return ActorRef directly, no circular dependency)
-//! - Implementation (ActorFactoryImpl) lives in this crate
-//! - ServiceLocator stores `Arc<dyn ActorFactory>` directly
+//! Spawning an already built `ActorInstance` is not on the trait because it needs the concrete
+//! type; call `ActorFactoryImpl::spawn_built_actor_impl`, available from
+//! `ServiceLocator::actor_factory_impl()`.
 //!
-//! ## Note on spawn_built_actor
-//! The `spawn_built_actor` method is NOT part of this trait because it requires
-//! the concrete Actor type. Instead, it's available as a
-//! method on `ActorFactoryImpl` directly. Use `get_actor_factory_impl()` helper
-//! if you need to call `spawn_built_actor`.
+//! # Examples
+//! ```rust,no_run
+//! # use plexspaces_actor::{ActorFactory, RequestContext};
+//! # use plexspaces_proto::actor::v1::ActorSpawnSpec;
+//! # async fn demo(factory: &dyn ActorFactory, ctx: &RequestContext) -> Result<(), Box<dyn std::error::Error>> {
+//! // A spec names the actor type, namespace and config; the factory builds and starts it.
+//! let spec = ActorSpawnSpec::default();
+//! let sender = factory.spawn_actor(ctx, &spec, vec![]).await?;
+//! # let _ = sender;
+//! # Ok(())
+//! # }
+//! ```
 
 pub use plexspaces_service_traits::{ActorFactory, ActorFactoryError};

@@ -10,11 +10,11 @@ pub mod helpers_tests;
 #[cfg(feature = "sql-backend")]
 pub mod integration_tests;
 #[cfg(feature = "sql-backend")]
+pub mod postgres_tests;
+#[cfg(feature = "sql-backend")]
 pub mod repository_scenarios;
 #[cfg(feature = "sql-backend")]
 pub mod repository_tests;
-#[cfg(feature = "sql-backend")]
-pub mod postgres_tests;
 #[cfg(feature = "sql-backend")]
 pub mod service_scenarios;
 #[cfg(feature = "sql-backend")]

@@ -84,8 +84,8 @@ export PLEXSPACES_OIDC_REDIRECT_URI="${PLEXSPACES_OIDC_REDIRECT_URI:-http://loca
 # PLEXSPACES_OIDC_CLIENT_ID and PLEXSPACES_OIDC_CLIENT_SECRET must be set externally
 
 # AUTH_ENABLED controls auth mode:
-#   false (default): no auth, everyone is admin, uses release.yaml
-#   true: JWT auth required, uses release-auth.yaml
+#   false: no auth, everyone is admin, uses release.yaml
+#   true (default): JWT auth required, uses release-auth.yaml
 AUTH_ENABLED="${AUTH_ENABLED:-true}"
 if [ "$AUTH_ENABLED" = "true" ]; then
     export PLEXSPACES_DISABLE_AUTH=0

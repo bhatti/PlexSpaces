@@ -16,47 +16,74 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Core actor types: Actor trait, BehaviorContext, BehaviorType, BehaviorError, ActorError.
+//! Core actor types: the `Actor` trait plus its error and behavior-kind types.
+//!
+//! `ActorInstance` (see `actor_instance`) owns one `Box<dyn Actor>` and calls its hooks in a
+//! fixed order: `init`, `on_facets_ready`, `handle_message` per message, then
+//! `on_facets_detaching` and `terminate`. Most users get an `Actor` from the SDK annotations
+//! (`#[gen_server_actor]` etc.) instead of implementing it by hand.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::actor_context::ActorContext;
-use plexspaces_service_traits::ActorId;
 use crate::{ExitAction, ExitReason};
-use plexspaces_service_traits::JournalError;
 use plexspaces_proto::common::v1::Message;
+use plexspaces_service_traits::ActorId;
+use plexspaces_service_traits::JournalError;
 use plexspaces_service_traits::SpawnedActorRef;
 
-/// Context passed to behavior when handling a message
+/// Everything a behavior sees while handling one message.
 pub struct BehaviorContext {
-    /// Reference to actor context
+    /// The actor's context.
     pub actor_context: Arc<ActorContext>,
-    /// Current message being processed
+    /// The message being handled.
     pub message: Message,
-    /// Sender of the message
+    /// Who sent the message, if known.
     pub sender: Option<SpawnedActorRef>,
-    /// Correlation ID for distributed tracing
+    /// Links a reply to its request; also used for tracing.
     pub correlation_id: Option<String>,
 }
 
-/// Actor trait - what you implement to create an actor
+/// The behavior of one actor: the hooks the runtime calls on its message loop.
+///
+/// Only `handle_message` and `behavior_type` are required. The runtime calls the hooks one at
+/// a time, so `&mut self` needs no locking. Prefer the SDK annotations over a manual impl.
+///
+/// # Examples
+/// ```rust,ignore
+/// use plexspaces_sdk::{gen_server_actor, handler, json, plexspaces_handlers};
+///
+/// #[gen_server_actor]
+/// struct Counter { count: i32 }
+///
+/// #[plexspaces_handlers]
+/// impl Counter {
+///     #[handler("increment")]
+///     async fn increment(&mut self, _ctx: &ActorContext, _msg: &Message)
+///         -> Result<serde_json::Value, BehaviorError> {
+///         self.count += 1;
+///         Ok(json!({ "count": self.count }))
+///     }
+/// }
+/// ```
 #[async_trait]
 pub trait Actor: Send + Sync {
-    /// Initialize actor before entering message loop
+    /// Runs once before the message loop starts; an error leaves the actor `Failed`.
     async fn init(&mut self, _ctx: &ActorContext) -> Result<(), ActorError> {
         Ok(())
     }
 
-    /// Handle an incoming message
+    /// Handles one message from the mailbox.
     async fn handle_message(
         &mut self,
         ctx: &ActorContext,
         msg: Message,
     ) -> Result<(), BehaviorError>;
 
-    /// Handle EXIT from linked actor (only if trap_exit = true)
+    /// Handles an EXIT signal from a linked actor. Only called when `trap_exit` is true;
+    /// the default propagates the exit.
     async fn handle_exit(
         &mut self,
         _ctx: &ActorContext,
@@ -66,7 +93,7 @@ pub trait Actor: Send + Sync {
         Ok(ExitAction::ExitActionPropagate)
     }
 
-    /// Cleanup before actor stops
+    /// Cleanup hook, run once as the actor stops.
     async fn terminate(
         &mut self,
         _ctx: &ActorContext,
@@ -75,7 +102,7 @@ pub trait Actor: Send + Sync {
         Ok(())
     }
 
-    /// Capture actor state for durability checkpointing.
+    /// Serializes state for a durability checkpoint; `None` means nothing to save.
     async fn capture_checkpoint_state(
         &mut self,
         _ctx: &ActorContext,
@@ -83,7 +110,7 @@ pub trait Actor: Send + Sync {
         Ok(None)
     }
 
-    /// Restore actor state from a serialized checkpoint.
+    /// Restores state saved by `capture_checkpoint_state`; returns whether it was applied.
     async fn restore_checkpoint_state(
         &mut self,
         _ctx: &ActorContext,
@@ -92,12 +119,12 @@ pub trait Actor: Send + Sync {
         Ok(false)
     }
 
-    /// Called after all facets are attached and initialized.
+    /// Called once all facets are attached and initialized.
     async fn on_facets_ready(&mut self, _ctx: &ActorContext) -> Result<(), ActorError> {
         Ok(())
     }
 
-    /// Called before facets are detached.
+    /// Called before facets are detached during shutdown.
     async fn on_facets_detaching(
         &mut self,
         _ctx: &ActorContext,
@@ -106,34 +133,33 @@ pub trait Actor: Send + Sync {
         Ok(())
     }
 
-    /// Returns an optional atomic flag used to suppress side effects during replay.
-    /// WASM actors return their HostFunctions.is_replaying flag so that timers and
-    /// outbound messages are suppressed while the journal is being replayed.
+    /// Optional flag that is true while the journal is being replayed, so timers and outbound
+    /// messages are suppressed. WASM actors return their host `is_replaying` flag.
     fn replay_signal(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }
 
-    /// Get the behavior type.
+    /// The OTP-style kind of this actor.
     fn behavior_type(&self) -> BehaviorType;
 
-    /// Get the OTP-style behavior kind for logging.
+    /// Kind reported to the registry and logs; defaults to `behavior_type()`.
     fn behavior_kind(&self) -> BehaviorType {
         self.behavior_type()
     }
 }
 
-/// Types of behaviors (OTP-inspired)
+/// OTP-inspired actor kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BehaviorType {
-    /// GenServer-like request/reply behavior
+    /// Request/reply server.
     GenServer,
-    /// GenEvent-like event handling
+    /// Fire-and-forget event handler.
     GenEvent,
-    /// GenStateMachine-like FSM
+    /// Finite state machine.
     GenStateMachine,
-    /// Workflow-like orchestration
+    /// Durable workflow orchestration.
     Workflow,
-    /// Custom behavior type
+    /// User-defined kind; the string is its type name.
     Custom(String),
 }
 
@@ -151,19 +177,19 @@ impl BehaviorType {
     }
 }
 
-/// Behavior errors
+/// Errors a behavior returns from message handling.
 #[derive(Debug, thiserror::Error)]
 pub enum BehaviorError {
-    /// Handler not found
+    /// No handler registered for the message's operation.
     #[error("Handler not found: {0}")]
     HandlerNotFound(String),
-    /// Unsupported message type
+    /// The behavior cannot handle this kind of message.
     #[error("Unsupported message type")]
     UnsupportedMessage,
-    /// State transition failed
+    /// An FSM transition was rejected.
     #[error("State transition failed: {0}")]
     TransitionFailed(String),
-    /// Processing error
+    /// The handler failed.
     #[error("Processing error: {0}")]
     ProcessingError(String),
     /// The runtime instance behind the behavior can no longer run (for example a WASM component
@@ -187,34 +213,34 @@ impl BehaviorError {
     }
 }
 
-/// Actor errors
+/// Errors from actor lifecycle and messaging operations.
 #[derive(Debug, thiserror::Error)]
 pub enum ActorError {
-    /// Mailbox error
+    /// Enqueue or dequeue failed.
     #[error("Mailbox error: {0}")]
     MailboxError(String),
-    /// Behavior error
+    /// The behavior failed (message text only).
     #[error("Behavior error: {0}")]
     BehaviorError(String),
-    /// Journal error
+    /// The durability journal failed.
     #[error("Journal error: {0}")]
     JournalError(String),
-    /// Actor not found
+    /// No such actor.
     #[error("Actor not found: {0}. Hint: Verify the actor ID is correct and the actor has been spawned.")]
     NotFound(String),
-    /// Actor already exists
+    /// An actor with this id is already registered.
     #[error("Actor already exists: {0}")]
     AlreadyExists(String),
-    /// Invalid state
+    /// Operation not allowed in the actor's current state.
     #[error("Invalid state: {0}")]
     InvalidState(String),
-    /// No behavior to restore
+    /// `unbecome` was called with an empty behavior stack.
     #[error("No behavior to restore")]
     NoBehaviorToRestore,
-    /// Request timeout
+    /// A request got no reply in time.
     #[error("Request timeout. Hint: The actor may be overloaded or unreachable. Consider increasing the timeout or checking actor health.")]
     Timeout,
-    /// Actor terminated
+    /// The target actor has terminated.
     #[error("Actor terminated")]
     ActorTerminated,
     /// A facet refused or failed; the typed error stays matchable (for example `NotImplemented`).
@@ -263,11 +289,26 @@ mod tests {
     #[test]
     fn every_behavior_error_maps_to_its_own_proto_code() {
         let cases = [
-            (BehaviorError::HandlerNotFound("x".into()), BehaviorErrorCode::BehaviorErrorHandlerNotFound),
-            (BehaviorError::UnsupportedMessage, BehaviorErrorCode::BehaviorErrorUnsupportedMessage),
-            (BehaviorError::TransitionFailed("x".into()), BehaviorErrorCode::BehaviorErrorTransitionFailed),
-            (BehaviorError::ProcessingError("x".into()), BehaviorErrorCode::BehaviorErrorProcessingError),
-            (BehaviorError::InstancePoisoned("x".into()), BehaviorErrorCode::BehaviorErrorInstancePoisoned),
+            (
+                BehaviorError::HandlerNotFound("x".into()),
+                BehaviorErrorCode::BehaviorErrorHandlerNotFound,
+            ),
+            (
+                BehaviorError::UnsupportedMessage,
+                BehaviorErrorCode::BehaviorErrorUnsupportedMessage,
+            ),
+            (
+                BehaviorError::TransitionFailed("x".into()),
+                BehaviorErrorCode::BehaviorErrorTransitionFailed,
+            ),
+            (
+                BehaviorError::ProcessingError("x".into()),
+                BehaviorErrorCode::BehaviorErrorProcessingError,
+            ),
+            (
+                BehaviorError::InstancePoisoned("x".into()),
+                BehaviorErrorCode::BehaviorErrorInstancePoisoned,
+            ),
         ];
         for (error, code) in cases {
             assert_eq!(error.code(), code, "{error}");

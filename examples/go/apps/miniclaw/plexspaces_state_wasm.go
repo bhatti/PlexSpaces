@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AgentActor after each message.
+// MarshalStateWASM snapshots AgentActor for a checkpoint.
 func (a *AgentActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"system_prompt": a.SystemPrompt,
@@ -38,7 +38,7 @@ func (a *AgentActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots AgentStateFSM after each message.
+// MarshalStateWASM snapshots AgentStateFSM for a checkpoint.
 func (a *AgentStateFSM) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"fsm_state":        a.FSMState,
@@ -57,7 +57,7 @@ func (a *AgentStateFSM) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots AuditEventActor after each message.
+// MarshalStateWASM snapshots AuditEventActor for a checkpoint.
 func (a *AuditEventActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"events_logged":   int64(a.EventsLogged),
@@ -78,7 +78,7 @@ func (a *AuditEventActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots HealthMonitorActor after each message.
+// MarshalStateWASM snapshots HealthMonitorActor for a checkpoint.
 func (a *HealthMonitorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"poll_count":       int64(a.PollCount),
@@ -101,7 +101,7 @@ func (a *HealthMonitorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots LLMRouterActor after each message.
+// MarshalStateWASM snapshots LLMRouterActor for a checkpoint.
 func (a *LLMRouterActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"request_count":        int64(a.RequestCount),
@@ -128,7 +128,7 @@ func (a *LLMRouterActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots MemoryActor after each message.
+// MarshalStateWASM snapshots MemoryActor for a checkpoint.
 func (a *MemoryActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"memory_count": int64(a.MemoryCount),
@@ -145,7 +145,7 @@ func (a *MemoryActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots OrchestratorActor after each message.
+// MarshalStateWASM snapshots OrchestratorActor for a checkpoint.
 func (a *OrchestratorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"status":   a.Status,
@@ -166,7 +166,7 @@ func (a *OrchestratorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots SessionManagerActor after each message.
+// MarshalStateWASM snapshots SessionManagerActor for a checkpoint.
 func (a *SessionManagerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"active_sessions": int64(a.ActiveSessions),
@@ -187,7 +187,7 @@ func (a *SessionManagerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots TaskQueueActor after each message.
+// MarshalStateWASM snapshots TaskQueueActor for a checkpoint.
 func (a *TaskQueueActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"enqueued":  int64(a.Enqueued),
@@ -208,7 +208,7 @@ func (a *TaskQueueActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ToolRegistryActor after each message.
+// MarshalStateWASM snapshots ToolRegistryActor for a checkpoint.
 func (a *ToolRegistryActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"tool_count":      int64(a.ToolCount),

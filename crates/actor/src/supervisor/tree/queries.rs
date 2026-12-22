@@ -26,26 +26,18 @@ use crate::{ActorError, ActorId};
 use plexspaces_proto::supervision::v1::SupervisorStats;
 
 impl Supervisor {
-    /// Get supervisor statistics
+    /// A snapshot of the restart statistics.
     pub async fn stats(&self) -> SupervisorStats {
         let guard = self.stats.read().await;
         guard.clone()
     }
 
-    /// List all children
-    ///
-    /// ## Purpose
-    /// Returns information about all children managed by this supervisor.
-    /// This is the Erlang/OTP `supervisor:which_children/1` equivalent.
-    ///
-    /// ## Returns
-    /// Vector of child information (ID, type, status)
+    /// Lists workers, then child supervisors (like OTP `which_children`).
     pub async fn which_children(&self) -> Vec<ChildInfo> {
         use plexspaces_proto::supervision::v1::ChildStatus;
 
         let mut result = Vec::new();
 
-        // Get actor children
         let children = self.children.read().await;
         for (id, child) in children.iter() {
             let status = if child.handle.is_some() {
@@ -63,7 +55,6 @@ impl Supervisor {
         }
         drop(children);
 
-        // Get supervisor children
         let child_supervisors = self.child_supervisors.read().await;
         for (id, supervised) in child_supervisors.iter() {
             let status = if supervised.handle.is_some() {
@@ -91,14 +82,7 @@ impl Supervisor {
         Some(facets)
     }
 
-    /// Count children by type
-    ///
-    /// ## Purpose
-    /// Returns counts of children grouped by type.
-    /// This is the Erlang/OTP `supervisor:count_children/1` equivalent.
-    ///
-    /// ## Returns
-    /// ChildCount with actor and supervisor counts
+    /// Counts workers and child supervisors (like OTP `count_children`).
     pub async fn count_children(&self) -> ChildCount {
         let children = self.children.read().await;
         let child_supervisors = self.child_supervisors.read().await;
@@ -110,17 +94,8 @@ impl Supervisor {
         }
     }
 
-    /// Get child specification
-    ///
-    /// ## Purpose
-    /// Returns the ChildSpec for a given child ID.
-    /// This is the Erlang/OTP `supervisor:get_childspec/2` equivalent.
-    ///
-    /// ## Arguments
-    /// * `child_id` - ID of the child
-    ///
-    /// ## Returns
-    /// Some(ChildSpec) if child exists, None otherwise
+    /// The spec of the child with canonical id `child_id`, or `None` (like OTP `get_childspec`).
+    /// For a child supervisor it is a read-only spec whose start function always fails.
     pub async fn get_childspec(&self, child_id: &str) -> Option<crate::child_spec::ChildSpec> {
         // An id that is not canonical names no child.
         let actor_id = ActorId::from_canonical(child_id).ok()?;

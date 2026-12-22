@@ -50,8 +50,12 @@ impl ActorFactoryImpl {
         spawn_spec: &ActorSpawnSpec,
         facets: Vec<Box<dyn Facet>>,
     ) -> Result<Arc<dyn MessageSender>, FactoryError> {
-        let SpecBuild { actor, actor_id, scope, namespace } =
-            self.build_in_scope(ctx, spawn_spec).await?;
+        let SpecBuild {
+            actor,
+            actor_id,
+            scope,
+            namespace,
+        } = self.build_in_scope(ctx, spawn_spec).await?;
         let actor_type = actor_type_of(spawn_spec);
         let should_register = wants_object_registration(spawn_spec, &facets);
         let actor_ref = self
@@ -78,7 +82,7 @@ impl ActorFactoryImpl {
     }
 
     /// Builds the unstarted actor a spawn spec describes: the same scope, capacity, behavior and
-    /// mailbox steps as [`Self::spawn_from_spec`], without starting or registering it.
+    /// mailbox steps as `Self::spawn_from_spec`, without starting or registering it.
     ///
     /// A supervisor calls this from a child's start function on every (re)start, so a spec tree
     /// gets its restarts without a second copy of the build rules. Facets are attached by the
@@ -107,7 +111,9 @@ impl ActorFactoryImpl {
         let scope = Self::spawn_scope(ctx, spawn_spec, &namespace)?;
         // Decision: a tenant at its cap fails here, before a behavior or mailbox exists; the
         // enforcement is the admission in registration (no spawn path can skip it).
-        registry.ensure_actor_capacity_for(&scope, std::slice::from_ref(&actor_id)).await?;
+        registry
+            .ensure_actor_capacity_for(&scope, std::slice::from_ref(&actor_id))
+            .await?;
         let behavior = self.create_behavior(&scope, spawn_spec, &actor_id).await?;
         let mailbox = self.create_mailbox(&scope, spawn_spec, &actor_id).await?;
 
@@ -119,7 +125,12 @@ impl ActorFactoryImpl {
             spawn_spec.config.clone().map(Arc::new),
         );
         let actor = ActorInstance::new(actor_id.clone(), behavior, mailbox, context);
-        Ok(SpecBuild { actor, actor_id, scope, namespace })
+        Ok(SpecBuild {
+            actor,
+            actor_id,
+            scope,
+            namespace,
+        })
     }
 
     /// Creates the actor's behavior through the behavior registry.
@@ -254,10 +265,12 @@ pub(super) fn resolve_spawn_identity(
 pub(super) fn mailbox_config_for(spawn_spec: &ActorSpawnSpec) -> MailboxConfig {
     let actor_config = spawn_spec.config.as_ref();
     let defaults = mailbox_config_default();
-    let mut config = actor_config.and_then(|c| c.mailbox.clone()).unwrap_or_else(|| MailboxConfig {
-        capacity: 0,
-        ..defaults.clone()
-    });
+    let mut config = actor_config
+        .and_then(|c| c.mailbox.clone())
+        .unwrap_or_else(|| MailboxConfig {
+            capacity: 0,
+            ..defaults.clone()
+        });
     if config.capacity == 0 {
         config.capacity = actor_config
             .map(|c| c.max_mailbox_size)

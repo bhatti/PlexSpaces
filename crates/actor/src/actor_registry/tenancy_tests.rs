@@ -121,7 +121,8 @@ impl ActorFactory for FakeFactory {
         });
         self.registry
             .register_actor(ctx, params(actor_id, sender.clone()))
-            .await.unwrap();
+            .await
+            .unwrap();
         // Deliver what was queued while the activation ran, as the real factory does.
         let manager = self.registry.virtual_manager().unwrap();
         for (message, pending_ctx) in manager.take_pending_messages(ctx, actor_id) {
@@ -170,8 +171,15 @@ pub(super) struct Fixture {
 }
 
 pub(super) async fn fixture() -> Fixture {
-    let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
-    let manager = Arc::new(VirtualActorManager::new(Arc::clone(&registry), Arc::new(plexspaces_common::ManualClock::new())));
+    let registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        crate::in_memory_object_registry().await,
+        Arc::new(crate::NoMetricScopes),
+    ));
+    let manager = Arc::new(VirtualActorManager::new(
+        Arc::clone(&registry),
+        Arc::new(plexspaces_common::ManualClock::new()),
+    ));
     let factory = Arc::new(FakeFactory {
         registry: Arc::clone(&registry),
         activations: Mutex::new(Vec::new()),
@@ -182,7 +190,9 @@ pub(super) async fn fixture() -> Fixture {
         release: tokio::sync::Notify::new(),
         entered: tokio::sync::Notify::new(),
     });
-    registry.set_virtual_actor_manager(Arc::clone(&manager)).await;
+    registry
+        .set_virtual_actor_manager(Arc::clone(&manager))
+        .await;
     registry
         .set_actor_factory(Arc::clone(&factory) as Arc<dyn ActorFactory>)
         .await;
@@ -193,15 +203,25 @@ pub(super) async fn fixture() -> Fixture {
     }
 }
 
-pub(super) async fn register_counter_type(manager: &VirtualActorManager, tenant: &str, initial: &str) {
+pub(super) async fn register_counter_type(
+    manager: &VirtualActorManager,
+    tenant: &str,
+    initial: &str,
+) {
     let mut spec = virtual_actor_type_spec(
         "counter",
         NS,
         tenant,
-        vec![proto_facet("virtual_actor", &[("activation_strategy", "lazy")])],
+        vec![proto_facet(
+            "virtual_actor",
+            &[("activation_strategy", "lazy")],
+        )],
     );
     spec.args.insert("initial".to_string(), initial.to_string());
-    manager.register_virtual_actor_definition(spec).await.unwrap();
+    manager
+        .register_virtual_actor_definition(spec)
+        .await
+        .unwrap();
 }
 
 pub(super) fn message(id: &str) -> Message {
@@ -293,9 +313,20 @@ async fn the_same_type_name_in_two_tenants_keeps_two_independent_specs() {
         .iter()
         .map(|(tenant, _)| tenant.clone())
         .collect();
-    assert_eq!(tenants, vec!["tenant-a".to_string(), "tenant-b".to_string()]);
-    let sender_a = f.registry.lookup_actor(&ctx("tenant-a"), &counter_id()).await.unwrap();
-    let sender_b = f.registry.lookup_actor(&ctx("tenant-b"), &counter_id()).await.unwrap();
+    assert_eq!(
+        tenants,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()]
+    );
+    let sender_a = f
+        .registry
+        .lookup_actor(&ctx("tenant-a"), &counter_id())
+        .await
+        .unwrap();
+    let sender_b = f
+        .registry
+        .lookup_actor(&ctx("tenant-b"), &counter_id())
+        .await
+        .unwrap();
     assert_eq!(sender_a.tenant_id(), Some("tenant-a"));
     assert_eq!(sender_b.tenant_id(), Some("tenant-b"));
     assert_eq!(f.registry.live_actor_count().await, 2);
@@ -353,7 +384,10 @@ async fn populate(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
         max_mailbox_size: 7,
         ..Default::default()
     });
-    f.registry.register_actor(&scope, registration).await.unwrap();
+    f.registry
+        .register_actor(&scope, registration)
+        .await
+        .unwrap();
 
     let parent = ActorId::new("sup", "supervisor", NS, "test-node").unwrap();
     f.registry.register_parent_child(&scope, &parent, &id).await;
@@ -363,7 +397,9 @@ async fn populate(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
             tenant,
             NS,
             id.to_string(),
-            Arc::new(tokio::sync::RwLock::new(plexspaces_facet::FacetContainer::new())),
+            Arc::new(tokio::sync::RwLock::new(
+                plexspaces_facet::FacetContainer::new(),
+            )),
         )
         .await;
     sender
@@ -386,7 +422,11 @@ async fn stopping_one_tenants_actor_leaves_the_same_id_of_another_tenant_intact(
     let a = ctx("tenant-a");
     assert!(f.registry.lookup_actor(&a, &id).await.is_none());
     assert!(!f.registry.is_actor_registered(&a, &id).await);
-    assert!(f.registry.discover_actors_by_type(&a, "counter").await.is_empty());
+    assert!(f
+        .registry
+        .discover_actors_by_type(&a, "counter")
+        .await
+        .is_empty());
     assert!(f.registry.actor_config(&a, &id).await.is_none());
     assert!(f.registry.get_children(&a, &parent).await.is_empty());
     assert!(f.registry.get_parent(&a, &id).await.is_none());
@@ -401,8 +441,18 @@ async fn stopping_one_tenants_actor_leaves_the_same_id_of_another_tenant_intact(
     let b = ctx("tenant-b");
     assert!(f.registry.lookup_actor(&b, &id).await.is_some());
     assert!(f.registry.is_actor_registered(&b, &id).await);
-    assert_eq!(f.registry.discover_actors_by_type(&b, "counter").await, vec![id.clone()]);
-    assert_eq!(f.registry.actor_config(&b, &id).await.unwrap().max_mailbox_size, 7);
+    assert_eq!(
+        f.registry.discover_actors_by_type(&b, "counter").await,
+        vec![id.clone()]
+    );
+    assert_eq!(
+        f.registry
+            .actor_config(&b, &id)
+            .await
+            .unwrap()
+            .max_mailbox_size,
+        7
+    );
     assert_eq!(f.registry.get_children(&b, &parent).await, vec![id.clone()]);
     assert_eq!(f.registry.get_parent(&b, &id).await, Some(parent));
     assert!(f
@@ -420,8 +470,14 @@ async fn unregistering_twice_removes_the_actor_only_once() {
     populate(&f, "tenant-a").await;
     let a = ctx("tenant-a");
 
-    f.registry.unregister_with_cleanup(&a, &counter_id()).await.unwrap();
-    f.registry.unregister_with_cleanup(&a, &counter_id()).await.unwrap();
+    f.registry
+        .unregister_with_cleanup(&a, &counter_id())
+        .await
+        .unwrap();
+    f.registry
+        .unregister_with_cleanup(&a, &counter_id())
+        .await
+        .unwrap();
 
     assert_eq!(f.registry.live_actor_count().await, 0);
     assert!(f.registry.registered_actor_entries().await.is_empty());
@@ -440,14 +496,23 @@ async fn ask_to_an_aliased_local_actor_with_a_foreign_node_id_is_delivered_local
     });
     f.registry
         .register_actor(&ctx("tenant-a"), params(&aliased, sender.clone()))
-        .await.unwrap();
-
-    f.registry
-        .ask(&ctx("tenant-a"), &aliased, message("q1"), Duration::from_secs(5))
         .await
         .unwrap();
 
-    assert_eq!(sender.received.lock().unwrap().as_slice(), ["q1".to_string()]);
+    f.registry
+        .ask(
+            &ctx("tenant-a"),
+            &aliased,
+            message("q1"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sender.received.lock().unwrap().as_slice(),
+        ["q1".to_string()]
+    );
 }
 
 /// The live-actor gauges move only when a live sender is registered or removed: a concurrent
@@ -512,7 +577,8 @@ async fn concurrent_first_messages_activate_once_and_all_arrive() {
     f.factory.entered.notified().await;
     assert!(
         matches!(
-            f.manager.try_acquire_activation(&ctx("tenant-a"), &counter_id()),
+            f.manager
+                .try_acquire_activation(&ctx("tenant-a"), &counter_id()),
             crate::virtual_actor_manager::ActivationAttempt::InFlight(_)
         ),
         "a caller arriving during the activation must wait for it"
@@ -560,19 +626,45 @@ fn registry_series_carry_exactly_tenant_namespace_and_closed_labels() {
     let expected = [
         ("plexspaces_actor_spawn_total", scope.clone()),
         ("plexspaces_actor_active", scope.clone()),
-        ("plexspaces_actor_parent_child_registered_total", scope.clone()),
-        ("plexspaces_actor_registry_tell_total", keys(&["tenant_id", "namespace", "outcome"])),
-        ("plexspaces_actor_ask_errors_total", keys(&["tenant_id", "namespace", "reason"])),
-        ("plexspaces_actor_tell_reliable_total", keys(&["tenant_id", "namespace", "outcome"])),
+        (
+            "plexspaces_actor_parent_child_registered_total",
+            scope.clone(),
+        ),
+        (
+            "plexspaces_actor_registry_tell_total",
+            keys(&["tenant_id", "namespace", "outcome"]),
+        ),
+        (
+            "plexspaces_actor_ask_errors_total",
+            keys(&["tenant_id", "namespace", "reason"]),
+        ),
+        (
+            "plexspaces_actor_tell_reliable_total",
+            keys(&["tenant_id", "namespace", "outcome"]),
+        ),
         // Handles of a scope are resolved together on its first message.
         ("plexspaces_actor_messages_routed_total", scope.clone()),
-        ("plexspaces_actor_deferred_to_successor_total", scope.clone()),
-        ("plexspaces_actor_message_routing_duration_seconds", scope.clone()),
-        ("plexspaces_actor_ref_ask_total", keys(&["tenant_id", "namespace", "outcome"])),
+        (
+            "plexspaces_actor_deferred_to_successor_total",
+            scope.clone(),
+        ),
+        (
+            "plexspaces_actor_message_routing_duration_seconds",
+            scope.clone(),
+        ),
+        (
+            "plexspaces_actor_ref_ask_total",
+            keys(&["tenant_id", "namespace", "outcome"]),
+        ),
     ];
     assert_eq!(
         series.keys().map(String::as_str).collect::<Vec<_>>(),
-        expected.iter().map(|(name, _)| *name).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
     );
     for (name, key_set) in expected {
         assert_eq!(series[name], [key_set], "{name}");
@@ -591,7 +683,8 @@ async fn register_watcher(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
     });
     f.registry
         .register_actor(&ctx(tenant), params(&watcher_id(), sender.clone()))
-        .await.unwrap();
+        .await
+        .unwrap();
     sender
 }
 
@@ -604,12 +697,21 @@ async fn monitors_and_links_are_scoped_to_the_tenant_of_the_dying_actor() {
     let (watcher_a, watcher_b) = {
         populate(&f, "tenant-a").await;
         populate(&f, "tenant-b").await;
-        (register_watcher(&f, "tenant-a").await, register_watcher(&f, "tenant-b").await)
+        (
+            register_watcher(&f, "tenant-a").await,
+            register_watcher(&f, "tenant-b").await,
+        )
     };
     for tenant in ["tenant-a", "tenant-b"] {
         let scope = ctx(tenant);
-        f.registry.monitor(&scope, &target, &watcher_id()).await.unwrap();
-        f.registry.link(&scope, &target, &watcher_id()).await.unwrap();
+        f.registry
+            .monitor(&scope, &target, &watcher_id())
+            .await
+            .unwrap();
+        f.registry
+            .link(&scope, &target, &watcher_id())
+            .await
+            .unwrap();
     }
     watcher_a.received.lock().unwrap().clear();
     watcher_b.received.lock().unwrap().clear();
@@ -627,14 +729,29 @@ async fn monitors_and_links_are_scoped_to_the_tenant_of_the_dying_actor() {
     assert!(watcher_b.received.lock().unwrap().is_empty());
     // The other tenant keeps its monitor and link.
     assert_eq!(
-        f.registry.actor_monitor().get_monitors(&ctx("tenant-b"), &target).await.len(),
+        f.registry
+            .actor_monitor()
+            .get_monitors(&ctx("tenant-b"), &target)
+            .await
+            .len(),
         1
     );
-    assert_eq!(f.registry.get_links(&ctx("tenant-b"), &target).await, vec![watcher_id()]);
-    assert!(f.registry.actor_monitor().get_monitors(&ctx("tenant-a"), &target).await.is_empty());
-    assert!(f.registry.get_links(&ctx("tenant-a"), &target).await.is_empty());
+    assert_eq!(
+        f.registry.get_links(&ctx("tenant-b"), &target).await,
+        vec![watcher_id()]
+    );
+    assert!(f
+        .registry
+        .actor_monitor()
+        .get_monitors(&ctx("tenant-a"), &target)
+        .await
+        .is_empty());
+    assert!(f
+        .registry
+        .get_links(&ctx("tenant-a"), &target)
+        .await
+        .is_empty());
 }
-
 
 #[tokio::test]
 async fn a_failed_activation_withdraws_the_message_and_the_next_send_activates_again() {
@@ -648,9 +765,14 @@ async fn a_failed_activation_withdraws_the_message_and_the_next_send_activates_a
         .await
         .unwrap_err();
 
-    assert!(matches!(error, ActorRegistryError::SendFailed(_)), "{error}");
     assert!(
-        f.manager.take_pending_messages(&ctx("tenant-a"), &counter_id()).is_empty(),
+        matches!(error, ActorRegistryError::SendFailed(_)),
+        "{error}"
+    );
+    assert!(
+        f.manager
+            .take_pending_messages(&ctx("tenant-a"), &counter_id())
+            .is_empty(),
         "the caller got the error, so its message must not be delivered later"
     );
 
@@ -659,7 +781,11 @@ async fn a_failed_activation_withdraws_the_message_and_the_next_send_activates_a
         .tell(&ctx("tenant-a"), &counter_id(), message("delivered"))
         .await
         .unwrap();
-    assert_eq!(f.factory.activations.lock().unwrap().len(), 2, "retried, not wedged");
+    assert_eq!(
+        f.factory.activations.lock().unwrap().len(),
+        2,
+        "retried, not wedged"
+    );
     assert_eq!(
         f.factory.pending_delivered.load(Ordering::SeqCst),
         1,
@@ -674,14 +800,19 @@ async fn a_cancelled_activation_leaves_no_message_and_releases_the_activation() 
     f.factory.hang.store(true, Ordering::SeqCst);
     let registry = Arc::clone(&f.registry);
     let caller = tokio::spawn(async move {
-        registry.tell(&ctx("tenant-a"), &counter_id(), message("cancelled")).await
+        registry
+            .tell(&ctx("tenant-a"), &counter_id(), message("cancelled"))
+            .await
     });
     f.factory.entered.notified().await;
 
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
 
-    assert!(f.manager.take_pending_messages(&ctx("tenant-a"), &counter_id()).is_empty());
+    assert!(f
+        .manager
+        .take_pending_messages(&ctx("tenant-a"), &counter_id())
+        .is_empty());
     f.factory.hang.store(false, Ordering::SeqCst);
     f.registry
         .tell(&ctx("tenant-a"), &counter_id(), message("next"))
@@ -698,7 +829,11 @@ async fn a_full_activation_queue_is_an_error_for_the_caller() {
     let backlog: Vec<_> = (0..MAX_PENDING_MESSAGES_PER_INSTANCE)
         .map(|n| {
             f.manager
-                .queue_message(&ctx("tenant-a"), &counter_id(), message(&format!("backlog-{n}")))
+                .queue_message(
+                    &ctx("tenant-a"),
+                    &counter_id(),
+                    message(&format!("backlog-{n}")),
+                )
                 .unwrap()
         })
         .collect();
@@ -709,7 +844,13 @@ async fn a_full_activation_queue_is_an_error_for_the_caller() {
         .await
         .unwrap_err();
 
-    assert!(matches!(&error, ActorRegistryError::SendFailed(m) if m.contains("already queued")), "{error}");
-    assert!(f.factory.activations.lock().unwrap().is_empty(), "no activation for a full queue");
+    assert!(
+        matches!(&error, ActorRegistryError::SendFailed(m) if m.contains("already queued")),
+        "{error}"
+    );
+    assert!(
+        f.factory.activations.lock().unwrap().is_empty(),
+        "no activation for a full queue"
+    );
     drop(backlog);
 }

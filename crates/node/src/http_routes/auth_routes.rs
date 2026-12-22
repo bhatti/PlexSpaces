@@ -575,12 +575,19 @@ fn validate_token_request<'a>(
     let checked = token_request::validate_token_request(&body.name, &body.scopes, body.ttl_seconds)
         .map_err(token_request_refused)?;
     let jwt_key_pair = state.jwt_key_pair.as_deref().ok_or_else(|| {
-        http_error(StatusCode::SERVICE_UNAVAILABLE, "JWT signing not configured")
+        http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "JWT signing not configured",
+        )
     })?;
     plexspaces_common::validate_namespace_entries(&body.namespaces)
         .map_err(|e| http_error(StatusCode::BAD_REQUEST, e.to_string()))?;
     token_request::validate_roles(&body.roles).map_err(token_request_refused)?;
-    Ok(ValidatedTokenRequest { jwt_key_pair, scopes: checked.scopes, ttl_secs: checked.ttl_secs })
+    Ok(ValidatedTokenRequest {
+        jwt_key_pair,
+        scopes: checked.scopes,
+        ttl_secs: checked.ttl_secs,
+    })
 }
 
 /// Namespaces the new token may carry: every requested entry must be allowed by the caller and,
@@ -595,8 +602,13 @@ fn granted_namespaces(
         .target_grant
         .as_ref()
         .map(|(held, admin)| (held.as_slice(), *admin));
-    plexspaces_grpc_middleware::cap_requested_namespaces(claims, &subject.tenant_id, target, requested)
-        .map_err(|e| http_error(StatusCode::FORBIDDEN, e.to_string()))
+    plexspaces_grpc_middleware::cap_requested_namespaces(
+        claims,
+        &subject.tenant_id,
+        target,
+        requested,
+    )
+    .map_err(|e| http_error(StatusCode::FORBIDDEN, e.to_string()))
 }
 
 /// Persists the token row, then signs it. The row is created before signing so a signed JWT
@@ -608,7 +620,11 @@ async fn mint_api_token(
     body: &CreateTokenRequest,
     request: ValidatedTokenRequest<'_>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let ValidatedTokenRequest { jwt_key_pair, scopes, ttl_secs } = request;
+    let ValidatedTokenRequest {
+        jwt_key_pair,
+        scopes,
+        ttl_secs,
+    } = request;
     let expires_at = chrono::Utc::now().timestamp().checked_add(ttl_secs);
 
     let subject = token_subject(
@@ -706,11 +722,11 @@ async fn delete_api_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_gateway::test_support::auth_route_state;
+    use plexspaces_proto::security::v1::GetOrCreateByEmailRequest;
     use plexspaces_services::user_service::token_request::{
         DEFAULT_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS,
     };
-    use crate::http_gateway::test_support::auth_route_state;
-    use plexspaces_proto::security::v1::GetOrCreateByEmailRequest;
     use plexspaces_services::user_service::SqlUserRepository;
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -728,7 +744,9 @@ mod tests {
 
     #[test]
     fn token_lifetime_defaults_and_is_bounded() {
-        let ttl = |requested| token_request::validate_token_request("n", &[], requested).map(|ok| ok.ttl_secs);
+        let ttl = |requested| {
+            token_request::validate_token_request("n", &[], requested).map(|ok| ok.ttl_secs)
+        };
         assert_eq!(ttl(None).unwrap(), DEFAULT_TOKEN_TTL_SECS);
         assert_eq!(ttl(Some(1)).unwrap(), 1);
         assert_eq!(ttl(Some(MAX_TOKEN_TTL_SECS)).unwrap(), MAX_TOKEN_TTL_SECS);
@@ -743,7 +761,10 @@ mod tests {
         JwtClaims {
             tenant_id: tenant.to_string(),
             is_admin: admin,
-            ..JwtClaims { sub: sub.to_string(), ..superadmin_claims() }
+            ..JwtClaims {
+                sub: sub.to_string(),
+                ..superadmin_claims()
+            }
         }
     }
 
@@ -753,10 +774,12 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../../../db/migrations/sqlite/016_users.up.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../../db/migrations/sqlite/016_users.up.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         let repo = SqlUserRepository::new(pool);
         // The first user of a tenant is its admin; the user returned is a member after it.
         for email in ["first@example.com", "u@example.com"] {
@@ -826,9 +849,17 @@ mod tests {
         let (repo, user_a) = repo_with_user_in("tenant-a").await;
         let admin_a = claims("tenant-a", "admin-a", true);
 
-        let subject = token_subject(&repo, &admin_a, Some(&user_a), None).await.unwrap();
-        assert_eq!((subject.user_id, subject.tenant_id), (user_a, "tenant-a".to_string()));
-        assert!(!subject.is_admin, "the token is not more privileged than its (non-admin) user");
+        let subject = token_subject(&repo, &admin_a, Some(&user_a), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (subject.user_id, subject.tenant_id),
+            (user_a, "tenant-a".to_string())
+        );
+        assert!(
+            !subject.is_admin,
+            "the token is not more privileged than its (non-admin) user"
+        );
         assert_eq!(subject.target_grant, Some((vec![], false)));
     }
 
@@ -839,7 +870,10 @@ mod tests {
         let subject = token_subject(&repo, &superadmin_claims(), Some(&user_b), None)
             .await
             .unwrap();
-        assert_eq!((subject.user_id, subject.tenant_id), (user_b, "tenant-b".to_string()));
+        assert_eq!(
+            (subject.user_id, subject.tenant_id),
+            (user_b, "tenant-b".to_string())
+        );
     }
 
     async fn user_with(state: &AuthRouteState, email: &str, allowed: &[&str]) -> String {
@@ -874,7 +908,10 @@ mod tests {
         mint_api_token(state, caller, &body, request).await
     }
 
-    fn signed_namespaces(key: &plexspaces_grpc_middleware::JwtKeyPair, minted: &Value) -> Vec<String> {
+    fn signed_namespaces(
+        key: &plexspaces_grpc_middleware::JwtKeyPair,
+        minted: &Value,
+    ) -> Vec<String> {
         let token = minted["token"].as_str().unwrap();
         plexspaces_grpc_middleware::validate_jwt_token_with_keypair(key, token)
             .unwrap()
@@ -896,7 +933,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(minted["namespaces"], serde_json::json!(["a", "b"]));
-        assert_eq!(signed_namespaces(&key, &minted), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            signed_namespaces(&key, &minted),
+            vec!["a".to_string(), "b".to_string()]
+        );
         let (stored, _) = state.token_repo.list_for_user(&sub, 0, 10).await.unwrap();
         assert_eq!(stored[0].namespaces, vec!["a".to_string(), "b".to_string()]);
     }
@@ -926,9 +966,13 @@ mod tests {
         let caller = minter(&sub, false, &["a"]);
 
         for requested in [serde_json::json!(["b"]), serde_json::json!(["a", "*"])] {
-            let denied = mint(&state, &caller, serde_json::json!({ "name": "ci", "namespaces": requested }))
-                .await
-                .unwrap_err();
+            let denied = mint(
+                &state,
+                &caller,
+                serde_json::json!({ "name": "ci", "namespaces": requested }),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(denied.0, StatusCode::FORBIDDEN, "{requested}");
         }
         let (stored, _) = state.token_repo.list_for_user(&sub, 0, 10).await.unwrap();
@@ -1038,7 +1082,8 @@ mod tests {
         use crate::http_gateway::test_support::{request, status_of};
         let mut statuses = Vec::new();
         for route in [policy_gate::AUTH_USERS.path, policy_gate::AUTH_TENANTS.path] {
-            statuses.push(status_of(router.clone(), request("GET", route, authorization, None)).await);
+            statuses
+                .push(status_of(router.clone(), request("GET", route, authorization, None)).await);
         }
         statuses
     }
@@ -1049,11 +1094,20 @@ mod tests {
         let key = test_key();
         let router = guarded_auth_router(&key, true).await;
 
-        assert_eq!(directory_statuses(&router, None).await, vec![StatusCode::UNAUTHORIZED; 2]);
+        assert_eq!(
+            directory_statuses(&router, None).await,
+            vec![StatusCode::UNAUTHORIZED; 2]
+        );
         let member = bearer(&key, false);
-        assert_eq!(directory_statuses(&router, Some(&member)).await, vec![StatusCode::FORBIDDEN; 2]);
+        assert_eq!(
+            directory_statuses(&router, Some(&member)).await,
+            vec![StatusCode::FORBIDDEN; 2]
+        );
         let admin = bearer(&key, true);
-        assert_eq!(directory_statuses(&router, Some(&admin)).await, vec![StatusCode::OK; 2]);
+        assert_eq!(
+            directory_statuses(&router, Some(&admin)).await,
+            vec![StatusCode::OK; 2]
+        );
     }
 
     #[tokio::test]
@@ -1067,18 +1121,38 @@ mod tests {
             let req = request("POST", policy_gate::AUTH_LOGOUT.path, authorization, None);
             let response = router.clone().oneshot(req).await.unwrap();
 
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{authorization:?}");
-            assert_eq!(response.headers()["location"], "/dashboard", "{authorization:?}");
-            let cookie = response.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert_eq!(
+                response.status(),
+                StatusCode::SEE_OTHER,
+                "{authorization:?}"
+            );
+            assert_eq!(
+                response.headers()["location"],
+                "/dashboard",
+                "{authorization:?}"
+            );
+            let cookie = response.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .to_string();
             assert!(cookie.starts_with("plexspaces_token=;"), "{cookie}");
-            assert!(cookie.contains("Max-Age=0") && cookie.contains("HttpOnly"), "{cookie}");
+            assert!(
+                cookie.contains("Max-Age=0") && cookie.contains("HttpOnly"),
+                "{cookie}"
+            );
         }
         // Only the POST is public: a GET needs a token like any other route, and with one it
         // finds no GET handler.
         let get = request("GET", policy_gate::AUTH_LOGOUT.path, None, None);
-        assert_eq!(router.clone().oneshot(get).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            router.clone().oneshot(get).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
         let get = request("GET", policy_gate::AUTH_LOGOUT.path, Some(&valid), None);
-        assert_eq!(router.oneshot(get).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            router.oneshot(get).await.unwrap().status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     #[tokio::test]
@@ -1088,6 +1162,9 @@ mod tests {
         let router = guarded_auth_router(&key, false).await;
         let admin = bearer(&key, true);
 
-        assert_eq!(directory_statuses(&router, Some(&admin)).await, vec![StatusCode::UNAUTHORIZED; 2]);
+        assert_eq!(
+            directory_statuses(&router, Some(&admin)).await,
+            vec![StatusCode::UNAUTHORIZED; 2]
+        );
     }
 }

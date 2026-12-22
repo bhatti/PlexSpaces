@@ -24,9 +24,16 @@ use crate::resource::{ResourceContract, ResourceProfile};
 #[tokio::test]
 async fn test_with_resource_profile() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let profile = ResourceProfile::ResourceProfileCpuIntensive;
 
@@ -54,9 +61,16 @@ async fn test_with_resource_profile() {
 #[tokio::test]
 async fn test_with_resource_contract() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let contract = ResourceContract {
         max_memory_bytes: 1024 * 1024 * 50u64, // 50 MB
@@ -91,9 +105,16 @@ async fn test_with_resource_contract() {
 #[tokio::test]
 async fn test_resource_usage() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = ActorInstance::new(
         runtime_actor_id("test-actor"),
@@ -121,9 +142,16 @@ async fn test_resource_usage() {
 #[tokio::test]
 async fn test_health_check() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = ActorInstance::new(
         runtime_actor_id("test-actor"),
@@ -148,9 +176,16 @@ async fn test_health_check() {
 #[tokio::test]
 async fn test_validate_resources_without_contract() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = ActorInstance::new(
         runtime_actor_id("test-actor"),
@@ -173,9 +208,16 @@ async fn test_validate_resources_without_contract() {
 #[tokio::test]
 async fn test_validate_resources_with_contract() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let contract = ResourceContract {
         max_memory_bytes: 1024 * 1024 * 1000u64, // 1000 MB (high limit)

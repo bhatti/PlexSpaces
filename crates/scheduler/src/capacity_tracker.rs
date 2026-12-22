@@ -18,14 +18,9 @@
 
 //! Capacity tracker for node resource monitoring.
 //!
-//! ## Purpose
-//! Tracks node resource capacities by querying ObjectRegistry for node registrations
-//! and extracting capacity information from node metrics.
-//!
-//! ## Design
-//! - Queries ObjectRegistry for nodes (ObjectType::ObjectTypeNode)
-//! - Extracts capacity from metrics map (sent via heartbeat)
-//! - Provides methods to get node capacities, filter by labels, etc.
+//! Reads each node's capacity from its ObjectRegistry registration (`ObjectTypeNode`); the
+//! numbers come from the metrics map the node sends with its heartbeat, so they are as fresh as
+//! the last heartbeat.
 
 use plexspaces_actor::object_registrations::is_system_node_row;
 use plexspaces_actor::{ObjectRegistry, RequestContext};
@@ -77,13 +72,7 @@ impl CapacityTracker {
         Self { registry }
     }
 
-    /// Get capacity for a specific node
-    ///
-    /// ## Arguments
-    /// * `node_id` - Node identifier
-    ///
-    /// ## Returns
-    /// `Ok(Some(NodeCapacity))` if node found, `Ok(None)` if not found
+    /// Capacity of one node; `Ok(None)` when it is not registered as a system node.
     pub async fn get_node_capacity(
         &self,
         ctx: &RequestContext,
@@ -103,14 +92,8 @@ impl CapacityTracker {
         }
     }
 
-    /// List all node capacities (with optional filtering)
-    ///
-    /// ## Arguments
-    /// * `node_labels` - Filter by node labels (all labels must match)
-    /// * `min_available_resources` - Filter by minimum available resources
-    ///
-    /// ## Returns
-    /// Map of node_id -> NodeCapacity
+    /// Capacities by node id. `node_labels` keeps nodes carrying all those labels;
+    /// `min_available_resources` keeps nodes with at least that much free.
     pub async fn list_node_capacities(
         &self,
         ctx: &RequestContext,
@@ -270,8 +253,8 @@ impl CapacityTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_actor::RequestContextExt;
     use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+    use plexspaces_actor::RequestContextExt;
     use plexspaces_proto::object_registry::v1::ObjectRegistration;
 
     fn create_test_registration(
@@ -379,9 +362,12 @@ mod tests {
     async fn test_get_node_capacity() {
         use plexspaces_actor::RequestContext;
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo));
 
@@ -407,9 +393,12 @@ mod tests {
     #[tokio::test]
     async fn test_get_node_capacity_not_found() {
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo));
         let tracker = CapacityTracker::new(registry);
@@ -428,9 +417,12 @@ mod tests {
         use plexspaces_actor::RequestContext;
 
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo.clone()));
         let metrics = HashMap::from([
@@ -439,7 +431,10 @@ mod tests {
         ]);
         let system = RequestContext::system_admin();
         registry
-            .register(&system, create_test_registration("node-1", metrics.clone(), HashMap::new()))
+            .register(
+                &system,
+                create_test_registration("node-1", metrics.clone(), HashMap::new()),
+            )
             .await
             .unwrap();
         // A row written below the registry, which refuses a tenant's NODE row.
@@ -451,22 +446,40 @@ mod tests {
         repo.put(&tenant, &tenant_row).await.unwrap();
 
         let tracker = CapacityTracker::new(registry);
-        let capacities = tracker.list_node_capacities(&system, None, None).await.unwrap();
+        let capacities = tracker
+            .list_node_capacities(&system, None, None)
+            .await
+            .unwrap();
 
         assert!(capacities.contains_key("node-1"));
-        assert!(!capacities.contains_key("tenant-node"), "{:?}", capacities.keys());
+        assert!(
+            !capacities.contains_key("tenant-node"),
+            "{:?}",
+            capacities.keys()
+        );
         // The single lookup applies the same rule, for the row's own tenant too.
-        assert!(tracker.get_node_capacity(&system, "node-1").await.unwrap().is_some());
-        assert!(tracker.get_node_capacity(&tenant, "tenant-node").await.unwrap().is_none());
+        assert!(tracker
+            .get_node_capacity(&system, "node-1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(tracker
+            .get_node_capacity(&tenant, "tenant-node")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
     async fn test_list_node_capacities() {
         use plexspaces_actor::RequestContext;
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo));
 
@@ -520,9 +533,12 @@ mod tests {
     #[tokio::test]
     async fn test_list_node_capacities_filter_by_labels() {
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo));
 
@@ -575,9 +591,12 @@ mod tests {
     #[tokio::test]
     async fn test_list_node_capacities_filter_by_min_resources() {
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repo));
 
@@ -625,11 +644,7 @@ mod tests {
         };
 
         let capacities = tracker
-            .list_node_capacities(
-                &RequestContext::system_admin(),
-                None,
-                Some(&min_resources),
-            )
+            .list_node_capacities(&RequestContext::system_admin(), None, Some(&min_resources))
             .await
             .unwrap();
 

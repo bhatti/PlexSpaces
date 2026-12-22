@@ -19,8 +19,8 @@
 //! Unit tests of the executor.
 
 use super::*;
-use crate::simulated::SimulatedStepDispatcher;
 use crate::dispatch::StepDispatchError;
+use crate::simulated::SimulatedStepDispatcher;
 use crate::storage::definition_codec::{make_workflow_definition, MAX_STEP_WIDTH};
 use crate::storage::SqlWorkflowStorage;
 use crate::types::WorkflowExecutionExt;
@@ -50,7 +50,9 @@ pub(super) async fn full_history(
     let mut history = Vec::new();
     let mut request = crate::storage::CursorPageRequest::first(3);
     loop {
-        let page = storage.get_step_execution_history(ctx, execution_id, request).await?;
+        let page = storage
+            .get_step_execution_history(ctx, execution_id, request)
+            .await?;
         history.extend(page.items);
         match crate::storage::CursorPageRequest::following(3, page.next) {
             Some(next) => request = next,
@@ -85,7 +87,7 @@ async fn test_executor_minimal() {
     let execution_id = executor(&storage)
         .start_execution(&ctx, "test", "1.0", json!({"test": "input"}))
         .await
-    .unwrap();
+        .unwrap();
 
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
     assert_eq!(
@@ -237,7 +239,12 @@ impl ScriptedDispatcher {
     }
 
     fn attempts(&self) -> Vec<u32> {
-        self.seen.lock().unwrap().iter().map(|call| call.attempt).collect()
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.attempt)
+            .collect()
     }
 }
 
@@ -254,7 +261,11 @@ impl StepDispatcher for ScriptedDispatcher {
             step_id: call.step.id.clone(),
             attempt: call.attempt,
         });
-        self.script.lock().unwrap().pop_front().expect("the script covers every attempt")
+        self.script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the script covers every attempt")
     }
 }
 
@@ -268,8 +279,14 @@ async fn run_scripted(
     let policy = RetryPolicy {
         max_attempts: 3,
         backoff_multiplier: 2.0,
-        initial_delay: Some(prost_types::Duration { seconds: 0, nanos: 10_000_000 }),
-        max_delay: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+        initial_delay: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 10_000_000,
+        }),
+        max_delay: Some(prost_types::Duration {
+            seconds: 1,
+            nanos: 0,
+        }),
         ..Default::default()
     };
     let step = make_step(
@@ -303,7 +320,10 @@ async fn test_an_invalid_step_is_not_retried() {
     let (execution, history) = run_scripted(dispatcher.clone()).await;
 
     assert_eq!(dispatcher.attempts(), vec![1]);
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
     assert_eq!(history[0].error, "no actor");
@@ -320,7 +340,10 @@ async fn test_an_unreachable_target_is_retried_per_the_policy() {
     let (execution, history) = run_scripted(dispatcher.clone()).await;
 
     assert_eq!(dispatcher.attempts(), vec![1, 2, 3]);
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     assert_eq!(execution.output_value(), Some(json!({"done": true})));
     assert_eq!(history.len(), 3);
     assert_eq!(history[0].error, "down");
@@ -345,7 +368,10 @@ async fn test_a_failed_step_is_retried_until_the_attempts_are_used_up() {
     let (execution, history) = run_scripted(dispatcher.clone()).await;
 
     assert_eq!(dispatcher.attempts(), vec![1, 2, 3]);
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history.len(), 3);
     assert!(history.iter().all(|row| row.error == "card declined"));
 }
@@ -357,8 +383,14 @@ async fn test_task_retries_wait_for_the_policy_backoff() {
     let policy = RetryPolicy {
         max_attempts: 3,
         backoff_multiplier: 2.0,
-        initial_delay: Some(prost_types::Duration { seconds: 0, nanos: 100_000_000 }),
-        max_delay: Some(prost_types::Duration { seconds: 10, nanos: 0 }),
+        initial_delay: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 100_000_000,
+        }),
+        max_delay: Some(prost_types::Duration {
+            seconds: 10,
+            nanos: 0,
+        }),
         jitter_ratio: 0.5,
         ..Default::default()
     };
@@ -376,11 +408,10 @@ async fn test_task_retries_wait_for_the_policy_backoff() {
     storage.save_definition(&ctx, &def).await.unwrap();
     let started = Instant::now();
 
-    let execution_id = run_in_virtual_time(
-        executor(&storage).start_execution(&ctx, "wf", "1.0", json!({})),
-    )
-    .await
-    .unwrap();
+    let execution_id =
+        run_in_virtual_time(executor(&storage).start_execution(&ctx, "wf", "1.0", json!({})))
+            .await
+            .unwrap();
 
     // Delays of at least half the schedule 100 ms, 200 ms (the jittered part is random)
     assert!(started.elapsed() >= Duration::from_millis(150));
@@ -499,8 +530,15 @@ async fn test_parallel_step_with_a_malformed_branch_runs_no_branch() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
-    assert_eq!(history.len(), 1, "only the parent step may have a record: {history:?}");
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
+    assert_eq!(
+        history.len(),
+        1,
+        "only the parent step may have a record: {history:?}"
+    );
     assert_eq!(history[0].step_id, "the-step");
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
     assert!(history[0].error.contains("Branch must have 'id' field"));
@@ -518,7 +556,10 @@ async fn test_parallel_step_runs_all_branches_in_order() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     assert_eq!(history.len(), 3);
     let parent = history.iter().find(|s| s.step_id == "the-step").unwrap();
     assert_eq!(
@@ -536,7 +577,10 @@ async fn test_map_step_with_invalid_config_records_the_failure() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history.len(), 1, "no item may have run: {history:?}");
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
     assert!(history[0].error.contains("iterator"));
@@ -551,7 +595,10 @@ async fn test_map_step_preserves_item_order_across_batches() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     let parent = history.iter().find(|s| s.step_id == "the-step").unwrap();
     let outputs = parent.output_value().unwrap();
     let received: Vec<_> = outputs
@@ -572,7 +619,10 @@ async fn test_map_step_with_zero_concurrency_still_runs() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
 }
 
 #[tokio::test]
@@ -584,7 +634,10 @@ async fn test_map_step_failure_fails_the_step_and_the_execution() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     let parent = history.iter().find(|s| s.step_id == "the-step").unwrap();
     assert_eq!(parent.step_status(), StepStatus::StepStatusFailed);
 }
@@ -599,7 +652,10 @@ async fn test_step_output_beyond_exact_integers_fails_the_execution() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert!(execution.output.is_none());
     assert_eq!(history.len(), 1);
     assert!(history[0].output.is_none());
@@ -636,7 +692,10 @@ async fn test_choice_selects_the_named_step_and_skips_the_others() {
         task_step("big"),
     ];
     storage
-        .save_definition(&ctx, &make_workflow_definition("wf", "Workflow", "1.0", steps))
+        .save_definition(
+            &ctx,
+            &make_workflow_definition("wf", "Workflow", "1.0", steps),
+        )
         .await
         .unwrap();
 
@@ -659,10 +718,15 @@ async fn test_choice_with_a_malformed_choice_fails_the_step() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
-    assert!(history[0].error.contains("Choice must have 'variable' field"));
+    assert!(history[0]
+        .error
+        .contains("Choice must have 'variable' field"));
 }
 
 #[test]
@@ -694,9 +758,18 @@ fn test_whole_numbers_only_convert_to_u64() {
 #[test]
 fn test_config_numbers_are_checked_not_defaulted() {
     let config = json!({"ok": 5, "negative": -5, "text": "5", "nothing": null});
-    assert_eq!(WorkflowExecutor::config_u64(&config, "ok").unwrap(), Some(5));
-    assert_eq!(WorkflowExecutor::config_u64(&config, "missing").unwrap(), None);
-    assert_eq!(WorkflowExecutor::config_u64(&config, "nothing").unwrap(), None);
+    assert_eq!(
+        WorkflowExecutor::config_u64(&config, "ok").unwrap(),
+        Some(5)
+    );
+    assert_eq!(
+        WorkflowExecutor::config_u64(&config, "missing").unwrap(),
+        None
+    );
+    assert_eq!(
+        WorkflowExecutor::config_u64(&config, "nothing").unwrap(),
+        None
+    );
     for key in ["negative", "text"] {
         assert!(
             matches!(
@@ -712,13 +785,25 @@ fn test_config_numbers_are_checked_not_defaulted() {
 fn test_wait_duration_reads_each_unit() {
     let now = chrono::Utc::now();
     let wait = |config: Value| WorkflowExecutor::wait_duration(&config, now);
-    assert_eq!(wait(json!({"duration_ms": 250})).unwrap(), Duration::from_millis(250));
-    assert_eq!(wait(json!({"duration_secs": 1.5})).unwrap(), Duration::from_millis(1500));
+    assert_eq!(
+        wait(json!({"duration_ms": 250})).unwrap(),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        wait(json!({"duration_secs": 1.5})).unwrap(),
+        Duration::from_millis(1500)
+    );
 
     let in_ten_secs = (now + chrono::Duration::seconds(10)).to_rfc3339();
-    assert_eq!(wait(json!({"until": in_ten_secs})).unwrap(), Duration::from_secs(10));
+    assert_eq!(
+        wait(json!({"until": in_ten_secs})).unwrap(),
+        Duration::from_secs(10)
+    );
     let ten_secs_ago = (now - chrono::Duration::seconds(10)).to_rfc3339();
-    assert_eq!(wait(json!({"until": ten_secs_ago})).unwrap(), Duration::ZERO);
+    assert_eq!(
+        wait(json!({"until": ten_secs_ago})).unwrap(),
+        Duration::ZERO
+    );
 }
 
 #[test]
@@ -751,7 +836,10 @@ async fn test_wait_step_with_an_invalid_duration_fails_the_step() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
     assert!(history[0].error.contains("duration_secs"));
@@ -763,22 +851,26 @@ async fn test_wait_step_waits_the_configured_time_and_passes_the_input_through()
         single_step_workflow(StepType::StepTypeWait, json!({"duration_ms": 5000})).await;
     let started = Instant::now();
 
-    let execution_id = run_in_virtual_time(
-        executor(&storage).start_execution(&ctx, "wf", "1.0", json!({"k": 1})),
-    )
-    .await
-    .unwrap();
+    let execution_id =
+        run_in_virtual_time(executor(&storage).start_execution(&ctx, "wf", "1.0", json!({"k": 1})))
+            .await
+            .unwrap();
 
     assert!(started.elapsed() >= Duration::from_millis(5000));
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     assert_eq!(execution.output_value(), Some(json!({"k": 1})));
 }
 
 /// The longest delay after `checks` empty checks: the schedule without jitter.
 fn signal_poll_cap(checks: u32) -> Duration {
     let doublings = 1u32.checked_shl(checks).unwrap_or(u32::MAX);
-    SIGNAL_POLL_INITIAL.saturating_mul(doublings).min(SIGNAL_POLL_MAX)
+    SIGNAL_POLL_INITIAL
+        .saturating_mul(doublings)
+        .min(SIGNAL_POLL_MAX)
 }
 
 #[test]
@@ -787,8 +879,14 @@ fn test_signal_polling_backs_off_to_a_cap_within_the_jitter() {
     for checks in (0..20).chain([1000]) {
         let cap = signal_poll_cap(checks);
         let delay = WorkflowExecutor::signal_poll_delay(checks, SIGNAL_POLL_MAX, &mut rng);
-        assert!(delay <= cap, "{delay:?} after {checks} checks exceeds {cap:?}");
-        assert!(delay >= cap / 2, "{delay:?} after {checks} checks is below half of {cap:?}");
+        assert!(
+            delay <= cap,
+            "{delay:?} after {checks} checks exceeds {cap:?}"
+        );
+        assert!(
+            delay >= cap / 2,
+            "{delay:?} after {checks} checks is below half of {cap:?}"
+        );
     }
     assert_eq!(signal_poll_cap(0), SIGNAL_POLL_INITIAL);
     assert_eq!(signal_poll_cap(1000), SIGNAL_POLL_MAX);
@@ -799,7 +897,10 @@ fn test_signal_polling_with_a_bell_backs_off_to_thirty_seconds() {
     let mut rng = StdRng::seed_from_u64(7);
     let delay = WorkflowExecutor::signal_poll_delay(1000, SIGNAL_POLL_MAX_WITH_BELL, &mut rng);
     let cap = Duration::from_secs(30);
-    assert!(delay <= cap && delay >= cap / 2, "{delay:?} is not within the jitter of {cap:?}");
+    assert!(
+        delay <= cap && delay >= cap / 2,
+        "{delay:?} is not within the jitter of {cap:?}"
+    );
     assert_eq!(SIGNAL_POLL_MAX_WITH_BELL, cap);
 }
 
@@ -817,7 +918,10 @@ async fn test_signal_step_without_a_signal_name_fails_the_step() {
     let (execution, history) =
         run_single_step(StepType::StepTypeSignal, json!({}), json!({})).await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
     assert!(history[0].error.contains("signal_name"));
@@ -832,7 +936,10 @@ async fn test_signal_step_with_an_invalid_timeout_fails_the_step() {
     )
     .await;
 
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
     assert!(history[0].error.contains("timeout_ms"));
 }
@@ -858,15 +965,21 @@ async fn test_signal_step_times_out_when_no_signal_arrives() {
     // The clock moves in steps, so only the lower bound of the wait is asserted; the
     // delays near the deadline are covered by `test_signal_delay_never_runs_past_the_deadline`
     run_in_virtual_time(executor(&storage).execute_from_state(&ctx, &execution_id))
-    .await
-    .unwrap();
+        .await
+        .unwrap();
 
     assert!(started.elapsed() >= Duration::from_millis(5000));
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
     let history = full_history(&storage, &ctx, &execution_id).await.unwrap();
     assert_eq!(history[0].step_status(), StepStatus::StepStatusFailed);
-    assert_eq!(history[0].error, "Signal 'go' not received within 5000ms timeout");
+    assert_eq!(
+        history[0].error,
+        "Signal 'go' not received within 5000ms timeout"
+    );
 }
 
 #[tokio::test]
@@ -884,9 +997,15 @@ async fn test_signal_step_with_a_zero_timeout_checks_once_and_fails() {
         .unwrap();
 
     let history = full_history(&storage, &ctx, &execution_id).await.unwrap();
-    assert_eq!(history[0].error, "Signal 'go' not received within 0ms timeout");
+    assert_eq!(
+        history[0].error,
+        "Signal 'go' not received within 0ms timeout"
+    );
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusFailed);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusFailed
+    );
 }
 
 #[test]
@@ -901,7 +1020,10 @@ fn test_signal_delay_never_runs_past_the_deadline() {
     let capped = delay(50, None).unwrap();
     assert!(capped >= SIGNAL_POLL_MAX / 2 && capped <= SIGNAL_POLL_MAX);
     // A deadline closer than the next delay shortens it
-    assert_eq!(delay(50, Some(Duration::from_millis(3))), Some(Duration::from_millis(3)));
+    assert_eq!(
+        delay(50, Some(Duration::from_millis(3))),
+        Some(Duration::from_millis(3))
+    );
     let far = delay(0, Some(Duration::from_secs(60))).unwrap();
     assert!(far >= SIGNAL_POLL_INITIAL / 2 && far <= SIGNAL_POLL_INITIAL);
     // At the deadline the wait is over
@@ -911,13 +1033,19 @@ fn test_signal_delay_never_runs_past_the_deadline() {
 #[test]
 fn test_a_signal_without_a_payload_leaves_the_data_unchanged() {
     let base = json!({"k": 1});
-    assert_eq!(WorkflowExecutor::merge_json_objects(&base, &Value::Null), base);
+    assert_eq!(
+        WorkflowExecutor::merge_json_objects(&base, &Value::Null),
+        base
+    );
     assert_eq!(
         WorkflowExecutor::merge_json_objects(&base, &json!({"k": 2, "extra": true})),
         json!({"k": 2, "extra": true})
     );
     // A payload that is not an object replaces the data
-    assert_eq!(WorkflowExecutor::merge_json_objects(&base, &json!(5)), json!(5));
+    assert_eq!(
+        WorkflowExecutor::merge_json_objects(&base, &json!(5)),
+        json!(5)
+    );
 }
 
 #[tokio::test]
@@ -950,8 +1078,14 @@ async fn test_signal_step_returns_the_signal_sent_while_it_runs() {
     run.unwrap();
 
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
-    assert_eq!(execution.output_value(), Some(json!({"base": 1, "approved": true})));
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
+    assert_eq!(
+        execution.output_value(),
+        Some(json!({"base": 1, "approved": true}))
+    );
 }
 
 #[tokio::test]
@@ -964,9 +1098,14 @@ async fn test_storing_a_signal_rings_the_bell_of_the_waiters() {
     tokio::pin!(notified);
     notified.as_mut().enable();
 
-    storage.send_signal(&ctx, &execution_id, "go", json!({})).await.unwrap();
+    storage
+        .send_signal(&ctx, &execution_id, "go", json!({}))
+        .await
+        .unwrap();
 
-    tokio::time::timeout(HANG_GUARD, notified).await.expect("the bell was not rung");
+    tokio::time::timeout(HANG_GUARD, notified)
+        .await
+        .expect("the bell was not rung");
 }
 
 #[tokio::test]
@@ -985,13 +1124,18 @@ async fn test_a_signal_without_a_payload_keeps_the_step_input() {
         .unwrap();
 
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    assert_eq!(
+        execution.execution_status(),
+        ExecutionStatus::ExecutionStatusCompleted
+    );
     assert_eq!(execution.output_value(), Some(json!({"base": 1})));
 }
 
 /// The number of tasks alive on the runtime of the calling test.
 pub(super) fn alive_tasks() -> usize {
-    tokio::runtime::Handle::current().metrics().num_alive_tasks()
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
 }
 
 /// Lets the short tasks sqlx spawns to return a connection to its pool finish, so that the
@@ -1076,17 +1220,30 @@ async fn assert_dropping_the_execution_leaves_no_task_behind(step_type: StepType
         let mut run = Box::pin(executor.execute_from_state(&ctx, &execution_id));
         drive_until_the_tasks_wait(&mut run, &storage, &ctx, &execution_id).await;
         // The tasks run inside the future: the runtime has no task beyond the baseline
-        assert!(settled_task_count().await <= baseline, "a task was spawned for the tasks");
+        assert!(
+            settled_task_count().await <= baseline,
+            "a task was spawned for the tasks"
+        );
         let before = full_history(&storage, &ctx, &execution_id).await.unwrap();
-        assert_eq!(before.len(), 1, "only the parent step may have a record: {before:?}");
+        assert_eq!(
+            before.len(),
+            1,
+            "only the parent step may have a record: {before:?}"
+        );
         assert_eq!(before[0].step_id, "the-step");
         assert_eq!(before[0].step_status(), StepStatus::StepStatusRunning);
 
         drop(run);
         tokio::time::advance(Duration::from_millis(DROP_TEST_DELAY_MS * 2)).await;
-        assert!(settled_task_count().await <= baseline, "a task outlived the execution");
+        assert!(
+            settled_task_count().await <= baseline,
+            "a task outlived the execution"
+        );
         let after = full_history(&storage, &ctx, &execution_id).await.unwrap();
-        assert_eq!(after, before, "a task wrote a record after the execution was dropped");
+        assert_eq!(
+            after, before,
+            "a task wrote a record after the execution was dropped"
+        );
     })
     .await;
 }
@@ -1130,8 +1287,13 @@ async fn test_a_map_step_runs_at_most_the_default_concurrency_when_none_is_set()
 
 #[tokio::test]
 async fn test_a_map_step_above_the_node_fan_out_limits_is_refused() {
-    let limits = FanOutLimits { max_map_concurrency: 4, max_map_items: 3, max_parallel_branches: 2 };
-    let step = |config| make_step("m", "m", StepType::StepTypeMap, config, None, None, None).unwrap();
+    let limits = FanOutLimits {
+        max_map_concurrency: 4,
+        max_map_items: 3,
+        max_parallel_branches: 2,
+    };
+    let step =
+        |config| make_step("m", "m", StepType::StepTypeMap, config, None, None, None).unwrap();
 
     let many = step(json!({"items": [1, 2, 3, 4], "iterator": {"action": "succeed"}}));
     assert!(matches!(
@@ -1143,12 +1305,27 @@ async fn test_a_map_step_above_the_node_fan_out_limits_is_refused() {
         WorkflowExecutor::plan_map(&wide, limits),
         Err(WorkflowError::InvalidDefinition(m)) if m.contains("concurrency")
     ));
-    let fits = step(json!({"items": [1, 2, 3], "max_concurrency": 4, "iterator": {"action": "succeed"}}));
-    assert_eq!(WorkflowExecutor::plan_map(&fits, limits).unwrap().tasks.len(), 3);
+    let fits =
+        step(json!({"items": [1, 2, 3], "max_concurrency": 4, "iterator": {"action": "succeed"}}));
+    assert_eq!(
+        WorkflowExecutor::plan_map(&fits, limits)
+            .unwrap()
+            .tasks
+            .len(),
+        3
+    );
 
     let branches = json!({"branches": [{"id": "a"}, {"id": "b"}, {"id": "c"}]});
-    let parallel =
-        make_step("p", "p", StepType::StepTypeParallel, branches, None, None, None).unwrap();
+    let parallel = make_step(
+        "p",
+        "p",
+        StepType::StepTypeParallel,
+        branches,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(matches!(
         WorkflowExecutor::prepare_branches(&parallel, &json!({}), limits.max_parallel_branches),
         Err(WorkflowError::InvalidDefinition(m)) if m.contains("branches")
@@ -1160,13 +1337,24 @@ async fn test_saving_a_step_wider_than_the_limit_is_refused() {
     let storage = in_memory_storage().await;
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
     let config = json!({"items": vec![1; MAX_STEP_WIDTH + 1], "iterator": {"action": "succeed"}});
-    let step =
-        make_step("the-step", "The Step", StepType::StepTypeMap, config, None, None, None).unwrap();
+    let step = make_step(
+        "the-step",
+        "The Step",
+        StepType::StepTypeMap,
+        config,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let def = make_workflow_definition("wf", "Workflow", "1.0", vec![step]);
 
     match storage.save_definition(&ctx, &def).await {
         Err(WorkflowError::InvalidDefinition(message)) => {
-            assert!(message.contains("'the-step'") && message.contains("items"), "{message}")
+            assert!(
+                message.contains("'the-step'") && message.contains("items"),
+                "{message}"
+            )
         }
         other => panic!("expected InvalidDefinition, got {other:?}"),
     }

@@ -133,7 +133,11 @@ impl RedisStorage {
     }
 
     fn scope_prefix(key_prefix: &str, tenant: &str, namespace: &str) -> String {
-        format!("{key_prefix}:{}:{}", key_segment(tenant), key_segment(namespace))
+        format!(
+            "{key_prefix}:{}:{}",
+            key_segment(tenant),
+            key_segment(namespace)
+        )
     }
 
     fn tuple_key(&self, id: &str) -> String {
@@ -175,7 +179,11 @@ impl RedisStorage {
     }
 
     /// Adds the commands that store `stored` to `pipe`.
-    fn queue_write(&self, pipe: &mut redis::Pipeline, stored: &StoredTuple) -> Result<(), TupleSpaceError> {
+    fn queue_write(
+        &self,
+        pipe: &mut redis::Pipeline,
+        stored: &StoredTuple,
+    ) -> Result<(), TupleSpaceError> {
         let json = serde_json::to_string(stored).map_err(|e| {
             TupleSpaceError::SerializationError(format!("Serialization failed: {e}"))
         })?;
@@ -377,7 +385,9 @@ impl TupleSpaceStorage for RedisStorage {
             return Err(TupleSpaceError::NotFound);
         }
         if !stored.renewable {
-            return Err(TupleSpaceError::LeaseError("Lease is not renewable".to_string()));
+            return Err(TupleSpaceError::LeaseError(
+                "Lease is not renewable".to_string(),
+            ));
         }
         let extension = match (new_ttl, stored.tuple.lease()) {
             (Some(ttl), _) => chrono::Duration::milliseconds(ttl.as_millis() as i64),
@@ -494,7 +504,9 @@ impl TupleSpaceStorage for RedisStorage {
         tokio::spawn(async move {
             let mut messages = pubsub.on_message();
             while let Some(message) = messages.next().await {
-                let event = match serde_json::from_slice::<WatchEventMessage>(message.get_payload_bytes()) {
+                let event = match serde_json::from_slice::<WatchEventMessage>(
+                    message.get_payload_bytes(),
+                ) {
                     Ok(event) => event,
                     Err(e) => {
                         tracing::warn!(error = %e, "Failed to deserialize watch event");
@@ -590,7 +602,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let renewed = space.renew_lease(&id, Some(Duration::from_secs(3600))).await.unwrap();
+        let renewed = space
+            .renew_lease(&id, Some(Duration::from_secs(3600)))
+            .await
+            .unwrap();
         assert!(renewed > Utc::now() + chrono::Duration::seconds(3000));
         assert!(matches!(
             space.renew_lease("missing", None).await,
@@ -621,7 +636,13 @@ mod tests {
             .unwrap();
         assert_eq!(first_for_a.tuple.fields(), marker(1).fields());
         assert_eq!(first_for_b.tuple.fields(), marker(2).fields());
-        assert_eq!(a_events.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
-        assert_eq!(b_events.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+        assert_eq!(
+            a_events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert_eq!(
+            b_events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
     }
 }

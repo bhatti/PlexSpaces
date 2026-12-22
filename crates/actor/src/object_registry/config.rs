@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Proto-first repository factory helpers for object-registry storage.
+//! Builds the object registry repository from node configuration.
 //!
 //! Backends are chosen from `SharedDbConfig` / `StorageProviderConfig`; a backend whose cargo
 //! feature is disabled yields a `Storage` error naming the feature.
@@ -32,14 +32,20 @@ use std::sync::Arc;
 type SharedRepository = Arc<dyn ObjectRegistryRepository>;
 
 #[cfg(feature = "sql-backend")]
-async fn sqlite_repository(path: &str, clock: Arc<dyn Clock>) -> RepositoryResult<SharedRepository> {
+async fn sqlite_repository(
+    path: &str,
+    clock: Arc<dyn Clock>,
+) -> RepositoryResult<SharedRepository> {
     Ok(Arc::new(
         super::repository::SqliteObjectRegistryRepository::new(path, clock).await?,
     ))
 }
 
 #[cfg(not(feature = "sql-backend"))]
-async fn sqlite_repository(_path: &str, _clock: Arc<dyn Clock>) -> RepositoryResult<SharedRepository> {
+async fn sqlite_repository(
+    _path: &str,
+    _clock: Arc<dyn Clock>,
+) -> RepositoryResult<SharedRepository> {
     Err(feature_disabled("sqlite", "sql-backend"))
 }
 

@@ -16,54 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Reply waiter using async condition variables for high-performance ask pattern
+//! A single-use "wait for one reply" primitive (`Mutex` + `Notify`) and a registry of them
+//! keyed by correlation id.
 //!
-//! ## Purpose
-//! **ReplyWaiter is used ONLY for async waiting, NOT for routing.**
-//!
-//! ReplyWaiter provides the async waiting mechanism for the `ask()` pattern (request-reply).
-//! It allows the caller of `ask()` to wait asynchronously for a reply message with timeout support.
-//!
-//! ## Important: ReplyWaiter vs Routing
-//!
-//! **ReplyWaiter is NOT responsible for routing replies.** Routing is handled by:
-//! - **Local sender**: `ActorService::send_reply()` looks up the sender's ActorRef in the registry
-//!   and calls `ActorRef::tell()` on it. `tell()` then routes the reply to ReplyWaiter if a
-//!   correlation_id matches.
-//! - **Remote sender**: `ActorService::send_reply()` uses gRPC to send the reply to the remote node.
-//!   The remote `ActorRef::tell()` then routes the reply to ReplyWaiter if a correlation_id matches.
-//!
-//! **ReplyWaiter's role**: Once a reply message arrives at `ActorRef::tell()` with a matching
-//! correlation_id, `tell()` routes it to the ReplyWaiter, which wakes up the waiting `ask()` caller.
-//!
-//! ## Design
-//! - Uses Mutex + Notify for async-compatible waiting
-//! - Supports timeout via tokio::time::timeout
-//! - Single-use (one reply per waiter)
-//! - High performance: no channel overhead, direct notification
-//!
-//! ## Reply Routing Flow
-//!
-//! ### Local Sender (Same Node)
-//! ```text
-//! 1. Actor calls ctx.send_reply()
-//!    └─> ActorService::send_reply() looks up sender's ActorRef in registry
-//!    └─> Calls sender_ref.tell(reply_message) with correlation_id
-//!    └─> ActorRef::tell() checks for ReplyWaiter with correlation_id
-//!        └─> Routes reply to ReplyWaiter (bypasses mailbox)
-//!            └─> ReplyWaiter.notify() wakes up waiting ask() caller
-//! ```
-//!
-//! ### Remote Sender (Different Node)
-//! ```text
-//! 1. Actor calls ctx.send_reply()
-//!    └─> ActorService::send_reply() detects remote sender
-//!    └─> Uses gRPC to send reply to remote node
-//!    └─> Reply arrives at remote ActorRef::tell() with correlation_id
-//!        └─> ActorRef::tell() checks for ReplyWaiter with correlation_id
-//!            └─> Routes reply to ReplyWaiter (bypasses mailbox)
-//!                └─> ReplyWaiter.notify() wakes up waiting ask() caller
-//! ```
+//! `ActorRef::ask` does NOT use this: it waits on a one-shot channel in `pending_asks`. This
+//! module only waits; it never routes a reply. The registry implements [`Service`] so a node can
+//! register it (`ServiceName::ServiceNameReplyWaiterRegistry`).
 
 use crate::Service;
 use plexspaces_common::ServiceNameExt;
@@ -74,28 +32,9 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, RwLock};
 
-/// Reply waiter using async condition variables for high-performance ask pattern
+/// Waits asynchronously for exactly one reply message, with a timeout.
 ///
-/// ## Purpose
-/// **ReplyWaiter is used ONLY for async waiting, NOT for routing.**
-///
-/// ReplyWaiter provides the async waiting mechanism for the `ask()` pattern. It allows the
-/// caller of `ask()` to wait asynchronously for a reply message with timeout support.
-///
-/// ## Important: ReplyWaiter vs Routing
-///
-/// **ReplyWaiter is NOT responsible for routing replies.** Routing is handled by:
-/// - **Local sender**: `ActorService::send_reply()` → `ActorRef::tell()` → ReplyWaiter
-/// - **Remote sender**: `ActorService::send_reply()` → gRPC → remote `ActorRef::tell()` → ReplyWaiter
-///
-/// **ReplyWaiter's role**: Once a reply message arrives at `ActorRef::tell()` with a matching
-/// correlation_id, `tell()` routes it to the ReplyWaiter, which wakes up the waiting `ask()` caller.
-///
-/// ## Design
-/// - Uses Mutex + Notify for async-compatible waiting
-/// - Supports timeout via tokio::time::timeout
-/// - Single-use (one reply per waiter)
-/// - High performance: no channel overhead, direct notification
+/// Clones share the same slot, so one clone can `notify` while another `wait`s.
 #[derive(Clone)]
 pub struct ReplyWaiter {
     reply: Arc<Mutex<Option<Message>>>,
@@ -103,7 +42,7 @@ pub struct ReplyWaiter {
 }
 
 impl ReplyWaiter {
-    /// Create a new reply waiter
+    /// Creates an empty waiter.
     pub fn new() -> Self {
         Self {
             reply: Arc::new(Mutex::new(None)),
@@ -111,14 +50,7 @@ impl ReplyWaiter {
         }
     }
 
-    /// Wait for reply with timeout (async)
-    ///
-    /// ## Arguments
-    /// * `timeout` - Maximum time to wait for reply
-    ///
-    /// ## Returns
-    /// - Ok(Message) if reply received within timeout
-    /// - Err(ReplyWaiterError::Timeout) if timeout exceeded
+    /// Waits up to `timeout` for the reply; `Err(Timeout)` if none arrives.
     pub async fn wait(&self, timeout: Duration) -> Result<Message, ReplyWaiterError> {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!("[REPLY_WAITER] WAIT START: timeout={:?}", timeout);
@@ -137,9 +69,8 @@ impl ReplyWaiter {
                     }
                     return Ok(msg);
                 }
-                drop(reply); // Release lock before waiting
+                drop(reply);
 
-                // Wait for notification
                 if tracing::enabled!(tracing::Level::TRACE) {
                     tracing::trace!("[REPLY_WAITER] WAITING: Waiting for notification...");
                 }
@@ -179,14 +110,7 @@ impl ReplyWaiter {
         }
     }
 
-    /// Notify waiter that reply has arrived (async)
-    ///
-    /// ## Arguments
-    /// * `reply` - The reply message
-    ///
-    /// ## Returns
-    /// - Ok(()) if notification sent successfully
-    /// - Err if reply already set
+    /// Stores `reply` and wakes the waiter; `Err(AlreadySet)` if a reply was already stored.
     pub async fn notify(&self, reply: Message) -> Result<(), ReplyWaiterError> {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
@@ -202,7 +126,7 @@ impl ReplyWaiter {
         }
 
         *stored_reply = Some(reply.clone());
-        drop(stored_reply); // Release lock before notifying
+        drop(stored_reply);
 
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
@@ -230,31 +154,21 @@ impl Default for ReplyWaiter {
     }
 }
 
-/// Registry for managing reply waiters by correlation_id
-///
-/// ## Purpose
-/// Stores ReplyWaiter instances keyed by correlation_id. When a reply arrives with a matching
-/// correlation_id, `ActorRef::tell()` looks up the ReplyWaiter here and notifies it to wake up
-/// the waiting `ask()` caller. **Note**: This registry is for async waiting, not for routing.
-/// Routing is handled by `ActorService::send_reply()`.
+/// Table of [`ReplyWaiter`]s keyed by correlation id. A waiter is removed when notified.
 #[derive(Clone)]
 pub struct ReplyWaiterRegistry {
     waiters: Arc<RwLock<HashMap<String, ReplyWaiter>>>,
 }
 
 impl ReplyWaiterRegistry {
-    /// Create a new ReplyWaiterRegistry
+    /// Creates an empty registry.
     pub fn new() -> Self {
         Self {
             waiters: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Register a waiter for a correlation_id
-    ///
-    /// ## Arguments
-    /// * `correlation_id` - Unique correlation ID for this request
-    /// * `waiter` - The reply waiter to register
+    /// Registers `waiter` under `correlation_id`, replacing any previous one.
     pub async fn register(&self, correlation_id: String, waiter: ReplyWaiter) {
         let mut waiters = self.waiters.write().await;
         waiters.insert(correlation_id.clone(), waiter);
@@ -267,15 +181,7 @@ impl ReplyWaiterRegistry {
         }
     }
 
-    /// Notify a waiter that reply has arrived
-    ///
-    /// ## Arguments
-    /// * `correlation_id` - Correlation ID from the reply message
-    /// * `reply` - The reply message
-    ///
-    /// ## Returns
-    /// - true if waiter was found and notified
-    /// - false if no waiter found for this correlation_id
+    /// Delivers `reply` to the waiter for `correlation_id` and removes it; false if none is registered.
     pub async fn notify(&self, correlation_id: &str, reply: Message) -> bool {
         let mut waiters = self.waiters.write().await;
         let waiters_count = waiters.len();
@@ -287,7 +193,7 @@ impl ReplyWaiterRegistry {
             );
         }
         if let Some(waiter) = waiters.remove(correlation_id) {
-            drop(waiters); // Release lock before notifying
+            drop(waiters);
             if tracing::enabled!(tracing::Level::TRACE) {
                 tracing::trace!(
                     "[REPLY_WAITER_REGISTRY] Found waiter for correlation_id={}, notifying...",
@@ -319,10 +225,7 @@ impl ReplyWaiterRegistry {
         false
     }
 
-    /// Remove a waiter (for cleanup on timeout/error)
-    ///
-    /// ## Arguments
-    /// * `correlation_id` - Correlation ID to remove
+    /// Removes the waiter for `correlation_id` (cleanup after a timeout or error).
     pub async fn remove(&self, correlation_id: &str) {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
@@ -341,7 +244,6 @@ impl Default for ReplyWaiterRegistry {
     }
 }
 
-// Implement Service trait for ServiceLocator
 impl Service for ReplyWaiterRegistry {
     fn service_name(&self) -> String {
         crate::ServiceName::ServiceNameReplyWaiterRegistry

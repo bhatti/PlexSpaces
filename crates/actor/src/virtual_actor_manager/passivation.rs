@@ -74,7 +74,8 @@ impl VirtualActorManager {
         self.untrack(&type_key, guarded.iter().map(|(id, _)| id));
 
         let victims: Vec<ActorId> = guarded.iter().map(|(id, _)| id.clone()).collect();
-        self.suspend_victims(&type_key, guarded, actor_factory).await;
+        self.suspend_victims(&type_key, guarded, actor_factory)
+            .await;
         victims
     }
 
@@ -115,7 +116,10 @@ impl VirtualActorManager {
         // facet read of the exact check. The snapshot comes first because that read must not
         // run under a map guard.
         let now = self.stamp_now();
-        let shortest = self.registry.shortest_idle_timeout_ms.load(Ordering::Relaxed);
+        let shortest = self
+            .registry
+            .shortest_idle_timeout_ms
+            .load(Ordering::Relaxed);
         let candidates: Vec<InstanceKey> = self
             .registry
             .access_stamps
@@ -136,7 +140,7 @@ impl VirtualActorManager {
     /// Passivates every idle instance by stopping it through `actor_factory`, each in its own
     /// tenant scope, and returns the ones stopped (in completion order).
     ///
-    /// At most [`PASSIVATION_CONCURRENCY`] instances stop at the same time, so one stuck stop
+    /// At most `PASSIVATION_CONCURRENCY` instances stop at the same time, so one stuck stop
     /// delays neither the others nor, because dropping the returned future abandons the
     /// stops still running, the node's shutdown. An instance whose activation is in flight is
     /// skipped, and idleness is checked again once the activation guard is held, so a delivery
@@ -155,7 +159,11 @@ impl VirtualActorManager {
                     break;
                 };
                 let (manager, factory) = (Arc::clone(self), Arc::clone(actor_factory));
-                stopping.spawn(async move { manager.passivate_if_idle(&ctx, actor_id, factory.as_ref()).await });
+                stopping.spawn(async move {
+                    manager
+                        .passivate_if_idle(&ctx, actor_id, factory.as_ref())
+                        .await
+                });
             }
             match stopping.join_next().await {
                 Some(Ok(Some(actor_id))) => passivated.push(actor_id),
@@ -192,7 +200,8 @@ impl VirtualActorManager {
         drop(guard);
         match actor_factory.stop_actor(ctx, &actor_id).await {
             Ok(()) => {
-                self.untrack_incarnation(ctx, &actor_id, stopped_stamp.as_ref()).await;
+                self.untrack_incarnation(ctx, &actor_id, stopped_stamp.as_ref())
+                    .await;
                 Some(actor_id)
             }
             Err(plexspaces_service_traits::ActorFactoryError::NotFound(_)) => {
@@ -200,7 +209,8 @@ impl VirtualActorManager {
                 // group that was deleted): nothing is left to stop, but the manager still
                 // tracks it. Dropping the entry ends the retry every pass would otherwise make
                 // forever, and the actor was not passivated by this pass.
-                self.untrack_incarnation(ctx, &actor_id, stopped_stamp.as_ref()).await;
+                self.untrack_incarnation(ctx, &actor_id, stopped_stamp.as_ref())
+                    .await;
                 tracing::debug!(
                     actor_id = %actor_id,
                     tenant_id = %ctx.tenant_id(),
@@ -298,7 +308,10 @@ impl VirtualActorManager {
     /// its metadata names now, because that metadata may have changed or vanished since the
     /// actor was tracked.
     pub async fn remove_from_active_tracking(&self, ctx: &RequestContext, actor_id: &ActorId) {
-        let Some((_, stamp)) = self.registry.access_stamps.remove(&InstanceKey::new(ctx, actor_id))
+        let Some((_, stamp)) = self
+            .registry
+            .access_stamps
+            .remove(&InstanceKey::new(ctx, actor_id))
         else {
             return;
         };
@@ -350,7 +363,9 @@ impl VirtualActorManager {
         };
         for actor_id in actor_ids {
             instances.remove(actor_id);
-            self.registry.access_stamps.remove(&InstanceKey::new(&ctx, actor_id));
+            self.registry
+                .access_stamps
+                .remove(&InstanceKey::new(&ctx, actor_id));
         }
         if instances.is_empty() {
             by_type.remove(type_key);
@@ -415,10 +430,12 @@ impl VirtualActorManager {
         let ctx = scope_context(&type_key.tenant_id, &type_key.namespace);
         victims
             .iter()
-            .filter_map(|actor_id| match self.try_acquire_activation(&ctx, actor_id) {
-                ActivationAttempt::Winner(guard) => Some((actor_id.clone(), guard)),
-                ActivationAttempt::InFlight(_) => None,
-            })
+            .filter_map(
+                |actor_id| match self.try_acquire_activation(&ctx, actor_id) {
+                    ActivationAttempt::Winner(guard) => Some((actor_id.clone(), guard)),
+                    ActivationAttempt::InFlight(_) => None,
+                },
+            )
             .collect()
     }
 
@@ -460,11 +477,9 @@ fn stamp_of(clock: &dyn Clock) -> u64 {
 
 /// Refreshes the access stamp of one virtual actor instance.
 ///
-/// ## Purpose
-/// Every delivery path (direct `ActorRef` mailbox, registry dispatch, remote) ends in the
-/// actor's message loop, so the loop is the one place that sees all activity. The loop holds
-/// this handle, injected when it is built, and touches it per message: one clock read and one
-/// atomic store, no lookup, lock or allocation.
+/// Every delivery path (mailbox, registry, remote) ends in the actor's message loop, so the loop
+/// is the one place that sees all activity. It touches this handle per message at the cost of
+/// one clock read and one atomic store: no lookup, lock or allocation.
 #[derive(Clone)]
 pub struct AccessHandle {
     stamp: AccessStamp,
@@ -474,7 +489,8 @@ pub struct AccessHandle {
 impl AccessHandle {
     /// Records activity now.
     pub fn touch(&self) {
-        self.stamp.store(stamp_of(self.clock.as_ref()), Ordering::Relaxed);
+        self.stamp
+            .store(stamp_of(self.clock.as_ref()), Ordering::Relaxed);
     }
 }
 

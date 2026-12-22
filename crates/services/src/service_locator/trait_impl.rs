@@ -83,8 +83,7 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
         namespace: String,
     ) -> plexspaces_common::RequestContext {
         // system-scope: as `request_context_for_system_operations`, in the given namespace.
-        plexspaces_common::RequestContext::system_admin()
-            .with_namespace(namespace)
+        plexspaces_common::RequestContext::system_admin().with_namespace(namespace)
     }
 
     async fn actor_registry(&self) -> Option<Arc<ActorRegistry>> {
@@ -148,8 +147,11 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
         // We'll clone self and create a new Arc pointing to the cloned instance
         // This is safe because ServiceLocatorImpl is just a container for services (all fields are Arc)
         let service_locator_impl = Arc::new(self.clone());
-        crate::service_initialization::initialize_services_impl(service_locator_impl, release_config)
-            .await;
+        crate::service_initialization::initialize_services_impl(
+            service_locator_impl,
+            release_config,
+        )
+        .await;
     }
 
     fn request_shutdown(&self) {
@@ -207,7 +209,8 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
 
     async fn get_elastic_pool_service(
         &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>> {
+    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>
+    {
         let service = self.elastic_pool_service.read().await;
         service.clone()
     }
@@ -251,12 +254,9 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
         registry.clone()
     }
 
-    async fn get_tracing_gate(
-        &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_actor::TracingGate>> {
+    async fn get_tracing_gate(&self) -> Option<std::sync::Arc<dyn plexspaces_actor::TracingGate>> {
         let g = self.tracing_gate.read().await;
         g.as_ref()
             .map(|arc| arc.clone() as Arc<dyn plexspaces_actor::TracingGate>)
     }
-
 }

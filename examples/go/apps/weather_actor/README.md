@@ -2,6 +2,8 @@
 
 Demonstrates **outbound HTTP via a named service link** combined with **KV-based caching** in a Go WASM actor.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## What it shows
 
 | Feature | Details |

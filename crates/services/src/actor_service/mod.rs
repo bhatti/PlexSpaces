@@ -16,89 +16,23 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ActorService - gRPC Gateway for Distributed Actor Messaging
+//! The gRPC gateway for actor messaging; actors never use gRPC directly.
 //!
-//! ## Design Principle (Erlang-Inspired)
+//! A message to `counter//counter::default@node2` is parsed for its node. A local id goes to the
+//! registry and the actor's mailbox; a remote id is forwarded to that node's `ActorService` over
+//! gRPC (clients cached by the `ServiceLocator`), which then routes it locally. `CreateActor` and
+//! spawns always create the actor on the node that receives the call.
 //!
-//! ActorService is the **ONLY** gRPC entry point for actor messaging. It acts as a gateway
-//! that routes messages to local or remote actors based on canonical actor IDs.
+//! ## Reply routing for ask
 //!
-//! ### Key Responsibilities
+//! Replies go through `PendingAsks`, a ULID-keyed map of oneshot channels; no actor or mailbox is
+//! created per ask.
 //!
-//! 1. **Parse canonical actor IDs** to determine routing (local vs remote)
-//! 2. **Local routing**: Lookup actor in registry, deliver to local mailbox
-//! 3. **Remote routing**: Forward to remote node's ActorService via gRPC (using ServiceLocator for client caching)
-//! 4. **Keep actors lightweight**: Actors never directly use gRPC
-//! 5. **Local-only actor creation**: CreateActor and spawn_actor ALWAYS create actors locally on the node where called
-//!
-//! ### Message Flow
-//!
-//! ```text
-//! Client -> ActorService.SendMessage("counter//counter::default@node2", msg)
-//!   |
-//!   +--> Parse: name="counter", actor_type="counter", namespace="default", node_id="node2"
-//!   |
-//!   +--> If node2 == local_node_id:
-//!   |      -> Registry.lookup("counter//counter::default@node2") -> ActorRef
-//!   |      -> ActorRef.tell(msg) -> Direct mailbox delivery
-//!   |
-//!   +--> If node2 != local_node_id:
-//!          -> Registry.get_node_address("node2") -> "remote_host:8001"
-//!          -> gRPC client.SendMessage("remote_host:8001", msg)
-//!          -> Remote node's ActorService receives
-//!          -> Remote node routes locally
-//! ```
-//!
-//! ## Features
-//!
-//! - **SendMessage**: Fire-and-forget (Erlang cast) or request-reply (Erlang call)
-//! - **StreamMessages**: Bidirectional streaming for high-throughput
-//! - **Location transparency**: Same API for local and remote actors
-//! - **Full observability**: Metrics for all operations
-//!
-//! ## Reply Routing in Ask Pattern
-//!
-//! Replies are routed via `PendingAsks` — a ULID-keyed DashMap of oneshot channels.
-//! No temporary actor object or mailbox is created per ask.
-//!
-//! ### Local ask() flow
-//! ```text
-//! 1. ask() registers a oneshot channel in PendingAsks keyed by ULID correlation_id.
-//! 2. Request dispatched to target actor's mailbox.
-//! 3. Actor calls ctx.send_reply(); reply addressed to temporary-sender ActorId.
-//! 4. dispatch_local_message intercepts: ActorId::is_temporary_sender() == true.
-//! 5. PendingAsks::resolve(correlation_id, reply) fires the oneshot channel.
-//! 6. ask() rx.await returns the reply.
-//! ```
-//!
-//! ### Remote ask() flow
-//! ```text
-//! 1. ask() detects remote node (ActorId::is_on_node() == false).
-//! 2. Delegates directly to gRPC AskReply — no PendingAsks entry created.
-//! 3. gRPC transport handles request-reply inline.
-//! ```
-//!
-//! ## Example Usage
-//!
-//! ```rust,ignore
-//! use plexspaces_actor_service::ActorServiceImpl;
-//! use plexspaces_actor::object_registry::ObjectRegistryImpl;
-//! use plexspaces_keyvalue::sql::SqlKVStore;
-//!
-//! // Create ActorService with object registry
-//! let kv = Arc::new(SqlKVStore::new_sqlite("sqlite::memory:").await?);
-//! let object_registry = Arc::new(ObjectRegistryImpl::new(kv));
-//! let service_locator = Arc::new(ServiceLocator::new());
-//! // Register ActorRegistry (with PendingAsks) in service_locator first
-//! let actor_service = ActorServiceImpl::new(service_locator, "node1".to_string());
-//!
-//! // Start gRPC server
-//! let addr = "0.0.0.0:8000".parse()?;
-//! tonic::transport::Server::builder()
-//!     .add_service(ActorServiceServer::new(actor_service))
-//!     .serve(addr)
-//!     .await?;
-//! ```
+//! - Local: `ask()` registers a channel under a correlation id and sends the request. The actor
+//!   replies to a temporary-sender id; `dispatch_local_message` sees `is_temporary_sender()` and
+//!   resolves the channel.
+//! - Remote: `ask()` sees the target is on another node and calls gRPC `AskReply` inline, so the
+//!   caller keeps no `PendingAsks` entry.
 //!
 //! ## Layout
 //!

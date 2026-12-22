@@ -135,8 +135,15 @@ mod tests {
 
     #[test]
     fn an_entry_that_is_neither_an_address_nor_a_range_is_refused() {
-        for bad in ["proxy.example.com", "10.0.0.0/33", "", "10.0.0", "not an ip/8"] {
-            let err = TrustedProxies::parse(&["10.0.0.1".to_string(), bad.to_string()]).unwrap_err();
+        for bad in [
+            "proxy.example.com",
+            "10.0.0.0/33",
+            "",
+            "10.0.0",
+            "not an ip/8",
+        ] {
+            let err =
+                TrustedProxies::parse(&["10.0.0.1".to_string(), bad.to_string()]).unwrap_err();
             assert_eq!(err, InvalidTrustedProxy(bad.to_string()));
         }
     }

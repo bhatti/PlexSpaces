@@ -29,7 +29,10 @@ async fn send_is_an_alias_for_enqueue() {
 async fn dequeue_with_timeout_on_an_empty_mailbox_returns_none_after_exactly_the_timeout() {
     let (_mailbox, mut rx) = open_default().await;
     let started = Instant::now();
-    assert!(rx.dequeue_with_timeout(Some(Duration::from_millis(50))).await.is_none());
+    assert!(rx
+        .dequeue_with_timeout(Some(Duration::from_millis(50)))
+        .await
+        .is_none());
     assert_eq!(started.elapsed(), Duration::from_millis(50));
 }
 
@@ -81,16 +84,26 @@ async fn enqueue_after_the_receiver_is_dropped_succeeds_without_filling_the_mail
         2,
     ))
     .await;
-    mailbox.enqueue(msg("queued-before-the-actor-died")).await.unwrap();
+    mailbox
+        .enqueue(msg("queued-before-the-actor-died"))
+        .await
+        .unwrap();
     drop(rx);
     assert_eq!(mailbox.size(), 0, "messages nobody can read are discarded");
     for i in 0..10 {
-        mailbox.enqueue(msg(&format!("nobody-listening-{i}"))).await.unwrap();
+        mailbox
+            .enqueue(msg(&format!("nobody-listening-{i}")))
+            .await
+            .unwrap();
     }
     assert_eq!(mailbox.size(), 0);
     assert_eq!(mailbox.get_stats().total_enqueued, 1);
     mailbox.enqueue(typed("signal", "__DOWN__")).await.unwrap();
-    assert_eq!(mailbox.ctrl_size(), 0, "a signal nobody can read must not stay counted");
+    assert_eq!(
+        mailbox.ctrl_size(),
+        0,
+        "a signal nobody can read must not stay counted"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -20,8 +20,8 @@
 use plexspaces_actor::{ExitReason, ServiceLocator};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::{Node, NodeBuilder};
-use std::sync::Arc;
 use plexspaces_test_utils::test_db::TestDb;
+use std::sync::Arc;
 
 use super::test_helpers::{
     down_already_delivered, register_actor_with_message_sender, test_runtime_actor_id,
@@ -41,10 +41,16 @@ async fn register_supervisor(
     node: &Node,
     supervisor_id: &plexspaces_actor::ActorId,
 ) -> (Arc<Mailbox>, plexspaces_channel::mailbox::MailboxReceiver) {
-    let (mailbox_inner, rx) =
-        Mailbox::new(MailboxConfig::default(), supervisor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mailbox_inner, rx) = Mailbox::new(
+        MailboxConfig::default(),
+        supervisor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     register_actor_with_message_sender(node, supervisor_id, mailbox.clone()).await;
     (mailbox, rx)
@@ -67,10 +73,16 @@ async fn test_monitor_local_actor() {
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
 
     // Register worker so monitoring can proceed.
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
 
@@ -124,10 +136,16 @@ async fn test_local_actor_termination_down_message() {
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
 
     // Register both actors.
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let (_supervisor_mailbox, mut supervisor_rx) = register_supervisor(&node, &supervisor_id).await;
@@ -141,7 +159,11 @@ async fn test_local_actor_termination_down_message() {
     // Terminate the worker.
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Normal)
+        .handle_actor_termination(
+            &node_request_context(&node).await,
+            &worker_id,
+            ExitReason::Normal,
+        )
         .await;
 
     // Supervisor's mailbox should receive a __DOWN__ message.
@@ -176,10 +198,16 @@ async fn test_multiple_monitors_same_actor() {
     let sup1_id = test_runtime_actor_id("supervisor1", "node1");
     let sup2_id = test_runtime_actor_id("supervisor2", "node1");
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let (_sup1_mailbox, mut sup1_rx) = register_supervisor(&node, &sup1_id).await;
@@ -191,7 +219,11 @@ async fn test_multiple_monitors_same_actor() {
 
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Error("crash".to_string()))
+        .handle_actor_termination(
+            &node_request_context(&node).await,
+            &worker_id,
+            ExitReason::Error("crash".to_string()),
+        )
         .await;
 
     let down1 = wait_for_down(&mut sup1_rx).await;
@@ -233,10 +265,16 @@ async fn test_monitor_ref_uniqueness() {
     let sup1_id = test_runtime_actor_id("supervisor1", "node1");
     let sup2_id = test_runtime_actor_id("supervisor2", "node1");
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let _ = register_supervisor(&node, &sup1_id).await;
@@ -263,10 +301,16 @@ async fn test_actor_crash_reason_propagation() {
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let (_supervisor_mailbox, mut supervisor_rx) = register_supervisor(&node, &supervisor_id).await;
@@ -279,7 +323,11 @@ async fn test_actor_crash_reason_propagation() {
     let crash_reason = "panic: index out of bounds at line 42";
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Error(crash_reason.to_string()))
+        .handle_actor_termination(
+            &node_request_context(&node).await,
+            &worker_id,
+            ExitReason::Error(crash_reason.to_string()),
+        )
         .await;
 
     let down = wait_for_down(&mut supervisor_rx).await;
@@ -311,10 +359,16 @@ async fn test_demonitor_cancels_down_notification() {
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let (_supervisor_mailbox, mut supervisor_rx) = register_supervisor(&node, &supervisor_id).await;
@@ -334,7 +388,11 @@ async fn test_demonitor_cancels_down_notification() {
 
     // Terminate the worker — no DOWN should arrive because we demonitored.
     actor_registry
-        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Normal)
+        .handle_actor_termination(
+            &node_request_context(&node).await,
+            &worker_id,
+            ExitReason::Normal,
+        )
         .await;
 
     let down = down_already_delivered(&mut supervisor_rx).await;
@@ -358,10 +416,16 @@ async fn test_monitor_down_on_shutdown() {
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let (_supervisor_mailbox, mut supervisor_rx) = register_supervisor(&node, &supervisor_id).await;
@@ -374,7 +438,11 @@ async fn test_monitor_down_on_shutdown() {
     // Terminate with Shutdown — monitors receive __DOWN__ for all exit kinds.
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Shutdown)
+        .handle_actor_termination(
+            &node_request_context(&node).await,
+            &worker_id,
+            ExitReason::Shutdown,
+        )
         .await;
 
     let down = wait_for_down(&mut supervisor_rx).await;
@@ -402,10 +470,16 @@ async fn test_demonitor_idempotent() {
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
 
-    let (worker_mailbox_inner, _rx) =
-        Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (worker_mailbox_inner, _rx) = Mailbox::new(
+        MailboxConfig::default(),
+        worker_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
     register_actor_with_message_sender(&node, &worker_id, worker_mailbox.clone()).await;
     let _ = register_supervisor(&node, &supervisor_id).await;

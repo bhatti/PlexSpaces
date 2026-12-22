@@ -27,7 +27,7 @@ use crate::{ActorId, ActorRef, RequestContext, RequestContextExt};
 impl ActorFactoryImpl {
     /// Spawn a workflow actor and return a WorkflowRef.
     ///
-    /// ## Example
+    /// # Examples
     /// ```ignore
     /// let workflow: WorkflowRef = factory.spawn_workflow(
     ///     &ctx,
@@ -58,7 +58,7 @@ impl ActorFactoryImpl {
 
     /// Spawn a GenServer actor and return a GenServerRef.
     ///
-    /// ## Example
+    /// # Examples
     /// ```ignore
     /// let server: GenServerRef = factory.spawn_gen_server(
     ///     &ctx,
@@ -88,7 +88,7 @@ impl ActorFactoryImpl {
 
     /// Spawn an FSM actor and return an FsmRef.
     ///
-    /// ## Example
+    /// # Examples
     /// ```ignore
     /// let fsm: FsmRef = factory.spawn_fsm(
     ///     &ctx,
@@ -119,7 +119,7 @@ impl ActorFactoryImpl {
 
     /// Spawn a GenEvent actor and return an EventRef.
     ///
-    /// ## Example
+    /// # Examples
     /// ```ignore
     /// let logger: EventRef = factory.spawn_event(
     ///     &ctx,
@@ -147,10 +147,8 @@ impl ActorFactoryImpl {
         Ok(crate::EventRef::new(actor_ref))
     }
 
-    /// Internal helper to spawn a behavior and return ActorRef.
-    ///
-    /// Reuses `spawn_built_actor_impl` (same code path as `spawn_actor`).
-    /// Returns ActorRef directly from spawn_built_actor_impl.
+    /// Builds an actor around `behavior` and spawns it through `spawn_built_actor_impl`, the same
+    /// path as `spawn_actor`.
     async fn spawn_behavior<B>(
         &self,
         ctx: &RequestContext,
@@ -165,7 +163,6 @@ impl ActorFactoryImpl {
 
         let actor_id: ActorId = actor_id.into();
 
-        // Get behavior type for logging/tracking
         let behavior_type = behavior.behavior_type();
         let actor_type = behavior_type.actor_type_slug();
 
@@ -175,7 +172,6 @@ impl ActorFactoryImpl {
             .await
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
 
-        // Build actor with the provided behavior
         let actor = ActorBuilder::new(Box::new(behavior))
             .with_name(actor_id.name().to_string())
             .with_namespace(ctx.namespace().to_string())
@@ -184,7 +180,6 @@ impl ActorFactoryImpl {
             .await
             .map_err(|e| format!("Failed to build actor: {}", e))?;
 
-        // Use spawn_built_actor_impl - returns ActorRef directly
         self.spawn_built_actor_impl(
             ctx,
             Arc::new(actor),

@@ -70,7 +70,11 @@ impl AdaptiveIdle {
     /// misconfiguration cannot make a poller busy-spin.
     pub fn new(start: Duration, ceiling: Duration) -> Self {
         let start = start.max(Duration::from_millis(1));
-        Self { next: start, start, ceiling: ceiling.max(start) }
+        Self {
+            next: start,
+            start,
+            ceiling: ceiling.max(start),
+        }
     }
 
     /// Ceiling = half the visibility timeout clamped to `IDLE_FLOOR..=IDLE_CEILING`, so a claim
@@ -106,7 +110,11 @@ pub fn jittered(base: Duration, unit: f64) -> Duration {
 }
 
 /// Wait until woken, stopped, or the jittered idle delay passes. A wake resets the delay.
-pub async fn wait_for_wake(idle: &mut AdaptiveIdle, wake: &Notify, stop: &mut watch::Receiver<bool>) {
+pub async fn wait_for_wake(
+    idle: &mut AdaptiveIdle,
+    wake: &Notify,
+    stop: &mut watch::Receiver<bool>,
+) {
     tokio::select! {
         () = wake.notified() => idle.reset(),
         _ = stop.wait_for(|stopped| *stopped) => {}
@@ -124,7 +132,12 @@ mod tests {
         let delays: Vec<_> = (0..4).map(|_| idle.take()).collect();
         assert_eq!(
             delays,
-            [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(2)]
+            [
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(2)
+            ]
         );
         idle.reset();
         assert_eq!(idle.take(), IDLE_MIN);
@@ -145,7 +158,11 @@ mod tests {
         let mut idle = AdaptiveIdle::new(Duration::ZERO, Duration::ZERO);
         assert_eq!(idle.take(), Duration::from_millis(1));
         let capped = AdaptiveIdle::new(Duration::from_secs(5), Duration::from_secs(1));
-        assert_eq!(capped.ceiling(), Duration::from_secs(5), "ceiling never below start");
+        assert_eq!(
+            capped.ceiling(),
+            Duration::from_secs(5),
+            "ceiling never below start"
+        );
     }
 
     #[test]
@@ -162,9 +179,17 @@ mod tests {
         let ceiling = |secs| AdaptiveIdle::for_visibility(Duration::from_secs(secs)).ceiling();
         assert_eq!(ceiling(30), Duration::from_secs(15));
         assert_eq!(ceiling(20), Duration::from_secs(10));
-        assert_eq!(ceiling(0), IDLE_FLOOR, "a zero visibility clamps up to the floor");
+        assert_eq!(
+            ceiling(0),
+            IDLE_FLOOR,
+            "a zero visibility clamps up to the floor"
+        );
         assert_eq!(ceiling(1), IDLE_FLOOR);
-        assert_eq!(ceiling(u32::MAX as u64), IDLE_CEILING, "an absurd visibility clamps down");
+        assert_eq!(
+            ceiling(u32::MAX as u64),
+            IDLE_CEILING,
+            "an absurd visibility clamps down"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -177,7 +202,11 @@ mod tests {
         wake.notify_one();
         let before = tokio::time::Instant::now();
         wait_for_wake(&mut idle, &wake, &mut stop).await;
-        assert_eq!(tokio::time::Instant::now(), before, "returned without sleeping");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            before,
+            "returned without sleeping"
+        );
         assert_eq!(idle.take(), IDLE_MIN, "a wake resets the delay");
     }
 
@@ -200,7 +229,10 @@ mod tests {
         let before = tokio::time::Instant::now();
         wait_for_wake(&mut idle, &wake, &mut stop).await;
         let waited = before.elapsed();
-        assert!(waited >= Duration::from_secs(3) && waited <= Duration::from_secs(5), "{waited:?}");
+        assert!(
+            waited >= Duration::from_secs(3) && waited <= Duration::from_secs(5),
+            "{waited:?}"
+        );
         assert_eq!(idle.take(), Duration::from_secs(8));
     }
 }

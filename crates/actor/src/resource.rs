@@ -16,10 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Resource-Aware Actor Scheduling - Preventing exhaustion and enabling intelligent placement.
+//! Resource limits for actors: preset contracts, usage checks and stuck-actor health.
 //!
-//! Data contracts (`ResourceProfile`, `ResourceContract`, `ResourceUsage`, `ActorHealth`) are
-//! proto-generated. This module re-exports those types and provides Rust-only extension methods.
+//! The data types (`ResourceProfile`, `ResourceContract`, `ResourceUsage`, `ActorHealth`) come
+//! from proto and are re-exported here. This module adds the Rust-only helper methods.
 
 use plexspaces_proto::actor::v1::{ActorHealthStatus, ResourceViolationCode};
 use std::time::Duration;

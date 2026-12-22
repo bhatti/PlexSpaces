@@ -66,18 +66,9 @@ pub struct NodeServiceImpl {
 }
 
 impl NodeServiceImpl {
-    /// Create a new NodeServiceImpl
-    ///
     /// The node-wide start instant and samplers are injected so every service of the node
     /// reports the same uptime and reads the same samplers (see `docs/services.md`).
-    ///
-    /// ## Arguments
-    /// * `service_locator` - ServiceLocator for accessing required services
-    /// * `local_node_id` - ID of the local node
-    /// * `started_at` - the node's start instant, the base of the uptime
-    /// * `host_metrics` - the node-wide host sampler behind the available-memory figure
-    /// * `process_sampler` - the node-wide process sampler behind CPU and memory
-    /// * `metrics` - the node's metrics service, read for the operational counters
+    /// `metrics` is read for the operational counters.
     pub fn new(
         service_locator: Arc<dyn ServiceLocator>,
         local_node_id: String,
@@ -98,13 +89,7 @@ impl NodeServiceImpl {
         }
     }
 
-    /// Create a new NodeServiceImpl with ReleaseSpec
-    ///
-    /// ## Arguments
-    /// * `service_locator` - ServiceLocator for accessing required services
-    /// * `local_node_id` - ID of the local node
-    /// * `release_spec` - ReleaseSpec for this node
-    /// * `started_at`, `host_metrics`, `process_sampler`, `metrics` - as for [`Self::new`]
+    /// Like [`Self::new`], with the node's `ReleaseSpec` (served masked, see the module doc).
     pub fn with_release_spec(
         service_locator: Arc<dyn ServiceLocator>,
         local_node_id: String,
@@ -174,7 +159,11 @@ impl NodeServiceImpl {
         )
         .await
         .map_err(|e| {
-            plexspaces_actor::request_context_status(&e, plexspaces_actor::FallbackStatus::Unauthenticated, "Failed to extract context: ")
+            plexspaces_actor::request_context_status(
+                &e,
+                plexspaces_actor::FallbackStatus::Unauthenticated,
+                "Failed to extract context: ",
+            )
         })
     }
 
@@ -185,7 +174,9 @@ impl NodeServiceImpl {
     /// (docs/security.md, "Thin node registration").
     pub(super) async fn membership_context(&self) -> RequestContext {
         // system-scope: a membership change names a node, not a tenant's data.
-        self.service_locator.request_context_for_system_operations().await
+        self.service_locator
+            .request_context_for_system_operations()
+            .await
     }
 
     /// The node registry, or `INTERNAL` when none is registered.

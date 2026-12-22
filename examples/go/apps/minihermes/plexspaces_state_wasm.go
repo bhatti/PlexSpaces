@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AgentActor after each message.
+// MarshalStateWASM snapshots AgentActor for a checkpoint.
 func (a *AgentActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"system_prompt":    a.SystemPrompt,
@@ -38,7 +38,7 @@ func (a *AgentActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots AuditEventActor after each message.
+// MarshalStateWASM snapshots AuditEventActor for a checkpoint.
 func (a *AuditEventActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"events_logged":   int64(a.EventsLogged),
@@ -59,7 +59,7 @@ func (a *AuditEventActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ContextCompressorActor after each message.
+// MarshalStateWASM snapshots ContextCompressorActor for a checkpoint.
 func (a *ContextCompressorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"compress_count": int64(a.CompressCount),
@@ -78,7 +78,7 @@ func (a *ContextCompressorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots CronSchedulerActor after each message.
+// MarshalStateWASM snapshots CronSchedulerActor for a checkpoint.
 func (a *CronSchedulerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"tick_count":       int64(a.TickCount),
@@ -101,7 +101,7 @@ func (a *CronSchedulerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots GuardrailsGateActor after each message.
+// MarshalStateWASM snapshots GuardrailsGateActor for a checkpoint.
 func (a *GuardrailsGateActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"fsm_state":      a.FSMState,
@@ -124,7 +124,7 @@ func (a *GuardrailsGateActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots HealthMonitorActor after each message.
+// MarshalStateWASM snapshots HealthMonitorActor for a checkpoint.
 func (a *HealthMonitorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"poll_count":       int64(a.PollCount),
@@ -147,7 +147,7 @@ func (a *HealthMonitorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots LLMGatewayActor after each message.
+// MarshalStateWASM snapshots LLMGatewayActor for a checkpoint.
 func (a *LLMGatewayActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"active_provider":      a.ActiveProvider,
@@ -178,7 +178,7 @@ func (a *LLMGatewayActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots MemoryActor after each message.
+// MarshalStateWASM snapshots MemoryActor for a checkpoint.
 func (a *MemoryActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"core_count":       int64(a.CoreCount),
@@ -201,7 +201,7 @@ func (a *MemoryActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots SessionManagerActor after each message.
+// MarshalStateWASM snapshots SessionManagerActor for a checkpoint.
 func (a *SessionManagerActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"active_sessions": int64(a.ActiveSessions),
@@ -222,7 +222,7 @@ func (a *SessionManagerActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots SkillStoreActor after each message.
+// MarshalStateWASM snapshots SkillStoreActor for a checkpoint.
 func (a *SkillStoreActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"skill_count":   int64(a.SkillCount),
@@ -245,7 +245,7 @@ func (a *SkillStoreActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots ToolExecutorActor after each message.
+// MarshalStateWASM snapshots ToolExecutorActor for a checkpoint.
 func (a *ToolExecutorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"exec_count": int64(a.ExecCount),

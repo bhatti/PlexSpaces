@@ -93,10 +93,19 @@ fn plexspaces_files() -> Vec<plexspaces_proto::prost_types::FileDescriptorProto>
 
 #[test]
 fn the_descriptor_set_describes_the_plexspaces_packages() {
-    let packages: BTreeSet<String> =
-        plexspaces_files().iter().map(|f| f.package().to_string()).collect();
-    for package in ["plexspaces.actor.v1", "plexspaces.storage.v1", "plexspaces.security.v1"] {
-        assert!(packages.contains(package), "{package} is missing from descriptor.bin");
+    let packages: BTreeSet<String> = plexspaces_files()
+        .iter()
+        .map(|f| f.package().to_string())
+        .collect();
+    for package in [
+        "plexspaces.actor.v1",
+        "plexspaces.storage.v1",
+        "plexspaces.security.v1",
+    ] {
+        assert!(
+            packages.contains(package),
+            "{package} is missing from descriptor.bin"
+        );
     }
 }
 
@@ -108,7 +117,9 @@ fn every_message_of_the_descriptor_is_a_generated_type() {
         let text = generated_text(package, "rs")
             .unwrap_or_else(|| panic!("no generated Rust for package {package}"));
         let mut names = Vec::new();
-        file.message_type.iter().for_each(|m| message_names(m, &mut names));
+        file.message_type
+            .iter()
+            .for_each(|m| message_names(m, &mut names));
         for name in names {
             let name = normalized(&name);
             if !declares(&text, "pub struct", &name) {

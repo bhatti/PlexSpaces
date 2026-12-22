@@ -34,3 +34,7 @@ The crate still keeps native Rust contract tests for the annotation-based SDK su
 
 - native SDK authoring and facet declaration
 - deployable WASM behavior through the same server/runtime path used by the other Rust examples
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [WASM deployment](../../../../docs/wasm-deployment.md) · [SDK](../../../../docs/sdk.md) · [Durability](../../../../docs/durability.md)

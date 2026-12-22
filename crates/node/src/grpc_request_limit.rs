@@ -18,7 +18,6 @@
 
 //! Request size caps applied to a gRPC body before the caller is admitted.
 //!
-//! ## Purpose
 //! The auth layer bounds what an unauthenticated caller can make the node buffer. The bound
 //! is per gRPC message, not per call: a client-streaming or bidirectional RPC may send any
 //! number of messages, each within the method's `max_request_bytes`.
@@ -68,7 +67,12 @@ struct FrameTooLarge;
 
 impl FrameReader {
     fn new(limit: usize) -> Self {
-        Self { limit, header: [0; FRAME_HEADER_LEN], header_len: 0, payload_left: 0 }
+        Self {
+            limit,
+            header: [0; FRAME_HEADER_LEN],
+            header_len: 0,
+            payload_left: 0,
+        }
     }
 
     /// Accounts for the next `chunk` of the body, wherever it cuts the framing. Refuses at the
@@ -206,7 +210,10 @@ mod tests {
         let at = limit_each_message(chunked(vec![frame(100, 100)], &counter()), 100);
         assert_eq!(read(at).await.unwrap(), FRAME_HEADER_LEN + 100);
         let over = limit_each_message(chunked(vec![frame(101, 101)], &counter()), 100);
-        assert_eq!(read(over).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            read(over).await.unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
     }
 
     #[tokio::test]
@@ -215,8 +222,15 @@ mod tests {
         let header_only = frame(101, 0);
         let payload = vec![7u8; 101];
         let body = limit_each_message(chunked(vec![header_only, payload], &pulled), 100);
-        assert_eq!(read(body).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
-        assert_eq!(pulled.load(Ordering::SeqCst), 1, "the payload chunk was never pulled");
+        assert_eq!(
+            read(body).await.unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            1,
+            "the payload chunk was never pulled"
+        );
     }
 
     #[tokio::test]
@@ -241,16 +255,21 @@ mod tests {
         let mut bytes = frame(0, 0);
         bytes.extend(frame(101, 101));
         let body = limit_each_message(chunked(vec![bytes], &counter()), 100);
-        assert_eq!(read(body).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            read(body).await.unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
     }
 
     #[tokio::test]
     async fn a_body_error_that_is_not_the_limit_keeps_its_own_kind() {
-        let reset = |error: Result<Vec<u8>, Status>| {
-            Body::from_stream(futures::stream::iter(vec![error]))
-        };
+        let reset =
+            |error: Result<Vec<u8>, Status>| Body::from_stream(futures::stream::iter(vec![error]));
         let own = limit_each_message(reset(Err(Status::unavailable("peer gone"))), 100);
-        assert_eq!(read(own).await.unwrap_err().code(), tonic::Code::Unavailable);
+        assert_eq!(
+            read(own).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
 
         let io = Body::from_stream(futures::stream::iter(vec![Err::<Vec<u8>, _>(
             std::io::Error::other("reset"),
@@ -265,7 +284,10 @@ mod tests {
         let at = limit_whole_body(Body::from(vec![0u8; 100]), 100);
         assert_eq!(read(at).await.unwrap(), 100);
         let over = limit_whole_body(Body::from(vec![0u8; 101]), 100);
-        assert_eq!(read(over).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            read(over).await.unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
 
         let failing = Body::from_stream(futures::stream::iter(vec![Err::<Vec<u8>, _>(
             Status::cancelled("client reset"),

@@ -26,7 +26,8 @@ pub(super) use plexspaces_actor::ActorRef;
 pub(super) use plexspaces_actor::ActorRegistrationParams;
 pub(super) use plexspaces_actor::ExitReason;
 pub(super) use plexspaces_actor::{
-    ActorRegistry, ApplicationManager as ApplicationManagerTrait, RequestContext, RequestContextExt, ServiceLocator as ServiceLocatorTrait,
+    ActorRegistry, ApplicationManager as ApplicationManagerTrait, RequestContext,
+    RequestContextExt, ServiceLocator as ServiceLocatorTrait,
 };
 pub(super) use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
 pub(super) use plexspaces_proto::actor::v1::ActorVisibility;
@@ -70,7 +71,10 @@ pub(super) async fn lookup_actor_ref_helper(
             "".to_string(),
             "".to_string(),
             node.id().as_str().to_string(),
-            node.service_locator().actor_registry().await.expect("actor registry"),
+            node.service_locator()
+                .actor_registry()
+                .await
+                .expect("actor registry"),
             ActorVisibility::ActorVisibilityPublic,
         )))
     } else {
@@ -80,7 +84,10 @@ pub(super) async fn lookup_actor_ref_helper(
                 "".to_string(),
                 "".to_string(),
                 actor_id.node_id().to_string(),
-                node.service_locator().actor_registry().await.expect("actor registry"),
+                node.service_locator()
+                    .actor_registry()
+                    .await
+                    .expect("actor registry"),
                 ActorVisibility::ActorVisibilityPublic,
             )))
         } else {
@@ -102,13 +109,20 @@ pub(super) async fn get_actor_registry(node: &Node) -> Arc<ActorRegistry> {
 // Helper to register actor with MessageSender (replaces register_local)
 // Test helper function - registering test actors
 // This is test code, so node.service_locator().request_context_for_system_operations().await is acceptable for test operations
-pub(super) async fn register_actor_for_test(node: &Node, actor_id: &ActorId, mailbox: Arc<Mailbox>) {
+pub(super) async fn register_actor_for_test(
+    node: &Node,
+    actor_id: &ActorId,
+    mailbox: Arc<Mailbox>,
+) {
     let wrapper = Arc::new(ActorRef::local(
         actor_id.clone(),
         "".to_string(),
         "".to_string(),
         mailbox,
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry = get_actor_registry(node).await;
@@ -128,5 +142,6 @@ pub(super) async fn register_actor_for_test(node: &Node, actor_id: &ActorId, mai
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 }

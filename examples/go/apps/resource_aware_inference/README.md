@@ -2,6 +2,8 @@
 
 Demonstrates **Resource-Based Affinity (Pattern 4)** and **Resource-Aware Optimization (Pattern 17)** using PlexSpaces actors:
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 - Label-based routing to GPU/CPU inference workers based on model tier
 - Cost-aware model selection driven by prompt complexity and per-tenant budget
 - Per-tenant token and USD budget tracking with enforcement

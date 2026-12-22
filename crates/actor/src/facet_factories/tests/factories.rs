@@ -92,7 +92,8 @@ async fn test_http_client_facet_factory() {
 
 #[tokio::test]
 async fn test_event_emitter_facet_factory() {
-    let factory = EventEmitterFacetFactory::new(std::sync::Arc::new(crate::TestServiceLocatorStub::new()));
+    let factory =
+        EventEmitterFacetFactory::new(std::sync::Arc::new(crate::TestServiceLocatorStub::new()));
 
     let config = serde_json::json!({
         "priority": 10
@@ -148,19 +149,38 @@ async fn the_registry_builds_a_tenant_scoped_http_client_facet_and_refuses_roadm
     use plexspaces_facet::{FacetError, FacetRegistry};
 
     let mut registry = FacetRegistry::new();
-    registry.register("http_client".into(), std::sync::Arc::new(http_client_factory()));
+    registry.register(
+        "http_client".into(),
+        std::sync::Arc::new(http_client_factory()),
+    );
 
-    let mut facet = registry.create_facet("http_client", serde_json::json!({})).await.unwrap();
+    let mut facet = registry
+        .create_facet("http_client", serde_json::json!({}))
+        .await
+        .unwrap();
     facet
-        .on_attach("a@n", serde_json::json!({"_tenant_id": "acme", "_namespace": "ns"}))
+        .on_attach(
+            "a@n",
+            serde_json::json!({"_tenant_id": "acme", "_namespace": "ns"}),
+        )
         .await
         .unwrap();
     let http = facet.as_any().downcast_ref::<HttpClientFacet>().unwrap();
     // The locator has no client, so every link is unknown: fail closed.
-    let error = http.request("billing", Default::default()).await.unwrap_err();
-    assert!(matches!(error, HttpClientFacetError::LinkNotAllowed { .. }), "{error:?}");
+    let error = http
+        .request("billing", Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, HttpClientFacetError::LinkNotAllowed { .. }),
+        "{error:?}"
+    );
 
-    let error = registry.create_facet("mobility", serde_json::json!({})).await.err().unwrap();
+    let error = registry
+        .create_facet("mobility", serde_json::json!({}))
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(error, FacetError::NotImplemented(name) if name == "mobility"));
 }
 
@@ -173,7 +193,10 @@ async fn the_blob_storage_factory_needs_a_blob_service_on_the_node() {
     ));
     // The stub's locator has no blob service: creating a facet is a typed configuration error.
     let error = factory.create(serde_json::json!({})).await.err().unwrap();
-    assert!(matches!(&error, FacetError::ConfigurationError(m) if m.contains("blob storage")), "{error:?}");
+    assert!(
+        matches!(&error, FacetError::ConfigurationError(m) if m.contains("blob storage")),
+        "{error:?}"
+    );
     assert_eq!(factory.metadata().facet_type, "blob_storage");
 }
 
@@ -200,10 +223,20 @@ async fn the_transaction_and_streaming_factories_need_their_node_service() {
     let locator = || std::sync::Arc::new(crate::TestServiceLocatorStub::new());
     let transaction = crate::facet_factories::TransactionFacetFactory::new(locator());
     let streaming = crate::facet_factories::StreamingFacetFactory::new(locator());
-    let error = transaction.create(serde_json::json!({})).await.err().unwrap();
-    assert!(matches!(&error, FacetError::ConfigurationError(m) if m.contains("key-value")), "{error:?}");
+    let error = transaction
+        .create(serde_json::json!({}))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, FacetError::ConfigurationError(m) if m.contains("key-value")),
+        "{error:?}"
+    );
     let error = streaming.create(serde_json::json!({})).await.err().unwrap();
-    assert!(matches!(&error, FacetError::ConfigurationError(m) if m.contains("channel")), "{error:?}");
+    assert!(
+        matches!(&error, FacetError::ConfigurationError(m) if m.contains("channel")),
+        "{error:?}"
+    );
     assert_eq!(transaction.metadata().facet_type, "transaction");
     assert_eq!(streaming.metadata().facet_type, "streaming");
 }
@@ -216,6 +249,9 @@ async fn the_stateless_worker_factory_needs_the_pool_service() {
         crate::TestServiceLocatorStub::new(),
     ));
     let error = factory.create(serde_json::json!({})).await.err().unwrap();
-    assert!(matches!(&error, FacetError::ConfigurationError(m) if m.contains("pools")), "{error:?}");
+    assert!(
+        matches!(&error, FacetError::ConfigurationError(m) if m.contains("pools")),
+        "{error:?}"
+    );
     assert_eq!(factory.metadata().facet_type, "stateless_worker");
 }

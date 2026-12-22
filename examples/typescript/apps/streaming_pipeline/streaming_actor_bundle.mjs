@@ -2,7 +2,7 @@
 import { log as hostLog } from "plexspaces:actor/host-logging@0.1.0";
 
 // ../../../../sdks/typescript/dist/decorators.js
-var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
+var ACTOR_METADATA = /* @__PURE__ */ Symbol.for("plexspaces.actor.metadata");
 var explicitBehavior = /* @__PURE__ */ new WeakSet();
 var appliedStatics = /* @__PURE__ */ new WeakSet();
 function cloneMetadata(source) {
@@ -4189,6 +4189,8 @@ var WorkerActor = class extends PlexSpacesActor {
       const transformedEvents = filteredEvents;
       const bytesProcessed = transformedEvents * (180 + 6 * 24);
       const streams = topStreamCounts(seed + p, p, transformedEvents);
+      void streams;
+      void bytesProcessed;
       totalEvents += eventsPerWorker;
     }
     const computeMs = host.nowMs() - compStart;

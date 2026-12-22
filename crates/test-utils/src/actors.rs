@@ -3,9 +3,7 @@
 //
 // This file is part of PlexSpaces.
 
-//! # Actor test helpers
-//!
-//! Helpers for creating test actor IDs and request contexts.
+//! Test actor ids, request contexts and facet specs.
 
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
@@ -87,12 +85,18 @@ mod tests {
             "counter",
             "ns",
             "tenant",
-            vec![proto_facet("virtual_actor", &[("activation_strategy", "lazy")])],
+            vec![proto_facet(
+                "virtual_actor",
+                &[("activation_strategy", "lazy")],
+            )],
         );
         let identity = spec.identity.unwrap();
         assert_eq!(identity.actor_type, "counter");
         assert!(identity.name.is_empty());
-        assert_eq!((spec.namespace.as_str(), spec.tenant_id.as_str()), ("ns", "tenant"));
+        assert_eq!(
+            (spec.namespace.as_str(), spec.tenant_id.as_str()),
+            ("ns", "tenant")
+        );
         assert_eq!(spec.facets[0].config["activation_strategy"], "lazy");
     }
 

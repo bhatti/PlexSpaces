@@ -21,15 +21,17 @@ This example shows:
 ### 2. Start PlexSpaces Node
 
 ```bash
-cd /path/to/tspaces
-cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr '0.0.0.0:8090'
+# from the repo root, auth off for local work (see examples/README.md for the auth-on path)
+PLEXSPACES_DISABLE_AUTH=1 target/debug/plexspaces start --node-id test-node --listen-addr 127.0.0.1:8091
 ```
 
 ### 3. Run Tests
 
 ```bash
-./test.sh
+./test.sh        # port 8091 by default; HTTP_PORT=8095 ./test.sh for another port
 ```
+
+`test.sh` creates a JWT with `scripts/gen-test-jwt.sh`, which needs `certs/jwt-es256.pem` and `pip install cryptography`. See [examples/README.md](../../../README.md) for the steps.
 
 ## SDK Implementation
 
@@ -46,30 +48,27 @@ class Calculator:
         return {"result": result, "operation": "add"}
 ```
 
-**Before SDK**: 98 lines with manual WIT interface  
-**After SDK**: 90 lines with decorators (cleaner, type-safe)
-
 ## Calculator Operations
 
 ```json
 // Addition
-{"operation": "add", "operands": [10, 20, 30]}
+{"op": "add", "operands": [10, 20, 30]}
 // Returns: {"result": 60, "operation": "add"}
 
 // Subtraction
-{"operation": "subtract", "operands": [100, 25]}
+{"op": "subtract", "operands": [100, 25]}
 // Returns: {"result": 75, "operation": "subtract"}
 
 // Multiplication
-{"operation": "multiply", "operands": [5, 6, 7]}
+{"op": "multiply", "operands": [5, 6, 7]}
 // Returns: {"result": 210, "operation": "multiply"}
 
 // Division
-{"operation": "divide", "operands": [100, 4]}
+{"op": "divide", "operands": [100, 4]}
 // Returns: {"result": 25.0, "operation": "divide"}
 
 // Get history
-{"operation": "get_history"}
+{"op": "get_history"}
 // Returns: {"history": [...]}
 ```
 
@@ -77,9 +76,9 @@ class Calculator:
 
 ```bash
 # Send operation
-curl -X POST "http://localhost:8091/api/v1/actors/calculator-test/calculator-test" \
+curl -X POST "http://localhost:8091/api/v1/actors/calculator-test/calculator:default/ask" \
     -H "Content-Type: application/json" \
-    -d '{"operation": "add", "operands": [1, 2, 3]}'
+    -d '{"op": "add", "operands": [1, 2, 3]}'
 ```
 
 ## SDK Features Demonstrated

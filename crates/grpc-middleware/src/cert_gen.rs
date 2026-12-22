@@ -3,7 +3,6 @@
 
 //! Certificate generation for mTLS node-to-node communication.
 //!
-//! ## Purpose
 //! Generates CA and node certificates using `rcgen` for self-signed mTLS.
 //! Intended for dev/test; production should use cert-manager or Vault PKI.
 //!
@@ -315,8 +314,8 @@ impl CertificateGenerator {
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca_params.not_before = time::OffsetDateTime::now_utc();
         // The CA must outlive what it signs, or the server certificate is cut short.
-        ca_params.not_after = (time::OffsetDateTime::now_utc() + time::Duration::days(365))
-            .max(server_not_after);
+        ca_params.not_after =
+            (time::OffsetDateTime::now_utc() + time::Duration::days(365)).max(server_not_after);
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .map_err(|e| CertGenError::GenerationFailed(e.to_string()))?;
@@ -370,11 +369,7 @@ mod tests {
         let paths = CertificateGenerator::new(dir.path())
             .unwrap()
             .with_ca_common_name("Acme CA")
-            .generate_server_cert(
-                "node-1",
-                vec!["plexspaces.local".to_string()],
-                Some(1000),
-            )
+            .generate_server_cert("node-1", vec!["plexspaces.local".to_string()], Some(1000))
             .unwrap();
 
         let ca_pem = fs::read(&paths.ca_cert).unwrap();
@@ -386,9 +381,17 @@ mod tests {
 
         assert!(ca.subject().to_string().contains("Acme CA"));
         assert!(ca.validity().not_after >= server.validity().not_after);
-        let names = server.subject_alternative_name().unwrap().unwrap().value.general_names.clone();
+        let names = server
+            .subject_alternative_name()
+            .unwrap()
+            .unwrap()
+            .value
+            .general_names
+            .clone();
         assert!(
-            names.iter().any(|n| n.to_string().contains("plexspaces.local")),
+            names
+                .iter()
+                .any(|n| n.to_string().contains("plexspaces.local")),
             "{names:?}"
         );
     }
@@ -520,7 +523,9 @@ mod tests {
         let paths = gen.generate_ca(None, None).unwrap();
         let mode = fs::metadata(&paths.ca_key).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        assert!(fs::read_to_string(&paths.ca_key).unwrap().contains("PRIVATE KEY"));
+        assert!(fs::read_to_string(&paths.ca_key)
+            .unwrap()
+            .contains("PRIVATE KEY"));
     }
 
     #[test]
@@ -569,7 +574,9 @@ mod tests {
             (bytes[1] as usize, 2)
         } else {
             let n = (bytes[1] & 0x7f) as usize;
-            let len = bytes[2..2 + n].iter().fold(0usize, |l, b| (l << 8) | *b as usize);
+            let len = bytes[2..2 + n]
+                .iter()
+                .fold(0usize, |l, b| (l << 8) | *b as usize);
             (len, 2 + n)
         };
         (tag, &bytes[header..header + len], &bytes[header + len..])
@@ -593,7 +600,10 @@ mod tests {
             field(1),
         )
         .unwrap();
-        date.with_hms(field(2), field(3), field(4)).unwrap().assume_utc().unix_timestamp()
+        date.with_hms(field(2), field(3), field(4))
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp()
     }
 
     /// Reads (notBefore, notAfter) as unix seconds out of a PEM certificate.
@@ -644,7 +654,10 @@ mod tests {
         assert_eq!(read_after, unix(not_after));
         assert!(read_after < unix(now), "the certificate is already expired");
         let (ca_before, ca_after) = validity_of(&paths.ca_cert);
-        assert!(ca_before <= unix(now) && unix(now) < ca_after, "the CA keeps its usual window");
+        assert!(
+            ca_before <= unix(now) && unix(now) < ca_after,
+            "the CA keeps its usual window"
+        );
     }
 
     #[test]

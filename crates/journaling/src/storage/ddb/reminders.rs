@@ -67,15 +67,34 @@ pub(super) fn reminder_item(scope: Scope<'_>, state: &ReminderState) -> JournalR
             "reminder registration scope differs from the request context".to_string(),
         ));
     }
-    let next_fire_ms = state.next_fire_time.as_ref().map(validate_fire_time).transpose()?;
+    let next_fire_ms = state
+        .next_fire_time
+        .as_ref()
+        .map(validate_fire_time)
+        .transpose()?;
     let key = ActorKey::new(scope, &registration.actor_id);
-    let mut item = key_item(&key, format!("{REMINDER_PREFIX}{}", registration.reminder_name));
-    put_string(&mut item, "reminder_name", registration.reminder_name.clone());
+    let mut item = key_item(
+        &key,
+        format!("{REMINDER_PREFIX}{}", registration.reminder_name),
+    );
+    put_string(
+        &mut item,
+        "reminder_name",
+        registration.reminder_name.clone(),
+    );
     // The fire time and the attempt counter are attributes alone, so a lease claim can update
     // them atomically without rewriting the message and the copies can never disagree.
-    let stored = ReminderState { next_fire_time: None, delivery_attempts: 0, ..state.clone() };
+    let stored = ReminderState {
+        next_fire_time: None,
+        delivery_attempts: 0,
+        ..state.clone()
+    };
     put_message(&mut item, "reminder_data", &stored)?;
-    put_number(&mut item, "delivery_attempts", i64::from(state.delivery_attempts));
+    put_number(
+        &mut item,
+        "delivery_attempts",
+        i64::from(state.delivery_attempts),
+    );
     if let Some(ms) = next_fire_ms {
         put_number(&mut item, "next_fire_ms", ms);
         if state.is_active {
@@ -114,7 +133,10 @@ fn decode_reminder(item: &Item) -> JournalResult<ReminderState> {
 fn reminder_key(key: &ActorKey<'_>, reminder_name: &str) -> [(&'static str, AttributeValue); 2] {
     [
         ("pk", AttributeValue::S(key.pk.clone())),
-        ("sk", AttributeValue::S(format!("{REMINDER_PREFIX}{reminder_name}"))),
+        (
+            "sk",
+            AttributeValue::S(format!("{REMINDER_PREFIX}{reminder_name}")),
+        ),
     ]
 }
 
@@ -131,12 +153,21 @@ const DUE_AT_CONDITION: &str = "attribute_exists(due_bucket) AND next_fire_ms = 
 
 impl DynamoDBJournalStorage {
     /// Insert or overwrite a reminder.
-    pub(super) async fn put_reminder(&self, scope: Scope<'_>, state: &ReminderState) -> JournalResult<()> {
-        self.put_item(&self.tables.reminders, reminder_item(scope, state)?).await
+    pub(super) async fn put_reminder(
+        &self,
+        scope: Scope<'_>,
+        state: &ReminderState,
+    ) -> JournalResult<()> {
+        self.put_item(&self.tables.reminders, reminder_item(scope, state)?)
+            .await
     }
 
     /// Replace a reminder that exists; an unregistered one stays gone (like a SQL `UPDATE`).
-    pub(super) async fn replace_reminder(&self, scope: Scope<'_>, state: &ReminderState) -> JournalResult<()> {
+    pub(super) async fn replace_reminder(
+        &self,
+        scope: Scope<'_>,
+        state: &ReminderState,
+    ) -> JournalResult<()> {
         let result = self
             .client
             .put_item()
@@ -261,7 +292,8 @@ impl DynamoDBJournalStorage {
         key: &ActorKey<'_>,
     ) -> JournalResult<Vec<ReminderState>> {
         let items =
-            collect_pages(self.rows_with_prefix(&self.tables.reminders, key, REMINDER_PREFIX)).await?;
+            collect_pages(self.rows_with_prefix(&self.tables.reminders, key, REMINDER_PREFIX))
+                .await?;
         let mut active = Vec::new();
         for item in &items {
             let state = decode_reminder(item)?;
@@ -283,9 +315,12 @@ impl DynamoDBJournalStorage {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let round_size = i32::try_from(limit.div_ceil(DUE_BUCKETS as usize)).unwrap_or(i32::MAX).max(1);
+        let round_size = i32::try_from(limit.div_ceil(DUE_BUCKETS as usize))
+            .unwrap_or(i32::MAX)
+            .max(1);
         // Buckets with more due reminders than one round returned, with where to resume.
-        let mut open: Vec<(u64, Option<Item>)> = (0..DUE_BUCKETS).map(|bucket| (bucket, None)).collect();
+        let mut open: Vec<(u64, Option<Item>)> =
+            (0..DUE_BUCKETS).map(|bucket| (bucket, None)).collect();
         let mut due: Vec<(i64, ReminderState)> = Vec::new();
         let mut bytes = 0;
         while !open.is_empty() && due.len() < limit && bytes < DUE_POLL_BYTES {
@@ -304,15 +339,20 @@ impl DynamoDBJournalStorage {
                 round.spawn(async move { (bucket, query.send().await) });
             }
             while let Some(answered) = round.join_next().await {
-                let (bucket, page) = answered
-                    .map_err(|e| JournalError::Storage(format!("due-reminder query task failed: {e}")))?;
+                let (bucket, page) = answered.map_err(|e| {
+                    JournalError::Storage(format!("due-reminder query task failed: {e}"))
+                })?;
                 let page = page.map_err(sdk_err("query"))?;
                 for item in page.items() {
                     bytes += item_bytes(item);
                     // An undecodable row must not hide the healthy reminders behind it.
                     match decode_reminder(item) {
-                        Ok(state) => due.push((number_of(item, "next_fire_ms").unwrap_or(i64::MAX), state)),
-                        Err(error) => tracing::error!(%error, "Skipping undecodable stored reminder"),
+                        Ok(state) => {
+                            due.push((number_of(item, "next_fire_ms").unwrap_or(i64::MAX), state))
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "Skipping undecodable stored reminder")
+                        }
                     }
                 }
                 if let Some(resume) = page.last_evaluated_key() {

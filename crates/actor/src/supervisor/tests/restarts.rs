@@ -19,9 +19,7 @@
 //! Tests of restart policies, intensity and strategies.
 
 use super::common::{create_child_spec_sync, create_test_supervisor, test_actor_id};
-use crate::supervisor::{
-    RestartPolicy, SupervisionStrategy, SupervisorError, SupervisorEventType,
-};
+use crate::supervisor::{RestartPolicy, SupervisionStrategy, SupervisorError, SupervisorEventType};
 use crate::ActorId;
 
 #[tokio::test]
@@ -455,7 +453,10 @@ async fn a_temporary_child_never_exhausts_the_restart_budget() {
     )
     .await;
     supervisor
-        .add_child(create_child_spec_sync("temp".to_string(), RestartPolicy::Temporary))
+        .add_child(create_child_spec_sync(
+            "temp".to_string(),
+            RestartPolicy::Temporary,
+        ))
         .await
         .unwrap();
     let _ = event_rx.recv().await; // ChildStarted
@@ -492,7 +493,10 @@ async fn a_transient_child_exiting_normally_does_not_consume_the_budget() {
     )
     .await;
     supervisor
-        .add_child(create_child_spec_sync("t".to_string(), RestartPolicy::Transient))
+        .add_child(create_child_spec_sync(
+            "t".to_string(),
+            RestartPolicy::Transient,
+        ))
         .await
         .unwrap();
     let _ = event_rx.recv().await; // ChildStarted
@@ -531,7 +535,10 @@ async fn a_permanent_child_exhausts_the_restart_budget() {
     )
     .await;
     supervisor
-        .add_child(create_child_spec_sync("p".to_string(), RestartPolicy::Permanent))
+        .add_child(create_child_spec_sync(
+            "p".to_string(),
+            RestartPolicy::Permanent,
+        ))
         .await
         .unwrap();
     let _ = event_rx.recv().await; // ChildStarted

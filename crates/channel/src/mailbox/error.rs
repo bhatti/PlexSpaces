@@ -19,7 +19,9 @@ pub enum MailboxError {
     ///
     /// This is **transient**: the caller should retry after `retry_after_ms` milliseconds.
     /// Maps to gRPC `RESOURCE_EXHAUSTED` (code 8).
-    #[error("Mailbox is full (capacity={capacity}, depth={depth}); retry after {retry_after_ms}ms")]
+    #[error(
+        "Mailbox is full (capacity={capacity}, depth={depth}); retry after {retry_after_ms}ms"
+    )]
     Full {
         /// Current queue depth at time of error.
         depth: usize,
@@ -61,7 +63,9 @@ impl MailboxError {
             MailboxError::Full { .. } => MailboxErrorProto::MailboxErrorFull,
             MailboxError::StorageError(_) => MailboxErrorProto::MailboxErrorStorage,
             MailboxError::InvalidConfig(_) => MailboxErrorProto::MailboxErrorInvalidConfig,
-            MailboxError::PersistenceUnavailable(_) => MailboxErrorProto::MailboxErrorPersistenceUnavailable,
+            MailboxError::PersistenceUnavailable(_) => {
+                MailboxErrorProto::MailboxErrorPersistenceUnavailable
+            }
             MailboxError::Closed(_) => MailboxErrorProto::MailboxErrorClosed,
         }
     }
@@ -73,7 +77,11 @@ mod tests {
 
     #[test]
     fn code_maps_every_variant_to_its_proto_classification() {
-        let full = MailboxError::Full { depth: 3, capacity: 3, retry_after_ms: 100 };
+        let full = MailboxError::Full {
+            depth: 3,
+            capacity: 3,
+            retry_after_ms: 100,
+        };
         assert_eq!(full.code(), MailboxErrorProto::MailboxErrorFull);
         assert_eq!(
             MailboxError::StorageError("x".into()).code(),
@@ -95,7 +103,12 @@ mod tests {
 
     #[test]
     fn full_error_message_names_depth_capacity_and_retry_hint() {
-        let text = MailboxError::Full { depth: 7, capacity: 5, retry_after_ms: 250 }.to_string();
+        let text = MailboxError::Full {
+            depth: 7,
+            capacity: 5,
+            retry_after_ms: 250,
+        }
+        .to_string();
         assert!(text.contains("capacity=5") && text.contains("depth=7") && text.contains("250ms"));
     }
 }

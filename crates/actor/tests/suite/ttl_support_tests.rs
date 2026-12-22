@@ -79,7 +79,10 @@ async fn test_message_with_ttl_is_expired_after_ttl() {
     let message = create_test_message_with_ttl(b"test".to_vec(), Duration::from_millis(10));
 
     // Message should be expired once the TTL has elapsed
-    assert!(is_message_expired(&message, created_at(&message) + Duration::from_millis(20)));
+    assert!(is_message_expired(
+        &message,
+        created_at(&message) + Duration::from_millis(20)
+    ));
 }
 
 #[tokio::test]
@@ -88,7 +91,10 @@ async fn test_message_without_ttl_is_not_expired() {
     let message = create_test_message(b"test".to_vec());
 
     // Message should not be expired (no TTL means never expires)
-    assert!(!is_message_expired(&message, created_at(&message) + Duration::from_secs(3600)));
+    assert!(!is_message_expired(
+        &message,
+        created_at(&message) + Duration::from_secs(3600)
+    ));
 }
 
 #[tokio::test]
@@ -97,7 +103,10 @@ async fn test_message_with_ttl_not_expired_before_ttl() {
     let message = create_test_message_with_ttl(b"test".to_vec(), Duration::from_millis(100));
 
     // Message should not be expired before the TTL has elapsed
-    assert!(!is_message_expired(&message, created_at(&message) + Duration::from_millis(50)));
+    assert!(!is_message_expired(
+        &message,
+        created_at(&message) + Duration::from_millis(50)
+    ));
 }
 
 #[tokio::test]
@@ -125,10 +134,16 @@ async fn test_actor_ref_tell_with_ttl_message() {
         "node1".to_string(),
     )
     .expect("ttl test actor id should be valid");
-    let (mailbox_inner, mut mailbox_receiver) =
-        Mailbox::new(mailbox_config, actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mailbox_inner, mut mailbox_receiver) = Mailbox::new(
+        mailbox_config,
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
@@ -137,7 +152,10 @@ async fn test_actor_ref_tell_with_ttl_message() {
         "test".to_string(),
         "test".to_string(),
         Arc::clone(&mailbox),
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -159,7 +177,8 @@ async fn test_actor_ref_tell_with_ttl_message() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Create message with TTL
@@ -189,7 +208,10 @@ async fn test_expired_message_detected_by_helper() {
     assert!(!is_message_expired(&message, created_at(&message)));
 
     // Message should be expired once the TTL has elapsed
-    assert!(is_message_expired(&message, created_at(&message) + Duration::from_millis(10)));
+    assert!(is_message_expired(
+        &message,
+        created_at(&message) + Duration::from_millis(10)
+    ));
 }
 
 #[tokio::test]

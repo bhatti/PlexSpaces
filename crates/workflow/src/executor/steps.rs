@@ -45,17 +45,16 @@ impl WorkflowExecutor {
 
     /// Execute a single step with retry logic
     ///
-    /// ## Implementation
     /// - Detects step type (Task, Parallel, Map, etc.)
     /// - For Task: Runs the step through the step dispatcher
     /// - For Parallel: Executes branches concurrently
     /// - Respects retry policy if configured
     /// - Records step execution history
     ///
-    /// ## Returns
+    /// # Returns
     /// Step output on success
     ///
-    /// ## Errors
+    /// # Errors
     /// WorkflowError if step fails after all retries
     pub(super) async fn execute_step(
         &self,
@@ -242,7 +241,9 @@ impl WorkflowExecutor {
                 }
             }
         }
-        first_error.map_or(Ok(outputs), |message| Err(WorkflowError::Execution(message)))
+        first_error.map_or(Ok(outputs), |message| {
+            Err(WorkflowError::Execution(message))
+        })
     }
 
     /// Records the failure of a parallel or map step whose tasks failed with `error` (the
@@ -263,5 +264,4 @@ impl WorkflowExecutor {
         };
         self.fail_step(ctx, step_exec_id, &message, error).await
     }
-
 }

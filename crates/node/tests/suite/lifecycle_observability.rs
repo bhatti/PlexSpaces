@@ -84,9 +84,16 @@ async fn test_lifecycle_event_full_spawn_sequence() {
     // Create and spawn actor
     let behavior = Box::new(MockBehavior::new());
     let actor_id = test_runtime_actor_id("spawn-test-actor", "test-node");
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let actor = Actor::new(
         actor_id.clone(),
         behavior,
@@ -105,8 +112,7 @@ async fn test_lifecycle_event_full_spawn_sequence() {
     // Receive Created event
     let created_event = {
         let result: Result<Option<ActorLifecycleEvent>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(
-            EVENT_TIMEOUT, event_rx.recv()).await;
+            tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv()).await;
         result
             .expect("Timeout waiting for Created event")
             .expect("Channel closed before receiving Created event")
@@ -122,8 +128,7 @@ async fn test_lifecycle_event_full_spawn_sequence() {
     // Receive Starting event
     let starting_event = {
         let result: Result<Option<ActorLifecycleEvent>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(
-            EVENT_TIMEOUT, event_rx.recv()).await;
+            tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv()).await;
         result
             .expect("Timeout waiting for Starting event")
             .expect("Channel closed before receiving Starting event")
@@ -139,8 +144,7 @@ async fn test_lifecycle_event_full_spawn_sequence() {
     // Receive Activated event
     let activated_event = {
         let result: Result<Option<ActorLifecycleEvent>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(
-            EVENT_TIMEOUT, event_rx.recv()).await;
+            tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv()).await;
         result
             .expect("Timeout waiting for Activated event")
             .expect("Channel closed before receiving Activated event")
@@ -198,9 +202,16 @@ async fn test_lifecycle_event_subscription_receives_termination() {
     // Create and spawn actor
     let behavior = Box::new(MockBehavior::new());
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let actor = Actor::new(
         actor_id.clone(),
         behavior,
@@ -218,8 +229,7 @@ async fn test_lifecycle_event_subscription_receives_termination() {
 
     // Skip the spawn lifecycle events (Created, Starting, Activated)
     for _ in 0..3 {
-        tokio::time::timeout(
-            EVENT_TIMEOUT, event_rx.recv())
+        tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
             .await
             .expect("Timeout waiting for spawn event")
             .expect("Channel closed before receiving spawn event");
@@ -238,8 +248,7 @@ async fn test_lifecycle_event_subscription_receives_termination() {
     let processing_future = async {
         tokio::task::yield_now().await;
     };
-    tokio::time::timeout(
-            EVENT_TIMEOUT, processing_future)
+    tokio::time::timeout(EVENT_TIMEOUT, processing_future)
         .await
         .expect("Message processing should complete quickly");
 
@@ -268,17 +277,19 @@ async fn test_lifecycle_event_subscription_receives_termination() {
             reason: "normal".to_string(),
         })),
     };
-    actor_registry
-        .publish_lifecycle_event(lifecycle_event);
+    actor_registry.publish_lifecycle_event(lifecycle_event);
 
     // Also trigger termination handling for monitors/links
     actor_registry
-        .handle_actor_termination(&super::test_helpers::helper_ctx(&actor_id), &actor_id, ExitReason::Normal)
+        .handle_actor_termination(
+            &super::test_helpers::helper_ctx(&actor_id),
+            &actor_id,
+            ExitReason::Normal,
+        )
         .await;
 
     // Wait for lifecycle event (should be Terminated)
-    let event = tokio::time::timeout(
-            EVENT_TIMEOUT, event_rx.recv())
+    let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
         .await
         .expect("Timeout waiting for lifecycle event")
         .expect("Channel closed before receiving event");
@@ -333,9 +344,16 @@ async fn test_lifecycle_event_multicast_to_multiple_subscribers() {
     // Create and spawn actor
     let behavior = Box::new(MockBehavior::new());
     let actor_id = test_runtime_actor_id("multicast-actor", "test-node");
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let actor = Actor::new(
         actor_id.clone(),
         behavior,
@@ -353,22 +371,17 @@ async fn test_lifecycle_event_multicast_to_multiple_subscribers() {
 
     // Skip spawn lifecycle events (Created, Starting, Activated) for all 3 subscribers
     for _ in 0..3 {
-        tokio::time::timeout(
-            EVENT_TIMEOUT,
-            prometheus_rx.recv(),
-        )
-        .await
-        .expect("Prometheus spawn event timeout")
-        .expect("Prometheus channel closed");
+        tokio::time::timeout(EVENT_TIMEOUT, prometheus_rx.recv())
+            .await
+            .expect("Prometheus spawn event timeout")
+            .expect("Prometheus channel closed");
 
-        tokio::time::timeout(
-            EVENT_TIMEOUT, statsd_rx.recv())
+        tokio::time::timeout(EVENT_TIMEOUT, statsd_rx.recv())
             .await
             .expect("StatsD spawn event timeout")
             .expect("StatsD channel closed");
 
-        tokio::time::timeout(
-            EVENT_TIMEOUT, otel_rx.recv())
+        tokio::time::timeout(EVENT_TIMEOUT, otel_rx.recv())
             .await
             .expect("OpenTelemetry spawn event timeout")
             .expect("OpenTelemetry channel closed");
@@ -398,31 +411,29 @@ async fn test_lifecycle_event_multicast_to_multiple_subscribers() {
             reason: "normal".to_string(),
         })),
     };
-    actor_registry
-        .publish_lifecycle_event(lifecycle_event);
+    actor_registry.publish_lifecycle_event(lifecycle_event);
 
     // Also trigger termination handling for monitors/links
     actor_registry
-        .handle_actor_termination(&super::test_helpers::helper_ctx(&actor_id), &actor_id, ExitReason::Normal)
+        .handle_actor_termination(
+            &super::test_helpers::helper_ctx(&actor_id),
+            &actor_id,
+            ExitReason::Normal,
+        )
         .await;
 
     // All three subscribers should receive the Terminated event
-    let prometheus_event =
-        tokio::time::timeout(
-            EVENT_TIMEOUT, prometheus_rx.recv())
-            .await
-            .expect("Prometheus timeout")
-            .expect("Prometheus channel closed");
+    let prometheus_event = tokio::time::timeout(EVENT_TIMEOUT, prometheus_rx.recv())
+        .await
+        .expect("Prometheus timeout")
+        .expect("Prometheus channel closed");
 
-    let statsd_event =
-        tokio::time::timeout(
-            EVENT_TIMEOUT, statsd_rx.recv())
-            .await
-            .expect("StatsD timeout")
-            .expect("StatsD channel closed");
+    let statsd_event = tokio::time::timeout(EVENT_TIMEOUT, statsd_rx.recv())
+        .await
+        .expect("StatsD timeout")
+        .expect("StatsD channel closed");
 
-    let otel_event = tokio::time::timeout(
-            EVENT_TIMEOUT, otel_rx.recv())
+    let otel_event = tokio::time::timeout(EVENT_TIMEOUT, otel_rx.recv())
         .await
         .expect("OpenTelemetry timeout")
         .expect("OpenTelemetry channel closed");
@@ -479,9 +490,16 @@ async fn test_lifecycle_event_timestamps() {
     // Create and spawn actor
     let behavior = Box::new(MockBehavior::new());
     let actor_id = test_runtime_actor_id("timestamp-actor", "test-node");
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let actor = Actor::new(
         actor_id.clone(),
         behavior,
@@ -501,8 +519,7 @@ async fn test_lifecycle_event_timestamps() {
     drop(actor_ref);
 
     // Receive event
-    let event = tokio::time::timeout(
-            EVENT_TIMEOUT, event_rx.recv())
+    let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
         .await
         .expect("Timeout")
         .expect("Channel closed");
@@ -550,14 +567,23 @@ async fn test_lifecycle_event_unsubscribe() {
 
     // Subscribe, then unsubscribe that subscription
     let mut subscription = subscribe_all(&node).await;
-    node.unsubscribe_lifecycle_events(subscription.id).await.unwrap();
+    node.unsubscribe_lifecycle_events(subscription.id)
+        .await
+        .unwrap();
 
     // Create and spawn actor
     let behavior = Box::new(MockBehavior::new());
     let actor_id = test_runtime_actor_id("unsubscribe-actor", "test-node");
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let actor = Actor::new(
         actor_id.clone(),
         behavior,
@@ -647,8 +673,7 @@ async fn test_remote_actor_termination_with_lifecycle_events() {
     let server_ready = async {
         tokio::task::yield_now().await;
     };
-    tokio::time::timeout(
-            EVENT_TIMEOUT, server_ready)
+    tokio::time::timeout(EVENT_TIMEOUT, server_ready)
         .await
         .expect("Server should start quickly");
     let node2_address = format!("http://{}", bound_addr);
@@ -683,9 +708,16 @@ async fn test_remote_actor_termination_with_lifecycle_events() {
     // Spawn actor on node2
     let behavior = Box::new(MockBehavior::new());
     let actor_id = ActorId::new("remote-worker", "gen_server", "default", "node2").unwrap();
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let actor = Actor::new(
         actor_id.clone(),
         behavior,
@@ -703,13 +735,10 @@ async fn test_remote_actor_termination_with_lifecycle_events() {
 
     // Skip spawn lifecycle events (Created, Starting, Activated)
     for _ in 0..3 {
-        let _: ActorLifecycleEvent = tokio::time::timeout(
-            EVENT_TIMEOUT,
-            node2_event_rx.recv(),
-        )
-        .await
-        .expect("Timeout waiting for spawn event")
-        .expect("Channel closed before receiving spawn event");
+        let _: ActorLifecycleEvent = tokio::time::timeout(EVENT_TIMEOUT, node2_event_rx.recv())
+            .await
+            .expect("Timeout waiting for spawn event")
+            .expect("Channel closed before receiving spawn event");
     }
 
     // Send message and terminate
@@ -723,8 +752,7 @@ async fn test_remote_actor_termination_with_lifecycle_events() {
     let processing_future = async {
         tokio::task::yield_now().await;
     };
-    tokio::time::timeout(
-            EVENT_TIMEOUT, processing_future)
+    tokio::time::timeout(EVENT_TIMEOUT, processing_future)
         .await
         .expect("Message processing should complete quickly");
     // Terminate actor on node2
@@ -752,17 +780,19 @@ async fn test_remote_actor_termination_with_lifecycle_events() {
             reason: "normal".to_string(),
         })),
     };
-    actor_registry_node2
-        .publish_lifecycle_event(lifecycle_event);
+    actor_registry_node2.publish_lifecycle_event(lifecycle_event);
 
     // Also trigger termination handling for monitors/links
     actor_registry_node2
-        .handle_actor_termination(&super::test_helpers::helper_ctx(&actor_id), &actor_id, ExitReason::Normal)
+        .handle_actor_termination(
+            &super::test_helpers::helper_ctx(&actor_id),
+            &actor_id,
+            ExitReason::Normal,
+        )
         .await;
 
     // Receive Terminated event from node2's local subscription
-    let event = tokio::time::timeout(
-            EVENT_TIMEOUT, node2_event_rx.recv())
+    let event = tokio::time::timeout(EVENT_TIMEOUT, node2_event_rx.recv())
         .await
         .expect("Timeout waiting for lifecycle event")
         .expect("Channel closed before receiving event");

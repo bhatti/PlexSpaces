@@ -100,21 +100,8 @@ pub mod application_deploy_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /** Deploy an application (like AWS Lambda deploy)
-
- ## Purpose
- Deploy an entire application to the node. Handles:
- - WASM module deployment (if WASM application)
- - Application configuration parsing
- - Supervisor tree initialization
- - Application registration and startup
-
- ## Workflow
- 1. Load WASM module (if provided)
- 2. Parse application config
- 3. Initialize supervisor tree
- 4. Start root supervisor
- 5. Register application with ApplicationManager
+        /** Deploy a whole application (like a Lambda deploy): load the WASM module if given, parse the config,
+ build and start the supervisor tree, and register it with the ApplicationManager.
 */
         pub async fn deploy_application(
             &mut self,
@@ -160,21 +147,8 @@ pub mod application_deploy_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with ApplicationDeployServiceServer.
     #[async_trait]
     pub trait ApplicationDeployService: std::marker::Send + std::marker::Sync + 'static {
-        /** Deploy an application (like AWS Lambda deploy)
-
- ## Purpose
- Deploy an entire application to the node. Handles:
- - WASM module deployment (if WASM application)
- - Application configuration parsing
- - Supervisor tree initialization
- - Application registration and startup
-
- ## Workflow
- 1. Load WASM module (if provided)
- 2. Parse application config
- 3. Initialize supervisor tree
- 4. Start root supervisor
- 5. Register application with ApplicationManager
+        /** Deploy a whole application (like a Lambda deploy): load the WASM module if given, parse the config,
+ build and start the supervisor tree, and register it with the ApplicationManager.
 */
         async fn deploy_application(
             &self,

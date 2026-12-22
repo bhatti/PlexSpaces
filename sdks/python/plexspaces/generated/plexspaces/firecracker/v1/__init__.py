@@ -29,15 +29,7 @@ if TYPE_CHECKING:
 
 class VmState(betterproto.Enum):
     """
-    VM state enumeration
-
-     ## Purpose
-     Tracks VM lifecycle state for management and monitoring.
-
-     ## State Transitions
-     Created -> Booting -> Running -> [Paused -> Running]
-                                    -> [Stopping -> Stopped]
-                                    -> [Failed]
+    VM lifecycle: Created -> Booting -> Running -> (Paused <-> Running) -> Stopping -> Stopped, or Failed.
     """
 
     UNSPECIFIED = 0
@@ -69,22 +61,8 @@ class FirecrackerErrorCode(betterproto.Enum):
 @dataclass(eq=False, repr=False)
 class VmConfig(betterproto.Message):
     """
-    VM configuration specification
-
-     ## Purpose
-     Defines complete configuration for a Firecracker microVM including
-     resources, boot parameters, and networking.
-
-     ## Why This Exists
-     - Type-safe VM specification
-     - Version-compatible VM configs
-     - Enables VM templates
-     - Supports resource quotas
-
-     ## Design Notes
-     - vm_id uses ULID for sortability
-     - vcpu_count limited to 1-32 (Firecracker limit)
-     - mem_size_mib limited to 128-32768 (practical limits)
+    Complete microVM configuration: resources, boot parameters and networking.
+     Limits: vcpu_count 1-32 (Firecracker's), mem_size_mib 128-32768 (practical).
     """
 
     vm_id: str = betterproto.string_field(1)
@@ -129,13 +107,7 @@ class BootSource(betterproto.Message):
     """
     Boot source configuration (kernel + initrd)
 
-     ## Purpose
      Specifies kernel image and boot parameters for VM.
-
-     ## Why This Exists
-     - Different VMs may use different kernels
-     - Boot args customize VM behavior
-     - Initrd optional for faster boot
     """
 
     kernel_image_path: str = betterproto.string_field(1)
@@ -153,14 +125,7 @@ class Drive(betterproto.Message):
     """
     Drive configuration (rootfs, data drives)
 
-     ## Purpose
      Defines disk drives attached to VM (root filesystem, data volumes).
-
-     ## Why This Exists
-     - VMs need persistent storage
-     - Separate system (rootfs) from data drives
-     - Support read-only drives (immutable infrastructure)
-     - Enable drive snapshots
     """
 
     drive_id: str = betterproto.string_field(1)
@@ -184,14 +149,7 @@ class NetworkInterface(betterproto.Message):
     """
     Network interface configuration
 
-     ## Purpose
      Defines TAP device attachment for VM networking.
-
-     ## Why This Exists
-     - VMs need network connectivity
-     - TAP devices provide L2 bridging
-     - MAC address for ARP/DHCP
-     - Rate limiting for fair sharing
     """
 
     iface_id: str = betterproto.string_field(1)
@@ -213,15 +171,7 @@ class NetworkInterface(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class RateLimiter(betterproto.Message):
     """
-    Rate limiter configuration (token bucket algorithm)
-
-     ## Purpose
-     Implements token bucket rate limiting for network/disk I/O.
-
-     ## Why This Exists
-     - Prevent noisy neighbor problems
-     - Fair resource sharing
-     - QoS guarantees
+    Token-bucket rate limit for network or disk I/O, so one VM cannot starve its neighbours.
     """
 
     bandwidth: "TokenBucket" = betterproto.message_field(1)
@@ -234,36 +184,19 @@ class RateLimiter(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class TokenBucket(betterproto.Message):
     """
-    Token bucket for rate limiting
-
-     ## Purpose
-     Defines token bucket parameters for rate limiting.
-
-     ## Why This Exists
-     - Industry standard algorithm (used by Linux tc)
-     - Allows bursts while limiting average rate
+    Token bucket: allows bursts up to `size` while limiting the average rate.
     """
 
     size: int = betterproto.uint64_field(1)
     """Bucket size (maximum burst)"""
 
     refill_time: int = betterproto.uint64_field(2)
-    """Refill rate (tokens per millisecond)"""
+    """Milliseconds to refill the whole bucket (Firecracker's refill_time)."""
 
 
 @dataclass(eq=False, repr=False)
 class ResourceLimits(betterproto.Message):
-    """
-    Resource limits and quotas
-
-     ## Purpose
-     Enforces resource limits on VMs to prevent resource exhaustion.
-
-     ## Why This Exists
-     - Multi-tenancy requires isolation
-     - Prevent single VM from consuming all resources
-     - Enable capacity planning
-    """
+    """Per-VM quotas so one tenant's VM cannot consume the host."""
 
     max_memory_mib: int = betterproto.uint32_field(1)
     """Maximum memory (MiB)"""
@@ -283,18 +216,7 @@ class ResourceLimits(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class VmInstance(betterproto.Message):
-    """
-    VM instance metadata
-
-     ## Purpose
-     Represents a running or stopped VM instance with full state.
-
-     ## Why This Exists
-     - Track VM lifecycle
-     - Monitor resource usage
-     - Enable VM discovery
-     - Support debugging
-    """
+    """A VM instance, running or stopped, with its full state."""
 
     vm_id: str = betterproto.string_field(1)
     """VM identifier (ULID)"""
@@ -321,13 +243,7 @@ class VmInstance(betterproto.Message):
     """Socket path for Firecracker API"""
 
     application_id: str = betterproto.string_field(9)
-    """
-    Application deployed to this VM (if any)
-    
-     ## Purpose
-     Tracks which application is running in this VM.
-     VMs contain entire applications, not individual actors.
-    """
+    """Application deployed to this VM, if any."""
 
     resource_usage: "ResourceUsage" = betterproto.message_field(10)
     """Resource usage"""
@@ -338,18 +254,7 @@ class VmInstance(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class ResourceUsage(betterproto.Message):
-    """
-    Resource usage metrics
-
-     ## Purpose
-     Tracks actual resource consumption by VM.
-
-     ## Why This Exists
-     - Capacity planning
-     - Cost allocation
-     - Anomaly detection
-     - Scaling decisions
-    """
+    """Measured resource use of a VM."""
 
     memory_used_mib: int = betterproto.uint32_field(1)
     """Memory used (MiB)"""
@@ -512,11 +417,7 @@ class ListVmsResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class DeployApplicationRequest(betterproto.Message):
     """
-    DeployApplication request
-
-     ## Purpose
-     Deploys a complete PlexSpaces application to a VM.
-     Application includes framework runtime, WASM modules, and configuration.
+    DeployApplication request: see the RPC for what the runtime does today.
     """
 
     request_id: str = betterproto.string_field(1)
@@ -528,13 +429,7 @@ class DeployApplicationRequest(betterproto.Message):
 
     application_bundle: bytes = betterproto.bytes_field(4)
     """
-    Application bundle (framework + actors + config)
-    
-     Contains:
-     - Framework runtime binary
-     - WASM modules (actor implementations)
-     - Application configuration
-     - Dependencies
+    Application bundle: framework runtime binary, WASM modules, config and dependencies.
     """
 
     application_config_json: str = betterproto.string_field(5)
@@ -573,18 +468,7 @@ class UndeployApplicationResponse(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class FirecrackerError(betterproto.Message):
-    """
-    Firecracker error
-
-     ## Purpose
-     Structured error information for VM operations.
-
-     ## Why This Exists
-     - Type-safe error handling
-     - Localized error messages
-     - Error categorization
-     - Debugging context
-    """
+    """Structured error for VM operations."""
 
     code: "FirecrackerErrorCode" = betterproto.enum_field(1)
     message: str = betterproto.string_field(2)

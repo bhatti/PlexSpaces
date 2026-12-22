@@ -16,18 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Facet configuration helpers: proto `Facet` messages to facet instances.
-//!
-//! Used by supervisors, WASM/Rust applications and the SDK to turn the
-//! `map<string, string>` config of a proto facet into the JSON config the
-//! facet registry expects, and to read per-facet sections of an actor config.
+//! Turns proto `Facet` messages (a type name plus a `map<string, string>` config) into facet
+//! instances through the `FacetRegistry`. Supervisors use it to attach the facets declared in a
+//! `ChildSpec`. Config values that parse as JSON become JSON; anything else stays a string.
 
 use plexspaces_facet::{Facet, FacetError, FacetRegistry};
 use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Return the config object for a specific facet type or an empty object when absent.
+/// The config section for `facet_type`, or an empty object when absent.
 pub fn facet_config_value(config: &Value, facet_type: &str) -> Value {
     config
         .get(facet_type)
@@ -35,7 +33,7 @@ pub fn facet_config_value(config: &Value, facet_type: &str) -> Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// Build the canonical default virtual actor facet config.
+/// The `virtual_actor` config section, or the default idle timeout and activation strategy.
 pub fn default_virtual_actor_facet_config(config: Option<&Value>) -> Value {
     use plexspaces_common::to_config_str;
     use plexspaces_common::virtual_actor_config::{
@@ -54,26 +52,13 @@ pub fn default_virtual_actor_facet_config(config: Option<&Value>) -> Value {
         })
 }
 
-/// Convert proto Facet configuration to facet instance
-///
-/// ## Purpose
-/// Creates a facet instance from proto Facet configuration using FacetRegistry.
-/// This is used by supervisors to automatically attach facets from ChildSpec.
-///
-/// ## Arguments
-/// * `proto_facet` - Proto Facet configuration
-/// * `facet_registry` - FacetRegistry to create facet instances
-///
-/// ## Returns
-/// `Ok(Box<dyn Facet>)` if facet was created successfully
-/// `Err(FacetError)` if facet type not found or creation failed
+/// Creates one facet from its proto declaration. Fails if the type is unknown or creation fails.
 pub async fn create_facet_from_proto(
     proto_facet: &ProtoFacet,
     facet_registry: &FacetRegistry,
 ) -> Result<Box<dyn Facet>, FacetError> {
     let facet_type = &proto_facet.r#type;
 
-    // Convert proto config (map<string, string>) to serde_json::Value
     let config_value = proto_config_to_value(&proto_facet.config);
 
     let facet = facet_registry
@@ -83,21 +68,15 @@ pub async fn create_facet_from_proto(
     Ok(facet)
 }
 
-/// Convert proto config map to serde_json::Value
-///
-/// ## Purpose
-/// Converts proto's `map<string, string>` to `serde_json::Value` for facet configuration.
-/// This is a simple, straightforward conversion that preserves all key-value pairs.
+/// Converts the proto string map to a JSON object, parsing each value as JSON when it is valid.
 fn proto_config_to_value(config_map: &HashMap<String, String>) -> Value {
     let mut map = serde_json::Map::new();
     for (key, value) in config_map {
-        // Try to parse value as JSON, fallback to string if not valid JSON
         match serde_json::from_str::<Value>(value) {
             Ok(json_value) => {
                 map.insert(key.clone(), json_value);
             }
             Err(_) => {
-                // Not valid JSON, treat as string
                 map.insert(key.clone(), Value::String(value.clone()));
             }
         }
@@ -125,13 +104,19 @@ pub async fn create_facets_from_proto(
 ) -> Result<Vec<Box<dyn Facet>>, FacetCreateError> {
     let mut facets = Vec::with_capacity(proto_facets.len());
     for proto_facet in proto_facets {
-        let facet = create_facet_from_proto(proto_facet, facet_registry).await.map_err(|source| {
-            FacetCreateError { facet_type: proto_facet.r#type.clone(), source }
-        })?;
+        let facet = create_facet_from_proto(proto_facet, facet_registry)
+            .await
+            .map_err(|source| FacetCreateError {
+                facet_type: proto_facet.r#type.clone(),
+                source,
+            })?;
         facets.push(facet);
     }
     if tracing::enabled!(tracing::Level::TRACE) && !facets.is_empty() {
-        tracing::trace!(created = facets.len(), "Created facets from proto configurations");
+        tracing::trace!(
+            created = facets.len(),
+            "Created facets from proto configurations"
+        );
     }
     Ok(facets)
 }
@@ -143,7 +128,10 @@ pub fn validate_facet_types(
     facet_registry: &FacetRegistry,
 ) -> Result<(), FacetCreateError> {
     let known = facet_registry.list_types();
-    match proto_facets.iter().find(|facet| !known.contains(&facet.r#type)) {
+    match proto_facets
+        .iter()
+        .find(|facet| !known.contains(&facet.r#type))
+    {
         None => Ok(()),
         Some(facet) => Err(FacetCreateError {
             facet_type: facet.r#type.clone(),
@@ -309,23 +297,36 @@ mod tests {
         ];
 
         // One unknown type fails the whole set: no child runs without a declared facet.
-        let failed = create_facets_from_proto(&proto_facets, &registry).await.err().unwrap();
+        let failed = create_facets_from_proto(&proto_facets, &registry)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(failed.facet_type, "nonexistent");
         assert!(matches!(failed.source, FacetError::NotFound(_)));
 
         let known = [proto_facets[0].clone(), proto_facets[2].clone()];
-        assert_eq!(create_facets_from_proto(&known, &registry).await.ok().unwrap().len(), 2);
+        assert_eq!(
+            create_facets_from_proto(&known, &registry)
+                .await
+                .ok()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn validation_names_the_first_declared_type_the_registry_lacks() {
         let mut registry = FacetRegistry::new();
         registry.register("test".to_string(), Arc::new(TestFacetFactory));
-        let facet = |t: &str| ProtoFacet { r#type: t.to_string(), ..Default::default() };
+        let facet = |t: &str| ProtoFacet {
+            r#type: t.to_string(),
+            ..Default::default()
+        };
 
         assert!(validate_facet_types(&[facet("test")], &registry).is_ok());
-        let missing = validate_facet_types(&[facet("test"), facet("a"), facet("b")], &registry)
-            .unwrap_err();
+        let missing =
+            validate_facet_types(&[facet("test"), facet("a"), facet("b")], &registry).unwrap_err();
         assert_eq!(missing.facet_type, "a");
         assert!(matches!(missing.source, FacetError::NotFound(_)));
     }

@@ -79,10 +79,7 @@ async fn ensure_table(client: &Client, table_name: &str) -> Result<(), String> {
     wait_for_table_active(client, table_name).await
 }
 
-async fn create_table(
-    client: &Client,
-    table_name: &str,
-) -> Result<(), SdkError<CreateTableError>> {
+async fn create_table(client: &Client, table_name: &str) -> Result<(), SdkError<CreateTableError>> {
     let key = |name: &str, key_type: KeyType| {
         KeySchemaElement::builder()
             .attribute_name(name)

@@ -70,7 +70,10 @@ fn rss_kib() -> u64 {
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
         .expect("ps runs");
-    String::from_utf8_lossy(&out.stdout).trim().parse().expect("ps prints a number")
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("ps prints a number")
 }
 
 /// Memory the container's cgroup charges (anonymous plus shared file pages, each counted once),
@@ -82,7 +85,10 @@ fn cgroup_kib() -> Option<u64> {
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 async fn spawn(
@@ -94,15 +100,31 @@ async fn spawn(
     let name = format!("{}-{index}", guest.class);
     let actor_id = ActorId::new(&name, guest.class, "bench-ns", "bench-node").unwrap();
     let spec = ActorSpawnSpec {
-        identity: Some(ActorIdentity { name: name.clone(), actor_type: guest.class.to_string() }),
+        identity: Some(ActorIdentity {
+            name: name.clone(),
+            actor_type: guest.class.to_string(),
+        }),
         role: guest.class.to_string(),
         ..Default::default()
     };
     let init = wasm_init_payload(&spec, &actor_id);
     runtime
         .instantiate(
-            module, actor_id, &init, config(), None, None, None, None, None, None, None, None,
-            None, None, None,
+            module,
+            actor_id,
+            &init,
+            config(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap_or_else(|e| panic!("instantiating actor {index} failed: {e}"))
@@ -149,7 +171,10 @@ async fn measure(guest: &Guest, actors: usize, messages: usize) {
     let mean_spawn = rest.iter().sum::<Duration>() / rest.len().max(1) as u32;
     let physical = match (cgroup_before, cgroup_after) {
         (Some(before), Some(after)) => {
-            format!(" cgroup_per_actor={}KiB", after.saturating_sub(before) / actors as u64)
+            format!(
+                " cgroup_per_actor={}KiB",
+                after.saturating_sub(before) / actors as u64
+            )
         }
         _ => String::new(),
     };
@@ -204,10 +229,14 @@ fn main() {
     }
     let only = std::env::var("WASM_FOOTPRINT_GUEST").ok();
     assert!(
-        only.as_deref().is_none_or(|o| guests.iter().any(|g| g.label == o)),
+        only.as_deref()
+            .is_none_or(|o| guests.iter().any(|g| g.label == o)),
         "WASM_FOOTPRINT_GUEST must be `rust` or `python`"
     );
-    for guest in guests.iter().filter(|g| only.as_deref().is_none_or(|o| o == g.label)) {
+    for guest in guests
+        .iter()
+        .filter(|g| only.as_deref().is_none_or(|o| o == g.label))
+    {
         runtime.block_on(measure(guest, actors, messages));
     }
 }

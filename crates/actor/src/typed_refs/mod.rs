@@ -16,41 +16,26 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! High-level typed actor references for OTP-style behaviors
+//! Typed wrappers around [`ActorRef`](crate::ActorRef), one per behavior kind, so callers do
+//! not build [`Message`](crate::Message) values by hand.
 //!
-//! ## Purpose
-//! Provides typed wrappers around [`ActorRef`](crate::ActorRef) for each behavior pattern:
-//! - [`WorkflowRef`]: Durable workflow operations (run/signal/query)
-//! - [`GenServerRef`]: Request-reply (call/cast) operations
-//! - [`FsmRef`]: State machine transitions and queries
-//! - [`EventRef`]: Fire-and-forget event emission
+//! - [`GenServerRef`]: `call` (request-reply) and `cast` (fire-and-forget).
+//! - [`FsmRef`]: state transitions and state queries.
+//! - [`EventRef`]: fire-and-forget events.
+//! - [`WorkflowRef`]: `run`, `signal` and `query` on a durable workflow.
 //!
-//! ## Design Philosophy
-//! These wrappers eliminate manual [`Message`](crate::Message) construction and provide:
-//! - **Typed API**: Generic methods with automatic serialization
-//! - **Clean Syntax**: `server.call("op", &req)` instead of manual Message
-//! - **Per-operation timeouts**: Each method has sensible defaults with `*_with_timeout` variants
-//! - **Consistent Error Handling**: Each ref type has its own error enum
+//! Each method takes the caller's `RequestContext`, serializes the payload as JSON, and sets
+//! `message_type` to the operation name (FSM and workflow add a prefix such as `fsm_event:` or
+//! `workflow_signal:`). Calls that wait use `ask` with a default timeout and have a
+//! `*_with_timeout` variant. Each ref has its own error enum.
 //!
-//! ## Example
 //! ```ignore
-//! use plexspaces_actor::{WorkflowRef, GenServerRef, FsmRef, EventRef};
-//!
-//! // Workflow: durable execution
-//! let result: Output = workflow.run(&input).await?;
-//! workflow.signal("approve", &data).await?;
-//! let status: Status = workflow.query("status").await?;
-//!
-//! // GenServer: request-reply
-//! let result: Response = server.call("process", &request).await?;
-//! server.cast("log", &data).await?;
-//!
-//! // FSM: state transitions
-//! fsm.transition("submit", &order).await?;
-//! let state: State = fsm.query_state().await?;
-//!
-//! // Event: fire-and-forget
-//! logger.emit("user_login", &event).await?;
+//! let result: Response = server.call(&ctx, "process", &request).await?;
+//! server.cast(&ctx, "log", &data).await?;
+//! fsm.transition(&ctx, "submit", &order).await?;
+//! let state: State = fsm.query_state(&ctx).await?;
+//! logger.emit(&ctx, "user_login", &event).await?;
+//! let out: Output = workflow.run(&ctx, &input).await?;
 //! ```
 //!
 //! ## Module map

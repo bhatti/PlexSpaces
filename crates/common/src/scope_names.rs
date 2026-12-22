@@ -40,8 +40,12 @@ pub const INTERNAL_PUBLICATION_TENANT: &str = "plexspaces";
 ///
 /// Decision: a name is reserved by rejecting it at every door where a tenant is claimed or
 /// stored from outside (docs/security.md, "Reserved tenant names").
-pub const RESERVED_TENANT_NAMES: [&str; 4] =
-    ["plexspaces-node", "__other__", "system", INTERNAL_PUBLICATION_TENANT];
+pub const RESERVED_TENANT_NAMES: [&str; 4] = [
+    "plexspaces-node",
+    "__other__",
+    "system",
+    INTERNAL_PUBLICATION_TENANT,
+];
 
 /// Why a tenant or namespace name is not acceptable.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -88,7 +92,9 @@ pub fn validate_tenant_name(name: &str, auth_enabled: bool) -> Result<(), ScopeN
         return Err(ScopeNameError::Empty);
     }
     check_charset(name)?;
-    let reserved = RESERVED_TENANT_NAMES.iter().any(|r| r.eq_ignore_ascii_case(name));
+    let reserved = RESERVED_TENANT_NAMES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(name));
     if reserved || (auth_enabled && name.eq_ignore_ascii_case(NO_AUTH_TENANT_ID)) {
         return Err(ScopeNameError::Reserved);
     }
@@ -219,7 +225,12 @@ pub fn namespaces_grant_lists(held: &[String], admin: bool) -> Option<Vec<String
     if namespace_grant_covers(held, admin, "") {
         return None;
     }
-    Some(held.iter().filter(|entry| !entry.is_empty()).cloned().collect())
+    Some(
+        held.iter()
+            .filter(|entry| !entry.is_empty())
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Header the auth layers stamp with the authenticated tenant.
@@ -288,8 +299,14 @@ mod tests {
     #[test]
     fn normalized_lists_are_sorted_deduplicated_and_subsumed_by_the_wildcard() {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(normalize_namespace_entries(&list(&["b", "a", "b"])), list(&["a", "b"]));
-        assert_eq!(normalize_namespace_entries(&list(&["b", "*", "a"])), list(&["*"]));
+        assert_eq!(
+            normalize_namespace_entries(&list(&["b", "a", "b"])),
+            list(&["a", "b"])
+        );
+        assert_eq!(
+            normalize_namespace_entries(&list(&["b", "*", "a"])),
+            list(&["*"])
+        );
         assert!(normalize_namespace_entries(&[]).is_empty());
     }
 
@@ -318,7 +335,10 @@ mod tests {
             Err(NamespaceListError::Entry(ScopeNameError::InvalidCharacters))
         );
         let many = vec!["a".to_string(); MAX_NAMESPACE_ENTRIES + 1];
-        assert_eq!(validate_explicit_namespaces(&many), Err(NamespaceListError::TooMany));
+        assert_eq!(
+            validate_explicit_namespaces(&many),
+            Err(NamespaceListError::TooMany)
+        );
     }
 
     #[test]
@@ -341,7 +361,10 @@ mod tests {
             Err(NamespaceListError::Entry(ScopeNameError::TooLong))
         );
         let many = vec!["a".to_string(); MAX_NAMESPACE_ENTRIES + 1];
-        assert_eq!(validate_namespace_entries(&many), Err(NamespaceListError::TooMany));
+        assert_eq!(
+            validate_namespace_entries(&many),
+            Err(NamespaceListError::TooMany)
+        );
         assert!(validate_namespace_entries(&many[..MAX_NAMESPACE_ENTRIES]).is_ok());
     }
 
@@ -356,10 +379,22 @@ mod tests {
     #[test]
     fn malformed_names_are_rejected() {
         assert_eq!(validate_tenant_name("", false), Err(ScopeNameError::Empty));
-        assert_eq!(validate_tenant_name(&"a".repeat(129), false), Err(ScopeNameError::TooLong));
-        assert_eq!(validate_tenant_name("a b", false), Err(ScopeNameError::InvalidCharacters));
-        assert_eq!(validate_namespace_name("a/b"), Err(ScopeNameError::InvalidCharacters));
-        assert_eq!(validate_namespace_name("é"), Err(ScopeNameError::InvalidCharacters));
+        assert_eq!(
+            validate_tenant_name(&"a".repeat(129), false),
+            Err(ScopeNameError::TooLong)
+        );
+        assert_eq!(
+            validate_tenant_name("a b", false),
+            Err(ScopeNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            validate_namespace_name("a/b"),
+            Err(ScopeNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            validate_namespace_name("é"),
+            Err(ScopeNameError::InvalidCharacters)
+        );
     }
 
     #[test]
@@ -386,7 +421,10 @@ mod tests {
     #[test]
     fn dot_only_names_are_rejected_because_they_navigate_paths() {
         for name in [".", ".."] {
-            assert_eq!(validate_tenant_name(name, false), Err(ScopeNameError::DotsOnly));
+            assert_eq!(
+                validate_tenant_name(name, false),
+                Err(ScopeNameError::DotsOnly)
+            );
             assert_eq!(validate_namespace_name(name), Err(ScopeNameError::DotsOnly));
             assert_eq!(validate_application_id(name), Err(ScopeNameError::DotsOnly));
         }
@@ -398,18 +436,36 @@ mod tests {
         assert!(validate_application_id("my-app").is_ok());
         assert!(validate_application_id("App_123").is_ok());
         assert_eq!(validate_application_id(""), Err(ScopeNameError::Empty));
-        assert_eq!(validate_application_id("../etc"), Err(ScopeNameError::InvalidCharacters));
-        assert_eq!(validate_application_id("/etc/passwd"), Err(ScopeNameError::InvalidCharacters));
-        assert_eq!(validate_application_id("app/sub"), Err(ScopeNameError::InvalidCharacters));
-        assert_eq!(validate_application_id(&"a".repeat(129)), Err(ScopeNameError::TooLong));
+        assert_eq!(
+            validate_application_id("../etc"),
+            Err(ScopeNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            validate_application_id("/etc/passwd"),
+            Err(ScopeNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            validate_application_id("app/sub"),
+            Err(ScopeNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            validate_application_id(&"a".repeat(129)),
+            Err(ScopeNameError::TooLong)
+        );
     }
 
     #[test]
     fn reserved_names_are_rejected_and_default_only_with_auth() {
         for name in RESERVED_TENANT_NAMES {
-            assert_eq!(validate_tenant_name(name, false), Err(ScopeNameError::Reserved));
+            assert_eq!(
+                validate_tenant_name(name, false),
+                Err(ScopeNameError::Reserved)
+            );
         }
-        assert_eq!(validate_tenant_name("default", true), Err(ScopeNameError::Reserved));
+        assert_eq!(
+            validate_tenant_name("default", true),
+            Err(ScopeNameError::Reserved)
+        );
         assert!(validate_tenant_name("default", false).is_ok());
     }
 
@@ -417,10 +473,19 @@ mod tests {
     fn reserved_names_match_ignoring_ascii_case() {
         for name in RESERVED_TENANT_NAMES {
             let upper = name.to_ascii_uppercase();
-            assert_eq!(validate_tenant_name(&upper, false), Err(ScopeNameError::Reserved));
+            assert_eq!(
+                validate_tenant_name(&upper, false),
+                Err(ScopeNameError::Reserved)
+            );
         }
-        assert_eq!(validate_tenant_name("Default", true), Err(ScopeNameError::Reserved));
-        assert_eq!(validate_tenant_name("DEFAULT", true), Err(ScopeNameError::Reserved));
+        assert_eq!(
+            validate_tenant_name("Default", true),
+            Err(ScopeNameError::Reserved)
+        );
+        assert_eq!(
+            validate_tenant_name("DEFAULT", true),
+            Err(ScopeNameError::Reserved)
+        );
         assert!(validate_tenant_name("DEFAULT", false).is_ok());
     }
 
@@ -496,14 +561,23 @@ mod tests {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // "a,*" must not become two entries (a and the wildcard) through the comma join.
         assert_eq!(allowed_namespaces_header_value(&list(&["a,*"]), false), "");
-        assert_eq!(allowed_namespaces_header_value(&list(&["ok", "a,*", "", "b c"]), false), "ok");
+        assert_eq!(
+            allowed_namespaces_header_value(&list(&["ok", "a,*", "", "b c"]), false),
+            "ok"
+        );
     }
 
     #[test]
     fn the_header_value_round_trips_and_collapses_to_the_wildcard() {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(allowed_namespaces_header_value(&list(&["a", "b"]), false), "a,b");
-        assert_eq!(allowed_namespaces_header_value(&list(&["a", "*"]), false), "*");
+        assert_eq!(
+            allowed_namespaces_header_value(&list(&["a", "b"]), false),
+            "a,b"
+        );
+        assert_eq!(
+            allowed_namespaces_header_value(&list(&["a", "*"]), false),
+            "*"
+        );
         assert_eq!(allowed_namespaces_header_value(&[], true), "*");
         assert_eq!(allowed_namespaces_header_value(&[], false), "");
         assert_eq!(parse_allowed_namespaces_header("a,b"), list(&["a", "b"]));

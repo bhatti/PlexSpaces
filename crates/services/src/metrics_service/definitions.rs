@@ -70,8 +70,16 @@ pub(crate) fn unified_metric_definitions() -> Vec<MetricDefinition> {
 
 fn actor_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("plexspaces_actor_messages_routed_total", "Messages routed by actor references (rate)", SCOPE),
-        counter("plexspaces_actor_messages_failed_total", "Failed message routings", SCOPE_REASON),
+        counter(
+            "plexspaces_actor_messages_routed_total",
+            "Messages routed by actor references (rate)",
+            SCOPE,
+        ),
+        counter(
+            "plexspaces_actor_messages_failed_total",
+            "Failed message routings",
+            SCOPE_REASON,
+        ),
         histogram(
             "plexspaces_actor_message_routing_duration_seconds",
             "Message routing duration",
@@ -83,7 +91,11 @@ fn actor_metric_definitions() -> Vec<MetricDefinition> {
             "Actor activations by type",
             &["tenant_id", "namespace", "activation_type"],
         ),
-        counter("plexspaces_actor_activation_errors_total", "Failed actor activations", SCOPE),
+        counter(
+            "plexspaces_actor_activation_errors_total",
+            "Failed actor activations",
+            SCOPE,
+        ),
         histogram(
             "plexspaces_actor_activation_duration_seconds",
             "Actor activation duration",
@@ -95,14 +107,26 @@ fn actor_metric_definitions() -> Vec<MetricDefinition> {
             "Total actors registered on this node (spawn/register)",
             SCOPE,
         ),
-        gauge("plexspaces_actor_active", "Currently registered active actors on this node", SCOPE),
+        gauge(
+            "plexspaces_actor_active",
+            "Currently registered active actors on this node",
+            SCOPE,
+        ),
     ]
 }
 
 fn channel_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("plexspaces_channel_operations_total", "Channel operations", CHANNEL_LABELS),
-        counter("plexspaces_channel_errors_total", "Channel operation errors", CHANNEL_LABELS),
+        counter(
+            "plexspaces_channel_operations_total",
+            "Channel operations",
+            CHANNEL_LABELS,
+        ),
+        counter(
+            "plexspaces_channel_errors_total",
+            "Channel operation errors",
+            CHANNEL_LABELS,
+        ),
         histogram(
             "plexspaces_channel_operation_duration_seconds",
             "Channel operation duration",
@@ -119,7 +143,11 @@ fn channel_metric_definitions() -> Vec<MetricDefinition> {
 
 fn grpc_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("grpc_server_started_total", "gRPC requests started", GRPC_LABELS),
+        counter(
+            "grpc_server_started_total",
+            "gRPC requests started",
+            GRPC_LABELS,
+        ),
         counter(
             "grpc_server_handled_total",
             "gRPC requests completed",
@@ -131,7 +159,11 @@ fn grpc_metric_definitions() -> Vec<MetricDefinition> {
             GRPC_LABELS,
             &[0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0],
         ),
-        gauge("grpc_server_active_requests", "Active gRPC requests", GRPC_LABELS),
+        gauge(
+            "grpc_server_active_requests",
+            "Active gRPC requests",
+            GRPC_LABELS,
+        ),
         counter(
             "grpc_server_rate_limited_total",
             "gRPC calls refused by the per-tenant rate limit",
@@ -142,8 +174,16 @@ fn grpc_metric_definitions() -> Vec<MetricDefinition> {
             "Times a listener paused accepting at runtime.grpc.max_connections",
             &[],
         ),
-        counter("grpc_server_msg_received_total", "gRPC stream messages received", GRPC_LABELS),
-        counter("grpc_server_msg_sent_total", "gRPC stream messages sent", GRPC_LABELS),
+        counter(
+            "grpc_server_msg_received_total",
+            "gRPC stream messages received",
+            GRPC_LABELS,
+        ),
+        counter(
+            "grpc_server_msg_sent_total",
+            "gRPC stream messages sent",
+            GRPC_LABELS,
+        ),
     ]
 }
 
@@ -201,20 +241,36 @@ fn actor_lifecycle_metric_definitions() -> Vec<MetricDefinition> {
             "Total actor initializations",
             &["tenant_id", "namespace", "outcome"],
         ),
-        counter("plexspaces_actor_terminate_total", "Total actor terminations", SCOPE_REASON),
+        counter(
+            "plexspaces_actor_terminate_total",
+            "Total actor terminations",
+            SCOPE_REASON,
+        ),
         counter(
             "plexspaces_actor_exit_handled_total",
             "Total exit signals handled by actors",
             &["tenant_id", "namespace", "action"],
         ),
-        counter("plexspaces_supervisor_child_started_total", "Total supervisor child starts", SCOPE),
-        counter("plexspaces_supervisor_child_restarted_total", "Total supervisor child restarts", SCOPE),
+        counter(
+            "plexspaces_supervisor_child_started_total",
+            "Total supervisor child starts",
+            SCOPE,
+        ),
+        counter(
+            "plexspaces_supervisor_child_restarted_total",
+            "Total supervisor child restarts",
+            SCOPE,
+        ),
     ]
 }
 
 fn application_startup_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("plexspaces_application_startup_total", "Total application startup attempts", SCOPE),
+        counter(
+            "plexspaces_application_startup_total",
+            "Total application startup attempts",
+            SCOPE,
+        ),
         histogram(
             "plexspaces_application_startup_duration_seconds",
             "Application startup duration in seconds",
@@ -236,7 +292,11 @@ fn application_startup_metric_definitions() -> Vec<MetricDefinition> {
 
 fn application_shutdown_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("plexspaces_application_shutdown_total", "Total application shutdown attempts", SCOPE),
+        counter(
+            "plexspaces_application_shutdown_total",
+            "Total application shutdown attempts",
+            SCOPE,
+        ),
         histogram(
             "plexspaces_application_shutdown_duration_seconds",
             "Application shutdown duration in seconds",
@@ -300,40 +360,76 @@ fn application_supervisor_metric_definitions() -> Vec<MetricDefinition> {
 
 fn task_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("plexspaces_task_submitted_total", "Background tasks accepted by submit", SCOPE),
+        counter(
+            "plexspaces_task_submitted_total",
+            "Background tasks accepted by submit",
+            SCOPE,
+        ),
         counter(
             "plexspaces_task_completed_total",
             "Background tasks that reached a terminal status",
             SCOPE_OUTCOME,
         ),
-        counter("plexspaces_task_retries_total", "Background task attempts requeued with backoff", SCOPE),
+        counter(
+            "plexspaces_task_retries_total",
+            "Background task attempts requeued with backoff",
+            SCOPE,
+        ),
     ]
 }
 
 fn outbox_metric_definitions() -> Vec<MetricDefinition> {
     vec![
-        counter("plexspaces_outbox_enqueued_total", "Messages stored in the node outbox", SCOPE),
+        counter(
+            "plexspaces_outbox_enqueued_total",
+            "Messages stored in the node outbox",
+            SCOPE,
+        ),
         counter(
             "plexspaces_outbox_expedited_total",
             "Deferred outbox messages made due by a reachability event",
             &[],
         ),
-        counter("plexspaces_outbox_relay_delivered_total", "Outbox messages successfully delivered", SCOPE),
-        counter("plexspaces_outbox_relay_errors_total", "Outbox non-backpressure delivery errors", SCOPE),
+        counter(
+            "plexspaces_outbox_relay_delivered_total",
+            "Outbox messages successfully delivered",
+            SCOPE,
+        ),
+        counter(
+            "plexspaces_outbox_relay_errors_total",
+            "Outbox non-backpressure delivery errors",
+            SCOPE,
+        ),
         counter(
             "plexspaces_outbox_relay_dead_lettered_total",
             "Outbox messages sent to dead-letter queue",
             SCOPE,
         ),
-        counter("plexspaces_outbox_relay_retries_total", "Outbox retry attempts", SCOPE),
+        counter(
+            "plexspaces_outbox_relay_retries_total",
+            "Outbox retry attempts",
+            SCOPE,
+        ),
         counter(
             "plexspaces_outbox_relay_backpressure_total",
             "Outbox RESOURCE_EXHAUSTED backpressure responses",
             SCOPE,
         ),
-        gauge("plexspaces_outbox_relay_pending", "Outbox pending messages in channel", SCOPE),
-        gauge("plexspaces_outbox_limiter_current_limit", "Current AIMD concurrency limit", SCOPE),
-        gauge("plexspaces_outbox_limiter_in_flight", "Current in-flight concurrency permits", SCOPE),
+        gauge(
+            "plexspaces_outbox_relay_pending",
+            "Outbox pending messages in channel",
+            SCOPE,
+        ),
+        gauge(
+            "plexspaces_outbox_limiter_current_limit",
+            "Current AIMD concurrency limit",
+            SCOPE,
+        ),
+        gauge(
+            "plexspaces_outbox_limiter_in_flight",
+            "Current in-flight concurrency permits",
+            SCOPE,
+        ),
         counter(
             "plexspaces_outbox_limiter_success_total",
             "Limiter permits completed successfully",
@@ -360,8 +456,19 @@ mod catalogue_tests {
     /// Label keys with a closed or bounded value set; anything else (ids, names, free text)
     /// must never become a label.
     const BOUNDED_LABELS: &[&str] = &[
-        "tenant_id", "namespace", "reason", "error_type", "operation", "backend", "outcome",
-        "action", "activation_type", "grpc_service", "grpc_method", "grpc_code", "source",
+        "tenant_id",
+        "namespace",
+        "reason",
+        "error_type",
+        "operation",
+        "backend",
+        "outcome",
+        "action",
+        "activation_type",
+        "grpc_service",
+        "grpc_method",
+        "grpc_code",
+        "source",
     ];
 
     #[test]
@@ -369,7 +476,11 @@ mod catalogue_tests {
         let defs = unified_metric_definitions();
         let mut names = HashSet::new();
         for def in &defs {
-            assert!(names.insert(def.name.clone()), "duplicate definition {}", def.name);
+            assert!(
+                names.insert(def.name.clone()),
+                "duplicate definition {}",
+                def.name
+            );
             assert!(
                 def.name.starts_with("plexspaces_") || def.name.starts_with("grpc_server_"),
                 "{}",
@@ -378,11 +489,20 @@ mod catalogue_tests {
             let mut labels = HashSet::new();
             for label in &def.labels {
                 assert!(labels.insert(label), "{} repeats label {label}", def.name);
-                assert!(BOUNDED_LABELS.contains(&label.as_str()), "{} has unbounded label {label}", def.name);
+                assert!(
+                    BOUNDED_LABELS.contains(&label.as_str()),
+                    "{} has unbounded label {label}",
+                    def.name
+                );
             }
             assert!(!def.help.is_empty(), "{} has no help", def.name);
             let is_histogram = def.r#type == MetricType::MetricTypeHistogram as i32;
-            assert_eq!(is_histogram, !def.buckets.is_empty(), "{} buckets", def.name);
+            assert_eq!(
+                is_histogram,
+                !def.buckets.is_empty(),
+                "{} buckets",
+                def.name
+            );
         }
     }
 
@@ -395,7 +515,10 @@ mod catalogue_tests {
             "plexspaces_node_application_undeploy_attempts_total",
             "plexspaces_node_application_undeploy_success_total",
         ] {
-            let def = defs.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("{name} missing"));
+            let def = defs
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("{name} missing"));
             assert_eq!(def.labels, ["tenant_id", "namespace"], "{name}");
         }
     }

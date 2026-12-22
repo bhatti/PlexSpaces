@@ -18,7 +18,6 @@
 
 //! Node-level reminder dispatcher.
 //!
-//! ## Purpose
 //! Reminders are durable and outlive the actors (and facets) that registered them, so exactly
 //! one component per node owns delivery: this service. It polls `JournalStorage` for due
 //! reminders across every tenant, delivers `ReminderFired` through the `ActorService`
@@ -210,7 +209,10 @@ fn next_fire_after(
 }
 
 /// Logs the outcome of the compare-and-set write that advanced or retired a reminder.
-fn log_advance_result(registration: &ReminderRegistration, result: Result<bool, impl std::fmt::Display>) {
+fn log_advance_result(
+    registration: &ReminderRegistration,
+    result: Result<bool, impl std::fmt::Display>,
+) {
     match result {
         Ok(true) => {}
         Ok(false) => tracing::debug!(
@@ -315,14 +317,21 @@ impl ReminderDispatcher {
     /// Delivers the reminders due now (up to each tenant's per-pass cap) and reports what the
     /// pass did, so the caller can tell whether to poll again at once.
     pub(crate) async fn poll_once(self: &Arc<Self>) -> PassReport {
-        let mut due = match self.storage.query_due_reminders(self.now(), DUE_BATCH_LIMIT).await {
+        let mut due = match self
+            .storage
+            .query_due_reminders(self.now(), DUE_BATCH_LIMIT)
+            .await
+        {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!(%error, "Failed to query due reminders");
                 return PassReport::default();
             }
         };
-        let mut report = PassReport { due: due.len(), ..PassReport::default() };
+        let mut report = PassReport {
+            due: due.len(),
+            ..PassReport::default()
+        };
         if !due.is_empty() {
             // Nodes polling one backlog start at different reminders, so they do not all race
             // to claim the same one first.
@@ -359,7 +368,11 @@ impl ReminderDispatcher {
         while let Some(done) = deliveries.join_next().await {
             report.claimed += usize::from(Self::reap(done));
         }
-        tracing::trace!(due = report.due, claimed = report.claimed, "Reminder poll finished");
+        tracing::trace!(
+            due = report.due,
+            claimed = report.claimed,
+            "Reminder poll finished"
+        );
         report
     }
 
@@ -398,7 +411,9 @@ impl ReminderDispatcher {
             registration.namespace.clone(),
         );
         let attempts = reminder.delivery_attempts;
-        let Some(actor_id) = self.deliverable_actor(&ctx, registration, expected_ms, attempts).await
+        let Some(actor_id) = self
+            .deliverable_actor(&ctx, registration, expected_ms, attempts)
+            .await
         else {
             return false;
         };
@@ -418,7 +433,10 @@ impl ReminderDispatcher {
         }
 
         // Past this point the claim is won, so every exit returns true.
-        if !self.ensure_actor_active(&ctx, registration, &actor_id).await {
+        if !self
+            .ensure_actor_active(&ctx, registration, &actor_id)
+            .await
+        {
             self.fail(&ctx, registration, attempts, lease_ms).await;
             return true;
         }
@@ -427,8 +445,13 @@ impl ReminderDispatcher {
             SendOutcome::ActorGone if attempts.saturating_add(1) >= GONE_RETIRE_AFTER_ATTEMPTS => {
                 // The claim is held, so the retire is a compare-and-set against a concurrent
                 // re-registration; retrying would only repeat the same answer for hours.
-                self.retire(&ctx, registration, lease_ms, "target actor not found".to_string())
-                    .await;
+                self.retire(
+                    &ctx,
+                    registration,
+                    lease_ms,
+                    "target actor not found".to_string(),
+                )
+                .await;
                 return true;
             }
             SendOutcome::ActorGone => {
@@ -458,15 +481,25 @@ impl ReminderDispatcher {
             Ok(actor_id) => actor_id,
             Err(error) => {
                 // Undeliverable forever and always due, so it would crowd every later poll.
-                self.retire(ctx, registration, expected_ms, format!("invalid canonical actor ID: {error}"))
-                    .await;
+                self.retire(
+                    ctx,
+                    registration,
+                    expected_ms,
+                    format!("invalid canonical actor ID: {error}"),
+                )
+                .await;
                 return None;
             }
         };
         if attempts >= MAX_DELIVERY_ATTEMPTS {
             // The final attempt's own retirement failed (or the limit was lowered); finish it.
-            self.retire(ctx, registration, expected_ms, format!("{attempts} failed delivery attempts"))
-                .await;
+            self.retire(
+                ctx,
+                registration,
+                expected_ms,
+                format!("{attempts} failed delivery attempts"),
+            )
+            .await;
             return None;
         }
         Some(actor_id)
@@ -513,7 +546,11 @@ impl ReminderDispatcher {
         registration: &ReminderRegistration,
         actor_id: &ActorId,
     ) -> bool {
-        if self.actor_state_checker.is_actor_state_active(ctx, actor_id).await {
+        if self
+            .actor_state_checker
+            .is_actor_state_active(ctx, actor_id)
+            .await
+        {
             return true;
         }
         match tokio::time::timeout(
@@ -552,8 +589,11 @@ impl ReminderDispatcher {
     ) -> SendOutcome {
         let sent = tokio::time::timeout(
             self.attempt_timeout,
-            self.actor_service
-                .send(ctx, &registration.actor_id, fired_message(registration, now)),
+            self.actor_service.send(
+                ctx,
+                &registration.actor_id,
+                fired_message(registration, now),
+            ),
         )
         .await;
         match sent {
@@ -643,8 +683,13 @@ impl ReminderDispatcher {
         record(registration, Outcome::Failed);
         let failed = attempts.saturating_add(1);
         if failed >= MAX_DELIVERY_ATTEMPTS {
-            self.retire(ctx, registration, lease_ms, format!("{failed} failed delivery attempts"))
-                .await;
+            self.retire(
+                ctx,
+                registration,
+                lease_ms,
+                format!("{failed} failed delivery attempts"),
+            )
+            .await;
         } else {
             tracing::debug!(
                 tenant_id = %registration.tenant_id,
@@ -715,7 +760,10 @@ fn fired_message(registration: &ReminderRegistration, now: SystemTime) -> Messag
     };
     let headers = HashMap::from([
         ("type".to_string(), "ReminderFired".to_string()),
-        ("reminder_name".to_string(), registration.reminder_name.clone()),
+        (
+            "reminder_name".to_string(),
+            registration.reminder_name.clone(),
+        ),
     ]);
     Message {
         id: ulid::Ulid::new().to_string(),
@@ -811,7 +859,11 @@ impl ReminderService {
     /// reminders are retried), and waits for it to end.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
-        let task = self.task.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(task) = task {
             if let Err(error) = task.await {
                 tracing::error!(%error, "Reminder service task failed");
@@ -833,7 +885,8 @@ async fn run(
     mut stopped: watch::Receiver<bool>,
     poll_interval: Duration,
 ) {
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + poll_interval, poll_interval);
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + poll_interval, poll_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         // Dropping the pass on shutdown aborts the deliveries it spawned.

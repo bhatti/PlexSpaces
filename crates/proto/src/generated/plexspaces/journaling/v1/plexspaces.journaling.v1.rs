@@ -4,31 +4,12 @@
 // Core Journal Types (RESTATE-Inspired)
 // ============================================================================
 
-/// / Journal entry for durable actor execution
-/// /
-/// / ## Purpose
-/// / Records all operations performed by an actor for deterministic replay.
-/// /
-/// / ## Why This Exists
-/// / - Enables exactly-once execution semantics (Restate-inspired)
-/// / - Supports time-travel debugging (replay to any point in history)
-/// / - Provides complete audit trail of actor behavior
-/// /
-/// / ## Entry Types
-/// / - **MessageReceived**: Record incoming message before processing
-/// / - **MessageProcessed**: Record processing result (success/failure)
-/// / - **StateChanged**: Record actor state mutations
-/// / - **SideEffectExecuted**: Record external call results (for caching during replay)
-/// / - **TimerScheduled**: Record timer creation
-/// / - **TimerFired**: Record timer execution
-/// / - **PromiseCreated**: Record durable promise creation
-/// / - **PromiseResolved**: Record promise resolution
-/// /
-/// / ## Design Notes
-/// / - sequence: Monotonically increasing per actor (for ordering)
-/// / - timestamp: Wall-clock time (not used for ordering, only observability)
-/// / - actor_id: Partitioning key for storage (all entries for same actor together)
-/// / - correlation_id: Link related entries (e.g., message received -> processed)
+/// / One recorded operation of an actor, replayed in `sequence` order on recovery.
+/// / Entry kinds: message received/processed, state changed, side effect executed, timer
+/// / scheduled/fired, promise created/resolved.
+/// / `sequence` is strictly increasing per actor and defines ordering; `timestamp` is wall-clock
+/// / and for observability only. `actor_id` is the storage partition key; `correlation_id`
+/// / links related entries (for example received -> processed).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JournalEntry {
     /// Unique entry ID (ULID for sortability)
@@ -160,62 +141,11 @@ pub struct PromiseResolved {
     #[prost(string, tag="3")]
     pub error: ::prost::alloc::string::String,
 }
-/// / Checkpoint for fast recovery
+/// / Snapshot of actor state at `sequence`, so replay starts there instead of at entry 1 and
+/// / older journal entries can be truncated. `state_data` may be compressed (see `compression`).
 /// /
-/// / ## Purpose
-/// / Snapshot of actor state at a specific sequence number for fast replay.
-/// /
-/// / ## Why This Exists
-/// / - Performance: Replay from checkpoint instead of full journal (90%+ faster)
-/// / - Cleanup: Truncate old journal entries after checkpoint
-/// / - Compression: Reduce storage size (3-5x with zstd)
-/// /
-/// / ## Design Notes
-/// / - sequence: Checkpoint at this sequence number (replay starts from here)
-/// / - state_data: Serialized actor state (compressed with zstd)
-/// / - metadata: Custom key-value data (e.g., actor type, version)
-/// / - compression: Algorithm used (affects deserialization)
-/// / - state_schema_version: Version of state_data format for evolution
-/// /
-/// / ## Schema Versioning Strategy
-/// / The `state_schema_version` field enables checkpoint format evolution:
-/// /
-/// / ### Version Compatibility Rules
-/// / - **Same Version**: Load checkpoint directly
-/// / - **Newer Version**: Reject with error (forward compatibility not guaranteed)
-/// / - **Older Version**: Attempt migration or reject based on compatibility matrix
-/// /
-/// / ### Migration Strategy
-/// / ```
-/// / Version 1 → 2: Add new field with default value (backward compatible)
-/// / Version 2 → 3: Remove deprecated field (backward compatible)
-/// / Version 3 → 4: Change field type (BREAKING - requires migration)
-/// / ```
-/// /
-/// / ### Example Usage
-/// / ```rust
-/// / // Write checkpoint with current schema version
-/// / let checkpoint = Checkpoint {
-/// /     actor_id: "actor-123".to_string(),
-/// /     sequence: 100,
-/// /     state_data: serialized_state,
-/// /     state_schema_version: 2, // Current actor state schema version
-/// /     // ...
-/// / };
-/// /
-/// / // Load checkpoint with version check
-/// / if checkpoint.state_schema_version > CURRENT_SCHEMA_VERSION {
-/// /     return Err(IncompatibleSchemaVersion { ... });
-/// / }
-/// / ```
-/// /
-/// / ## Usage
-/// / ```
-/// / Create checkpoint every 100 messages:
-/// / - Actor processes message #100 → create checkpoint
-/// / - Journal entries 1-99 can be truncated
-/// / - On replay: load checkpoint #100, replay entries 101+
-/// / ```
+/// / `state_schema_version` guards format evolution: a checkpoint whose version is newer than
+/// / the running actor's is rejected; an older one is loaded or migrated as the actor supports.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Checkpoint {
     /// Actor this checkpoint belongs to
@@ -236,25 +166,8 @@ pub struct Checkpoint {
     /// Custom metadata (actor type, version, etc.)
     #[prost(map="string, string", tag="6")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    /// Schema version of state_data for checkpoint format evolution
-    ///
-    /// ## Purpose
-    /// Enables safe checkpoint loading across different actor schema versions.
-    ///
-    /// ## Why This Exists
-    /// - Actor state schemas evolve over time (new fields, removed fields, type changes)
-    /// - Loading old checkpoint into new actor version must be safe
-    /// - Prevents corrupt state from schema mismatches
-    ///
-    /// ## Version Rules
-    /// - Version 0 = unversioned (assume version 1)
-    /// - Version >= 1 = explicit schema version
-    /// - Reject checkpoints with version > current actor schema version
-    ///
-    /// ## Example
-    /// Actor v1: state_schema_version = 1 (initial schema)
-    /// Actor v2: state_schema_version = 2 (added new field with default)
-    /// Actor v3: state_schema_version = 3 (breaking change, requires migration)
+    /// Schema version of `state_data`. 0 means unversioned and is treated as 1. Loading rejects
+    /// a version greater than the actor's current schema version.
     #[prost(uint32, tag="7")]
     pub state_schema_version: u32,
 }
@@ -262,33 +175,10 @@ pub struct Checkpoint {
 // Configuration Messages (Proto-First)
 // ============================================================================
 
-/// / Durability configuration (used by DurabilityFacet)
-/// /
-/// / ## Purpose
-/// / Configures the DurabilityFacet for optional actor durability.
-/// /
-/// / ## Why This Exists
-/// / - User requirement: "journaling can be its own crate" (100% optional)
-/// / - Facet-based design: Durability attached dynamically, not in core
-/// / - Flexibility: Different actors can have different durability configs
-/// / - Testing: Disable durability for fast tests, enable for integration tests
-/// /
-/// / ## Design Notes
-/// / - checkpoint_interval = 0 disables checkpointing (pure journal replay)
-/// / - cache_side_effects = false disables caching (every replay re-executes)
-/// / - replay_on_activation = false skips replay (fresh start)
-/// / - Uses shared database from RuntimeConfig.db (no separate backend config)
-/// /
-/// / ## Usage
-/// / ```rust
-/// / let config = DurabilityConfig {
-/// /     checkpoint_interval: 100,  // Checkpoint every 100 messages
-/// /     replay_on_activation: true,  // Replay journal on actor restart
-/// /     cache_side_effects: true,  // Cache external calls during replay
-/// /     compression: CompressionType::Zstd,
-/// / };
-/// / actor.attach_facet(DurabilityFacet::new(config));
-/// / ```
+/// / Configuration for the DurabilityFacet. Storage comes from the node's shared database.
+/// / `checkpoint_interval = 0` disables checkpointing (journal replay only);
+/// / `cache_side_effects = false` re-executes external calls on every replay;
+/// / `replay_on_activation = false` skips replay and starts fresh.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DurabilityConfig {
     /// Checkpoint interval (every N messages, 0 = disabled)
@@ -318,59 +208,25 @@ pub struct DurabilityConfig {
     #[prost(bool, tag="8")]
     pub auto_truncate: bool,
 }
-/// / Checkpoint configuration
-/// /
-/// / ## Purpose
-/// / Configures periodic snapshots for fast replay.
-/// /
-/// / ## Why This Exists
-/// / - Performance: Replay from checkpoint instead of full journal (90%+ faster)
-/// / - Cleanup: Truncate old journal entries after checkpoint
-/// / - Compression: Reduce checkpoint size (3-5x with zstd)
-/// /
-/// / ## Design Notes
-/// / - interval: Checkpoint every N messages (100-1000 recommended)
-/// / - timeout: Abort checkpoint if takes too long
-/// / - keep_count: Keep last N checkpoints for safety (2-3 recommended)
-/// / - compression: zstd for high compression, snappy for speed
-/// /
-/// / ## Example
-/// / ```
-/// / CheckpointConfig {
-/// /   interval: 100,  // Checkpoint every 100 messages
-/// /   timeout: 10s,   // Abort if takes > 10s
-/// /   compression: ZSTD,
-/// /   keep_count: 2,  // Keep last 2 checkpoints
-/// / }
-/// / ```
-/// / Actor processes 1000 messages:
-/// / - 10 checkpoints created (every 100 messages)
-/// / - Only 2 most recent kept (cleanup after checkpoint)
-/// / - Replay only needs last checkpoint + 0-99 journal entries
-/// /
-/// / ## Additional Configuration (Phase 3)
-/// / - entry_interval: Checkpoint every N journal entries
-/// / - time_interval: Checkpoint every T seconds (whichever comes first)
-/// / - auto_truncate: Automatically delete old journal entries after checkpoint
-/// / - async_checkpointing: Run checkpointing in background (don't block actor)
+/// / When and how to snapshot actor state. Bounds replay time and lets old journal entries
+/// / be truncated. Fewer retained checkpoints save space; keep at least 2 so a corrupt latest
+/// / one has a fallback.
+/// / `entry_interval` and `time_interval` trigger a checkpoint, whichever comes first.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CheckpointConfig {
     /// / Enable automatic checkpointing
     #[prost(bool, tag="1")]
     pub enabled: bool,
     /// / Checkpoint interval (number of journal entries)
-    /// / Replaces: interval (renamed for clarity)
     #[prost(uint64, tag="2")]
     pub entry_interval: u64,
     /// / Time-based checkpoint interval (optional)
-    /// / Replaces: timeout (renamed for clarity)
     #[prost(message, optional, tag="3")]
     pub time_interval: ::core::option::Option<::prost_types::Duration>,
     /// / Compression type for checkpoint state data
     #[prost(enumeration="CompressionType", tag="4")]
     pub compression: i32,
     /// / Number of old checkpoints to retain (0 = keep all)
-    /// / Replaces: keep_count (renamed for clarity)
     #[prost(uint32, tag="5")]
     pub retention_count: u32,
     /// / Automatically truncate journal entries after checkpoint
@@ -387,32 +243,8 @@ pub struct CheckpointConfig {
 // gRPC Service Definition (Proto Behavior)
 // ============================================================================
 
-// / Journal service for distributed journaling
-// /
-// / ## Purpose
-// / Provides gRPC API for remote journal operations (Restate-style distributed journaling).
-// /
-// / ## Why This Exists
-// / - Distributed actors: Actors on different nodes share journal
-// / - Remote replay: Replay journal from remote storage
-// / - Centralized journaling: Dedicated journal service for multiple nodes
-// /
-// / ## Design Notes
-// / - Streaming: ReplayFrom uses streaming for large journals
-// / - Batching: AppendBatch for atomic multi-entry writes
-// / - Statistics: GetStats for observability
-// /
-// / ## Usage
-// / ```rust
-// / // Local journaling (single node)
-// / let storage = PostgresJournalStorage::new(config);
-// / let facet = DurabilityFacet::new_local(storage);
-// /
-// / // Distributed journaling (multi-node)
-// / let client = JournalServiceClient::connect("<http://journal-service:9090">);
-// / let facet = DurabilityFacet::new_remote(client);
-// / ```
-// Note: JournalService gRPC service removed - local journaling implementation retained via JournalStorage trait
+// No gRPC service: journaling is local, behind the Rust `JournalStorage` trait. The
+// messages below are its request/response shapes.
 
 // Request/Response messages
 
@@ -563,23 +395,9 @@ pub struct GetActorHistoryRequest {
     #[prost(message, optional, tag="3")]
     pub page_request: ::core::option::Option<super::super::common::v1::PageRequest>,
 }
-/// / Journal statistics
-/// /
-/// / ## Purpose
-/// / Provides observability metrics for journal health and performance.
-/// /
-/// / ## Why This Exists
-/// / - Monitoring: Track journal growth and performance
-/// / - Capacity planning: Know when to cleanup or scale storage
-/// / - Debugging: Find actors with large journals
-/// /
-/// / ## Metrics
-/// / - total_entries: All journal entries across all actors
-/// / - total_checkpoints: All checkpoints across all actors
-/// / - storage_bytes: Total disk/memory usage
-/// / - entries_by_actor: Per-actor entry counts for debugging
-/// / - oldest_entry: Age of oldest entry (cleanup indicator)
-/// / - newest_entry: Most recent activity timestamp
+/// / Journal size and health counters for monitoring and capacity planning.
+/// / `entries_by_actor` helps find actors with oversized journals; `oldest_entry` shows how far
+/// / cleanup lags.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JournalStats {
     #[prost(uint64, tag="1")]
@@ -597,24 +415,9 @@ pub struct JournalStats {
 }
 // ==================== Checkpoint Manager ====================
 
-/// / Checkpoint manager runtime statistics
-/// /
-/// / ## Purpose
-/// / Observability metrics for checkpoint manager performance and health.
-/// / Complements CheckpointConfig with runtime metrics.
-/// /
-/// / ## Why This Exists
-/// / - Monitor checkpoint performance in production
-/// / - Track storage usage from checkpoints
-/// / - Detect checkpoint failures or slowness
-/// / - Capacity planning for storage
-/// /
-/// / ## Metrics
-/// / - checkpoints_created: Total checkpoints created (lifetime counter)
-/// / - avg_checkpoint_duration: Average time to create checkpoint
-/// / - last_checkpoint_size: Size of most recent checkpoint (bytes, compressed)
-/// / - entries_truncated: Journal entries deleted after checkpoint (storage savings)
-/// / - last_checkpoint_at: Timestamp of most recent checkpoint (for alerting)
+/// / Runtime counters of the checkpoint manager. `checkpoints_created` is a lifetime counter;
+/// / `last_checkpoint_size` is in compressed bytes; `entries_truncated` counts journal entries
+/// / deleted after checkpoints.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CheckpointManagerStats {
     #[prost(uint64, tag="1")]
@@ -630,53 +433,10 @@ pub struct CheckpointManagerStats {
 }
 // ==================== Event Sourcing (Temporal-Inspired) ====================
 
-/// / Actor event history for event sourcing (paginated)
-/// /
-/// / ## Purpose
-/// / Paginated event log for an actor, enabling event sourcing and time-travel debugging.
-/// / Events represent state changes (not messages), allowing state to be reconstructed
-/// / by replaying events.
-/// /
-/// / ## Why This Exists
-/// / - **Event Sourcing**: State derived from events (events are source of truth)
-/// / - **Time-Travel Debugging**: Replay to any point in time
-/// / - **Audit Trail**: Complete history of state changes
-/// / - **Causal Tracking**: Link events to messages that caused them
-/// / - **Performance**: Pagination enables efficient retrieval of large event logs
-/// /
-/// / ## Design Notes
-/// / - Events are separate from journal entries (journal = messages, events = state changes)
-/// / - Events are immutable (append-only)
-/// / - Events can be replayed to reconstruct state at any point
-/// / - Shared snapshots with journaling (efficiency)
-/// / - **Pagination**: Cursor-based pagination for efficient retrieval (O(1) per page)
-/// /
-/// / ## Architecture Context
-/// / Part of Phase 8.5 Event Sourcing Enhancement. Builds on DurabilityFacet:
-/// / - Journaling: Messages → State (state is source of truth)
-/// / - Event Sourcing: Events → State (events are source of truth)
-/// / - Hybrid: Both messages AND events tracked (enhancement, not replacement)
-/// /
-/// / ## Example Flow
-/// / ```
-/// / Message → Journal Entry → Event → Event Log
-/// /                          ↓
-/// /                    State Snapshot (shared)
-/// / ```
-/// /
-/// / ## Pagination
-/// / Use `page_token` from `PageResponse` to fetch next page:
-/// / ```rust
-/// / let mut page_token = String::new();
-/// / loop {
-/// /     let history = storage.get_actor_history_paginated(actor_id, page_token, 100).await?;
-/// /     // Process events...
-/// /     if history.page_response.next_page_token.is_empty() {
-/// /         break; // No more pages
-/// /     }
-/// /     page_token = history.page_response.next_page_token;
-/// / }
-/// / ```
+/// / One page of an actor's event history. Events are state changes (journal entries are
+/// / messages), append-only, and can be replayed to rebuild state at any sequence. Fetch the
+/// / next page by passing `page_response.next_page_token` back as the page token; an empty
+/// / token means no more pages.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ActorHistory {
     /// / Actor ID this history belongs to
@@ -702,45 +462,10 @@ pub struct ActorHistory {
     #[prost(message, optional, tag="7")]
     pub page_response: ::core::option::Option<super::super::common::v1::PageResponse>,
 }
-/// / Single event in actor history (state change)
-/// /
-/// / ## Purpose
-/// / Represents a single state change event. Events are the source of truth
-/// / for event sourcing - state is derived by replaying events.
-/// /
-/// / ## Why This Exists
-/// / - **Event Sourcing Pattern**: State = f(events) instead of storing state directly
-/// / - **Time-Travel**: Replay events up to any sequence to get state at that point
-/// / - **Audit**: Complete history of what happened (not just current state)
-/// / - **Causal Tracking**: Link events to messages/causes
-/// /
-/// / ## Design Notes
-/// / - sequence: Monotonically increasing per actor (for ordering)
-/// / - event_type: Type of state change (e.g., "counter_incremented", "user_created")
-/// / - event_data: Serialized event payload (format depends on event_type)
-/// / - caused_by: Link to journal entry that caused this event (correlation)
-/// / - timestamp: Wall-clock time (observability, not for ordering)
-/// /
-/// / ## Event Types
-/// / Common event types:
-/// / - `state_changed`: Generic state mutation
-/// / - `counter_incremented`: Counter increased by N
-/// / - `user_created`: User entity created
-/// / - `order_placed`: Order entity created
-/// / - `payment_processed`: Payment completed
-/// /
-/// / ## Example
-/// / ```rust
-/// / // Counter actor receives Increment message
-/// / // Journal entry: MessageReceived { message_id: "msg-1", ... }
-/// / // Event: ActorEvent {
-/// / //   sequence: 1,
-/// / //   event_type: "counter_incremented",
-/// / //   event_data: b"{\"amount\": 5}",
-/// / //   caused_by: "msg-1",
-/// / //   ...
-/// / // }
-/// / ```
+/// / One state-change event in an actor's history. `sequence` is strictly increasing per actor
+/// / (ordering); `event_type` is an application-defined name such as "counter_incremented";
+/// / `event_data` is a payload whose format depends on `event_type`; `caused_by` is the
+/// / correlation id of the journal entry that produced the event; `timestamp` is wall-clock.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ActorEvent {
     /// / Unique event ID (ULID for sortability)
@@ -761,17 +486,8 @@ pub struct ActorEvent {
     /// / Timestamp when event occurred
     #[prost(message, optional, tag="6")]
     pub timestamp: ::core::option::Option<::prost_types::Timestamp>,
-    /// / Correlation ID linking to journal entry that caused this event
-    /// /
-    /// / ## Purpose
-    /// / Links events to messages (causal tracking). Enables answering:
-    /// / - "Which message caused this event?"
-    /// / - "What events were caused by this message?"
-    /// /
-    /// / ## Example
-    /// / Journal entry has correlation_id = "corr-1"
-    /// / Event has caused_by = "corr-1"
-    /// / → This event was caused by that journal entry
+    /// / Correlation id of the journal entry that caused this event. Answers "which message
+    /// / caused this event?".
     #[prost(string, tag="7")]
     pub caused_by: ::prost::alloc::string::String,
     /// / Metadata (custom key-value data)
@@ -860,20 +576,8 @@ impl SideEffectType {
         }
     }
 }
-/// / Compression type
-/// /
-/// / ## Purpose
-/// / Defines compression algorithm for checkpoints and journal entries.
-/// /
-/// / ## Why This Exists
-/// / - Checkpoints: Large state, compress with zstd (3-5x smaller)
-/// / - Journal entries: Many small entries, compress with snappy (fast)
-/// / - None: No compression for testing or small payloads
-/// /
-/// / ## Performance
-/// / - ZSTD: 3-5x compression, slower (use for checkpoints)
-/// / - Snappy: 1.5-2x compression, very fast (use for journal)
-/// / - None: No CPU overhead (use for testing)
+/// / Compression for checkpoint state and journal payloads. ZSTD compresses best (suits large
+/// / checkpoints), SNAPPY is fastest (suits many small entries), NONE adds no CPU cost.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum CompressionType {

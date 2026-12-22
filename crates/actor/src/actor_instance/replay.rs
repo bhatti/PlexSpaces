@@ -52,7 +52,10 @@ impl ReplayHandler for ActorReplayHandler {
         }
     }
 
-    async fn replay_message(&self, message: Message) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    async fn replay_message(
+        &self,
+        message: Message,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut behavior = self.behavior.write().await;
         behavior
             .handle_message(&self.context, message)
@@ -75,7 +78,9 @@ impl CheckpointStateAdapter for ActorCheckpointStateAdapter {
         behavior
             .capture_checkpoint_state(&self.context)
             .await
-            .map_err(|e| JournalError::Serialization(format!("Failed to capture checkpoint state: {e}")))
+            .map_err(|e| {
+                JournalError::Serialization(format!("Failed to capture checkpoint state: {e}"))
+            })
     }
 
     async fn restore_state(&self, state_data: &[u8]) -> JournalResult<bool> {
@@ -83,6 +88,8 @@ impl CheckpointStateAdapter for ActorCheckpointStateAdapter {
         behavior
             .restore_checkpoint_state(&self.context, state_data)
             .await
-            .map_err(|e| JournalError::Serialization(format!("Failed to restore checkpoint state: {e}")))
+            .map_err(|e| {
+                JournalError::Serialization(format!("Failed to restore checkpoint state: {e}"))
+            })
     }
 }

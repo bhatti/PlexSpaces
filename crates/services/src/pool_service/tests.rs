@@ -151,24 +151,40 @@ async fn service_with_auth(enabled: bool) -> (PoolServiceImpl, Arc<FakePools>) {
 /// Tags a request with the caller's tenant and namespace, as the auth interceptor would.
 fn as_tenant<T>(body: T, tenant: &str, namespace: &str) -> Request<T> {
     let mut request = Request::new(body);
-    request.metadata_mut().insert("x-tenant-id", tenant.parse().unwrap());
-    request.metadata_mut().insert("x-namespace", namespace.parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-tenant-id", tenant.parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-namespace", namespace.parse().unwrap());
     request
 }
 
 fn checkout_request(pool: &str) -> CheckoutRequest {
-    CheckoutRequest { pool_name: pool.into(), ..Default::default() }
+    CheckoutRequest {
+        pool_name: pool.into(),
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
 async fn the_callers_scope_reaches_the_pool_service_and_the_body_cannot_change_it() {
     let (service, pools) = service().await;
-    service.checkout(as_tenant(checkout_request("w"), "acme", "prod")).await.unwrap();
-    service.checkout(as_tenant(checkout_request("w"), "globex", "dev")).await.unwrap();
+    service
+        .checkout(as_tenant(checkout_request("w"), "acme", "prod"))
+        .await
+        .unwrap();
+    service
+        .checkout(as_tenant(checkout_request("w"), "globex", "dev"))
+        .await
+        .unwrap();
     let scopes = pools.scopes.lock().unwrap().clone();
     assert_eq!(
         scopes,
-        [("acme".into(), "prod".into()), ("globex".into(), "dev".into())]
+        [
+            ("acme".into(), "prod".into()),
+            ("globex".into(), "dev".into())
+        ]
     );
 }
 
@@ -176,11 +192,17 @@ async fn the_callers_scope_reaches_the_pool_service_and_the_body_cannot_change_i
 async fn checkout_failures_a_client_retries_are_a_body_and_the_rest_a_status() {
     let (service, pools) = service().await;
     let cases: [(fn() -> E, ErrorType); 5] = [
-        (|| E::CheckoutTimeout(Duration::from_secs(1)), ErrorType::ErrorTypeTimeout),
+        (
+            || E::CheckoutTimeout(Duration::from_secs(1)),
+            ErrorType::ErrorTypeTimeout,
+        ),
         (|| E::PoolExhausted, ErrorType::ErrorTypePoolExhausted),
         (|| E::CircuitOpen, ErrorType::ErrorTypeCircuitOpen),
         (|| E::PoolDraining, ErrorType::ErrorTypePoolDraining),
-        (|| E::PoolNotFound("w".into()), ErrorType::ErrorTypePoolNotFound),
+        (
+            || E::PoolNotFound("w".into()),
+            ErrorType::ErrorTypePoolNotFound,
+        ),
     ];
     for (error, expected) in cases {
         *pools.checkout_error.lock().unwrap() = Some(error);
@@ -221,16 +243,30 @@ async fn statuses_follow_the_error_kind() {
     let (service, _) = service().await;
     let checkin = |id: &str| {
         as_tenant(
-            CheckinRequest { pool_name: "w".into(), checkout_id: id.into(), ..Default::default() },
+            CheckinRequest {
+                pool_name: "w".into(),
+                checkout_id: id.into(),
+                ..Default::default()
+            },
             "t",
             "n",
         )
     };
-    assert!(service.checkin(checkin("c1")).await.unwrap().into_inner().checked_in);
+    assert!(
+        service
+            .checkin(checkin("c1"))
+            .await
+            .unwrap()
+            .into_inner()
+            .checked_in
+    );
     let err = service.checkin(checkin("stale")).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     // A drain that times out fails the call instead of answering `drained: false`.
-    let drain = DrainRequest { pool_name: "busy".into(), ..Default::default() };
+    let drain = DrainRequest {
+        pool_name: "busy".into(),
+        ..Default::default()
+    };
     let err = service.drain(as_tenant(drain, "t", "n")).await.unwrap_err();
     assert_eq!(err.code(), Code::DeadlineExceeded);
 }
@@ -245,12 +281,29 @@ async fn scale_reports_what_changed_not_what_was_asked() {
         ..Default::default()
     };
     let up = scale(ScaleType::AbsoluteSize(5));
-    let reply = service.scale(as_tenant(up, "t", "n")).await.unwrap().into_inner();
-    assert_eq!((reply.new_size, reply.actors_added, reply.actors_removed), (5, 3, 0));
+    let reply = service
+        .scale(as_tenant(up, "t", "n"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (reply.new_size, reply.actors_added, reply.actors_removed),
+        (5, 3, 0)
+    );
     let down = scale(ScaleType::RelativeSize(-2));
-    let reply = service.scale(as_tenant(down, "t", "n")).await.unwrap().into_inner();
-    assert_eq!((reply.new_size, reply.actors_added, reply.actors_removed), (3, 0, 2));
-    let none = ScaleRequest { pool_name: "w".into(), ..Default::default() };
+    let reply = service
+        .scale(as_tenant(down, "t", "n"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (reply.new_size, reply.actors_added, reply.actors_removed),
+        (3, 0, 2)
+    );
+    let none = ScaleRequest {
+        pool_name: "w".into(),
+        ..Default::default()
+    };
     let err = service.scale(as_tenant(none, "t", "n")).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 }
@@ -263,21 +316,43 @@ async fn malformed_requests_are_refused_before_the_pool_service_is_called() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "a pool needs a config");
-    let long = CheckoutRequest { request_id: "x".repeat(41), ..checkout_request("w") };
-    let err = service.checkout(as_tenant(long, "t", "n")).await.unwrap_err();
+    let long = CheckoutRequest {
+        request_id: "x".repeat(41),
+        ..checkout_request("w")
+    };
+    let err = service
+        .checkout(as_tenant(long, "t", "n"))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
     let negative = CheckoutRequest {
-        timeout: Some(prost_types::Duration { seconds: -1, nanos: 0 }),
+        timeout: Some(prost_types::Duration {
+            seconds: -1,
+            nanos: 0,
+        }),
         ..checkout_request("w")
     };
-    let err = service.checkout(as_tenant(negative, "t", "n")).await.unwrap_err();
+    let err = service
+        .checkout(as_tenant(negative, "t", "n"))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
     let endless = CheckoutRequest {
-        timeout: Some(prost_types::Duration { seconds: 301, nanos: 0 }),
+        timeout: Some(prost_types::Duration {
+            seconds: 301,
+            nanos: 0,
+        }),
         ..checkout_request("w")
     };
-    let err = service.checkout(as_tenant(endless, "t", "n")).await.unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument, "a wait above the ceiling is refused");
+    let err = service
+        .checkout(as_tenant(endless, "t", "n"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Code::InvalidArgument,
+        "a wait above the ceiling is refused"
+    );
     assert!(pools.scopes.lock().unwrap().is_empty());
 }
 
@@ -305,7 +380,10 @@ async fn the_metrics_stream_starts_at_once_floors_the_interval_and_ends_with_the
     let request = StreamMetricsRequest {
         pool_name: "w".into(),
         // Below the floor: the node polls once a second at most.
-        interval: Some(prost_types::Duration { seconds: 0, nanos: 10_000_000 }),
+        interval: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 10_000_000,
+        }),
         ..Default::default()
     };
     let mut stream = service
@@ -317,17 +395,31 @@ async fn the_metrics_stream_starts_at_once_floors_the_interval_and_ends_with_the
     let polled_before = pools.scopes.lock().unwrap().len();
     let started = tokio::time::Instant::now();
     assert!(stream.next().await.unwrap().is_ok());
-    assert!(started.elapsed() >= MIN_STREAM_INTERVAL, "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= MIN_STREAM_INTERVAL,
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(pools.scopes.lock().unwrap().len(), polled_before + 1);
 
     *pools.gone.lock().unwrap() = true;
     let err = stream.next().await.unwrap().unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
-    assert!(stream.next().await.is_none(), "the stream ends after the error");
+    assert!(
+        stream.next().await.is_none(),
+        "the stream ends after the error"
+    );
 
     // A pool that does not exist fails the call itself.
-    let missing = StreamMetricsRequest { pool_name: "w".into(), ..Default::default() };
-    let err = service.stream_metrics(as_tenant(missing, "t", "n")).await.err().unwrap();
+    let missing = StreamMetricsRequest {
+        pool_name: "w".into(),
+        ..Default::default()
+    };
+    let err = service
+        .stream_metrics(as_tenant(missing, "t", "n"))
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.code(), Code::NotFound);
 }
 
@@ -337,7 +429,10 @@ async fn every_admin_and_read_call_reaches_the_pool_service_with_its_result() {
     let created = service
         .create_pool(as_tenant(
             CreatePoolRequest {
-                config: Some(PoolConfig { name: "p".into(), ..Default::default() }),
+                config: Some(PoolConfig {
+                    name: "p".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             "t",
@@ -348,14 +443,24 @@ async fn every_admin_and_read_call_reaches_the_pool_service_with_its_result() {
         .into_inner();
     assert_eq!(created.pool_id, "p");
     let drained = service
-        .drain(as_tenant(DrainRequest { pool_name: "w".into(), ..Default::default() }, "t", "n"))
+        .drain(as_tenant(
+            DrainRequest {
+                pool_name: "w".into(),
+                ..Default::default()
+            },
+            "t",
+            "n",
+        ))
         .await
         .unwrap()
         .into_inner();
     assert!((drained.drained, drained.actors_drained) == (true, 3));
     let stats = service
         .get_stats(as_tenant(
-            GetStatsRequest { pool_name: "w".into(), ..Default::default() },
+            GetStatsRequest {
+                pool_name: "w".into(),
+                ..Default::default()
+            },
             "t",
             "n",
         ))
@@ -363,27 +468,57 @@ async fn every_admin_and_read_call_reaches_the_pool_service_with_its_result() {
         .unwrap()
         .into_inner();
     assert_eq!(stats.metrics.unwrap().name, "w");
-    let pause = PauseScalingRequest { pool_name: "w".into(), ..Default::default() };
-    assert!(service.pause_scaling(as_tenant(pause, "t", "n")).await.unwrap().into_inner().paused);
-    let resume = ResumeScalingRequest { pool_name: "w".into(), ..Default::default() };
-    let resumed = service.resume_scaling(as_tenant(resume, "t", "n")).await.unwrap();
+    let pause = PauseScalingRequest {
+        pool_name: "w".into(),
+        ..Default::default()
+    };
+    assert!(
+        service
+            .pause_scaling(as_tenant(pause, "t", "n"))
+            .await
+            .unwrap()
+            .into_inner()
+            .paused
+    );
+    let resume = ResumeScalingRequest {
+        pool_name: "w".into(),
+        ..Default::default()
+    };
+    let resumed = service
+        .resume_scaling(as_tenant(resume, "t", "n"))
+        .await
+        .unwrap();
     assert!(resumed.into_inner().resumed);
 
     // A delete with workers out is a precondition failure, not an internal error; force wins.
     let delete = |force| {
-        let body = DeletePoolRequest { pool_name: "held".into(), force, ..Default::default() };
+        let body = DeletePoolRequest {
+            pool_name: "held".into(),
+            force,
+            ..Default::default()
+        };
         as_tenant(body, "t", "n")
     };
     let err = service.delete_pool(delete(false)).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
-    assert!(service.delete_pool(delete(true)).await.unwrap().into_inner().deleted);
+    assert!(
+        service
+            .delete_pool(delete(true))
+            .await
+            .unwrap()
+            .into_inner()
+            .deleted
+    );
 }
 
 #[tokio::test]
 async fn pool_errors_map_to_their_grpc_codes() {
     let cases = [
         (E::PoolNotFound("p".into()), Code::NotFound),
-        (E::CheckoutTimeout(Duration::from_secs(1)), Code::DeadlineExceeded),
+        (
+            E::CheckoutTimeout(Duration::from_secs(1)),
+            Code::DeadlineExceeded,
+        ),
         (E::PoolExhausted, Code::ResourceExhausted),
         (E::QuotaExceeded("q".into()), Code::ResourceExhausted),
         (E::CircuitOpen, Code::Unavailable),
@@ -403,17 +538,29 @@ async fn pool_errors_map_to_their_grpc_codes() {
 #[tokio::test]
 async fn a_request_without_a_tenant_is_refused_and_a_negative_drain_wait_is_invalid() {
     let (enforcing, pools) = service_with_auth(true).await;
-    let err = enforcing.checkout(Request::new(checkout_request("w"))).await.unwrap_err();
+    let err = enforcing
+        .checkout(Request::new(checkout_request("w")))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Code::Unauthenticated);
     let (service, _) = service().await;
     let negative = DrainRequest {
         pool_name: "w".into(),
-        timeout: Some(prost_types::Duration { seconds: -1, nanos: 0 }),
+        timeout: Some(prost_types::Duration {
+            seconds: -1,
+            nanos: 0,
+        }),
         ..Default::default()
     };
-    let err = service.drain(as_tenant(negative, "t", "n")).await.unwrap_err();
+    let err = service
+        .drain(as_tenant(negative, "t", "n"))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
-    assert!(pools.scopes.lock().unwrap().is_empty(), "the pool service was never reached");
+    assert!(
+        pools.scopes.lock().unwrap().is_empty(),
+        "the pool service was never reached"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -421,11 +568,17 @@ async fn an_absurd_stream_interval_is_clamped_to_an_hour() {
     let (service, _) = service().await;
     let request = StreamMetricsRequest {
         pool_name: "w".into(),
-        interval: Some(prost_types::Duration { seconds: i64::MAX / 2, nanos: 0 }),
+        interval: Some(prost_types::Duration {
+            seconds: i64::MAX / 2,
+            nanos: 0,
+        }),
         ..Default::default()
     };
-    let mut stream =
-        service.stream_metrics(as_tenant(request, "t", "n")).await.unwrap().into_inner();
+    let mut stream = service
+        .stream_metrics(as_tenant(request, "t", "n"))
+        .await
+        .unwrap()
+        .into_inner();
     stream.next().await.unwrap().unwrap();
     let started = tokio::time::Instant::now();
     stream.next().await.unwrap().unwrap();

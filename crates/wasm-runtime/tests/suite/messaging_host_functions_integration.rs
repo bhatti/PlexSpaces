@@ -13,7 +13,7 @@ mod tests {
     use async_trait::async_trait;
     use plexspaces_actor::ActorId;
     use plexspaces_wasm_runtime::component_host::plexspaces::actor::messaging::Host;
-    
+
     use plexspaces_wasm_runtime::component_host::MessagingImpl;
     use plexspaces_wasm_runtime::HostFunctions;
     use plexspaces_wasm_runtime::{GuestMessageSender, GuestSendError};
@@ -276,14 +276,34 @@ mod tests {
 
     #[async_trait]
     impl GuestMessageSender for SenderLog {
-        async fn send_message(&self, from: &str, _: &str, _: &str, _: &[u8]) -> Result<(), GuestSendError> {
+        async fn send_message(
+            &self,
+            from: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), GuestSendError> {
             self.from.lock().unwrap().push(from.to_string());
             Ok(())
         }
-        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, GuestSendError> {
+        async fn ask(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: u64,
+        ) -> Result<Vec<u8>, GuestSendError> {
             Ok(vec![])
         }
-        async fn spawn_actor(&self, _: &str, _: &str, _: String, _: Vec<(String, String)>, _: Option<String>) -> Result<String, String> {
+        async fn spawn_actor(
+            &self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: Vec<(String, String)>,
+            _: Option<String>,
+        ) -> Result<String, String> {
             Err("unused".to_string())
         }
         async fn stop_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
@@ -338,7 +358,10 @@ mod tests {
 
         let mut ids = std::collections::HashSet::new();
         for _ in 0..50 {
-            let id = messaging.send_after(1_000, "tick".to_string(), vec![]).await.unwrap();
+            let id = messaging
+                .send_after(1_000, "tick".to_string(), vec![])
+                .await
+                .unwrap();
             assert!(ids.insert(id), "timer id {id} was issued twice");
         }
         for id in ids {
@@ -351,7 +374,10 @@ mod tests {
         let actor_id = ActorId::new("t", "test-type", "test-ns", "test-node").unwrap();
         let mut messaging = MessagingImpl::new(actor_id, Arc::new(HostFunctions::new()));
 
-        let id = messaging.send_after(0, "tick".to_string(), vec![]).await.unwrap();
+        let id = messaging
+            .send_after(0, "tick".to_string(), vec![])
+            .await
+            .unwrap();
         // The current-thread runtime runs the fired timer's task to completion while this
         // test yields; no wall clock is involved.
         for _ in 0..16 {
@@ -359,7 +385,10 @@ mod tests {
         }
 
         let error = messaging.cancel_timer(id).await.unwrap_err();
-        assert!(error.contains("not found") || error.contains("not-found"), "{error}");
+        assert!(
+            error.contains("not found") || error.contains("not-found"),
+            "{error}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -374,10 +403,16 @@ mod tests {
             .send_after(MAX_TIMER_DELAY_MS + 1, "tick".to_string(), vec![])
             .await
             .unwrap_err();
-        assert!(error.contains("invalid-input") && error.contains("exceeds the maximum"), "{error}");
+        assert!(
+            error.contains("invalid-input") && error.contains("exceeds the maximum"),
+            "{error}"
+        );
 
         for _ in 0..MAX_PENDING_TIMERS_PER_ACTOR {
-            messaging.send_after(MAX_TIMER_DELAY_MS, "tick".to_string(), vec![]).await.unwrap();
+            messaging
+                .send_after(MAX_TIMER_DELAY_MS, "tick".to_string(), vec![])
+                .await
+                .unwrap();
         }
         let error = messaging
             .send_after(1, "tick".to_string(), vec![])
@@ -395,6 +430,9 @@ mod tests {
         let start = tokio::time::Instant::now();
         messaging.sleep(u64::MAX).await;
 
-        assert_eq!(start.elapsed(), std::time::Duration::from_millis(MAX_GUEST_SLEEP_MS));
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::from_millis(MAX_GUEST_SLEEP_MS)
+        );
     }
 }

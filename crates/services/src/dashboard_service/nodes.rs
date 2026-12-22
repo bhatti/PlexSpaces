@@ -20,8 +20,8 @@
 //! the `GetNodes` RPC.
 
 use chrono::Utc;
-use prost_types::Timestamp;
 use futures::StreamExt;
+use prost_types::Timestamp;
 use std::collections::{HashMap, HashSet};
 use tonic::{Request, Response, Status};
 
@@ -71,8 +71,9 @@ impl DashboardServiceImpl {
         };
         let page_request = req.page;
 
-        let (all_nodes, registrations) =
-            self.node_rows_with_registrations(cluster_id, &scope).await?;
+        let (all_nodes, registrations) = self
+            .node_rows_with_registrations(cluster_id, &scope)
+            .await?;
         let (mut paginated_nodes, page_response) = Self::apply_pagination(all_nodes, page_request)?;
         let local_id = self.local_node_id_string().await;
         self.attach_peer_metrics(&mut paginated_nodes, &registrations, &local_id)
@@ -129,11 +130,13 @@ impl DashboardServiceImpl {
             public_certificate: vec![],
             auto_generate_certs: false,
             cluster_name: metrics.cluster_name.clone(),
-            node_address: plexspaces_common::dialable_node_address(if cfg.grpc_address.is_empty() {
-                &cfg.listen_addr
-            } else {
-                &cfg.grpc_address
-            }),
+            node_address: plexspaces_common::dialable_node_address(
+                if cfg.grpc_address.is_empty() {
+                    &cfg.listen_addr
+                } else {
+                    &cfg.grpc_address
+                },
+            ),
         })
     }
 
@@ -149,7 +152,10 @@ impl DashboardServiceImpl {
         cluster_id: Option<String>,
         scope: &RequestScope,
     ) -> Result<Vec<ProtoNode>, Status> {
-        Ok(self.node_rows_with_registrations(cluster_id, scope).await?.0)
+        Ok(self
+            .node_rows_with_registrations(cluster_id, scope)
+            .await?
+            .0)
     }
 
     /// [`Self::nodes_from_registry_for_dashboard`] plus the registrations the rows came from,
@@ -171,10 +177,17 @@ impl DashboardServiceImpl {
                 || scope.system_scope
                 || crate::node_registry::context_owns_node(&scope.caller, &reg.node_id)
         });
-        self.peer_health
-            .retain_known(&registrations.iter().map(|reg| reg.node_id.as_str()).collect());
-        let mut nodes: Vec<ProtoNode> =
-            registrations.iter().cloned().map(node_from_registration).collect();
+        self.peer_health.retain_known(
+            &registrations
+                .iter()
+                .map(|reg| reg.node_id.as_str())
+                .collect(),
+        );
+        let mut nodes: Vec<ProtoNode> = registrations
+            .iter()
+            .cloned()
+            .map(node_from_registration)
+            .collect();
 
         if let Some(cfg) = self
             .service_locator
@@ -185,7 +198,8 @@ impl DashboardServiceImpl {
             let matches_cluster = cluster_id
                 .as_ref()
                 .is_none_or(|cid| !cfg.cluster_name.is_empty() && cfg.cluster_name == *cid);
-            self.merge_local_node_row(&mut nodes, &cfg.id, matches_cluster).await;
+            self.merge_local_node_row(&mut nodes, &cfg.id, matches_cluster)
+                .await;
         }
 
         let mut seen = HashSet::new();
@@ -213,8 +227,7 @@ impl DashboardServiceImpl {
                 table
                     .iter()
                     .find(|reg| {
-                        reg.node_id == node.id
-                            && !plexspaces_common::is_thin_node_id(&reg.node_id)
+                        reg.node_id == node.id && !plexspaces_common::is_thin_node_id(&reg.node_id)
                     })
                     .cloned()
             })
@@ -276,7 +289,9 @@ impl DashboardServiceImpl {
         use plexspaces_proto::node::v1::node_service_client::NodeServiceClient;
         use plexspaces_proto::node::v1::GetMetricsRequest;
 
-        let channel = self.connect_to_node(reg, ServiceType::ServiceNameNodeService).await?;
+        let channel = self
+            .connect_to_node(reg, ServiceType::ServiceNameNodeService)
+            .await?;
         let mut client = plexspaces_actor::grpc_client!(NodeServiceClient, channel);
         self.peer_call(
             "Remote node metrics",

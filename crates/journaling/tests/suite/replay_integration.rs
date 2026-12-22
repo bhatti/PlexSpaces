@@ -8,10 +8,10 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_integration_tests {
+    use crate::suite::test_ctx;
     use async_trait::async_trait;
     use plexspaces_actor::Message;
     use plexspaces_facet::Facet;
-    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -238,7 +238,10 @@ mod sqlite_integration_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+                storage
+                    .save_checkpoint(&test_ctx(), &checkpoint)
+                    .await
+                    .unwrap();
             }
         }
 
@@ -246,7 +249,10 @@ mod sqlite_integration_tests {
 
         // Verify checkpoint exists
         // Note: CheckpointManager may create automatic checkpoints, so we check >= 100
-        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        let checkpoint = storage
+            .get_latest_checkpoint(&test_ctx(), actor_id)
+            .await
+            .unwrap();
         assert!(
             checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100 (got {})",
@@ -316,16 +322,24 @@ mod sqlite_integration_tests {
             metadata: Default::default(),
             state_schema_version: 2, // Newer version
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         // Restart - should fail due to schema version mismatch
         facet.on_detach(actor_id).await.unwrap();
 
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
+        let result = new_facet
+            .on_attach(actor_id, crate::suite::attach_config())
+            .await;
 
         // Should fail with schema version error
-        let error_msg = format!("{}", result.expect_err("Should fail with schema version mismatch"));
+        let error_msg = format!(
+            "{}",
+            result.expect_err("Should fail with schema version mismatch")
+        );
         assert!(
             error_msg.contains("Incompatible checkpoint schema version"),
             "Error should mention schema version"
@@ -346,7 +360,9 @@ mod sqlite_integration_tests {
         let actor_id = "new-actor";
 
         // Attach to new actor (no journal entries)
-        let result = facet.on_attach(actor_id, crate::suite::attach_config()).await;
+        let result = facet
+            .on_attach(actor_id, crate::suite::attach_config())
+            .await;
         assert!(result.is_ok(), "Should succeed with empty journal");
 
         // Should be able to process messages
@@ -385,7 +401,10 @@ mod sqlite_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         // Restart with StateLoader
         facet.on_detach(actor_id).await.unwrap();
@@ -435,7 +454,10 @@ mod sqlite_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        storage
+            .save_checkpoint(&test_ctx(), &checkpoint)
+            .await
+            .unwrap();
 
         // Restart without StateLoader
         facet.on_detach(actor_id).await.unwrap();
@@ -497,7 +519,10 @@ mod sqlite_integration_tests {
                 ),
             ),
         };
-        storage.append_entry(&test_ctx(), &side_effect_entry).await.unwrap();
+        storage
+            .append_entry(&test_ctx(), &side_effect_entry)
+            .await
+            .unwrap();
         storage.flush().await.unwrap();
 
         // Verify side effect was journaled
@@ -591,7 +616,9 @@ mod sqlite_integration_tests {
         // Restart - should replay from beginning
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
+        let result = new_facet
+            .on_attach(actor_id, crate::suite::attach_config())
+            .await;
         assert!(result.is_ok(), "Should succeed replaying from beginning");
 
         // Verify entries still exist
@@ -632,7 +659,10 @@ mod sqlite_integration_tests {
                 metadata: Default::default(),
                 state_schema_version: 1,
             };
-            storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+            storage
+                .save_checkpoint(&test_ctx(), &checkpoint)
+                .await
+                .unwrap();
         }
 
         // Restart
@@ -692,7 +722,9 @@ mod sqlite_integration_tests {
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         // Don't set replay handler
-        let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
+        let result = new_facet
+            .on_attach(actor_id, crate::suite::attach_config())
+            .await;
         assert!(result.is_ok(), "Should succeed with legacy replay mode");
 
         // Verify entries still exist

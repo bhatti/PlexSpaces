@@ -18,7 +18,6 @@
 
 //! Per-tenant token-bucket limit of user gRPC calls (`runtime.grpc.rate_limit`).
 //!
-//! ## Purpose
 //! One tenant must not be able to starve the others of a node's capacity. A tenant over its
 //! rate gets `RESOURCE_EXHAUSTED` and a `grpc-retry-pushback-ms` hint instead of queueing work.
 //!
@@ -67,7 +66,9 @@ struct Bucket {
 pub(super) enum Admission {
     Allowed,
     /// Refused; the bucket holds a whole token again after this many milliseconds.
-    Refused { retry_after_ms: u64 },
+    Refused {
+        retry_after_ms: u64,
+    },
 }
 
 /// Token buckets per tenant.
@@ -99,7 +100,10 @@ impl TenantRateLimiter {
     pub(super) fn admit(&self, tenant: &str) -> Admission {
         let now = self.clock.now_ms();
         // The critical section is a few arithmetic operations, so a std mutex is enough.
-        let mut buckets = self.buckets.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !buckets.contains_key(tenant) && buckets.len() >= self.max_tenants {
             let least_recent = buckets
                 .iter()
@@ -109,9 +113,10 @@ impl TenantRateLimiter {
                 buckets.remove(&name);
             }
         }
-        let bucket = buckets
-            .entry(tenant.to_string())
-            .or_insert(Bucket { tokens: self.burst, updated_ms: now });
+        let bucket = buckets.entry(tenant.to_string()).or_insert(Bucket {
+            tokens: self.burst,
+            updated_ms: now,
+        });
         // A wall clock can step back: no tokens are removed, and the bucket keeps its later
         // stamp so the same wall time is not credited twice when the clock moves forward again.
         let elapsed_ms = now.saturating_sub(bucket.updated_ms).max(0) as f64;
@@ -122,7 +127,9 @@ impl TenantRateLimiter {
             return Admission::Allowed;
         }
         let missing = 1.0 - bucket.tokens;
-        Admission::Refused { retry_after_ms: (missing / self.refill_per_ms).ceil() as u64 }
+        Admission::Refused {
+            retry_after_ms: (missing / self.refill_per_ms).ceil() as u64,
+        }
     }
 }
 
@@ -137,7 +144,10 @@ async fn limit(
     request: Request,
     next: Next,
 ) -> Response {
-    if request.extensions().get::<AuthenticatedNodeCall>().is_some()
+    if request
+        .extensions()
+        .get::<AuthenticatedNodeCall>()
+        .is_some()
         || crate::grpc_auth::is_public(request.uri().path())
     {
         return next.run(request).await;
@@ -146,7 +156,12 @@ async fn limit(
     let authenticated =
         AuthLayerApplied::of(request.extensions()).is_some_and(|marker| marker.auth_enabled());
     let tenant = authenticated
-        .then(|| request.headers().get(TENANT_HEADER).and_then(|value| value.to_str().ok()))
+        .then(|| {
+            request
+                .headers()
+                .get(TENANT_HEADER)
+                .and_then(|value| value.to_str().ok())
+        })
         .flatten()
         .unwrap_or_default()
         .to_string();
@@ -180,7 +195,11 @@ mod tests {
     const PUBLIC_METHOD: &str = "/grpc.health.v1.Health/Check";
 
     fn config(rate: f64, burst: u32, max_tenants: u32) -> GrpcRateLimitConfig {
-        GrpcRateLimitConfig { requests_per_second: rate, burst, max_tenants }
+        GrpcRateLimitConfig {
+            requests_per_second: rate,
+            burst,
+            max_tenants,
+        }
     }
 
     /// Stands in for the auth layer: stamps the marker and the tenant the way it does.
@@ -189,14 +208,17 @@ mod tests {
             .route(METHOD, post(|| async { "ok" }))
             .route(PUBLIC_METHOD, post(|| async { "ok" }));
         let limited = limit_tenant_calls(routes, limiter);
-        limited.layer(axum::middleware::from_fn(move |mut req: Request, next: Next| async move {
-            req.extensions_mut().insert(AuthLayerApplied::new(auth_enabled));
-            if req.headers().contains_key("x-test-node-call") {
+        limited.layer(axum::middleware::from_fn(
+            move |mut req: Request, next: Next| async move {
                 req.extensions_mut()
-                    .insert(AuthenticatedNodeCall::new("peer", NodeCallKind::Internal));
-            }
-            next.run(req).await
-        }))
+                    .insert(AuthLayerApplied::new(auth_enabled));
+                if req.headers().contains_key("x-test-node-call") {
+                    req.extensions_mut()
+                        .insert(AuthenticatedNodeCall::new("peer", NodeCallKind::Internal));
+                }
+                next.run(req).await
+            },
+        ))
     }
 
     async fn call(app: &Router, tenant: &str) -> Response {
@@ -208,17 +230,26 @@ mod tests {
         if tenant == "peer" {
             request = request.header("x-test-node-call", "1");
         }
-        app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap()
+        app.clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     fn grpc_status(response: &Response) -> Option<&str> {
-        response.headers().get("grpc-status").and_then(|v| v.to_str().ok())
+        response
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
     }
 
     #[tokio::test]
     async fn a_tenant_over_its_burst_is_refused_with_a_pushback_hint() {
         let clock = Arc::new(ManualClock::new());
-        let app = app(Arc::new(TenantRateLimiter::new(&config(1.0, 2, 0), clock)), true);
+        let app = app(
+            Arc::new(TenantRateLimiter::new(&config(1.0, 2, 0), clock)),
+            true,
+        );
         assert!(grpc_status(&call(&app, "t1").await).is_none());
         assert!(grpc_status(&call(&app, "t1").await).is_none());
         let refused = call(&app, "t1").await;
@@ -229,7 +260,10 @@ mod tests {
     #[tokio::test]
     async fn the_bucket_refills_with_the_clock() {
         let clock = Arc::new(ManualClock::new());
-        let app = app(Arc::new(TenantRateLimiter::new(&config(2.0, 1, 0), clock.clone())), true);
+        let app = app(
+            Arc::new(TenantRateLimiter::new(&config(2.0, 1, 0), clock.clone())),
+            true,
+        );
         assert!(grpc_status(&call(&app, "t1").await).is_none());
         assert_eq!(grpc_status(&call(&app, "t1").await), Some("8"));
         clock.advance(Duration::from_millis(499));
@@ -241,7 +275,10 @@ mod tests {
     #[tokio::test]
     async fn tenants_have_separate_buckets() {
         let clock = Arc::new(ManualClock::new());
-        let app = app(Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)), true);
+        let app = app(
+            Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)),
+            true,
+        );
         assert!(grpc_status(&call(&app, "t1").await).is_none());
         assert_eq!(grpc_status(&call(&app, "t1").await), Some("8"));
         assert!(grpc_status(&call(&app, "t2").await).is_none());
@@ -250,7 +287,10 @@ mod tests {
     #[tokio::test]
     async fn peer_node_calls_are_never_limited() {
         let clock = Arc::new(ManualClock::new());
-        let app = app(Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)), true);
+        let app = app(
+            Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)),
+            true,
+        );
         for _ in 0..5 {
             assert!(grpc_status(&call(&app, "peer").await).is_none());
         }
@@ -259,7 +299,10 @@ mod tests {
     #[tokio::test]
     async fn the_public_liveness_check_is_never_limited() {
         let clock = Arc::new(ManualClock::new());
-        let app = app(Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)), true);
+        let app = app(
+            Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)),
+            true,
+        );
         // An anonymous flood drains nothing a probe needs, and costs no tenant its bucket.
         for _ in 0..5 {
             assert!(grpc_status(&call_method(&app, PUBLIC_METHOD, "").await).is_none());
@@ -270,7 +313,10 @@ mod tests {
     #[tokio::test]
     async fn with_authentication_off_every_caller_shares_one_bucket() {
         let clock = Arc::new(ManualClock::new());
-        let app = app(Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)), false);
+        let app = app(
+            Arc::new(TenantRateLimiter::new(&config(1.0, 1, 0), clock)),
+            false,
+        );
         assert!(grpc_status(&call(&app, "t1").await).is_none());
         // An unverified header cannot buy a fresh bucket.
         assert_eq!(grpc_status(&call(&app, "t2").await), Some("8"));
@@ -297,10 +343,20 @@ mod tests {
         let limiter = TenantRateLimiter::new(&config(1.0, 1, 0), clock.clone());
         assert_eq!(limiter.admit("a"), Admission::Allowed);
         clock.set(ManualClock::DEFAULT_START_MS - 10_000);
-        assert_eq!(limiter.admit("a"), Admission::Refused { retry_after_ms: 1000 });
+        assert_eq!(
+            limiter.admit("a"),
+            Admission::Refused {
+                retry_after_ms: 1000
+            }
+        );
         // Back at the original time nothing has elapsed since the bucket's stamp, so the
         // 10 s the clock went back and forth are not credited as a refill.
         clock.set(ManualClock::DEFAULT_START_MS);
-        assert_eq!(limiter.admit("a"), Admission::Refused { retry_after_ms: 1000 });
+        assert_eq!(
+            limiter.admit("a"),
+            Admission::Refused {
+                retry_after_ms: 1000
+            }
+        );
     }
 }

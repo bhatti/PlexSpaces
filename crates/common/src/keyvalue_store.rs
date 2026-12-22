@@ -80,17 +80,11 @@ impl KeyValueStoreError {
 /// Result type for key-value store operations.
 pub type KeyValueStoreResult<T> = Result<T, KeyValueStoreError>;
 
-/// Base key-value store interface for actors, facets, and WASM host.
+/// Tenant-scoped key-value operations (CRUD, TTL, CAS, counters, batches) used by actors,
+/// facets and the WASM host. `multi_put` is best-effort, not atomic.
 ///
-/// ## Design
-/// - All operations are tenant-scoped via `RequestContext`
-/// - Provides CRUD, TTL, CAS, increment, and batch read/write operations
-/// - `multi_put` is best-effort (non-atomic); implementations may differ
-/// - Implementations: in-memory (facets), SQL/Redis adapters (services layer)
-///
-/// ## Backends
-/// Implemented by the `plexspaces-keyvalue` backends, which share one conformance suite; see
-/// its crate docs for the exact semantics (literal prefixes, whole-second TTLs, counters).
+/// The `plexspaces-keyvalue` backends share one conformance suite; see its crate docs for exact
+/// semantics (literal prefixes, whole-second TTLs, counters).
 #[async_trait]
 pub trait KeyValueStore: Send + Sync {
     /// Get value by key. Returns `None` if key does not exist.

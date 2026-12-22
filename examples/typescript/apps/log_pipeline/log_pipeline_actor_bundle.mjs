@@ -2,7 +2,7 @@
 import { log as hostLog } from "plexspaces:actor/host-logging@0.1.0";
 
 // node_modules/@plexspaces/sdk/dist/decorators.js
-var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
+var ACTOR_METADATA = /* @__PURE__ */ Symbol.for("plexspaces.actor.metadata");
 var explicitBehavior = /* @__PURE__ */ new WeakSet();
 var appliedStatics = /* @__PURE__ */ new WeakSet();
 function cloneMetadata(source) {
@@ -3917,7 +3917,9 @@ var LeaderActor = class extends PlexSpacesActor {
     const coordCreate = host.nowMs() - coordStart;
     const leaderNodeId = actorNodeId(this.state.actor_id);
     const seed = host.nowMs() % 1e5;
-    const numBatches = Math.ceil(eventCount / batchSize);
+    const eventsPerWorker = Math.max(1, Math.floor(eventCount / workerCount));
+    const processedEvents = eventsPerWorker * shardActorIds.length;
+    const numBatches = Math.ceil(eventsPerWorker / batchSize);
     let totalEventsOut = 0;
     let totalEventsDropped = 0;
     let totalComputeMs = 0;
@@ -3928,14 +3930,14 @@ var LeaderActor = class extends PlexSpacesActor {
     const routeDistribution = {};
     let errorCount = 0;
     for (let b = 0; b < numBatches; b++) {
-      const actualBatchSize = Math.min(batchSize, eventCount - b * batchSize);
-      const batch = generateEvents(actualBatchSize, (seed + b) % 1e5);
+      const actualBatchSize = Math.min(batchSize, eventsPerWorker - b * batchSize);
       const sgStart = host.nowMs();
       const sgResult = host.scatterGather({
         groupId,
         query: {
           op: "process_batch",
-          events: batch,
+          event_count: actualBatchSize,
+          seed: (seed + b) % 1e5,
           pipeline_functions: funcList,
           sink_format: sinkFormat
         },
@@ -3943,6 +3945,7 @@ var LeaderActor = class extends PlexSpacesActor {
       });
       const sgElapsed = host.nowMs() - sgStart;
       totalCoordMs += sgElapsed;
+      let batchComputeMs = 0;
       for (const resp of sgResult.shardResponses) {
         const result = recordValue(resp.payload ?? resp);
         if (result.error) {
@@ -3951,7 +3954,7 @@ var LeaderActor = class extends PlexSpacesActor {
         }
         totalEventsOut += intValue(result.events_out, 0);
         totalEventsDropped += intValue(result.events_dropped, 0);
-        totalComputeMs += intValue(result.compute_ms, 0);
+        batchComputeMs = Math.max(batchComputeMs, intValue(result.compute_ms, 0));
         const routes = recordValue(result.route_distribution);
         for (const [sink, count] of Object.entries(routes)) {
           routeDistribution[sink] = (routeDistribution[sink] ?? 0) + intValue(count, 0);
@@ -3961,12 +3964,13 @@ var LeaderActor = class extends PlexSpacesActor {
         if (latency > maxWorkerLatency) maxWorkerLatency = latency;
         workerCalls++;
       }
+      totalComputeMs += batchComputeMs;
     }
     totalCoordMs += coordCreate;
     const wallTime = totalComputeMs + totalCoordMs;
     const total = totalComputeMs + totalCoordMs || 1;
     const granularity = totalCoordMs > 0 ? Math.round(totalComputeMs / totalCoordMs * 10) / 10 : 0;
-    const eventsPerSec = wallTime > 0 ? Math.round(eventCount / wallTime * 1e3) : 0;
+    const eventsPerSec = wallTime > 0 ? Math.round(processedEvents / wallTime * 1e3) : 0;
     const nodeActorCounts = computeActorCounts(leaderNodeId, shardActorIds);
     try {
       host.applicationMetricsAdd(this.state.application_id, { counter_metrics: { "leader.compute": totalComputeMs, "leader.coordination": totalCoordMs } });
@@ -3974,7 +3978,7 @@ var LeaderActor = class extends PlexSpacesActor {
     }
     return {
       status: "ok",
-      event_count: eventCount,
+      event_count: processedEvents,
       worker_count: workerCount,
       pipeline_depth: pipelineDepth,
       pipeline_functions: funcList,
@@ -3984,7 +3988,7 @@ var LeaderActor = class extends PlexSpacesActor {
       coordination_time_ms: totalCoordMs,
       granularity_ratio: granularity,
       events_per_sec: eventsPerSec,
-      total_events_in: eventCount,
+      total_events_in: processedEvents,
       total_events_out: totalEventsOut,
       total_events_dropped: totalEventsDropped,
       avg_worker_latency_ms: workerCalls > 0 ? Math.round(totalWorkerLatency / workerCalls) : 0,
@@ -4022,10 +4026,9 @@ var LeaderActor = class extends PlexSpacesActor {
       let totalEventsPerSec = 0;
       let nodeCount = 0;
       let errorCount = 0;
-      const runEvents = Math.min(eventCount, batchSize * 2);
       for (let r = 0; r < benchmarkRounds; r++) {
         const result = this.onRun({
-          event_count: runEvents,
+          event_count: eventCount,
           worker_count: shardCount,
           batch_size: batchSize,
           pipeline_depth: pipelineDepth,
@@ -4075,7 +4078,7 @@ var LeaderActor = class extends PlexSpacesActor {
     const warmupRounds = intValue(payload.warmup_rounds, 1);
     const benchmarkRounds = intValue(payload.benchmark_rounds, 2);
     const results = [];
-    let baselineEventsPerSec = 0;
+    let baselineWall = 0;
     for (const shardCount of shardCounts) {
       const totalEvents = eventsPerShard * shardCount;
       for (let w = 0; w < warmupRounds; w++) {
@@ -4093,10 +4096,9 @@ var LeaderActor = class extends PlexSpacesActor {
       let totalCoord = 0;
       let nodeCount = 0;
       let errorCount = 0;
-      const runEvents = Math.min(totalEvents, batchSize * 2);
       for (let r = 0; r < benchmarkRounds; r++) {
         const result = this.onRun({
-          event_count: runEvents,
+          event_count: totalEvents,
           worker_count: shardCount,
           batch_size: batchSize,
           pipeline_depth: pipelineDepth,
@@ -4113,8 +4115,8 @@ var LeaderActor = class extends PlexSpacesActor {
       const avgWall = Math.round(totalWall / benchmarkRounds);
       const avgCompute = Math.round(totalCompute / benchmarkRounds);
       const avgCoord = Math.round(totalCoord / benchmarkRounds);
-      if (baselineEventsPerSec === 0) baselineEventsPerSec = avgEventsPerSec;
-      const efficiency = baselineEventsPerSec > 0 ? avgEventsPerSec / baselineEventsPerSec * 100 : 100;
+      if (baselineWall === 0) baselineWall = avgWall;
+      const efficiency = avgWall > 0 ? baselineWall / avgWall * 100 : 100;
       results.push({
         shards: shardCount,
         total_events: totalEvents,
@@ -4141,10 +4143,9 @@ var LeaderActor = class extends PlexSpacesActor {
     const batchSize = intValue(payload.batch_size, 500);
     const depths = intArrayValue(payload.depths, [1, 2, 3, 4, 5]);
     const results = [];
-    const runEvents = Math.min(eventCount, batchSize * 2);
     for (const depth of depths) {
       const result = this.onRun({
-        event_count: runEvents,
+        event_count: eventCount,
         worker_count: workerCount,
         batch_size: batchSize,
         pipeline_depth: depth,
@@ -4186,21 +4187,9 @@ var WorkerActor = class extends PlexSpacesActor {
   }
   onProcess_batch(payload) {
     const compStart = host.nowMs();
-    const rawEvents = anyArray(payload.events);
     const funcNames = stringValue(payload.pipeline_functions).split(",").filter(Boolean);
     const sinkFormat = stringValue(payload.sink_format) || "splunk_hec";
-    let events = rawEvents.map((raw) => {
-      const r = recordValue(raw);
-      return {
-        timestamp: stringValue(r.timestamp),
-        source: stringValue(r.source),
-        source_type: stringValue(r.source_type),
-        severity: stringValue(r.severity),
-        host: stringValue(r.host),
-        message: stringValue(r.message),
-        fields: recordValue(r.fields)
-      };
-    });
+    let events = generateEvents(intValue(payload.event_count, 0), intValue(payload.seed, 0));
     const eventsIn = events.length;
     for (const fname of funcNames) {
       const fn = PIPELINE_FUNCTIONS[fname];
@@ -4262,9 +4251,6 @@ function stringValue(value) {
 }
 function recordValue(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-function anyArray(value) {
-  return Array.isArray(value) ? value : [];
 }
 function computeActorCounts(leaderNodeId, shardActorIds) {
   const nodes = {

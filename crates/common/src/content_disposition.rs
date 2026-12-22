@@ -31,7 +31,7 @@ const MAX_FILE_NAME_CHARS: usize = 200;
 /// Used by every HTTP surface that serves a stored file (the blob REST server, the dashboard
 /// download).
 ///
-/// Decision: the last path segment, cut to [`MAX_FILE_NAME_CHARS`] characters, is sent as an
+/// Decision: the last path segment, cut to `MAX_FILE_NAME_CHARS` characters, is sent as an
 /// ASCII `filename` fallback and a percent-encoded UTF-8 `filename*`, by one definition for
 /// every download surface (docs/security.md, "Rejected alternatives behind the code comments").
 ///
@@ -44,7 +44,11 @@ const MAX_FILE_NAME_CHARS: usize = 200;
 /// );
 /// ```
 pub fn attachment_content_disposition(name: &str) -> String {
-    let base = name.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("file");
+    let base = name
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
     let base = match base.char_indices().nth(MAX_FILE_NAME_CHARS) {
         Some((end, _)) => &base[..end],
         None => base,
@@ -80,7 +84,11 @@ mod tests {
         let value = disposition("dir/evil\".txt\r\nSet-Cookie: x=1");
         assert!(value.is_ascii());
         assert!(!value.contains('\r') && !value.contains('\n'));
-        assert_eq!(value.matches('"').count(), 2, "only the delimiting quotes: {value}");
+        assert_eq!(
+            value.matches('"').count(),
+            2,
+            "only the delimiting quotes: {value}"
+        );
         let extended = "filename*=UTF-8''evil%22.txt%0D%0ASet-Cookie%3A%20x%3D1";
         assert!(value.contains(extended), "{value}");
     }
@@ -96,7 +104,11 @@ mod tests {
 
         let wide = disposition(&"\u{fc}".repeat(MAX_FILE_NAME_CHARS + 50));
         assert!(wide.is_ascii());
-        assert_eq!(wide.matches("%C3%BC").count(), MAX_FILE_NAME_CHARS, "{wide}");
+        assert_eq!(
+            wide.matches("%C3%BC").count(),
+            MAX_FILE_NAME_CHARS,
+            "{wide}"
+        );
         assert_eq!(wide.matches('_').count(), MAX_FILE_NAME_CHARS, "{wide}");
     }
 
@@ -104,14 +116,23 @@ mod tests {
     fn a_backslash_and_a_semicolon_are_neutralized() {
         let value = disposition("a\\\";b.txt");
         assert_eq!(value.matches('"').count(), 2, "{value}");
-        assert!(value.starts_with("attachment; filename=\"a___b.txt\""), "{value}");
+        assert!(
+            value.starts_with("attachment; filename=\"a___b.txt\""),
+            "{value}"
+        );
     }
 
     #[test]
     fn non_ascii_names_use_the_last_segment_and_a_percent_encoded_extended_form() {
         let value = disposition("assets/\u{fc}n\u{ef}.png");
-        assert!(value.starts_with("attachment; filename=\"_n_.png\""), "{value}");
-        assert!(value.ends_with("filename*=UTF-8''%C3%BCn%C3%AF.png"), "{value}");
+        assert!(
+            value.starts_with("attachment; filename=\"_n_.png\""),
+            "{value}"
+        );
+        assert!(
+            value.ends_with("filename*=UTF-8''%C3%BCn%C3%AF.png"),
+            "{value}"
+        );
     }
 
     #[test]

@@ -396,3 +396,7 @@ cargo test
 - `genomics-pipeline`: Similar example using actors directly with supervision trees
 - `order-processing`: Complex workflow orchestration example
 - `finance-risk`: Worker pool pattern with workflow coordination
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [SDK](../../../../docs/sdk.md) · [Actor system](../../../../docs/actor-system.md) · [Message routing and shard groups](../../../../docs/message-routing.md) · [Durability and workflows](../../../../docs/durability.md)

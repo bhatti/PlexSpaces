@@ -21,7 +21,9 @@ use super::api_token_repository::ApiTokenRepositoryError;
 use super::repository::UserRepositoryError;
 use super::service::{build_page_response, page_bounds, UserServiceImpl};
 use super::tenant_scope::resolve_tenant_filter;
-use super::token_request::{grant_token_roles, roles_make_admin, validate_roles, validate_token_request};
+use super::token_request::{
+    grant_token_roles, roles_make_admin, validate_roles, validate_token_request,
+};
 
 fn token_error_status(error: ApiTokenRepositoryError) -> Status {
     match error {
@@ -75,7 +77,14 @@ fn token_namespaces(
 
 /// The roles of the verified caller, from the comma-joined header the auth layer stamped.
 fn caller_roles(header: Option<&str>) -> Vec<String> {
-    header.map(|h| h.split(',').filter(|r| !r.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
+    header
+        .map(|h| {
+            h.split(',')
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Most roles, and most groups, one user may hold.
@@ -89,14 +98,18 @@ const TOKEN_PAGE_SIZE: i32 = 200;
 /// would corrupt the comma-joined `x-user-roles` / `x-user-groups` headers.
 fn validate_labels(kind: &str, labels: &[String]) -> Result<(), Status> {
     if labels.len() > MAX_LABELS {
-        return Err(Status::invalid_argument(format!("more than {MAX_LABELS} {kind}")));
+        return Err(Status::invalid_argument(format!(
+            "more than {MAX_LABELS} {kind}"
+        )));
     }
     for label in labels {
         if label.is_empty()
             || label.len() > MAX_LABEL_BYTES
             || label.chars().any(|c| c == ',' || c.is_control())
         {
-            return Err(Status::invalid_argument(format!("invalid entry in {kind}: {label:?}")));
+            return Err(Status::invalid_argument(format!(
+                "invalid entry in {kind}: {label:?}"
+            )));
         }
     }
     Ok(())
@@ -143,7 +156,10 @@ impl UserServiceImpl {
             }
         }
         for token_id in &uncovered {
-            self.token_repo.revoke(ctx, token_id).await.map_err(token_error_status)?;
+            self.token_repo
+                .revoke(ctx, token_id)
+                .await
+                .map_err(token_error_status)?;
         }
         Ok(uncovered.len() as i32)
     }
@@ -165,7 +181,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<GetOrCreateByEmailRequest>,
     ) -> Result<Response<GetOrCreateByEmailResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let req = request.into_inner();
 
@@ -209,7 +227,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<UpdateUserRequest>,
     ) -> Result<Response<UpdateUserResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
 
         // Only admins may update other users; non-admins may only update themselves.
         let req = request.into_inner();
@@ -290,14 +310,18 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<SetUserGrantsRequest>,
     ) -> Result<Response<SetUserGrantsResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
 
         if req.user_id.is_empty() {
             return Err(Status::invalid_argument("user_id is required"));
         }
         if !ctx.is_admin() {
-            return Err(Status::permission_denied("Only an admin may change a user's grants"));
+            return Err(Status::permission_denied(
+                "Only an admin may change a user's grants",
+            ));
         }
         // A user of another tenant is reported as absent so ids of other tenants are not probed.
         let target = self
@@ -320,7 +344,11 @@ impl UserService for UserServiceImpl {
         cap_requested_namespaces(&granter, &target.tenant_id, None, &req.allowed_namespaces)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        let user = self.user_repo.set_user_grants(&req).await.map_err(user_error_status)?;
+        let user = self
+            .user_repo
+            .set_user_grants(&req)
+            .await
+            .map_err(user_error_status)?;
         let revoked_api_tokens = self.revoke_uncovered_tokens(&ctx, &user).await?;
 
         // Decision: the `plexspaces_user_` prefix belongs to the series tenants record through
@@ -346,7 +374,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<ListUsersRequest>,
     ) -> Result<Response<ListUsersResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let req = request.into_inner();
         let (offset, limit) = page_bounds(req.page)?;
@@ -373,7 +403,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<ListTenantsRequest>,
     ) -> Result<Response<ListTenantsResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
 
         let req = request.into_inner();
         let (offset, limit) = page_bounds(req.page)?;
@@ -412,7 +444,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<CreateApiTokenRequest>,
     ) -> Result<Response<CreateApiTokenResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         let user_id = caller_user_id(&ctx)?;
         let request_metadata_roles = request
             .metadata()
@@ -424,8 +458,9 @@ impl UserService for UserServiceImpl {
 
         // The ttl is whole seconds; the nanos of the proto duration are not part of a token's
         // lifetime, and a negative or out-of-range value is refused, never wrapped.
-        let checked = validate_token_request(&req.name, &req.scopes, req.ttl.as_ref().map(|d| d.seconds))
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let checked =
+            validate_token_request(&req.name, &req.scopes, req.ttl.as_ref().map(|d| d.seconds))
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
         validate_roles(&req.roles).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let namespaces = token_namespaces(&ctx, &req)?;
         let roles = grant_token_roles(
@@ -471,7 +506,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<DeleteApiTokenRequest>,
     ) -> Result<Response<DeleteApiTokenResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         let user_id = caller_user_id(&ctx)?;
 
         let req = request.into_inner();
@@ -497,7 +534,9 @@ impl UserService for UserServiceImpl {
         &self,
         request: Request<ListApiTokensRequest>,
     ) -> Result<Response<ListApiTokensResponse>, Status> {
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         let user_id = caller_user_id(&ctx)?;
 
         let req = request.into_inner();

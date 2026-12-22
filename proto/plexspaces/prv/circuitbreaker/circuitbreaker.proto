@@ -16,30 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Circuit Breaker API
-//
-// ## Purpose
-// Provides fault tolerance and resilience patterns for microservices through
-// the circuit breaker pattern, preventing cascading failures in distributed systems.
-//
-// ## Architecture Context
-// CircuitBreaker is essential for resilient microservices in PlexSpaces:
-// - **Fault Isolation**: Prevent failing services from bringing down the whole system
-// - **Fast Failure**: Fail fast instead of waiting for timeouts
-// - **Automatic Recovery**: Self-healing through half-open state testing
-// - **Resource Protection**: Prevent resource exhaustion from repeated failures
-//
-// ## Use Cases
-// - **External Service Calls**: Protect against flaky third-party APIs
-// - **Database Connections**: Prevent connection pool exhaustion
-// - **Actor Communication**: Protect against failing remote actors
-// - **Elastic Pools**: Integrate with pool health monitoring
-//
-// ## Design Decisions
-// - **Why three states**: Standard circuit breaker pattern (Closed → Open → Half-Open)
-// - **Why failure thresholds**: Configurable sensitivity to service degradation
-// - **Why half-open testing**: Gradual recovery without overwhelming failed service
-// - **Why metrics integration**: Circuit state drives scaling and routing decisions
+// Circuit breaker config and state (Closed -> Open -> Half-Open). A breaker stops calls to a failing
+// dependency so failures do not cascade, and probes with limited calls to recover.
 
 syntax = "proto3";
 

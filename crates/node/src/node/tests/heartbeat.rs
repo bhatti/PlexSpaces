@@ -28,12 +28,17 @@ const STALE_BOUND_SECS: i64 = HEARTBEAT_INTERVAL_SECS * STALE_THRESHOLD_HEARTBEA
 
 /// A node builder whose services (and so both registries and the scan) read `clock`.
 fn node_builder(node_id: &str, clock: &Arc<ManualClock>) -> NodeBuilder {
-    NodeBuilder::new(node_id).with_in_memory_backends().with_clock(clock.clone())
+    NodeBuilder::new(node_id)
+        .with_in_memory_backends()
+        .with_clock(clock.clone())
 }
 
 /// A heartbeat `age_secs` old on `clock`.
 fn heartbeat_aged(clock: &ManualClock, age_secs: i64) -> Option<prost_types::Timestamp> {
-    Some(prost_types::Timestamp { seconds: clock.now_ms() / 1000 - age_secs, nanos: 0 })
+    Some(prost_types::Timestamp {
+        seconds: clock.now_ms() / 1000 - age_secs,
+        nanos: 0,
+    })
 }
 
 /// A heartbeat just past the stale threshold.
@@ -56,7 +61,11 @@ fn registration(
         grpc_address: "http://peer:9000".to_string(),
         tenant_id: tenant.to_string(),
         // Node registrations live in the system scope, everything else in the tenant's.
-        namespace: if tenant.is_empty() { String::new() } else { "ns".to_string() },
+        namespace: if tenant.is_empty() {
+            String::new()
+        } else {
+            "ns".to_string()
+        },
         health_status: HealthStatus::HealthStatusHealthy as i32,
         max_heartbeat_failures: 3,
         last_heartbeat,
@@ -70,7 +79,11 @@ async fn found(
     object_type: ObjectType,
     object_id: &str,
 ) -> ObjectRegistration {
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     registry
         .lookup_full(ctx, object_type, object_id)
         .await
@@ -89,12 +102,18 @@ async fn health_of(
 
 /// Missed heartbeats recorded against the node registration `node_id`.
 async fn failures_of(node: &Node, admin: &RequestContext, node_id: &str) -> u32 {
-    found(node, admin, ObjectType::ObjectTypeNode, node_id).await.heartbeat_failure_count
+    found(node, admin, ObjectType::ObjectTypeNode, node_id)
+        .await
+        .heartbeat_failure_count
 }
 
 /// Registers `node_id` through the node registry, which stamps the heartbeat from the clock.
 async fn register_live_node(node: &Node, admin: &RequestContext, node_id: &str) {
-    let node_registry = node.service_locator().get_node_registry().await.expect("node registry");
+    let node_registry = node
+        .service_locator()
+        .get_node_registry()
+        .await
+        .expect("node registry");
     node_registry
         .register_node(
             admin,
@@ -114,14 +133,27 @@ async fn only_peer_node_registrations_are_driven_dead() {
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("local", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
-    let admin = node.service_locator().request_context_for_system_operations().await;
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     let tenant = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
 
     registry
         .register(
             &admin,
-            registration(ObjectType::ObjectTypeNode, "peer", "peer", "", stale_heartbeat(&clock)),
+            registration(
+                ObjectType::ObjectTypeNode,
+                "peer",
+                "peer",
+                "",
+                stale_heartbeat(&clock),
+            ),
         )
         .await
         .unwrap();
@@ -167,7 +199,13 @@ async fn only_peer_node_registrations_are_driven_dead() {
         HealthStatus::HealthStatusDead
     );
     assert_eq!(
-        health_of(&node, &tenant, ObjectType::ObjectTypeProcessGroup, "group-1").await,
+        health_of(
+            &node,
+            &tenant,
+            ObjectType::ObjectTypeProcessGroup,
+            "group-1"
+        )
+        .await,
         HealthStatus::HealthStatusHealthy
     );
     assert_eq!(
@@ -185,15 +223,28 @@ async fn assert_one_failure_per_round(node_count: usize) {
     let node_ids: Vec<String> = (1..=node_count).map(|n| format!("n{n}")).collect();
     let node = node_builder(node_ids[0].as_str(), &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     for node_id in &node_ids {
         register_live_node(&node, &admin, node_id).await;
     }
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     registry
         .register(
             &admin,
-            registration(ObjectType::ObjectTypeNode, "peer", "peer", "", stale_heartbeat(&clock)),
+            registration(
+                ObjectType::ObjectTypeNode,
+                "peer",
+                "peer",
+                "",
+                stale_heartbeat(&clock),
+            ),
         )
         .await
         .unwrap();
@@ -229,8 +280,15 @@ async fn a_node_never_records_failures_for_its_own_stale_registration() {
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("local", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     for node_id in ["local", "peer"] {
         registry
             .register(
@@ -281,12 +339,25 @@ async fn a_heartbeat_tick_does_not_scan_for_stale_peers() {
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("local", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     registry
         .register(
             &admin,
-            registration(ObjectType::ObjectTypeNode, "peer", "peer", "", stale_heartbeat(&clock)),
+            registration(
+                ObjectType::ObjectTypeNode,
+                "peer",
+                "peer",
+                "",
+                stale_heartbeat(&clock),
+            ),
         )
         .await
         .unwrap();
@@ -307,14 +378,27 @@ async fn a_peer_is_stale_only_when_older_than_three_heartbeat_intervals() {
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("a1", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     register_live_node(&node, &admin, "a1").await;
     for (id, age) in [("at-3", STALE_BOUND_SECS), ("past-3", STALE_BOUND_SECS + 1)] {
         registry
             .register(
                 &admin,
-                registration(ObjectType::ObjectTypeNode, id, id, "", heartbeat_aged(&clock, age)),
+                registration(
+                    ObjectType::ObjectTypeNode,
+                    id,
+                    id,
+                    "",
+                    heartbeat_aged(&clock, age),
+                ),
             )
             .await
             .unwrap();
@@ -322,8 +406,16 @@ async fn a_peer_is_stale_only_when_older_than_three_heartbeat_intervals() {
 
     scan_stale_node_registrations("a1", &node.service_locator(), HEARTBEAT_INTERVAL_MS).await;
 
-    assert_eq!(failures_of(&node, &admin, "at-3").await, 0, "exactly 3 intervals old is live");
-    assert_eq!(failures_of(&node, &admin, "past-3").await, 1, "older than 3 intervals is stale");
+    assert_eq!(
+        failures_of(&node, &admin, "at-3").await,
+        0,
+        "exactly 3 intervals old is live"
+    );
+    assert_eq!(
+        failures_of(&node, &admin, "past-3").await,
+        1,
+        "older than 3 intervals is stale"
+    );
 }
 
 /// The failures recorded for the stale peer "a15" after nodes "a1" and "a3" each scanned once,
@@ -334,8 +426,15 @@ async fn failures_of_stale_peer_with_candidate_aged(candidate_age_secs: i64) -> 
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("a1", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     register_live_node(&node, &admin, "a1").await;
     register_live_node(&node, &admin, "a3").await;
     for (id, last_heartbeat) in [
@@ -360,12 +459,18 @@ async fn failures_of_stale_peer_with_candidate_aged(candidate_age_secs: i64) -> 
 
 #[tokio::test]
 async fn a_candidate_younger_than_one_and_a_half_intervals_is_elected() {
-    assert_eq!(failures_of_stale_peer_with_candidate_aged(ELECTABLE_BOUND_SECS - 1).await, 0);
+    assert_eq!(
+        failures_of_stale_peer_with_candidate_aged(ELECTABLE_BOUND_SECS - 1).await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn a_candidate_exactly_one_and_a_half_intervals_old_is_not_elected() {
-    assert_eq!(failures_of_stale_peer_with_candidate_aged(ELECTABLE_BOUND_SECS).await, 1);
+    assert_eq!(
+        failures_of_stale_peer_with_candidate_aged(ELECTABLE_BOUND_SECS).await,
+        1
+    );
 }
 
 /// The rings of two scanners can differ (a scanner always counts itself, even when its own
@@ -379,8 +484,15 @@ async fn two_scanners_electing_themselves_for_one_interval_record_one_failure() 
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("a1", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
-    let registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     register_live_node(&node, &admin, "a1").await;
     register_live_node(&node, &admin, "a3").await;
     for (id, last_heartbeat) in [
@@ -400,19 +512,33 @@ async fn two_scanners_electing_themselves_for_one_interval_record_one_failure() 
         scan_stale_node_registrations(scanner, &node.service_locator(), HEARTBEAT_INTERVAL_MS)
             .await;
     }
-    assert_eq!(failures_of(&node, &admin, "a15").await, 1, "one failure for one interval");
+    assert_eq!(
+        failures_of(&node, &admin, "a15").await,
+        1,
+        "one failure for one interval"
+    );
 
     // The same interval again changes nothing.
     scan_stale_node_registrations("a3", &node.service_locator(), HEARTBEAT_INTERVAL_MS).await;
-    assert_eq!(failures_of(&node, &admin, "a15").await, 1, "a repeated scan is a no-op");
+    assert_eq!(
+        failures_of(&node, &admin, "a15").await,
+        1,
+        "a repeated scan is a no-op"
+    );
 
     // One interval later the silence has lasted one slot longer: recorded again, once.
-    clock.advance(std::time::Duration::from_secs(HEARTBEAT_INTERVAL_SECS as u64));
+    clock.advance(std::time::Duration::from_secs(
+        HEARTBEAT_INTERVAL_SECS as u64,
+    ));
     for scanner in ["a2", "a3"] {
         scan_stale_node_registrations(scanner, &node.service_locator(), HEARTBEAT_INTERVAL_MS)
             .await;
     }
-    assert_eq!(failures_of(&node, &admin, "a15").await, 2, "the next interval records again");
+    assert_eq!(
+        failures_of(&node, &admin, "a15").await,
+        2,
+        "the next interval records again"
+    );
 }
 
 /// Moving the shared clock ages every heartbeat at once: a peer that is live now is stale once
@@ -422,7 +548,10 @@ async fn advancing_the_shared_clock_turns_a_silent_peer_stale() {
     let clock = Arc::new(ManualClock::new());
     let node = node_builder("a1", &clock).build().await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     register_live_node(&node, &admin, "a1").await;
     register_live_node(&node, &admin, "peer").await;
 
@@ -434,5 +563,9 @@ async fn advancing_the_shared_clock_turns_a_silent_peer_stale() {
     scan_stale_node_registrations("a1", &node.service_locator(), HEARTBEAT_INTERVAL_MS).await;
 
     assert_eq!(failures_of(&node, &admin, "peer").await, 1, "silent peer");
-    assert_eq!(failures_of(&node, &admin, "a1").await, 0, "scanning node heartbeated");
+    assert_eq!(
+        failures_of(&node, &admin, "a1").await,
+        0,
+        "scanning node heartbeated"
+    );
 }

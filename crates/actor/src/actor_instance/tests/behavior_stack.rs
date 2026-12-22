@@ -23,9 +23,16 @@ use super::common::*;
 #[tokio::test]
 async fn test_become_changes_behavior() {
     let behavior1 = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = ActorInstance::new(
         runtime_actor_id("test-actor"),
@@ -49,9 +56,16 @@ async fn test_become_changes_behavior() {
 #[tokio::test]
 async fn test_unbecome_restores_previous_behavior() {
     let behavior1 = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = ActorInstance::new(
         runtime_actor_id("test-actor"),
@@ -78,9 +92,16 @@ async fn test_unbecome_restores_previous_behavior() {
 #[tokio::test]
 async fn test_unbecome_error_when_no_previous_behavior() {
     let behavior = Box::new(MockBehavior::new());
-    let mailbox_pair = Mailbox::new(MailboxConfig::default(), "test-actor@test-node".to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        MailboxConfig::default(),
+        "test-actor@test-node".to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = ActorInstance::new(
         runtime_actor_id("test-actor"),

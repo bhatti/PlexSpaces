@@ -58,7 +58,11 @@ pub(super) fn create_test_supervisor_with(
     Supervisor::new(
         test_actor_id(&id),
         strategy,
-        std::sync::Arc::new(crate::ActorRegistry::new("test-node".to_string(), objects, std::sync::Arc::new(crate::NoMetricScopes))),
+        std::sync::Arc::new(crate::ActorRegistry::new(
+            "test-node".to_string(),
+            objects,
+            std::sync::Arc::new(crate::NoMetricScopes),
+        )),
         std::sync::Arc::new(plexspaces_facet::FacetRegistry::new()),
     )
 }
@@ -73,11 +77,12 @@ pub(super) async fn create_capped_supervisor(
     tokio::sync::mpsc::Receiver<SupervisorEvent>,
     std::sync::Arc<crate::ActorRegistry>,
 ) {
-    let limits = crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
-        default_max_actors: max_actors,
-        tenant_overrides: Default::default(),
-    }))
-    .expect("a positive cap");
+    let limits =
+        crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
+            default_max_actors: max_actors,
+            tenant_overrides: Default::default(),
+        }))
+        .expect("a positive cap");
     let registry = std::sync::Arc::new(
         crate::ActorRegistry::new(
             "test-node".to_string(),
@@ -104,10 +109,15 @@ pub(super) fn hung_child_spec(id: &str) -> crate::ChildSpec {
 
 /// Waits until child `id` has finished starting, so a stop that follows runs its cleanup (a stop
 /// of an actor that is still starting skips it). The bound only guards a hang.
-pub(super) async fn wait_until_active(supervisor: &crate::supervisor::Supervisor, id: &crate::ActorId) {
+pub(super) async fn wait_until_active(
+    supervisor: &crate::supervisor::Supervisor,
+    id: &crate::ActorId,
+) {
     let actor = std::sync::Arc::clone(&supervisor.children.read().await[id].actor);
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while actor.read().await.state().await != crate::actor_instance::ActorState::ActorStateActive {
+        while actor.read().await.state().await
+            != crate::actor_instance::ActorState::ActorStateActive
+        {
             tokio::task::yield_now().await;
         }
     })

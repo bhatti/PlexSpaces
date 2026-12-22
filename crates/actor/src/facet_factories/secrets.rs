@@ -28,12 +28,9 @@ use serde_json::Value;
 use super::config::{config_priority, default_metadata};
 use crate::ServiceLocator;
 
-/// Factory for creating SecretsFacet instances.
-///
-/// ## Purpose
-/// Creates facets over the node's secrets provider (already behind the allow-list). It is
-/// looked up when a facet is created, not when the factory is built, and a node without
-/// `runtime.secrets` has none: creating the facet is then a configuration error.
+/// Builds `SecretsFacet`s over the node's secrets provider (already behind the allow-list),
+/// looked up per facet. A node without `runtime.secrets` has none, so creation fails with a
+/// configuration error.
 pub struct SecretsFacetFactory {
     service_locator: Arc<dyn ServiceLocator>,
 }

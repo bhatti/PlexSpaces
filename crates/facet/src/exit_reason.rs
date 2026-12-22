@@ -16,18 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Exit reasons (Erlang/OTP style)
+//! Why an actor terminated, so supervisors, links, monitors and facet hooks can react.
 //!
-//! ## Purpose
-//! Defines why an actor terminated, so supervisors, links, monitors and facet lifecycle hooks
-//! can decide what to do. This is the single Rust exit-reason type: the facet crate sits below
-//! the actor crate, so the linked actor is identified by its canonical string form rather than
-//! an `ActorId`.
-//!
-//! ## Proto relation
-//! The wire enum `plexspaces.actor.v1.ExitReason` (plus `ExitReasonDetails` for the payloads of
-//! `Error` and `Linked`) is the contract; this type is its payload-carrying runtime view and
-//! converts losslessly in both directions.
+//! This is the single Rust exit-reason type. This crate sits below `plexspaces-actor`, so a
+//! linked actor is named by its canonical string rather than an `ActorId`. The wire enum
+//! `plexspaces.actor.v1.ExitReason` (plus `ExitReasonDetails` for the `Error` and `Linked`
+//! payloads) is the contract; this type converts to and from it losslessly.
 
 use plexspaces_proto::v1::actor::{
     ExitReason as ProtoExitReason, ExitReasonDetails as ProtoExitReasonDetails,
@@ -110,7 +104,9 @@ impl ExitReason {
                     .to_string(),
             ),
             ProtoExitReason::ExitReasonLinked => ExitReason::Linked {
-                actor_id: details.map(|d| d.linked_actor_id.clone()).unwrap_or_default(),
+                actor_id: details
+                    .map(|d| d.linked_actor_id.clone())
+                    .unwrap_or_default(),
                 reason: Box::new(
                     details
                         .and_then(|d| ProtoExitReason::try_from(d.linked_reason).ok())
@@ -227,7 +223,10 @@ mod tests {
             },
         ] {
             let details = reason.to_proto_details();
-            assert_eq!(ExitReason::from_proto(reason.to_proto(), details.as_ref()), reason);
+            assert_eq!(
+                ExitReason::from_proto(reason.to_proto(), details.as_ref()),
+                reason
+            );
         }
     }
 

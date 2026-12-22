@@ -31,9 +31,8 @@ use plexspaces_actor::{RequestContext, ServiceLocator};
 /// Use from the **leader** node to get the set of nodes for distributing work. After
 /// [ConnectNodes](crate::NodeClient::connect_nodes), the registry contains peer nodes.
 ///
-/// ## Returns
-/// Vector of node_id strings (node registrations from the registry). Include the local
-/// node if you want the leader to also run workers locally.
+/// Returns node ids from the registry, including the local node when it is registered, so the
+/// leader can also run workers itself.
 pub async fn list_worker_node_ids(
     ctx: &RequestContext,
     service_locator: Arc<dyn ServiceLocator>,
@@ -56,14 +55,9 @@ pub async fn list_worker_node_ids(
 /// Use when you need an explicit worker on a remote node and are not using virtual
 /// actors. The **leader** calls this, then sends work to the returned actor ref.
 ///
-/// ## Arguments
-/// - `node_id`: Target node ID (must be in registry after ConnectNodes).
-/// - `spec`: The full spawn spec (identity, role, args, facets, config, labels). An empty
-///   `namespace` is taken from `ctx`; the server refuses a spec that names another tenant than
-///   the caller's.
-///
-/// ## Returns
-/// The canonical actor ref string for messaging.
+/// `node_id` must be in the registry (after ConnectNodes). An empty `spec.namespace` is taken
+/// from `ctx`; the server refuses a spec that names another tenant than the caller's. Returns the
+/// canonical actor ref string.
 #[cfg(feature = "grpc")]
 pub async fn spawn_actor_on_node(
     ctx: &RequestContext,
@@ -71,7 +65,9 @@ pub async fn spawn_actor_on_node(
     node_id: &str,
     spec: plexspaces_proto::actor::v1::ActorSpawnSpec,
 ) -> Result<String> {
-    use plexspaces_proto::actor::v1::{actor_service_client::ActorServiceClient, SpawnActorResponse};
+    use plexspaces_proto::actor::v1::{
+        actor_service_client::ActorServiceClient, SpawnActorResponse,
+    };
 
     let clients = service_locator
         .get_clients_manager()
@@ -142,7 +138,10 @@ mod tests {
         let req = spawn_request(&ctx, spec);
 
         let spec = req.spec.expect("spec");
-        assert_eq!((spec.role.as_str(), spec.namespace.as_str()), ("worker", "ns-a"));
+        assert_eq!(
+            (spec.role.as_str(), spec.namespace.as_str()),
+            ("worker", "ns-a")
+        );
         assert_eq!(spec.args.get("k").map(String::as_str), Some("v"));
         assert_eq!((req.namespace.as_str(), req.instances_count), ("ns-a", 1));
     }
@@ -165,7 +164,10 @@ mod tests {
     #[test]
     fn a_namespace_in_the_spec_is_kept() {
         let ctx = RequestContext::new_without_auth("t".into(), "ns-a".into());
-        let spec = ActorSpawnSpec { namespace: "ns-b".into(), ..Default::default() };
+        let spec = ActorSpawnSpec {
+            namespace: "ns-b".into(),
+            ..Default::default()
+        };
 
         assert_eq!(spawn_request(&ctx, spec).namespace, "ns-b");
     }

@@ -22,10 +22,9 @@ use super::factory::{ActorFactoryImpl, FactoryError};
 use crate::{ActorId, RequestContext, RequestContextExt};
 
 impl ActorFactoryImpl {
-    /// Register the actor in the object registry if the service is available.
+    /// Registers the actor in the object registry; skipped when the node has none.
     ///
-    /// Silently skips when no object registry is configured.  Returns `Err` only
-    /// when `enforce_unique=true` and another live instance holds the same alias.
+    /// Fails only when `enforce_unique` is set and another live instance already holds the id.
     pub(super) async fn maybe_register_actor_in_object_registry(
         &self,
         ctx: &RequestContext,

@@ -26,7 +26,6 @@
 mod tests {
     use plexspaces_actor::ActorId;
     use plexspaces_wasm_runtime::{ResourceLimits, WasmConfig, WasmRuntime};
-    
 
     // Simple WASM module: (module (func (export "test") (result i32) i32.const 42))
     const SIMPLE_WASM: &[u8] = &[

@@ -327,7 +327,14 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
 
     const leaderNodeId = actorNodeId(this.state.actor_id);
     const seed = host.nowMs() % 100000;
-    const numBatches = Math.ceil(eventCount / batchSize);
+    // scatterGather broadcasts one query to every shard; it does not split a payload. Putting the
+    // events in the query would hand every shard the whole batch (work grows with the shard
+    // count) and push large JSON across the WASM boundary. Each worker instead generates its own
+    // share from a small query, so total work is fixed and scaling divides it across shards.
+    const eventsPerWorker = Math.max(1, Math.floor(eventCount / workerCount));
+    // Events actually processed: eventCount rounded down to a whole share per worker.
+    const processedEvents = eventsPerWorker * shardActorIds.length;
+    const numBatches = Math.ceil(eventsPerWorker / batchSize);
 
     let totalEventsOut = 0;
     let totalEventsDropped = 0;
@@ -340,14 +347,14 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
     let errorCount = 0;
 
     for (let b = 0; b < numBatches; b++) {
-      const actualBatchSize = Math.min(batchSize, eventCount - b * batchSize);
-      const batch = generateEvents(actualBatchSize, (seed + b) % 100000);
+      const actualBatchSize = Math.min(batchSize, eventsPerWorker - b * batchSize);
       const sgStart = host.nowMs();
       const sgResult = host.scatterGather({
         groupId,
         query: {
           op: "process_batch",
-          events: batch,
+          event_count: actualBatchSize,
+          seed: (seed + b) % 100000,
           pipeline_functions: funcList,
           sink_format: sinkFormat,
         },
@@ -356,6 +363,8 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       const sgElapsed = host.nowMs() - sgStart;
       totalCoordMs += sgElapsed;
 
+      // Shards run in parallel, so a batch costs as much compute as its slowest shard.
+      let batchComputeMs = 0;
       for (const resp of sgResult.shardResponses) {
         const result = recordValue(resp.payload ?? resp);
         if (result.error) {
@@ -364,7 +373,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
         }
         totalEventsOut += intValue(result.events_out, 0);
         totalEventsDropped += intValue(result.events_dropped, 0);
-        totalComputeMs += intValue(result.compute_ms, 0);
+        batchComputeMs = Math.max(batchComputeMs, intValue(result.compute_ms, 0));
 
         const routes = recordValue(result.route_distribution);
         for (const [sink, count] of Object.entries(routes)) {
@@ -376,13 +385,14 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
         if (latency > maxWorkerLatency) maxWorkerLatency = latency;
         workerCalls++;
       }
+      totalComputeMs += batchComputeMs;
     }
 
     totalCoordMs += coordCreate;
     const wallTime = totalComputeMs + totalCoordMs;
     const total = totalComputeMs + totalCoordMs || 1;
     const granularity = totalCoordMs > 0 ? Math.round((totalComputeMs / totalCoordMs) * 10) / 10 : 0;
-    const eventsPerSec = wallTime > 0 ? Math.round((eventCount / wallTime) * 1000) : 0;
+    const eventsPerSec = wallTime > 0 ? Math.round((processedEvents / wallTime) * 1000) : 0;
 
     const nodeActorCounts = computeActorCounts(leaderNodeId, shardActorIds);
 
@@ -390,7 +400,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
 
     return {
       status: "ok",
-      event_count: eventCount,
+      event_count: processedEvents,
       worker_count: workerCount,
       pipeline_depth: pipelineDepth,
       pipeline_functions: funcList,
@@ -400,7 +410,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       coordination_time_ms: totalCoordMs,
       granularity_ratio: granularity,
       events_per_sec: eventsPerSec,
-      total_events_in: eventCount,
+      total_events_in: processedEvents,
       total_events_out: totalEventsOut,
       total_events_dropped: totalEventsDropped,
       avg_worker_latency_ms: workerCalls > 0 ? Math.round(totalWorkerLatency / workerCalls) : 0,
@@ -443,12 +453,9 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       let nodeCount = 0;
       let errorCount = 0;
 
-      // Cap per-run events to 2 batches: throughput (events/ms) is batch-size-independent
-      // so fewer batches give the same events_per_sec while keeping WASM memory bounded.
-      const runEvents = Math.min(eventCount, batchSize * 2);
       for (let r = 0; r < benchmarkRounds; r++) {
         const result = this.onRun({
-          event_count: runEvents,
+          event_count: eventCount,
           worker_count: shardCount,
           batch_size: batchSize,
           pipeline_depth: pipelineDepth,
@@ -504,7 +511,7 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
     const benchmarkRounds = intValue(payload.benchmark_rounds, 2);
 
     const results: Record<string, unknown>[] = [];
-    let baselineEventsPerSec = 0;
+    let baselineWall = 0;
 
     for (const shardCount of shardCounts) {
       const totalEvents = eventsPerShard * shardCount;
@@ -526,10 +533,9 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       let nodeCount = 0;
       let errorCount = 0;
 
-      const runEvents = Math.min(totalEvents, batchSize * 2);
       for (let r = 0; r < benchmarkRounds; r++) {
         const result = this.onRun({
-          event_count: runEvents,
+          event_count: totalEvents,
           worker_count: shardCount,
           batch_size: batchSize,
           pipeline_depth: pipelineDepth,
@@ -548,8 +554,9 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
       const avgCompute = Math.round(totalCompute / benchmarkRounds);
       const avgCoord = Math.round(totalCoord / benchmarkRounds);
 
-      if (baselineEventsPerSec === 0) baselineEventsPerSec = avgEventsPerSec;
-      const efficiency = baselineEventsPerSec > 0 ? (avgEventsPerSec / baselineEventsPerSec) * 100 : 100;
+      // Weak scaling: work per shard is fixed, so ideal wall time stays constant as shards grow.
+      if (baselineWall === 0) baselineWall = avgWall;
+      const efficiency = avgWall > 0 ? (baselineWall / avgWall) * 100 : 100;
 
       results.push({
         shards: shardCount,
@@ -581,10 +588,9 @@ class LeaderActor extends PlexSpacesActor<LeaderState> {
 
     const results: Record<string, unknown>[] = [];
 
-    const runEvents = Math.min(eventCount, batchSize * 2);
     for (const depth of depths) {
       const result = this.onRun({
-        event_count: runEvents,
+        event_count: eventCount,
         worker_count: workerCount,
         batch_size: batchSize,
         pipeline_depth: depth,
@@ -630,22 +636,11 @@ class WorkerActor extends PlexSpacesActor<WorkerState> {
 
   onProcess_batch(payload: Record<string, unknown>): Record<string, unknown> {
     const compStart = host.nowMs();
-    const rawEvents = anyArray(payload.events);
     const funcNames = stringValue(payload.pipeline_functions).split(",").filter(Boolean);
     const sinkFormat = stringValue(payload.sink_format) || "splunk_hec";
 
-    let events: LogEvent[] = rawEvents.map((raw) => {
-      const r = recordValue(raw);
-      return {
-        timestamp: stringValue(r.timestamp),
-        source: stringValue(r.source),
-        source_type: stringValue(r.source_type),
-        severity: stringValue(r.severity),
-        host: stringValue(r.host),
-        message: stringValue(r.message),
-        fields: recordValue(r.fields),
-      };
-    });
+    // The leader sends parameters, not events (see LeaderActor.onRun): generate this shard's batch.
+    let events: LogEvent[] = generateEvents(intValue(payload.event_count, 0), intValue(payload.seed, 0));
 
     const eventsIn = events.length;
     for (const fname of funcNames) {

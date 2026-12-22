@@ -16,12 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # DynamoDB object-registry repository
+//! DynamoDB backend of the object registry (feature `ddb-backend`).
 //!
-//! ## Purpose
-//! Scalable storage for object registrations, enabled by the `ddb-backend` feature.
-//!
-//! ## Design
+//! Design:
 //! - Registration items: partition key
 //!   `pk = {tenant byte length}.{tenant}/{namespace byte length}.{namespace}/{object_type}/{object_id}`
 //!   isolates tenants and object kinds; the length prefixes make it injective for any
@@ -53,26 +50,26 @@ mod item;
 mod paging;
 mod read;
 mod schema;
-mod write;
 #[cfg(test)]
 mod tests;
+mod write;
 
 use self::discover::{
     discover_route, fetch_limit, is_index_query, plan_node_cascade, plan_query, plan_scan,
     plan_stale, DiscoverRoute,
 };
 use self::item::{
-    failure_already_recorded, make_alias_pk, make_pk, make_tenant_namespace, number, parse_merged_registration,
-    string, string_attribute, ALIAS_SORT_KEY, SORT_KEY,
+    failure_already_recorded, make_alias_pk, make_pk, make_tenant_namespace, number,
+    parse_merged_registration, string, string_attribute, ALIAS_SORT_KEY, SORT_KEY,
 };
 use self::paging::count_pages;
 use self::write::plan_put;
 use super::scope::own_tenant_only;
+use super::types::counts_heartbeat_failures;
 use super::{
     keyset_cursor, DiscoverFilter, HeartbeatFailure, ObjectRegistryRepository, RepositoryError,
     RepositoryResult,
 };
-use super::types::counts_heartbeat_failures;
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     types::{Delete, Select, TransactWriteItem},
@@ -146,9 +143,13 @@ impl DynamoDBObjectRegistryRepository {
     }
 
     fn pk(ctx: &RequestContext, object_type: ObjectType, object_id: &str) -> String {
-        make_pk(ctx.tenant_id(), ctx.namespace(), object_type as i32, object_id)
+        make_pk(
+            ctx.tenant_id(),
+            ctx.namespace(),
+            object_type as i32,
+            object_id,
+        )
     }
-
 }
 
 #[async_trait]
@@ -163,7 +164,12 @@ impl ObjectRegistryRepository for DynamoDBObjectRegistryRepository {
             .unwrap_or(ObjectType::ObjectTypeUnspecified);
         let pk = Self::pk(ctx, object_type, &registration.object_id);
         let previous_alias = self.stored_alias(&pk).await?;
-        let plan = plan_put(ctx, registration, previous_alias.as_deref(), self.now_unix());
+        let plan = plan_put(
+            ctx,
+            registration,
+            previous_alias.as_deref(),
+            self.now_unix(),
+        );
         if plan.claim.is_none() && plan.release.is_none() {
             self.client
                 .put_item()
@@ -214,7 +220,9 @@ impl ObjectRegistryRepository for DynamoDBObjectRegistryRepository {
             .key("sk", string(SORT_KEY))
             .build()
             .map_err(storage)?;
-        let mut writes = vec![TransactWriteItem::builder().delete(registration_delete).build()];
+        let mut writes = vec![TransactWriteItem::builder()
+            .delete(registration_delete)
+            .build()];
         if let Some(alias) = self.stored_alias(&pk).await? {
             let claim_pk = make_alias_pk(ctx.tenant_id(), ctx.namespace(), &alias);
             writes.push(self.release_claim(&claim_pk, &pk)?);
@@ -242,12 +250,15 @@ impl ObjectRegistryRepository for DynamoDBObjectRegistryRepository {
             return Ok(Vec::new());
         }
         if let Some(cursor) = cursor {
-            return self.discover_keyset(ctx, filter, cursor.key().cloned(), limit).await;
+            return self
+                .discover_keyset(ctx, filter, cursor.key().cloned(), limit)
+                .await;
         }
         match discover_route(ctx, filter) {
             DiscoverRoute::TypeIndex => self.discover_by_index(ctx, filter, offset, limit).await,
             DiscoverRoute::NodeIndex(node_id) => {
-                self.discover_by_node_index(ctx, node_id, filter, offset, limit).await
+                self.discover_by_node_index(ctx, node_id, filter, offset, limit)
+                    .await
             }
             DiscoverRoute::Table => self.discover_by_scan(ctx, filter, offset, limit).await,
         }
@@ -293,7 +304,10 @@ impl ObjectRegistryRepository for DynamoDBObjectRegistryRepository {
             object_type,
             object_id,
             "SET health_status = :hs, updated_at = :ua",
-            &[(":hs", number(status as i32)), (":ua", number(self.now_unix()))],
+            &[
+                (":hs", number(status as i32)),
+                (":ua", number(self.now_unix())),
+            ],
         )
         .await
     }
@@ -310,7 +324,10 @@ impl ObjectRegistryRepository for DynamoDBObjectRegistryRepository {
             return Ok(0);
         }
         if is_index_query(ctx, filter) {
-            let plan = plan_query(make_tenant_namespace(ctx.tenant_id(), ctx.namespace()), filter);
+            let plan = plan_query(
+                make_tenant_namespace(ctx.tenant_id(), ctx.namespace()),
+                filter,
+            );
             return count_pages(|start_key| {
                 let query = self
                     .client
@@ -509,7 +526,9 @@ impl ObjectRegistryRepository for DynamoDBObjectRegistryRepository {
                 .ok_or_else(|| RepositoryError::NotFound(object_id.to_string()))?;
             let outcome = HeartbeatFailure::after(&current);
             let already = !counts_heartbeat_failures(current.health_status)
-                || item.as_ref().is_some_and(|item| failure_already_recorded(item, &observed));
+                || item
+                    .as_ref()
+                    .is_some_and(|item| failure_already_recorded(item, &observed));
             if already {
                 return Ok(HeartbeatFailureOutcome::AlreadyRecorded(outcome.status));
             }

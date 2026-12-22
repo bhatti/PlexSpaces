@@ -18,7 +18,6 @@
 
 //! Tenant scope and metric handles of the outbox limiter and relays.
 //!
-//! ## Purpose
 //! Every limiter and relay belongs to one `(tenant_id, namespace)` scope. The scope is read
 //! once from the caller's `RequestContext` at construction (the context itself is never
 //! retained) and labels the component's metrics, so one tenant's flow-control state and

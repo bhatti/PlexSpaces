@@ -42,7 +42,9 @@ async fn test_activate_virtual_actor_success() {
     // Register as virtual actor first (needed for activate_virtual_actor to recognize it)
     use plexspaces_journaling::virtual_actor_facet_to_lifecycle_facet;
     let facet_box = {
-        let f = virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(facet_config, 100).unwrap());
+        let f = virtual_actor_facet_to_lifecycle_facet(
+            VirtualActorFacet::new(facet_config, 100).unwrap(),
+        );
         Arc::new(tokio::sync::RwLock::new(f))
     };
     {
@@ -66,7 +68,9 @@ async fn test_activate_virtual_actor_success() {
     }
 
     // Activate - this should rebuild the actor from virtual metadata.
-    let result = factory.activate_virtual_actor(&default_ctx(), &actor_id).await;
+    let result = factory
+        .activate_virtual_actor(&default_ctx(), &actor_id)
+        .await;
     assert!(
         result.is_ok(),
         "Activation should succeed: {:?}",
@@ -75,7 +79,10 @@ async fn test_activate_virtual_actor_success() {
 
     let registry: Arc<ActorRegistry> = service_locator.actor_registry().await.unwrap();
     assert!(
-        registry.get_actor_instance(&default_ctx(), &actor_id).await.is_some(),
+        registry
+            .get_actor_instance(&default_ctx(), &actor_id)
+            .await
+            .is_some(),
         "activation should register a running actor instance"
     );
 }
@@ -92,10 +99,13 @@ async fn test_activate_virtual_actor_already_active() {
     // Register as virtual actor
     let facet_box = {
         use plexspaces_journaling::virtual_actor_facet_to_lifecycle_facet;
-        let f = virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(
-            serde_json::json!({"idle_timeout": "5m", "activation_strategy": "lazy"}),
-            100,
-        ).unwrap());
+        let f = virtual_actor_facet_to_lifecycle_facet(
+            VirtualActorFacet::new(
+                serde_json::json!({"idle_timeout": "5m", "activation_strategy": "lazy"}),
+                100,
+            )
+            .unwrap(),
+        );
         Arc::new(tokio::sync::RwLock::new(f))
     };
     {
@@ -140,7 +150,10 @@ async fn test_activate_virtual_actor_already_active() {
         "default".to_string(),
         "default".to_string(),
         actor.mailbox().clone(),
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     );
     let wrapper: Arc<dyn MessageSender> = Arc::new(actor_ref);
@@ -158,7 +171,8 @@ async fn test_activate_virtual_actor_already_active() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     manager.mark_activated(&ctx, &actor_id).await.unwrap();
 
     // Try to activate - should return Ok immediately (actor is already active)
@@ -192,7 +206,10 @@ async fn test_activate_virtual_actor_not_found() {
         .await;
     assert_eq!(
         result.as_ref().unwrap_err().to_string(),
-        format!("Actor {} is not a virtual actor", test_actor_id("test-actor")),
+        format!(
+            "Actor {} is not a virtual actor",
+            test_actor_id("test-actor")
+        ),
         "Should fail when virtual actor not found in VirtualActorManager"
     );
     let err_msg = format!("{}", result.as_ref().unwrap_err());
@@ -234,24 +251,28 @@ async fn test_rebuild_virtual_actor_preserves_idle_timeout() {
 
     // Step 1: Register type-level metadata with idle_timeout="10m" (non-default).
     manager
-        .register_virtual_actor_definition(
-            plexspaces_test_utils::actors::virtual_actor_type_spec(
-                &actor_type.to_string(),
-                &"default".to_string(),
-                &"default".to_string(),
-                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "10m"), ("activation_strategy", "lazy")])],
-            ),
-        )
+        .register_virtual_actor_definition(plexspaces_test_utils::actors::virtual_actor_type_spec(
+            &actor_type.to_string(),
+            &"default".to_string(),
+            &"default".to_string(),
+            vec![plexspaces_test_utils::actors::proto_facet(
+                "virtual_actor",
+                &[("idle_timeout", "10m"), ("activation_strategy", "lazy")],
+            )],
+        ))
         .await
         .unwrap();
 
     // Step 2: Register an instance-level virtual actor entry (simulates a registered-but-deactivated actor).
     use plexspaces_journaling::virtual_actor_facet_to_lifecycle_facet;
     let facet_box = {
-        let f = virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(
-            serde_json::json!({"idle_timeout": "5m", "activation_strategy": "lazy"}),
-            100,
-        ).unwrap());
+        let f = virtual_actor_facet_to_lifecycle_facet(
+            VirtualActorFacet::new(
+                serde_json::json!({"idle_timeout": "5m", "activation_strategy": "lazy"}),
+                100,
+            )
+            .unwrap(),
+        );
         Arc::new(tokio::sync::RwLock::new(f))
     };
     {

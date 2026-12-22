@@ -430,15 +430,27 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 	opCounts := map[string]int{}
 	sinkTotals := SinkStats{}
 
-	for i := 0; i < eventCount; i += batchSize {
-		end := i + batchSize
-		if end > eventCount {
-			end = eventCount
+	// ScatterGather broadcasts one query to every shard, it does not split a payload. Sending
+	// the events would therefore give every shard the whole batch (work grows with the shard
+	// count, so scaling inverts) and push large JSON across the WASM boundary. Instead each
+	// worker generates its own share from a small query, so the total work is fixed and strong
+	// scaling divides it across shards. Workers use the same seed and LSN range: dedup state is
+	// per worker, so the streams do not collide.
+	eventsPerWorker := eventCount / workerCount
+	if eventsPerWorker < 1 {
+		eventsPerWorker = 1
+	}
+	// Events actually processed; eventCount rounds down to a whole share per worker.
+	processedEvents := eventsPerWorker * len(shardIDs)
+
+	for i := 0; i < eventsPerWorker; i += batchSize {
+		n := batchSize
+		if i+n > eventsPerWorker {
+			n = eventsPerWorker - i
 		}
-		batch := generateWALEvents(i, end-i, seed+int64(i))
 
 		batchPayload := map[string]interface{}{
-			"op": "process_batch", "events": walEventsToWire(batch),
+			"op": "process_batch", "start_idx": i, "event_count": n, "seed": int(seed) + i,
 		}
 		sgStart := pxHost.NowMs()
 		sgResult, sgErr := pxHost.ScatterGather(plexspaces.ScatterGatherRequest{
@@ -453,13 +465,17 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 			continue
 		}
 
+		// Shards run in parallel, so a batch costs as much compute as its slowest shard.
+		var batchComputeMs int64
 		for _, resp := range sgResult.ShardResponses {
 			result := plexspaces.ShardResponseBody(resp)
 			if _, hasErr := result["error"]; hasErr {
 				errorCount++
 				continue
 			}
-			totalComputeMs += int64(intVal(result["compute_ms"], 0))
+			if cm := int64(intVal(result["compute_ms"], 0)); cm > batchComputeMs {
+				batchComputeMs = cm
+			}
 			totalTransformed += intVal(result["transformed_count"], 0)
 			totalDeduplicated += intVal(result["deduplicated_count"], 0)
 
@@ -479,6 +495,7 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 				sinkTotals.CacheInvalidation += intVal(ss["cache_invalidation"], 0)
 			}
 		}
+		totalComputeMs += batchComputeMs
 	}
 
 	wallTime := totalComputeMs + totalCoordMs
@@ -492,7 +509,7 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 	}
 	eps := int64(0)
 	if wallTime > 0 {
-		eps = int64(eventCount) * 1000 / wallTime
+		eps = int64(processedEvents) * 1000 / wallTime
 	}
 
 	pxHost.ApplicationMetricsAdd(l.ApplicationID(), map[string]any{
@@ -503,7 +520,7 @@ func (l *LeaderActor) OnRun(payload map[string]interface{}) map[string]interface
 	})
 
 	return map[string]interface{}{
-		"status": "ok", "event_count": eventCount, "worker_count": workerCount,
+		"status": "ok", "event_count": processedEvents, "worker_count": workerCount,
 		"wall_time_ms": wallTime, "compute_time_ms": totalComputeMs,
 		"coordination_time_ms": totalCoordMs, "granularity_ratio": granularity,
 		"events_per_sec": eps, "transformed_count": totalTransformed,
@@ -627,9 +644,11 @@ func (l *LeaderActor) OnRunWeakScaling(payload map[string]interface{}) map[strin
 	return map[string]interface{}{"status": "ok", "events_per_shard": eventsPerShard, "results": results}
 }
 
+// OnProcessBatch generates event_count events starting at LSN offset start_idx from seed, then
+// deduplicates, tracks positions and transforms them. The leader sends only these parameters
+// (see OnRun); compute_ms covers generation and processing for the batch.
 func (w *WorkerActor) OnProcessBatch(payload map[string]interface{}) map[string]interface{} {
 	compStart := pxHost.NowMs()
-	rawEvents := sliceVal(payload["events"])
 
 	if w.positions == nil {
 		w.positions = map[string]*CDCPosition{}
@@ -638,12 +657,7 @@ func (w *WorkerActor) OnProcessBatch(payload map[string]interface{}) map[string]
 		w.seenEvents = map[string]bool{}
 	}
 
-	events := make([]WALEvent, 0, len(rawEvents))
-	for _, re := range rawEvents {
-		if m, ok := re.(map[string]interface{}); ok {
-			events = append(events, walEventFromMap(m))
-		}
-	}
+	events := generateWALEvents(intVal(payload["start_idx"], 0), intVal(payload["event_count"], 0), int64(intVal(payload["seed"], 0)))
 
 	var transformed []TransformedEvent
 	deduplicated := 0
@@ -767,14 +781,6 @@ func strSlice(v interface{}) []string {
 	return result
 }
 
-func sliceVal(v interface{}) []interface{} {
-	arr, ok := v.([]interface{})
-	if !ok {
-		return nil
-	}
-	return arr
-}
-
 func mapSlice(v interface{}) []map[string]interface{} {
 	arr, ok := v.([]interface{})
 	if !ok {
@@ -799,48 +805,6 @@ func strVal(v interface{}) string {
 		return s
 	}
 	return ""
-}
-
-// walEventsToWire turns events into the JSON shape the workers read. The WASM SafeMarshal
-// writes a slice of structs as null, so a batch sent as []WALEvent reached every worker empty.
-func walEventsToWire(events []WALEvent) []any {
-	out := make([]any, 0, len(events))
-	for _, e := range events {
-		m := map[string]any{
-			"event_id":  e.EventID,
-			"lsn":       e.LSN,
-			"table":     e.Table,
-			"operation": e.Operation,
-			"timestamp": e.Timestamp,
-		}
-		if e.Before != nil {
-			m["before"] = e.Before
-		}
-		if e.After != nil {
-			m["after"] = e.After
-		}
-		out = append(out, m)
-	}
-	return out
-}
-
-func walEventFromMap(m map[string]interface{}) WALEvent {
-	var before, after map[string]interface{}
-	if b, ok := m["before"].(map[string]interface{}); ok {
-		before = b
-	}
-	if a, ok := m["after"].(map[string]interface{}); ok {
-		after = a
-	}
-	return WALEvent{
-		EventID:   strVal(m["event_id"]),
-		LSN:       int64(intVal(m["lsn"], 0)),
-		Table:     strVal(m["table"]),
-		Operation: strVal(m["operation"]),
-		Before:    before,
-		After:     after,
-		Timestamp: int64(intVal(m["timestamp"], 0)),
-	}
 }
 
 func min(a, b int) int {

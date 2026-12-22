@@ -18,15 +18,10 @@
 
 //! PlexSpaces CLI Tool
 //!
-//! ## Purpose
-//! Command-line tool for managing PlexSpaces framework:
-//! - Deploy actors (like AWS Lambda)
-//! - Manage Firecracker VMs
-//! - Query node status
-//!
-//! ## Design Philosophy
-//! Keep it simple - focus on actor deployment workflow, not low-level WASM module management.
-//! Similar to AWS Lambda: `deploy function`, `invoke function`, not `upload code`, `compile module`.
+//! Deploy and manage applications, run a node, manage Firecracker VMs, and generate certificates,
+//! release configs and JWTs. Design choice: the commands mirror a function-as-a-service workflow
+//! (`deploy`, `invoke`, `list`, `undeploy`) and deliberately expose no low-level WASM module
+//! management.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -247,10 +242,14 @@ async fn async_main() -> Result<()> {
             release_version,
             node_id,
             listen_addr,
-        } => generate_release_config(output, release_name, release_version, node_id, listen_addr).await,
-        Commands::JwtCreate { spec, private_key_file } => {
-            security::create_jwt_token(spec, private_key_file).await
+        } => {
+            generate_release_config(output, release_name, release_version, node_id, listen_addr)
+                .await
         }
+        Commands::JwtCreate {
+            spec,
+            private_key_file,
+        } => security::create_jwt_token(spec, private_key_file).await,
     }
 }
 
@@ -297,7 +296,9 @@ fn main() -> Result<()> {
     // Runtime sizing via env vars — operators can tune without recompiling.
     // Defaults: num_cpus for workers, 512 for blocking (Tokio defaults).
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all().thread_name("plexspaces-runtime-worker");
+    builder
+        .enable_all()
+        .thread_name("plexspaces-runtime-worker");
 
     if let Ok(val) = std::env::var("PLEXSPACES_WORKER_THREADS") {
         // Tokio panics on 0, so a non-positive value is ignored like a non-numeric one.

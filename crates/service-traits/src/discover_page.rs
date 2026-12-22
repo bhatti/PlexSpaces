@@ -60,7 +60,8 @@ impl DiscoverQuery {
         let unsupported = |what: &str| InvalidDiscoverRequest(format!("{what} is not supported"));
         if !body.sort_by.is_empty() || body.descending {
             return Err(InvalidDiscoverRequest(
-                "sort_by and descending are not supported: results are ordered by registry key".into(),
+                "sort_by and descending are not supported: results are ordered by registry key"
+                    .into(),
             ));
         }
         if !body.node_id.is_empty() {
@@ -103,7 +104,8 @@ impl DiscoverQuery {
         Ok(Self {
             options: DiscoverOptions {
                 object_type,
-                object_category: (!body.object_category.is_empty()).then(|| body.object_category.clone()),
+                object_category: (!body.object_category.is_empty())
+                    .then(|| body.object_category.clone()),
                 capabilities: non_empty(&body.capabilities),
                 labels: non_empty(&body.labels),
                 health_status,
@@ -131,7 +133,8 @@ pub struct DiscoverPage {
 impl DiscoverPage {
     /// Trims `fetched` (read with `limit = page_size + 1`) to `page_size` rows.
     pub fn new(fetched: Vec<ObjectRegistration>, page_size: usize) -> Self {
-        let page = Page::from_overfetch(fetched, page_size, |last| ObjectKey::from(last).to_bytes());
+        let page =
+            Page::from_overfetch(fetched, page_size, |last| ObjectKey::from(last).to_bytes());
         Self {
             registrations: page.items,
             has_more: page.next.is_some(),
@@ -176,9 +179,23 @@ mod tests {
 
     #[test]
     fn page_size_defaults_and_is_capped() {
-        assert_eq!(DiscoverQuery::from_request(&request(0)).unwrap().page_size, 100);
-        assert_eq!(DiscoverQuery::from_request(&request(7)).unwrap().options.limit, 8);
-        assert_eq!(DiscoverQuery::from_request(&request(5000)).unwrap().page_size, 1000);
+        assert_eq!(
+            DiscoverQuery::from_request(&request(0)).unwrap().page_size,
+            100
+        );
+        assert_eq!(
+            DiscoverQuery::from_request(&request(7))
+                .unwrap()
+                .options
+                .limit,
+            8
+        );
+        assert_eq!(
+            DiscoverQuery::from_request(&request(5000))
+                .unwrap()
+                .page_size,
+            1000
+        );
     }
 
     #[test]
@@ -197,8 +214,14 @@ mod tests {
         assert_eq!(options.object_category.as_deref(), Some("cat"));
         assert_eq!(options.capabilities, Some(vec!["c".to_string()]));
         assert_eq!(options.labels, Some(vec!["l".to_string()]));
-        assert_eq!(options.health_status, Some(HealthStatus::HealthStatusHealthy));
-        assert_eq!(options.health_statuses, vec![HealthStatus::HealthStatusDegraded]);
+        assert_eq!(
+            options.health_status,
+            Some(HealthStatus::HealthStatusHealthy)
+        );
+        assert_eq!(
+            options.health_statuses,
+            vec![HealthStatus::HealthStatusDegraded]
+        );
         let bare = DiscoverQuery::from_request(&request(1)).unwrap().options;
         assert!(bare.object_type.is_none() && bare.capabilities.is_none() && bare.labels.is_none());
         assert!(bare.object_category.is_none() && bare.health_status.is_none());
@@ -206,46 +229,94 @@ mod tests {
 
     #[test]
     fn unknown_enum_values_are_rejected_instead_of_widening_the_result() {
-        let bad_type = DiscoverRequest { object_type: 9_999, ..Default::default() };
-        assert!(DiscoverQuery::from_request(&bad_type).unwrap_err().0.contains("object_type"));
-        let bad_health = DiscoverRequest { health_status: 9_999, ..Default::default() };
-        assert!(DiscoverQuery::from_request(&bad_health).unwrap_err().0.contains("health_status"));
+        let bad_type = DiscoverRequest {
+            object_type: 9_999,
+            ..Default::default()
+        };
+        assert!(DiscoverQuery::from_request(&bad_type)
+            .unwrap_err()
+            .0
+            .contains("object_type"));
+        let bad_health = DiscoverRequest {
+            health_status: 9_999,
+            ..Default::default()
+        };
+        assert!(DiscoverQuery::from_request(&bad_health)
+            .unwrap_err()
+            .0
+            .contains("health_status"));
         let bad_set = DiscoverRequest {
             health_statuses: vec![HealthStatus::HealthStatusHealthy as i32, 9_999],
             ..Default::default()
         };
-        assert!(DiscoverQuery::from_request(&bad_set).unwrap_err().0.contains("health_status"));
+        assert!(DiscoverQuery::from_request(&bad_set)
+            .unwrap_err()
+            .0
+            .contains("health_status"));
     }
 
     #[test]
     fn filters_the_registry_cannot_apply_are_rejected() {
-        let by_node = DiscoverRequest { node_id: "n1".into(), ..Default::default() };
-        assert!(DiscoverQuery::from_request(&by_node).unwrap_err().0.contains("node_id"));
-        let by_age = DiscoverRequest {
-            max_heartbeat_age: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+        let by_node = DiscoverRequest {
+            node_id: "n1".into(),
             ..Default::default()
         };
-        assert!(DiscoverQuery::from_request(&by_age).unwrap_err().0.contains("max_heartbeat_age"));
+        assert!(DiscoverQuery::from_request(&by_node)
+            .unwrap_err()
+            .0
+            .contains("node_id"));
+        let by_age = DiscoverRequest {
+            max_heartbeat_age: Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(DiscoverQuery::from_request(&by_age)
+            .unwrap_err()
+            .0
+            .contains("max_heartbeat_age"));
     }
 
     #[test]
     fn a_negative_page_size_is_rejected() {
         let error = DiscoverQuery::from_request(&request(-1)).unwrap_err();
-        assert!(error.0.contains("page size must not be negative"), "{error}");
+        assert!(
+            error.0.contains("page size must not be negative"),
+            "{error}"
+        );
         assert_eq!(
-            DiscoverQuery::from_request(&request(i32::MIN)).unwrap_err().0,
+            DiscoverQuery::from_request(&request(i32::MIN))
+                .unwrap_err()
+                .0,
             "page size must not be negative (got -2147483648)"
         );
     }
 
     #[test]
     fn sort_options_and_malformed_tokens_are_rejected() {
-        let sorted = DiscoverRequest { sort_by: "name".into(), ..Default::default() };
-        let unsorted = "sort_by and descending are not supported: results are ordered by registry key";
-        assert_eq!(DiscoverQuery::from_request(&sorted).unwrap_err().0, unsorted);
-        let descending = DiscoverRequest { descending: true, ..Default::default() };
-        assert_eq!(DiscoverQuery::from_request(&descending).unwrap_err().0, unsorted);
-        let bad_token = DiscoverRequest { page_token: "garbage".into(), ..Default::default() };
+        let sorted = DiscoverRequest {
+            sort_by: "name".into(),
+            ..Default::default()
+        };
+        let unsorted =
+            "sort_by and descending are not supported: results are ordered by registry key";
+        assert_eq!(
+            DiscoverQuery::from_request(&sorted).unwrap_err().0,
+            unsorted
+        );
+        let descending = DiscoverRequest {
+            descending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            DiscoverQuery::from_request(&descending).unwrap_err().0,
+            unsorted
+        );
+        let bad_token = DiscoverRequest {
+            page_token: "garbage".into(),
+            ..Default::default()
+        };
         assert_eq!(
             DiscoverQuery::from_request(&bad_token).unwrap_err().0,
             "invalid page token: unknown version"
@@ -255,7 +326,10 @@ mod tests {
     #[test]
     fn token_in_request_becomes_the_cursor() {
         let token = DiscoverCursor::after(&rows(1)[0]).to_token();
-        let body = DiscoverRequest { page_token: token, ..Default::default() };
+        let body = DiscoverRequest {
+            page_token: token,
+            ..Default::default()
+        };
         let options = DiscoverQuery::from_request(&body).unwrap().options;
         assert_eq!(options.cursor, Some(DiscoverCursor::after(&rows(1)[0])));
     }

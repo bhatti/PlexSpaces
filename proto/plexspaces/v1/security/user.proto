@@ -16,18 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces OAuth User Record
+// User record for the OIDC login flow. Not a user-management system: it supports get-or-create by email
+// (OIDC callback) and admin/tenant updates.
 //
-// ## Purpose
-// Minimal user record for OIDC/OAuth login flow. Not a full user management
-// system — only supports get_or_create_by_email (OIDC callback) and update
-// (admin status toggle). The User record is the source of truth for admin
-// status and tenant membership after OIDC login.
-//
-// ## Architecture Context
-// - OIDC callback → GetOrCreateByEmail → issue PlexSpaces JWT with user's tenant_id + admin
-// - Admin status stored in User record, not solely derived from OIDC claims
-// - Email is the unique identity key (unique index in storage)
+// The record, not the OIDC claims, is the source of truth for admin status and tenant membership.
+// Email is the unique key. The PlexSpaces JWT is issued from this record. Guide: docs/security.md.
 
 syntax = "proto3";
 
@@ -106,7 +99,12 @@ message User {
   // not only dots; the dots-only rule is enforced by plexspaces_common::scope_names).
   repeated string allowed_namespaces = 14 [(buf.validate.field).repeated = {
     max_items: 64
-    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+    items: {
+      string: {
+        max_len: 128
+        pattern: "^(\\*|[A-Za-z0-9._-]+)$"
+      }
+    }
   }];
 }
 
@@ -154,7 +152,12 @@ message GetOrCreateByEmailRequest {
   // 64-entry bound as User.allowed_namespaces.
   repeated string allowed_namespaces = 10 [(buf.validate.field).repeated = {
     max_items: 64
-    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+    items: {
+      string: {
+        max_len: 128
+        pattern: "^(\\*|[A-Za-z0-9._-]+)$"
+      }
+    }
   }];
 }
 
@@ -214,7 +217,12 @@ message SetUserGrantsRequest {
   // refused. Same entry rule and 64-entry bound as User.allowed_namespaces.
   repeated string allowed_namespaces = 5 [(buf.validate.field).repeated = {
     max_items: 64
-    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+    items: {
+      string: {
+        max_len: 128
+        pattern: "^(\\*|[A-Za-z0-9._-]+)$"
+      }
+    }
   }];
 }
 
@@ -320,7 +328,12 @@ message ApiToken {
   // User.allowed_namespaces.
   repeated string namespaces = 12 [(buf.validate.field).repeated = {
     max_items: 64
-    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+    items: {
+      string: {
+        max_len: 128
+        pattern: "^(\\*|[A-Za-z0-9._-]+)$"
+      }
+    }
   }];
 
   // Roles carried by the token (the JWT `roles` claim), e.g. "admin", "developer". The "admin"
@@ -328,7 +341,13 @@ message ApiToken {
   // minter's own roles: see CreateApiTokenRequest.roles.
   repeated string roles = 13 [(buf.validate.field).repeated = {
     max_items: 16
-    items: {string: {min_len: 1, max_len: 64, pattern: "^[A-Za-z0-9._-]+$"}}
+    items: {
+      string: {
+        min_len: 1
+        max_len: 64
+        pattern: "^[A-Za-z0-9._-]+$"
+      }
+    }
   }];
 }
 
@@ -383,7 +402,12 @@ message CreateApiTokenRequest {
   // and 64-entry bound as User.allowed_namespaces.
   repeated string namespaces = 5 [(buf.validate.field).repeated = {
     max_items: 64
-    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+    items: {
+      string: {
+        max_len: 128
+        pattern: "^(\\*|[A-Za-z0-9._-]+)$"
+      }
+    }
   }];
 
   // Roles for the token, e.g. "admin", "developer". Empty = no roles: a regular token. The
@@ -392,7 +416,13 @@ message CreateApiTokenRequest {
   // one. Max 16 entries of 1..64 characters.
   repeated string roles = 6 [(buf.validate.field).repeated = {
     max_items: 16
-    items: {string: {min_len: 1, max_len: 64, pattern: "^[A-Za-z0-9._-]+$"}}
+    items: {
+      string: {
+        min_len: 1
+        max_len: 64
+        pattern: "^[A-Za-z0-9._-]+$"
+      }
+    }
   }];
 }
 

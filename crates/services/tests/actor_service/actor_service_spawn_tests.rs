@@ -94,11 +94,18 @@ async fn test_spawn_actor_always_uses_local_node_id() {
     // Test: spawn_actor should always use local node_id, ignoring any node_id in actor_id
     use plexspaces_node::create_default_service_locator;
     let _object_repo = Arc::new(
-        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-            .await
-            .unwrap(),
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
+            ":memory:",
+            Arc::new(plexspaces_common::SystemClock),
+        )
+        .await
+        .unwrap(),
     );
-    let actor_registry = Arc::new(ActorRegistry::new("local-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "local-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Create ServiceLocator and register services
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
@@ -109,7 +116,10 @@ async fn test_spawn_actor_always_uses_local_node_id() {
     // Register ActorFactory (required for spawn_actor to work)
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     use plexspaces_actor::{FacetManager, FacetManagerServiceWrapper, VirtualActorManager};
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+        actor_registry.clone(),
+        Arc::new(plexspaces_common::ManualClock::new()),
+    ));
     let facet_manager = Arc::new(FacetManagerServiceWrapper::new(Arc::new(
         FacetManager::new(),
     )));
@@ -118,7 +128,9 @@ async fn test_spawn_actor_always_uses_local_node_id() {
         .await;
     service_locator.register_facet_manager(facet_manager).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        None,
+    )
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -162,7 +174,9 @@ async fn test_spawn_actor_always_uses_local_node_id() {
     let err = CoreActorSpawnService::spawn_actor(&actor_service, &ctx, &spec)
         .await
         .expect_err("a name with an embedded node id must be refused");
-    let status = err.downcast_ref::<tonic::Status>().expect("the refusal stays a Status");
+    let status = err
+        .downcast_ref::<tonic::Status>()
+        .expect("the refusal stays a Status");
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{err}");
 
     // Test 3: canonical actor ids should remain canonical after normalization
@@ -180,11 +194,18 @@ async fn test_spawn_actor_rejects_remote_node_id() {
     // Test: spawn_actor should reject actor_id with remote node_id
     use plexspaces_node::create_default_service_locator;
     let _object_repo = Arc::new(
-        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-            .await
-            .unwrap(),
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
+            ":memory:",
+            Arc::new(plexspaces_common::SystemClock),
+        )
+        .await
+        .unwrap(),
     );
-    let actor_registry = Arc::new(ActorRegistry::new("local-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "local-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Create ServiceLocator and register services
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
@@ -226,11 +247,18 @@ async fn test_spawn_actor_design_principle() {
     // This test documents the design: to spawn on remote node, call that node's ActorService
     use plexspaces_node::create_default_service_locator;
     let _object_repo = Arc::new(
-        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-            .await
-            .unwrap(),
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
+            ":memory:",
+            Arc::new(plexspaces_common::SystemClock),
+        )
+        .await
+        .unwrap(),
     );
-    let actor_registry = Arc::new(ActorRegistry::new("node1".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "node1".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     // Create ServiceLocator and register services
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
@@ -241,7 +269,10 @@ async fn test_spawn_actor_design_principle() {
     // Register ActorFactory (required for spawn_actor to work)
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     use plexspaces_actor::{FacetManager, FacetManagerServiceWrapper, VirtualActorManager};
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+        actor_registry.clone(),
+        Arc::new(plexspaces_common::ManualClock::new()),
+    ));
     let facet_manager = Arc::new(FacetManagerServiceWrapper::new(Arc::new(
         FacetManager::new(),
     )));
@@ -250,7 +281,9 @@ async fn test_spawn_actor_design_principle() {
         .await;
     service_locator.register_facet_manager(facet_manager).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        None,
+    )
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -281,11 +314,18 @@ async fn test_spawn_actor_with_callback() {
     use std::sync::Arc;
 
     let _object_repo = Arc::new(
-        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-            .await
-            .unwrap(),
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
+            ":memory:",
+            Arc::new(plexspaces_common::SystemClock),
+        )
+        .await
+        .unwrap(),
     );
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
@@ -296,7 +336,9 @@ async fn test_spawn_actor_with_callback() {
     // Register ActorFactory (required for spawn_actor)
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None)
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        None,
+    )
     .await;
     service_locator
         .register_actor_factory_impl(actor_factory.clone())
@@ -313,7 +355,8 @@ async fn test_spawn_actor_with_callback() {
         .await
         .expect_err("no behavior is registered for the actor type");
     assert!(
-        err.to_string().contains("Behavior class 'test-type' is not registered"),
+        err.to_string()
+            .contains("Behavior class 'test-type' is not registered"),
         "the factory was reached, so the failure is the missing behavior: {err}"
     );
 
@@ -330,13 +373,19 @@ async fn spawnable_service() -> (Arc<ActorServiceImpl>, Arc<ActorRegistry>) {
     let (service_locator, actor_registry) = locator_with_factory().await;
     register_idle_behaviors(&service_locator, &["test-type"]).await;
     (
-        Arc::new(ActorServiceImpl::new(service_locator, "test-node".to_string())),
+        Arc::new(ActorServiceImpl::new(
+            service_locator,
+            "test-node".to_string(),
+        )),
         actor_registry,
     )
 }
 
 /// A locator on "test-node" with an actor registry and the actor factory, but no behaviors.
-async fn locator_with_factory() -> (Arc<plexspaces_services::ServiceLocatorImpl>, Arc<ActorRegistry>) {
+async fn locator_with_factory() -> (
+    Arc<plexspaces_services::ServiceLocatorImpl>,
+    Arc<ActorRegistry>,
+) {
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     use plexspaces_node::create_default_service_locator;
 
@@ -346,19 +395,27 @@ async fn locator_with_factory() -> (Arc<plexspaces_services::ServiceLocatorImpl>
         Arc::new(plexspaces_actor::NoMetricScopes),
     ));
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
-    service_locator.register_actor_registry(actor_registry.clone()).await;
+    service_locator
+        .register_actor_registry(actor_registry.clone())
+        .await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None,
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        None,
     )
     .await;
-    service_locator.register_actor_factory_impl(actor_factory.clone()).await;
+    service_locator
+        .register_actor_factory_impl(actor_factory.clone())
+        .await;
     let factory_trait: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory.clone();
     service_locator.register_actor_factory(factory_trait).await;
     (service_locator, actor_registry)
 }
 
 /// A `SpawnActorRequest` in namespace "ns" whose spec claims `spec_tenant`.
-fn spawn_request_claiming_tenant(name: &str, spec_tenant: &str) -> plexspaces_proto::v1::actor::SpawnActorRequest {
+fn spawn_request_claiming_tenant(
+    name: &str,
+    spec_tenant: &str,
+) -> plexspaces_proto::v1::actor::SpawnActorRequest {
     plexspaces_proto::v1::actor::SpawnActorRequest {
         request_id: ulid::Ulid::new().to_string(),
         spec: Some(ActorSpawnSpec {
@@ -378,10 +435,18 @@ fn spawn_request_claiming_tenant(name: &str, spec_tenant: &str) -> plexspaces_pr
 /// reaches every namespace (the stamp the gRPC auth layer would add).
 fn as_tenant<T>(message: T, tenant: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
-    request.metadata_mut().insert("x-tenant-id", tenant.parse().unwrap());
-    request.metadata_mut().insert("x-namespace", "ns".parse().unwrap());
-    request.metadata_mut().insert("x-allowed-namespaces", "*".parse().unwrap());
-    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+    request
+        .metadata_mut()
+        .insert("x-tenant-id", tenant.parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-namespace", "ns".parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(true));
     request
 }
 
@@ -400,12 +465,18 @@ async fn spawn_actor_rpc_refuses_a_spec_naming_another_tenant() {
     let wrapper = plexspaces_services::actor_service::ActorServiceWrapper::new(service);
 
     let status = wrapper
-        .spawn_actor(as_tenant(spawn_request_claiming_tenant("rpc-actor", "tenant-b"), "tenant-a"))
+        .spawn_actor(as_tenant(
+            spawn_request_claiming_tenant("rpc-actor", "tenant-b"),
+            "tenant-a",
+        ))
         .await
         .expect_err("a spec for another tenant is refused");
 
     assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
-    assert!(status.message().contains("Tenant isolation violation"), "{status}");
+    assert!(
+        status.message().contains("Tenant isolation violation"),
+        "{status}"
+    );
     assert!(!exists_under(&registry, "tenant-a", "rpc-actor").await);
     assert!(!exists_under(&registry, "tenant-b", "rpc-actor").await);
 }
@@ -423,7 +494,10 @@ async fn spawn_from_spec_refuses_a_spec_naming_another_tenant() {
         .err()
         .expect("a spec for another tenant is refused");
 
-    assert!(error.to_string().contains("Tenant isolation violation"), "{error}");
+    assert!(
+        error.to_string().contains("Tenant isolation violation"),
+        "{error}"
+    );
     assert!(!exists_under(&registry, "tenant-a", "direct-actor").await);
     assert!(!exists_under(&registry, "tenant-b", "direct-actor").await);
 }
@@ -457,8 +531,15 @@ async fn a_refused_spec_never_calls_the_behavior_factory() {
         .await
         .err()
         .expect("a spec for another tenant is refused");
-    assert!(error.to_string().contains("Tenant isolation violation"), "{error}");
-    assert_eq!(created.load(Ordering::SeqCst), 0, "the behavior factory was called");
+    assert!(
+        error.to_string().contains("Tenant isolation violation"),
+        "{error}"
+    );
+    assert_eq!(
+        created.load(Ordering::SeqCst),
+        0,
+        "the behavior factory was called"
+    );
 
     let mut own = spawn_spec_for_test(&ctx, "own-actor", "test-type", None, HashMap::new());
     own.tenant_id = "tenant-a".to_string();
@@ -490,7 +571,9 @@ async fn spawn_actors_refuses_a_spec_naming_another_tenant() {
 
     assert!(!response.results[0].success);
     assert!(
-        response.results[0].error.contains("Tenant isolation violation"),
+        response.results[0]
+            .error
+            .contains("Tenant isolation violation"),
         "{}",
         response.results[0].error
     );

@@ -19,15 +19,11 @@
 //! Execution trace facet — records an ordered, time-stamped sequence of method
 //! calls for any actor and exports the complete trace on termination.
 //!
-//! ## Purpose
-//! A **general-purpose** observability primitive.  It works for any actor —
-//! workflows, sagas, agents, pipelines.  There is no coupling to agent/LLM
-//! semantics; those belong in caller-supplied metadata via the `x-trace-label`
-//! and `x-trace-*` headers.
+//! Works for any actor (workflows, sagas, agents, pipelines); agent/LLM semantics belong in
+//! caller-supplied metadata via the `x-trace-label` and `x-trace-*` headers.
 //!
-//! ## Facet priority
-//! Default priority: **85** — runs after `DurabilityFacet` (90) so durable steps
-//! are already committed before we capture them, and before `MetricsFacet` (80).
+//! Default priority **85**: runs after `DurabilityFacet` (90) so durable steps are already
+//! committed before they are captured.
 //!
 //! ## Configuration (app-config.toml)
 //! ```toml
@@ -196,7 +192,9 @@ impl InnerState {
     /// Takes the pending call if it is for `method`; a leftover from a call that never
     /// completed is dropped.
     fn take_pending(&mut self, method: &str) -> Option<PendingStep> {
-        self.pending.take().filter(|pending| pending.method == method)
+        self.pending
+            .take()
+            .filter(|pending| pending.method == method)
     }
 }
 
@@ -512,11 +510,8 @@ impl Facet for ExecutionTraceFacet {
     }
 }
 
-/// Factory for creating `ExecutionTraceFacet` instances.
-///
-/// ## Purpose
-/// Creates `ExecutionTraceFacet` instances that record ordered method-call traces and
-/// export each finished trace to the node's `KeyValueStore` through `KvTraceExporter`.
+/// Creates `ExecutionTraceFacet`s that export each finished trace to the node's
+/// `KeyValueStore` through `KvTraceExporter`.
 pub struct ExecutionTraceFacetFactory {
     exporter: Arc<dyn TraceExporter>,
 }

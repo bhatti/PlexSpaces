@@ -16,20 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Virtual Actor Facet (Orleans-inspired)
+//! Orleans-style virtual actors: always addressable, not always in memory.
 //!
-//! ## Purpose
-//! Provides automatic activation/deactivation for virtual actors. Virtual actors
-//! are always addressable but not always in memory, enabling efficient resource
-//! usage for large-scale actor systems.
-//!
-//! ## Architecture Context
-//! Implements Orleans-style virtual actor lifecycle as an opt-in facet (not default).
 //! The facet only tracks lifecycle state; the node performs the activation and
 //! deactivation. Idle time is measured on the monotonic clock so wall-clock steps never
 //! deactivate an actor early or keep it alive.
 //!
-//! ## How It Works
+//! Flow:
 //! ```text
 //! 1. Actor with VirtualActorFacet is created (virtual, not in memory)
 //! 2. First message arrives -> triggers activation
@@ -38,7 +31,6 @@
 //! 5. Next message -> reactivates
 //! ```
 //!
-//! ## Example
 //! ```rust,no_run
 //! use plexspaces_journaling::VirtualActorFacet;
 //! use plexspaces_facet::Facet;
@@ -102,13 +94,8 @@ impl Counters {
     }
 }
 
-/// Virtual Actor Facet for automatic activation/deactivation
+/// Virtual actor lifecycle (Orleans-inspired): always addressable, activated on demand.
 ///
-/// ## Purpose
-/// Implements Orleans-inspired virtual actor lifecycle. Actors with this facet
-/// are always addressable but activated on-demand.
-///
-/// ## Thread Safety
 /// Lifecycle state sits behind one `std::sync::Mutex` that is never held across an `.await`.
 #[derive(Debug)]
 pub struct VirtualActorFacet {
@@ -122,15 +109,11 @@ pub struct VirtualActorFacet {
 }
 
 impl VirtualActorFacet {
-    /// Create a new virtual actor facet
+    /// Create the facet from config (`idle_timeout`, `activation_strategy`).
     ///
-    /// ## Arguments
-    /// * `config` - Facet configuration (`idle_timeout`, `activation_strategy`)
-    /// * `priority` - Facet priority (default: 100)
-    ///
-    /// ## Errors
-    /// `FacetError::InvalidConfig` when `idle_timeout` is present but not a duration such as
-    /// `"30s"`, `"5m"` or `"1h"`; a misconfigured timeout must not silently become the default.
+    /// Errors with `FacetError::InvalidConfig` when `idle_timeout` is present but not a duration
+    /// such as `"30s"`, `"5m"` or `"1h"`; a misconfigured timeout must not silently become the
+    /// default.
     pub fn new(config: Value, priority: i32) -> Result<Self, FacetError> {
         let idle_timeout = match config.get("idle_timeout") {
             None | Some(Value::Null) => Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS),
@@ -162,7 +145,9 @@ impl VirtualActorFacet {
     }
 
     fn lifecycle(&self) -> MutexGuard<'_, Lifecycle> {
-        self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -204,11 +189,8 @@ impl VirtualActorLifecycleFacetTrait for VirtualActorFacet {
     }
 }
 
-/// Convert VirtualActorFacet to VirtualActorLifecycleFacet trait object
-///
-/// ## Purpose
-/// Converts a `VirtualActorFacet` instance to `Box<dyn VirtualActorLifecycleFacet>`
-/// for `VirtualActorManager::register()`.
+/// Converts a `VirtualActorFacet` to `Box<dyn VirtualActorLifecycleFacet>` for
+/// `VirtualActorManager::register()`.
 pub fn virtual_actor_facet_to_lifecycle_facet(
     facet: VirtualActorFacet,
 ) -> Box<dyn plexspaces_facet::VirtualActorLifecycleFacet> {
@@ -276,11 +258,7 @@ impl Facet for VirtualActorFacet {
     }
 }
 
-/// Factory for VirtualActorFacet
-///
-/// ## Purpose
-/// Creates VirtualActorFacet instances from facet config. VirtualActorFacet enables
-/// automatic activation/deactivation for always-addressable actors (Orleans-style).
+/// Creates `VirtualActorFacet`s from facet config.
 pub struct VirtualActorFacetFactory;
 
 #[async_trait]
@@ -384,7 +362,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_activation_strategy_from_config() {
-        let facet = VirtualActorFacet::new(serde_json::json!({"activation_strategy": "eager"}), 1).unwrap();
+        let facet =
+            VirtualActorFacet::new(serde_json::json!({"activation_strategy": "eager"}), 1).unwrap();
         assert_eq!(
             facet.get_activation_strategy().await,
             from_config_str("eager")
@@ -400,7 +379,10 @@ mod tests {
             serde_json::json!({"idle_timeout": "18446744073709551615h"}),
         ] {
             assert!(
-                matches!(VirtualActorFacet::new(bad.clone(), 100), Err(FacetError::InvalidConfig(_))),
+                matches!(
+                    VirtualActorFacet::new(bad.clone(), 100),
+                    Err(FacetError::InvalidConfig(_))
+                ),
                 "{bad}"
             );
         }

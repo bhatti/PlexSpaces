@@ -22,38 +22,46 @@ use serde::{Deserialize, Serialize};
 
 use super::SupervisorError;
 
-/// Runtime view of the proto `SupervisionStrategy` enum plus its `SupervisorSpec` parameters.
+/// How a supervisor reacts when a child fails, with the restart-intensity limit.
 ///
-/// The proto spec is the contract; this enum carries the restart-intensity window that the
-/// supervisor needs while handling failures (`TryFrom<&SupervisorSpec>` builds it).
+/// The proto `SupervisorSpec` is the contract; `TryFrom<&SupervisorSpec>` builds this enum.
+/// It carries the `max_restarts` / `within_seconds` limit the supervisor checks on each failure.
+///
+/// # Examples
+/// ```
+/// use plexspaces_actor::SupervisionStrategy;
+/// // Allow 3 restarts per 60 seconds, then give up and escalate.
+/// let strategy = SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 };
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SupervisionStrategy {
-    /// One-for-one: restart only the failed actor
+    /// Restart only the failed child.
     OneForOne {
         /// Maximum number of restarts allowed within the time window.
         max_restarts: u32,
         /// Time window in seconds for counting restarts.
         within_seconds: u64,
     },
-    /// One-for-all: restart all actors if one fails
+    /// Restart every child when one fails.
     OneForAll {
         /// Maximum number of restarts allowed within the time window.
         max_restarts: u32,
         /// Time window in seconds for counting restarts.
         within_seconds: u64,
     },
-    /// Rest-for-one: restart failed actor and all started after it
+    /// Restart the failed child and every child started after it.
     RestForOne {
         /// Maximum number of restarts allowed within the time window.
         max_restarts: u32,
         /// Time window in seconds for counting restarts.
         within_seconds: u64,
     },
-    /// Adaptive: Learn from failures and adapt strategy
+    /// Uses `initial_strategy`, and switches a one-for-one to one-for-all when failed restarts
+    /// outnumber successful ones more than two to one.
     Adaptive {
-        /// Initial supervision strategy before learning kicks in.
+        /// The strategy currently applied; replaced when the supervisor adapts.
         initial_strategy: Box<SupervisionStrategy>,
-        /// Learning rate for adapting the strategy (0.0–1.0).
+        /// Carried through adaptations; the current adaptation rule does not read it.
         learning_rate: f64,
     },
 }

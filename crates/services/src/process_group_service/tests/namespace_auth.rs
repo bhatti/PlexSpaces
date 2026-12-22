@@ -81,7 +81,12 @@ async fn join_group_authorizes_the_context_namespace_and_the_member_namespace() 
             // A caller that passes joins the group of its own namespace, or finds no group when
             // it names no namespace.
             let label = format!("{} / {:?}", caller.name, case);
-            assert_outcome(&label, result, caller.is_denied(case), &[Code::Ok, Code::NotFound]);
+            assert_outcome(
+                &label,
+                result,
+                caller.is_denied(case),
+                &[Code::Ok, Code::NotFound],
+            );
         }
     }
 }
@@ -114,10 +119,22 @@ async fn a_refused_join_records_no_member() {
         ..Default::default()
     };
 
-    let denied = f.grpc.join_group(request(restricted, Case::Own, message)).await.unwrap_err();
+    let denied = f
+        .grpc
+        .join_group(request(restricted, Case::Own, message))
+        .await
+        .unwrap_err();
 
-    assert_eq!((denied.code(), denied.message()), (Code::PermissionDenied, denied_message().as_str()));
-    assert!(f.inner.get_members(&ctx(TENANT, OWN), "g").await.unwrap().is_empty());
+    assert_eq!(
+        (denied.code(), denied.message()),
+        (Code::PermissionDenied, denied_message().as_str())
+    );
+    assert!(f
+        .inner
+        .get_members(&ctx(TENANT, OWN), "g")
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -138,12 +155,27 @@ async fn a_refused_leave_answers_alike_for_a_member_that_exists_and_one_that_doe
     };
 
     let existing = leave(member_in(OTHER)).await.unwrap_err();
-    let missing = leave("other//worker::ns-b@node-1".to_string()).await.unwrap_err();
+    let missing = leave("other//worker::ns-b@node-1".to_string())
+        .await
+        .unwrap_err();
 
-    assert_eq!((existing.code(), existing.message()), (Code::PermissionDenied, denied_message().as_str()));
-    assert_eq!((existing.code(), existing.message()), (missing.code(), missing.message()));
+    assert_eq!(
+        (existing.code(), existing.message()),
+        (Code::PermissionDenied, denied_message().as_str())
+    );
+    assert_eq!(
+        (existing.code(), existing.message()),
+        (missing.code(), missing.message())
+    );
     // The refused leave removed nothing.
-    assert_eq!(f.inner.get_members(&ctx(TENANT, OWN), "g").await.unwrap().len(), 1);
+    assert_eq!(
+        f.inner
+            .get_members(&ctx(TENANT, OWN), "g")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -155,7 +187,10 @@ async fn a_bare_member_id_names_no_namespace() {
         ..Default::default()
     };
 
-    f.grpc.join_group(request(&CALLERS[0], Case::Own, message)).await.unwrap();
+    f.grpc
+        .join_group(request(&CALLERS[0], Case::Own, message))
+        .await
+        .unwrap();
 
     assert_eq!(
         f.inner.get_members(&ctx(TENANT, OWN), "g").await.unwrap(),
@@ -175,7 +210,12 @@ where
     for caller in &CALLERS {
         for case in [Case::Own, Case::Empty] {
             let label = format!("{method}: {} / {:?}", caller.name, case);
-            assert_outcome(&label, call(caller, case).await, caller.is_denied(case), reached);
+            assert_outcome(
+                &label,
+                call(caller, case).await,
+                caller.is_denied(case),
+                reached,
+            );
         }
     }
 }
@@ -188,32 +228,65 @@ async fn every_method_refuses_an_empty_namespace_for_a_caller_without_a_wildcard
     };
     let f = auth_fixture().await;
     let g = || "g".to_string();
-    let reached = [Code::Ok, Code::NotFound, Code::AlreadyExists, Code::InvalidArgument];
+    let reached = [
+        Code::Ok,
+        Code::NotFound,
+        Code::AlreadyExists,
+        Code::InvalidArgument,
+    ];
     for_every_caller_with_a_header("list_groups", &[Code::Ok], |c, case| {
-        f.grpc.list_groups(request(c, case, ListGroupsRequest::default()))
+        f.grpc
+            .list_groups(request(c, case, ListGroupsRequest::default()))
     })
     .await;
     for_every_caller_with_a_header("create_group", &reached, |c, case| {
-        let message = CreateGroupRequest { group_name: "created".to_string(), ..Default::default() };
+        let message = CreateGroupRequest {
+            group_name: "created".to_string(),
+            ..Default::default()
+        };
         f.grpc.create_group(request(c, case, message))
     })
     .await;
     for_every_caller_with_a_header("delete_group", &reached, |c, case| {
-        let message = DeleteGroupRequest { group_name: "created".to_string(), ..Default::default() };
+        let message = DeleteGroupRequest {
+            group_name: "created".to_string(),
+            ..Default::default()
+        };
         f.grpc.delete_group(request(c, case, message))
     })
     .await;
     for_every_caller_with_a_header("get_members", &reached, |c, case| {
-        f.grpc.get_members(request(c, case, GetMembersRequest { group_name: g(), ..Default::default() }))
+        f.grpc.get_members(request(
+            c,
+            case,
+            GetMembersRequest {
+                group_name: g(),
+                ..Default::default()
+            },
+        ))
     })
     .await;
     for_every_caller_with_a_header("get_local_members", &reached, |c, case| {
-        f.grpc.get_local_members(request(c, case, GetLocalMembersRequest { group_name: g(), ..Default::default() }))
+        f.grpc.get_local_members(request(
+            c,
+            case,
+            GetLocalMembersRequest {
+                group_name: g(),
+                ..Default::default()
+            },
+        ))
     })
     .await;
     // No message: a caller that passes is told so (`InvalidArgument`), which proves it got past.
     for_every_caller_with_a_header("publish_to_group", &reached, |c, case| {
-        f.grpc.publish_to_group(request(c, case, PublishToGroupRequest { group_name: g(), ..Default::default() }))
+        f.grpc.publish_to_group(request(
+            c,
+            case,
+            PublishToGroupRequest {
+                group_name: g(),
+                ..Default::default()
+            },
+        ))
     })
     .await;
 }
@@ -228,20 +301,41 @@ async fn a_body_namespace_that_differs_from_the_context_is_invalid() {
         namespace: namespace.to_string(),
         ..Default::default()
     };
-    let differing = f.grpc.create_group(request(restricted, Case::Own, create(OTHER))).await.unwrap_err();
+    let differing = f
+        .grpc
+        .create_group(request(restricted, Case::Own, create(OTHER)))
+        .await
+        .unwrap_err();
     assert_eq!(differing.code(), Code::InvalidArgument);
     let listed = f
         .grpc
-        .list_groups(request(restricted, Case::Own, ListGroupsRequest { namespace: OTHER.to_string(), ..Default::default() }))
+        .list_groups(request(
+            restricted,
+            Case::Own,
+            ListGroupsRequest {
+                namespace: OTHER.to_string(),
+                ..Default::default()
+            },
+        ))
         .await
         .unwrap_err();
     assert_eq!(listed.code(), Code::InvalidArgument);
     // The same namespace, or none, is accepted.
-    f.grpc.create_group(request(restricted, Case::Own, create(OWN))).await.unwrap();
-    f.grpc.create_group(request(restricted, Case::Own, CreateGroupRequest {
-        group_name: "created-again".to_string(),
-        ..Default::default()
-    })).await.unwrap();
+    f.grpc
+        .create_group(request(restricted, Case::Own, create(OWN)))
+        .await
+        .unwrap();
+    f.grpc
+        .create_group(request(
+            restricted,
+            Case::Own,
+            CreateGroupRequest {
+                group_name: "created-again".to_string(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -251,10 +345,14 @@ async fn a_group_name_that_could_collide_with_a_member_key_is_invalid_argument()
     for name in ["g:member:x", "g:member", "bell\u{7}"] {
         let status = f
             .grpc
-            .create_group(request(&CALLERS[0], Case::Own, CreateGroupRequest {
-                group_name: name.to_string(),
-                ..Default::default()
-            }))
+            .create_group(request(
+                &CALLERS[0],
+                Case::Own,
+                CreateGroupRequest {
+                    group_name: name.to_string(),
+                    ..Default::default()
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument, "{name:?}");
@@ -265,13 +363,19 @@ async fn a_group_name_that_could_collide_with_a_member_key_is_invalid_argument()
 async fn a_caller_of_another_tenant_sees_nothing_of_the_group() {
     let f = auth_fixture().await;
     let mut other_tenant = request(&CALLERS[1], Case::Own, ListGroupsRequest::default());
-    other_tenant.metadata_mut().insert("x-tenant-id", "t2".parse().unwrap());
+    other_tenant
+        .metadata_mut()
+        .insert("x-tenant-id", "t2".parse().unwrap());
     let listed = f.grpc.list_groups(other_tenant).await.unwrap().into_inner();
     assert!(listed.groups.is_empty());
     // The tenant of the group still sees it.
     let own = f
         .grpc
-        .list_groups(request(&CALLERS[1], Case::Own, ListGroupsRequest::default()))
+        .list_groups(request(
+            &CALLERS[1],
+            Case::Own,
+            ListGroupsRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();

@@ -91,7 +91,7 @@ impl Default for SwimRuntimeConfig {
 }
 
 impl SwimRuntimeConfig {
-    /// `delay` spread by up to [`JITTER_RATIO`] either way, so the nodes of a cluster do not
+    /// `delay` spread by up to `JITTER_RATIO` either way, so the nodes of a cluster do not
     /// probe in lockstep.
     pub fn jittered(delay: Duration) -> Duration {
         let factor = rand::thread_rng().gen_range(1.0 - JITTER_RATIO..=1.0 + JITTER_RATIO);

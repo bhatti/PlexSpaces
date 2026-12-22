@@ -39,10 +39,10 @@
 //!
 //! | Backend | Type | Feature |
 //! |---------|------|---------|
-//! | SQLite / PostgreSQL | [`sql::SqlKVStore`] | `sql-backend` |
-//! | Redis | [`redis::RedisKVStore`] | `redis-backend` |
-//! | DynamoDB | [`ddb::DynamoDBKVStore`] | `ddb-backend` |
-//! | S3 / GCS / Azure / local files | [`blob::BlobKVStore`] | `blob-backend` |
+//! | SQLite / PostgreSQL | `sql::SqlKVStore` | `sql-backend` |
+//! | Redis | `redis::RedisKVStore` | `redis-backend` |
+//! | DynamoDB | `ddb::DynamoDBKVStore` | `ddb-backend` |
+//! | S3 / GCS / Azure / local files | `blob::BlobKVStore` | `blob-backend` |
 //!
 //! Choose one at runtime with [`create_keyvalue_store_from_runtime`] (`RuntimeConfig.db` and
 //! `.keyvalue_provider`), or build a backend directly.

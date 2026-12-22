@@ -18,17 +18,9 @@
 
 //! NodeRegistry - Robust Node Discovery with SWIM Protocol
 //!
-//! ## Overview
-//! NodeRegistry provides reliable node discovery using a combination of:
-//! - **SWIM Protocol**: Scalable failure detection without shared database
-//! - **TTL Cache**: Efficient local caching with configurable expiration
-//! - **DB Fallback**: Optional persistence with exponential backoff + jitter
-//!
-//! ## Design Principles
-//! - **Composition**: Wraps ObjectRegistry, uses SWIM protocol
-//! - **Resilient**: Exponential backoff with decorrelated jitter for DB operations
-//! - **Scalable**: SWIM provides O(log n) convergence for membership changes
-//! - **Robust**: Works reliably with or without shared database
+//! `NodeRegistry` discovers peer nodes from three sources: SWIM probing (failure detection
+//! with no shared database), a local TTL cache, and optional persistence in the
+//! `ObjectRegistry` with exponential backoff plus decorrelated jitter on database errors.
 //!
 //! ## Layout
 //! - `registry`, `config`: the [`NodeRegistry`] type and its configuration.
@@ -59,7 +51,7 @@ mod tests;
 
 pub use config::NodeRegistryRuntimeConfig;
 pub use registry::NodeRegistry;
-pub use swim::{ExponentialBackoff, NodeState, SwimRuntimeConfig, SwimMember, SwimProtocol};
+pub use swim::{ExponentialBackoff, NodeState, SwimMember, SwimProtocol, SwimRuntimeConfig};
 
 pub(crate) use config::{SWIM_NODE_TYPE_KEY, SWIM_NODE_TYPE_THIN};
 pub(crate) use ownership::context_owns_node;

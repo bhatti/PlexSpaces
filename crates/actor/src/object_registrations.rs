@@ -16,12 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Object-registry registration and discovery operations.
+//! Helpers that build the `ObjectRegistration` for service links, applications and actors and
+//! call the object registry.
 //!
-//! Free functions that build the `ObjectRegistration` for service links,
-//! applications and actors (Orleans-style identity aliases) and call the
-//! registry; they hold no state and read no clock: the registry stamps `created_at` and
-//! `updated_at` itself from its injected clock.
+//! They hold no state and read no clock; the registry stamps `created_at` and `updated_at`.
+//! An actor's alias is `{actor_type}:{name}:{namespace}:{tenant_id}`, the key for "only one live
+//! instance of this identity" (see [`build_actor_alias`]).
 
 use crate::{
     actor_context::{ObjectRegistry as ObjectRegistryTrait, RegisterResult},
@@ -33,11 +33,10 @@ use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, Ob
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Register a static outbound service link as [`ObjectType::ObjectTypeService`].
+/// Registers an outbound service link as a service object, so other nodes can discover it.
 ///
-/// Call when `ServiceLinkConfig.publish_to_registry` is true at node startup. The primary URI is
-/// `base_url` (HTTP or gRPC origin). Metadata labels `plexspaces.link_name` and
-/// `plexspaces.transport` support discovery filters.
+/// Called at node startup when `ServiceLinkConfig.publish_to_registry` is true. The address is
+/// `base_url`. Labels `plexspaces.link_name` and `plexspaces.transport` serve discovery filters.
 pub async fn register_outbound_service_link<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -88,18 +87,7 @@ pub async fn register_outbound_service_link<T: ObjectRegistryTrait + ?Sized>(
     object_registry.register(ctx, registration).await
 }
 
-/// Register an application in object-registry
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `app_name` - Application name
-/// * `version` - Application version
-/// * `node_id` - Node where application is deployed
-/// * `grpc_address` - Node's gRPC address
-///
-/// ## Returns
-/// Result indicating success or failure
+/// Registers an application deployed on `node_id` under the id `{app_name}@{node_id}`.
 pub async fn register_application<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -144,17 +132,16 @@ impl RegistrationRefusal {
     }
 }
 
-/// Admits a row a TENANT registers through the gRPC `ObjectRegistry.Register` or the WASM host
-/// `register`, and stamps it with the receiving node's id and address.
+/// Checks a row that a tenant registers (gRPC `ObjectRegistry.Register` or the WASM host
+/// `register`) and stamps it with the receiving node's id and address.
 ///
-/// A NODE row is refused. An APPLICATION row naming another node or address is refused (an empty
-/// node id or address is the caller's to leave out). Every admitted row is stored with the node's
-/// own values, not the caller's spelling of them: a tenant-written address would redirect
-/// traffic, and the credentials that travel with it, to a host of the tenant's choice. Callers
-/// with the system scope do not call this.
+/// A NODE row is refused. An APPLICATION row naming another node or address is refused (empty
+/// values are fine). Every admitted row gets the node's own id and address, never the caller's
+/// spelling: a tenant-written address could send traffic, and the credentials with it, to a host
+/// the tenant picked. System-scope callers do not use this.
 ///
-/// Decision: one predicate for both doors, auth on or off, so they cannot disagree
-/// (docs/security.md, "Application registrations").
+/// Decision: one check for both entry points, with auth on or off, so they cannot disagree
+/// (see docs/security.md).
 pub fn admit_tenant_registration(
     registration: &mut ObjectRegistration,
     own_node_id: &str,
@@ -178,23 +165,14 @@ pub fn admit_tenant_registration(
     Ok(())
 }
 
-/// Whether a node-table row belongs to the system tenant (the empty tenant), the only tenant
-/// whose rows are nodes: a NODE row of a tenant is never read as a node. Every reader of the
-/// node table applies it (docs/security.md, "Application registrations").
+/// Whether a row belongs to the system tenant (the empty tenant). Only those rows are real
+/// nodes; a tenant's NODE row is never read as a node. Every reader of node rows applies this
+/// (see docs/security.md).
 pub fn is_system_node_row(registration: &ObjectRegistration) -> bool {
     registration.tenant_id.is_empty()
 }
 
-/// Unregister an application from object-registry
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `app_name` - Application name
-/// * `node_id` - Node where application is deployed
-///
-/// ## Returns
-/// Result indicating success or failure
+/// Removes the application's row. A missing row is fine (an undeploy may have removed it).
 pub async fn unregister_application<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -209,11 +187,12 @@ pub async fn unregister_application<T: ObjectRegistryTrait + ?Sized>(
         )
         .await;
     match removed {
-        // Idempotent: the namespace cleanup of an undeploy may already have removed the row.
         Err(e)
             if matches!(
                 e.downcast_ref::<crate::object_registry::ObjectRegistryError>(),
-                Some(crate::object_registry::ObjectRegistryError::ObjectNotFound(_))
+                Some(crate::object_registry::ObjectRegistryError::ObjectNotFound(
+                    _
+                ))
             ) =>
         {
             Ok(())
@@ -223,40 +202,34 @@ pub async fn unregister_application<T: ObjectRegistryTrait + ?Sized>(
     }
 }
 
-/// Build the canonical alias key for an actor identity.
+/// Builds the alias `{actor_type}:{name}:{namespace}:{tenant_id}` of an actor identity.
 ///
-/// Format: `"{actor_type}:{name}:{namespace}:{tenant_id}"`
-///
-/// This key is used as the unique placement identifier in the object registry
-/// (Orleans grain directory pattern). Two actors with the same identity share
-/// this alias, so only one can be HEALTHY/DEGRADED at a time when
-/// `enforce_unique_placement=true`.
+/// Two actors with the same identity share it, so with unique placement enforced only one live
+/// instance can hold it at a time.
 pub fn build_actor_alias(actor_type: &str, name: &str, namespace: &str, tenant_id: &str) -> String {
     format!("{}:{}:{}:{}", actor_type, name, namespace, tenant_id)
 }
 
-/// Parameters for [`register_actor`].
+/// Input of [`register_actor`].
 pub struct RegisterActorParams<'a> {
-    /// Actor identifier string (e.g. `"name@type@ns@node"`)
+    /// Canonical actor id string (e.g. `"name@type@ns@node"`).
     pub actor_id: &'a str,
-    /// Actor type slug (e.g. `"counter"`)
+    /// Actor type (e.g. `"counter"`); stored as the object category.
     pub actor_type: &'a str,
-    /// Actor instance name
+    /// Actor instance name.
     pub actor_name: &'a str,
-    /// Node where the actor is running
+    /// Node where the actor runs.
     pub node_id: &'a str,
-    /// Node's gRPC address
+    /// gRPC address of that node.
     pub grpc_address: &'a str,
-    /// If `true`, reject spawn when another active instance with the same identity alias already exists.
+    /// If true, refuse when another live instance already holds the identity alias.
     pub enforce_unique: bool,
 }
 
-/// Register an actor in the object registry.
+/// Registers an actor with its identity alias.
 ///
-/// ## Returns
-/// `RegisterResult::Registered` on success or
-/// `RegisterResult::AlreadyExists { grpc_address, object_id }` when another
-/// live instance holds the alias (only when `enforce_unique=true`).
+/// Returns `RegisterResult::AlreadyExists { grpc_address, object_id }` when
+/// `enforce_unique` is set and another live instance holds the alias, else `Registered`.
 pub async fn register_actor<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -292,12 +265,7 @@ pub async fn register_actor<T: ObjectRegistryTrait + ?Sized>(
         .await
 }
 
-/// Unregister an actor from the object registry.
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `actor_id` - Actor identifier string
+/// Removes the actor's registration.
 pub async fn unregister_actor<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -312,18 +280,10 @@ pub async fn unregister_actor<T: ObjectRegistryTrait + ?Sized>(
         })
 }
 
-/// Discover actors by type (object_category) within a tenant.
+/// Returns up to 10,000 actor registrations of `actor_type` in the caller's tenant and
+/// namespace. No health filter is applied, so DEAD entries are included.
 ///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `actor_type` - Actor type slug to filter on (e.g. `"Counter"`)
-///
-/// ## Returns
-/// All HEALTHY + DEGRADED + STARTING actor registrations matching the type.
-///
-/// Results are not cached here: the registry client owns caching, and a process-local
-/// cache would serve stale results for registrations made by other nodes.
+/// Not cached here: a process-local cache would miss registrations made by other nodes.
 pub async fn discover_actors_by_type<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -342,21 +302,10 @@ pub async fn discover_actors_by_type<T: ObjectRegistryTrait + ?Sized>(
         .await
 }
 
-/// Look up a single actor by its identity (actor_type + name), using the alias index.
+/// Finds the registration holding the identity alias of (`actor_type`, `actor_name`), or `None`.
+/// The holder's health is not checked.
 ///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `actor_type` - Actor type slug (e.g. `"Counter"`)
-/// * `actor_name` - Actor instance name (e.g. `"worker-1"`)
-///
-/// ## Returns
-/// `Ok(Some(registration))` if an active (HEALTHY/DEGRADED/STARTING) instance is found,
-/// `Ok(None)` if no registration holds this identity alias.
-///
-/// ## Note
-/// The alias cache inside `ObjectRegistryImpl` (30 s TTL) short-circuits repeated
-/// lookups for the same identity without going to the DB.
+/// The alias cache inside `ObjectRegistryImpl` answers repeated lookups without a database read.
 pub async fn lookup_actor_by_identity<T: ObjectRegistryTrait + ?Sized>(
     object_registry: &Arc<T>,
     ctx: &RequestContext,
@@ -374,9 +323,12 @@ mod tests {
 
     async fn make_registry() -> Arc<ObjectRegistryImpl> {
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
-                .await
-                .unwrap(),
+            SqliteObjectRegistryRepository::new(
+                ":memory:",
+                Arc::new(plexspaces_common::SystemClock),
+            )
+            .await
+            .unwrap(),
         );
         Arc::new(ObjectRegistryImpl::new(repo))
     }
@@ -406,10 +358,15 @@ mod tests {
         assert_eq!(admit(&mut app("node1", "http://node1:8000")), Ok(()));
         // Left out: the receiving node fills its own.
         assert_eq!(admit(&mut app("", "")), Ok(()));
-        for (node, addr) in
-            [("node2", "http://node1:8000"), ("node1", "http://evil:9"), ("", "http://evil:9")]
-        {
-            assert_eq!(admit(&mut app(node, addr)), Err(RegistrationRefusal::NamesAnotherNode));
+        for (node, addr) in [
+            ("node2", "http://node1:8000"),
+            ("node1", "http://evil:9"),
+            ("", "http://evil:9"),
+        ] {
+            assert_eq!(
+                admit(&mut app(node, addr)),
+                Err(RegistrationRefusal::NamesAnotherNode)
+            );
         }
     }
 
@@ -423,7 +380,11 @@ mod tests {
 
     #[test]
     fn a_tenant_never_registers_a_node_row() {
-        for (node, addr) in [("", ""), ("node1", "http://node1:8000"), ("node2", "http://evil:9")] {
+        for (node, addr) in [
+            ("", ""),
+            ("node1", "http://node1:8000"),
+            ("node2", "http://evil:9"),
+        ] {
             let mut node_row = row(ObjectType::ObjectTypeNode, node, addr);
             assert_eq!(admit(&mut node_row), Err(RegistrationRefusal::NodeRow));
         }
@@ -432,10 +393,18 @@ mod tests {
     #[test]
     fn an_admitted_row_is_stored_with_the_nodes_own_values() {
         // Equivalent to the node's address by host and port, but not equal: a path or a query.
-        for spelled in ["http://node1:8000/path?x=1", "https://NODE1:8000/", "node1:8000/@evil"] {
+        for spelled in [
+            "http://node1:8000/path?x=1",
+            "https://NODE1:8000/",
+            "node1:8000/@evil",
+        ] {
             let mut app = row(ObjectType::ObjectTypeApplication, "node1", spelled);
             assert_eq!(admit(&mut app), Ok(()), "{spelled}");
-            assert_eq!((app.node_id.as_str(), app.grpc_address.as_str()), OWN, "{spelled}");
+            assert_eq!(
+                (app.node_id.as_str(), app.grpc_address.as_str()),
+                OWN,
+                "{spelled}"
+            );
         }
         for object_type in [ObjectType::ObjectTypeActor, ObjectType::ObjectTypeService] {
             let label = format!("{object_type:?}");
@@ -499,9 +468,13 @@ mod tests {
         .await
         .unwrap();
 
-        let seen = discover_actors_by_type(&registry, &owner, "Counter").await.unwrap();
+        let seen = discover_actors_by_type(&registry, &owner, "Counter")
+            .await
+            .unwrap();
         assert_eq!(seen.len(), 1);
-        let hidden = discover_actors_by_type(&registry, &other, "Counter").await.unwrap();
+        let hidden = discover_actors_by_type(&registry, &other, "Counter")
+            .await
+            .unwrap();
         assert!(hidden.is_empty());
     }
 

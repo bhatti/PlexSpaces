@@ -63,9 +63,15 @@ impl Node {
             ActorRegistryError::TooManyAsksInFlight => {
                 NodeError::DeliveryFailed("Too many asks in flight for the tenant".into())
             }
-            ActorRegistryError::MailboxFull { depth, capacity, retry_after_ms } => {
-                NodeError::MailboxFull { depth, capacity, retry_after_ms }
-            }
+            ActorRegistryError::MailboxFull {
+                depth,
+                capacity,
+                retry_after_ms,
+            } => NodeError::MailboxFull {
+                depth,
+                capacity,
+                retry_after_ms,
+            },
         }
     }
 
@@ -158,35 +164,15 @@ impl Node {
         result
     }
 
-    /// Link two actors for bidirectional death propagation (Erlang link/1)
+    /// Links two actors bidirectionally (Erlang `link/1`): if either dies abnormally, the other
+    /// dies too. Normal shutdowns do not propagate. Supervision uses links internally for
+    /// parent-child relationships; `ctx` scopes the call to its tenant and namespace.
     ///
-    /// ## Purpose
-    /// Creates a bidirectional link between two actors. When one actor dies abnormally,
-    /// the linked actor automatically dies (cascading failure).
-    ///
-    /// ## Erlang Philosophy
-    /// Equivalent to Erlang's `link(Pid)` - creates bidirectional link.
-    /// If either process dies abnormally, the other dies too.
-    ///
-    /// ## Arguments
-    /// * `actor_id` - First actor in the link
-    /// * `linked_actor_id` - Second actor in the link (bidirectional)
-    /// * `ctx` - RequestContext for tenant/namespace isolation
-    ///
-    /// ## Returns
-    /// Success or error
-    ///
-    /// ## Errors
+    /// # Errors
     /// - `NodeError::ActorNotFound` if either actor doesn't exist
     /// - `NodeError::NetworkError` if remote actor link fails
     ///
-    /// ## Design Notes
-    /// - Links are bidirectional (if A links to B, B is linked to A)
-    /// - Links only propagate abnormal deaths (not "normal" shutdowns)
-    /// - Links are used internally by supervision (parent-child relationships)
-    /// - Links can be created explicitly via this API
-    ///
-    /// ## Example
+    /// # Example
     /// ```rust,no_run
     /// # use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
     /// # use plexspaces_node::{Node, NodeError};
@@ -218,21 +204,10 @@ impl Node {
             .map_err(Self::map_actor_registry_error)
     }
 
-    /// Unlink two actors (Erlang unlink/1 equivalent)
+    /// Removes the link between two actors (Erlang `unlink/1`); afterwards they die independently.
+    /// `ctx` also scopes the remote RPC to its tenant and namespace.
     ///
-    /// ## Purpose
-    /// Removes the bidirectional link between two actors. After unlinking,
-    /// actors can die independently without cascading failures.
-    ///
-    /// ## Arguments
-    /// * `actor_id` - First actor in the link
-    /// * `linked_actor_id` - Second actor in the link
-    /// * `ctx` - RequestContext for tenant/namespace isolation on remote RPCs
-    ///
-    /// ## Returns
-    /// Success or error
-    ///
-    /// ## Errors
+    /// # Errors
     /// - `NodeError::ActorNotFound` if either actor doesn't exist
     /// - `NodeError::NetworkError` if remote actor unlink fails
     pub async fn unlink(
@@ -251,7 +226,6 @@ impl Node {
     /// Subscribe to the lifecycle events of the tenant of `ctx` (JavaNOW-inspired
     /// channel/subscriber pattern); the system scope receives every tenant's.
     ///
-    /// ## Purpose
     /// Allows observability backends (Prometheus exporters, StatsD forwarders, OpenTelemetry,
     /// custom monitoring systems) to subscribe to actor lifecycle events.
     ///
@@ -300,7 +274,9 @@ impl Node {
         &self,
         id: plexspaces_actor::LifecycleSubscriptionId,
     ) -> Result<(), NodeError> {
-        self.actor_registry().await?.unsubscribe_lifecycle_events(id);
+        self.actor_registry()
+            .await?
+            .unsubscribe_lifecycle_events(id);
         Ok(())
     }
 }

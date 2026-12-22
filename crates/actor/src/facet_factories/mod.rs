@@ -16,29 +16,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Facet factories for non-journaling facets
+//! Factories that build facets (optional actor features) from a JSON config.
 //!
-//! ## Purpose
-//! Provides factories for creating facet instances from configuration.
-//! Each factory receives the one service its facet needs when the node registers it, so
-//! facets use the services configured in RuntimeConfig without a service-locator lookup.
+//! Each factory gets the one node service its facet needs, so a facet never searches for
+//! services itself. Factories whose service registers after the factories do (blob storage,
+//! secrets, streaming, stateless worker, transaction) hold the `ServiceLocator` and look the
+//! service up when a facet is created. Every factory reads `"priority"` from the config, else
+//! uses the facet's default.
 //!
-//! ## Design Principles
-//! - **Narrow dependencies**: one injected service per factory
-//! - **Runtime Configuration**: Extract priority and config from proto/config
-//! - **Consistent Pattern**: All factories follow the same structure
+//! Journaling facets (virtual actor, durability, timer, reminder) live in `plexspaces-journaling`
+//! to avoid a dependency cycle.
 //!
-//! ## Note
-//! Journaling-related factories (VirtualActorFacetFactory, DurabilityFacetFactory,
-//! TimerFacetFactory, ReminderFacetFactory) are in
-//! the `plexspaces-journaling` crate to avoid circular dependencies.
-//!
-//! ## Module map
 //! - `config`: priority and metadata helpers shared by all factories.
-//! - `lock`, `registry`, `process_group`, `http_client`, `blob_storage`, `secrets`, `streaming`, `transaction`: factories that
-//!   receive one node service (`blob_storage` and `secrets` look it up per facet: it registers later)
-//!   (`http_client` also holds the forwarding client that follows service-link changes).
-//! - `simple`: factories for facets without injected services.
+//! - `lock`, `registry`, `process_group`, `http_client`, `blob_storage`, `secrets`, `streaming`,
+//!   `stateless_worker`, `transaction`: facets over one node service. `http_client` also holds
+//!   the forwarding client that follows service-link changes.
+//! - `simple`: facets with no injected service, plus the event emitter.
 
 mod blob_storage;
 mod config;
@@ -61,9 +54,9 @@ pub use lock::LockFacetFactory;
 pub use process_group::ProcessGroupFacetFactory;
 pub use registry::RegistryFacetFactory;
 pub use secrets::SecretsFacetFactory;
-pub use stateless_worker::StatelessWorkerFacetFactory;
-pub use streaming::StreamingFacetFactory;
-pub use transaction::TransactionFacetFactory;
 pub use simple::{
     EventEmitterFacetFactory, KeyValueFacetFactory, LoggingFacetFactory, MetricsFacetFactory,
 };
+pub use stateless_worker::StatelessWorkerFacetFactory;
+pub use streaming::StreamingFacetFactory;
+pub use transaction::TransactionFacetFactory;

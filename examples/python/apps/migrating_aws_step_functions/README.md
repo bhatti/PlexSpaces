@@ -38,3 +38,7 @@ cd examples/python/apps/migrating_aws_step_functions
 ## References
 
 - [AWS Step Functions](https://docs.aws.amazon.com/step-functions/)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

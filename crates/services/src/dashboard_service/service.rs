@@ -21,18 +21,15 @@
 
 use std::sync::Arc;
 
+use crate::host_metrics::HostMetricsSampler;
 use plexspaces_actor::{
     ProcessResourceSampler, ServiceLocator as ServiceLocatorTrait, ServiceLocator,
 };
-use crate::host_metrics::HostMetricsSampler;
 use plexspaces_proto::system::v1::DetailedHealthCheck;
 use plexspaces_workflow::storage::WorkflowStorage;
 
-/// Trait for accessing detailed health information
-///
-/// ## Purpose
-/// Abstracts health reporter access to avoid circular dependency between dashboard and node crates.
-/// Dashboard can use this trait to get dependency health without importing node crate.
+/// Read access to the node's detailed health. A trait so the dashboard can read dependency
+/// health without importing the `node` crate (that would be a circular dependency).
 #[async_trait::async_trait]
 pub trait HealthReporterAccess: Send + Sync {
     /// Get detailed health check with dependency information
@@ -48,7 +45,8 @@ pub struct DashboardServiceImpl {
     pub(super) health_reporter_access: Arc<dyn HealthReporterAccess>,
 
     /// Optional tenant repository for accurate tenant count in summary.
-    pub(super) tenant_repo: tokio::sync::RwLock<Option<Arc<dyn crate::user_service::TenantRepository>>>,
+    pub(super) tenant_repo:
+        tokio::sync::RwLock<Option<Arc<dyn crate::user_service::TenantRepository>>>,
 
     /// Reused process sampler for local node dashboard metrics.
     pub(super) process_sampler: Arc<std::sync::Mutex<ProcessResourceSampler>>,

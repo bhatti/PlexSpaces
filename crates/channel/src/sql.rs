@@ -18,7 +18,6 @@
 
 //! Durable competing-consumer queue on SQLite or PostgreSQL, implemented once.
 //!
-//! ## Purpose
 //! The queue contract of [`Channel`] (claims with a visibility timeout, ack, nack, redelivery,
 //! dead-lettering, idempotent overwrite) on the node's `channel_messages` table. One
 //! implementation serves both databases; [`plexspaces_db::SqlPool`] supplies the few
@@ -174,7 +173,9 @@ impl Statements {
             drop: sql(format!(
                 "DELETE FROM {TABLE} WHERE {live} AND id = ? AND claim_token = ?"
             )),
-            count: sql(format!("SELECT COUNT(*) FROM {TABLE} WHERE {scope} AND dead_lettered = ?")),
+            count: sql(format!(
+                "SELECT COUNT(*) FROM {TABLE} WHERE {scope} AND dead_lettered = ?"
+            )),
             // `visible_at <= now` is true for an unclaimed message whose deferral passed and for a
             // claim whose lease expired; the prefix test is `substr` (exact and case-sensitive on
             // both databases, unlike LIKE). Served by `idx_channel_due`, which leads with
@@ -198,7 +199,6 @@ enum Settlement {
 
 /// Durable queue channel on SQLite or PostgreSQL.
 ///
-/// ## Purpose
 /// Competing-consumer queue with visibility-timeout claims, ack/nack, delayed redelivery and
 /// dead-lettering that survives restarts.
 ///
@@ -272,7 +272,8 @@ impl SqlChannel {
         let visibility_ms = visibility_timeout_from_config(&config)?.as_millis() as i64;
         Ok(Self {
             visibility_ms,
-            sweep_interval_ms: (visibility_ms / 10).clamp(MIN_SWEEP_INTERVAL_MS, MAX_SWEEP_INTERVAL_MS),
+            sweep_interval_ms: (visibility_ms / 10)
+                .clamp(MIN_SWEEP_INTERVAL_MS, MAX_SWEEP_INTERVAL_MS),
             last_sweep_ms: AtomicI64::new(i64::MIN),
             max_retries: max_retries_from_config(&config),
             telemetry: ChannelTelemetry::new(config.provider(), scope, &config.name),
@@ -398,7 +399,13 @@ impl SqlChannel {
     async fn sweep(&self, what: &str, sql: &str, now: i64) -> ChannelResult<u64> {
         let [tenant, namespace, name] = self.scope_args();
         let budget = Arg::Int(self.max_retries.into());
-        execute(&self.pool, what, sql, &[tenant, namespace, name, Arg::Int(now), budget]).await
+        execute(
+            &self.pool,
+            what,
+            sql,
+            &[tenant, namespace, name, Arg::Int(now), budget],
+        )
+        .await
     }
 
     /// Runs the expiry sweep if one is due. Exactly one caller wins each interval (the
@@ -424,12 +431,28 @@ impl SqlChannel {
     /// `delivery_count + 1` while the retry budget lasts, otherwise dead-lettered or dropped.
     async fn release_expired(&self, now: i64) -> ChannelResult<()> {
         let requeued = self
-            .sweep("Failed to release expired claims", &self.sql.release_expired, now)
+            .sweep(
+                "Failed to release expired claims",
+                &self.sql.release_expired,
+                now,
+            )
             .await?;
         let exhausted = if self.config.dlq_enabled {
-            (self.sweep("Failed to dead-letter expired claims", &self.sql.dead_letter_expired, now).await?, 0)
+            (
+                self.sweep(
+                    "Failed to dead-letter expired claims",
+                    &self.sql.dead_letter_expired,
+                    now,
+                )
+                .await?,
+                0,
+            )
         } else {
-            (0, self.sweep("Failed to drop expired claims", &self.sql.drop_expired, now).await?)
+            (
+                0,
+                self.sweep("Failed to drop expired claims", &self.sql.drop_expired, now)
+                    .await?,
+            )
         };
         self.telemetry.expired(requeued, exhausted.0, exhausted.1);
         Ok(())
@@ -491,10 +514,15 @@ impl SqlChannel {
     /// `(deliveries so far, claim token)` of the live claim of `message_id`.
     async fn live_claim(&self, message_id: &str) -> ChannelResult<(u32, String)> {
         let args = self.held_args(message_id, self.clock.now_ms());
-        pair(&self.pool, "Failed to read claim", &self.sql.peek_claim, &args)
-            .await?
-            .map(|(delivered, token)| (delivered.max(0) as u32, token))
-            .ok_or_else(|| ChannelError::MessageNotFound(message_id.to_string()))
+        pair(
+            &self.pool,
+            "Failed to read claim",
+            &self.sql.peek_claim,
+            &args,
+        )
+        .await?
+        .map(|(delivered, token)| (delivered.max(0) as u32, token))
+        .ok_or_else(|| ChannelError::MessageNotFound(message_id.to_string()))
     }
 
     /// Applies `settlement` to the claim identified by `token`; the token fences against the
@@ -511,15 +539,34 @@ impl SqlChannel {
         let (sql, args): (&str, Vec<Arg<'_>>) = match settlement {
             Settlement::Requeue => (
                 &self.sql.requeue,
-                vec![Arg::Int(visible_at), tenant, namespace, name, Arg::Str(message_id), Arg::Str(token)],
+                vec![
+                    Arg::Int(visible_at),
+                    tenant,
+                    namespace,
+                    name,
+                    Arg::Str(message_id),
+                    Arg::Str(token),
+                ],
             ),
             Settlement::DeadLetter => (
                 &self.sql.dead_letter,
-                vec![tenant, namespace, name, Arg::Str(message_id), Arg::Str(token)],
+                vec![
+                    tenant,
+                    namespace,
+                    name,
+                    Arg::Str(message_id),
+                    Arg::Str(token),
+                ],
             ),
             Settlement::Drop => (
                 &self.sql.drop,
-                vec![tenant, namespace, name, Arg::Str(message_id), Arg::Str(token)],
+                vec![
+                    tenant,
+                    namespace,
+                    name,
+                    Arg::Str(message_id),
+                    Arg::Str(token),
+                ],
             ),
         };
         match execute(&self.pool, "Failed to nack message", sql, &args).await? {
@@ -545,7 +592,8 @@ impl SqlChannel {
 async fn sqlite_options(database_path: &str) -> ChannelResult<sqlx::sqlite::SqliteConnectOptions> {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::str::FromStr;
-    let invalid = |e: sqlx::Error| ChannelError::InvalidConfiguration(format!("invalid SQLite path: {e}"));
+    let invalid =
+        |e: sqlx::Error| ChannelError::InvalidConfiguration(format!("invalid SQLite path: {e}"));
     match database_path {
         "" | ":memory:" => SqliteConnectOptions::from_str("sqlite::memory:").map_err(invalid),
         url if url.starts_with("file:") || url.starts_with("sqlite:") => {
@@ -555,7 +603,9 @@ async fn sqlite_options(database_path: &str) -> ChannelResult<sqlx::sqlite::Sqli
             if let Some(parent) = std::path::Path::new(path).parent() {
                 if !parent.as_os_str().is_empty() {
                     tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                        ChannelError::BackendError(format!("Failed to create database directory: {e}"))
+                        ChannelError::BackendError(format!(
+                            "Failed to create database directory: {e}"
+                        ))
                     })?;
                 }
             }
@@ -618,21 +668,34 @@ impl Channel for SqlChannel {
         Ok(())
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        message_id: &str,
+        requeue: bool,
+        delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         let (delivered, token) = self
             .live_claim(message_id)
             .await
             .inspect_err(|_| self.telemetry.failed(ChannelOperation::Nack))?;
         if requeue && delivered < self.max_retries {
-            self.settle_nack(message_id, &token, Settlement::Requeue, delay).await?;
+            self.settle_nack(message_id, &token, Settlement::Requeue, delay)
+                .await?;
             self.telemetry
                 .nacked(message_id, ChannelOutcome::Requeued, delivered + 1);
         } else if self.config.dlq_enabled {
-            self.settle_nack(message_id, &token, Settlement::DeadLetter, None).await?;
-            let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
-            self.telemetry.dead_lettered(message_id, delivered + 1, reason);
+            self.settle_nack(message_id, &token, Settlement::DeadLetter, None)
+                .await?;
+            let reason = if requeue {
+                "max_retries_exceeded"
+            } else {
+                "rejected"
+            };
+            self.telemetry
+                .dead_lettered(message_id, delivered + 1, reason);
         } else {
-            self.settle_nack(message_id, &token, Settlement::Drop, None).await?;
+            self.settle_nack(message_id, &token, Settlement::Drop, None)
+                .await?;
             self.telemetry
                 .nacked(message_id, ChannelOutcome::Dropped, delivered + 1);
         }
@@ -675,11 +738,9 @@ impl Channel for SqlChannel {
 
 /// Tenant-isolated cache of SQL channels on the node's shared database pool.
 ///
-/// ## Purpose
 /// The actor factory asks for a durable channel by `(RequestContext, name)`; this hands back
 /// the same [`SqlChannel`] for repeated requests of the same scope and name.
 ///
-/// ## Architecture Context
 /// One pool serves every tenant on the node. The cache key is `(tenant_id, namespace, name)`
 /// and every statement of the channel is scoped the same way.
 pub struct SqlChannelRepository {
@@ -705,7 +766,10 @@ impl SqlChannelRepository {
         let pool = SqlPool::from_sqlite(pool)
             .await
             .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-        Ok(Self::new(pool, ChannelProvider::ChannelProviderSqlite as i32))
+        Ok(Self::new(
+            pool,
+            ChannelProvider::ChannelProviderSqlite as i32,
+        ))
     }
 
     /// Creates a repository on the node's PostgreSQL pool, applying the unified migrations.
@@ -713,7 +777,10 @@ impl SqlChannelRepository {
         let pool = SqlPool::from_postgres(pool)
             .await
             .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-        Ok(Self::new(pool, ChannelProvider::ChannelProviderPostgres as i32))
+        Ok(Self::new(
+            pool,
+            ChannelProvider::ChannelProviderPostgres as i32,
+        ))
     }
 
     fn new(pool: SqlPool, provider: i32) -> Self {
@@ -761,7 +828,8 @@ impl SqlChannelRepository {
             // `strong_count == 1`: nobody but the cache uses the handle, so dropping it cannot
             // split the per-handle send ordering between two live handles. The data lives in
             // the database; a later lookup simply recreates the handle.
-            self.cache.retain(|_, c| Arc::strong_count(c) > 1 && !c.is_closed());
+            self.cache
+                .retain(|_, c| Arc::strong_count(c) > 1 && !c.is_closed());
         }
         // Repository channels back persistent actor mailboxes. Without dead-lettering a message
         // that keeps failing is silently dropped once its retry budget is spent; with it the
@@ -782,11 +850,16 @@ impl SqlChannelRepository {
             delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
             ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
             dlq_enabled: keep_dead_letters,
-            dead_letter_queue: if keep_dead_letters { format!("{name}:dlq") } else { String::new() },
+            dead_letter_queue: if keep_dead_letters {
+                format!("{name}:dlq")
+            } else {
+                String::new()
+            },
             ..Default::default()
         };
         let channel: Arc<dyn Channel> = Arc::new(
-            SqlChannel::from_pool(&scope, self.pool.clone(), config)?.with_clock(self.clock.clone()),
+            SqlChannel::from_pool(&scope, self.pool.clone(), config)?
+                .with_clock(self.clock.clone()),
         );
         match self.cache.entry(key) {
             Entry::Occupied(mut slot) if slot.get().is_closed() => {
@@ -804,7 +877,11 @@ impl SqlChannelRepository {
 }
 
 /// Refuses a handle that was opened with claim options other than `claim` (`None` accepts any).
-fn check_claim(channel: &dyn Channel, name: &str, claim: Option<ClaimOptions>) -> ChannelResult<()> {
+fn check_claim(
+    channel: &dyn Channel,
+    name: &str,
+    claim: Option<ClaimOptions>,
+) -> ChannelResult<()> {
     let Some(claim) = claim else { return Ok(()) };
     let config = channel.get_config();
     if visibility_timeout_from_config(&config)? != claim.lease
@@ -836,23 +913,35 @@ impl ChannelRepository for SqlChannelRepository {
     ) -> ChannelResult<Arc<dyn Channel>> {
         self.open(ctx, name, Some(options))
     }
-    async fn pending_channels(&self, prefix: &str, limit: u32) -> ChannelResult<Vec<PendingChannel>> {
+    async fn pending_channels(
+        &self,
+        prefix: &str,
+        limit: u32,
+    ) -> ChannelResult<Vec<PendingChannel>> {
         // `substr` counts characters on both databases, so the length is in characters.
         let prefix_chars = prefix.chars().count() as i64;
         let rows = text_triples(
             &self.pool,
             "Failed to list pending channels",
             &self.sql.pending_channels,
-            &[Arg::Int(self.clock.now_ms()), Arg::Int(prefix_chars), Arg::Str(prefix), Arg::Int(i64::from(limit))],
+            &[
+                Arg::Int(self.clock.now_ms()),
+                Arg::Int(prefix_chars),
+                Arg::Str(prefix),
+                Arg::Int(i64::from(limit)),
+            ],
         )
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(tenant_id, namespace, channel_name)| PendingChannel { tenant_id, namespace, channel_name })
+            .map(|(tenant_id, namespace, channel_name)| PendingChannel {
+                tenant_id,
+                namespace,
+                channel_name,
+            })
             .collect())
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -877,9 +966,10 @@ mod tests {
                 max_attempts,
                 ..Default::default()
             }),
-            visibility_timeout: options
-                .visibility_timeout
-                .map(|t| ProtoDuration { seconds: t.as_secs() as i64, nanos: 0 }),
+            visibility_timeout: options.visibility_timeout.map(|t| ProtoDuration {
+                seconds: t.as_secs() as i64,
+                nanos: 0,
+            }),
             ..Default::default()
         }
     }
@@ -900,7 +990,11 @@ mod tests {
 
     impl SqlFixture {
         fn new(pool: SqlPool, provider: ChannelProvider) -> Self {
-            Self { pool, provider, clock: Arc::new(ManualClock::new()) }
+            Self {
+                pool,
+                provider,
+                clock: Arc::new(ManualClock::new()),
+            }
         }
     }
 
@@ -910,13 +1004,23 @@ mod tests {
             self.provider.clone()
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            options: &Options,
+        ) -> Arc<dyn Channel> {
             let config = config(self.provider.clone(), name, options);
             let channel = SqlChannel::from_pool(scope, self.pool.clone(), config).unwrap();
             Arc::new(channel.with_clock(self.clock.clone()))
         }
 
-        async fn dead_lettered(&self, _scope: &ChannelScope, _name: &str, channel: &dyn Channel) -> usize {
+        async fn dead_lettered(
+            &self,
+            _scope: &ChannelScope,
+            _name: &str,
+            channel: &dyn Channel,
+        ) -> usize {
             let stats = channel.get_stats().await.unwrap();
             stats.backend_stats["dead_lettered"].parse().unwrap()
         }
@@ -972,12 +1076,23 @@ mod tests {
         let name = format!("race-{}", ulid::Ulid::new());
         let mut consumers = Vec::new();
         for _ in 0..4 {
-            let pool = SqlPool::from_postgres(sqlx::PgPool::connect(&url).await.unwrap()).await.unwrap();
-            let config = config(ChannelProvider::ChannelProviderPostgres, &name, &Options::default());
-            consumers.push(Arc::new(SqlChannel::from_pool(&scope(), pool, config).unwrap()));
+            let pool = SqlPool::from_postgres(sqlx::PgPool::connect(&url).await.unwrap())
+                .await
+                .unwrap();
+            let config = config(
+                ChannelProvider::ChannelProviderPostgres,
+                &name,
+                &Options::default(),
+            );
+            consumers.push(Arc::new(
+                SqlChannel::from_pool(&scope(), pool, config).unwrap(),
+            ));
         }
         for i in 0..40 {
-            consumers[0].send(message(&format!("m{i}"), "x")).await.unwrap();
+            consumers[0]
+                .send(message(&format!("m{i}"), "x"))
+                .await
+                .unwrap();
         }
         let handles: Vec<_> = consumers
             .iter()
@@ -1002,7 +1117,10 @@ mod tests {
         all.sort();
         let mut expected: Vec<_> = (0..40).map(|i| format!("m{i}")).collect();
         expected.sort();
-        assert_eq!(all, expected, "every message claimed exactly once across four pools");
+        assert_eq!(
+            all, expected,
+            "every message claimed exactly once across four pools"
+        );
     }
 
     #[tokio::test]
@@ -1010,9 +1128,10 @@ mod tests {
     async fn postgres_repository_isolates_tenants() {
         let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
             .expect("PLEXSPACES_TEST_POSTGRES_URL must be set for this test");
-        let repo = SqlChannelRepository::from_postgres_pool(sqlx::PgPool::connect(&url).await.unwrap())
-            .await
-            .unwrap();
+        let repo =
+            SqlChannelRepository::from_postgres_pool(sqlx::PgPool::connect(&url).await.unwrap())
+                .await
+                .unwrap();
         let name = format!("inbox-{}", ulid::Ulid::new());
         let a = repo.get_or_create(&ctx("t-a", "ns"), &name).await.unwrap();
         let b = repo.get_or_create(&ctx("t-b", "ns"), &name).await.unwrap();
@@ -1045,14 +1164,27 @@ mod tests {
             ..sqlite_config(":memory:", "")
         };
         let bad_timeout = ChannelConfig {
-            visibility_timeout: Some(ProtoDuration { seconds: 90_000, nanos: 0 }),
+            visibility_timeout: Some(ProtoDuration {
+                seconds: 90_000,
+                nanos: 0,
+            }),
             ..sqlite_config(":memory:", "")
         };
-        for bad in [wrong_provider, no_backend, bad_timeout, sqlite_config(":memory:", "custom_table")] {
+        for bad in [
+            wrong_provider,
+            no_backend,
+            bad_timeout,
+            sqlite_config(":memory:", "custom_table"),
+        ] {
             let err = SqlChannel::open_sqlite(&scope(), bad).await.err().unwrap();
-            assert!(matches!(err, ChannelError::InvalidConfiguration(_)), "{err:?}");
+            assert!(
+                matches!(err, ChannelError::InvalidConfiguration(_)),
+                "{err:?}"
+            );
         }
-        SqlChannel::open_sqlite(&scope(), sqlite_config("", "channel_messages")).await.unwrap();
+        SqlChannel::open_sqlite(&scope(), sqlite_config("", "channel_messages"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1061,16 +1193,23 @@ mod tests {
         let path = dir.path().join("nested").join("channel.db");
         let path = path.to_str().unwrap();
 
-        let first = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+        let first = SqlChannel::open_sqlite(&scope(), sqlite_config(path, ""))
+            .await
+            .unwrap();
         first.send(message("m1", "kept")).await.unwrap();
         let delivered = first.receive(1).await.unwrap();
         first.nack(&delivered[0].id, true, None).await.unwrap();
         drop(first);
 
-        let reopened = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+        let reopened = SqlChannel::open_sqlite(&scope(), sqlite_config(path, ""))
+            .await
+            .unwrap();
         let recovered = reopened.receive(10).await.unwrap();
         assert_eq!(recovered.len(), 1);
-        assert_eq!((recovered[0].id.as_str(), recovered[0].delivery_count), ("m1", 1));
+        assert_eq!(
+            (recovered[0].id.as_str(), recovered[0].delivery_count),
+            ("m1", 1)
+        );
         assert_eq!(recovered[0].payload, b"kept");
     }
 
@@ -1092,7 +1231,10 @@ mod tests {
         drop(first);
 
         let restarted = open().await;
-        assert!(restarted.receive(1).await.unwrap().is_empty(), "the crashed consumer's claim holds");
+        assert!(
+            restarted.receive(1).await.unwrap().is_empty(),
+            "the crashed consumer's claim holds"
+        );
         clock.advance(Duration::from_secs(31));
         let again = restarted.receive(1).await.unwrap();
         assert_eq!((again[0].id.as_str(), again[0].delivery_count), ("m1", 1));
@@ -1102,8 +1244,14 @@ mod tests {
     async fn ack_and_nack_without_a_live_claim_are_not_found() {
         let (channel, _) = sqlite_channel("q", &Options::default()).await;
         channel.send(message("m1", "x")).await.unwrap();
-        for result in [channel.ack("m1").await, channel.nack("m1", true, None).await] {
-            assert!(matches!(result, Err(ChannelError::MessageNotFound(_))), "never claimed: {result:?}");
+        for result in [
+            channel.ack("m1").await,
+            channel.nack("m1", true, None).await,
+        ] {
+            assert!(
+                matches!(result, Err(ChannelError::MessageNotFound(_))),
+                "never claimed: {result:?}"
+            );
         }
         channel.receive(1).await.unwrap();
         channel.ack("m1").await.unwrap();
@@ -1113,7 +1261,10 @@ mod tests {
             channel.nack("m1", true, None).await,
             channel.nack("ghost", false, None).await,
         ] {
-            assert!(matches!(result, Err(ChannelError::MessageNotFound(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(ChannelError::MessageNotFound(_))),
+                "{result:?}"
+            );
         }
     }
 
@@ -1143,7 +1294,10 @@ mod tests {
 
     #[tokio::test]
     async fn expired_claims_out_of_budget_are_dropped_without_a_dlq() {
-        let options = Options { max_retries: Some(1), ..Options::default() };
+        let options = Options {
+            max_retries: Some(1),
+            ..Options::default()
+        };
         let (channel, clock) = sqlite_channel("q", &options).await;
         channel.send(message("m1", "x")).await.unwrap();
         for _ in 0..2 {
@@ -1152,7 +1306,13 @@ mod tests {
         }
         assert!(channel.receive(1).await.unwrap().is_empty());
         let stats = channel.get_stats().await.unwrap();
-        assert_eq!((stats.messages_pending, stats.backend_stats["dead_lettered"].as_str()), (0, "0"));
+        assert_eq!(
+            (
+                stats.messages_pending,
+                stats.backend_stats["dead_lettered"].as_str()
+            ),
+            (0, "0")
+        );
         assert_eq!(stats.messages_failed, 2, "two expiries were counted");
     }
 
@@ -1176,7 +1336,10 @@ mod tests {
         let (channel, _) = sqlite_channel("q", &Options::default()).await;
         channel.send(message("m1", "x")).await.unwrap();
         channel.receive(1).await.unwrap();
-        channel.nack("m1", true, Some(Duration::ZERO)).await.unwrap();
+        channel
+            .nack("m1", true, Some(Duration::ZERO))
+            .await
+            .unwrap();
         assert_eq!(channel.receive(1).await.unwrap().len(), 1);
     }
 
@@ -1192,10 +1355,23 @@ mod tests {
         channel.send(message("other", "o")).await.unwrap();
         channel.send(overwrite("second", "new")).await.unwrap();
         let queued = channel.receive(1).await.unwrap();
-        assert_eq!((queued[0].id.as_str(), queued[0].payload.clone()), ("first", b"new".to_vec()));
+        assert_eq!(
+            (queued[0].id.as_str(), queued[0].payload.clone()),
+            ("first", b"new".to_vec())
+        );
         channel.send(overwrite("third", "newest")).await.unwrap();
-        let rest: Vec<_> = channel.receive(10).await.unwrap().into_iter().map(|m| m.id).collect();
-        assert_eq!(rest, ["other", "third"], "a claimed message is never overwritten");
+        let rest: Vec<_> = channel
+            .receive(10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            rest,
+            ["other", "third"],
+            "a claimed message is never overwritten"
+        );
     }
 
     #[tokio::test]
@@ -1220,13 +1396,20 @@ mod tests {
     async fn sending_a_duplicate_id_in_one_channel_fails_but_not_across_channels() {
         let pool = memory_pool().await;
         let handle = |name: &str| {
-            let config = config(ChannelProvider::ChannelProviderSqlite, name, &Options::default());
+            let config = config(
+                ChannelProvider::ChannelProviderSqlite,
+                name,
+                &Options::default(),
+            );
             SqlChannel::from_pool(&scope(), pool.clone(), config).unwrap()
         };
         let (a, b) = (handle("a"), handle("b"));
         a.send(message("m1", "x")).await.unwrap();
         b.send(message("m1", "x")).await.unwrap();
-        assert!(matches!(a.send(message("m1", "y")).await, Err(ChannelError::BackendError(_))));
+        assert!(matches!(
+            a.send(message("m1", "y")).await,
+            Err(ChannelError::BackendError(_))
+        ));
         assert_eq!(a.get_stats().await.unwrap().messages_failed, 1);
     }
 
@@ -1248,13 +1431,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("channel.db");
         let path = path.to_str().unwrap();
-        let first = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+        let first = SqlChannel::open_sqlite(&scope(), sqlite_config(path, ""))
+            .await
+            .unwrap();
         for id in ["m1", "m2", "m3"] {
             first.send(message(id, id)).await.unwrap();
         }
         drop(first);
         for expected in ["m1", "m2", "m3"] {
-            let restarted = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+            let restarted = SqlChannel::open_sqlite(&scope(), sqlite_config(path, ""))
+                .await
+                .unwrap();
             let next = restarted.receive(1).await.unwrap();
             assert_eq!(next[0].id, expected);
             restarted.ack(&next[0].id).await.unwrap();
@@ -1286,62 +1473,120 @@ mod tests {
             max_deliveries: 12,
             keep_dead_letters: true,
         };
-        let leased = repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", options).await.unwrap();
-        assert_eq!(leased.get_config().visibility_timeout.as_ref().unwrap().seconds, 90);
+        let leased = repo
+            .get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", options)
+            .await
+            .unwrap();
+        assert_eq!(
+            leased
+                .get_config()
+                .visibility_timeout
+                .as_ref()
+                .unwrap()
+                .seconds,
+            90
+        );
         assert_eq!(max_retries_from_config(&leased.get_config()), 12);
-        repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", options).await.unwrap();
-        let other = ClaimOptions { max_deliveries: 5, ..options };
+        repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", options)
+            .await
+            .unwrap();
+        let other = ClaimOptions {
+            max_deliveries: 5,
+            ..options
+        };
         assert!(matches!(
-            repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", other).await,
+            repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", other)
+                .await,
             Err(ChannelError::InvalidConfiguration(_))
         ));
-        let dropping = ClaimOptions { keep_dead_letters: false, ..options };
+        let dropping = ClaimOptions {
+            keep_dead_letters: false,
+            ..options
+        };
         assert!(matches!(
-            repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", dropping).await,
+            repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/q", dropping)
+                .await,
             Err(ChannelError::InvalidConfiguration(_))
         ));
-        let dropped = repo.get_or_create_with_claim(&ctx("t", "ns"), "tasks/d", dropping).await.unwrap();
+        let dropped = repo
+            .get_or_create_with_claim(&ctx("t", "ns"), "tasks/d", dropping)
+            .await
+            .unwrap();
         assert!(!dropped.get_config().dlq_enabled);
         assert!(dropped.get_config().dead_letter_queue.is_empty());
         let plain = repo.get_or_create(&ctx("t", "ns"), "other").await.unwrap();
-        assert!(plain.get_config().visibility_timeout.is_none(), "default lease");
-        assert!(plain.get_config().dlq_enabled, "mailbox channels keep dead letters");
+        assert!(
+            plain.get_config().visibility_timeout.is_none(),
+            "default lease"
+        );
+        assert!(
+            plain.get_config().dlq_enabled,
+            "mailbox channels keep dead letters"
+        );
     }
 
     #[tokio::test]
     async fn the_sweep_lists_due_channels_of_every_tenant_by_exact_prefix() {
         let clock = Arc::new(ManualClock::new());
         let repo = repository().await.with_clock(clock.clone());
-        for (tenant, name) in [("b", "outbox/n2"), ("a", "outbox/n1"), ("a", "OUTBOX/shout"), ("a", "other/x")] {
+        for (tenant, name) in [
+            ("b", "outbox/n2"),
+            ("a", "outbox/n1"),
+            ("a", "OUTBOX/shout"),
+            ("a", "other/x"),
+        ] {
             let channel = repo.get_or_create(&ctx(tenant, "ns"), name).await.unwrap();
             channel.send(message("m1", "x")).await.unwrap();
         }
         let found = repo.pending_channels("outbox/", 10).await.unwrap();
         assert_eq!(
             found,
-            [pending("a", "ns", "outbox/n1"), pending("b", "ns", "outbox/n2")],
+            [
+                pending("a", "ns", "outbox/n1"),
+                pending("b", "ns", "outbox/n2")
+            ],
             "both tenants, ordered, case-sensitive prefix (no OUTBOX/, no other/)"
         );
-        assert_eq!(repo.pending_channels("outbox/", 1).await.unwrap().len(), 1, "bounded by the limit");
+        assert_eq!(
+            repo.pending_channels("outbox/", 1).await.unwrap().len(),
+            1,
+            "bounded by the limit"
+        );
     }
 
     #[tokio::test]
     async fn the_sweep_skips_deferred_leased_and_dead_lettered_messages_and_sees_expired_leases() {
         let clock = Arc::new(ManualClock::new());
         let repo = repository().await.with_clock(clock.clone());
-        let deferred = repo.get_or_create(&ctx("t", "ns"), "outbox/deferred").await.unwrap();
+        let deferred = repo
+            .get_or_create(&ctx("t", "ns"), "outbox/deferred")
+            .await
+            .unwrap();
         deferred.send(message("d1", "x")).await.unwrap();
         deferred.receive(1).await.unwrap();
-        deferred.nack("d1", true, Some(Duration::from_secs(600))).await.unwrap();
-        let leased = repo.get_or_create(&ctx("t", "ns"), "outbox/leased").await.unwrap();
+        deferred
+            .nack("d1", true, Some(Duration::from_secs(600)))
+            .await
+            .unwrap();
+        let leased = repo
+            .get_or_create(&ctx("t", "ns"), "outbox/leased")
+            .await
+            .unwrap();
         leased.send(message("l1", "x")).await.unwrap();
         leased.receive(1).await.unwrap();
-        let dead = repo.get_or_create(&ctx("t", "ns"), "outbox/dead").await.unwrap();
+        let dead = repo
+            .get_or_create(&ctx("t", "ns"), "outbox/dead")
+            .await
+            .unwrap();
         dead.send(message("x1", "x")).await.unwrap();
         dead.receive(1).await.unwrap();
         dead.nack("x1", false, None).await.unwrap();
 
-        assert!(repo.pending_channels("outbox/", 10).await.unwrap().is_empty());
+        assert!(repo
+            .pending_channels("outbox/", 10)
+            .await
+            .unwrap()
+            .is_empty());
 
         clock.advance(Duration::from_secs(31)); // the lease (30 s) of l1 lapses; d1 stays deferred
         assert_eq!(
@@ -1350,7 +1595,11 @@ mod tests {
             "an expired claim is work; a deferral that has not passed is not"
         );
         clock.advance(Duration::from_secs(600));
-        assert_eq!(repo.pending_channels("outbox/", 10).await.unwrap().len(), 2, "d1's deferral passed");
+        assert_eq!(
+            repo.pending_channels("outbox/", 10).await.unwrap().len(),
+            2,
+            "d1's deferral passed"
+        );
     }
 
     fn ctx(tenant: &str, namespace: &str) -> RequestContext {
@@ -1364,16 +1613,28 @@ mod tests {
         let again = repo.get_or_create(&ctx("t1", "ns"), "q").await.unwrap();
         assert!(Arc::ptr_eq(&a, &again));
         for other in [ctx("t2", "ns"), ctx("t1", "other")] {
-            assert!(!Arc::ptr_eq(&a, &repo.get_or_create(&other, "q").await.unwrap()));
+            assert!(!Arc::ptr_eq(
+                &a,
+                &repo.get_or_create(&other, "q").await.unwrap()
+            ));
         }
-        assert!(!Arc::ptr_eq(&a, &repo.get_or_create(&ctx("t1", "ns"), "q2").await.unwrap()));
+        assert!(!Arc::ptr_eq(
+            &a,
+            &repo.get_or_create(&ctx("t1", "ns"), "q2").await.unwrap()
+        ));
     }
 
     #[tokio::test]
     async fn repository_channels_share_the_pool_but_not_the_data() {
         let repo = repository().await;
-        let a = repo.get_or_create(&ctx("t-a", "ns"), "inbox").await.unwrap();
-        let b = repo.get_or_create(&ctx("t-b", "ns"), "inbox").await.unwrap();
+        let a = repo
+            .get_or_create(&ctx("t-a", "ns"), "inbox")
+            .await
+            .unwrap();
+        let b = repo
+            .get_or_create(&ctx("t-b", "ns"), "inbox")
+            .await
+            .unwrap();
         a.send(message("m", "from a")).await.unwrap();
         b.send(message("m", "from b")).await.unwrap();
         assert_eq!(a.receive(10).await.unwrap()[0].payload, b"from a");
@@ -1383,18 +1644,36 @@ mod tests {
     #[tokio::test]
     async fn repository_replaces_a_closed_channel_instead_of_handing_it_out() {
         let repo = repository().await;
-        let first = repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap();
+        let first = repo
+            .get_or_create(&ctx("t", "ns"), "mailbox")
+            .await
+            .unwrap();
         first.send(message("m1", "kept")).await.unwrap();
         // A mailbox graceful shutdown closes the shared channel; the respawned actor must get a
         // working one over the same durable rows.
         first.close().await.unwrap();
-        let second = repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap();
+        let second = repo
+            .get_or_create(&ctx("t", "ns"), "mailbox")
+            .await
+            .unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(!second.is_closed());
         second.send(message("m2", "after")).await.unwrap();
-        let ids: Vec<_> = second.receive(10).await.unwrap().into_iter().map(|m| m.id).collect();
+        let ids: Vec<_> = second
+            .receive(10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(ids, ["m1", "m2"]);
-        assert!(Arc::ptr_eq(&second, &repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &second,
+            &repo
+                .get_or_create(&ctx("t", "ns"), "mailbox")
+                .await
+                .unwrap()
+        ));
         assert_eq!(repo.cache.len(), 1);
     }
 
@@ -1411,7 +1690,10 @@ mod tests {
         repo.get_or_create(&ctx("t", "ns"), "fresh").await.unwrap();
         // `held` is in use and `fresh` is new: the closed and idle handles were dropped.
         assert_eq!(repo.cache.len(), 2);
-        assert!(Arc::ptr_eq(&held, &repo.get_or_create(&ctx("t", "ns"), "held").await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &held,
+            &repo.get_or_create(&ctx("t", "ns"), "held").await.unwrap()
+        ));
 
         // Everything in use: the map grows past the cap rather than splitting a live handle.
         let live: Vec<_> = {
@@ -1429,19 +1711,32 @@ mod tests {
         let repo = repository().await;
         let err = repo.get_or_create(&ctx("", "ns"), "q").await.err().unwrap();
         assert!(matches!(err, ChannelError::InvalidConfiguration(_)));
-        let config = config(ChannelProvider::ChannelProviderSqlite, "q", &Options::default());
-        let direct = SqlChannel::from_pool(&ChannelScope::new("", "ns"), memory_pool().await, config);
-        assert!(matches!(direct.err(), Some(ChannelError::InvalidConfiguration(_))));
+        let config = config(
+            ChannelProvider::ChannelProviderSqlite,
+            "q",
+            &Options::default(),
+        );
+        let direct =
+            SqlChannel::from_pool(&ChannelScope::new("", "ns"), memory_pool().await, config);
+        assert!(matches!(
+            direct.err(),
+            Some(ChannelError::InvalidConfiguration(_))
+        ));
     }
 
     #[tokio::test]
     async fn an_expired_claim_is_never_reclaimed_without_the_sweep_counting_the_redelivery() {
-        let options = Options { visibility_timeout: Some(Duration::from_secs(1)), ..Options::default() };
+        let options = Options {
+            visibility_timeout: Some(Duration::from_secs(1)),
+            ..Options::default()
+        };
         let clock = Arc::new(ManualClock::new());
         let pool = memory_pool().await;
         let handle = || {
             let config = config(ChannelProvider::ChannelProviderSqlite, "q", &options);
-            SqlChannel::from_pool(&scope(), pool.clone(), config).unwrap().with_clock(clock.clone())
+            SqlChannel::from_pool(&scope(), pool.clone(), config)
+                .unwrap()
+                .with_clock(clock.clone())
         };
         let (a, b) = (handle(), handle());
         a.send(message("m", "x")).await.unwrap();
@@ -1452,7 +1747,10 @@ mod tests {
         clock.advance(Duration::from_millis(960));
         assert!(a.receive(1).await.unwrap().is_empty());
         clock.advance(Duration::from_millis(50));
-        assert!(a.receive(1).await.unwrap().is_empty(), "expired but not yet released");
+        assert!(
+            a.receive(1).await.unwrap().is_empty(),
+            "expired but not yet released"
+        );
 
         clock.advance(Duration::from_millis(100));
         let again = a.receive(1).await.unwrap();
@@ -1462,10 +1760,15 @@ mod tests {
     #[tokio::test]
     async fn the_expiry_sweep_interval_follows_the_visibility_timeout_within_bounds() {
         let interval = |visibility: Option<Duration>| {
-            let options = Options { visibility_timeout: visibility, ..Options::default() };
+            let options = Options {
+                visibility_timeout: visibility,
+                ..Options::default()
+            };
             let config = config(ChannelProvider::ChannelProviderSqlite, "q", &options);
             let pool = SqlPool::Sqlite(sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap());
-            SqlChannel::from_pool(&scope(), pool, config).unwrap().sweep_interval_ms
+            SqlChannel::from_pool(&scope(), pool, config)
+                .unwrap()
+                .sweep_interval_ms
         };
         assert_eq!(interval(Some(Duration::from_secs(1))), 100);
         assert_eq!(interval(Some(Duration::from_secs(30))), 3_000);
@@ -1477,13 +1780,19 @@ mod tests {
     async fn repository_reports_the_provider_of_its_pool() {
         let repo = repository().await;
         let channel = repo.get_or_create(&ctx("t", "ns"), "q").await.unwrap();
-        assert_eq!(channel.get_config().provider(), ChannelProvider::ChannelProviderSqlite);
+        assert_eq!(
+            channel.get_config().provider(),
+            ChannelProvider::ChannelProviderSqlite
+        );
     }
 
     #[tokio::test]
     async fn repository_channels_dead_letter_instead_of_dropping() {
         let repo = repository().await;
-        let channel = repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap();
+        let channel = repo
+            .get_or_create(&ctx("t", "ns"), "mailbox")
+            .await
+            .unwrap();
         assert!(channel.get_config().dlq_enabled);
         assert_eq!(channel.get_config().dead_letter_queue, "mailbox:dlq");
 
@@ -1493,6 +1802,9 @@ mod tests {
 
         let stats = channel.get_stats().await.unwrap();
         assert_eq!(stats.messages_pending, 0);
-        assert_eq!(stats.backend_stats["dead_lettered"], "1", "kept, not dropped");
+        assert_eq!(
+            stats.backend_stats["dead_lettered"], "1",
+            "kept, not dropped"
+        );
     }
 }

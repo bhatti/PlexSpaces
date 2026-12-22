@@ -27,17 +27,8 @@ use super::definition::Node;
 use super::error::NodeError;
 
 impl Node {
-    /// Set ReleaseSpec for this node
-    ///
-    /// ## Purpose
-    /// Allows setting ReleaseSpec configuration that will be used in start() to extract NodeConfig.
-    /// This is typically called after loading release config from files.
-    ///
-    /// ## Arguments
-    /// * `release_spec` - ReleaseSpec to set
-    ///
-    /// ## Note
-    /// If ReleaseSpec is set, start() will use release_spec.node for NodeConfig instead of creating defaults.
+    /// Sets the release spec; `start` then takes `NodeConfig` from `release_spec.node` instead of
+    /// building defaults. Embedded applications call this before `start`.
     pub async fn set_release_spec(&self, release_spec: plexspaces_proto::node::v1::ReleaseSpec) {
         let mut spec = self.release_spec.write().await;
         *spec = Some(release_spec);
@@ -49,39 +40,21 @@ impl Node {
         spec.clone()
     }
 
-    /// Get release name from ReleaseSpec
-    ///
-    /// ## Returns
-    /// * `Some(name)` - Release name if ReleaseSpec is set
-    /// * `None` - No ReleaseSpec configured
+    /// Release name, or `None` when no release spec is set.
     pub async fn release_name(&self) -> Option<String> {
         let spec = self.release_spec.read().await;
         spec.as_ref().map(|s| s.name.clone())
     }
 
-    /// Get release version from ReleaseSpec
-    ///
-    /// ## Returns
-    /// * `Some(version)` - Release version if ReleaseSpec is set
-    /// * `None` - No ReleaseSpec configured
+    /// Release version, or `None` when no release spec is set.
     pub async fn release_version(&self) -> Option<String> {
         let spec = self.release_spec.read().await;
         spec.as_ref().map(|s| s.version.clone())
     }
 
-    /// Load release config from file or environment variable
-    ///
-    /// ## Purpose
-    /// Loads ReleaseSpec from:
-    /// 1. `PLEXSPACES_RELEASE_CONFIG_PATH` environment variable (if set)
-    /// 2. `release.yaml` in current directory
-    ///
-    /// ## Returns
-    /// Ok(ReleaseSpec) if found and loaded, Err if not found or invalid
-    ///
-    /// ## Note
-    /// This is called automatically in `start()` if release_spec is not already set.
-    /// For embedded applications, call `set_release_spec()` before `start()`.
+    /// Loads the release spec from `PLEXSPACES_RELEASE_CONFIG_PATH`, else `release.yaml` in the
+    /// current directory. `start` calls it when no spec was set; errors when the file is missing
+    /// or invalid.
     pub(crate) async fn load_release_config(
         &self,
     ) -> Result<plexspaces_proto::node::v1::ReleaseSpec, NodeError> {
@@ -157,7 +130,7 @@ impl Node {
     /// This reads from the spec that was already initialized by config_manager::initialize(),
     /// which has applied env overrides and set defaults.
     ///
-    /// Note: All env var handling is centralized in config_manager::initialize().
+    /// All env var handling is centralized in config_manager::initialize().
     /// This function only reads from the already-initialized spec.
     pub(super) async fn get_shared_database_url(&self) -> String {
         // Read from ReleaseSpec config (already initialized by config_manager with env overrides)

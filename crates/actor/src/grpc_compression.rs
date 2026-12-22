@@ -81,12 +81,14 @@ impl GrpcCompression {
         };
         let encoding = match config.algorithm() {
             GrpcCompressionAlgorithm::GrpcCompressionAlgorithmZstd => CompressionEncoding::Zstd,
-            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmGzip | GrpcCompressionAlgorithm::GrpcCompressionAlgorithmUnspecified => {
+            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmGzip
+            | GrpcCompressionAlgorithm::GrpcCompressionAlgorithmUnspecified => {
                 CompressionEncoding::Gzip
             }
         };
         match config.mode() {
-            GrpcCompressionMode::GrpcCompressionModeOff | GrpcCompressionMode::GrpcCompressionModeUnspecified => Self::off(),
+            GrpcCompressionMode::GrpcCompressionModeOff
+            | GrpcCompressionMode::GrpcCompressionModeUnspecified => Self::off(),
             GrpcCompressionMode::GrpcCompressionModeAcceptOnly => Self {
                 accepted: &ACCEPTED,
                 response: Some(encoding),
@@ -173,7 +175,10 @@ macro_rules! grpc_client {
 mod tests {
     use super::*;
 
-    fn config(mode: GrpcCompressionMode, algorithm: GrpcCompressionAlgorithm) -> GrpcCompressionConfig {
+    fn config(
+        mode: GrpcCompressionMode,
+        algorithm: GrpcCompressionAlgorithm,
+    ) -> GrpcCompressionConfig {
         GrpcCompressionConfig {
             mode: mode as i32,
             algorithm: algorithm as i32,
@@ -206,7 +211,10 @@ mod tests {
         )));
         assert!(compression.is_enabled());
         assert_eq!(compression.accepted(), &ACCEPTED);
-        assert_eq!(compression.response_encoding(), Some(CompressionEncoding::Zstd));
+        assert_eq!(
+            compression.response_encoding(),
+            Some(CompressionEncoding::Zstd)
+        );
         assert_eq!(compression.request_encoding(), None);
     }
 
@@ -216,7 +224,13 @@ mod tests {
             GrpcCompressionMode::GrpcCompressionModeEnabled,
             GrpcCompressionAlgorithm::GrpcCompressionAlgorithmUnspecified,
         )));
-        assert_eq!(compression.response_encoding(), Some(CompressionEncoding::Gzip));
-        assert_eq!(compression.request_encoding(), Some(CompressionEncoding::Gzip));
+        assert_eq!(
+            compression.response_encoding(),
+            Some(CompressionEncoding::Gzip)
+        );
+        assert_eq!(
+            compression.request_encoding(),
+            Some(CompressionEncoding::Gzip)
+        );
     }
 }

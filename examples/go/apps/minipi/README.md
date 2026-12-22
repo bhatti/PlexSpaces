@@ -3,6 +3,8 @@
 Go WASM example showing PlexSpaces as an agent harness runtime: OODA loop, durable execution,
 eval pipeline, human-in-the-loop, and the two-tier Advisor strategy.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 WASM binary: 1.5M (reference implementation — 32x smaller than Python port).
 
 ---

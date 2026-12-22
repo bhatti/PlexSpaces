@@ -51,11 +51,9 @@
 use crate::error::{
     counter_overflow, decode_counter, expiry_epoch_secs, require_tenant, storage_error,
 };
-use plexspaces_db::{on_pool, SqlPool};
 use async_trait::async_trait;
-use plexspaces_common::{
-    KeyValueStore, KeyValueStoreResult, RequestContext, RequestContextExt,
-};
+use plexspaces_common::{KeyValueStore, KeyValueStoreResult, RequestContext, RequestContextExt};
+use plexspaces_db::{on_pool, SqlPool};
 use sqlx::Row;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -114,19 +112,32 @@ impl SqlKVStore {
             .await
             .map_err(|e| storage_error("sqlite keyvalue store")(e.to_string()))?;
         tracing::info!(backend = "SQLite", "KeyValue storage initialized");
-        Ok(Self { pool, ttl_writes: Arc::default() })
+        Ok(Self {
+            pool,
+            ttl_writes: Arc::default(),
+        })
     }
 
     /// Connects to PostgreSQL. The `kv_store` table comes from the unified migrations.
     ///
     /// # Errors
     /// Fails when the server cannot be reached.
-    pub async fn new_postgres(connection_string: &str, pool_size: u32) -> KeyValueStoreResult<Self> {
+    pub async fn new_postgres(
+        connection_string: &str,
+        pool_size: u32,
+    ) -> KeyValueStoreResult<Self> {
         let pool = SqlPool::connect_postgres(connection_string, pool_size)
             .await
             .map_err(|e| storage_error("postgres keyvalue store")(e.to_string()))?;
-        tracing::info!(backend = "PostgreSQL", pool_size, "KeyValue storage initialized");
-        Ok(Self { pool, ttl_writes: Arc::default() })
+        tracing::info!(
+            backend = "PostgreSQL",
+            pool_size,
+            "KeyValue storage initialized"
+        );
+        Ok(Self {
+            pool,
+            ttl_writes: Arc::default(),
+        })
     }
 
     fn sql(&self, template: &str) -> String {
@@ -228,7 +239,12 @@ impl KeyValueStore for SqlKVStore {
     }
 
     #[instrument(skip(self, ctx, value), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
-    async fn put(&self, ctx: &RequestContext, key: &str, value: Vec<u8>) -> KeyValueStoreResult<()> {
+    async fn put(
+        &self,
+        ctx: &RequestContext,
+        key: &str,
+        value: Vec<u8>,
+    ) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
         self.upsert(ctx, key, &value, None).await
     }
@@ -255,7 +271,8 @@ impl KeyValueStore for SqlKVStore {
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
     async fn delete(&self, ctx: &RequestContext, key: &str) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
-        let sql = self.sql("DELETE FROM kv_store WHERE tenant_id = ? AND namespace = ? AND key = ?");
+        let sql =
+            self.sql("DELETE FROM kv_store WHERE tenant_id = ? AND namespace = ? AND key = ?");
         on_pool!(&self.pool, pool => {
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(ctx.tenant_id())
@@ -275,7 +292,11 @@ impl KeyValueStore for SqlKVStore {
     }
 
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
-    async fn list_keys(&self, ctx: &RequestContext, prefix: &str) -> KeyValueStoreResult<Vec<String>> {
+    async fn list_keys(
+        &self,
+        ctx: &RequestContext,
+        prefix: &str,
+    ) -> KeyValueStoreResult<Vec<String>> {
         require_tenant(ctx)?;
         // LIKE narrows by index; the substr check makes the match exact and case-sensitive
         // (SQLite's LIKE ignores ASCII case).
@@ -357,7 +378,12 @@ impl KeyValueStore for SqlKVStore {
     }
 
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
-    async fn increment(&self, ctx: &RequestContext, key: &str, delta: i64) -> KeyValueStoreResult<i64> {
+    async fn increment(
+        &self,
+        ctx: &RequestContext,
+        key: &str,
+        delta: i64,
+    ) -> KeyValueStoreResult<i64> {
         require_tenant(ctx)?;
         let now = now();
         // Claim the row: create a zero counter, or reset one whose expiry has passed.
@@ -413,7 +439,11 @@ impl KeyValueStore for SqlKVStore {
     }
 
     #[instrument(skip(self, ctx), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
-    async fn get_ttl(&self, ctx: &RequestContext, key: &str) -> KeyValueStoreResult<Option<Duration>> {
+    async fn get_ttl(
+        &self,
+        ctx: &RequestContext,
+        key: &str,
+    ) -> KeyValueStoreResult<Option<Duration>> {
         require_tenant(ctx)?;
         Ok(self
             .find(ctx, key)
@@ -436,7 +466,11 @@ impl KeyValueStore for SqlKVStore {
     }
 
     #[instrument(skip(self, ctx, pairs), fields(tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
-    async fn multi_put(&self, ctx: &RequestContext, pairs: &[(&str, Vec<u8>)]) -> KeyValueStoreResult<()> {
+    async fn multi_put(
+        &self,
+        ctx: &RequestContext,
+        pairs: &[(&str, Vec<u8>)],
+    ) -> KeyValueStoreResult<()> {
         require_tenant(ctx)?;
         // Shared across the loop without copying the statement text.
         let sql: Arc<str> = self.sql(UPSERT).into();
@@ -484,7 +518,9 @@ mod tests {
         let rows = |namespace: &'static str| {
             let store = store.clone();
             async move {
-                let SqlPool::Sqlite(pool) = &store.pool else { unreachable!() };
+                let SqlPool::Sqlite(pool) = &store.pool else {
+                    unreachable!()
+                };
                 sqlx::query("SELECT COUNT(*) FROM kv_store WHERE namespace = ?")
                     .bind(namespace)
                     .fetch_one(pool)
@@ -494,11 +530,30 @@ mod tests {
             }
         };
         for i in 0..PURGE_EVERY - 1 {
-            store.put_with_ttl(&mine, &format!("k{i}"), b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
+            store
+                .put_with_ttl(
+                    &mine,
+                    &format!("k{i}"),
+                    b"v".to_vec(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
         }
-        assert_eq!(rows("ns").await, 32, "no sweep before the 32nd TTL write: expired row still stored");
-        store.put_with_ttl(&mine, "last", b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
-        assert_eq!(rows("ns").await, 32, "the sweep removed the expired row, leaving the 32 live ones");
+        assert_eq!(
+            rows("ns").await,
+            32,
+            "no sweep before the 32nd TTL write: expired row still stored"
+        );
+        store
+            .put_with_ttl(&mine, "last", b"v".to_vec(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows("ns").await,
+            32,
+            "the sweep removed the expired row, leaving the 32 live ones"
+        );
         assert_eq!(rows("other").await, 1, "another namespace is untouched");
     }
 
@@ -506,7 +561,9 @@ mod tests {
     async fn a_failed_sweep_does_not_fail_the_ttl_write() {
         let store = SqlKVStore::new_sqlite("sqlite::memory:").await.unwrap();
         let ctx = RequestContext::new_without_auth("t".into(), "ns".into());
-        let SqlPool::Sqlite(pool) = &store.pool else { unreachable!() };
+        let SqlPool::Sqlite(pool) = &store.pool else {
+            unreachable!()
+        };
         // Make only the sweep fail: a trigger rejects deletes.
         sqlx::query("CREATE TRIGGER no_delete BEFORE DELETE ON kv_store BEGIN SELECT RAISE(ABORT, 'no'); END")
             .execute(pool)
@@ -518,7 +575,15 @@ mod tests {
             Err(plexspaces_common::KeyValueStoreError::StorageError(m)) if m.starts_with("purge expired: ")
         ));
         for i in 0..PURGE_EVERY {
-            store.put_with_ttl(&ctx, &format!("k{i}"), b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
+            store
+                .put_with_ttl(
+                    &ctx,
+                    &format!("k{i}"),
+                    b"v".to_vec(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
         }
         assert_eq!(store.get(&ctx, "k31").await.unwrap(), Some(b"v".to_vec()));
     }

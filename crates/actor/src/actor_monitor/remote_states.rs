@@ -30,8 +30,8 @@ use crate::{ActorId, RequestContext, RequestContextExt};
 
 /// Answers "what state is this actor in?" for actors hosted on other nodes.
 ///
-/// The stale-monitor GC asks through this seam (the actor liveness sweep no longer does: each
-/// node checks only its own actors); the production implementation is [`GrpcRemoteActorStates`], tests substitute a fake remote.
+/// The stale-monitor GC asks through this seam. Production uses [`GrpcRemoteActorStates`];
+/// tests substitute a fake remote.
 #[async_trait::async_trait]
 pub trait RemoteActorStates: Send + Sync {
     /// The proto state (`ActorState` as `i32`) of each of `actor_ids` on `node_id`, as seen by
@@ -73,7 +73,10 @@ impl GrpcRemoteActorStates {
         node_registry: Arc<dyn crate::NodeRegistryTrait>,
         connections: Arc<GrpcConnectionManager>,
     ) -> Self {
-        Self { node_registry, connections }
+        Self {
+            node_registry,
+            connections,
+        }
     }
 }
 
@@ -111,7 +114,10 @@ impl RemoteActorStates for GrpcRemoteActorStates {
             });
             request.set_timeout(ACTOR_STATES_REQUEST_TIMEOUT);
             crate::apply_request_context_to_grpc_metadata(ctx, request.metadata_mut());
-            match crate::grpc_client!(ActorServiceClient, channel.clone()).get_actor_states(request).await {
+            match crate::grpc_client!(ActorServiceClient, channel.clone())
+                .get_actor_states(request)
+                .await
+            {
                 Ok(response) => states.extend(response.into_inner().states),
                 Err(e) if e.code() == tonic::Code::DeadlineExceeded => {
                     return remote_state_failure(node_id, "timeout", Some(&e.to_string()));
@@ -159,22 +165,26 @@ pub fn group_state_queries(
 ) -> Vec<ActorStateQuery> {
     let mut groups: HashMap<(String, String, String), ActorStateQuery> = HashMap::new();
     for (node_id, ctx, actor_id) in actors {
-        let key = (node_id.clone(), ctx.tenant_id().to_string(), ctx.namespace().to_string());
+        let key = (
+            node_id.clone(),
+            ctx.tenant_id().to_string(),
+            ctx.namespace().to_string(),
+        );
         groups
             .entry(key)
-            .or_insert_with(|| ActorStateQuery { node_id, ctx, actor_ids: Vec::new() })
+            .or_insert_with(|| ActorStateQuery {
+                node_id,
+                ctx,
+                actor_ids: Vec::new(),
+            })
             .actor_ids
             .push(actor_id);
     }
     groups.into_values().collect()
 }
 
-// ─── Stale monitor GC ────────────────────────────────────────────────────────
-
-/// Spawn a background task that periodically removes monitor entries for actors
-/// that no longer exist on remote nodes.
-///
-/// The task is fire-and-forget — it runs until the process exits.
+/// Spawns a background task that periodically removes monitors on remote actors that no longer
+/// exist. Fire-and-forget: it runs until the process exits.
 ///
 /// # Algorithm
 /// 1. Every `interval_secs` seconds, collect all monitor entries.
@@ -212,7 +222,9 @@ async fn run_gc_pass(monitor: &ActorMonitor, local_node_id: &str, remote: &dyn R
             }),
     );
     for query in queries {
-        let Some(states) = remote.actor_states(&query.ctx, &query.node_id, &query.actor_ids).await
+        let Some(states) = remote
+            .actor_states(&query.ctx, &query.node_id, &query.actor_ids)
+            .await
         else {
             continue;
         };
@@ -272,12 +284,17 @@ mod tests {
             .into_iter()
             .map(|(key, _, _, value)| {
                 let reason = key.key().labels().find(|l| l.key() == "reason").unwrap();
-                let DebugValue::Counter(count) = value else { panic!("not a counter") };
+                let DebugValue::Counter(count) = value else {
+                    panic!("not a counter")
+                };
                 (reason.value().to_string(), count)
             })
             .collect();
         counted.sort();
-        assert_eq!(counted, [("connect".to_string(), 2), ("rpc".to_string(), 1)]);
+        assert_eq!(
+            counted,
+            [("connect".to_string(), 2), ("rpc".to_string(), 1)]
+        );
     }
 
     #[test]
@@ -290,13 +307,23 @@ mod tests {
         ]);
         let mut shape: Vec<_> = queries
             .iter()
-            .map(|q| (q.node_id.clone(), q.ctx.tenant_id().to_string(), q.actor_ids.clone()))
+            .map(|q| {
+                (
+                    q.node_id.clone(),
+                    q.ctx.tenant_id().to_string(),
+                    q.actor_ids.clone(),
+                )
+            })
             .collect();
         shape.sort();
         assert_eq!(
             shape,
             vec![
-                ("node2".to_string(), "t1".to_string(), vec!["a".to_string(), "b".to_string()]),
+                (
+                    "node2".to_string(),
+                    "t1".to_string(),
+                    vec!["a".to_string(), "b".to_string()]
+                ),
                 ("node2".to_string(), "t2".to_string(), vec!["c".to_string()]),
                 ("node3".to_string(), "t1".to_string(), vec!["d".to_string()]),
             ]
@@ -309,7 +336,10 @@ mod tests {
         use plexspaces_proto::v1::actor::ActorState;
         let states = HashMap::from([
             ("alive".to_string(), ActorState::ActorStateActive as i32),
-            ("stopped".to_string(), ActorState::ActorStateTerminated as i32),
+            (
+                "stopped".to_string(),
+                ActorState::ActorStateTerminated as i32,
+            ),
         ]);
         let ids = ["alive", "stopped", "unknown"].map(String::from);
         assert_eq!(inactive_actors(&ids, &states), vec!["stopped", "unknown"]);
@@ -335,7 +365,11 @@ mod tests {
                 node_id.to_string(),
                 actor_ids.to_vec(),
             ));
-            let active = self.active.get(ctx.tenant_id()).cloned().unwrap_or_default();
+            let active = self
+                .active
+                .get(ctx.tenant_id())
+                .cloned()
+                .unwrap_or_default();
             Some(
                 actor_ids
                     .iter()
@@ -353,13 +387,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_gc_asks_each_tenant_in_its_own_scope_and_removes_only_that_tenants_stale_monitors() {
+    async fn the_gc_asks_each_tenant_in_its_own_scope_and_removes_only_that_tenants_stale_monitors()
+    {
         let monitor = ActorMonitor::new();
         let target = actor("shared", "node2");
         let watcher = actor("watcher", "node1");
         // The same remote actor id is watched in two tenants; only tenant t1 has it alive.
-        monitor.add_monitor(&target, &watcher, "r1".into(), scope("t1")).await.unwrap();
-        monitor.add_monitor(&target, &watcher, "r2".into(), scope("t2")).await.unwrap();
+        monitor
+            .add_monitor(&target, &watcher, "r1".into(), scope("t1"))
+            .await
+            .unwrap();
+        monitor
+            .add_monitor(&target, &watcher, "r2".into(), scope("t2"))
+            .await
+            .unwrap();
         let remote = FakeRemote {
             asked: Default::default(),
             active: HashMap::from([("t1".to_string(), vec![target.to_string()])]),
@@ -367,30 +408,59 @@ mod tests {
 
         run_gc_pass(&monitor, "node1", &remote).await;
 
-        let mut asked: Vec<_> = remote.asked.lock().unwrap().iter().map(|(t, n, _)| (t.clone(), n.clone())).collect();
+        let mut asked: Vec<_> = remote
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(t, n, _)| (t.clone(), n.clone()))
+            .collect();
         asked.sort();
         assert_eq!(
             asked,
-            vec![("t1".to_string(), "node2".to_string()), ("t2".to_string(), "node2".to_string())],
+            vec![
+                ("t1".to_string(), "node2".to_string()),
+                ("t2".to_string(), "node2".to_string())
+            ],
             "one question per tenant scope"
         );
-        assert_eq!(monitor.get_monitors(&scope("t1"), &target).await.len(), 1, "alive in t1");
-        assert!(monitor.get_monitors(&scope("t2"), &target).await.is_empty(), "stale in t2");
+        assert_eq!(
+            monitor.get_monitors(&scope("t1"), &target).await.len(),
+            1,
+            "alive in t1"
+        );
+        assert!(
+            monitor.get_monitors(&scope("t2"), &target).await.is_empty(),
+            "stale in t2"
+        );
     }
 
     #[tokio::test]
     async fn the_gc_leaves_local_targets_alone() {
         let monitor = ActorMonitor::new();
         monitor
-            .add_monitor(&actor("local", "node1"), &actor("watcher", "node1"), "r".into(), scope("t1"))
+            .add_monitor(
+                &actor("local", "node1"),
+                &actor("watcher", "node1"),
+                "r".into(),
+                scope("t1"),
+            )
             .await
             .unwrap();
-        let remote = FakeRemote { asked: Default::default(), active: HashMap::new() };
+        let remote = FakeRemote {
+            asked: Default::default(),
+            active: HashMap::new(),
+        };
 
         run_gc_pass(&monitor, "node1", &remote).await;
 
         assert!(remote.asked.lock().unwrap().is_empty());
-        assert_eq!(monitor.get_monitors(&scope("t1"), &actor("local", "node1")).await.len(), 1);
+        assert_eq!(
+            monitor
+                .get_monitors(&scope("t1"), &actor("local", "node1"))
+                .await
+                .len(),
+            1
+        );
     }
-
 }

@@ -18,7 +18,6 @@
 
 //! Tenant and namespace scope of a channel, and the backend names derived from it.
 //!
-//! ## Purpose
 //! A channel belongs to exactly one `(tenant_id, namespace)`. Every backend resource it
 //! touches (Redis stream key, Kafka topic, NATS subject, SQS queue, UDP envelope, SQL rows)
 //! is named from the scope plus the channel name, so a tenant, namespace or channel name can
@@ -164,9 +163,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const SAMPLES: [&str; 9] = [
-        "", "a", "a.b", "a:b", "a-b", "a_b", "a b", "a*>", "a%2Eb",
-    ];
+    const SAMPLES: [&str; 9] = ["", "a", "a.b", "a:b", "a-b", "a_b", "a b", "a*>", "a%2Eb"];
 
     fn assert_injective(derive: impl Fn(&ChannelScope, &str) -> String) {
         let mut seen = HashSet::new();
@@ -174,7 +171,10 @@ mod tests {
             for ns in SAMPLES {
                 for n in SAMPLES {
                     let name = derive(&ChannelScope::new(t, ns), n);
-                    assert!(seen.insert(name.clone()), "collision on {name} for ({t:?},{ns:?},{n:?})");
+                    assert!(
+                        seen.insert(name.clone()),
+                        "collision on {name} for ({t:?},{ns:?},{n:?})"
+                    );
                 }
             }
         }

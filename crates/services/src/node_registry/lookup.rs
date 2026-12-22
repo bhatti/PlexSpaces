@@ -118,7 +118,9 @@ impl NodeRegistry {
                 self.update_cache(node_reg.node_id.as_str(), node_reg.clone())
                     .await;
 
-                self.swim.upsert_member(Self::swim_member_from_db(&obj_reg, &node_reg)).await;
+                self.swim
+                    .upsert_member(Self::swim_member_from_db(&obj_reg, &node_reg))
+                    .await;
 
                 Ok(Some(node_reg))
             }
@@ -164,7 +166,8 @@ impl NodeRegistry {
                     .or_insert(registration);
             }
         } else {
-            self.collect_local_nodes(cluster_filter, &mut nodes_by_id).await;
+            self.collect_local_nodes(cluster_filter, &mut nodes_by_id)
+                .await;
         }
 
         self.merge_connected_thin_nodes(&mut nodes_by_id).await;
@@ -293,9 +296,7 @@ impl NodeRegistry {
     }
 
     /// One registration per canonical address; a placeholder `_unknown_` id gives way to a real id.
-    fn dedupe_by_address(
-        nodes_by_id: HashMap<String, NodeRegistration>,
-    ) -> Vec<NodeRegistration> {
+    fn dedupe_by_address(nodes_by_id: HashMap<String, NodeRegistration>) -> Vec<NodeRegistration> {
         let mut nodes_by_address: HashMap<String, NodeRegistration> = HashMap::new();
         for registration in nodes_by_id.into_values() {
             let address_key = canonical_node_address_key(&registration.node_address);

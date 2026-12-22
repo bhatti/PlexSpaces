@@ -33,11 +33,7 @@ use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, Ob
 
 use crate::metrics_service::admit_established_scope;
 
-/// Local membership entry (per-node in-memory cache)
-///
-/// ## Purpose
-/// Tracks local membership for fast get_local_members queries.
-/// Follows industry standard: each node maintains local view, syncs via ObjectRegistry.
+/// A local member in the per-node cache that serves `get_local_members` without a registry call.
 #[derive(Clone, Debug)]
 pub(super) struct LocalMembership {
     /// Actor ID
@@ -57,30 +53,10 @@ pub(super) struct LocalGroupState {
     pub(super) members: HashMap<String, LocalMembership>,
 }
 
-/// ProcessGroupServiceImpl - Core implementation
-///
-/// ## Architecture
-///
-/// ```text
-/// ┌─────────────────────────────────────────────────────────────┐
-/// │                    ProcessGroupServiceImpl                   │
-/// │  ┌─────────────────┐  ┌──────────────────────────────────┐ │
-/// │  │ Local Cache     │  │ ObjectRegistry                   │ │
-/// │  │ (fast queries)  │  │ (distributed state)              │ │
-/// │  │                 │  │                                  │ │
-/// │  │ get_local_      │  │ - Group metadata                 │ │
-/// │  │ members()       │  │ - Membership (cluster-wide)      │ │
-/// │  │                 │  │ - OBJECT_TYPE_PROCESS_GROUP      │ │
-/// │  └─────────────────┘  └──────────────────────────────────┘ │
-/// └─────────────────────────────────────────────────────────────┘
-/// ```
-///
-/// ## Design Decisions
-///
-/// 1. **Local Cache**: Each node caches its local memberships for O(1) get_local_members
-/// 2. **ObjectRegistry**: Distributed state via OBJECT_TYPE_PROCESS_GROUP
-/// 3. **Eventual Consistency**: Local cache may lag slightly behind ObjectRegistry
-/// 4. **Join Count**: Tracked locally, synced to ObjectRegistry on changes
+/// Process-group service. A per-node cache of local memberships answers `get_local_members` in O(1);
+/// the `ObjectRegistry` (`OBJECT_TYPE_PROCESS_GROUP`) holds group metadata and cluster-wide
+/// membership. The cache may lag the registry (eventual consistency). Join counts are tracked
+/// locally and synced to the registry on change.
 pub struct ProcessGroupServiceImpl {
     /// ServiceLocator for accessing ObjectRegistry and other services
     pub(super) service_locator: Arc<dyn ServiceLocatorTrait>,
@@ -105,14 +81,9 @@ pub struct ProcessGroupServiceImpl {
 }
 
 impl ProcessGroupServiceImpl {
-    /// Create new ProcessGroupServiceImpl
-    ///
-    /// # Arguments
-    /// * `service_locator` - ServiceLocator for accessing ObjectRegistry
-    /// * `local_node_id` - ID of this node
-    /// * `local_grpc_address` - the node's advertised gRPC address
-    ///   (`plexspaces_common::advertised_grpc_address`)
-    /// * `metric_admission` - the metrics service that gives an established scope its own series
+    /// Creates the service. `local_grpc_address` is the node's advertised address
+    /// (`plexspaces_common::advertised_grpc_address`); `metric_admission` gives an established scope
+    /// its own metric series.
     pub fn new(
         service_locator: Arc<dyn ServiceLocatorTrait>,
         local_node_id: String,

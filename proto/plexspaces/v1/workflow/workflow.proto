@@ -16,30 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Workflow API (Simplified Design)
+// Workflow API: durable orchestration (Step Functions / Temporal style) over REST and gRPC.
 //
-// ## Purpose
-// Provides simple, durable workflow orchestration with Temporal/Step Functions-like patterns.
-// Workflows are actors with journaling enabled - no separate persistence needed.
-//
-// ## Architecture
-// - **Execution state**: Stored in journal (via DurabilityFacet)
-// - **Queryable metadata**: Stored in workflow_definitions and workflow_executions tables
-// - **Workflow = Actor + DurabilityFacet + WorkflowBehavior**
-//
-// ## Key Features
-// - Map/reduce parallel execution
-// - Conditional logic (Choice steps)
-// - Retry policies with exponential backoff
-// - Compensation (saga pattern)
-// - External signals
-// - Full REST/gRPC API
-//
-// ## Design Decisions
-// - **Why workflows are actors**: Reuse existing actor infrastructure (mailbox, supervision, journaling)
-// - **Why hybrid storage**: Journal for state (recovery), DB for queries (monitoring)
-// - **Why simple step types**: Keep core simple, extend via custom step types
-// - **Why REST + gRPC**: gRPC for performance, REST for convenience
+// Definitions, executions, step history and signals are stored in SQL or DynamoDB, so any node can
+// resume an execution whose owner died. Step types: task, parallel, map, choice, wait, signal.
+// Guide: docs/detailed-design.md#workflows, crates/workflow/README.md.
 
 syntax = "proto3";
 
@@ -100,11 +81,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   }
 };
 
-// ==================== Workflow Definition ====================
-
-// Workflow definition (versioned template)
-//
-// Stored in database for querying, defines workflow structure as DAG of steps.
+// Versioned workflow template: a DAG of steps, stored for querying.
 message WorkflowDefinition {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -171,9 +148,7 @@ message WorkflowDefinition {
   google.protobuf.Timestamp updated_at = 9 [(google.api.field_behavior) = OUTPUT_ONLY];
 }
 
-// Workflow step definition
-//
-// Defines a single step in workflow DAG with dependencies, retry, and error handling.
+// One step of the DAG, with its dependencies, retry policy and type-specific config.
 message Step {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -217,7 +192,7 @@ message Step {
   // Retry configuration
   plexspaces.common.v1.RetryPolicy retry = 6;
 
-  // Step ID to run on error (compensation/saga)
+  // Step ID to run on error. Stored but not acted on: no compensation runs and a failed step fails the execution.
   string on_error = 7 [(buf.validate.field).string.max_len = 255];
 
   // Type-specific configuration (any JSON value)
@@ -250,7 +225,6 @@ enum StepDispatchErrorCode {
 // `config` of a TASK step that the actor dispatcher runs: send `method` to `actor` and use the
 // reply as the step output.
 //
-// ## Design
 // - The message is a call (request-reply) whose payload is
 //   `{"action": method, "input": <step input>, "idempotency_key": "<execution>:<step>"}`, so a
 //   handler can drop a redelivery of the same step; the key is the same for every attempt.
@@ -267,13 +241,7 @@ message TaskStepConfig {
   uint64 timeout_ms = 3;
 }
 
-// Retry configuration
-//
-// ==================== Workflow Execution ====================
-
-// Workflow execution (metadata)
-//
-// Stored in database for querying. Full state is in journal.
+// One run of a workflow definition. The queryable record lives in storage (SQL or DynamoDB).
 message WorkflowExecution {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -379,9 +347,7 @@ enum ExecutionStatus {
   EXECUTION_STATUS_TIMED_OUT = 6;
 }
 
-// Step execution (metadata)
-//
-// Stored in database for history/monitoring. Full state in journal.
+// One attempt record of a step within an execution, kept for history and monitoring.
 message StepExecution {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -432,13 +398,7 @@ enum StepStatus {
   STEP_STATUS_CANCELLED = 6;
 }
 
-// ==================== Error Types ====================
-
-// Workflow error types
-//
-// ## Purpose
-// Defines error types for workflow operations (storage, serialization, execution).
-// Used in error responses and for error handling in workflow service.
+// Error types for workflow operations (storage, serialization, execution).
 enum WorkflowError {
   WORKFLOW_ERROR_UNSPECIFIED = 0;
 
@@ -474,8 +434,6 @@ enum WorkflowError {
   // retry. Other storage failures are WORKFLOW_ERROR_STORAGE.
   WORKFLOW_ERROR_STORAGE_UNAVAILABLE = 10;
 }
-
-// ==================== gRPC Service with REST API ====================
 
 service WorkflowService {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_tag) = {description: "Simple, durable workflow orchestration service"};
@@ -619,8 +577,6 @@ service WorkflowService {
   }
 }
 
-// ==================== Request/Response Messages ====================
-
 // Definition management
 
 message CreateDefinitionRequest {
@@ -650,7 +606,7 @@ message GetDefinitionResponse {
   WorkflowDefinition definition = 2;
 }
 
-// Keyset paging (owner decision 2026-11-04, same convention as object_registry.proto):
+// Keyset paging (same convention as object_registry.proto):
 // `page_size` 0 = server default, values above the server maximum are clamped, a negative
 // value is rejected; `page_token` is empty for the first page and otherwise the
 // `next_page_token` of the previous response. A response with an empty `next_page_token` is the
@@ -846,31 +802,52 @@ message WorkflowControlRequest {
 
 // Starts a new execution; it runs detached and the reply carries its id while it is RUNNING.
 message WorkflowControlStart {
-  string definition_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
-  string definition_version = 2 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string definition_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
+  string definition_version = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
   google.protobuf.Value input = 3;
 }
 
 // Reads the status (and output, once completed) of an execution.
 message WorkflowControlQuery {
-  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+  string execution_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 40
+  }];
 }
 
 // Stops a running execution and marks it CANCELLED.
 message WorkflowControlCancel {
-  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+  string execution_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 40
+  }];
 }
 
 // Delivers a signal to an execution waiting for it.
 message WorkflowControlSignal {
-  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
-  string signal_name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string execution_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 40
+  }];
+  string signal_name = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
   google.protobuf.Value payload = 3;
 }
 
 // Resumes an interrupted execution: finished steps are skipped, the rest run.
 message WorkflowControlResume {
-  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+  string execution_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 40
+  }];
 }
 
 // Answer of the workflow control actor.

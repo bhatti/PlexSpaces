@@ -33,8 +33,8 @@
 //!   existed, so renewing it then reports `LockNotFound` where SQL reports `LockExpired`.
 //! - Releasing always deletes the key (there is no row to keep with `locked = false`).
 
-use crate::locks::error::require_tenant;
 use crate::locks::codec::{decode_metadata, encode_metadata, timestamp};
+use crate::locks::error::require_tenant;
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
     RenewLockOptions,

@@ -54,8 +54,13 @@ pub async fn create_lock_manager_from_runtime(
 
 /// Where SQL locks live.
 enum SqlTarget {
-    Sqlite { path: String },
-    Postgres { connection_string: String, pool_size: u32 },
+    Sqlite {
+        path: String,
+    },
+    Postgres {
+        connection_string: String,
+        pool_size: u32,
+    },
 }
 
 /// The provider's own database settings win (a SQLite path, then PostgreSQL); otherwise the
@@ -78,13 +83,17 @@ fn sql_target(
             )
         })?,
     };
-    Ok(match resolve_shared_db_backend(db).map_err(LockError::ConfigError)? {
-        SharedDbBackend::Sqlite { database_path, .. } => SqlTarget::Sqlite { path: database_path },
-        SharedDbBackend::Postgres { connection_string } => SqlTarget::Postgres {
-            connection_string,
-            pool_size: db.pool_size,
+    Ok(
+        match resolve_shared_db_backend(db).map_err(LockError::ConfigError)? {
+            SharedDbBackend::Sqlite { database_path, .. } => SqlTarget::Sqlite {
+                path: database_path,
+            },
+            SharedDbBackend::Postgres { connection_string } => SqlTarget::Postgres {
+                connection_string,
+                pool_size: db.pool_size,
+            },
         },
-    })
+    )
 }
 
 async fn sql_manager(
@@ -107,7 +116,9 @@ async fn sql_manager(
 #[cfg(feature = "sql-backend")]
 async fn sqlite_manager(url: &str) -> LockResult<Arc<dyn LockManager>> {
     tracing::info!(backend = "SQLite", "Creating SQLite lock manager");
-    Ok(Arc::new(crate::locks::sql::SqlLockManager::new_sqlite(url).await?))
+    Ok(Arc::new(
+        crate::locks::sql::SqlLockManager::new_sqlite(url).await?,
+    ))
 }
 
 #[cfg(feature = "sql-backend")]
@@ -143,7 +154,9 @@ async fn redis_manager(provider: &StorageProviderConfig) -> LockResult<Arc<dyn L
         redis.url.as_str()
     };
     tracing::info!(backend = "Redis", "Creating Redis lock manager");
-    Ok(Arc::new(crate::locks::redis::RedisLockManager::new(url).await?))
+    Ok(Arc::new(
+        crate::locks::redis::RedisLockManager::new(url).await?,
+    ))
 }
 
 #[cfg(not(feature = "redis-backend"))]
@@ -200,8 +213,8 @@ mod tests {
     use crate::locks::{AcquireLockOptions, LockError};
     use plexspaces_common::{RequestContext, RequestContextExt};
     use plexspaces_proto::node::v1::RuntimeConfig;
-    use plexspaces_proto::storage::v1::{SharedDbConfig, StorageProvider, StorageProviderConfig};
     use plexspaces_proto::storage::v1::storage_provider_config::Config;
+    use plexspaces_proto::storage::v1::{SharedDbConfig, StorageProvider, StorageProviderConfig};
 
     fn runtime_with_db(connection_string: &str) -> RuntimeConfig {
         RuntimeConfig {
@@ -235,13 +248,20 @@ mod tests {
     #[tokio::test]
     async fn sqlite_file_shared_db_persists_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.path().join("locks.db").display());
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("locks.db").display()
+        );
         let ctx = RequestContext::new_without_auth("t".into(), "n".into());
 
-        let first = create_lock_manager_from_runtime(&runtime_with_db(&url)).await.unwrap();
+        let first = create_lock_manager_from_runtime(&runtime_with_db(&url))
+            .await
+            .unwrap();
         first.acquire_lock(&ctx, acquire("a")).await.unwrap();
 
-        let second = create_lock_manager_from_runtime(&runtime_with_db(&url)).await.unwrap();
+        let second = create_lock_manager_from_runtime(&runtime_with_db(&url))
+            .await
+            .unwrap();
         assert!(matches!(
             second.acquire_lock(&ctx, acquire("b")).await,
             Err(LockError::LockAlreadyHeld(holder)) if holder == "a"
@@ -256,10 +276,12 @@ mod tests {
         let runtime = RuntimeConfig {
             locks_provider: Some(StorageProviderConfig {
                 provider: StorageProvider::StorageProviderSqlite as i32,
-                config: Some(Config::Sqlite(plexspaces_proto::storage::v1::SqliteBackendConfig {
-                    database_path: path.display().to_string(),
-                    ..Default::default()
-                })),
+                config: Some(Config::Sqlite(
+                    plexspaces_proto::storage::v1::SqliteBackendConfig {
+                        database_path: path.display().to_string(),
+                        ..Default::default()
+                    },
+                )),
             }),
             ..runtime_with_db("sqlite::memory:")
         };
@@ -299,10 +321,12 @@ mod tests {
         let runtime = RuntimeConfig {
             locks_provider: Some(StorageProviderConfig {
                 provider: StorageProvider::StorageProviderRedis as i32,
-                config: Some(Config::Redis(plexspaces_proto::storage::v1::RedisBackendConfig {
-                    url: "redis://localhost:6379".to_string(),
-                    ..Default::default()
-                })),
+                config: Some(Config::Redis(
+                    plexspaces_proto::storage::v1::RedisBackendConfig {
+                        url: "redis://localhost:6379".to_string(),
+                        ..Default::default()
+                    },
+                )),
             }),
             ..runtime_with_db("sqlite::memory:")
         };
@@ -326,7 +350,10 @@ mod tests {
             sql_target(Some(&provider), Some(&shared)).unwrap(),
             SqlTarget::Sqlite { path } if path == "/x.db"
         ));
-        assert!(sql_target(Some(&provider), None).is_ok(), "no shared db needed");
+        assert!(
+            sql_target(Some(&provider), None).is_ok(),
+            "no shared db needed"
+        );
         assert!(matches!(
             sql_target(None, None),
             Err(LockError::ConfigError(m)) if m

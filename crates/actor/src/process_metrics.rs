@@ -51,7 +51,10 @@ impl ProcessResourceSampler {
         let pid = match get_current_pid() {
             Ok(pid) => Some(pid),
             Err(reason) => {
-                tracing::warn!(reason, "process id unavailable: process metrics report zero usage");
+                tracing::warn!(
+                    reason,
+                    "process id unavailable: process metrics report zero usage"
+                );
                 None
             }
         };

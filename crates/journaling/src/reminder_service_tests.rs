@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Unit tests for `ReminderDispatcher` and `ReminderService`.
 //!
 //! Passes are driven with a manual clock, so fire times, leases and retries are deterministic
@@ -24,10 +23,10 @@
 //! that only the wake-up can trigger a poll.
 
 use super::*;
-use plexspaces_common::ManualClock;
 use crate::test_mocks::{MockActorFactory, MockStateChecker};
 use crate::SqliteJournalStorage;
 use async_trait::async_trait;
+use plexspaces_common::ManualClock;
 use plexspaces_proto::common::v1::Message as ProtoMessage;
 use plexspaces_service_traits::SpawnedActorRef;
 use std::collections::HashSet;
@@ -250,7 +249,13 @@ impl Rig {
         self.dispatcher.deliver(reminder).await
     }
 
-    async fn advance(&self, ctx: &RequestContext, reminder: ReminderState, now: SystemTime, lease_ms: u64) {
+    async fn advance(
+        &self,
+        ctx: &RequestContext,
+        reminder: ReminderState,
+        now: SystemTime,
+        lease_ms: u64,
+    ) {
         self.dispatcher.advance(ctx, reminder, now, lease_ms).await
     }
 }
@@ -265,7 +270,11 @@ fn dispatcher_over(storage: Arc<dyn JournalStorage>, service: Arc<RecordingServi
     )
 }
 
-async fn register(storage: &Arc<dyn JournalStorage>, scope_of: (&str, &str), state: &ReminderState) {
+async fn register(
+    storage: &Arc<dyn JournalStorage>,
+    scope_of: (&str, &str),
+    state: &ReminderState,
+) {
     storage
         .register_reminder(&scope(scope_of.0, scope_of.1), state)
         .await
@@ -301,19 +310,30 @@ async fn recurring_reminder_is_rescheduled_by_its_interval() {
     let (service, mut received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service);
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(10), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(10), 0, at(0)),
+    )
+    .await;
 
     dispatcher.poll_once(at(0)).await;
     assert_eq!(drain(&mut received).len(), 1);
     dispatcher.poll_once(at(5)).await;
-    assert!(drain(&mut received).is_empty(), "not due before the interval elapsed");
+    assert!(
+        drain(&mut received).is_empty(),
+        "not due before the interval elapsed"
+    );
     dispatcher.poll_once(at(10)).await;
     assert_eq!(drain(&mut received).len(), 1);
 
     let reminders = stored(&storage, SCOPE_A, &actor).await;
     assert_eq!(reminders[0].fire_count, 2);
     assert_eq!(fire_ms(&reminders[0]), unix_ms(at(20)).unwrap());
-    assert_eq!(reminders[0].last_fired, Some(prost_types::Timestamp::from(at(10))));
+    assert_eq!(
+        reminders[0].last_fired,
+        Some(prost_types::Timestamp::from(at(10)))
+    );
 }
 
 #[tokio::test]
@@ -322,7 +342,12 @@ async fn reminder_is_retired_after_max_occurrences() {
     let (service, mut received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service);
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(10), 3, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(10), 3, at(0)),
+    )
+    .await;
 
     for step in 0..5 {
         dispatcher.poll_once(at(step * 10)).await;
@@ -338,14 +363,22 @@ async fn one_shot_reminder_is_deleted_after_delivery() {
     let (service, mut received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service);
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "alarm", None, 1, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "alarm", None, 1, at(0)),
+    )
+    .await;
 
     dispatcher.poll_once(at(0)).await;
     assert_eq!(drain(&mut received).len(), 1);
     assert!(stored(&storage, SCOPE_A, &actor).await.is_empty());
 
     dispatcher.poll_once(at(3600)).await;
-    assert!(drain(&mut received).is_empty(), "a deleted reminder never fires again");
+    assert!(
+        drain(&mut received).is_empty(),
+        "a deleted reminder never fires again"
+    );
 }
 
 #[tokio::test]
@@ -354,7 +387,12 @@ async fn failed_send_keeps_the_lease_and_is_retried_after_it_expires() {
     let (service, mut received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service.clone());
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+    )
+    .await;
 
     service.failing.store(true, Ordering::SeqCst);
     dispatcher.poll_once(at(0)).await;
@@ -363,7 +401,10 @@ async fn failed_send_keeps_the_lease_and_is_retried_after_it_expires() {
     let leased = stored(&storage, SCOPE_A, &actor).await;
     assert_eq!(leased.len(), 1, "the reminder is not lost");
     assert_eq!(leased[0].fire_count, 0);
-    assert_eq!(fire_ms(&leased[0]), unix_ms(at(0)).unwrap() + duration_ms(CLAIM_LEASE));
+    assert_eq!(
+        fire_ms(&leased[0]),
+        unix_ms(at(0)).unwrap() + duration_ms(CLAIM_LEASE)
+    );
 
     // While the lease is held the reminder is invisible, even to a healthy sender.
     service.failing.store(false, Ordering::SeqCst);
@@ -380,7 +421,9 @@ async fn failed_send_keeps_the_lease_and_is_retried_after_it_expires() {
 
 #[test]
 fn lease_doubles_per_failed_attempt_up_to_the_backoff_cap() {
-    let secs: Vec<u64> = (0..9).map(|attempts| lease_for(attempts).as_secs()).collect();
+    let secs: Vec<u64> = (0..9)
+        .map(|attempts| lease_for(attempts).as_secs())
+        .collect();
     assert_eq!(secs, [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]);
     assert_eq!(lease_for(u32::MAX), MAX_BACKOFF);
 }
@@ -392,55 +435,104 @@ async fn a_reminder_whose_actor_stays_missing_is_retired_after_three_attempts_no
     service.gone.store(true, Ordering::SeqCst);
     let dispatcher = dispatcher_over(storage.clone(), service.clone());
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+    )
+    .await;
     let neighbour = canonical("a2");
-    register(&storage, SCOPE_B, &state(SCOPE_B, &neighbour, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_B,
+        &state(SCOPE_B, &neighbour, "r", Some(3600), 0, at(0)),
+    )
+    .await;
 
     let mut now = at(0);
     for attempt in 0..GONE_RETIRE_AFTER_ATTEMPTS {
         dispatcher.poll_once(now).await;
-        assert_eq!(service.attempts.load(Ordering::SeqCst), 2 * (attempt as usize + 1));
+        assert_eq!(
+            service.attempts.load(Ordering::SeqCst),
+            2 * (attempt as usize + 1)
+        );
         if attempt + 1 < GONE_RETIRE_AFTER_ATTEMPTS {
-            assert_eq!(stored(&storage, SCOPE_A, &actor).await.len(), 1, "one answer is not proof");
+            assert_eq!(
+                stored(&storage, SCOPE_A, &actor).await.len(),
+                1,
+                "one answer is not proof"
+            );
             now += lease_for(attempt);
         }
     }
 
-    assert!(stored(&storage, SCOPE_A, &actor).await.is_empty(), "retired on the third answer");
-    assert!(stored(&storage, SCOPE_B, &neighbour).await.is_empty(), "each scope retires its own");
+    assert!(
+        stored(&storage, SCOPE_A, &actor).await.is_empty(),
+        "retired on the third answer"
+    );
+    assert!(
+        stored(&storage, SCOPE_B, &neighbour).await.is_empty(),
+        "each scope retires its own"
+    );
     dispatcher.poll_once(now + MAX_BACKOFF * 2).await;
-    assert_eq!(service.attempts.load(Ordering::SeqCst), 2 * GONE_RETIRE_AFTER_ATTEMPTS as usize);
+    assert_eq!(
+        service.attempts.load(Ordering::SeqCst),
+        2 * GONE_RETIRE_AFTER_ATTEMPTS as usize
+    );
 }
 
 #[tokio::test]
-async fn permanently_failing_target_is_attempted_the_limit_times_with_growing_leases_then_retired() {
+async fn permanently_failing_target_is_attempted_the_limit_times_with_growing_leases_then_retired()
+{
     let storage = memory_storage().await;
     let (service, _received) = RecordingService::new();
     service.failing.store(true, Ordering::SeqCst);
     let dispatcher = dispatcher_over(storage.clone(), service.clone());
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+    )
+    .await;
 
     let mut now = at(0);
     for attempt in 0..MAX_DELIVERY_ATTEMPTS {
         dispatcher.poll_once(now).await;
-        assert_eq!(service.attempts.load(Ordering::SeqCst), attempt as usize + 1);
+        assert_eq!(
+            service.attempts.load(Ordering::SeqCst),
+            attempt as usize + 1
+        );
         if attempt + 1 == MAX_DELIVERY_ATTEMPTS {
             break;
         }
         let leased = stored(&storage, SCOPE_A, &actor).await;
         assert_eq!(leased[0].delivery_attempts, attempt + 1);
         let lease = lease_for(attempt);
-        assert_eq!(fire_ms(&leased[0]), unix_ms(now).unwrap() + duration_ms(lease));
+        assert_eq!(
+            fire_ms(&leased[0]),
+            unix_ms(now).unwrap() + duration_ms(lease)
+        );
         // One tick before the lease ends the reminder is still invisible.
-        dispatcher.poll_once(now + lease - Duration::from_millis(1)).await;
-        assert_eq!(service.attempts.load(Ordering::SeqCst), attempt as usize + 1);
+        dispatcher
+            .poll_once(now + lease - Duration::from_millis(1))
+            .await;
+        assert_eq!(
+            service.attempts.load(Ordering::SeqCst),
+            attempt as usize + 1
+        );
         now += lease;
     }
 
-    assert!(stored(&storage, SCOPE_A, &actor).await.is_empty(), "retired on the last failure");
+    assert!(
+        stored(&storage, SCOPE_A, &actor).await.is_empty(),
+        "retired on the last failure"
+    );
     dispatcher.poll_once(now + MAX_BACKOFF * 2).await;
-    assert_eq!(service.attempts.load(Ordering::SeqCst), MAX_DELIVERY_ATTEMPTS as usize);
+    assert_eq!(
+        service.attempts.load(Ordering::SeqCst),
+        MAX_DELIVERY_ATTEMPTS as usize
+    );
 }
 
 #[tokio::test]
@@ -449,25 +541,39 @@ async fn success_after_transient_failures_resets_the_attempt_counter() {
     let (service, mut received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service.clone());
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+    )
+    .await;
 
     service.failing.store(true, Ordering::SeqCst);
     dispatcher.poll_once(at(0)).await;
     dispatcher.poll_once(at(30)).await;
-    assert_eq!(stored(&storage, SCOPE_A, &actor).await[0].delivery_attempts, 2);
+    assert_eq!(
+        stored(&storage, SCOPE_A, &actor).await[0].delivery_attempts,
+        2
+    );
 
     service.failing.store(false, Ordering::SeqCst);
     dispatcher.poll_once(at(90)).await;
     assert_eq!(drain(&mut received).len(), 1);
     let advanced = stored(&storage, SCOPE_A, &actor).await;
-    assert_eq!((advanced[0].fire_count, advanced[0].delivery_attempts), (1, 0));
+    assert_eq!(
+        (advanced[0].fire_count, advanced[0].delivery_attempts),
+        (1, 0)
+    );
 
     // A later failure starts over with the shortest lease instead of continuing the streak.
     service.failing.store(true, Ordering::SeqCst);
     dispatcher.poll_once(at(90 + 3600)).await;
     let leased = stored(&storage, SCOPE_A, &actor).await;
     assert_eq!(leased[0].delivery_attempts, 1);
-    assert_eq!(fire_ms(&leased[0]), unix_ms(at(90 + 3600)).unwrap() + duration_ms(CLAIM_LEASE));
+    assert_eq!(
+        fire_ms(&leased[0]),
+        unix_ms(at(90 + 3600)).unwrap() + duration_ms(CLAIM_LEASE)
+    );
 }
 
 #[tokio::test]
@@ -498,11 +604,17 @@ async fn concurrent_claimers_count_one_attempt() {
     let due = state(SCOPE_A, &actor, "r", Some(3600), 0, at(0));
     register(&storage, SCOPE_A, &due).await;
 
-    let (won_first, won_second) = tokio::join!(first.deliver(due.clone(), at(0)), second.deliver(due, at(0)));
+    let (won_first, won_second) = tokio::join!(
+        first.deliver(due.clone(), at(0)),
+        second.deliver(due, at(0))
+    );
 
     assert_ne!(won_first, won_second, "exactly one claimer wins");
     assert_eq!(service.attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(stored(&storage, SCOPE_A, &actor).await[0].delivery_attempts, 1);
+    assert_eq!(
+        stored(&storage, SCOPE_A, &actor).await[0].delivery_attempts,
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -510,8 +622,10 @@ async fn two_dispatchers_deliver_each_reminder_once_under_its_own_scope() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reminders.db").display().to_string();
     // Two storage handles on one database stand in for two nodes.
-    let node_one: Arc<dyn JournalStorage> = Arc::new(SqliteJournalStorage::new(&path).await.unwrap());
-    let node_two: Arc<dyn JournalStorage> = Arc::new(SqliteJournalStorage::new(&path).await.unwrap());
+    let node_one: Arc<dyn JournalStorage> =
+        Arc::new(SqliteJournalStorage::new(&path).await.unwrap());
+    let node_two: Arc<dyn JournalStorage> =
+        Arc::new(SqliteJournalStorage::new(&path).await.unwrap());
     let (service, mut received) = RecordingService::new();
 
     let mut expected = HashSet::new();
@@ -519,7 +633,12 @@ async fn two_dispatchers_deliver_each_reminder_once_under_its_own_scope() {
         for i in 0..4 {
             let actor = canonical(&format!("actor-{i}"));
             let name = format!("r{i}");
-            register(&node_one, scope_of, &state(scope_of, &actor, &name, Some(3600), 0, at(0))).await;
+            register(
+                &node_one,
+                scope_of,
+                &state(scope_of, &actor, &name, Some(3600), 0, at(0)),
+            )
+            .await;
             expected.insert(Delivery {
                 tenant: scope_of.0.to_string(),
                 namespace: scope_of.1.to_string(),
@@ -537,7 +656,11 @@ async fn two_dispatchers_deliver_each_reminder_once_under_its_own_scope() {
     }
 
     let deliveries = drain(&mut received);
-    assert_eq!(deliveries.len(), expected.len(), "no reminder is delivered twice");
+    assert_eq!(
+        deliveries.len(),
+        expected.len(),
+        "no reminder is delivered twice"
+    );
     assert_eq!(deliveries.into_iter().collect::<HashSet<_>>(), expected);
 }
 
@@ -545,17 +668,33 @@ async fn two_dispatchers_deliver_each_reminder_once_under_its_own_scope() {
 async fn deactivated_actor_is_activated_and_its_reminder_fires() {
     let storage = memory_storage().await;
     let (service, mut received) = RecordingService::new();
-    let actors = Arc::new(InactiveActors { activations: AtomicUsize::new(0) });
-    let dispatcher = Rig::new(storage.clone(), service, actors.clone(), actors.clone(), ATTEMPT_TIMEOUT);
+    let actors = Arc::new(InactiveActors {
+        activations: AtomicUsize::new(0),
+    });
+    let dispatcher = Rig::new(
+        storage.clone(),
+        service,
+        actors.clone(),
+        actors.clone(),
+        ATTEMPT_TIMEOUT,
+    );
     let actor = canonical("sleeper");
     // No facet, no live actor and no other poller exist for this reminder.
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "wake-up", Some(60), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "wake-up", Some(60), 0, at(0)),
+    )
+    .await;
 
     dispatcher.poll_once(at(0)).await;
 
     assert_eq!(actors.activations.load(Ordering::SeqCst), 1);
     let delivery = received.try_recv().unwrap();
-    assert_eq!((delivery.actor_id.as_str(), delivery.reminder.as_str()), (actor.as_str(), "wake-up"));
+    assert_eq!(
+        (delivery.actor_id.as_str(), delivery.reminder.as_str()),
+        (actor.as_str(), "wake-up")
+    );
 }
 
 #[tokio::test]
@@ -596,7 +735,9 @@ async fn lost_lease_does_not_overwrite_the_new_owners_state() {
     taken_over.next_fire_time = Some(prost_types::Timestamp::from(at(500)));
     storage.update_reminder(&ctx, &taken_over).await.unwrap();
 
-    dispatcher.advance(&ctx, due, at(31), unix_ms(at(30)).unwrap()).await;
+    dispatcher
+        .advance(&ctx, due, at(31), unix_ms(at(30)).unwrap())
+        .await;
 
     let kept = stored(&storage, SCOPE_A, &actor).await;
     assert_eq!(kept[0].fire_count, 5);
@@ -608,7 +749,12 @@ async fn reminder_with_invalid_actor_id_is_retired_instead_of_crowding_every_pol
     let storage = memory_storage().await;
     let (service, mut received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service.clone());
-    register(&storage, SCOPE_A, &state(SCOPE_A, "not-canonical", "bad", Some(60), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, "not-canonical", "bad", Some(60), 0, at(0)),
+    )
+    .await;
 
     dispatcher.poll_once(at(0)).await;
 
@@ -624,7 +770,12 @@ async fn interval_that_overflows_the_clock_retires_the_reminder_without_panickin
     let dispatcher = dispatcher_over(storage.clone(), service);
     let actor = canonical("a1");
     // Registration rejects this interval; storage written by anything else must still be safe.
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "huge", Some(i64::MAX), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "huge", Some(i64::MAX), 0, at(0)),
+    )
+    .await;
 
     dispatcher.poll_once(at(0)).await;
 
@@ -644,8 +795,18 @@ async fn panic_in_one_delivery_does_not_stop_the_others() {
         Arc::new(MockActorFactory),
         ATTEMPT_TIMEOUT,
     );
-    register(&storage, SCOPE_A, &state(SCOPE_A, &poisoned, "p", Some(60), 0, at(0))).await;
-    register(&storage, SCOPE_A, &state(SCOPE_A, &healthy, "h", Some(60), 0, at(1))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &poisoned, "p", Some(60), 0, at(0)),
+    )
+    .await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &healthy, "h", Some(60), 0, at(1)),
+    )
+    .await;
 
     dispatcher.poll_once(at(5)).await;
 
@@ -667,11 +828,26 @@ async fn outcomes_are_counted_per_tenant_namespace_and_closed_outcome() {
     let (service, _received) = RecordingService::new();
     let dispatcher = dispatcher_over(storage.clone(), service.clone());
     let (ok, failing) = (canonical("ok"), canonical("failing"));
-    register(&storage, SCOPE_A, &state(SCOPE_A, &ok, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &ok, "r", Some(3600), 0, at(0)),
+    )
+    .await;
     dispatcher.poll_once(at(0)).await;
     service.failing.store(true, Ordering::SeqCst);
-    register(&storage, SCOPE_B, &state(SCOPE_B, &failing, "r", Some(60), 0, at(0))).await;
-    register(&storage, SCOPE_A, &state(SCOPE_A, "not-canonical", "bad", Some(60), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_B,
+        &state(SCOPE_B, &failing, "r", Some(60), 0, at(0)),
+    )
+    .await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, "not-canonical", "bad", Some(60), 0, at(0)),
+    )
+    .await;
     dispatcher.poll_once(at(60)).await;
     let lost = state(SCOPE_A, &ok, "r", Some(3600), 0, at(0));
     assert!(!dispatcher.deliver(lost, at(100)).await);
@@ -692,7 +868,12 @@ async fn outcomes_are_counted_per_tenant_namespace_and_closed_outcome() {
             let metrics_util::debugging::DebugValue::Counter(count) = value else {
                 panic!("counter expected")
             };
-            (label("tenant_id"), label("namespace"), label("outcome"), count)
+            (
+                label("tenant_id"),
+                label("namespace"),
+                label("outcome"),
+                count,
+            )
         })
         .collect();
     let expected = [
@@ -729,7 +910,10 @@ fn stepping_dispatcher(
         service,
         Arc::new(MockStateChecker),
         Arc::new(MockActorFactory),
-        Arc::new(SteppingClock { reads: AtomicU64::new(0), step }),
+        Arc::new(SteppingClock {
+            reads: AtomicU64::new(0),
+            step,
+        }),
         ATTEMPT_TIMEOUT,
     )
 }
@@ -740,15 +924,24 @@ fn stepping_dispatcher(
 async fn lease_runs_from_the_moment_the_delivery_starts_not_from_the_pass_start() {
     let storage = memory_storage().await;
     let (service, _received) = RecordingService::new();
-    let dispatcher = stepping_dispatcher(storage.clone(), service.clone(), Duration::from_secs(100));
+    let dispatcher =
+        stepping_dispatcher(storage.clone(), service.clone(), Duration::from_secs(100));
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+    )
+    .await;
 
     service.failing.store(true, Ordering::SeqCst);
     dispatcher.poll_once().await;
 
     let leased = stored(&storage, SCOPE_A, &actor).await;
-    assert_eq!(fire_ms(&leased[0]), unix_ms(at(100)).unwrap() + duration_ms(CLAIM_LEASE));
+    assert_eq!(
+        fire_ms(&leased[0]),
+        unix_ms(at(100)).unwrap() + duration_ms(CLAIM_LEASE)
+    );
 }
 
 #[tokio::test]
@@ -757,12 +950,20 @@ async fn delivery_stamps_fired_at_and_the_next_fire_from_the_moment_it_starts() 
     let (service, _received) = RecordingService::new();
     let dispatcher = stepping_dispatcher(storage.clone(), service, Duration::from_secs(100));
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+    )
+    .await;
 
     dispatcher.poll_once().await;
 
     let advanced = stored(&storage, SCOPE_A, &actor).await;
-    assert_eq!(advanced[0].last_fired, Some(prost_types::Timestamp::from(at(100))));
+    assert_eq!(
+        advanced[0].last_fired,
+        Some(prost_types::Timestamp::from(at(100)))
+    );
     assert_eq!(fire_ms(&advanced[0]), unix_ms(at(100 + 3600)).unwrap());
 }
 
@@ -804,7 +1005,10 @@ async fn hung_send_times_out_frees_its_permit_and_leaves_other_reminders_unaffec
     let storage = memory_storage().await;
     let (inner, mut received) = RecordingService::new();
     let (hung, healthy) = (canonical("hung"), canonical("healthy"));
-    let service = Arc::new(HangingService { hung: hung.clone(), inner });
+    let service = Arc::new(HangingService {
+        hung: hung.clone(),
+        inner,
+    });
     let dispatcher = Rig::new(
         storage.clone(),
         service,
@@ -812,12 +1016,25 @@ async fn hung_send_times_out_frees_its_permit_and_leaves_other_reminders_unaffec
         Arc::new(MockActorFactory),
         SHORT_ATTEMPT,
     );
-    register(&storage, SCOPE_A, &state(SCOPE_A, &hung, "h", Some(3600), 0, at(0))).await;
-    register(&storage, SCOPE_A, &state(SCOPE_A, &healthy, "ok", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &hung, "h", Some(3600), 0, at(0)),
+    )
+    .await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &healthy, "ok", Some(3600), 0, at(0)),
+    )
+    .await;
 
     let report = dispatcher.poll_once(at(0)).await;
 
-    assert_eq!(report.claimed, 2, "the pass finished and both reminders were claimed");
+    assert_eq!(
+        report.claimed, 2,
+        "the pass finished and both reminders were claimed"
+    );
     let deliveries = drain(&mut received);
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].actor_id, healthy);
@@ -828,7 +1045,10 @@ async fn hung_send_times_out_frees_its_permit_and_leaves_other_reminders_unaffec
     );
     let kept = stored(&storage, SCOPE_A, &hung).await;
     assert_eq!(kept[0].fire_count, 0, "not delivered, so not advanced");
-    assert_eq!(fire_ms(&kept[0]), unix_ms(at(0)).unwrap() + duration_ms(CLAIM_LEASE));
+    assert_eq!(
+        fire_ms(&kept[0]),
+        unix_ms(at(0)).unwrap() + duration_ms(CLAIM_LEASE)
+    );
 }
 
 /// Reports every actor inactive and never finishes activating it.
@@ -879,20 +1099,43 @@ impl ActorFactory for HangingActivation {
 async fn hung_activation_times_out_without_sending_and_keeps_the_lease() {
     let storage = memory_storage().await;
     let (service, mut received) = RecordingService::new();
-    let actors = Arc::new(HangingActivation { started: AtomicUsize::new(0) });
-    let dispatcher = Rig::new(storage.clone(), service.clone(), actors.clone(), actors.clone(), SHORT_ATTEMPT);
+    let actors = Arc::new(HangingActivation {
+        started: AtomicUsize::new(0),
+    });
+    let dispatcher = Rig::new(
+        storage.clone(),
+        service.clone(),
+        actors.clone(),
+        actors.clone(),
+        SHORT_ATTEMPT,
+    );
     let actor = canonical("sleeper");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "wake", Some(3600), 0, at(0))).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "wake", Some(3600), 0, at(0)),
+    )
+    .await;
 
     let report = dispatcher.poll_once(at(0)).await;
 
     assert_eq!(report.claimed, 1);
     assert_eq!(actors.started.load(Ordering::SeqCst), 1);
-    assert_eq!(service.attempts.load(Ordering::SeqCst), 0, "an actor that did not activate gets no send");
+    assert_eq!(
+        service.attempts.load(Ordering::SeqCst),
+        0,
+        "an actor that did not activate gets no send"
+    );
     assert!(drain(&mut received).is_empty());
-    assert_eq!(dispatcher.dispatcher.permits.available_permits(), MAX_CONCURRENT_DELIVERIES);
+    assert_eq!(
+        dispatcher.dispatcher.permits.available_permits(),
+        MAX_CONCURRENT_DELIVERIES
+    );
     let kept = stored(&storage, SCOPE_A, &actor).await;
-    assert_eq!(fire_ms(&kept[0]), unix_ms(at(0)).unwrap() + duration_ms(CLAIM_LEASE));
+    assert_eq!(
+        fire_ms(&kept[0]),
+        unix_ms(at(0)).unwrap() + duration_ms(CLAIM_LEASE)
+    );
 }
 
 #[tokio::test]
@@ -903,11 +1146,21 @@ async fn one_tenant_cannot_take_more_than_its_share_of_a_pass() {
     let backlog = MAX_TENANT_DELIVERIES_PER_PASS + 6;
     for i in 0..backlog {
         let actor = canonical(&format!("a{i}"));
-        register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+        register(
+            &storage,
+            SCOPE_A,
+            &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0)),
+        )
+        .await;
     }
     for i in 0..3 {
         let actor = canonical(&format!("b{i}"));
-        register(&storage, SCOPE_B, &state(SCOPE_B, &actor, "r", Some(3600), 0, at(0))).await;
+        register(
+            &storage,
+            SCOPE_B,
+            &state(SCOPE_B, &actor, "r", Some(3600), 0, at(0)),
+        )
+        .await;
     }
 
     let first = dispatcher.poll_once(at(0)).await;
@@ -915,9 +1168,16 @@ async fn one_tenant_cannot_take_more_than_its_share_of_a_pass() {
     let delivered = drain(&mut received);
     let by_tenant = |tenant: &str| delivered.iter().filter(|d| d.tenant == tenant).count();
     assert_eq!(by_tenant("tenant-a"), MAX_TENANT_DELIVERIES_PER_PASS);
-    assert_eq!(by_tenant("tenant-b"), 3, "the small tenant is not starved by the large one");
+    assert_eq!(
+        by_tenant("tenant-b"),
+        3,
+        "the small tenant is not starved by the large one"
+    );
     assert_eq!(first.deferred, 6);
-    assert!(first.has_backlog(), "deferred work makes the service poll again at once");
+    assert!(
+        first.has_backlog(),
+        "deferred work makes the service poll again at once"
+    );
 
     let second = dispatcher.poll_once(at(0)).await;
     assert_eq!(drain(&mut received).len(), 6);
@@ -927,11 +1187,27 @@ async fn one_tenant_cannot_take_more_than_its_share_of_a_pass() {
 
 #[test]
 fn backlog_needs_both_pending_work_and_progress() {
-    let full = PassReport { due: DUE_BATCH_LIMIT, claimed: 1, deferred: 0 };
-    let deferred = PassReport { due: 10, claimed: 1, deferred: 2 };
+    let full = PassReport {
+        due: DUE_BATCH_LIMIT,
+        claimed: 1,
+        deferred: 0,
+    };
+    let deferred = PassReport {
+        due: 10,
+        claimed: 1,
+        deferred: 2,
+    };
     assert!(full.has_backlog() && deferred.has_backlog());
-    assert!(!PassReport { claimed: 0, ..full }.has_backlog(), "no claim, no progress, no spin");
-    assert!(!PassReport { due: 10, claimed: 10, deferred: 0 }.has_backlog());
+    assert!(
+        !PassReport { claimed: 0, ..full }.has_backlog(),
+        "no claim, no progress, no spin"
+    );
+    assert!(!PassReport {
+        due: 10,
+        claimed: 10,
+        deferred: 0
+    }
+    .has_backlog());
 }
 
 /// Generous failure bound for waits that complete at once when the code is right.
@@ -944,7 +1220,12 @@ async fn service_delivers_due_reminders_and_stops_on_shutdown() {
     let storage = memory_storage().await;
     let (service, mut received) = RecordingService::new();
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "due", Some(3600), 0, SystemTime::now())).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "due", Some(3600), 0, SystemTime::now()),
+    )
+    .await;
 
     let wake = Arc::new(Notify::new());
     let reminders = ReminderService::start_with_interval(
@@ -956,8 +1237,14 @@ async fn service_delivers_due_reminders_and_stops_on_shutdown() {
         NEVER,
     );
 
-    let delivery = tokio::time::timeout(WAIT_BOUND, received.recv()).await.unwrap().unwrap();
-    assert_eq!((delivery.tenant.as_str(), delivery.reminder.as_str()), ("tenant-a", "due"));
+    let delivery = tokio::time::timeout(WAIT_BOUND, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (delivery.tenant.as_str(), delivery.reminder.as_str()),
+        ("tenant-a", "due")
+    );
     tokio::time::timeout(WAIT_BOUND, reminders.shutdown())
         .await
         .expect("shutdown must not wait for the next tick");
@@ -980,15 +1267,31 @@ async fn registration_wake_up_polls_without_waiting_for_the_tick() {
     );
     // A sentinel proves the first poll has run, so the next poll can only come from the wake-up.
     let actor = canonical("a1");
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "first", Some(3600), 0, SystemTime::now())).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "first", Some(3600), 0, SystemTime::now()),
+    )
+    .await;
     wake.notify_one();
-    let first = tokio::time::timeout(WAIT_BOUND, received.recv()).await.unwrap().unwrap();
+    let first = tokio::time::timeout(WAIT_BOUND, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(first.reminder, "first");
 
-    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "second", Some(3600), 0, SystemTime::now())).await;
+    register(
+        &storage,
+        SCOPE_A,
+        &state(SCOPE_A, &actor, "second", Some(3600), 0, SystemTime::now()),
+    )
+    .await;
     wake.notify_one();
 
-    let second = tokio::time::timeout(WAIT_BOUND, received.recv()).await.unwrap().unwrap();
+    let second = tokio::time::timeout(WAIT_BOUND, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(second.reminder, "second");
     reminders.shutdown().await;
 }
@@ -1009,5 +1312,8 @@ async fn dropping_the_service_stops_its_task() {
 
     drop(reminders);
 
-    tokio::time::timeout(WAIT_BOUND, task).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT_BOUND, task)
+        .await
+        .unwrap()
+        .unwrap();
 }

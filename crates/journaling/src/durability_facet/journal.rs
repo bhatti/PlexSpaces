@@ -45,9 +45,9 @@ fn journal_error(e: impl std::fmt::Display) -> FacetError {
 impl DurabilityFacet {
     /// The attach state, or the error facet interceptors report when not attached.
     pub(super) fn attached_for_intercept(&self) -> Result<&Attached, FacetError> {
-        self.attached
-            .as_ref()
-            .ok_or_else(|| FacetError::InterceptionFailed("durability facet is not attached".to_string()))
+        self.attached.as_ref().ok_or_else(|| {
+            FacetError::InterceptionFailed("durability facet is not attached".to_string())
+        })
     }
 
     /// Journals a `MessageReceived` entry for `method` before it executes and opens the
@@ -88,7 +88,9 @@ impl DurabilityFacet {
     ) -> Result<(), FacetError> {
         let (result, error_message) = match processed {
             Processed::Success => (ProcessingResult::ProcessingResultSuccess, String::new()),
-            Processed::Failure(error) => (ProcessingResult::ProcessingResultError, error.to_string()),
+            Processed::Failure(error) => {
+                (ProcessingResult::ProcessingResultError, error.to_string())
+            }
         };
         let start = Instant::now();
         // Handlers answer their senders directly, so facets never see a reply payload.

@@ -25,8 +25,8 @@ use super::recorder::RegistrationRecorder;
 use crate::actor_instance::message_loop::LoopExitGuard;
 use crate::actor_instance::metrics::ActorLabels;
 use crate::actor_instance::state::{
-    begin_transition, can_start, can_stop, state_label, transition, ActorDiagnostics, LoopHandle, LoopStop,
-    ShutdownSignal,
+    begin_transition, can_start, can_stop, state_label, transition, ActorDiagnostics, LoopHandle,
+    LoopStop, ShutdownSignal,
 };
 
 const ALL_STATES: [ActorState; 10] = [
@@ -56,14 +56,21 @@ fn labels() -> ActorLabels {
 #[test]
 fn only_a_created_actor_can_start() {
     for state in ALL_STATES {
-        assert_eq!(can_start(&state), state == ActorState::ActorStateCreating, "{state:?}");
+        assert_eq!(
+            can_start(&state),
+            state == ActorState::ActorStateCreating,
+            "{state:?}"
+        );
     }
 }
 
 #[test]
 fn only_an_active_or_inactive_actor_can_stop() {
     for state in ALL_STATES {
-        let expected = matches!(&state, ActorState::ActorStateActive | ActorState::ActorStateInactive);
+        let expected = matches!(
+            &state,
+            ActorState::ActorStateActive | ActorState::ActorStateInactive
+        );
         assert_eq!(can_stop(&state), expected, "{state:?}");
     }
 }
@@ -86,7 +93,10 @@ async fn a_transition_is_recorded_under_the_state_the_actor_was_really_in() {
     transition(&state, &labels(), ActorState::ActorStateStopping).await;
 
     assert_eq!(*state.read().await, ActorState::ActorStateStopping);
-    assert_eq!(recorder.transitions(), vec![("Active".to_string(), "Stopping".to_string())]);
+    assert_eq!(
+        recorder.transitions(),
+        vec![("Active".to_string(), "Stopping".to_string())]
+    );
 }
 
 #[tokio::test]
@@ -95,14 +105,19 @@ async fn a_refused_transition_changes_nothing_and_reports_the_blocking_state() {
     let _guard = metrics::set_default_local_recorder(&recorder);
     let state = RwLock::new(ActorState::ActorStateStopping);
 
-    let refused = begin_transition(&state, &labels(), can_stop, ActorState::ActorStateStopping).await;
+    let refused =
+        begin_transition(&state, &labels(), can_stop, ActorState::ActorStateStopping).await;
     assert_eq!(refused, Err(ActorState::ActorStateStopping));
     assert!(recorder.transitions().is_empty());
 
     *state.write().await = ActorState::ActorStateActive;
-    let allowed = begin_transition(&state, &labels(), can_stop, ActorState::ActorStateStopping).await;
+    let allowed =
+        begin_transition(&state, &labels(), can_stop, ActorState::ActorStateStopping).await;
     assert_eq!(allowed, Ok(()));
-    assert_eq!(recorder.transitions(), vec![("Active".to_string(), "Stopping".to_string())]);
+    assert_eq!(
+        recorder.transitions(),
+        vec![("Active".to_string(), "Stopping".to_string())]
+    );
 }
 
 #[test]
@@ -111,7 +126,10 @@ fn a_new_actor_is_idle_for_exactly_the_time_since_creation() {
     let diagnostics = ActorDiagnostics::new_at(epoch);
 
     assert_eq!(diagnostics.since_last_message_at(epoch), Duration::ZERO);
-    assert_eq!(diagnostics.since_last_message_at(epoch + Duration::from_secs(12)), Duration::from_secs(12));
+    assert_eq!(
+        diagnostics.since_last_message_at(epoch + Duration::from_secs(12)),
+        Duration::from_secs(12)
+    );
 }
 
 #[test]
@@ -121,7 +139,10 @@ fn a_message_resets_the_idle_time() {
 
     diagnostics.touch_at(epoch + Duration::from_secs(5));
 
-    assert_eq!(diagnostics.since_last_message_at(epoch + Duration::from_secs(12)), Duration::from_secs(7));
+    assert_eq!(
+        diagnostics.since_last_message_at(epoch + Duration::from_secs(12)),
+        Duration::from_secs(7)
+    );
 }
 
 #[test]
@@ -130,7 +151,10 @@ fn idle_time_never_goes_negative() {
     let diagnostics = ActorDiagnostics::new_at(epoch);
     diagnostics.touch_at(epoch + Duration::from_secs(5));
 
-    assert_eq!(diagnostics.since_last_message_at(epoch + Duration::from_secs(3)), Duration::ZERO);
+    assert_eq!(
+        diagnostics.since_last_message_at(epoch + Duration::from_secs(3)),
+        Duration::ZERO
+    );
 }
 
 #[tokio::test]
@@ -142,14 +166,28 @@ async fn an_actor_idle_past_the_threshold_is_reported_stuck_until_it_handles_a_m
     let stuck = actor.health_at(epoch + Duration::from_secs(3600));
     assert!(!stuck.is_healthy());
 
-    actor.diagnostics.touch_at(epoch + Duration::from_secs(3600));
-    assert!(actor.health_at(epoch + Duration::from_secs(3601)).is_healthy());
+    actor
+        .diagnostics
+        .touch_at(epoch + Duration::from_secs(3600));
+    assert!(actor
+        .health_at(epoch + Duration::from_secs(3601))
+        .is_healthy());
 }
 
-fn loop_handle(task: tokio::task::AbortHandle) -> (LoopHandle, mpsc::Receiver<ShutdownSignal>, watch::Sender<bool>) {
+fn loop_handle(
+    task: tokio::task::AbortHandle,
+) -> (
+    LoopHandle,
+    mpsc::Receiver<ShutdownSignal>,
+    watch::Sender<bool>,
+) {
     let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
     let (done_tx, done_rx) = watch::channel(false);
-    (LoopHandle::new(task, shutdown_tx, Arc::new(Notify::new()), done_rx), shutdown_rx, done_tx)
+    (
+        LoopHandle::new(task, shutdown_tx, Arc::new(Notify::new()), done_rx),
+        shutdown_rx,
+        done_tx,
+    )
 }
 
 #[tokio::test]
@@ -161,11 +199,19 @@ async fn a_loop_that_exits_on_the_signal_is_not_cancelled_or_aborted() {
         let _exit = exit;
         shutdown_rx.recv().await;
     });
-    let handle = LoopHandle::new(task.abort_handle(), shutdown_tx, Arc::new(Notify::new()), done_rx);
+    let handle = LoopHandle::new(
+        task.abort_handle(),
+        shutdown_tx,
+        Arc::new(Notify::new()),
+        done_rx,
+    );
 
     handle.signal_shutdown(tokio::time::Instant::now());
 
-    assert_eq!(handle.stop(EVENT_TIMEOUT, EVENT_TIMEOUT).await, LoopStop::Exited);
+    assert_eq!(
+        handle.stop(EVENT_TIMEOUT, EVENT_TIMEOUT).await,
+        LoopStop::Exited
+    );
     task.await.expect("the loop returned on its own");
 }
 
@@ -184,9 +230,15 @@ async fn a_loop_that_reacts_to_cancellation_after_the_grace_period_is_not_aborte
     });
     let handle = LoopHandle::new(task.abort_handle(), shutdown_tx, cancel, done_rx);
 
-    assert_eq!(handle.stop(Duration::from_secs(5), Duration::from_secs(5)).await, LoopStop::Cancelled);
+    assert_eq!(
+        handle
+            .stop(Duration::from_secs(5), Duration::from_secs(5))
+            .await,
+        LoopStop::Cancelled
+    );
 
-    task.await.expect("the loop returned on its own after the cancellation");
+    task.await
+        .expect("the loop returned on its own after the cancellation");
 }
 
 #[tokio::test(start_paused = true)]
@@ -198,9 +250,19 @@ async fn a_loop_that_ignores_signal_and_cancellation_is_aborted() {
         let _exit = exit;
         std::future::pending::<()>().await;
     });
-    let handle = LoopHandle::new(task.abort_handle(), shutdown_tx, Arc::new(Notify::new()), done_rx);
+    let handle = LoopHandle::new(
+        task.abort_handle(),
+        shutdown_tx,
+        Arc::new(Notify::new()),
+        done_rx,
+    );
 
-    assert_eq!(handle.stop(Duration::from_secs(5), Duration::from_secs(5)).await, LoopStop::Aborted);
+    assert_eq!(
+        handle
+            .stop(Duration::from_secs(5), Duration::from_secs(5))
+            .await,
+        LoopStop::Aborted
+    );
 
     assert!(task.await.expect_err("aborted").is_cancelled());
 }
@@ -211,7 +273,10 @@ async fn a_dropped_completion_sender_counts_as_exited() {
     let (handle, _shutdown_rx, done_tx) = loop_handle(task.abort_handle());
     drop(done_tx);
 
-    assert_eq!(handle.stop(EVENT_TIMEOUT, EVENT_TIMEOUT).await, LoopStop::Exited);
+    assert_eq!(
+        handle.stop(EVENT_TIMEOUT, EVENT_TIMEOUT).await,
+        LoopStop::Exited
+    );
     task.abort();
 }
 

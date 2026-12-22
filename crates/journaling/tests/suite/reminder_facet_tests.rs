@@ -21,17 +21,17 @@
 //! The facet stores reminders; the node-level `ReminderService` delivers them, also after the
 //! facet that registered them is gone. Deliveries are awaited on a channel, never slept for.
 
+use crate::suite::test_ctx;
 use async_trait::async_trait;
 use plexspaces_actor::{
     ActorFactory, ActorId, ActorService, ActorStateChecker, Message, SpawnedActorRef,
 };
 use plexspaces_facet::Facet;
-use crate::suite::test_ctx;
+use plexspaces_journaling::ReminderStore;
 use plexspaces_journaling::{
     JournalStorage, ReminderError, ReminderFacet, ReminderRegistration, ReminderService,
     SqliteJournalStorage,
 };
-use plexspaces_journaling::ReminderStore;
 use plexspaces_proto::prost_types;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -71,7 +71,11 @@ struct AlwaysActive;
 
 #[async_trait]
 impl ActorStateChecker for AlwaysActive {
-    async fn is_actor_state_active(&self, _ctx: &plexspaces_actor::RequestContext, _actor_id: &ActorId) -> bool {
+    async fn is_actor_state_active(
+        &self,
+        _ctx: &plexspaces_actor::RequestContext,
+        _actor_id: &ActorId,
+    ) -> bool {
         true
     }
 }
@@ -255,6 +259,9 @@ async fn test_service_delivers_reminder_registered_by_a_detached_facet() {
         .expect("the node-level service must deliver the due reminder")
         .unwrap();
     assert_eq!(message.message_type, "ReminderFired");
-    assert_eq!(message.headers.get("reminder_name").unwrap(), "due-reminder");
+    assert_eq!(
+        message.headers.get("reminder_name").unwrap(),
+        "due-reminder"
+    );
     service.shutdown().await;
 }

@@ -55,7 +55,9 @@ impl DashboardServiceImpl {
     /// The `(offset, limit)` of a request under the common page rule; a negative offset or
     /// limit is `INVALID_ARGUMENT`.
     #[allow(clippy::result_large_err)] // tonic::Status is the canonical gRPC error type
-    pub(super) fn page_window(page_request: Option<&PageRequest>) -> Result<(usize, usize), Status> {
+    pub(super) fn page_window(
+        page_request: Option<&PageRequest>,
+    ) -> Result<(usize, usize), Status> {
         let (offset, limit) = page_request.map_or((0, 0), |p| (p.offset, p.limit));
         page_window(offset, limit).map_err(|e| Status::invalid_argument(e.to_string()))
     }
@@ -67,7 +69,11 @@ mod tests {
     use plexspaces_common::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
 
     fn page(offset: i32, limit: i32) -> PageRequest {
-        PageRequest { offset, limit, ..Default::default() }
+        PageRequest {
+            offset,
+            limit,
+            ..Default::default()
+        }
     }
 
     fn window(request: Option<&PageRequest>) -> Result<(usize, usize), tonic::Code> {
@@ -79,12 +85,21 @@ mod tests {
         assert_eq!(window(None), Ok((0, DEFAULT_PAGE_SIZE)));
         assert_eq!(window(Some(&page(0, 0))), Ok((0, DEFAULT_PAGE_SIZE)));
         assert_eq!(window(Some(&page(5, 7))), Ok((5, 7)));
-        assert_eq!(window(Some(&page(0, MAX_PAGE_SIZE as i32 + 1))), Ok((0, MAX_PAGE_SIZE)));
+        assert_eq!(
+            window(Some(&page(0, MAX_PAGE_SIZE as i32 + 1))),
+            Ok((0, MAX_PAGE_SIZE))
+        );
     }
 
     #[test]
     fn a_negative_offset_or_limit_is_invalid_argument() {
-        assert_eq!(window(Some(&page(-3, 0))), Err(tonic::Code::InvalidArgument));
-        assert_eq!(window(Some(&page(0, -1))), Err(tonic::Code::InvalidArgument));
+        assert_eq!(
+            window(Some(&page(-3, 0))),
+            Err(tonic::Code::InvalidArgument)
+        );
+        assert_eq!(
+            window(Some(&page(0, -1))),
+            Err(tonic::Code::InvalidArgument)
+        );
     }
 }

@@ -56,8 +56,14 @@ mod tests {
         assert_sum(&add(&instance, 1, 2).await, 1, 2);
 
         let state = state(&instance).await;
-        assert_eq!(state["calculation_count"], 2, "both calls must be counted: {state}");
-        assert_eq!(state["last_result"], 3.0, "last result must be add(1, 2): {state}");
+        assert_eq!(
+            state["calculation_count"], 2,
+            "both calls must be counted: {state}"
+        );
+        assert_eq!(
+            state["last_result"], 3.0,
+            "last result must be add(1, 2): {state}"
+        );
     }
 
     /// Test: After a handle() error reply, subsequent handle() calls still work.
@@ -68,13 +74,27 @@ mod tests {
     async fn test_recovery_after_handle_error() {
         let instance = create_instance("test-error-recovery").await;
 
-        let bad = call(&instance, "calculate", r#"{"operation":"bogus","operands":[1,2]}"#).await;
-        assert!(bad.contains("\"error\""), "unknown operation must answer with an error: {bad}");
-        assert!(!bad.contains("cannot enter"), "error reply must not be a re-entry trap: {bad}");
+        let bad = call(
+            &instance,
+            "calculate",
+            r#"{"operation":"bogus","operands":[1,2]}"#,
+        )
+        .await;
+        assert!(
+            bad.contains("\"error\""),
+            "unknown operation must answer with an error: {bad}"
+        );
+        assert!(
+            !bad.contains("cannot enter"),
+            "error reply must not be a re-entry trap: {bad}"
+        );
 
         assert_sum(&add(&instance, 5, 3).await, 5, 3);
 
         let state = state(&instance).await;
-        assert_eq!(state["calculation_count"], 1, "only the successful call counts: {state}");
+        assert_eq!(
+            state["calculation_count"], 1,
+            "only the successful call counts: {state}"
+        );
     }
 }

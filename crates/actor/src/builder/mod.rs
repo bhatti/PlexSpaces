@@ -16,41 +16,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # Actor Builder
+//! `ActorBuilder`: a fluent way to describe one actor (name, namespace, facets, config) and
+//! then `build()` it or `spawn()` it.
 //!
-//! ## Purpose
-//! Provides a fluent, builder-style API for creating actors with sensible defaults.
-//! This is part of Option C: Unified Actor Design - making the framework feel like ONE.
+//! The builder keeps an `ActorSpawnSpec` (the proto description of an actor, the same one the
+//! factory and gRPC use) plus Rust-only facet objects. `build` makes an unstarted actor;
+//! `spawn` also starts it on this node and registers it in the `ActorRegistry`.
 //!
-//! ## Design Principles
-//! - **Simplicity**: Sensible defaults, minimal required configuration
-//! - **Extensibility**: Add facets and capabilities via builder methods
-//! - **Consistency**: One way to create actors, regardless of type
+//! Invariant: facets are attached only after the actor has its final id, tenant and namespace,
+//! because a facet reads them when it is attached.
 //!
-//! ## Examples
+//! Most application code should use the SDK `spawn*` helpers instead of this builder.
 //!
-//! ### Simple Actor Creation
 //! ```rust,ignore
-//! use plexspaces_actor::ActorBuilder;
-//! use crate::Actor;
-//!
-//! struct MyBehavior;
-//! impl Actor for MyBehavior { /* ... */ }
-//!
-//! let actor = ActorBuilder::new(MyBehavior::new())
-//!     .with_name("my-actor")
-//     .build(service_locator, node_id)
-//     .await?;
-//! ```
-//!
-//! ### Actor with Facets
-//! `build()` and `spawn()` attach the declared facets once the actor carries its final id and
-//! context.
-//! ```rust,ignore
-//! let actor_ref = ActorBuilder::new(MyBehavior::new())
+//! let actor_ref = ActorBuilder::new(Box::new(MyBehavior::new()))
 //!     .with_name("durable-counter")
-//!     .with_facet(Facet::durability(DurabilityConfig::default()))
-//!     .with_facet(Facet::virtual_actor(VirtualActorConfig::default()))
+//!     .with_facet(durability_facet)
 //!     .spawn(&ctx, service_locator)
 //!     .await?;
 //! ```
@@ -60,17 +41,8 @@ use plexspaces_proto::actor::v1::{ActorSpawnSpec, ActorVisibility};
 use plexspaces_proto::v1::actor::ActorConfig;
 use std::collections::HashMap;
 
-/// Builder for creating actors with a fluent API
-///
-/// ## Purpose
-/// Simplifies actor creation by providing sensible defaults and a fluent interface.
-/// This is the unified way to create actors in PlexSpaces.
-///
-/// ## Design
-/// - Uses builder pattern for configuration
-/// - Uses [`ActorSpawnSpec`] as the configuration source of truth
-/// - Supports facet-based extensibility
-/// - Single entry point for all actor types
+/// Fluent builder for one actor. The [`ActorSpawnSpec`] is the single source of truth for its
+/// configuration; facets are kept separately because they are Rust objects, not proto data.
 pub struct ActorBuilder {
     behavior: Box<dyn Actor>,
     spawn_spec: ActorSpawnSpec,
@@ -78,15 +50,8 @@ pub struct ActorBuilder {
 }
 
 impl ActorBuilder {
-    /// Create a new actor builder with the given behavior
-    ///
-    /// ## Arguments
-    /// * `behavior` - The actor behavior implementation
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = ActorBuilder::new(MyBehavior::new());
-    /// ```
+    /// Starts a builder around `behavior`, with public visibility and no name yet (a ULID is
+    /// generated at build time).
     pub fn new(behavior: Box<dyn Actor>) -> Self {
         Self {
             behavior,
@@ -107,19 +72,8 @@ impl ActorBuilder {
         }
     }
 
-    /// Create an actor builder pre-populated from an [`ActorSpawnSpec`].
-    ///
-    /// ## Purpose
-    /// Primary entry point when the caller already has an `ActorSpawnSpec` (e.g. from
-    /// `VirtualActorMetadata.spec` during reactivation). The returned builder is configured
-    /// with identity, namespace, tenant_id, config, and labels from the spec; the caller can
-    /// further override via the existing `with_*` setters.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = ActorBuilder::from_spec(Box::new(MyBehavior), spec);
-    /// let actor = builder.build(service_locator, node_id).await?;
-    /// ```
+    /// Starts a builder from an existing [`ActorSpawnSpec`] (for example the spec stored for a
+    /// virtual actor). The `with_*` setters can still override its fields.
     pub fn from_spec(
         behavior: Box<dyn Actor>,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
@@ -131,10 +85,9 @@ impl ActorBuilder {
         }
     }
 
-    /// Snapshot builder fields into an [`ActorSpawnSpec`] for factory / RPC boundaries.
-    ///
-    /// `runtime_actor_type` must be the resolved behavior class (for example after virtual-name
-    /// resolution), matching [`ActorFactory`] expectations.
+    /// Copies the builder's spec for a factory or RPC call. `runtime_actor_type` must be the
+    /// resolved behavior class (for example after virtual-name resolution); an empty string
+    /// keeps the spec's own type.
     pub fn to_spawn_spec(&self, runtime_actor_type: impl Into<String>) -> ActorSpawnSpec {
         let mut spec = self.spawn_spec.clone();
         let actor_type = runtime_actor_type.into();
@@ -146,12 +99,12 @@ impl ActorBuilder {
         spec
     }
 
-    /// Consume the builder into `(spec, behavior, runtime_facets)` without creating a mailbox.
+    /// Splits the builder into `(spec, behavior, runtime_facets)` without creating a mailbox.
     ///
     /// Use with [`ActorFactory::spawn_actor`](crate::ActorFactory::spawn_actor) when the
     /// behavior is created from [`crate::BehaviorRegistry`], or with
     /// [`ActorFactoryImpl::spawn_built_actor_impl`](crate::ActorFactoryImpl::spawn_built_actor_impl)
-    /// when the caller already holds a concrete [`Actor`](crate::Actor). Proto facets
+    /// when the caller already holds a concrete [`Actor`]. Proto facets
     /// belong on [`ActorSpawnSpec::facets`](plexspaces_proto::actor::v1::ActorSpawnSpec::facets);
     /// this type’s `facets` vector is Rust-only instantiated facets.
     pub fn into_spawn_inputs(
@@ -168,16 +121,8 @@ impl ActorBuilder {
         (spec, behavior, facets)
     }
 
-    /// Set the actor name used by runtime-owned ActorId construction.
-    ///
-    /// ## Arguments
-    /// * `name` - Stable actor name component
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = ActorBuilder::new(MyBehavior::new())
-    ///     .with_name("counter-actor");
-    /// ```
+    /// Sets the name part of the actor id. Keep it stable: the same name addresses the same
+    /// actor.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         let mut identity = self.spawn_spec.identity.take().unwrap_or_default();
         identity.name = name.into();
@@ -185,56 +130,24 @@ impl ActorBuilder {
         self
     }
 
-    /// Set the namespace for this actor
-    ///
-    /// ## Arguments
-    /// * `namespace` - Namespace string (default: "default")
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = ActorBuilder::new(MyBehavior::new())
-    ///     .with_namespace("production");
-    /// ```
+    /// Sets the namespace (grouping inside a tenant). `build` uses `"default"` if unset;
+    /// `spawn` overwrites it with the namespace of its `ctx`.
     pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
         self.spawn_spec.namespace = namespace.into();
         self
     }
 
-    /// Set tenant ID for multi-tenancy
-    ///
-    /// ## Arguments
-    /// * `tenant_id` - Tenant identifier (empty string if auth disabled)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = ActorBuilder::new(MyBehavior::new())
-    ///     .with_tenant_id("tenant-123");
-    /// ```
+    /// Sets the tenant (isolation boundary). `spawn` overwrites it with the tenant of its `ctx`.
     pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
         self.spawn_spec.tenant_id = tenant_id.into();
         self
     }
 
-    /// Enable durability facet for this actor (convenience method)
+    /// Records `facet.durability.enabled = true` in the actor config properties.
     ///
-    /// ## Purpose
-    /// Adds durability/journaling capability to the actor. The facet will be attached
-    /// after the actor is built using in-memory storage by default.
-    ///
-    /// ## Note
-    /// This is a convenience method. For production use with persistent storage,
-    /// attach the facet manually after building the actor.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let actor = ActorBuilder::new(MyBehavior::new())
-    ///     .with_name("durable-counter")
-    ///     .with_durability()
-    ///     .build(service_locator, node_id)
-    ///     .await?;
-    /// ```
+    /// This only sets a flag. No code under `crates/` reads it and it attaches no facet, so to
+    /// get durability pass a `DurabilityFacet` to [`Self::with_facet`].
     pub fn with_durability(mut self) -> Self {
-        // Store durability config in actor config properties
         let mut config = self.spawn_spec.config.take().unwrap_or_default();
         config.properties.insert(
             "facet.durability.enabled".to_string(),
@@ -247,17 +160,10 @@ impl ActorBuilder {
         self
     }
 
-    /// Attach a facet to this actor
+    /// Adds a facet (a pluggable capability such as durability or a timer). It is attached by
+    /// `build()` and `spawn()`, once the actor has its final id and context.
     ///
-    /// ## Purpose
-    /// Adds a facet (e.g., DurabilityFacet, VirtualActorFacet) to the actor.
-    /// Facets are attached by `build()` and `spawn()`, once the actor carries its final id and
-    /// context.
-    ///
-    /// ## Arguments
-    /// * `facet` - The facet to attach (e.g., DurabilityFacet, VirtualActorFacet)
-    ///
-    /// ## Example
+    /// # Examples
     /// ```rust,ignore
     /// use plexspaces_journaling::{DurabilityFacet, SqliteJournalStorage};
     ///
@@ -268,7 +174,7 @@ impl ActorBuilder {
     ///     50,
     /// ));
     ///
-    /// let actor_ref = ActorBuilder::new(MyBehavior::new())
+    /// let actor_ref = ActorBuilder::new(Box::new(MyBehavior::new()))
     ///     .with_name("my-actor")
     ///     .with_facet(durability_facet)
     ///     .spawn(&ctx, service_locator)
@@ -279,22 +185,12 @@ impl ActorBuilder {
         self
     }
 
-    /// Enable virtual actor facet for this actor (convenience method)
+    /// Records `facet.virtual_actor.enabled = true` in the actor config properties.
     ///
-    /// ## Purpose
-    /// Makes the actor a virtual actor (Orleans-style) with automatic
-    /// activation/deactivation based on idle timeout.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let actor = ActorBuilder::new(MyBehavior::new())
-    ///     .with_name("user-actor")
-    ///     .with_virtual_actor()
-    ///     .build(service_locator, node_id)
-    ///     .await?;
-    /// ```
+    /// Like [`Self::with_durability`], this only sets a flag that nothing under `crates/` reads.
+    /// To make the actor virtual (activated on demand, passivated when idle), pass a
+    /// virtual actor facet to [`Self::with_facet`].
     pub fn with_virtual_actor(mut self) -> Self {
-        // Store virtual actor config in actor config properties
         let mut config = self.spawn_spec.config.take().unwrap_or_default();
         config.properties.insert(
             "facet.virtual_actor.enabled".to_string(),
@@ -307,47 +203,17 @@ impl ActorBuilder {
         self
     }
 
-    /// Set the actor configuration (from proto)
-    ///
-    /// ## Arguments
-    /// * `config` - Actor configuration (resource requirements, shard groups, etc.)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let mut actor_config = ActorConfig::default();
-    /// actor_config.resource_requirements = Some(resource_requirements);
-    /// let builder = ActorBuilder::new(MyBehavior::new())
-    ///     .with_config(Some(actor_config));
-    /// ```
+    /// Replaces the proto [`ActorConfig`] (mailbox size, resources, shard groups, ...).
     pub fn with_config(mut self, config: Option<ActorConfig>) -> Self {
         self.spawn_spec.config = config;
         self
     }
 
-    /// Set resource requirements (convenience method)
+    /// Records CPU and memory limits in the config properties, adds `labels` to the spec, and
+    /// sets the actor groups (shard groups) of the config.
     ///
-    /// ## Arguments
-    /// * `cpu_cores` - CPU cores (converted to CPU percent, assuming 100% per core)
-    /// * `memory_bytes` - Memory in bytes
-    /// * `disk_bytes` - Disk space in bytes (stored in config properties)
-    /// * `gpu_count` - GPU count (stored in config properties)
-    /// * `labels` - Labels map (stored in config properties)
-    /// * `actor_groups` - Shard groups list (stored in config properties)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let actor_ref = ActorBuilder::new(Box::new(MyBehavior))
-    ///     .with_resource_requirements(
-    ///         2.0,  // 2 CPU cores
-    ///         1024 * 1024 * 1024,  // 1GB memory
-    ///         0,  // No disk
-    ///         0,  // No GPU
-    ///         HashMap::new(),
-    ///         vec![],
-    ///     )
-    ///     .spawn(service_locator)
-    ///     .await?;
-    /// ```
+    /// `cpu_cores` becomes a percent (100 per core). `_disk_bytes` and `_gpu_count` are accepted
+    /// but ignored today.
     pub fn with_resource_requirements(
         mut self,
         cpu_cores: f64,
@@ -358,10 +224,8 @@ impl ActorBuilder {
         actor_groups: Vec<String>,
     ) -> Self {
         use crate::resource::ResourceContract;
-        // Convert CPU cores to CPU percent (assuming 100% per core)
         let max_cpu_percent = (cpu_cores * 100.0) as f32;
 
-        // Create ResourceContract
         let _resource_contract = ResourceContract {
             max_cpu_percent,
             max_memory_bytes: memory_bytes as u64,
@@ -373,11 +237,8 @@ impl ActorBuilder {
             }),
         };
 
-        // Get or create ActorConfig
         let mut config = self.spawn_spec.config.take().unwrap_or_default();
 
-        // Set resource contract in config (if ActorConfig has this field)
-        // For now, store in properties
         use prost_types::Any;
         config.properties.insert(
             "resource.max_cpu_percent".to_string(),
@@ -402,38 +263,19 @@ impl ActorBuilder {
         self
     }
 
-    /// Configure actor to use a WASM module for implementation
+    /// Records the WASM module name, version and SHA-256 hash in the config properties
+    /// (`wasm.module.*`).
     ///
-    /// ## Purpose
-    /// Enables polyglot actors by specifying a WASM module that implements
-    /// the actor behavior. The module must be deployed to the cluster first.
-    ///
-    /// ## Arguments
-    /// * `module_name` - Name of the WASM module (e.g., "counter-actor")
-    /// * `module_version` - Module version (semantic versioning, e.g., "1.0.0")
-    /// * `module_hash` - SHA-256 hash of the module for cache lookup
-    ///
-    /// ## Design Notes
-    /// - WASM module info is stored in ActorConfig metadata/labels
-    /// - Module must be deployed via WasmRuntimeService before actor creation
-    /// - Module is content-addressed by hash for efficient caching
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let builder = ActorBuilder::new(MyBehavior::new())
-    ///     .with_name("wasm-counter")
-    ///     .with_wasm_module("counter-actor", "1.0.0", "abc123...");
-    /// ```
+    /// The module must already be deployed. No code under `crates/` reads these keys; the
+    /// factory finds WASM behaviors through the behavior registry instead.
     pub fn with_wasm_module(
         mut self,
         module_name: impl Into<String>,
         module_version: impl Into<String>,
         module_hash: impl Into<String>,
     ) -> Self {
-        // Get or create ActorConfig
         let mut config = self.spawn_spec.config.take().unwrap_or_default();
 
-        // Store WASM module info in properties map
         use prost_types::Any;
 
         config.properties.insert(

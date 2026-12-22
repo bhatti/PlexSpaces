@@ -57,7 +57,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<MonitorActorResponse>, Status> {
         self.check_accepting_requests().await?;
         let routing_ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
 
         let req = request.into_inner();
@@ -87,7 +91,11 @@ impl ActorServiceImpl {
     ) -> Result<Response<Empty>, Status> {
         self.check_accepting_requests().await?;
         let routing_ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
 
@@ -132,7 +140,9 @@ impl ActorServiceImpl {
             .parse_canonical_actor_id(&req.actor_id)
             .map_err(|_| Status::invalid_argument("Invalid actor_id"))?;
 
-        let routing_ctx = self.caller_context(&metadata, &extensions, &Default::default()).await?;
+        let routing_ctx = self
+            .caller_context(&metadata, &extensions, &Default::default())
+            .await?;
         authorize_operands(&routing_ctx, &[&supervisor_id, &terminated_id])?;
 
         let registry = self.get_actor_registry().await;
@@ -144,15 +154,21 @@ impl ActorServiceImpl {
         // An exit signal comes only from a peer this node linked the actor to: without a link
         // any caller of the namespace could kill the actor with a forged `__EXIT__`.
         if req.is_link_signal
-            && !registry.get_links(&routing_ctx, &supervisor_id).await.contains(&terminated_id)
+            && !registry
+                .get_links(&routing_ctx, &supervisor_id)
+                .await
+                .contains(&terminated_id)
         {
             return Err(Status::failed_precondition(NOT_LINKED));
         }
         // A DOWN comes only for a monitor this node issued, and answers it once.
         if !req.is_link_signal
-            && !registry
-                .actor_monitor()
-                .forget_outgoing_monitor(&routing_ctx, &supervisor_id, &terminated_id, &req.monitor_ref)
+            && !registry.actor_monitor().forget_outgoing_monitor(
+                &routing_ctx,
+                &supervisor_id,
+                &terminated_id,
+                &req.monitor_ref,
+            )
         {
             return Err(Status::failed_precondition(NOT_MONITORED));
         }
@@ -173,12 +189,23 @@ impl ActorServiceImpl {
     ) -> Result<Response<LinkActorResponse>, Status> {
         self.check_accepting_requests().await?;
         let routing_ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
-        self.get_actor_registry().await.link(&routing_ctx, &a, &b).await.map_err(Status::from)?;
-        Ok(Response::new(LinkActorResponse { request_id: req.request_id, success: true }))
+        self.get_actor_registry()
+            .await
+            .link(&routing_ctx, &a, &b)
+            .await
+            .map_err(Status::from)?;
+        Ok(Response::new(LinkActorResponse {
+            request_id: req.request_id,
+            success: true,
+        }))
     }
 
     /// The peer half of a link another node issued: records this node's half and calls nobody
@@ -189,12 +216,23 @@ impl ActorServiceImpl {
     ) -> Result<Response<LinkActorResponse>, Status> {
         self.check_accepting_requests().await?;
         let routing_ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
-        self.get_actor_registry().await.link_from_peer(&routing_ctx, &a, &b).await.map_err(Status::from)?;
-        Ok(Response::new(LinkActorResponse { request_id: req.request_id, success: true }))
+        self.get_actor_registry()
+            .await
+            .link_from_peer(&routing_ctx, &a, &b)
+            .await
+            .map_err(Status::from)?;
+        Ok(Response::new(LinkActorResponse {
+            request_id: req.request_id,
+            success: true,
+        }))
     }
 
     pub(super) async fn unlink_actor_rpc(
@@ -203,12 +241,23 @@ impl ActorServiceImpl {
     ) -> Result<Response<UnlinkActorResponse>, Status> {
         self.check_accepting_requests().await?;
         let routing_ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
-        self.get_actor_registry().await.unlink(&routing_ctx, &a, &b).await.map_err(Status::from)?;
-        Ok(Response::new(UnlinkActorResponse { request_id: req.request_id, success: true }))
+        self.get_actor_registry()
+            .await
+            .unlink(&routing_ctx, &a, &b)
+            .await
+            .map_err(Status::from)?;
+        Ok(Response::new(UnlinkActorResponse {
+            request_id: req.request_id,
+            success: true,
+        }))
     }
 
     /// The peer half of an unlink another node issued (see [`Self::peer_link_actor_rpc`]).
@@ -218,12 +267,23 @@ impl ActorServiceImpl {
     ) -> Result<Response<UnlinkActorResponse>, Status> {
         self.check_accepting_requests().await?;
         let routing_ctx = self
-            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .caller_context(
+                request.metadata(),
+                request.extensions(),
+                &Default::default(),
+            )
             .await?;
         let req = request.into_inner();
         let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
-        self.get_actor_registry().await.unlink_from_peer(&routing_ctx, &a, &b).await.map_err(Status::from)?;
-        Ok(Response::new(UnlinkActorResponse { request_id: req.request_id, success: true }))
+        self.get_actor_registry()
+            .await
+            .unlink_from_peer(&routing_ctx, &a, &b)
+            .await
+            .map_err(Status::from)?;
+        Ok(Response::new(UnlinkActorResponse {
+            request_id: req.request_id,
+            success: true,
+        }))
     }
 
     /// Parses the two operands of a link or unlink and authorizes their namespaces.

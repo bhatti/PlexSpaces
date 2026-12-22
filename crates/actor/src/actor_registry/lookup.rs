@@ -202,7 +202,8 @@ impl ActorRegistry {
         if ids.is_empty() {
             return None;
         }
-        ids.get_index(rand::thread_rng().gen_range(0..ids.len())).cloned()
+        ids.get_index(rand::thread_rng().gen_range(0..ids.len()))
+            .cloned()
     }
 
     /// The live actor of `actor_type` named `name` in the scope of `ctx`, if any.

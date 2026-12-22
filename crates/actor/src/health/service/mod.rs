@@ -16,28 +16,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Health Monitoring Service
+//! The node's health reporter: Kubernetes-style startup, liveness and readiness probes, the
+//! standard `grpc.health.v1` answers, and graceful shutdown with request draining.
 //!
-//! ## Purpose
-//! Implements standard gRPC Health Checking Protocol + Kubernetes-style probes
-//! for PlexSpaces nodes.
-//!
-//! ## Architecture Context
-//! The reporter tracks node health and answers probes from a shared cache of the readiness
-//! checkers' results. An optional background evaluator ([`PlexSpacesHealthReporter::run_evaluator`])
+//! How it works: the reporter answers probes from a shared cache of the readiness checkers'
+//! results. An optional background evaluator ([`PlexSpacesHealthReporter::run_evaluator`])
 //! keeps the cache fresh and, with the lifecycle events, publishes status changes on a `watch`
-//! channel ([`PlexSpacesHealthReporter::subscribe`]) that `Watch` streams follow; probes
-//! re-run the checkers themselves when the cache is stale, so nothing depends on the evaluator
-//! being alive (see the `evaluation` module for the decisions and rejected alternatives). It
-//! provides:
-//! - Standard `grpc.health.v1.Health` service for K8s integration
-//! - Startup/Liveness/Readiness probe semantics
-//! - Graceful shutdown with request draining
-//! - Extended health diagnostics (PlexSpaces-specific)
+//! channel ([`PlexSpacesHealthReporter::subscribe`]) that `Watch` streams follow. Probes re-run
+//! the checkers themselves when the cache is stale, so nothing depends on the evaluator being
+//! alive (see the `evaluation` module for the decisions and rejected alternatives).
 //!
-//! ## Design
-//! Uses `tonic-health` crate for standard gRPC health protocol, extended with
-//! PlexSpaces-specific health tracking via proto-defined `NodeHealthState`.
+//! The node (`plexspaces_node::Node`) owns the reporter. Data models are in
+//! `proto/plexspaces/v1/system.proto`.
 //!
 //! ## Probe counters
 //! `plexspaces_node_liveness_checks_total` and `plexspaces_node_readiness_checks_total` count
@@ -54,14 +44,6 @@
 //! ## Probe names
 //! `Check` and `Watch` understand the service names `liveness`, `readiness` and `startup` in
 //! addition to the empty (overall) name; see `HealthSnapshot::status_of`.
-//!
-//! ## Key Components
-//! - [`PlexSpacesHealthReporter`]: Tracks node health state and reports to K8s
-//! - Probe checks: Startup (initialization), Liveness (alive), Readiness (ready)
-//!
-//! ## See Also
-//! - `plexspaces_node::Node`: the node this service monitors
-//! - `proto/plexspaces/v1/system.proto`: Proto definitions for health messages
 //!
 //! ## Module map
 //! - `reporter`: the [`PlexSpacesHealthReporter`] state, construction and `HealthReporter` impl.

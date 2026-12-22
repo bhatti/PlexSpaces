@@ -27,9 +27,9 @@ use super::recorder::RegistrationRecorder;
 use crate::actor_instance::metrics::{
     error_kind, facet_error_kind, report_facet_errors, ActorHotMetrics, ActorLabels,
 };
-use crate::actor_registry::{MessageTypeLabels, MAX_MESSAGE_TYPE_LABELS, OTHER_MESSAGE_TYPE_LABEL};
 use crate::actor_instance::process_message::report_after_method_error;
 use crate::actor_instance::state::{ActorDiagnostics, ActorMutableState};
+use crate::actor_registry::{MessageTypeLabels, MAX_MESSAGE_TYPE_LABELS, OTHER_MESSAGE_TYPE_LABEL};
 
 fn labels() -> ActorLabels {
     let context = ActorContext::new(
@@ -57,20 +57,29 @@ const DIAGNOSTICS_SIZE_BUDGET: usize = 128;
 #[test]
 fn actor_mutable_state_stack_size_is_compact() {
     let size = std::mem::size_of::<ActorMutableState>();
-    assert!(size <= MUTABLE_STATE_SIZE_BUDGET, "ActorMutableState is {size} B, budget {MUTABLE_STATE_SIZE_BUDGET} B");
+    assert!(
+        size <= MUTABLE_STATE_SIZE_BUDGET,
+        "ActorMutableState is {size} B, budget {MUTABLE_STATE_SIZE_BUDGET} B"
+    );
 }
 
 /// ActorInstance is a thin handle: all heavy state is behind Arc or a box.
 #[test]
 fn actor_instance_stack_size_is_within_budget() {
     let size = std::mem::size_of::<ActorInstance>();
-    assert!(size <= INSTANCE_SIZE_BUDGET, "ActorInstance is {size} B, budget {INSTANCE_SIZE_BUDGET} B");
+    assert!(
+        size <= INSTANCE_SIZE_BUDGET,
+        "ActorInstance is {size} B, budget {INSTANCE_SIZE_BUDGET} B"
+    );
 }
 
 #[test]
 fn diagnostics_allocation_holds_the_lock_and_the_timestamp() {
     let size = std::mem::size_of::<ActorDiagnostics>();
-    assert!(size <= DIAGNOSTICS_SIZE_BUDGET, "ActorDiagnostics is {size} B, budget {DIAGNOSTICS_SIZE_BUDGET} B");
+    assert!(
+        size <= DIAGNOSTICS_SIZE_BUDGET,
+        "ActorDiagnostics is {size} B, budget {DIAGNOSTICS_SIZE_BUDGET} B"
+    );
 }
 
 #[test]
@@ -78,19 +87,35 @@ fn error_kind_keeps_only_the_variant_name() {
     let error = ActorError::BehaviorError("user-1234 exploded".to_string());
 
     assert_eq!(error_kind(&error), "BehaviorError");
-    assert_eq!(error_kind(&"free text"), "unknown", "a value without a variant name never yields an empty label");
+    assert_eq!(
+        error_kind(&"free text"),
+        "unknown",
+        "a value without a variant name never yields an empty label"
+    );
 }
 
 #[test]
 fn facet_error_kinds_are_a_closed_set() {
     let cases = [
         (FacetError::NotFound("x".into()), "not_found"),
-        (FacetError::ConfigurationError("x".into()), "configuration_error"),
+        (
+            FacetError::ConfigurationError("x".into()),
+            "configuration_error",
+        ),
         (FacetError::AlreadyAttached("x".into()), "already_attached"),
         (FacetError::InvalidConfig("x".into()), "invalid_config"),
-        (FacetError::AttachmentFailed("x".into()), "attachment_failed"),
-        (FacetError::DetachmentFailed("x".into()), "detachment_failed"),
-        (FacetError::InterceptionFailed("x".into()), "interception_failed"),
+        (
+            FacetError::AttachmentFailed("x".into()),
+            "attachment_failed",
+        ),
+        (
+            FacetError::DetachmentFailed("x".into()),
+            "detachment_failed",
+        ),
+        (
+            FacetError::InterceptionFailed("x".into()),
+            "interception_failed",
+        ),
     ];
     for (error, kind) in cases {
         assert_eq!(facet_error_kind(&error), kind);
@@ -122,8 +147,15 @@ fn message_type_labels_are_bounded_per_scope_across_actors() {
     let overflow = second.slot("only-the-second-actor-sends-this");
     assert_eq!(second.label(overflow), OTHER_MESSAGE_TYPE_LABEL);
     let shared = second.slot("type-3");
-    assert_eq!(second.label(shared), "type-3", "types admitted by a sibling stay usable");
-    assert_eq!(second.tracked_labels(), vec![OTHER_MESSAGE_TYPE_LABEL, "type-3"]);
+    assert_eq!(
+        second.label(shared),
+        "type-3",
+        "types admitted by a sibling stay usable"
+    );
+    assert_eq!(
+        second.tracked_labels(),
+        vec![OTHER_MESSAGE_TYPE_LABEL, "type-3"]
+    );
 }
 
 #[test]
@@ -137,7 +169,11 @@ fn message_type_labels_are_bounded_per_actor() {
     assert_eq!(hot.label(known), "type-0");
     let overflow = hot.slot("brand-new");
     assert_eq!(hot.label(overflow), OTHER_MESSAGE_TYPE_LABEL);
-    assert_eq!(hot.slot("another-new"), overflow, "all overflow types share one slot");
+    assert_eq!(
+        hot.slot("another-new"),
+        overflow,
+        "all overflow types share one slot"
+    );
     assert_eq!(hot.tracked_labels().len(), MAX_MESSAGE_TYPE_LABELS + 1);
 }
 
@@ -167,7 +203,11 @@ fn outcome_series_are_registered_on_first_use_under_the_bounded_label() {
         .into_iter()
         .filter(|(name, _)| name == "plexspaces_actor_messages_short_circuited_total")
         .collect();
-    assert_eq!(short_circuit_series.len(), 2, "one series per bounded label");
+    assert_eq!(
+        short_circuit_series.len(),
+        2,
+        "one series per bounded label"
+    );
 }
 
 /// Every actor-loop series carries tenant and namespace plus a closed or bounded label; the
@@ -178,9 +218,16 @@ fn actor_series_carry_exactly_the_documented_label_keys() {
 
     let series = series_label_keys(|| {
         let labels = labels();
-        labels.counter_with("plexspaces_actor_init_total", "outcome", "success").increment(1);
+        labels
+            .counter_with("plexspaces_actor_init_total", "outcome", "success")
+            .increment(1);
         labels.record_transition("Creating", "Activating");
-        report_facet_errors(&labels, &runtime_actor_id("worker"), "on_detach", &[FacetError::NotFound("f".into())]);
+        report_facet_errors(
+            &labels,
+            &runtime_actor_id("worker"),
+            "on_detach",
+            &[FacetError::NotFound("f".into())],
+        );
 
         let mut hot = hot_metrics();
         let slot = hot.slot("call");
@@ -202,18 +249,50 @@ fn actor_series_carry_exactly_the_documented_label_keys() {
     };
     let expected = [
         ("plexspaces_actor_init_total", with(&["outcome"])),
-        ("plexspaces_actor_state_transitions_total", with(&["from", "to"])),
-        ("plexspaces_actor_facet_hook_errors_total", with(&["operation", "reason"])),
-        ("plexspaces_actor_messages_received_total", with(&["message_type"])),
-        ("plexspaces_actor_messages_processed_total", with(&["message_type", "outcome"])),
-        ("plexspaces_actor_messages_short_circuited_total", with(&["message_type"])),
-        ("plexspaces_actor_messages_rejected_total", with(&["facet", "code"])),
-        ("plexspaces_actor_message_processing_errors_total", with(&["message_type", "reason"])),
-        ("plexspaces_actor_facet_intercept_errors_total", with(&["reason"])),
-        ("plexspaces_actor_message_processing_duration_seconds", scope.clone()),
+        (
+            "plexspaces_actor_state_transitions_total",
+            with(&["from", "to"]),
+        ),
+        (
+            "plexspaces_actor_facet_hook_errors_total",
+            with(&["operation", "reason"]),
+        ),
+        (
+            "plexspaces_actor_messages_received_total",
+            with(&["message_type"]),
+        ),
+        (
+            "plexspaces_actor_messages_processed_total",
+            with(&["message_type", "outcome"]),
+        ),
+        (
+            "plexspaces_actor_messages_short_circuited_total",
+            with(&["message_type"]),
+        ),
+        (
+            "plexspaces_actor_messages_rejected_total",
+            with(&["facet", "code"]),
+        ),
+        (
+            "plexspaces_actor_message_processing_errors_total",
+            with(&["message_type", "reason"]),
+        ),
+        (
+            "plexspaces_actor_facet_intercept_errors_total",
+            with(&["reason"]),
+        ),
+        (
+            "plexspaces_actor_message_processing_duration_seconds",
+            scope.clone(),
+        ),
         ("plexspaces_actor_ping_total", scope),
     ];
-    assert_eq!(series.len(), expected.len(), "unexpected series: {:?}", series.keys());
+    assert_eq!(
+        series.len(),
+        expected.len(),
+        "unexpected series: {:?}",
+        series.keys()
+    );
     for (name, key_set) in expected {
         assert_eq!(series[name], [key_set], "{name}");
     }
@@ -224,8 +303,15 @@ fn actor_series_carry_exactly_the_documented_label_keys() {
 #[test]
 fn after_method_errors_are_counted_with_bounded_labels() {
     let id = runtime_actor_id("failing-after");
-    let service_locator: Arc<dyn crate::ServiceLocator> = Arc::new(crate::TestServiceLocatorStub::new());
-    let context = ActorContext::new("test-node".to_string(), "tenant-a".to_string(), "ns-a".to_string(), service_locator, None);
+    let service_locator: Arc<dyn crate::ServiceLocator> =
+        Arc::new(crate::TestServiceLocatorStub::new());
+    let context = ActorContext::new(
+        "test-node".to_string(),
+        "tenant-a".to_string(),
+        "ns-a".to_string(),
+        service_locator,
+        None,
+    );
     let recorder = RegistrationRecorder::default();
     let error = FacetError::InterceptionFailed("journal down".to_string());
 
@@ -241,7 +327,11 @@ fn after_method_errors_are_counted_with_bounded_labels() {
         assert_eq!(name, "plexspaces_actor_after_method_errors_total");
         let keys: Vec<&str> = labels.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys.len(), 3, "{keys:?}");
-        assert!(keys.contains(&"tenant_id") && keys.contains(&"namespace") && keys.contains(&"phase"));
-        assert!(labels.iter().all(|(_, v)| !v.contains("journal down") && !v.contains("failing-after")));
+        assert!(
+            keys.contains(&"tenant_id") && keys.contains(&"namespace") && keys.contains(&"phase")
+        );
+        assert!(labels
+            .iter()
+            .all(|(_, v)| !v.contains("journal down") && !v.contains("failing-after")));
     }
 }

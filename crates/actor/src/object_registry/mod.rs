@@ -16,13 +16,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # Object Registry
+//! Object registry: the cluster-wide directory of named things (actors, tuplespaces, services,
+//! nodes, workflows, applications). Each entry says where an object lives (its node's gRPC
+//! address) so any node can find it. An optional human-readable alias can point at an object.
 //!
-//! ## Purpose
-//! Unified registration and discovery of every distributed object in PlexSpaces: actors,
-//! tuplespaces, services, nodes, workflows and applications.
+//! The registry is the shared source of truth for "where is X". `ActorRegistry` and the node
+//! register into it and look up remote actors through it.
 //!
-//! ## Architecture Context
+//! Invariants:
+//! - Every call is scoped to the tenant and namespace of the caller's `RequestContext`.
+//! - Entries are only as live as their last heartbeat; see `health` for expiry and for what
+//!   happens to a node's objects when the node is declared dead.
+//!
 //! ```text
 //! ObjectRegistry trait (service locator)  <-  ObjectRegistryImpl
 //!                                                  |
@@ -35,7 +40,7 @@
 //! crate root; this module provides the implementation. Data models come from
 //! `object_registry.proto`.
 //!
-//! ## Layout
+//! Layout:
 //! - `registry`: registration, lookup, discovery, removal ([`ObjectRegistryImpl`])
 //! - `health`: heartbeats, failure counting, health transitions, node-death cascade
 //! - `alias`: cached alias lookup and unique-alias registration
@@ -44,11 +49,9 @@
 //! - `repository`: the storage trait and its backends
 //! - `metrics`: `plexspaces_object_registry_operations_total`
 //!
-//! ## Multi-tenancy
-//! Every operation is scoped to the tenant and namespace of the caller's `RequestContext`;
-//! admin contexts may read across tenants.
+//! Only the system scope (an admin context with no tenant) reads across tenants.
 //!
-//! ## Examples
+//! Example:
 //! ```rust,no_run
 //! use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 //! use plexspaces_common::{RequestContext, RequestContextExt};
@@ -88,8 +91,6 @@ pub use error::ObjectRegistryError;
 pub use registry::ObjectRegistryImpl;
 #[cfg(feature = "ddb-backend")]
 pub use repository::DynamoDBObjectRegistryRepository;
+pub use repository::{DiscoverFilter, ObjectRegistryRepository, RepositoryError, RepositoryResult};
 #[cfg(feature = "sql-backend")]
 pub use repository::{PostgresObjectRegistryRepository, SqliteObjectRegistryRepository};
-pub use repository::{
-    DiscoverFilter, ObjectRegistryRepository, RepositoryError, RepositoryResult,
-};

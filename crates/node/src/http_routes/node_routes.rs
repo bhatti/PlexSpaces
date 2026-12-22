@@ -22,7 +22,9 @@ use plexspaces_proto::node::v1::ListConnectedNodesRequest;
 use plexspaces_services::metrics_service::MetricsVisibility;
 use plexspaces_services::node_service::NodeServiceImpl;
 
-use crate::http_gateway::{effective_tenant_id_from_jwt_or_headers, identity_of, scoped_grpc_request};
+use crate::http_gateway::{
+    effective_tenant_id_from_jwt_or_headers, identity_of, scoped_grpc_request,
+};
 use crate::http_jwt::JwtClaims;
 use crate::http_routes::policy_gate::{self, authorize_caller};
 use serde_json::Value;
@@ -71,7 +73,10 @@ fn list_nodes_request(
 ) -> Result<ListConnectedNodesRequest, String> {
     let requested = params
         .get("page_size")
-        .map(|v| v.parse::<i32>().map_err(|_| format!("page_size is not an integer: {v}")))
+        .map(|v| {
+            v.parse::<i32>()
+                .map_err(|_| format!("page_size is not an integer: {v}"))
+        })
         .transpose()?;
     let page_size = plexspaces_common::requested_page_size(requested).map_err(|e| e.to_string())?;
     Ok(ListConnectedNodesRequest {
@@ -142,7 +147,10 @@ async fn list_connected_nodes(
         &headers,
     )
     .map_err(|(status, Json(body))| {
-        (status, body["error"].as_str().unwrap_or_default().to_string())
+        (
+            status,
+            body["error"].as_str().unwrap_or_default().to_string(),
+        )
     })?;
 
     let node_service = s.node_service;
@@ -184,11 +192,8 @@ async fn prometheus_metrics(
         // narrowed to the namespaces its token lists. A token without a tenant has no series
         // to read, so it is refused like a request without claims.
         (false, Some(Extension(claims))) => {
-            let grant = MetricsVisibility::of_grant(
-                &claims.tenant_id,
-                &claims.namespaces,
-                claims.is_admin,
-            );
+            let grant =
+                MetricsVisibility::of_grant(&claims.tenant_id, &claims.namespaces, claims.is_admin);
             match grant {
                 Some(visibility) => visibility,
                 None => return StatusCode::UNAUTHORIZED.into_response(),
@@ -202,7 +207,10 @@ async fn prometheus_metrics(
     let text = visibility.filter_text(&rendered).into_owned();
     (
         StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         text,
     )
         .into_response()
@@ -212,7 +220,7 @@ async fn prometheus_metrics(
 mod tests {
     use super::*;
     use crate::http_gateway::test_support::{
-        behind_auth, bearer, gateway_state, request, status_of, test_key,
+        bearer, behind_auth, gateway_state, request, status_of, test_key,
     };
 
     /// A node service over `locator` with its own start instant and samplers.
@@ -223,14 +231,22 @@ mod tests {
             "test-node".to_string(),
             tokio::time::Instant::now(),
             host_metrics,
-            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
+            process_sampler,
+            std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         ))
     }
 
     fn nodes_router(key: &Arc<plexspaces_grpc_middleware::JwtKeyPair>) -> Router {
-        let locator: Arc<dyn ServiceLocator> = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
+        let locator: Arc<dyn ServiceLocator> =
+            Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         behind_auth(
-            node_router(node_service_over(&locator), locator, Arc::new(plexspaces_actor::FixedMetricsText("")), false, Some(key.clone())),
+            node_router(
+                node_service_over(&locator),
+                locator,
+                Arc::new(plexspaces_actor::FixedMetricsText("")),
+                false,
+                Some(key.clone()),
+            ),
             gateway_state(Some(key.clone()), Ok(false)),
         )
     }
@@ -241,7 +257,8 @@ mod tests {
 
     #[test]
     fn the_node_list_page_size_follows_the_common_rule() {
-        let size = |params: &HashMap<String, String>| list_nodes_request(params).map(|r| r.page_size);
+        let size =
+            |params: &HashMap<String, String>| list_nodes_request(params).map(|r| r.page_size);
         let default = plexspaces_common::DEFAULT_PAGE_SIZE as i32;
         let max = plexspaces_common::MAX_PAGE_SIZE as i32;
         assert_eq!(size(&HashMap::new()), Ok(default));
@@ -249,7 +266,9 @@ mod tests {
         assert_eq!(size(&params("5")), Ok(5));
         assert_eq!(size(&params(&(max + 1).to_string())), Ok(max));
         assert!(size(&params("-1")).unwrap_err().contains("negative"));
-        assert!(size(&params("many")).unwrap_err().contains("not an integer"));
+        assert!(size(&params("many"))
+            .unwrap_err()
+            .contains("not an integer"));
     }
 
     #[tokio::test]
@@ -257,11 +276,18 @@ mod tests {
         let key = test_key();
         let router = nodes_router(&key);
         let no_token = request("GET", policy_gate::NODES.path, None, None);
-        assert_eq!(status_of(router.clone(), no_token).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status_of(router.clone(), no_token).await,
+            StatusCode::UNAUTHORIZED
+        );
         for is_admin in [false, true] {
             let token = bearer(&key, is_admin);
             let req = request("GET", policy_gate::NODES.path, Some(&token), None);
-            assert_eq!(status_of(router.clone(), req).await, StatusCode::FORBIDDEN, "admin={is_admin}");
+            assert_eq!(
+                status_of(router.clone(), req).await,
+                StatusCode::FORBIDDEN,
+                "admin={is_admin}"
+            );
         }
     }
 
@@ -273,7 +299,9 @@ mod tests {
         let req = request("GET", policy_gate::NODES.path, Some(&token), None);
         let response = nodes_router(&key).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(body.as_ref(), NODES_FORBIDDEN_MESSAGE.as_bytes());
     }
 
@@ -287,17 +315,29 @@ mod tests {
     async fn metrics_body_for(namespaces: &[&str]) -> String {
         use crate::http_gateway::test_support::signed_api_token_for;
         let key = test_key();
-        let locator: Arc<dyn ServiceLocator> = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
+        let locator: Arc<dyn ServiceLocator> =
+            Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         let metrics = Arc::new(plexspaces_actor::FixedMetricsText(EXPOSITION));
         let router = behind_auth(
-            node_router(node_service_over(&locator), locator, metrics, false, Some(key.clone())),
+            node_router(
+                node_service_over(&locator),
+                locator,
+                metrics,
+                false,
+                Some(key.clone()),
+            ),
             gateway_state(Some(key.clone()), Ok(false)),
         );
-        let token = format!("Bearer {}", signed_api_token_for(&key, "tenant-a", false, namespaces));
+        let token = format!(
+            "Bearer {}",
+            signed_api_token_for(&key, "tenant-a", false, namespaces)
+        );
         let req = request("GET", policy_gate::METRICS.path, Some(&token), None);
         let response = tower::ServiceExt::oneshot(router, req).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         String::from_utf8(body.to_vec()).unwrap()
     }
 
@@ -305,7 +345,10 @@ mod tests {
     async fn metrics_of_a_token_are_limited_to_its_tenant_and_the_namespaces_it_holds() {
         // A restricted token: its namespace and the tenant's user series, nothing else.
         let restricted = metrics_body_for(&["ns-a"]).await;
-        assert!(restricted.contains("work_total{tenant_id=\"tenant-a\",namespace=\"ns-a\"} 1"), "{restricted}");
+        assert!(
+            restricted.contains("work_total{tenant_id=\"tenant-a\",namespace=\"ns-a\"} 1"),
+            "{restricted}"
+        );
         assert!(restricted.contains("plexspaces_user_hits"), "{restricted}");
         for hidden in ["ns-b", "tenant-b", "node_up"] {
             assert!(!restricted.contains(hidden), "{hidden} in {restricted}");
@@ -313,29 +356,50 @@ mod tests {
 
         // A token without a grant sees only the user series.
         let none = metrics_body_for(&[]).await;
-        assert!(none.contains("plexspaces_user_hits") && !none.contains("work_total"), "{none}");
+        assert!(
+            none.contains("plexspaces_user_hits") && !none.contains("work_total"),
+            "{none}"
+        );
 
         // A wildcard token sees every namespace of its own tenant, and still nothing else.
         let wildcard = metrics_body_for(&["*"]).await;
-        assert!(wildcard.contains("ns-a") && wildcard.contains("ns-b"), "{wildcard}");
-        assert!(!wildcard.contains("tenant-b") && !wildcard.contains("node_up"), "{wildcard}");
+        assert!(
+            wildcard.contains("ns-a") && wildcard.contains("ns-b"),
+            "{wildcard}"
+        );
+        assert!(
+            !wildcard.contains("tenant-b") && !wildcard.contains("node_up"),
+            "{wildcard}"
+        );
     }
 
     #[test]
     fn a_server_error_of_the_node_list_hides_its_cause() {
         let internal = list_nodes_failure(&tonic::Status::internal("postgres://user:secret@db"));
-        assert_eq!(internal, (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()));
-        let refused = list_nodes_failure(&tonic::Status::invalid_argument("page size must not be negative"));
-        assert_eq!(refused, (StatusCode::BAD_REQUEST, "page size must not be negative".to_string()));
+        assert_eq!(
+            internal,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string()
+            )
+        );
+        let refused = list_nodes_failure(&tonic::Status::invalid_argument(
+            "page size must not be negative",
+        ));
+        assert_eq!(
+            refused,
+            (
+                StatusCode::BAD_REQUEST,
+                "page size must not be negative".to_string()
+            )
+        );
     }
 
     /// The node ids `GET /api/v1/nodes?<query>` lists on a node without authentication whose
     /// registry holds the full nodes `full-1`, `full-2`, `full-3` and the thin nodes of tenants
     /// `a` and `b`, asked as the tenant `tenant` (no header when empty).
     async fn listed_node_ids(query: &str, tenant: &str) -> (StatusCode, Vec<String>, Value) {
-        use plexspaces_actor::{
-            NodeRegistryTrait as _, RequestContextExt as _,
-        };
+        use plexspaces_actor::{NodeRegistryTrait as _, RequestContextExt as _};
         use plexspaces_proto::node::v1::{NodeConfig, NodeRegistration, NodeRole};
         use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
         use tower::ServiceExt;
@@ -343,7 +407,10 @@ mod tests {
         let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         locator.freeze_auth_disabled(true).unwrap();
         locator
-            .register_node_config(NodeConfig { id: "test-node".to_string(), ..Default::default() })
+            .register_node_config(NodeConfig {
+                id: "test-node".to_string(),
+                ..Default::default()
+            })
             .await;
         locator
             .register_object_registry(plexspaces_actor::in_memory_object_registry().await)
@@ -352,7 +419,10 @@ mod tests {
             plexspaces_actor::in_memory_object_registry().await,
             "test-node".to_string(),
             String::new(),
-            NodeRegistryRuntimeConfig { gossip_enabled: false, ..NodeRegistryRuntimeConfig::default() },
+            NodeRegistryRuntimeConfig {
+                gossip_enabled: false,
+                ..NodeRegistryRuntimeConfig::default()
+            },
             Some(locator.clone() as Arc<dyn ServiceLocator>),
             Arc::new(plexspaces_common::SystemClock),
         ));
@@ -382,7 +452,13 @@ mod tests {
         }
         locator.register_node_registry(registry).await;
         let locator: Arc<dyn ServiceLocator> = locator;
-        let router = node_router(node_service_over(&locator), locator, Arc::new(plexspaces_actor::FixedMetricsText("")), true, None);
+        let router = node_router(
+            node_service_over(&locator),
+            locator,
+            Arc::new(plexspaces_actor::FixedMetricsText("")),
+            true,
+            None,
+        );
 
         let mut builder = axum::http::Request::builder()
             .method("GET")
@@ -390,27 +466,39 @@ mod tests {
         if !tenant.is_empty() {
             builder = builder.header("x-tenant-id", tenant);
         }
-        let response = router.oneshot(builder.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let response = router
+            .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         let ids = body["nodes"]
             .as_array()
-            .map(|nodes| nodes.iter().map(|n| n["node_id"].as_str().unwrap().to_string()).collect())
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|n| n["node_id"].as_str().unwrap().to_string())
+                    .collect()
+            })
             .unwrap_or_default();
         (status, ids, body)
     }
 
     #[tokio::test]
-    async fn the_node_list_of_an_open_node_pages_by_node_id_and_a_tenant_sees_only_its_own_thin_nodes() {
+    async fn the_node_list_of_an_open_node_pages_by_node_id_and_a_tenant_sees_only_its_own_thin_nodes(
+    ) {
         // Pages follow the id order and the token is the last id of the previous page.
         let (status, first, body) = listed_node_ids("page_size=2", "a").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(first.len(), 2, "{body}");
         let token = body["next_page_token"].as_str().unwrap();
         assert_eq!(token, first[1], "{body}");
-        let (_, rest, body) = listed_node_ids(&format!("page_size=100&page_token={token}"), "a").await;
+        let (_, rest, body) =
+            listed_node_ids(&format!("page_size=100&page_token={token}"), "a").await;
         assert!(rest.iter().all(|id| id.as_str() > token), "{rest:?}");
         assert_eq!(body["next_page_token"], "");
 
@@ -419,8 +507,14 @@ mod tests {
         for full in ["full-1", "full-2", "full-3"] {
             assert!(all.iter().any(|id| id == full), "{full} in {all:?}");
         }
-        assert!(all.iter().any(|id| id == "thin:a:c1"), "own thin node in {all:?}");
-        assert!(all.iter().all(|id| id != "thin:b:c1"), "another tenant's thin node in {all:?}");
+        assert!(
+            all.iter().any(|id| id == "thin:a:c1"),
+            "own thin node in {all:?}"
+        );
+        assert!(
+            all.iter().all(|id| id != "thin:b:c1"),
+            "another tenant's thin node in {all:?}"
+        );
     }
 
     #[tokio::test]
@@ -433,8 +527,15 @@ mod tests {
     #[tokio::test]
     async fn without_the_layer_the_node_list_fails_closed() {
         let key = test_key();
-        let locator: Arc<dyn ServiceLocator> = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
-        let router = node_router(node_service_over(&locator), locator, Arc::new(plexspaces_actor::FixedMetricsText("")), false, Some(key.clone()));
+        let locator: Arc<dyn ServiceLocator> =
+            Arc::new(plexspaces_services::ServiceLocatorImpl::new());
+        let router = node_router(
+            node_service_over(&locator),
+            locator,
+            Arc::new(plexspaces_actor::FixedMetricsText("")),
+            false,
+            Some(key.clone()),
+        );
         let token = bearer(&key, true);
         let req = request("GET", policy_gate::NODES.path, Some(&token), None);
         assert_eq!(status_of(router, req).await, StatusCode::UNAUTHORIZED);

@@ -25,7 +25,7 @@
 //! 3. A node registered in a cluster namespace is visible in that namespace
 //! 4. A node only sees registrations from its own namespace (cluster isolation)
 
-use plexspaces_actor::{ServiceLocator};
+use plexspaces_actor::ServiceLocator;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 use plexspaces_test_utils::wait::{wait_for, wait_until, HANG_GUARD};
@@ -69,9 +69,11 @@ async fn wait_for_node_registration(node: &Arc<Node>) {
         }
     })
     .await;
-    assert!(registered, "Node {node_id} never registered in NodeRegistry");
+    assert!(
+        registered,
+        "Node {node_id} never registered in NodeRegistry"
+    );
 }
-
 
 /// Poll ObjectRegistry until the node appears (heartbeat has fired at least once).
 ///

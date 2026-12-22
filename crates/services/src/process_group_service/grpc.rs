@@ -22,8 +22,8 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::Instrument;
 use tonic::{Code, Request, Response, Status};
+use tracing::Instrument;
 
 use plexspaces_actor::actor_context::ProcessGroupService;
 use plexspaces_actor::{RequestContext, RequestContextExt};
@@ -445,7 +445,8 @@ const MAX_NAME_PATTERN_LEN: usize = 255;
 /// and everything else matches itself. Not a regular expression: a caller's pattern never costs
 /// a regex compile, and `(` or `.` are plain characters.
 fn glob_matches(pattern: &str, name: &str) -> bool {
-    let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
     // Iterative match with one backtrack point per `*`: linear in practice, no recursion.
     let (mut p, mut n, mut star, mut mark) = (0, 0, None, 0);
     while n < name.len() {
@@ -475,7 +476,10 @@ mod tests {
         assert!(m("*", "anything") && m("*", ""));
         assert!(m("web-*", "web-1") && !m("web-*", "api-1"));
         assert!(m("*-prod", "a-prod") && m("a*c", "abc") && m("a*c", "ac") && !m("a*c", "ab"));
-        assert!(m("a.c", "a.c") && !m("a.c", "abc"), "a dot is a dot, not a wildcard");
+        assert!(
+            m("a.c", "a.c") && !m("a.c", "abc"),
+            "a dot is a dot, not a wildcard"
+        );
         assert!(m("a(", "a("), "a bracket is a plain character");
         assert!(m("*a*b*", "xaybz") && !m("*a*b*", "xbya"));
     }

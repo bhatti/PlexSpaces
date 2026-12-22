@@ -470,13 +470,18 @@ mod tests {
             (Code::ChannelErrorInternal, "internal"),
             (Code::ChannelErrorNotFound, "internal"),
         ] {
-            let host = Arc::new(HostFunctions::with_channel_service(Arc::new(FailingChannels(code.clone()))));
+            let host = Arc::new(HostFunctions::with_channel_service(Arc::new(
+                FailingChannels(code.clone()),
+            )));
             let mut channels = ChannelsImpl::new(test_actor_id(), host);
             let send = channels
                 .channel_send(String::new(), "q".into(), "t".into(), vec![1])
                 .await
                 .unwrap_err();
-            let receive = channels.channel_receive(String::new(), "q".into(), 0).await.unwrap_err();
+            let receive = channels
+                .channel_receive(String::new(), "q".into(), 0)
+                .await
+                .unwrap_err();
             let publish = channels
                 .channel_publish(String::new(), "topic".into(), "t".into(), vec![1])
                 .await
@@ -500,7 +505,10 @@ mod tests {
             .await;
 
         // ASSERT: Should fail without channel service configured
-        assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
+        assert_eq!(
+            result.err().map(|e| e.message).as_deref(),
+            Some("Channel service not configured")
+        );
     }
 
     #[tokio::test]
@@ -516,7 +524,10 @@ mod tests {
             .await;
 
         // ASSERT: Should fail without channel service configured
-        assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
+        assert_eq!(
+            result.err().map(|e| e.message).as_deref(),
+            Some("Channel service not configured")
+        );
     }
 
     #[tokio::test]
@@ -532,7 +543,10 @@ mod tests {
             .await;
 
         // ASSERT: Should fail without channel service configured
-        assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
+        assert_eq!(
+            result.err().map(|e| e.message).as_deref(),
+            Some("Channel service not configured")
+        );
     }
 
     fn test_actor_id() -> ActorId {
@@ -559,7 +573,12 @@ mod tests {
             .is_none());
 
         channels
-            .channel_send(String::new(), "jobs".to_string(), "job".to_string(), b"payload".to_vec())
+            .channel_send(
+                String::new(),
+                "jobs".to_string(),
+                "job".to_string(),
+                b"payload".to_vec(),
+            )
             .await
             .unwrap();
         let message = channels
@@ -567,7 +586,10 @@ mod tests {
             .await
             .unwrap()
             .expect("message");
-        assert_eq!((message.msg_type.as_str(), message.payload.as_slice()), ("job", &b"payload"[..]));
+        assert_eq!(
+            (message.msg_type.as_str(), message.payload.as_slice()),
+            ("job", &b"payload"[..])
+        );
         // Consumed: a second receive finds nothing.
         assert!(channels
             .channel_receive(String::new(), "jobs".to_string(), 0)
@@ -580,7 +602,12 @@ mod tests {
     async fn test_channels_impl_ack_nack_are_refused_and_subscribe_needs_a_sender() {
         let mut channels = channels_on_real_service();
         channels
-            .channel_send(String::new(), "jobs".to_string(), "job".to_string(), vec![1])
+            .channel_send(
+                String::new(),
+                "jobs".to_string(),
+                "job".to_string(),
+                vec![1],
+            )
             .await
             .unwrap();
         let message = channels
@@ -605,7 +632,10 @@ mod tests {
             .unwrap_err();
         assert!(subscribe.contains("not-supported"), "{subscribe}");
         // Delivery goes through the node's message sender, which this host has none of.
-        let unsubscribe = channels.channel_unsubscribe("any".to_string()).await.unwrap_err();
+        let unsubscribe = channels
+            .channel_unsubscribe("any".to_string())
+            .await
+            .unwrap_err();
         assert!(unsubscribe.contains("not-found"), "{unsubscribe}");
     }
 
@@ -677,7 +707,9 @@ mod tests {
             .await;
         assert_eq!(
             spawn_result.err().as_deref(),
-            Some(r#"{"code":"internal","message":"Message sender not configured for spawn_actor"}"#)
+            Some(
+                r#"{"code":"internal","message":"Message sender not configured for spawn_actor"}"#
+            )
         );
     }
 

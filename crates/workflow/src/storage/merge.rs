@@ -18,12 +18,10 @@
 
 //! K-way merge of ordered streams that may each be cut short.
 //!
-//! ## Purpose
 //! DynamoDB can only order the items of ONE query, so a list that spans several queries (one
 //! per status, or one per recovery shard) is read as several ordered streams and merged here
 //! into one page in one order. This is the same merge the SQL backend gets from `ORDER BY`.
 //!
-//! ## Architecture Context
 //! Pure and synchronous: the DynamoDB storage reads each stream (a bounded number of items
 //! after a cursor), calls [`merge`], and derives the next token from the [`Merged`] result. It
 //! has no DynamoDB types, so the rules below are unit tested without DynamoDB.
@@ -81,10 +79,15 @@ pub(crate) struct Merged<K, T> {
 /// Merges `streams` into at most `limit` items in key order (see the module documentation).
 /// Each stream must be sorted by key. `limit` must be at least 1.
 pub(crate) fn merge<K: Ord + Clone, T>(streams: Vec<Stream<K, T>>, limit: usize) -> Merged<K, T> {
-    let horizons: Vec<Option<K>> = streams.iter().map(|stream| stream.horizon.clone()).collect();
+    let horizons: Vec<Option<K>> = streams
+        .iter()
+        .map(|stream| stream.horizon.clone())
+        .collect();
     let smallest_horizon = horizons.iter().flatten().min().cloned();
-    let mut buffers: Vec<VecDeque<(K, T)>> =
-        streams.into_iter().map(|stream| stream.items.into()).collect();
+    let mut buffers: Vec<VecDeque<(K, T)>> = streams
+        .into_iter()
+        .map(|stream| stream.items.into())
+        .collect();
     let mut last_emitted: Vec<Option<K>> = vec![None; buffers.len()];
     let mut emitted: Vec<(K, T)> = Vec::new();
     while emitted.len() < limit {
@@ -97,8 +100,13 @@ pub(crate) fn merge<K: Ord + Clone, T>(streams: Vec<Stream<K, T>>, limit: usize)
         else {
             break;
         };
-        let Some((key, item)) = buffers[from].pop_front() else { break };
-        if smallest_horizon.as_ref().is_some_and(|horizon| key > *horizon) {
+        let Some((key, item)) = buffers[from].pop_front() else {
+            break;
+        };
+        if smallest_horizon
+            .as_ref()
+            .is_some_and(|horizon| key > *horizon)
+        {
             buffers[from].push_front((key, item));
             break;
         }
@@ -118,13 +126,23 @@ pub(crate) fn merge<K: Ord + Clone, T>(streams: Vec<Stream<K, T>>, limit: usize)
             horizon,
         })
         .collect();
-    let more = streams.iter().any(|stream| stream.left > 0 || stream.horizon.is_some());
+    let more = streams
+        .iter()
+        .any(|stream| stream.left > 0 || stream.horizon.is_some());
     let position = if more {
-        emitted.last().map(|(key, _)| key.clone()).or(smallest_horizon)
+        emitted
+            .last()
+            .map(|(key, _)| key.clone())
+            .or(smallest_horizon)
     } else {
         None
     };
-    Merged { emitted, streams, more, position }
+    Merged {
+        emitted,
+        streams,
+        more,
+        position,
+    }
 }
 
 #[cfg(test)]
@@ -132,7 +150,10 @@ mod tests {
     use super::*;
 
     fn stream(items: &[u32], horizon: Option<u32>) -> Stream<u32, u32> {
-        Stream { items: items.iter().map(|&key| (key, key * 10)).collect(), horizon }
+        Stream {
+            items: items.iter().map(|&key| (key, key * 10)).collect(),
+            horizon,
+        }
     }
 
     fn keys(merged: &Merged<u32, u32>) -> Vec<u32> {
@@ -141,7 +162,10 @@ mod tests {
 
     #[test]
     fn streams_are_merged_into_one_order_and_cut_at_the_limit() {
-        let merged = merge(vec![stream(&[1, 4, 7], Some(7)), stream(&[2, 3, 9], Some(9))], 4);
+        let merged = merge(
+            vec![stream(&[1, 4, 7], Some(7)), stream(&[2, 3, 9], Some(9))],
+            4,
+        );
         assert_eq!(keys(&merged), [1, 2, 3, 4]);
         assert!(merged.more);
         assert_eq!(merged.position, Some(4));

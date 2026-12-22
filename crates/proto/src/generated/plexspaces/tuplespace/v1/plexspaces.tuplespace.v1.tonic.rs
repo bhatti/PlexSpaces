@@ -441,41 +441,7 @@ pub mod tuple_space_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Get storage statistics
-
- ## Purpose
- Retrieve performance and usage statistics from the TupleSpace storage backend.
-
- ## Why This Exists
- - **Monitoring**: Track tuple count, memory usage, operation counts
- - **Performance**: Measure average latency for optimization
- - **Capacity Planning**: Know when to scale storage
- - **Debugging**: Identify performance bottlenecks
-
- ## How It's Used
- - Called by monitoring dashboards (Prometheus, Grafana)
- - Used by auto-scaling logic to determine when to add nodes
- - Debugging tool for investigating slow TupleSpace operations
-
- ## Design Notes
- - Returns StorageStats message (defined in tuplespace_storage.proto)
- - Statistics include: tuple_count, memory_bytes, operation counts, avg_latency_ms
- - All storage backends (Memory, Redis, PostgreSQL, SQLite) implement this
-
- ## Examples
- ```
- GetStatsRequest {} -> GetStatsResponse {
-   stats: {
-     tuple_count: 10000,
-     memory_bytes: 5242880,
-     total_operations: 50000,
-     read_operations: 30000,
-     write_operations: 15000,
-     take_operations: 5000,
-     avg_latency_ms: 2.5
-   }
- }
- ```
+        /** Get storage statistics for monitoring and capacity planning.
 */
         pub async fn get_stats(
             &mut self,
@@ -612,41 +578,7 @@ pub mod tuple_space_service_server {
             tonic::Response<super::RenewLeaseResponse>,
             tonic::Status,
         >;
-        /** Get storage statistics
-
- ## Purpose
- Retrieve performance and usage statistics from the TupleSpace storage backend.
-
- ## Why This Exists
- - **Monitoring**: Track tuple count, memory usage, operation counts
- - **Performance**: Measure average latency for optimization
- - **Capacity Planning**: Know when to scale storage
- - **Debugging**: Identify performance bottlenecks
-
- ## How It's Used
- - Called by monitoring dashboards (Prometheus, Grafana)
- - Used by auto-scaling logic to determine when to add nodes
- - Debugging tool for investigating slow TupleSpace operations
-
- ## Design Notes
- - Returns StorageStats message (defined in tuplespace_storage.proto)
- - Statistics include: tuple_count, memory_bytes, operation counts, avg_latency_ms
- - All storage backends (Memory, Redis, PostgreSQL, SQLite) implement this
-
- ## Examples
- ```
- GetStatsRequest {} -> GetStatsResponse {
-   stats: {
-     tuple_count: 10000,
-     memory_bytes: 5242880,
-     total_operations: 50000,
-     read_operations: 30000,
-     write_operations: 15000,
-     take_operations: 5000,
-     avg_latency_ms: 2.5
-   }
- }
- ```
+        /** Get storage statistics for monitoring and capacity planning.
 */
         async fn get_stats(
             &self,

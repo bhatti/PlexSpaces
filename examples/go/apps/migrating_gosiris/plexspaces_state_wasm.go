@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots AggregatorActor after each message.
+// MarshalStateWASM snapshots AggregatorActor for a checkpoint.
 func (a *AggregatorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"aggregator_id":       a.AggregatorID,
@@ -44,7 +44,7 @@ func (a *AggregatorActor) UnmarshalStateWASM(state string) bool {
 	return true
 }
 
-// MarshalStateWASM snapshots SensorActor after each message.
+// MarshalStateWASM snapshots SensorActor for a checkpoint.
 func (a *SensorActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"sensor_id":     a.SensorID,

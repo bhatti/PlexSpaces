@@ -16,15 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! PlexSpaces Dashboard
-//!
-//! ## Purpose
-//! Provides dashboard service and UI for monitoring PlexSpaces nodes, applications, actors, and workflows.
-//!
-//! ## Architecture Context
-//! - Dashboard service aggregates metrics from all nodes
-//! - HTTP handlers serve HTML pages and static assets
-//! - Supports filtering, pagination, and real-time updates
+//! Web dashboard for nodes, applications, actors, workflows and metrics. The data comes from
+//! `DashboardServiceImpl` (in `plexspaces-services`); this crate only serves the HTML pages,
+//! static assets and the `/api/v1/dashboard/*` JSON routes.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]

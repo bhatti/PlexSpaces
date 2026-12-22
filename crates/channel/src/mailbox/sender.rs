@@ -122,8 +122,14 @@ impl Mailbox {
         channel: Option<Arc<dyn Channel>>,
     ) -> Result<(Self, MailboxReceiver), MailboxError> {
         let mut settings = MailboxSettings::resolve(&config)?;
-        let backing =
-            persistence::open(&settings, &config, &mailbox_id, (&tenant_id, &namespace), channel).await?;
+        let backing = persistence::open(
+            &settings,
+            &config,
+            &mailbox_id,
+            (&tenant_id, &namespace),
+            channel,
+        )
+        .await?;
         settings.provider = backing.provider();
         let queue = Arc::new(MessageQueue::new(&settings));
         let metrics = Arc::new(MailboxMetrics::new(
@@ -131,8 +137,14 @@ impl Mailbox {
             namespace.clone(),
             settings.backend_type(),
         ));
-        let dedup = idempotency_store
-            .map(|s| Arc::new(Deduplicator::new(s, tenant_id, namespace, mailbox_id.clone())));
+        let dedup = idempotency_store.map(|s| {
+            Arc::new(Deduplicator::new(
+                s,
+                tenant_id,
+                namespace,
+                mailbox_id.clone(),
+            ))
+        });
         let (source, durable) = data_source(backing, &queue, &dedup, &metrics);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let ctrl_size = Arc::new(AtomicUsize::new(0));
@@ -320,7 +332,9 @@ impl Mailbox {
             if durable.link.finish(&message.id) {
                 if let Err(e) = durable.channel.ack(&message.id).await {
                     self.metrics.delivery(Delivery::AckFailed);
-                    return Err(MailboxError::StorageError(format!("Failed to ack message: {e}")));
+                    return Err(MailboxError::StorageError(format!(
+                        "Failed to ack message: {e}"
+                    )));
                 }
             }
         }
@@ -348,7 +362,9 @@ impl Mailbox {
         error: Option<&str>,
     ) -> Result<(), MailboxError> {
         match &self.durable {
-            Some(durable) if durable.link.finish(&message.id) => self.nack_durable(durable, message).await?,
+            Some(durable) if durable.link.finish(&message.id) => {
+                self.nack_durable(durable, message).await?
+            }
             _ => {
                 self.release(tracked_key(message)).await;
                 self.counters.record_dropped();
@@ -361,11 +377,17 @@ impl Mailbox {
         Ok(())
     }
 
-    async fn nack_durable(&self, durable: &DurableState, message: &ProtoMessage) -> Result<(), MailboxError> {
+    async fn nack_durable(
+        &self,
+        durable: &DurableState,
+        message: &ProtoMessage,
+    ) -> Result<(), MailboxError> {
         let delay = durable::redelivery_backoff(message.delivery_count);
         if let Err(e) = durable.channel.nack(&message.id, true, Some(delay)).await {
             self.metrics.delivery(Delivery::NackFailed);
-            return Err(MailboxError::StorageError(format!("Failed to nack message: {e}")));
+            return Err(MailboxError::StorageError(format!(
+                "Failed to nack message: {e}"
+            )));
         }
         self.metrics.delivery(Delivery::Nacked);
         // The requeued copy is visible now; read it back without waiting for the idle timer.
@@ -518,6 +540,16 @@ fn data_source(
         dedup: dedup.clone(),
         metrics: Arc::clone(metrics),
     });
-    let source = DataSource::Pumped { rx, depth: queue.depth_counter() };
-    (source, Some(DurableState { channel: backend.channel, link, owns_channel: backend.owned }))
+    let source = DataSource::Pumped {
+        rx,
+        depth: queue.depth_counter(),
+    };
+    (
+        source,
+        Some(DurableState {
+            channel: backend.channel,
+            link,
+            owns_channel: backend.owned,
+        }),
+    )
 }

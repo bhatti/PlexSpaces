@@ -16,35 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Firecracker MicroVM API
+// Firecracker microVM API: VM configuration, lifecycle and network setup. Support is PARTIAL;
+// see crates/firecracker/README.md for what works.
 //
-// ## Purpose
-// Defines the Firecracker microVM management API for PlexSpaces applications,
-// enabling strong isolation with < 200ms boot time.
-//
-// ## Architecture Context
-// This proto file implements Firecracker as the **application-level isolation layer**
-// (like AWS Lambda). It defines:
-// - VM configuration (vCPU, memory, kernel, rootfs)
-// - VM lifecycle operations (create, boot, pause, stop)
-// - Network setup (TAP devices, bridges)
-// - Application deployment to VMs (entire applications, not individual actors)
-//
-// ## Design Principles
-// - **Firecracker = Application Container**: One VM per application/tenant
-// - **VM contains**: PlexSpaces framework + application actors
-// - **NOT**: One VM per actor (too much overhead)
-// - **Actor deployment**: Belongs in application deployment layer, not VM management
-//
-// ## Component Interactions
-// - Used by: FirecrackerVmService (this file)
-// - Depends on: common.proto (Metadata), application.proto (Application deployment)
-//
-// ## Design Decisions
-// - Why separate from microvm_host.proto: Firecracker-specific API
-// - Why gRPC service: Enable remote VM management across nodes
-// - Why proto messages for config: Type-safe, version-compatible VM specs
-// - Why VmState enum: Clear state machine for VM lifecycle
+// A VM is an application-level isolation boundary (one VM per application or tenant), never one per actor.
+// The gRPC service is not mounted on nodes today.
 
 syntax = "proto3";
 
@@ -59,26 +35,7 @@ import "plexspaces/v1/common/common.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/firecracker/firecracker;plexspaces_firecracker_v1";
 
-// ============================================================================
-// VM Management Service
-// ============================================================================
-
-// Firecracker VM Management Service
-//
-// ## Purpose
-// Provides gRPC interface for managing Firecracker microVMs across nodes.
-//
-// ## Why This Exists
-// - Enables remote VM creation and management
-// - Centralizes VM lifecycle operations
-// - Supports multi-tenant actor deployments
-// - Provides VM discovery and monitoring
-//
-// ## How It's Used
-// - Nodes call CreateVm() to spawn new microVMs for applications
-// - Applications deployed via DeployApplication() (entire application, not individual actors)
-// - VM state monitored via GetVmState()
-// - VMs stopped via StopVm()
+// Create, boot, pause, stop and inspect Firecracker microVMs. Not mounted on nodes today.
 service FirecrackerVmService {
   // Create new microVM with specified configuration
   rpc CreateVm(CreateVmRequest) returns (CreateVmResponse) {
@@ -130,16 +87,8 @@ service FirecrackerVmService {
     option (google.api.http) = {get: "/api/v1/firecracker/vms"};
   }
 
-  // Deploy application to VM (entire application, not individual actors)
-  //
-  // ## Purpose
-  // Deploys a complete PlexSpaces application (framework + actors) to a VM.
-  // This aligns with AWS Lambda model: one VM per application/tenant.
-  //
-  // ## Design Notes
-  // - Application includes: framework runtime, WASM modules, configuration
-  // - VM contains entire application, not individual actors
-  // - Actor deployment is handled by application layer, not VM layer
+  // Intended: run a whole application (framework runtime, WASM modules, config) in a VM, one VM per
+  // application or tenant. Today the runtime boots the VM but does not install the application.
   rpc DeployApplication(DeployApplicationRequest) returns (DeployApplicationResponse) {
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms/{vm_id}/applications"
@@ -147,35 +96,14 @@ service FirecrackerVmService {
     };
   }
 
-  // Undeploy application from VM
-  //
-  // ## Purpose
-  // Removes application from VM, stopping all actors and cleaning up resources.
+  // Remove the application from the VM, stopping its actors.
   rpc UndeployApplication(UndeployApplicationRequest) returns (UndeployApplicationResponse) {
     option (google.api.http) = {delete: "/api/v1/firecracker/vms/{vm_id}/applications/{application_id}"};
   }
 }
 
-// ============================================================================
-// VM Configuration Messages
-// ============================================================================
-
-// VM configuration specification
-//
-// ## Purpose
-// Defines complete configuration for a Firecracker microVM including
-// resources, boot parameters, and networking.
-//
-// ## Why This Exists
-// - Type-safe VM specification
-// - Version-compatible VM configs
-// - Enables VM templates
-// - Supports resource quotas
-//
-// ## Design Notes
-// - vm_id uses ULID for sortability
-// - vcpu_count limited to 1-32 (Firecracker limit)
-// - mem_size_mib limited to 128-32768 (practical limits)
+// Complete microVM configuration: resources, boot parameters and networking.
+// Limits: vcpu_count 1-32 (Firecracker's), mem_size_mib 128-32768 (practical).
 message VmConfig {
   // VM identifier: names the VM's runtime directory and TAP device, so only
   // [A-Za-z0-9_-] up to 64 characters is accepted (a ULID fits).
@@ -227,13 +155,7 @@ message VmConfig {
 
 // Boot source configuration (kernel + initrd)
 //
-// ## Purpose
 // Specifies kernel image and boot parameters for VM.
-//
-// ## Why This Exists
-// - Different VMs may use different kernels
-// - Boot args customize VM behavior
-// - Initrd optional for faster boot
 message BootSource {
   // Path to kernel image on host
   string kernel_image_path = 1;
@@ -247,14 +169,7 @@ message BootSource {
 
 // Drive configuration (rootfs, data drives)
 //
-// ## Purpose
 // Defines disk drives attached to VM (root filesystem, data volumes).
-//
-// ## Why This Exists
-// - VMs need persistent storage
-// - Separate system (rootfs) from data drives
-// - Support read-only drives (immutable infrastructure)
-// - Enable drive snapshots
 message Drive {
   // Drive identifier
   string drive_id = 1;
@@ -274,14 +189,7 @@ message Drive {
 
 // Network interface configuration
 //
-// ## Purpose
 // Defines TAP device attachment for VM networking.
-//
-// ## Why This Exists
-// - VMs need network connectivity
-// - TAP devices provide L2 bridging
-// - MAC address for ARP/DHCP
-// - Rate limiting for fair sharing
 message NetworkInterface {
   // Interface identifier (e.g., "eth0")
   string iface_id = 1;
@@ -299,15 +207,7 @@ message NetworkInterface {
   RateLimiter tx_rate_limiter = 5;
 }
 
-// Rate limiter configuration (token bucket algorithm)
-//
-// ## Purpose
-// Implements token bucket rate limiting for network/disk I/O.
-//
-// ## Why This Exists
-// - Prevent noisy neighbor problems
-// - Fair resource sharing
-// - QoS guarantees
+// Token-bucket rate limit for network or disk I/O, so one VM cannot starve its neighbours.
 message RateLimiter {
   // Bandwidth limit (bytes/second)
   TokenBucket bandwidth = 1;
@@ -316,31 +216,16 @@ message RateLimiter {
   TokenBucket ops = 2;
 }
 
-// Token bucket for rate limiting
-//
-// ## Purpose
-// Defines token bucket parameters for rate limiting.
-//
-// ## Why This Exists
-// - Industry standard algorithm (used by Linux tc)
-// - Allows bursts while limiting average rate
+// Token bucket: allows bursts up to `size` while limiting the average rate.
 message TokenBucket {
   // Bucket size (maximum burst)
   uint64 size = 1;
 
-  // Refill rate (tokens per millisecond)
+  // Milliseconds to refill the whole bucket (Firecracker's refill_time).
   uint64 refill_time = 2;
 }
 
-// Resource limits and quotas
-//
-// ## Purpose
-// Enforces resource limits on VMs to prevent resource exhaustion.
-//
-// ## Why This Exists
-// - Multi-tenancy requires isolation
-// - Prevent single VM from consuming all resources
-// - Enable capacity planning
+// Per-VM quotas so one tenant's VM cannot consume the host.
 message ResourceLimits {
   // Maximum memory (MiB)
   uint32 max_memory_mib = 1;
@@ -358,19 +243,7 @@ message ResourceLimits {
   google.protobuf.Duration idle_timeout = 5;
 }
 
-// ============================================================================
-// VM State and Lifecycle
-// ============================================================================
-
-// VM state enumeration
-//
-// ## Purpose
-// Tracks VM lifecycle state for management and monitoring.
-//
-// ## State Transitions
-// Created -> Booting -> Running -> [Paused -> Running]
-//                                -> [Stopping -> Stopped]
-//                                -> [Failed]
+// VM lifecycle: Created -> Booting -> Running -> (Paused <-> Running) -> Stopping -> Stopped, or Failed.
 enum VmState {
   VM_STATE_UNSPECIFIED = 0;
   VM_STATE_CREATED = 1; // VM created, not yet booted
@@ -382,16 +255,7 @@ enum VmState {
   VM_STATE_FAILED = 7; // Failed to boot or crashed
 }
 
-// VM instance metadata
-//
-// ## Purpose
-// Represents a running or stopped VM instance with full state.
-//
-// ## Why This Exists
-// - Track VM lifecycle
-// - Monitor resource usage
-// - Enable VM discovery
-// - Support debugging
+// A VM instance, running or stopped, with its full state.
 message VmInstance {
   // VM identifier (ULID)
   string vm_id = 1;
@@ -417,11 +281,7 @@ message VmInstance {
   // Socket path for Firecracker API
   string socket_path = 8;
 
-  // Application deployed to this VM (if any)
-  //
-  // ## Purpose
-  // Tracks which application is running in this VM.
-  // VMs contain entire applications, not individual actors.
+  // Application deployed to this VM, if any.
   string application_id = 9;
 
   // Resource usage
@@ -431,16 +291,7 @@ message VmInstance {
   string error_message = 11;
 }
 
-// Resource usage metrics
-//
-// ## Purpose
-// Tracks actual resource consumption by VM.
-//
-// ## Why This Exists
-// - Capacity planning
-// - Cost allocation
-// - Anomaly detection
-// - Scaling decisions
+// Measured resource use of a VM.
 message ResourceUsage {
   // Memory used (MiB)
   uint32 memory_used_mib = 1;
@@ -463,10 +314,6 @@ message ResourceUsage {
   // Uptime
   google.protobuf.Duration uptime = 7;
 }
-
-// ============================================================================
-// gRPC Request/Response Messages
-// ============================================================================
 
 // CreateVm request
 message CreateVmRequest {
@@ -610,11 +457,7 @@ message ListVmsResponse {
   uint32 total_count = 4;
 }
 
-// DeployApplication request
-//
-// ## Purpose
-// Deploys a complete PlexSpaces application to a VM.
-// Application includes framework runtime, WASM modules, and configuration.
+// DeployApplication request: see the RPC for what the runtime does today.
 message DeployApplicationRequest {
   // VM identifier
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -636,13 +479,7 @@ message DeployApplicationRequest {
     }
   ];
 
-  // Application bundle (framework + actors + config)
-  //
-  // Contains:
-  // - Framework runtime binary
-  // - WASM modules (actor implementations)
-  // - Application configuration
-  // - Dependencies
+  // Application bundle: framework runtime binary, WASM modules, config and dependencies.
   bytes application_bundle = 4 [(google.api.field_behavior) = REQUIRED];
 
   // Application configuration (optional, can be in bundle)
@@ -686,20 +523,7 @@ message UndeployApplicationResponse {
   FirecrackerError error = 3;
 }
 
-// ============================================================================
-// Error Messages
-// ============================================================================
-
-// Firecracker error
-//
-// ## Purpose
-// Structured error information for VM operations.
-//
-// ## Why This Exists
-// - Type-safe error handling
-// - Localized error messages
-// - Error categorization
-// - Debugging context
+// Structured error for VM operations.
 message FirecrackerError {
   FirecrackerErrorCode code = 1;
   string message = 2;

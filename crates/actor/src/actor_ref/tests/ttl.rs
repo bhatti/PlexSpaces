@@ -97,7 +97,11 @@ async fn test_actor_ref_ttl_preserved() {
         "test".to_string(),
         "test".to_string(),
         mailbox,
-        std::sync::Arc::new(crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes))),
+        std::sync::Arc::new(crate::ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        )),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -119,7 +123,11 @@ async fn test_actor_ref_no_ttl() {
         "test".to_string(),
         "test".to_string(),
         mailbox,
-        std::sync::Arc::new(crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes))),
+        std::sync::Arc::new(crate::ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            Arc::new(crate::NoMetricScopes),
+        )),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -134,7 +142,11 @@ async fn test_actor_ref_no_ttl() {
 async fn test_actor_ref_expired_message() {
     let mailbox = create_test_mailbox().await;
     let actor_id = ActorId::new("test", "worker", "test", "node1").unwrap();
-    let registry = Arc::new(crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+    let registry = Arc::new(crate::ActorRegistry::new(
+        "test-node".to_string(),
+        crate::in_memory_object_registry().await,
+        Arc::new(crate::NoMetricScopes),
+    ));
     let actor_ref = ActorRef::local(
         actor_id.clone(),
         "test".to_string(),
@@ -162,7 +174,8 @@ async fn test_actor_ref_expired_message() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // A message created long enough ago that its TTL has already elapsed.

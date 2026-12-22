@@ -2,6 +2,8 @@
 
 A multi-actor PlexSpaces example demonstrating **Agentic RAG** (Retrieval-Augmented Generation), **Trustworthy Generation**, **Deep Search**, and **Exception Handling** patterns compiled to WebAssembly.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## What It Demonstrates
 
 | Pattern | Actor | Description |

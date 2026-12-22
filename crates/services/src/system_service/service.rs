@@ -256,7 +256,9 @@ impl SystemService for SystemServiceImpl {
         let _ = request;
         metrics::counter!("plexspaces_node_config_requests_total").increment(1);
         // An empty answer would read as "no settings"; the node does not expose them yet.
-        Err(Status::unimplemented("Reading the node configuration is not implemented"))
+        Err(Status::unimplemented(
+            "Reading the node configuration is not implemented",
+        ))
     }
 
     async fn set_config(
@@ -269,9 +271,7 @@ impl SystemService for SystemServiceImpl {
         metrics::counter!("plexspaces_node_config_updates_total").increment(1);
         tracing::info!("Config update requested ({} settings)", req.settings.len());
 
-        // For now, config updates are read-only (NodeConfig is immutable after creation)
-        // In the future, we could support dynamic config updates
-        // For now, return error indicating config is read-only
+        // NodeConfig is immutable after creation, so config updates are refused.
         Err(Status::failed_precondition(
             "Configuration is read-only. Node configuration must be set at startup.",
         ))
@@ -359,8 +359,7 @@ impl SystemService for SystemServiceImpl {
             req.backup_id
         );
 
-        // For now, backup restoration is not implemented
-        // In the future, we could restore actor state, journal entries, etc.
+        // Restore is not implemented; the call is refused as unimplemented.
         Err(Status::unimplemented(
             "Backup restoration not yet implemented",
         ))

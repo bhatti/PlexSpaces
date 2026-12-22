@@ -16,26 +16,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! The node's outbound clients: gRPC channels to peer nodes, the transport-agnostic actor and
 //! node clients, and the resilient HTTP client for service links.
 //!
-//! # Purpose
-//! Keeps everything a component needs to *call out* in one place, built from the registries and
-//! the [`GrpcConnectionManager`] it is constructed with, instead of spreading those lookups over
-//! the `ServiceLocator`. Mirrors how [`GrpcConnectionManager`] is exposed.
+//! Everything a component needs to call out lives here, so callers do not repeat registry and
+//! connection lookups. It is built once at node start and read through
+//! `ServiceLocator::get_clients_manager`. The two transport clients and the HTTP client are
+//! registered later (after listeners are up, or when service links change), so they sit in
+//! `RwLock` slots.
 //!
-//! # Architecture Context
-//! Built once during node service initialization (after the object registry, node registry and
-//! connection manager exist) and read through `ServiceLocator::get_clients_manager`. The node
-//! registers the transport clients after its listeners are up, and the service-link service
-//! replaces the HTTP client when the links change, so those three are interior-mutable slots.
-//!
-//! # Examples
-//! ```rust,ignore
-//! let clients = locator.get_clients_manager().await.ok_or("clients not initialized")?;
-//! let channel = clients.actor_service_client("node-2").await?;
-//! ```
+//! Tenant callers may only dial registered full nodes; see
+//! [`ClientsManager::resolve_application_service_target`].
 
 use std::sync::Arc;
 
@@ -101,8 +92,9 @@ impl ClientsManager {
         ctx: &RequestContext,
         node_id: &str,
     ) -> Result<NodeChannel, ClientError> {
-        let (connection_key, node_address) =
-            self.resolve_application_service_target(ctx, node_id).await?;
+        let (connection_key, node_address) = self
+            .resolve_application_service_target(ctx, node_id)
+            .await?;
         self.connections
             .get_application_service_connection(&connection_key, &node_address)
             .await
@@ -126,8 +118,8 @@ impl ClientsManager {
         if !caller.is_system_admin() {
             return self.resolve_registered_full_node(caller, target).await;
         }
-        // A thin id contains `:` and would read as a direct address below; a thin node is reached
-        // over its WebSocket session, never dialed.
+        // A thin id contains `:` and would look like an address below; thin nodes are reached over
+        // their WebSocket session, never dialed.
         if is_thin_node_id(target) {
             return Err(format!("Node not found: {}", target).into());
         }
@@ -164,10 +156,9 @@ impl ClientsManager {
         // Decision: the full listing runs only for an address, the one thing the lookup above
         // cannot match; a miss on a plain name must not cost a cluster-wide read (docs/security.md).
         if crate::looks_like_node_address(target) {
-            let registrations =
-                crate::list_all_nodes(self.node_registry.as_ref(), &ctx, None)
-                    .await
-                    .map_err(|e| format!("NodeRegistry list failed: {}", e))?;
+            let registrations = crate::list_all_nodes(self.node_registry.as_ref(), &ctx, None)
+                .await
+                .map_err(|e| format!("NodeRegistry list failed: {}", e))?;
             if let Some(registration) = crate::matching_node_registration(target, &registrations) {
                 let normalized = dialable_node_address(&registration.node_address);
                 return Ok((registration.node_id.clone(), normalized));

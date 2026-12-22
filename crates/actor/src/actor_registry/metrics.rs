@@ -56,7 +56,10 @@ pub(crate) struct MessageTypeLabels {
 impl MessageTypeLabels {
     /// Whether `message_type` may be used as a label value; admits it if the scope has room.
     pub(crate) fn admit(&self, message_type: &str) -> bool {
-        let mut admitted = self.admitted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut admitted = self
+            .admitted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if admitted.contains(message_type) {
             return true;
         }
@@ -154,8 +157,16 @@ impl ScopeMetrics {
             local_tell_error: tell("error"),
             ask_ok: ask("ok"),
             ask_error: ask("error"),
-            tell_reliable: [tell_reliable("direct"), tell_reliable("outbox"), tell_reliable("failed")],
-            ask_errors: [ask_error("dispatch"), ask_error("channel_closed"), ask_error("timeout")],
+            tell_reliable: [
+                tell_reliable("direct"),
+                tell_reliable("outbox"),
+                tell_reliable("failed"),
+            ],
+            ask_errors: [
+                ask_error("dispatch"),
+                ask_error("channel_closed"),
+                ask_error("timeout"),
+            ],
             deferred: counter("plexspaces_actor_deferred_to_successor_total"),
             message_types: Arc::default(),
         }
@@ -263,10 +274,16 @@ mod tests {
         let cache = ScopedMetrics::default();
         cache.admit("t1", "ns");
 
-        assert!(Arc::ptr_eq(&cache.scope("t1", "ns"), &cache.scope("t1", "ns")));
+        assert!(Arc::ptr_eq(
+            &cache.scope("t1", "ns"),
+            &cache.scope("t1", "ns")
+        ));
         assert_eq!(cache.scope("t1", "ns").namespace(), "ns");
         let unknown = cache.scope("t1", "made-up");
-        assert_eq!((unknown.tenant_id(), unknown.namespace()), (OTHER_SCOPE_LABEL, OTHER_SCOPE_LABEL));
+        assert_eq!(
+            (unknown.tenant_id(), unknown.namespace()),
+            (OTHER_SCOPE_LABEL, OTHER_SCOPE_LABEL)
+        );
         assert!(Arc::ptr_eq(&unknown, &cache.scope("t9", "other-made-up")));
     }
 
@@ -295,13 +312,34 @@ mod tests {
 
         let scope = keys(&["tenant_id", "namespace"]);
         let with = |extra: &str| keys(&["tenant_id", "namespace", extra]);
-        assert_eq!(series["plexspaces_actor_messages_routed_total"], [scope.clone()]);
-        assert_eq!(series["plexspaces_actor_message_routing_duration_seconds"], [scope]);
-        assert_eq!(series["plexspaces_actor_registry_tell_total"], [with("outcome")]);
+        assert_eq!(
+            series["plexspaces_actor_messages_routed_total"],
+            [scope.clone()]
+        );
+        assert_eq!(
+            series["plexspaces_actor_message_routing_duration_seconds"],
+            [scope]
+        );
+        assert_eq!(
+            series["plexspaces_actor_registry_tell_total"],
+            [with("outcome")]
+        );
         assert_eq!(series["plexspaces_actor_ref_ask_total"], [with("outcome")]);
-        assert_eq!(series["plexspaces_actor_tell_reliable_total"], [with("outcome")]);
-        assert_eq!(series["plexspaces_actor_ask_errors_total"], [with("reason")]);
-        assert_eq!(series["plexspaces_actor_messages_failed_total"], [with("reason")]);
-        assert_eq!(series["plexspaces_actor_deferred_to_successor_total"], [keys(&["tenant_id", "namespace"])]);
+        assert_eq!(
+            series["plexspaces_actor_tell_reliable_total"],
+            [with("outcome")]
+        );
+        assert_eq!(
+            series["plexspaces_actor_ask_errors_total"],
+            [with("reason")]
+        );
+        assert_eq!(
+            series["plexspaces_actor_messages_failed_total"],
+            [with("reason")]
+        );
+        assert_eq!(
+            series["plexspaces_actor_deferred_to_successor_total"],
+            [keys(&["tenant_id", "namespace"])]
+        );
     }
 }

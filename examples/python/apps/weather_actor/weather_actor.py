@@ -10,7 +10,7 @@ SDK Features Used
 - @gen_server_actor        — GenServer (request-reply) actor
 - @handler("get_weather")  — message handler
 - ServiceHttpClient        — ergonomic outbound HTTP via service link
-- host.kv.get / kv_put     — internal KV store for caching
+- host.kv.get / host.kv.put — internal KV store for caching
 - host.log                 — structured logging
 
 Service Link Configuration

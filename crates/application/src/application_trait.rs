@@ -18,27 +18,14 @@
 
 //! # PlexSpaces Application Trait
 //!
-//! ## Purpose
-//! Provides the `Application` trait for implementing business logic layers that run on PlexSpaces nodes.
-//! Follows Erlang/OTP application behavior pattern while optimizing for containerized deployments.
+//! The `Application` trait: the business-logic layer that runs on a node, as in Erlang/OTP.
+//! The node is the infrastructure (gRPC, actor registry, remoting, health); an application owns
+//! its supervision tree and actors and sees the node only through `ApplicationNode`. Data models
+//! are in `proto/plexspaces/v1/application/application.proto`. See
+//! [Actor System](../../../docs/actor-system.md).
 //!
-//! ## Architecture Context
-//! In PlexSpaces (following Erlang/OTP principles):
-//! - **Node** = Infrastructure layer (gRPC, actor registry, remoting, health checks)
-//! - **Application** = Business logic layer (supervision trees, workers, domain actors)
-//! - **Release** = Docker image with Node binary as entry point
+//! # Examples
 //!
-//! See: `docs/actor-system.md` for full architecture documentation.
-//!
-//! ## Design Principles
-//! 1. **Proto-First**: Data models defined in `proto/plexspaces/v1/application/application.proto`
-//! 2. **Trait in Rust**: Application trait defines behavior (Rust-specific)
-//! 3. **One app per node**: Default to single application per container
-//! 4. **Clear separation**: Node provides infrastructure, Application implements logic
-//!
-//! ## Examples
-//!
-//! ### Basic Application Implementation
 //! ```rust
 //! use plexspaces_application::{Application, ApplicationNode, ApplicationError};
 //! use plexspaces_proto::v1::application::ApplicationSpec;
@@ -82,118 +69,53 @@ pub use plexspaces_proto::v1::application::{
     ApplicationSpec, ApplicationState, ApplicationStatistics, HealthStatus,
 };
 
-/// Application trait for implementing business logic layers
+/// A unit of business logic with its own supervision tree, started and stopped by the manager.
 ///
-/// ## Purpose
-/// Defines the lifecycle and behavior of a PlexSpaces application (business logic layer).
-/// Applications implement domain-specific logic using the infrastructure provided by the Node.
-///
-/// ## Lifecycle
-/// 1. **Creation**: Application struct instantiated with config and environment
-/// 2. **Start**: `start()` called, application spawns supervision tree and actors
-/// 3. **Running**: Application processes work via actors
-/// 4. **Stop**: `stop()` called, application drains work and saves state
-///
-/// ## Design Notes
-/// - Applications receive a reference to `ApplicationNode` (the Node interface)
-/// - Applications are responsible for their own supervision trees
-/// - Applications should implement graceful shutdown (drain in-flight work)
-/// - Applications can be tested with mock `ApplicationNode` implementations
-///
-/// ## Configuration
-/// Application configuration is loaded from TOML and parsed into `ApplicationSpec` proto message.
+/// Lifecycle: created, then `start()` (spawn the tree and actors), running, then `stop()` (drain
+/// work, save state). The application owns its supervision tree and should drain in-flight work
+/// on stop. Tests can pass a mock `ApplicationNode`. Configuration comes from the TOML
+/// `[[applications]]` table, parsed into the `ApplicationSpec` proto.
 #[async_trait]
 pub trait Application: Send + Sync {
-    /// Application name (must match TOML [[applications]].name)
-    ///
-    /// ## Examples
-    /// - "genomics-coordinator"
-    /// - "finance-risk-workers"
+    /// Application name (must match TOML `[[applications]].name`), e.g. `"genomics-coordinator"`.
     fn name(&self) -> &str;
 
-    /// Application version (semantic versioning)
-    ///
-    /// ## Examples
-    /// - "0.1.0"
-    /// - "1.2.3"
+    /// Application version (semantic versioning), e.g. `"1.2.3"`.
     fn version(&self) -> &str;
 
-    /// Start the application
-    ///
-    /// ## Purpose
-    /// Initialize application resources and spawn actors/supervision trees.
-    ///
-    /// ## Arguments
-    /// * `node` - Reference to minimal Node interface providing infrastructure
-    ///
-    /// ## Returns
-    /// * `Ok(())` - Application started successfully
-    /// * `Err(ApplicationError)` - Startup failed
-    ///
-    /// ## Typical Implementation
-    /// 1. Create root supervision tree
-    /// 2. Spawn worker pools based on environment config
-    /// 3. Initialize application-specific resources
-    /// 4. Register actors with node
+    /// Create the root supervision tree and spawn the application's actors through `node`.
+    /// The manager calls `stop()` after a failed or timed-out start, so `stop()` must be safe on
+    /// a half-started application.
     async fn start(&mut self, node: Arc<dyn ApplicationNode>) -> Result<(), ApplicationError>;
 
-    /// Stop the application gracefully
+    /// Stop gracefully: stop accepting work, drain in-flight messages, save durable state, then
+    /// stop the tree and actors. The built-in applications return `InvalidState` if not running.
     ///
-    /// ## Purpose
-    /// Perform graceful shutdown: drain in-flight work, save state, cleanup resources.
-    ///
-    /// ## Returns
-    /// * `Ok(())` - Application stopped successfully
-    /// * `Err(ApplicationError)` - Shutdown failed
-    ///
-    /// ## Typical Implementation
-    /// 1. Stop accepting new work
-    /// 2. Drain in-flight messages/tasks
-    /// 3. Save durable state (if applicable)
-    /// 4. Stop supervision tree and actors
-    /// 5. Disconnect from external services
-    ///
-    /// ## Limit
     /// `limit` is the graceful budget: the caller's own bound minus the time it reserves for the
     /// force-stop, and the caller drops this future at that bound, a little after `limit`. An
     /// implementation divides `limit` among its own steps, force-stops what is still running
     /// when it ends and never adds a time constant of its own.
     async fn stop(&mut self, limit: std::time::Duration) -> Result<(), ApplicationError>;
 
-    /// Cleanup application-owned durable state during explicit undeploy.
-    ///
-    /// ## Purpose
-    /// Removes registrations and persisted state that should not survive a full undeploy.
-    /// This is distinct from `stop()`, which only performs graceful runtime shutdown.
+    /// Removes registrations and persisted state that must not survive an explicit undeploy.
+    /// Distinct from `stop()`, which only shuts the runtime down.
     async fn cleanup_for_undeploy(&mut self) -> Result<(), ApplicationError> {
         Ok(())
     }
 
-    /// Health check for application
-    ///
-    /// ## Purpose
-    /// Report application health status for monitoring and readiness probes.
-    ///
-    /// ## Returns
-    /// `HealthStatus` from proto (Healthy, Degraded, Unhealthy)
-    ///
-    /// ## Design Notes
-    /// - Default implementation returns `Healthy`
-    /// - Override for custom health checks
-    /// - Called periodically by Node health service
-    /// - Used for Kubernetes readiness/liveness probes
+    /// Health for monitoring and Kubernetes readiness/liveness probes; the default is `Healthy`.
+    /// Override for a real check: the node health service calls it periodically.
     async fn health_check(&self) -> HealthStatus {
         HealthStatus::HealthStatusHealthy
     }
 
     /// Binds the application to the registering tenant and its name before it is stored.
     ///
-    /// ## Purpose
     /// Each application kind stamps the verified tenant its own way (a spec application checks
     /// the tenant its spec names, a WASM application records tenant and namespace for its
     /// actors). Registration calls this instead of asking which concrete type it holds.
     ///
-    /// ## Errors
+    /// # Errors
     /// `ConfigError` when the tenant is empty or conflicts with what the application declares.
     async fn bind_registration(&self, tenant_id: &str, name: &str) -> Result<(), ApplicationError> {
         let _ = (tenant_id, name);
@@ -205,14 +127,8 @@ pub trait Application: Send + Sync {
         None
     }
 
-    /// Module hash for cleanup on undeploy (WASM applications only).
-    ///
-    /// ## Purpose
-    /// When unregistering a WASM application, the runtime can evict the compiled module
-    /// from cache to avoid memory leaks. Non-WASM applications return `None`.
-    ///
-    /// ## Returns
-    /// `Some(hash)` for WASM apps (to evict from module cache), `None` otherwise
+    /// Hash of the compiled module to evict from the module cache on unregister (WASM
+    /// applications only; otherwise `None`).
     fn module_hash_for_cleanup(&self) -> Option<String> {
         None
     }
@@ -308,15 +224,8 @@ impl std::fmt::Display for FailureCause {
     }
 }
 
-/// Application errors
-///
-/// ## Purpose
-/// Errors that can occur during application lifecycle (start, stop, health checks).
-///
-/// ## Design Notes
-/// - Proto error codes are in `ApplicationErrorCode` (application.proto)
-/// - Proto defines `ApplicationState::ApplicationStateFailed` for state tracking
-/// - Error messages can be logged and reported via proto `Application` message
+/// Errors of the application lifecycle (start, stop, health). Wire codes are
+/// `ApplicationErrorCode` in application.proto.
 #[derive(Debug, Error)]
 pub enum ApplicationError {
     /// Application startup failed
@@ -488,9 +397,7 @@ impl ApplicationError {
             }
             ApplicationError::ShuttingDown
             | ApplicationError::LifecycleTaskFailed(_)
-            | ApplicationError::Other(_) => {
-                ApplicationErrorCode::ApplicationErrorOther
-            }
+            | ApplicationError::Other(_) => ApplicationErrorCode::ApplicationErrorOther,
         }
     }
 }
@@ -502,7 +409,10 @@ mod tests {
     /// The text holds for a cleanup that failed after a start and for one that failed in an unregister.
     #[test]
     fn test_cleanup_failed_text_does_not_name_a_start_or_a_stop() {
-        assert_eq!(FailureCause::CleanupFailed.to_string(), "a cleanup step failed");
+        assert_eq!(
+            FailureCause::CleanupFailed.to_string(),
+            "a cleanup step failed"
+        );
     }
 
     struct MockNode {
@@ -543,7 +453,6 @@ mod tests {
         async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
             Ok(())
         }
-
     }
 
     #[tokio::test]
@@ -584,18 +493,36 @@ mod tests {
         use plexspaces_proto::application::v1::ApplicationErrorCode;
 
         let cycle = ApplicationError::DependencyCycle(vec!["a".into(), "b".into(), "a".into()]);
-        assert_eq!(cycle.to_string(), "Application dependency cycle: a -> b -> a");
-        assert_eq!(cycle.code(), ApplicationErrorCode::ApplicationErrorDependencyFailed);
+        assert_eq!(
+            cycle.to_string(),
+            "Application dependency cycle: a -> b -> a"
+        );
+        assert_eq!(
+            cycle.code(),
+            ApplicationErrorCode::ApplicationErrorDependencyFailed
+        );
 
         let missing = ApplicationError::MissingDependency {
             application: "web".into(),
             dependency: "db".into(),
         };
-        assert_eq!(missing.to_string(), "Application 'web' depends on 'db', which is not registered");
-        assert_eq!(missing.code(), ApplicationErrorCode::ApplicationErrorDependencyFailed);
+        assert_eq!(
+            missing.to_string(),
+            "Application 'web' depends on 'db', which is not registered"
+        );
+        assert_eq!(
+            missing.code(),
+            ApplicationErrorCode::ApplicationErrorDependencyFailed
+        );
 
-        let timeout = ApplicationError::StartTimeout(prost_types::Duration { seconds: 60, nanos: 0 });
-        assert_eq!(timeout.code(), ApplicationErrorCode::ApplicationErrorStartupFailed);
+        let timeout = ApplicationError::StartTimeout(prost_types::Duration {
+            seconds: 60,
+            nanos: 0,
+        });
+        assert_eq!(
+            timeout.code(),
+            ApplicationErrorCode::ApplicationErrorStartupFailed
+        );
     }
 
     #[test]
@@ -608,8 +535,13 @@ mod tests {
             rolled_back: vec!["cache".into()],
             rollback_failed: vec![],
         };
-        assert!(start.to_string().starts_with("Start of 'db' failed (Application startup failed: disk full)"));
-        assert_eq!(start.code(), ApplicationErrorCode::ApplicationErrorStartupFailed);
+        assert!(start
+            .to_string()
+            .starts_with("Start of 'db' failed (Application startup failed: disk full)"));
+        assert_eq!(
+            start.code(),
+            ApplicationErrorCode::ApplicationErrorStartupFailed
+        );
         assert!(std::error::Error::source(&start).is_some());
 
         let stop = ApplicationError::StopAborted {
@@ -618,6 +550,9 @@ mod tests {
             stopped: vec!["web".into()],
         };
         assert!(stop.to_string().contains("Stop of 'api' failed"));
-        assert_eq!(stop.code(), ApplicationErrorCode::ApplicationErrorShutdownFailed);
+        assert_eq!(
+            stop.code(),
+            ApplicationErrorCode::ApplicationErrorShutdownFailed
+        );
     }
 }

@@ -282,7 +282,10 @@ async fn record_heartbeat_failure_evicts_the_cached_alias() {
         .await
         .unwrap();
 
-    registry.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-hb").await.unwrap();
+    registry
+        .record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-hb")
+        .await
+        .unwrap();
 
     let found = registry
         .lookup_by_alias(&ctx, "Counter:hb:ns1:t1")
@@ -304,24 +307,49 @@ async fn a_cached_alias_reports_the_current_health_after_every_kind_of_change() 
     reg.max_heartbeat_failures = 3;
     registry.register(&ctx, reg).await.unwrap();
     let health = || async {
-        registry.lookup_by_alias(&ctx, alias).await.unwrap().unwrap().health_status
+        registry
+            .lookup_by_alias(&ctx, alias)
+            .await
+            .unwrap()
+            .unwrap()
+            .health_status
     };
-    assert_eq!(health().await, HealthStatus::HealthStatusHealthy as i32, "warms the cache");
+    assert_eq!(
+        health().await,
+        HealthStatus::HealthStatusHealthy as i32,
+        "warms the cache"
+    );
 
-    registry.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-fresh").await.unwrap();
+    registry
+        .record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-fresh")
+        .await
+        .unwrap();
     assert_eq!(health().await, HealthStatus::HealthStatusDegraded as i32);
 
-    registry.heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-fresh").await.unwrap();
+    registry
+        .heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-fresh")
+        .await
+        .unwrap();
     assert_eq!(health().await, HealthStatus::HealthStatusHealthy as i32);
 
     registry
-        .update_health_status(&ctx, ObjectType::ObjectTypeActor, "actor-fresh", HealthStatus::HealthStatusStopping)
+        .update_health_status(
+            &ctx,
+            ObjectType::ObjectTypeActor,
+            "actor-fresh",
+            HealthStatus::HealthStatusStopping,
+        )
         .await
         .unwrap();
     assert_eq!(health().await, HealthStatus::HealthStatusStopping as i32);
 
     registry
-        .update_health_status(&ctx, ObjectType::ObjectTypeActor, "actor-fresh", HealthStatus::HealthStatusHealthy)
+        .update_health_status(
+            &ctx,
+            ObjectType::ObjectTypeActor,
+            "actor-fresh",
+            HealthStatus::HealthStatusHealthy,
+        )
         .await
         .unwrap();
     assert_eq!(health().await, HealthStatus::HealthStatusHealthy as i32);
@@ -340,12 +368,24 @@ async fn an_alias_whose_holder_was_deleted_behind_the_cache_is_a_miss() {
     let mut reg = create_test_registration("actor-gone", ObjectType::ObjectTypeActor);
     reg.alias = alias.to_string();
     registry.register(&ctx, reg).await.unwrap();
-    assert!(registry.lookup_by_alias(&ctx, alias).await.unwrap().is_some());
+    assert!(registry
+        .lookup_by_alias(&ctx, alias)
+        .await
+        .unwrap()
+        .is_some());
 
     // Deleted through the repository, as another node's registry instance would.
-    registry.repository.delete(&ctx, ObjectType::ObjectTypeActor, "actor-gone").await.unwrap();
+    registry
+        .repository
+        .delete(&ctx, ObjectType::ObjectTypeActor, "actor-gone")
+        .await
+        .unwrap();
 
-    assert!(registry.lookup_by_alias(&ctx, alias).await.unwrap().is_none());
+    assert!(registry
+        .lookup_by_alias(&ctx, alias)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -367,14 +407,18 @@ async fn an_alias_holder_with_unknown_health_is_live_not_stale() {
 
     assert!(matches!(result, RegisterResult::AlreadyExists { .. }));
     assert!(
-        registry.lookup(&ctx, ObjectType::ObjectTypeActor, "holder").await.unwrap().is_some(),
+        registry
+            .lookup(&ctx, ObjectType::ObjectTypeActor, "holder")
+            .await
+            .unwrap()
+            .is_some(),
         "the holder was not deleted as stale"
     );
 }
 
 mod cache {
-    use crate::object_registry::alias::{AliasKey, AliasLruCache};
     use super::*;
+    use crate::object_registry::alias::{AliasKey, AliasLruCache};
     use std::time::Duration;
 
     fn entry(id: &str) -> Option<ObjectRegistration> {
@@ -393,7 +437,10 @@ mod cache {
 
         cache.insert_if_unchanged(key("a"), entry("stale"), epoch);
 
-        assert!(cache.get(&key("a")).is_none(), "the stale read must not overwrite the eviction");
+        assert!(
+            cache.get(&key("a")).is_none(),
+            "the stale read must not overwrite the eviction"
+        );
     }
 
     #[test]
@@ -464,7 +511,11 @@ mod cache {
         }
 
         assert_eq!(cache.len(), 0);
-        assert!(cache.queued() <= 4 * 2 + 1, "stale markers were trimmed: {}", cache.queued());
+        assert!(
+            cache.queued() <= 4 * 2 + 1,
+            "stale markers were trimmed: {}",
+            cache.queued()
+        );
     }
 
     #[test]
@@ -475,7 +526,11 @@ mod cache {
         }
 
         assert_eq!(cache.len(), 1);
-        assert!(cache.queued() <= 4 * 2 + 1, "stale markers were trimmed: {}", cache.queued());
+        assert!(
+            cache.queued() <= 4 * 2 + 1,
+            "stale markers were trimmed: {}",
+            cache.queued()
+        );
     }
 
     #[test]

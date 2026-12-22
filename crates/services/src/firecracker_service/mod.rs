@@ -18,16 +18,14 @@
 
 //! Firecracker VM Service gRPC implementation
 //!
-//! ## Purpose
-//! Provides gRPC service for managing Firecracker VMs and deploying applications to them.
-//! This enables application-level isolation using Firecracker microVMs.
+//! Manages Firecracker VMs over gRPC. Firecracker support is partial: see the `plexspaces-firecracker`
+//! README for what works.
 //!
 //! ## Layout
 //! - `service`: [`FirecrackerVmServiceImpl`], the VM registry and the RPC handlers.
 //! - `vm_state`: the mapping from the Firecracker crate's VM states to the proto enum.
 
-// Note: FirecrackerService should not depend on Node directly
-// Consider accessing node functionality through ServiceLocator instead
+// Reaches node functionality through ServiceLocator, never Node (avoids a cycle).
 
 #[cfg(feature = "firecracker")]
 mod service;

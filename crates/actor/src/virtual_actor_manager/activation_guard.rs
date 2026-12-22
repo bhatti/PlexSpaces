@@ -38,10 +38,9 @@ use crate::actor_instance::MAX_GRACEFUL_STOP;
 /// Time allowed for spawning an actor and running its init, on top of a stop.
 const ACTIVATION_ALLOWANCE: Duration = Duration::from_secs(30);
 
-/// How long a caller waits for the holder of an activation guard before giving up. The holder
-/// is an activation (spawn plus init) or a stop (eviction, passivation, explicit stop), whose
-/// longest legitimate run is [`MAX_GRACEFUL_STOP`], so the wait is derived from both; it only
-/// bounds a stuck holder.
+/// How long a caller waits for an activation guard holder before giving up. The holder is an
+/// activation (spawn plus init) or a stop, so the limit is the longest graceful stop plus an
+/// activation allowance. It only matters for a stuck holder.
 pub const ACTIVATION_WAIT_TIMEOUT: Duration =
     Duration::from_secs(MAX_GRACEFUL_STOP.as_secs() + ACTIVATION_ALLOWANCE.as_secs());
 

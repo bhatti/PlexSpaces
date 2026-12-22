@@ -30,11 +30,8 @@ use serde_json::Value;
 use super::config::{config_priority, default_metadata};
 use crate::ServiceLocator;
 
-/// Factory for creating StatelessWorkerFacet instances.
-///
-/// ## Purpose
-/// Creates facets over the node's elastic pool service, looked up when a facet is created. A node
-/// without one answers a configuration error.
+/// Builds `StatelessWorkerFacet`s over the node's elastic pool service, looked up per facet.
+/// A node without one fails creation with a configuration error.
 pub struct StatelessWorkerFacetFactory {
     service_locator: Arc<dyn ServiceLocator>,
 }

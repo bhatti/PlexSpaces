@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use plexspaces_actor::{
-    Actor, ActorBuilder, ActorContext, BehaviorError, BehaviorType, Message, RequestContext, RequestContextExt,
-    ServiceLocator,
+    Actor, ActorBuilder, ActorContext, BehaviorError, BehaviorType, Message, RequestContext,
+    RequestContextExt, ServiceLocator,
 };
 use plexspaces_proto::actor_lifecycle_event::EventType;
 
@@ -33,7 +33,11 @@ struct Idle;
 
 #[async_trait]
 impl Actor for Idle {
-    async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        _msg: Message,
+    ) -> Result<(), BehaviorError> {
         Ok(())
     }
 
@@ -69,7 +73,9 @@ async fn a_builder_spawned_actor_that_stops_on_its_own_is_unregistered() {
     let terminated = async {
         loop {
             let event = events.recv().await.expect("lifecycle event");
-            if event.actor_id == id.to_string() && matches!(event.event_type, Some(EventType::Terminated(_))) {
+            if event.actor_id == id.to_string()
+                && matches!(event.event_type, Some(EventType::Terminated(_)))
+            {
                 break;
             }
         }

@@ -88,7 +88,9 @@ impl TaskStore {
         else {
             return Ok(None);
         };
-        TaskRecord::decode(bytes.as_slice()).map(Some).map_err(unavailable)
+        TaskRecord::decode(bytes.as_slice())
+            .map(Some)
+            .map_err(unavailable)
     }
 
     /// The record as the caller sees it: a PENDING task with a cancel tombstone reads CANCELLED.
@@ -97,7 +99,10 @@ impl TaskStore {
         ctx: &RequestContext,
         task_id: &str,
     ) -> Result<TaskRecord, TaskServiceError> {
-        let mut record = self.get_raw(ctx, task_id).await?.ok_or(TaskServiceError::NotFound)?;
+        let mut record = self
+            .get_raw(ctx, task_id)
+            .await?
+            .ok_or(TaskServiceError::NotFound)?;
         if record.status == TaskStatus::TaskStatusPending as i32
             && self.is_cancelled(ctx, task_id).await?
         {
@@ -109,19 +114,36 @@ impl TaskStore {
     /// The TTL the stored record carries; `None` for no TTL or no record (tests).
     #[cfg(test)]
     pub(super) async fn ttl_of(&self, ctx: &RequestContext, task_id: &str) -> Option<Duration> {
-        self.kv.get_ttl(ctx, &format!("{RECORD_PREFIX}{task_id}")).await.ok().flatten()
+        self.kv
+            .get_ttl(ctx, &format!("{RECORD_PREFIX}{task_id}"))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Remove a record that was never enqueued; failures are logged, not returned.
     pub(super) async fn delete(&self, ctx: &RequestContext, task_id: &str) {
-        if let Err(e) = self.kv.delete(ctx, &format!("{RECORD_PREFIX}{task_id}")).await {
+        if let Err(e) = self
+            .kv
+            .delete(ctx, &format!("{RECORD_PREFIX}{task_id}"))
+            .await
+        {
             tracing::warn!(task_id, error = %e, "tasks: could not remove an orphan record");
         }
     }
 
-    pub(super) async fn cancel(&self, ctx: &RequestContext, task_id: &str) -> Result<(), TaskServiceError> {
+    pub(super) async fn cancel(
+        &self,
+        ctx: &RequestContext,
+        task_id: &str,
+    ) -> Result<(), TaskServiceError> {
         self.kv
-            .put_with_ttl(ctx, &format!("{CANCEL_PREFIX}{task_id}"), vec![1], TOMBSTONE_TTL)
+            .put_with_ttl(
+                ctx,
+                &format!("{CANCEL_PREFIX}{task_id}"),
+                vec![1],
+                TOMBSTONE_TTL,
+            )
             .await
             .map_err(unavailable)
     }
@@ -131,7 +153,10 @@ impl TaskStore {
         ctx: &RequestContext,
         task_id: &str,
     ) -> Result<bool, TaskServiceError> {
-        self.kv.exists(ctx, &format!("{CANCEL_PREFIX}{task_id}")).await.map_err(unavailable)
+        self.kv
+            .exists(ctx, &format!("{CANCEL_PREFIX}{task_id}"))
+            .await
+            .map_err(unavailable)
     }
 
     /// The task a repeated submit with `key` resolves to, if any.
@@ -158,7 +183,12 @@ impl TaskStore {
         ttl: Duration,
     ) -> Result<(), TaskServiceError> {
         self.kv
-            .put_with_ttl(ctx, &format!("{IDEM_PREFIX}{queue}/{key}"), task_id.as_bytes().to_vec(), ttl)
+            .put_with_ttl(
+                ctx,
+                &format!("{IDEM_PREFIX}{queue}/{key}"),
+                task_id.as_bytes().to_vec(),
+                ttl,
+            )
             .await
             .map_err(unavailable)
     }
@@ -174,14 +204,22 @@ impl TaskStore {
         status: Option<TaskStatus>,
     ) -> Result<(Vec<TaskRecord>, bool), TaskServiceError> {
         let wanted = status.map(|s| s as i32);
-        let mut keys = self.kv.list_keys(ctx, RECORD_PREFIX).await.map_err(unavailable)?;
+        let mut keys = self
+            .kv
+            .list_keys(ctx, RECORD_PREFIX)
+            .await
+            .map_err(unavailable)?;
         keys.sort();
         let mut page = Vec::with_capacity(limit);
         let mut skipped = 0;
         for key in keys {
-            let Some(task_id) = key.strip_prefix(RECORD_PREFIX) else { continue };
+            let Some(task_id) = key.strip_prefix(RECORD_PREFIX) else {
+                continue;
+            };
             // A record can expire between the listing and the read.
-            let Ok(record) = self.get(ctx, task_id).await else { continue };
+            let Ok(record) = self.get(ctx, task_id).await else {
+                continue;
+            };
             if wanted.is_some_and(|code| record.status != code) {
                 continue;
             }

@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! The durable event log and replay-safe side effects a guest reaches through `host-durability`.
 //!
 //! # Design
@@ -158,11 +157,16 @@ pub struct GuestJournal {
 impl GuestJournal {
     /// A journal over `storage`, or one that refuses every call when `storage` is `None`.
     pub fn new(storage: Option<Arc<dyn JournalStorage>>) -> Self {
-        Self { storage, effects: Mutex::new(MessageEffects::default()) }
+        Self {
+            storage,
+            effects: Mutex::new(MessageEffects::default()),
+        }
     }
 
     fn storage(&self) -> Result<&Arc<dyn JournalStorage>, GuestJournalError> {
-        self.storage.as_ref().ok_or(GuestJournalError::NotConfigured)
+        self.storage
+            .as_ref()
+            .ok_or(GuestJournalError::NotConfigured)
     }
 
     /// Appends one event and returns its sequence; while `replaying`, appends nothing and
@@ -175,7 +179,13 @@ impl GuestJournal {
         event_type: &str,
         data: Vec<u8>,
     ) -> Result<u64, GuestJournalError> {
-        self.append_batch(ctx, actor_id, replaying, vec![(event_type.to_string(), data)]).await
+        self.append_batch(
+            ctx,
+            actor_id,
+            replaying,
+            vec![(event_type.to_string(), data)],
+        )
+        .await
     }
 
     /// Appends up to [`MAX_APPEND_BATCH`] events atomically and returns the last sequence.
@@ -223,7 +233,10 @@ impl GuestJournal {
                 ..Default::default()
             })
             .collect();
-        let (_, last, _) = storage.append_events_batch(ctx, &events).await.map_err(storage_error)?;
+        let (_, last, _) = storage
+            .append_events_batch(ctx, &events)
+            .await
+            .map_err(storage_error)?;
         Ok(last)
     }
 
@@ -240,11 +253,18 @@ impl GuestJournal {
         adding: u64,
     ) -> Result<(), GuestJournalError> {
         let storage = self.storage()?;
-        let last = storage.last_event_sequence(ctx, actor_id).await.map_err(storage_error)?;
+        let last = storage
+            .last_event_sequence(ctx, actor_id)
+            .await
+            .map_err(storage_error)?;
         if last == 0 {
             return Ok(());
         }
-        let page = PageRequest { offset: 0, limit: 1, ..Default::default() };
+        let page = PageRequest {
+            offset: 0,
+            limit: 1,
+            ..Default::default()
+        };
         let (oldest, _) = storage
             .replay_events_from_paginated(ctx, actor_id, 0, &page)
             .await
@@ -269,18 +289,32 @@ impl GuestJournal {
     ) -> Result<Vec<u8>, GuestJournalError> {
         let storage = self.storage()?;
         if limit == 0 {
-            return Err(GuestJournalError::InvalidArgument("limit must be at least 1".to_string()));
+            return Err(GuestJournalError::InvalidArgument(
+                "limit must be at least 1".to_string(),
+            ));
         }
         let limit = limit.min(MAX_READ_EVENTS) as usize;
         // One extra event tells whether another page follows.
-        let page = PageRequest { offset: 0, limit: limit as i32 + 1, ..Default::default() };
+        let page = PageRequest {
+            offset: 0,
+            limit: limit as i32 + 1,
+            ..Default::default()
+        };
         let (mut events, _) = storage
             .replay_events_from_paginated(ctx, actor_id, from_sequence, &page)
             .await
             .map_err(storage_error)?;
-        let next_sequence = if events.len() > limit { events[limit].sequence } else { 0 };
+        let next_sequence = if events.len() > limit {
+            events[limit].sequence
+        } else {
+            0
+        };
         events.truncate(limit);
-        Ok(JournalReadResponse { events, next_sequence }.encode_to_vec())
+        Ok(JournalReadResponse {
+            events,
+            next_sequence,
+        }
+        .encode_to_vec())
     }
 
     /// The newest event's sequence, 0 for an empty log.
@@ -289,7 +323,10 @@ impl GuestJournal {
         ctx: &RequestContext,
         actor_id: &str,
     ) -> Result<u64, GuestJournalError> {
-        self.storage()?.last_event_sequence(ctx, actor_id).await.map_err(storage_error)
+        self.storage()?
+            .last_event_sequence(ctx, actor_id)
+            .await
+            .map_err(storage_error)
     }
 
     /// Deletes events through `through_sequence` and returns how many went. The newest event
@@ -306,14 +343,20 @@ impl GuestJournal {
                 "through-sequence must be below the newest event".to_string(),
             ));
         }
-        storage.truncate_events_to(ctx, actor_id, through_sequence).await.map_err(storage_error)
+        storage
+            .truncate_events_to(ctx, actor_id, through_sequence)
+            .await
+            .map_err(storage_error)
     }
 
     /// Opens the side-effect scope of the message about to be processed, over its `recorder`
     /// (`None`: nothing is journaled and effects simply run). Dropping the scope ends the
     /// message and drops a claimed effect the guest never recorded.
     pub fn enter_message(&self, recorder: Option<Arc<dyn SideEffectRecorder>>) -> MessageScope<'_> {
-        self.set_effects(MessageEffects { recorder, claimed: None });
+        self.set_effects(MessageEffects {
+            recorder,
+            claimed: None,
+        });
         MessageScope(self)
     }
 
@@ -323,8 +366,12 @@ impl GuestJournal {
     /// that belongs to the message and shift every later step of it. Dropping the guard puts the
     /// message back exactly as it was (including an effect it had claimed).
     pub fn suspend_message(&self) -> SuspendedMessage<'_> {
-        let parked = std::mem::take(&mut *self.effects.lock().unwrap_or_else(PoisonError::into_inner));
-        SuspendedMessage { journal: self, parked: Some(parked) }
+        let parked =
+            std::mem::take(&mut *self.effects.lock().unwrap_or_else(PoisonError::into_inner));
+        SuspendedMessage {
+            journal: self,
+            parked: Some(parked),
+        }
     }
 
     fn set_effects(&self, effects: MessageEffects) {
@@ -343,14 +390,21 @@ impl GuestJournal {
             }
             effects.recorder.clone()
         };
-        let Some(recorder) = recorder else { return Ok(None) };
+        let Some(recorder) = recorder else {
+            return Ok(None);
+        };
         match recorder.claim(name).await.map_err(effect_error)? {
-            SideEffectClaim::Replayed(outcome) => {
-                outcome.map(Some).map_err(GuestJournalError::SideEffectFailed)
-            }
+            SideEffectClaim::Replayed(outcome) => outcome
+                .map(Some)
+                .map_err(GuestJournalError::SideEffectFailed),
             SideEffectClaim::Live(step) => {
-                self.effects.lock().unwrap_or_else(PoisonError::into_inner).claimed =
-                    Some(Claimed { name: name.to_string(), step });
+                self.effects
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .claimed = Some(Claimed {
+                    name: name.to_string(),
+                    step,
+                });
                 Ok(None)
             }
         }
@@ -366,7 +420,9 @@ impl GuestJournal {
             let mut effects = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
             (effects.recorder.clone(), effects.claimed.take())
         };
-        let Some(recorder) = recorder else { return Ok(()) };
+        let Some(recorder) = recorder else {
+            return Ok(());
+        };
         let claimed = claimed.ok_or_else(|| {
             GuestJournalError::InvalidArgument("no effect to record: look it up first".to_string())
         })?;
@@ -377,7 +433,12 @@ impl GuestJournal {
             )));
         }
         recorder
-            .record(claimed.step, name, SideEffectType::SideEffectTypeExternalCall, outcome)
+            .record(
+                claimed.step,
+                name,
+                SideEffectType::SideEffectTypeExternalCall,
+                outcome,
+            )
             .await
             .map_err(effect_error)
     }
@@ -408,10 +469,22 @@ mod tests {
         let journal = GuestJournal::new(None);
         let c = ctx("t", "n");
         let refused = GuestJournalError::NotConfigured;
-        assert_eq!(journal.append(&c, "a", false, "e", vec![]).await, Err(refused));
-        assert_eq!(journal.read(&c, "a", 0, 10).await, Err(GuestJournalError::NotConfigured));
-        assert_eq!(journal.last_sequence(&c, "a").await, Err(GuestJournalError::NotConfigured));
-        assert_eq!(journal.compact(&c, "a", 1).await, Err(GuestJournalError::NotConfigured));
+        assert_eq!(
+            journal.append(&c, "a", false, "e", vec![]).await,
+            Err(refused)
+        );
+        assert_eq!(
+            journal.read(&c, "a", 0, 10).await,
+            Err(GuestJournalError::NotConfigured)
+        );
+        assert_eq!(
+            journal.last_sequence(&c, "a").await,
+            Err(GuestJournalError::NotConfigured)
+        );
+        assert_eq!(
+            journal.compact(&c, "a", 1).await,
+            Err(GuestJournalError::NotConfigured)
+        );
     }
 
     #[tokio::test]
@@ -420,7 +493,10 @@ mod tests {
         let c = ctx("t", "n");
         let batch = (1..=5).map(|i| ("step".to_string(), vec![i])).collect();
         assert_eq!(journal.append_batch(&c, "a", false, batch).await, Ok(5));
-        assert_eq!(journal.append(&c, "a", false, "later", vec![9]).await, Ok(6));
+        assert_eq!(
+            journal.append(&c, "a", false, "later", vec![9]).await,
+            Ok(6)
+        );
         assert_eq!(journal.last_sequence(&c, "a").await, Ok(6));
 
         let first = decode(&journal.read(&c, "a", 0, 4).await.unwrap());
@@ -436,9 +512,14 @@ mod tests {
     async fn a_read_is_capped_whatever_the_guest_asks() {
         let journal = journal().await;
         let c = ctx("t", "n");
-        let events = (0..=MAX_READ_EVENTS).map(|_| ("e".to_string(), vec![])).collect::<Vec<_>>();
+        let events = (0..=MAX_READ_EVENTS)
+            .map(|_| ("e".to_string(), vec![]))
+            .collect::<Vec<_>>();
         for chunk in events.chunks(MAX_APPEND_BATCH) {
-            journal.append_batch(&c, "a", false, chunk.to_vec()).await.unwrap();
+            journal
+                .append_batch(&c, "a", false, chunk.to_vec())
+                .await
+                .unwrap();
         }
         let page = decode(&journal.read(&c, "a", 0, u32::MAX).await.unwrap());
         assert_eq!(page.events.len(), MAX_READ_EVENTS as usize);
@@ -453,14 +534,26 @@ mod tests {
         let c = ctx("t", "n");
         let chunk = vec![("e".to_string(), vec![]); MAX_APPEND_BATCH];
         for _ in 0..MAX_LOG_EVENTS / MAX_APPEND_BATCH as u64 {
-            journal.append_batch(&c, "a", false, chunk.clone()).await.unwrap();
+            journal
+                .append_batch(&c, "a", false, chunk.clone())
+                .await
+                .unwrap();
         }
         assert_eq!(journal.last_sequence(&c, "a").await, Ok(MAX_LOG_EVENTS));
-        let refused = journal.append(&c, "a", false, "e", vec![]).await.unwrap_err();
-        assert!(matches!(refused, GuestJournalError::LimitExceeded(_)), "{refused}");
+        let refused = journal
+            .append(&c, "a", false, "e", vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, GuestJournalError::LimitExceeded(_)),
+            "{refused}"
+        );
 
         journal.compact(&c, "a", 10).await.unwrap();
-        assert_eq!(journal.append(&c, "a", false, "e", vec![]).await, Ok(MAX_LOG_EVENTS + 1));
+        assert_eq!(
+            journal.append(&c, "a", false, "e", vec![]).await,
+            Ok(MAX_LOG_EVENTS + 1)
+        );
         let other_actor = journal.append(&c, "b", false, "e", vec![]).await;
         assert_eq!(other_actor, Ok(1), "the cap is per actor");
     }
@@ -472,22 +565,52 @@ mod tests {
         let big = vec![0; MAX_EVENT_DATA_BYTES + 1];
         let cases = [
             journal.append(&c, "a", false, "e", big).await,
-            journal.append(&c, "a", false, &"x".repeat(MAX_EVENT_TYPE_BYTES + 1), vec![]).await,
+            journal
+                .append(
+                    &c,
+                    "a",
+                    false,
+                    &"x".repeat(MAX_EVENT_TYPE_BYTES + 1),
+                    vec![],
+                )
+                .await,
             journal.append(&c, "a", false, "", vec![]).await,
             journal.append_batch(&c, "a", false, vec![]).await,
             journal
-                .append_batch(&c, "a", false, vec![("e".into(), vec![]); MAX_APPEND_BATCH + 1])
+                .append_batch(
+                    &c,
+                    "a",
+                    false,
+                    vec![("e".into(), vec![]); MAX_APPEND_BATCH + 1],
+                )
                 .await,
         ];
         let prefixes: Vec<String> = cases
             .into_iter()
-            .map(|r| r.unwrap_err().to_string().split(':').next().unwrap().to_string())
+            .map(|r| {
+                r.unwrap_err()
+                    .to_string()
+                    .split(':')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert_eq!(
             prefixes,
-            ["limit-exceeded", "invalid-argument", "invalid-argument", "invalid-argument", "limit-exceeded"]
+            [
+                "limit-exceeded",
+                "invalid-argument",
+                "invalid-argument",
+                "invalid-argument",
+                "limit-exceeded"
+            ]
         );
-        assert_eq!(journal.last_sequence(&c, "a").await, Ok(0), "nothing was stored");
+        assert_eq!(
+            journal.last_sequence(&c, "a").await,
+            Ok(0),
+            "nothing was stored"
+        );
     }
 
     #[tokio::test]
@@ -503,12 +626,22 @@ mod tests {
     #[tokio::test]
     async fn a_guest_sees_only_its_own_actor_tenant_and_namespace() {
         let journal = journal().await;
-        journal.append(&ctx("t", "n"), "a", false, "e", vec![1]).await.unwrap();
-        for (tenant, namespace, actor) in [("other", "n", "a"), ("t", "other", "a"), ("t", "n", "b")]
+        journal
+            .append(&ctx("t", "n"), "a", false, "e", vec![1])
+            .await
+            .unwrap();
+        for (tenant, namespace, actor) in
+            [("other", "n", "a"), ("t", "other", "a"), ("t", "n", "b")]
         {
             let c = ctx(tenant, namespace);
-            assert_eq!(journal.last_sequence(&c, actor).await, Ok(0), "{tenant}/{namespace}/{actor}");
-            assert!(decode(&journal.read(&c, actor, 0, 10).await.unwrap()).events.is_empty());
+            assert_eq!(
+                journal.last_sequence(&c, actor).await,
+                Ok(0),
+                "{tenant}/{namespace}/{actor}"
+            );
+            assert!(decode(&journal.read(&c, actor, 0, 10).await.unwrap())
+                .events
+                .is_empty());
         }
     }
 
@@ -521,9 +654,15 @@ mod tests {
 
         assert_eq!(journal.compact(&c, "a", 3).await, Ok(3));
         let left = decode(&journal.read(&c, "a", 0, 10).await.unwrap());
-        assert_eq!(left.events.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(
+            left.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![4]
+        );
         let refused = journal.compact(&c, "a", 4).await.unwrap_err();
-        assert!(matches!(refused, GuestJournalError::InvalidArgument(_)), "{refused}");
+        assert!(
+            matches!(refused, GuestJournalError::InvalidArgument(_)),
+            "{refused}"
+        );
         assert_eq!(journal.append(&c, "a", false, "e", vec![]).await, Ok(5));
     }
 
@@ -535,14 +674,21 @@ mod tests {
 
     impl Scripted {
         fn new(claim: Result<SideEffectClaim, SideEffectError>) -> Arc<Self> {
-            Arc::new(Self { claim: Mutex::new(Some(claim)), recorded: Mutex::default() })
+            Arc::new(Self {
+                claim: Mutex::new(Some(claim)),
+                recorded: Mutex::default(),
+            })
         }
     }
 
     #[async_trait::async_trait]
     impl SideEffectRecorder for Scripted {
         async fn claim(&self, _name: &str) -> Result<SideEffectClaim, SideEffectError> {
-            self.claim.lock().unwrap().take().expect("one claim per test")
+            self.claim
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one claim per test")
         }
 
         async fn record(
@@ -552,7 +698,10 @@ mod tests {
             _effect_type: SideEffectType,
             outcome: Result<Vec<u8>, String>,
         ) -> Result<(), SideEffectError> {
-            self.recorded.lock().unwrap().push((name.to_string(), outcome));
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((name.to_string(), outcome));
             Ok(())
         }
 
@@ -574,14 +723,33 @@ mod tests {
 
         assert_eq!(journal.lookup_effect("price").await, Ok(None));
         let doubled = journal.lookup_effect("price").await.unwrap_err();
-        assert!(matches!(doubled, GuestJournalError::InvalidArgument(_)), "{doubled}");
-        let wrong = journal.record_effect("other", Ok(vec![1])).await.unwrap_err();
-        assert!(matches!(wrong, GuestJournalError::InvalidArgument(_)), "{wrong}");
-        assert_eq!(recorder.recorded.lock().unwrap().len(), 0, "a refused record journals nothing");
+        assert!(
+            matches!(doubled, GuestJournalError::InvalidArgument(_)),
+            "{doubled}"
+        );
+        let wrong = journal
+            .record_effect("other", Ok(vec![1]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(wrong, GuestJournalError::InvalidArgument(_)),
+            "{wrong}"
+        );
+        assert_eq!(
+            recorder.recorded.lock().unwrap().len(),
+            0,
+            "a refused record journals nothing"
+        );
 
         // The refused record dropped the claim: the guest must look the effect up again.
-        let stray = journal.record_effect("price", Ok(vec![1])).await.unwrap_err();
-        assert!(matches!(stray, GuestJournalError::InvalidArgument(_)), "{stray}");
+        let stray = journal
+            .record_effect("price", Ok(vec![1]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(stray, GuestJournalError::InvalidArgument(_)),
+            "{stray}"
+        );
     }
 
     #[tokio::test]
@@ -590,7 +758,10 @@ mod tests {
         let recorder = Scripted::new(Ok(SideEffectClaim::Live(SideEffectStep::new(7, 0))));
         let _scope = journal.enter_message(Some(recorder.clone()));
         journal.lookup_effect("price").await.unwrap();
-        journal.record_effect("price", Err("timeout".to_string())).await.unwrap();
+        journal
+            .record_effect("price", Err("timeout".to_string()))
+            .await
+            .unwrap();
         assert_eq!(
             *recorder.recorded.lock().unwrap(),
             [("price".to_string(), Err("timeout".to_string()))]
@@ -600,10 +771,14 @@ mod tests {
     #[tokio::test]
     async fn a_journaled_effect_is_replayed_and_a_journaled_failure_is_reported() {
         let journal = journal().await;
-        let _scope = journal.enter_message(Some(Scripted::new(Ok(SideEffectClaim::Replayed(Ok(vec![4, 2]))))));
+        let _scope = journal.enter_message(Some(Scripted::new(Ok(SideEffectClaim::Replayed(Ok(
+            vec![4, 2],
+        ))))));
         assert_eq!(journal.lookup_effect("price").await, Ok(Some(vec![4, 2])));
 
-        let _scope = journal.enter_message(Some(Scripted::new(Ok(SideEffectClaim::Replayed(Err("boom".into()))))));
+        let _scope = journal.enter_message(Some(Scripted::new(Ok(SideEffectClaim::Replayed(
+            Err("boom".into()),
+        )))));
         assert_eq!(
             journal.lookup_effect("price").await,
             Err(GuestJournalError::SideEffectFailed("boom".to_string()))
@@ -616,7 +791,10 @@ mod tests {
             requested: "b".into(),
         };
         let _scope = journal.enter_message(Some(Scripted::new(Err(diverged))));
-        assert_eq!(journal.lookup_effect("b").await, Err(GuestJournalError::SideEffectDiverged));
+        assert_eq!(
+            journal.lookup_effect("b").await,
+            Err(GuestJournalError::SideEffectDiverged)
+        );
     }
 
     #[tokio::test]
@@ -634,7 +812,11 @@ mod tests {
         let scope = journal.enter_message(Some(recorder));
         journal.lookup_effect("price").await.unwrap();
         drop(scope);
-        assert_eq!(journal.lookup_effect("price").await, Ok(None), "no recorder after the message");
+        assert_eq!(
+            journal.lookup_effect("price").await,
+            Ok(None),
+            "no recorder after the message"
+        );
     }
 
     #[tokio::test]
@@ -647,11 +829,20 @@ mod tests {
         {
             let _init = journal.suspend_message();
             assert_eq!(journal.lookup_effect("from-init").await, Ok(None));
-            assert_eq!(journal.record_effect("from-init", Ok(vec![1])).await, Ok(()));
+            assert_eq!(
+                journal.record_effect("from-init", Ok(vec![1])).await,
+                Ok(())
+            );
         }
 
-        assert!(recorder.recorded.lock().unwrap().is_empty(), "init journaled nothing");
+        assert!(
+            recorder.recorded.lock().unwrap().is_empty(),
+            "init journaled nothing"
+        );
         journal.record_effect("price", Ok(vec![2])).await.unwrap();
-        assert_eq!(*recorder.recorded.lock().unwrap(), [("price".to_string(), Ok(vec![2]))]);
+        assert_eq!(
+            *recorder.recorded.lock().unwrap(),
+            [("price".to_string(), Ok(vec![2]))]
+        );
     }
 }

@@ -46,9 +46,8 @@ impl NodeRegistryTrait for NodeRegistry {
             return Ok(None);
         }
         let found = self.lookup_node_impl(target).await?;
-        Ok(found.filter(|row| {
-            !is_thin_node_id(&row.node_id) || context_owns_node(ctx, &row.node_id)
-        }))
+        Ok(found
+            .filter(|row| !is_thin_node_id(&row.node_id) || context_owns_node(ctx, &row.node_id)))
     }
 
     async fn register_node(
@@ -80,7 +79,8 @@ impl NodeRegistryTrait for NodeRegistry {
         page_size: u32,
         page_token: &str,
     ) -> Result<(Vec<NodeRegistration>, String), Box<dyn std::error::Error + Send + Sync>> {
-        self.list_nodes_impl(ctx, cluster, page_size, page_token).await
+        self.list_nodes_impl(ctx, cluster, page_size, page_token)
+            .await
     }
 
     async fn send_heartbeat(

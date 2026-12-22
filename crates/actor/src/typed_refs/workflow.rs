@@ -25,77 +25,38 @@ use super::errors::WorkflowRefError;
 use super::timeouts::{DEFAULT_OPERATION_TIMEOUT, DEFAULT_RUN_TIMEOUT};
 use crate::{ActorRef, Message, RequestContext};
 
-/// High-level workflow handle with typed signal/query methods.
+/// Typed handle for a durable workflow actor, modelled on Temporal's workflow handle.
+/// `run` starts it (`workflow_run`), `signal` changes its state (`workflow_signal:<name>`) and
+/// `query` reads it (`workflow_query:<name>`). The handle has no timeout of its own: only each
+/// call does, so a workflow may outlive any single call.
 ///
-/// Inspired by Temporal's WorkflowHandle and Cloudflare's Durable Object stubs.
-/// Eliminates manual Message construction and message_type strings.
-///
-/// ## Design Philosophy (Temporal-inspired)
-/// - **Workflow lifetime**: Workflows can run for days, months, or years
-/// - **Operation timeouts**: Per-call timeouts with sensible defaults
-/// - **No global timeout**: The handle itself has no timeout - only operations do
-///
-/// ## Key Features
-/// - **Typed API**: Generic methods for run/signal/query with automatic serialization
-/// - **Clean Syntax**: `workflow.signal("approve", &data)` instead of manual Message construction
-/// - **Per-operation timeouts**: Each method has a `*_with_timeout` variant for custom timeouts
-///
-/// ## Example
 /// ```ignore
-/// use plexspaces_actor::WorkflowRef;
-///
-/// // Create workflow ref from ActorRef
 /// let workflow = WorkflowRef::new(actor_ref);
-///
-/// // Start workflow with typed input (uses DEFAULT_RUN_TIMEOUT)
-/// let result: ApprovalResult = workflow.run(&approval_request).await?;
-///
-/// // Send typed signal (fire-and-forget, no timeout)
-/// workflow.signal("approve", &ApprovePayload { approver_id: "alice".into() }).await?;
-///
-/// // Query workflow state (uses DEFAULT_OPERATION_TIMEOUT)
-/// let status: WorkflowStatus = workflow.query("status").await?;
+/// let result: ApprovalResult = workflow.run(&ctx, &approval_request).await?;
+/// workflow.signal(&ctx, "approve", &ApprovePayload { approver_id: "alice".into() }).await?;
+/// let status: WorkflowStatus = workflow.query(&ctx, "status").await?;
 /// ```
 pub struct WorkflowRef {
     inner: ActorRef,
 }
 
 impl WorkflowRef {
-    /// Create a new WorkflowRef from an ActorRef.
-    ///
-    /// ## Note
-    /// The WorkflowRef has no global timeout. Instead, each operation
-    /// (run, query, signal_and_wait) has its own timeout with sensible defaults.
-    /// Use `*_with_timeout` variants for custom timeouts.
+    /// Wraps `actor_ref`.
     pub fn new(actor_ref: ActorRef) -> Self {
         Self { inner: actor_ref }
     }
 
-    /// Get the workflow ID.
+    /// The workflow's id.
     pub fn id(&self) -> &str {
         self.inner.id()
     }
 
-    /// Get the underlying ActorRef for advanced use cases.
+    /// The underlying `ActorRef`.
     pub fn actor_ref(&self) -> &ActorRef {
         &self.inner
     }
 
-    /// Run the workflow with typed input and output.
-    ///
-    /// Uses `DEFAULT_RUN_TIMEOUT` (5 minutes). For longer workflows,
-    /// use `run_with_timeout()`.
-    ///
-    /// This is the main entry point - equivalent to Temporal's workflow execution.
-    /// The workflow's `run()` method will be invoked.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let result: ApprovalResult = workflow.run(&ApprovalRequest {
-    ///     document_id: "doc-123".into(),
-    ///     approvers: vec!["alice", "bob"],
-    /// }).await?;
-    /// ```
+    /// Starts the workflow with `input` and waits for its result, using `DEFAULT_RUN_TIMEOUT`.
     pub async fn run<I, O>(&self, ctx: &RequestContext, input: &I) -> Result<O, WorkflowRefError>
     where
         I: Serialize,
@@ -104,17 +65,7 @@ impl WorkflowRef {
         self.run_with_timeout(ctx, input, DEFAULT_RUN_TIMEOUT).await
     }
 
-    /// Run the workflow with a custom timeout.
-    ///
-    /// Use this for long-running workflows that may take hours or days.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let result: BatchResult = workflow.run_with_timeout(
-    ///     &BatchRequest { items: large_dataset },
-    ///     Duration::from_secs(3600), // 1 hour timeout
-    /// ).await?;
-    /// ```
+    /// Like [`run`](Self::run) with a custom timeout, for workflows that take longer.
     pub async fn run_with_timeout<I, O>(
         &self,
         ctx: &RequestContext,
@@ -145,20 +96,7 @@ impl WorkflowRef {
         })
     }
 
-    /// Send a signal to the workflow (fire-and-forget).
-    ///
-    /// Signals modify workflow state but don't return a value.
-    /// This is a fire-and-forget operation with no timeout.
-    ///
-    /// Equivalent to Temporal's `workflowHandle.signal()`.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// workflow.signal("approve", &ApprovePayload {
-    ///     approver_id: "alice".into(),
-    ///     comment: Some("Looks good!".into()),
-    /// }).await?;
-    /// ```
+    /// Sends a signal (an input that can change workflow state) without waiting.
     pub async fn signal<T: Serialize>(
         &self,
         ctx: &RequestContext,
@@ -180,18 +118,7 @@ impl WorkflowRef {
             .map_err(|e| WorkflowRefError::Execution(e.to_string()))
     }
 
-    /// Query the workflow state (read-only).
-    ///
-    /// Uses `DEFAULT_OPERATION_TIMEOUT` (30 seconds). For slow queries,
-    /// use `query_with_timeout()`.
-    ///
-    /// Queries don't modify state and return a typed result.
-    /// Equivalent to Temporal's `workflowHandle.query()`.
-    ///
-    /// ## Example
-    /// ```ignore
-    /// let status: WorkflowStatus = workflow.query("status").await?;
-    /// ```
+    /// Reads workflow state without changing it, using `DEFAULT_OPERATION_TIMEOUT`.
     pub async fn query<O: DeserializeOwned>(
         &self,
         ctx: &RequestContext,
@@ -201,7 +128,7 @@ impl WorkflowRef {
             .await
     }
 
-    /// Query the workflow state with a custom timeout.
+    /// Like [`query`](Self::query) with a custom timeout.
     pub async fn query_with_timeout<O: DeserializeOwned>(
         &self,
         ctx: &RequestContext,
@@ -212,7 +139,7 @@ impl WorkflowRef {
             .await
     }
 
-    /// Query the workflow state with parameters and custom timeout.
+    /// Query with JSON `params` and a custom timeout.
     pub async fn query_with_params_and_timeout<I, O>(
         &self,
         ctx: &RequestContext,
@@ -244,10 +171,8 @@ impl WorkflowRef {
         })
     }
 
-    /// Signal and wait for acknowledgment.
-    ///
-    /// Uses `DEFAULT_OPERATION_TIMEOUT` (30 seconds).
-    /// Unlike `signal()`, this waits for the signal to be processed.
+    /// Like [`signal`](Self::signal) but waits for the workflow to reply, using
+    /// `DEFAULT_OPERATION_TIMEOUT`.
     pub async fn signal_and_wait<T: Serialize>(
         &self,
         ctx: &RequestContext,
@@ -258,7 +183,7 @@ impl WorkflowRef {
             .await
     }
 
-    /// Signal and wait for acknowledgment with custom timeout.
+    /// Like [`signal_and_wait`](Self::signal_and_wait) with a custom timeout.
     pub async fn signal_and_wait_with_timeout<T: Serialize>(
         &self,
         ctx: &RequestContext,
@@ -275,7 +200,6 @@ impl WorkflowRef {
             ..Default::default()
         };
 
-        // Use ask instead of tell to wait for processing
         self.inner
             .ask(ctx, msg, timeout)
             .await

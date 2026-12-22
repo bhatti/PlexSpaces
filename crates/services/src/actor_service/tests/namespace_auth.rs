@@ -23,15 +23,16 @@
 //! happens before any side effect.
 
 use super::*;
+use crate::actor_service::supervision::{MAX_SPAWN_INSTANCES, MAX_SPAWN_REQUESTS};
 use plexspaces_actor::namespace_test_callers::{
-    assert_outcome, denied_message, request, Case, Caller, CALLERS, OTHER, OWN, TENANT,
+    assert_outcome, denied_message, request, Caller, Case, CALLERS, OTHER, OWN, TENANT,
 };
 use plexspaces_proto::actor::v1::{
-    ActorDownNotification, AskReplyRequest, DeleteActorRequest, DemonitorActorRequest, LinkActorRequest,
-    MonitorActorRequest, SpawnActorRequest, SpawnActorsRequest, UnlinkActorRequest,
+    ActorDownNotification, AskReplyRequest, DeleteActorRequest, DemonitorActorRequest,
+    LinkActorRequest, MonitorActorRequest, SpawnActorRequest, SpawnActorsRequest,
+    UnlinkActorRequest,
 };
 use plexspaces_proto::common::v1::ActorIdentity;
-use crate::actor_service::supervision::{MAX_SPAWN_INSTANCES, MAX_SPAWN_REQUESTS};
 use tonic::Code;
 
 async fn auth_service() -> ActorServiceImpl {
@@ -54,7 +55,12 @@ where
     for caller in &CALLERS {
         for case in Case::ALL {
             let label = format!("{} / {:?}", caller.name, case);
-            assert_outcome(&label, call(caller, case).await, caller.is_denied(case), reached);
+            assert_outcome(
+                &label,
+                call(caller, case).await,
+                caller.is_denied(case),
+                reached,
+            );
         }
     }
 }
@@ -223,9 +229,18 @@ async fn a_refused_delete_leaves_the_actor_and_answers_alike_for_a_missing_one()
     let missing = delete(id_in("missing", OTHER)).await.unwrap_err();
 
     assert_eq!(existing.code(), Code::PermissionDenied);
-    assert_eq!((existing.code(), existing.message()), (missing.code(), missing.message()));
+    assert_eq!(
+        (existing.code(), existing.message()),
+        (missing.code(), missing.message())
+    );
     assert_eq!(existing.message(), denied_message());
-    assert!(service.get_actor_registry().await.is_actor_registered(&scope(OTHER), &live).await);
+    assert!(
+        service
+            .get_actor_registry()
+            .await
+            .is_actor_registered(&scope(OTHER), &live)
+            .await
+    );
 }
 
 #[tokio::test]
@@ -233,7 +248,11 @@ async fn spawn_actor_authorizes_the_body_namespace_and_the_embedded_id() {
     let service = auth_service().await;
     // A caller that passes reaches the factory (FAILED_PRECONDITION: no behavior is registered here) or,
     // naming no namespace at all, fails to build an actor id (InvalidArgument).
-    let reached = [Code::Internal, Code::InvalidArgument, Code::FailedPrecondition];
+    let reached = [
+        Code::Internal,
+        Code::InvalidArgument,
+        Code::FailedPrecondition,
+    ];
     for_every_caller_and_case(&reached, |caller, case| {
         let service = &service;
         async move {
@@ -294,7 +313,8 @@ impl plexspaces_actor::ActorFactory for RecordingFactory {
         _spec: &plexspaces_actor::ActorSpawnSpec,
         _facets: Vec<Box<dyn plexspaces_facet::Facet>>,
     ) -> Result<Arc<dyn MessageSender>, plexspaces_service_traits::ActorFactoryError> {
-        self.spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.spawns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.refusal {
             Some(text) => Err(plexspaces_actor::ActorFactoryError::LimitReached(text)),
             None => Err("recording factory".into()),
@@ -313,7 +333,10 @@ impl plexspaces_actor::ActorFactory for RecordingFactory {
 async fn service_with_recording_factory() -> (ActorServiceImpl, Arc<RecordingFactory>) {
     let service = auth_service().await;
     let factory = Arc::new(RecordingFactory::default());
-    service.service_locator.register_actor_factory(factory.clone()).await;
+    service
+        .service_locator
+        .register_actor_factory(factory.clone())
+        .await;
     (service, factory)
 }
 
@@ -330,9 +353,12 @@ async fn a_refused_spawn_never_reaches_the_factory_and_a_permitted_one_reaches_i
     let (service, factory) = service_with_recording_factory().await;
     let restricted = &CALLERS[0];
 
-    let denied = ActorServiceTrait::spawn_actor(&service, request(restricted, Case::Own, spawn_in(OTHER, "w1")))
-        .await
-        .unwrap_err();
+    let denied = ActorServiceTrait::spawn_actor(
+        &service,
+        request(restricted, Case::Own, spawn_in(OTHER, "w1")),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
     let embedded = SpawnActorRequest {
         spec: Some(spawn_spec(&id_in("w2", OTHER))),
@@ -354,13 +380,19 @@ async fn a_refused_spawn_never_reaches_the_factory_and_a_permitted_one_reaches_i
     assert_eq!(factory.spawns(), 0);
 
     // The factory fails the permitted spawn, which proves the call got that far.
-    let reached = ActorServiceTrait::spawn_actor(&service, request(restricted, Case::Own, spawn_in(OWN, "w5")))
-        .await
-        .unwrap_err();
+    let reached = ActorServiceTrait::spawn_actor(
+        &service,
+        request(restricted, Case::Own, spawn_in(OWN, "w5")),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(reached.code(), Code::Internal);
     assert_eq!(factory.spawns(), 1);
     let registry = service.get_actor_registry().await;
-    assert!(registry.discover_actors_by_type(&scope(OTHER), "worker").await.is_empty());
+    assert!(registry
+        .discover_actors_by_type(&scope(OTHER), "worker")
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
@@ -369,8 +401,14 @@ async fn a_batch_of_embedded_ids_is_authorized_for_a_wildcard_holder_in_any_name
     let wildcard = &CALLERS[1];
     let batch = SpawnActorsRequest {
         requests: vec![
-            SpawnActorRequest { spec: Some(spawn_spec(&id_in("w1", OWN))), ..Default::default() },
-            SpawnActorRequest { spec: Some(spawn_spec(&id_in("w2", OTHER))), ..Default::default() },
+            SpawnActorRequest {
+                spec: Some(spawn_spec(&id_in("w1", OWN))),
+                ..Default::default()
+            },
+            SpawnActorRequest {
+                spec: Some(spawn_spec(&id_in("w2", OTHER))),
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
@@ -386,10 +424,14 @@ async fn a_batch_of_embedded_ids_is_authorized_for_a_wildcard_holder_in_any_name
 async fn an_embedded_id_that_does_not_parse_is_invalid_not_bare() {
     let (service, factory) = service_with_recording_factory().await;
     for malformed in ["w1@node1", "w1//worker::", "worker::ns-b"] {
-        let message = SpawnActorRequest { spec: Some(spawn_spec(malformed)), ..Default::default() };
-        let status = ActorServiceTrait::spawn_actor(&service, request(&CALLERS[0], Case::Own, message))
-            .await
-            .unwrap_err();
+        let message = SpawnActorRequest {
+            spec: Some(spawn_spec(malformed)),
+            ..Default::default()
+        };
+        let status =
+            ActorServiceTrait::spawn_actor(&service, request(&CALLERS[0], Case::Own, message))
+                .await
+                .unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument, "{malformed}");
     }
     assert_eq!(factory.spawns(), 0);
@@ -435,7 +477,10 @@ async fn spawn_actors_authorizes_every_request_before_it_spawns_any() {
     let denied = ActorServiceTrait::spawn_actors(&service, request(restricted, Case::Own, batch))
         .await
         .unwrap_err();
-    assert_eq!((denied.code(), denied.message()), (Code::PermissionDenied, denied_message().as_str()));
+    assert_eq!(
+        (denied.code(), denied.message()),
+        (Code::PermissionDenied, denied_message().as_str())
+    );
 }
 
 /// Sends `batch` through the gRPC entry and the in-process trait; each answers the number of
@@ -444,18 +489,21 @@ async fn spawn_through_both_entries(
     service: &ActorServiceImpl,
     batch: SpawnActorsRequest,
 ) -> [Result<usize, Code>; 2] {
-    let grpc = ActorServiceTrait::spawn_actors(service, request(&CALLERS[0], Case::Own, batch.clone()))
-        .await
-        .map(|response| response.into_inner().results.len())
-        .map_err(|status| status.code());
-    let in_process = plexspaces_actor::actor_context::ActorService::spawn_actors(
-        service,
-        &scope(OWN),
-        batch,
-    )
-    .await
-    .map(|response| response.results.len())
-    .map_err(|error| error.downcast_ref::<tonic::Status>().expect("a status").code());
+    let grpc =
+        ActorServiceTrait::spawn_actors(service, request(&CALLERS[0], Case::Own, batch.clone()))
+            .await
+            .map(|response| response.into_inner().results.len())
+            .map_err(|status| status.code());
+    let in_process =
+        plexspaces_actor::actor_context::ActorService::spawn_actors(service, &scope(OWN), batch)
+            .await
+            .map(|response| response.results.len())
+            .map_err(|error| {
+                error
+                    .downcast_ref::<tonic::Status>()
+                    .expect("a status")
+                    .code()
+            });
     [grpc, in_process]
 }
 
@@ -475,15 +523,26 @@ fn instances_of(count: u32) -> SpawnActorsRequest {
 async fn spawn_actors_bounds_the_instances_of_a_request_through_both_entries() {
     let (service, factory) = service_with_recording_factory().await;
     // Zero means one; each answer is one result per instance (the factory fails each spawn).
-    for (asked, spawned) in [(0, 1), (1, 1), (MAX_SPAWN_INSTANCES, MAX_SPAWN_INSTANCES as usize)] {
+    for (asked, spawned) in [
+        (0, 1),
+        (1, 1),
+        (MAX_SPAWN_INSTANCES, MAX_SPAWN_INSTANCES as usize),
+    ] {
         let before = factory.spawns();
         let answers = spawn_through_both_entries(&service, instances_of(asked)).await;
-        assert_eq!(answers, [Ok(spawned), Ok(spawned)], "instances_count {asked}");
+        assert_eq!(
+            answers,
+            [Ok(spawned), Ok(spawned)],
+            "instances_count {asked}"
+        );
         assert_eq!(factory.spawns() - before, 2 * spawned);
     }
     let before = factory.spawns();
     let answers = spawn_through_both_entries(&service, instances_of(MAX_SPAWN_INSTANCES + 1)).await;
-    assert_eq!(answers, [Err(Code::InvalidArgument), Err(Code::InvalidArgument)]);
+    assert_eq!(
+        answers,
+        [Err(Code::InvalidArgument), Err(Code::InvalidArgument)]
+    );
     assert_eq!(factory.spawns(), before, "a refused batch spawns nothing");
 }
 
@@ -500,7 +559,10 @@ async fn spawn_actors_bounds_the_requests_of_a_call_through_both_entries() {
         assert_eq!(answers, [Ok(count), Ok(count)], "{count} requests");
     }
     let answers = spawn_through_both_entries(&service, batch(MAX_SPAWN_REQUESTS + 1)).await;
-    assert_eq!(answers, [Err(Code::InvalidArgument), Err(Code::InvalidArgument)]);
+    assert_eq!(
+        answers,
+        [Err(Code::InvalidArgument), Err(Code::InvalidArgument)]
+    );
 }
 
 #[tokio::test]
@@ -525,10 +587,14 @@ async fn get_actor_states_authorizes_every_id() {
         actor_ids: vec![id_in("a", OWN), id_in("b", OTHER)],
         ..Default::default()
     };
-    let denied = ActorServiceTrait::get_actor_states(&service, request(&CALLERS[0], Case::Own, message))
-        .await
-        .unwrap_err();
-    assert_eq!((denied.code(), denied.message()), (Code::PermissionDenied, denied_message().as_str()));
+    let denied =
+        ActorServiceTrait::get_actor_states(&service, request(&CALLERS[0], Case::Own, message))
+            .await
+            .unwrap_err();
+    assert_eq!(
+        (denied.code(), denied.message()),
+        (Code::PermissionDenied, denied_message().as_str())
+    );
 }
 
 /// The link and monitor RPCs with their operands: `a` in the caller's namespace, `b` in the
@@ -549,7 +615,11 @@ async fn link_and_unlink_operands_are_authorized_before_the_registry_sees_them()
         let service = &service;
         async move {
             let (a, b) = operands(case);
-            let message = LinkActorRequest { actor_id: a, linked_actor_id: b, ..Default::default() };
+            let message = LinkActorRequest {
+                actor_id: a,
+                linked_actor_id: b,
+                ..Default::default()
+            };
             ActorServiceTrait::link_actor(service, request(caller, case, message)).await
         }
     })
@@ -558,7 +628,11 @@ async fn link_and_unlink_operands_are_authorized_before_the_registry_sees_them()
         let service = &service;
         async move {
             let (a, b) = operands(case);
-            let message = UnlinkActorRequest { actor_id: a, linked_actor_id: b, ..Default::default() };
+            let message = UnlinkActorRequest {
+                actor_id: a,
+                linked_actor_id: b,
+                ..Default::default()
+            };
             ActorServiceTrait::unlink_actor(service, request(caller, case, message)).await
         }
     })
@@ -573,7 +647,11 @@ async fn monitor_and_demonitor_operands_are_authorized_before_the_registry_sees_
         let service = &service;
         async move {
             let (a, b) = operands(case);
-            let message = MonitorActorRequest { actor_id: a, supervisor_id: b, ..Default::default() };
+            let message = MonitorActorRequest {
+                actor_id: a,
+                supervisor_id: b,
+                ..Default::default()
+            };
             ActorServiceTrait::monitor_actor(service, request(caller, case, message)).await
         }
     })
@@ -629,13 +707,19 @@ async fn an_exit_signal_is_accepted_only_for_actors_that_are_linked() {
         ..Default::default()
     };
 
-    let forged = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification()))
-        .await
-        .unwrap_err();
+    let forged = ActorServiceTrait::notify_actor_down(
+        &service,
+        request(restricted, Case::Own, notification()),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(forged.code(), Code::FailedPrecondition, "{forged:?}");
 
     let registry = service.get_actor_registry().await;
-    registry.local_link(&scope(OWN), &linked_to, &terminated).await.unwrap();
+    registry
+        .local_link(&scope(OWN), &linked_to, &terminated)
+        .await
+        .unwrap();
     ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification()))
         .await
         .expect("the actors are linked");
@@ -655,28 +739,45 @@ async fn a_down_signal_is_accepted_only_once_for_a_monitor_this_node_issued() {
         ..Default::default()
     };
 
-    let forged = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("ref")))
-        .await
-        .unwrap_err();
+    let forged = ActorServiceTrait::notify_actor_down(
+        &service,
+        request(restricted, Case::Own, notification("ref")),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(forged.code(), Code::FailedPrecondition, "{forged:?}");
 
     let registry = service.get_actor_registry().await;
     let monitor = registry.actor_monitor();
-    monitor.begin_outgoing_monitor(&scope(OWN), &watcher, &target).unwrap();
+    monitor
+        .begin_outgoing_monitor(&scope(OWN), &watcher, &target)
+        .unwrap();
     monitor.finish_outgoing_monitor(&scope(OWN), &watcher, &target, Some("ref"));
-    let wrong_ref = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("other")))
-        .await
-        .unwrap_err();
+    let wrong_ref = ActorServiceTrait::notify_actor_down(
+        &service,
+        request(restricted, Case::Own, notification("other")),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(wrong_ref.code(), Code::FailedPrecondition, "{wrong_ref:?}");
 
-    ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("ref")))
+    ActorServiceTrait::notify_actor_down(
+        &service,
+        request(restricted, Case::Own, notification("ref")),
+    )
+    .await
+    .expect("the monitor was issued by this node");
+    let down = receiver
+        .dequeue()
         .await
-        .expect("the monitor was issued by this node");
-    let down = receiver.dequeue().await.expect("the DOWN reaches the watcher");
+        .expect("the DOWN reaches the watcher");
     assert_eq!(down.message_type, "__DOWN__");
-    let replay = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("ref")))
-        .await
-        .unwrap_err();
+    let replay = ActorServiceTrait::notify_actor_down(
+        &service,
+        request(restricted, Case::Own, notification("ref")),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(replay.code(), Code::FailedPrecondition, "{replay:?}");
 }
 
@@ -691,38 +792,53 @@ async fn a_foreign_first_operand_is_refused_for_every_link_and_monitor_rpc() {
     let statuses = [
         ActorServiceTrait::link_actor(
             &service,
-            request(restricted, Case::Own, LinkActorRequest {
-                actor_id: foreign.clone(),
-                linked_actor_id: own.clone(),
-                ..Default::default()
-            }),
+            request(
+                restricted,
+                Case::Own,
+                LinkActorRequest {
+                    actor_id: foreign.clone(),
+                    linked_actor_id: own.clone(),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap_err(),
         ActorServiceTrait::monitor_actor(
             &service,
-            request(restricted, Case::Own, MonitorActorRequest {
-                actor_id: foreign.clone(),
-                supervisor_id: own.clone(),
-                ..Default::default()
-            }),
+            request(
+                restricted,
+                Case::Own,
+                MonitorActorRequest {
+                    actor_id: foreign.clone(),
+                    supervisor_id: own.clone(),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap_err(),
         ActorServiceTrait::notify_actor_down(
             &service,
-            request(restricted, Case::Own, ActorDownNotification {
-                supervisor_id: foreign.clone(),
-                actor_id: own.clone(),
-                reason: "normal".to_string(),
-                ..Default::default()
-            }),
+            request(
+                restricted,
+                Case::Own,
+                ActorDownNotification {
+                    supervisor_id: foreign.clone(),
+                    actor_id: own.clone(),
+                    reason: "normal".to_string(),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap_err(),
     ];
     for status in statuses {
-        assert_eq!((status.code(), status.message()), (Code::PermissionDenied, denial.as_str()));
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::PermissionDenied, denial.as_str())
+        );
     }
 }
 
@@ -746,16 +862,24 @@ async fn a_refused_link_or_monitor_changes_nothing() {
     let linked = ActorServiceTrait::link_actor(&service, request(restricted, Case::Own, link))
         .await
         .unwrap_err();
-    let monitored = ActorServiceTrait::monitor_actor(&service, request(restricted, Case::Own, monitor))
-        .await
-        .unwrap_err();
+    let monitored =
+        ActorServiceTrait::monitor_actor(&service, request(restricted, Case::Own, monitor))
+            .await
+            .unwrap_err();
 
     for status in [linked, monitored] {
-        assert_eq!((status.code(), status.message()), (Code::PermissionDenied, denied_message().as_str()));
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::PermissionDenied, denied_message().as_str())
+        );
     }
     let registry = service.get_actor_registry().await;
     assert!(registry.get_links(&scope(OTHER), &b1).await.is_empty());
-    assert!(registry.actor_monitor().get_monitors(&scope(OTHER), &b1).await.is_empty());
+    assert!(registry
+        .actor_monitor()
+        .get_monitors(&scope(OTHER), &b1)
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
@@ -769,16 +893,23 @@ async fn a_peer_link_records_only_the_local_half_and_never_forwards() {
     // A user-facing link forwards the peer's half, and this service has no transport.
     let forwarded = ActorServiceTrait::link_actor(
         &service,
-        request(restricted, Case::Own, LinkActorRequest {
-            actor_id: local.to_string(),
-            linked_actor_id: remote.to_string(),
-            ..Default::default()
-        }),
+        request(
+            restricted,
+            Case::Own,
+            LinkActorRequest {
+                actor_id: local.to_string(),
+                linked_actor_id: remote.to_string(),
+                ..Default::default()
+            },
+        ),
     )
     .await
     .unwrap_err();
     assert_eq!(forwarded.code(), Code::Internal, "{forwarded:?}");
-    assert!(registry.get_links(&scope(OWN), &local).await.is_empty(), "the refused call left no half");
+    assert!(
+        registry.get_links(&scope(OWN), &local).await.is_empty(),
+        "the refused call left no half"
+    );
 
     let peer_link = LinkActorRequest {
         actor_id: local.to_string(),
@@ -788,7 +919,10 @@ async fn a_peer_link_records_only_the_local_half_and_never_forwards() {
     ActorServiceTrait::peer_link_actor(&service, request(restricted, Case::Own, peer_link))
         .await
         .expect("a peer's half needs no return call");
-    assert_eq!(registry.get_links(&scope(OWN), &local).await, [remote.clone()]);
+    assert_eq!(
+        registry.get_links(&scope(OWN), &local).await,
+        [remote.clone()]
+    );
 
     let peer_unlink = UnlinkActorRequest {
         actor_id: local.to_string(),
@@ -823,13 +957,21 @@ async fn the_peer_rpc_widens_nothing_for_a_restricted_caller() {
         (&foreign, &remote_foreign),
         (&own, &foreign),
     ] {
-        let plain = ActorServiceTrait::link_actor(&service, request(restricted, Case::Own, link(a, b)))
-            .await
-            .unwrap_err();
-        let peer = ActorServiceTrait::peer_link_actor(&service, request(restricted, Case::Own, link(a, b)))
-            .await
-            .unwrap_err();
-        assert_eq!((plain.code(), plain.message()), (peer.code(), peer.message()), "{a} {b}");
+        let plain =
+            ActorServiceTrait::link_actor(&service, request(restricted, Case::Own, link(a, b)))
+                .await
+                .unwrap_err();
+        let peer = ActorServiceTrait::peer_link_actor(
+            &service,
+            request(restricted, Case::Own, link(a, b)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (plain.code(), plain.message()),
+            (peer.code(), peer.message()),
+            "{a} {b}"
+        );
     }
     // The actor a peer names must live on this node: the peer link never turns into a relay.
     let relay = ActorServiceTrait::peer_link_actor(
@@ -859,8 +1001,13 @@ async fn in_process_contexts_are_authorized_like_requests() {
         .await
         .map(|_| ())
         .unwrap_err();
-    let status = error.downcast_ref::<tonic::Status>().expect("a denial is a Status");
-    assert_eq!((status.code(), status.message()), (Code::PermissionDenied, denied_message().as_str()));
+    let status = error
+        .downcast_ref::<tonic::Status>()
+        .expect("a denial is a Status");
+    assert_eq!(
+        (status.code(), status.message()),
+        (Code::PermissionDenied, denied_message().as_str())
+    );
 
     // The system scope and an unauthenticated context are not restricted: they get past
     // authorization and fail later, in the factory, with an ordinary error.
@@ -874,11 +1021,14 @@ async fn in_process_contexts_are_authorized_like_requests() {
     }
 
     // The trait method keeps the denial as a `Status` too (it does not stringify it).
-    let error = plexspaces_actor::actor_context::ActorService::spawn_actor(&service, &restricted, &spec)
-        .await
-        .map(|_| ())
-        .unwrap_err();
-    let status = error.downcast_ref::<tonic::Status>().expect("the trait keeps the Status");
+    let error =
+        plexspaces_actor::actor_context::ActorService::spawn_actor(&service, &restricted, &spec)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+    let status = error
+        .downcast_ref::<tonic::Status>()
+        .expect("the trait keeps the Status");
     assert_eq!(status.code(), Code::PermissionDenied);
 }
 
@@ -897,18 +1047,33 @@ async fn assert_forged_address_delivers_nothing(forged: SendMessageRequest) {
         reply_to,
         ..Default::default()
     };
-    let forged = SendMessageRequest { message_id: "forged".to_string(), actor_type: live.to_string(), ..forged };
+    let forged = SendMessageRequest {
+        message_id: "forged".to_string(),
+        actor_type: live.to_string(),
+        ..forged
+    };
 
     let denied = ActorServiceTrait::send_message(&service, request(restricted, Case::Own, forged))
         .await
         .unwrap_err();
-    assert_eq!((denied.code(), denied.message()), (Code::PermissionDenied, denied_message().as_str()));
+    assert_eq!(
+        (denied.code(), denied.message()),
+        (Code::PermissionDenied, denied_message().as_str())
+    );
 
     let honest = tell("honest", id_in("sender", OWN), id_in("sender", OWN));
-    ActorServiceTrait::send_message(&service, request(restricted, Case::Own, honest)).await.unwrap();
-    let first = receiver.dequeue().await.expect("the honest message arrives");
+    ActorServiceTrait::send_message(&service, request(restricted, Case::Own, honest))
+        .await
+        .unwrap();
+    let first = receiver
+        .dequeue()
+        .await
+        .expect("the honest message arrives");
     // The pipeline prefixes the id it was given with `req-`.
-    assert_eq!(first.id, "req-honest", "the forged message must not have been delivered first");
+    assert_eq!(
+        first.id, "req-honest",
+        "the forged message must not have been delivered first"
+    );
 }
 
 #[tokio::test]
@@ -942,13 +1107,19 @@ async fn an_ask_with_a_forged_sender_is_refused_and_a_malformed_one_is_invalid()
         ..Default::default()
     };
 
-    let forged = ActorServiceTrait::ask_reply(&service, request(restricted, Case::Own, ask(id_in("victim", OTHER))))
-        .await
-        .unwrap_err();
+    let forged = ActorServiceTrait::ask_reply(
+        &service,
+        request(restricted, Case::Own, ask(id_in("victim", OTHER))),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(forged.code(), Code::PermissionDenied);
-    let malformed = ActorServiceTrait::ask_reply(&service, request(restricted, Case::Own, ask("victim//x@n".into())))
-        .await
-        .unwrap_err();
+    let malformed = ActorServiceTrait::ask_reply(
+        &service,
+        request(restricted, Case::Own, ask("victim//x@n".into())),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(malformed.code(), Code::InvalidArgument);
 }
 
@@ -957,10 +1128,18 @@ async fn an_ask_with_a_forged_sender_is_refused_and_a_malformed_one_is_invalid()
 /// same token with it is not.
 #[tokio::test]
 async fn shard_group_rpcs_refuse_a_restricted_token_without_a_namespace() {
-    use plexspaces_proto::actor::v1::{CreateShardGroupRequest, ListShardGroupsRequest, SendToShardRequest};
+    use plexspaces_proto::actor::v1::{
+        CreateShardGroupRequest, ListShardGroupsRequest, SendToShardRequest,
+    };
     let service = auth_service().await;
     let restricted = &CALLERS[0];
-    let permitted = [Code::Ok, Code::InvalidArgument, Code::NotFound, Code::FailedPrecondition, Code::Internal];
+    let permitted = [
+        Code::Ok,
+        Code::InvalidArgument,
+        Code::NotFound,
+        Code::FailedPrecondition,
+        Code::Internal,
+    ];
 
     for case in [Case::Own, Case::Empty] {
         let denied = restricted.is_denied(case);
@@ -979,9 +1158,24 @@ async fn shard_group_rpcs_refuse_a_restricted_token_without_a_namespace() {
             request(restricted, case, SendToShardRequest::default()),
         )
         .await;
-        assert_outcome(&format!("create / {case:?}"), created.map(|r| r.into_inner()), denied, &permitted);
-        assert_outcome(&format!("list / {case:?}"), listed.map(|r| r.into_inner()), denied, &permitted);
-        assert_outcome(&format!("send / {case:?}"), sent.map(|r| r.into_inner()), denied, &permitted);
+        assert_outcome(
+            &format!("create / {case:?}"),
+            created.map(|r| r.into_inner()),
+            denied,
+            &permitted,
+        );
+        assert_outcome(
+            &format!("list / {case:?}"),
+            listed.map(|r| r.into_inner()),
+            denied,
+            &permitted,
+        );
+        assert_outcome(
+            &format!("send / {case:?}"),
+            sent.map(|r| r.into_inner()),
+            denied,
+            &permitted,
+        );
     }
 }
 
@@ -994,7 +1188,8 @@ impl plexspaces_service_traits::ActorTransportClient for RefusingPeer {
         &self,
         _: &str,
         _: tonic::Request<SendMessageRequest>,
-    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::SendMessageResponse>, tonic::Status> {
+    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::SendMessageResponse>, tonic::Status>
+    {
         Err(tonic::Status::unavailable("not used"))
     }
 
@@ -1003,11 +1198,13 @@ impl plexspaces_service_traits::ActorTransportClient for RefusingPeer {
         _: &str,
         _: tonic::Request<AskReplyRequest>,
     ) -> Result<tonic::Response<plexspaces_proto::actor::v1::AskReplyResponse>, tonic::Status> {
-        Ok(tonic::Response::new(plexspaces_proto::actor::v1::AskReplyResponse {
-            success: false,
-            error_message: "refused by internal-node-7".to_string(),
-            ..Default::default()
-        }))
+        Ok(tonic::Response::new(
+            plexspaces_proto::actor::v1::AskReplyResponse {
+                success: false,
+                error_message: "refused by internal-node-7".to_string(),
+                ..Default::default()
+            },
+        ))
     }
 }
 
@@ -1018,16 +1215,35 @@ async fn a_remote_ask_the_peer_refused_gives_every_caller_the_fixed_text_only() 
     let ask = |ctx: RequestContext| {
         let target_id = target_id.clone();
         async move {
-            let target = RemoteTarget { ctx: &ctx, node_id: "node2", target_id: &target_id };
-            remote_ask(&RefusingPeer, &target, Default::default(), None).await.unwrap_err()
+            let target = RemoteTarget {
+                ctx: &ctx,
+                node_id: "node2",
+                target_id: &target_id,
+            };
+            remote_ask(&RefusingPeer, &target, Default::default(), None)
+                .await
+                .unwrap_err()
         }
     };
 
-    let restricted = ask(RequestContext::deployed_code(TENANT.to_string(), OWN.to_string(), &[])).await;
+    let restricted = ask(RequestContext::deployed_code(
+        TENANT.to_string(),
+        OWN.to_string(),
+        &[],
+    ))
+    .await;
     let operator = ask(scope(OWN)).await;
     for status in [restricted, operator] {
-        assert!(!status.message().contains("internal-node-7"), "{}", status.message());
-        assert!(status.message().ends_with("remote node is unavailable"), "{}", status.message());
+        assert!(
+            !status.message().contains("internal-node-7"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            status.message().ends_with("remote node is unavailable"),
+            "{}",
+            status.message()
+        );
     }
 }
 
@@ -1040,8 +1256,12 @@ impl plexspaces_service_traits::ActorTransportClient for AnsweringPeer {
         &self,
         _: &str,
         _: tonic::Request<SendMessageRequest>,
-    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::SendMessageResponse>, tonic::Status> {
-        Err(tonic::Status::new(self.0, "peer detail that must not travel"))
+    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::SendMessageResponse>, tonic::Status>
+    {
+        Err(tonic::Status::new(
+            self.0,
+            "peer detail that must not travel",
+        ))
     }
 
     async fn ask_reply(
@@ -1049,7 +1269,10 @@ impl plexspaces_service_traits::ActorTransportClient for AnsweringPeer {
         _: &str,
         _: tonic::Request<AskReplyRequest>,
     ) -> Result<tonic::Response<plexspaces_proto::actor::v1::AskReplyResponse>, tonic::Status> {
-        Err(tonic::Status::new(self.0, "peer detail that must not travel"))
+        Err(tonic::Status::new(
+            self.0,
+            "peer detail that must not travel",
+        ))
     }
 }
 
@@ -1058,29 +1281,60 @@ async fn a_failed_remote_hop_is_internal_for_public_callers_and_typed_for_in_pro
     use crate::actor_service::routing::{peer_code, remote_send, RemoteTarget};
     let target_id = test_actor_id("gone", "worker", OWN, "node2");
     let ctx = scope(OWN);
-    let target = RemoteTarget { ctx: &ctx, node_id: "node2", target_id: &target_id };
+    let target = RemoteTarget {
+        ctx: &ctx,
+        node_id: "node2",
+        target_id: &target_id,
+    };
 
-    for code in [tonic::Code::NotFound, tonic::Code::Unavailable, tonic::Code::Aborted] {
-        let status = remote_send(&AnsweringPeer(code), &target, Default::default()).await.unwrap_err();
+    for code in [
+        tonic::Code::NotFound,
+        tonic::Code::Unavailable,
+        tonic::Code::Aborted,
+    ] {
+        let status = remote_send(&AnsweringPeer(code), &target, Default::default())
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), Code::Internal, "public callers see INTERNAL");
-        assert!(!status.message().contains("peer detail"), "{}", status.message());
-        assert_eq!(peer_code(&status), Some(code), "in-process senders get the peer's kind");
+        assert!(
+            !status.message().contains("peer detail"),
+            "{}",
+            status.message()
+        );
+        assert_eq!(
+            peer_code(&status),
+            Some(code),
+            "in-process senders get the peer's kind"
+        );
     }
     assert_eq!(peer_code(&tonic::Status::internal("local failure")), None);
 }
 
 #[tokio::test]
-async fn a_registry_cap_refusal_from_the_factory_maps_to_resource_exhausted_for_a_restricted_caller() {
+async fn a_registry_cap_refusal_from_the_factory_maps_to_resource_exhausted_for_a_restricted_caller(
+) {
     let service = auth_service().await;
-    let factory = Arc::new(RecordingFactory { refusal: Some("the actor limit of the tenant is reached"), ..Default::default() });
-    service.service_locator.register_actor_factory(factory.clone()).await;
+    let factory = Arc::new(RecordingFactory {
+        refusal: Some("the actor limit of the tenant is reached"),
+        ..Default::default()
+    });
+    service
+        .service_locator
+        .register_actor_factory(factory.clone())
+        .await;
 
-    let refused = ActorServiceTrait::spawn_actor(&service, request(&CALLERS[0], Case::Own, spawn_in(OWN, "w1")))
-        .await
-        .unwrap_err();
+    let refused = ActorServiceTrait::spawn_actor(
+        &service,
+        request(&CALLERS[0], Case::Own, spawn_in(OWN, "w1")),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(refused.code(), Code::ResourceExhausted);
-    assert_eq!(refused.message(), "the actor limit of the tenant is reached");
+    assert_eq!(
+        refused.message(),
+        "the actor limit of the tenant is reached"
+    );
     assert_eq!(factory.spawns(), 1);
 }

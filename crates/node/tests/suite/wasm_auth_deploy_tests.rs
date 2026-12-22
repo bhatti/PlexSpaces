@@ -25,8 +25,8 @@ use super::test_helpers::RunningNode;
 /// The fixture's own `app-config.toml` (PingActor and EchoActor children) next to the module.
 fn dispatch_app_zip() -> Vec<u8> {
     let wasm = plexspaces_test_utils::fixtures::dispatch_test_wasm_bytes();
-    let config_path =
-        plexspaces_test_utils::fixtures::dispatch_test_wasm_path().with_file_name("app-config.toml");
+    let config_path = plexspaces_test_utils::fixtures::dispatch_test_wasm_path()
+        .with_file_name("app-config.toml");
     let config = std::fs::read(&config_path).expect("the committed fixture config");
     super::wasm_application_spec_integration_tests::zip_of(&[
         ("app.wasm", wasm),
@@ -53,7 +53,9 @@ async fn fixture(name: &str) -> Fixture {
 }
 
 async fn fixture_on(auth: AuthNode) -> Fixture {
-    let running = start(&auth).await.expect("a node with a key and the opt-in starts");
+    let running = start(&auth)
+        .await
+        .expect("a node with a key and the opt-in starts");
     let channel = Channel::from_shared(format!("http://127.0.0.1:{}", auth.port))
         .unwrap()
         .connect()
@@ -89,7 +91,12 @@ async fn deploy_as(f: &Fixture, token: &str) {
 }
 
 async fn ping(f: &Fixture, token: &str) -> Result<serde_json::Value, tonic::Status> {
-    let reply = f.actors.clone().ask_reply(with_token(ask_ping(), token, APP)).await?.into_inner();
+    let reply = f
+        .actors
+        .clone()
+        .ask_reply(with_token(ask_ping(), token, APP))
+        .await?
+        .into_inner();
     assert!(reply.success, "{}", reply.error_message);
     Ok(serde_json::from_slice(&reply.payload).unwrap())
 }
@@ -150,7 +157,10 @@ async fn send_deploy(
                 .unwrap(),
         );
     let request = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{}/api/v1/applications/deploy", f.auth.port))
+        .post(format!(
+            "http://127.0.0.1:{}/api/v1/applications/deploy",
+            f.auth.port
+        ))
         .multipart(form);
     match token {
         Some(token) => request.bearer_auth(token),
@@ -178,7 +188,10 @@ async fn a_tenant_admin_deploys_the_real_component_over_http_and_it_runs_in_that
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0].name, APP);
     assert_eq!(listed[0].tenant_id, "tenant-a");
-    assert_eq!(listed[0].status, ApplicationStatus::ApplicationStatusRunning as i32);
+    assert_eq!(
+        listed[0].status,
+        ApplicationStatus::ApplicationStatusRunning as i32
+    );
 }
 
 /// The tenant's actor cap holds for a real deploy under auth: the fixture's two children fill a
@@ -202,11 +215,19 @@ async fn a_tenants_actor_cap_refuses_a_second_real_deployment_and_leaves_other_t
     let second = deploy_app_over_http(&f, Some(&f.admin_a), "dispatch-auth-second").await;
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(
-        second.text().await.unwrap().contains("the actor limit of the tenant is reached"),
+        second
+            .text()
+            .await
+            .unwrap()
+            .contains("the actor limit of the tenant is reached"),
         "the refusal says why, with the fixed text"
     );
     let other_tenant = deploy_app_over_http(&f, Some(&f.admin_b), "dispatch-auth-b").await;
-    assert_eq!(other_tenant.status(), StatusCode::OK, "tenant B has its own cap");
+    assert_eq!(
+        other_tenant.status(),
+        StatusCode::OK,
+        "tenant B has its own cap"
+    );
     let listed: Vec<_> = applications_of(&f, &f.member_a)
         .await
         .into_iter()
@@ -215,8 +236,14 @@ async fn a_tenants_actor_cap_refuses_a_second_real_deployment_and_leaves_other_t
     assert_eq!(
         listed,
         [
-            (APP.to_string(), ApplicationStatus::ApplicationStatusRunning as i32),
-            ("dispatch-auth-second".to_string(), ApplicationStatus::ApplicationStatusFailed as i32),
+            (
+                APP.to_string(),
+                ApplicationStatus::ApplicationStatusRunning as i32
+            ),
+            (
+                "dispatch-auth-second".to_string(),
+                ApplicationStatus::ApplicationStatusFailed as i32
+            ),
         ],
         "the refused application is recorded as failed, the first keeps running"
     );
@@ -228,7 +255,10 @@ async fn a_tenants_actor_cap_refuses_a_second_real_deployment_and_leaves_other_t
 #[serial]
 async fn a_member_call_on_the_deploy_service_is_limited_to_the_standard_message_size() {
     let f = fixture("auth-deploy-member-size").await;
-    let oversized = ListApplicationsRequest { request_id: "x".repeat(6 * 1024 * 1024), ..Default::default() };
+    let oversized = ListApplicationsRequest {
+        request_id: "x".repeat(6 * 1024 * 1024),
+        ..Default::default()
+    };
 
     let refused = f
         .applications
@@ -237,7 +267,11 @@ async fn a_member_call_on_the_deploy_service_is_limited_to_the_standard_message_
         .await
         .expect_err("a 6 MiB member request is refused");
 
-    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::ResourceExhausted,
+        "{refused:?}"
+    );
 }
 
 /// A service with no module method stays at 5 MiB for everyone: the auth layer refuses the
@@ -256,7 +290,11 @@ async fn a_service_without_module_methods_refuses_a_request_over_5_mib() {
         .await
         .expect_err("a 6 MiB request is refused even for a tenant admin");
 
-    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::ResourceExhausted,
+        "{refused:?}"
+    );
 }
 
 /// The deploy RPC takes a module of real size (the fixture is tens of MB, far over the 5 MiB
@@ -298,8 +336,13 @@ async fn the_deployed_component_answers_over_grpc_and_counts_its_pings() {
     deploy_as(&f, &f.admin_a).await;
 
     for expected in [1, 2] {
-        let reply = ping(&f, &f.admin_a).await.expect("the deployed actor answers");
-        assert_eq!(reply, serde_json::json!({ "pong": true, "count": expected }));
+        let reply = ping(&f, &f.admin_a)
+            .await
+            .expect("the deployed actor answers");
+        assert_eq!(
+            reply,
+            serde_json::json!({ "pong": true, "count": expected })
+        );
     }
 }
 
@@ -310,11 +353,18 @@ async fn another_tenant_cannot_see_ask_or_undeploy_the_application() {
     let mut applications = f.applications.clone();
     deploy_as(&f, &f.admin_a).await;
 
-    assert_eq!(applications_of(&f, &f.admin_b).await.len(), 0, "tenant B lists nothing");
+    assert_eq!(
+        applications_of(&f, &f.admin_b).await.len(),
+        0,
+        "tenant B lists nothing"
+    );
     let asked = ping(&f, &f.admin_b).await;
     assert_eq!(asked.unwrap_err().code(), tonic::Code::NotFound);
     let over_http = reqwest::Client::new()
-        .delete(format!("http://127.0.0.1:{}/api/v1/applications/{APP}", f.auth.port))
+        .delete(format!(
+            "http://127.0.0.1:{}/api/v1/applications/{APP}",
+            f.auth.port
+        ))
         .bearer_auth(&f.admin_b)
         .send()
         .await
@@ -334,9 +384,18 @@ async fn another_tenant_cannot_see_ask_or_undeploy_the_application() {
     assert_eq!(undeployed.unwrap_err().code(), tonic::Code::NotFound);
     let still = applications_of(&f, &f.admin_a).await;
     assert_eq!(still.len(), 1, "{still:?}");
-    assert_eq!(still[0].status, ApplicationStatus::ApplicationStatusRunning as i32);
-    let reply = ping(&f, &f.admin_a).await.expect("the owner's app still answers");
-    assert_eq!(reply, serde_json::json!({ "pong": true, "count": 1 }), "B's ask never ran");
+    assert_eq!(
+        still[0].status,
+        ApplicationStatus::ApplicationStatusRunning as i32
+    );
+    let reply = ping(&f, &f.admin_a)
+        .await
+        .expect("the owner's app still answers");
+    assert_eq!(
+        reply,
+        serde_json::json!({ "pong": true, "count": 1 }),
+        "B's ask never ran"
+    );
 }
 
 #[tokio::test]
@@ -345,16 +404,26 @@ async fn without_a_valid_token_a_deploy_is_unauthenticated() {
     let f = fixture("auth-deploy-anonymous").await;
     let mut deployments = f.deployments.clone();
 
-    let anonymous = deployments.deploy_application(tonic::Request::new(deploy_request())).await;
+    let anonymous = deployments
+        .deploy_application(tonic::Request::new(deploy_request()))
+        .await;
     assert_eq!(anonymous.unwrap_err().code(), tonic::Code::Unauthenticated);
-    let garbage =
-        deployments.deploy_application(with_token(deploy_request(), "not-a-jwt", APP)).await;
+    let garbage = deployments
+        .deploy_application(with_token(deploy_request(), "not-a-jwt", APP))
+        .await;
     assert_eq!(garbage.unwrap_err().code(), tonic::Code::Unauthenticated);
 
-    assert_eq!(refused_deploy_over_http(&f, None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        refused_deploy_over_http(&f, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     let invalid = refused_deploy_over_http(&f, Some("not-a-jwt")).await;
     assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(applications_of(&f, &f.admin_a).await.len(), 0, "nothing was deployed");
+    assert_eq!(
+        applications_of(&f, &f.admin_a).await.len(),
+        0,
+        "nothing was deployed"
+    );
 }
 
 #[tokio::test]
@@ -363,9 +432,17 @@ async fn a_member_who_is_not_an_admin_cannot_deploy() {
     let f = fixture("auth-deploy-member").await;
     let mut deployments = f.deployments.clone();
 
-    let over_grpc =
-        deployments.deploy_application(with_token(deploy_request(), &f.member_a, APP)).await;
+    let over_grpc = deployments
+        .deploy_application(with_token(deploy_request(), &f.member_a, APP))
+        .await;
     assert_eq!(over_grpc.unwrap_err().code(), tonic::Code::PermissionDenied);
-    assert_eq!(deploy_over_http(&f, Some(&f.member_a)).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(applications_of(&f, &f.member_a).await.len(), 0, "nothing was deployed");
+    assert_eq!(
+        deploy_over_http(&f, Some(&f.member_a)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        applications_of(&f, &f.member_a).await.len(),
+        0,
+        "nothing was deployed"
+    );
 }

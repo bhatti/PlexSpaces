@@ -51,7 +51,9 @@ pub(super) struct PeerHealth {
 
 impl PeerHealth {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Failing>> {
-        self.failing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.failing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Records a failed call to `node_id` that the caller saw as `code` and opens (or extends)
@@ -60,7 +62,10 @@ impl PeerHealth {
         self.lock()
             .insert(
                 node_id.to_string(),
-                Failing { retry_at: Instant::now() + PEER_FAILURE_COOLDOWN, code },
+                Failing {
+                    retry_at: Instant::now() + PEER_FAILURE_COOLDOWN,
+                    code,
+                },
             )
             .is_none()
     }
@@ -80,7 +85,8 @@ impl PeerHealth {
 
     /// Forgets the peers that are not in `known` (a node that left the node table).
     pub(super) fn retain_known(&self, known: &HashSet<&str>) {
-        self.lock().retain(|node_id, _| known.contains(node_id.as_str()));
+        self.lock()
+            .retain(|node_id, _| known.contains(node_id.as_str()));
     }
 }
 
@@ -91,12 +97,24 @@ mod tests {
     #[test]
     fn a_failure_is_news_once_until_the_peer_answers() {
         let health = PeerHealth::default();
-        assert!(health.record_failure("n1", Code::Internal), "the first failure");
+        assert!(
+            health.record_failure("n1", Code::Internal),
+            "the first failure"
+        );
         assert!(!health.record_failure("n1", Code::Internal), "a repeat");
-        assert!(health.record_failure("n2", Code::Internal), "another peer is its own state");
-        assert!(health.record_success("n1"), "the first success after a failure");
+        assert!(
+            health.record_failure("n2", Code::Internal),
+            "another peer is its own state"
+        );
+        assert!(
+            health.record_success("n1"),
+            "the first success after a failure"
+        );
         assert!(!health.record_success("n1"), "a repeat");
-        assert!(health.record_failure("n1", Code::Internal), "failing again is news again");
+        assert!(
+            health.record_failure("n1", Code::Internal),
+            "failing again is news again"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -108,10 +126,18 @@ mod tests {
         assert_eq!(health.refused("n2"), None, "another peer is not refused");
 
         tokio::time::advance(PEER_FAILURE_COOLDOWN).await;
-        assert_eq!(health.refused("n1"), None, "one call may probe the peer again");
+        assert_eq!(
+            health.refused("n1"),
+            None,
+            "one call may probe the peer again"
+        );
 
         health.record_failure("n1", Code::Unavailable);
-        assert_eq!(health.refused("n1"), Some(Code::Unavailable), "a failed probe re-opens it");
+        assert_eq!(
+            health.refused("n1"),
+            Some(Code::Unavailable),
+            "a failed probe re-opens it"
+        );
         health.record_success("n1");
         assert_eq!(health.refused("n1"), None);
     }
@@ -122,7 +148,10 @@ mod tests {
         health.record_failure("gone", Code::Internal);
         health.record_failure("kept", Code::Internal);
         health.retain_known(&HashSet::from(["kept"]));
-        assert!(health.record_failure("gone", Code::Internal), "forgotten, so news again");
+        assert!(
+            health.record_failure("gone", Code::Internal),
+            "forgotten, so news again"
+        );
         assert!(!health.record_failure("kept", Code::Internal));
     }
 }

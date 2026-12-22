@@ -10,7 +10,10 @@ use tokio_test::{assert_pending, assert_ready, task};
 async fn control_message_is_delivered_before_earlier_data_messages() {
     let (mailbox, mut rx) = open_default().await;
     for i in 0..5 {
-        mailbox.enqueue(typed(&format!("d{i}"), "call")).await.unwrap();
+        mailbox
+            .enqueue(typed(&format!("d{i}"), "call"))
+            .await
+            .unwrap();
     }
     mailbox.enqueue(typed("ctrl", "__DOWN__")).await.unwrap();
     assert_eq!(rx.dequeue().await.unwrap().message_type, "__DOWN__");
@@ -47,7 +50,14 @@ async fn ctrl_messages_do_not_count_toward_data_depth_or_enqueued_totals() {
     mailbox.enqueue(typed("data", "call")).await.unwrap();
     mailbox.enqueue(typed("sig", "__DOWN__")).await.unwrap();
     let stats = mailbox.get_stats();
-    assert_eq!((stats.data_queue_size, stats.ctrl_queue_size, stats.total_enqueued), (1, 1, 1));
+    assert_eq!(
+        (
+            stats.data_queue_size,
+            stats.ctrl_queue_size,
+            stats.total_enqueued
+        ),
+        (1, 1, 1)
+    );
     assert_eq!(stats.total_size(), 2);
 }
 
@@ -68,5 +78,8 @@ async fn a_signal_arriving_while_blocked_on_data_is_returned_by_that_same_call()
     assert_pending!(pending.poll());
     mailbox.enqueue(typed("sig", "__DOWN__")).await.unwrap();
     assert!(pending.is_woken());
-    assert_eq!(assert_ready!(pending.poll()).unwrap().message_type, "__DOWN__");
+    assert_eq!(
+        assert_ready!(pending.poll()).unwrap().message_type,
+        "__DOWN__"
+    );
 }

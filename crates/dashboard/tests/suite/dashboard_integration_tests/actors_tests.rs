@@ -130,7 +130,6 @@ async fn test_get_actors_with_all_filters() {
 async fn test_actors_by_type_on_home_page() {
     use plexspaces_actor::ActorId;
 
-
     // ARRANGE: Create node and spawn actors with different types
     let (_db, node) = create_test_node("test-node-actors-type").await;
     let service_locator = node.service_locator();
@@ -240,7 +239,6 @@ async fn test_actors_by_type_on_home_page() {
 #[tokio::test]
 async fn test_actors_by_type_on_node_page() {
     use plexspaces_actor::ActorId;
-
 
     // ARRANGE: Create node and spawn actors
     let (_db, node) = create_test_node("test-node-actors-node-type").await;

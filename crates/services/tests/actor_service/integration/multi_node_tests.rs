@@ -9,14 +9,13 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_actor::{actor_factory_impl::ActorFactoryImpl, ActorBuilder};
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
-    FacetManager, Message, MessageSender,
-    RequestContext, VirtualActorManager,
+    FacetManager, Message, MessageSender, RequestContext, VirtualActorManager,
 };
 use plexspaces_common::RequestContextExt;
-use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, SendMessageRequest,
 };
@@ -82,7 +81,11 @@ async fn create_test_registry_with_remote_actors(
     );
     let _object_registry_impl = Arc::new(ObjectRegistryImpl::new(object_repo));
 
-    let actor_registry = Arc::new(ActorRegistry::new(local_node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
+    let actor_registry = Arc::new(ActorRegistry::new(
+        local_node_id.to_string(),
+        plexspaces_actor::in_memory_object_registry().await,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
     use plexspaces_node::create_default_service_locator;
     let service_locator =
         create_default_service_locator(Some(local_node_id.to_string()), None).await;
@@ -124,7 +127,10 @@ async fn create_test_registry_with_remote_actors(
         .await;
 
     // Create ActorFactory and required services
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(
+        actor_registry.clone(),
+        Arc::new(plexspaces_common::ManualClock::new()),
+    ));
     use plexspaces_actor::FacetManagerServiceWrapper;
     let facet_manager = Arc::new(FacetManagerServiceWrapper::new(Arc::new(
         FacetManager::new(),
@@ -178,7 +184,8 @@ async fn create_test_registry_with_remote_actors(
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
 
         // Also register a canonical alias with the requested node_id for lookup.
         if alias_actor_id != local_actor_id {
@@ -194,7 +201,8 @@ async fn create_test_registry_with_remote_actors(
                         behavior_kind: None,
                     },
                 )
-                .await.unwrap();
+                .await
+                .unwrap();
         }
     }
 

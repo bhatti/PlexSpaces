@@ -118,7 +118,10 @@ impl<T> BoundedScopes<T> {
         if known {
             return;
         }
-        let mut scopes = self.scopes.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut scopes = self
+            .scopes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if scopes.count >= MAX_METRIC_SCOPES {
             return;
         }
@@ -156,7 +159,10 @@ impl<T> BoundedScopes<T> {
 
     /// Number of admitted scopes.
     pub fn admitted(&self) -> usize {
-        self.scopes.read().unwrap_or_else(|poisoned| poisoned.into_inner()).count
+        self.scopes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .count
     }
 }
 
@@ -174,8 +180,14 @@ mod tests {
         scopes.admit("t1", "ns");
         scopes.admit("t2", "ns");
 
-        assert!(Arc::ptr_eq(&scopes.get("t1", "ns"), &scopes.get("t1", "ns")));
-        assert!(!Arc::ptr_eq(&scopes.get("t1", "ns"), &scopes.get("t2", "ns")));
+        assert!(Arc::ptr_eq(
+            &scopes.get("t1", "ns"),
+            &scopes.get("t1", "ns")
+        ));
+        assert!(!Arc::ptr_eq(
+            &scopes.get("t1", "ns"),
+            &scopes.get("t2", "ns")
+        ));
         assert_eq!(*scopes.get("t1", "ns"), ScopeLabels::new("t1", "ns"));
     }
 
@@ -188,7 +200,10 @@ mod tests {
         let second = scopes.get("t9", "made-up-2");
 
         assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(*first, ScopeLabels::new(OTHER_SCOPE_LABEL, OTHER_SCOPE_LABEL));
+        assert_eq!(
+            *first,
+            ScopeLabels::new(OTHER_SCOPE_LABEL, OTHER_SCOPE_LABEL)
+        );
         assert_eq!(scopes.admitted(), 1);
     }
 
@@ -215,8 +230,14 @@ mod tests {
         }
 
         assert_eq!(scopes.admitted(), MAX_SCOPES_PER_TENANT);
-        assert_eq!(*scopes.admit_and_get("greedy", "late"), ScopeLabels::new(OTHER_SCOPE_LABEL, OTHER_SCOPE_LABEL));
-        assert_eq!(*scopes.admit_and_get("honest", "ns"), ScopeLabels::new("honest", "ns"));
+        assert_eq!(
+            *scopes.admit_and_get("greedy", "late"),
+            ScopeLabels::new(OTHER_SCOPE_LABEL, OTHER_SCOPE_LABEL)
+        );
+        assert_eq!(
+            *scopes.admit_and_get("honest", "ns"),
+            ScopeLabels::new("honest", "ns")
+        );
     }
 
     #[test]
@@ -262,17 +283,29 @@ mod tests {
             }
         });
 
-        assert_eq!(scopes.admitted(), MAX_METRIC_SCOPES, "the global cap holds under contention");
+        assert_eq!(
+            scopes.admitted(),
+            MAX_METRIC_SCOPES,
+            "the global cap holds under contention"
+        );
         let per_tenant_admitted = (0..tenants)
             .map(|tenant| {
                 (0..MAX_SCOPES_PER_TENANT)
-                    .filter(|n| scopes.get(&format!("t{tenant}"), &format!("ns-{n}")).tenant_id != OTHER_SCOPE_LABEL)
+                    .filter(|n| {
+                        scopes
+                            .get(&format!("t{tenant}"), &format!("ns-{n}"))
+                            .tenant_id
+                            != OTHER_SCOPE_LABEL
+                    })
                     .count()
             })
             .collect::<Vec<_>>();
-        assert!(per_tenant_admitted.iter().all(|admitted| *admitted <= MAX_SCOPES_PER_TENANT));
+        assert!(per_tenant_admitted
+            .iter()
+            .all(|admitted| *admitted <= MAX_SCOPES_PER_TENANT));
         assert_eq!(
-            per_tenant_admitted.iter().sum::<usize>() + usize::from(scopes.get("shared", "ns").tenant_id == "shared"),
+            per_tenant_admitted.iter().sum::<usize>()
+                + usize::from(scopes.get("shared", "ns").tenant_id == "shared"),
             MAX_METRIC_SCOPES,
             "every admitted scope is counted exactly once"
         );

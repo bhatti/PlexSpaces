@@ -10,6 +10,17 @@ guest from abusing credentials the operator attached to a link.
 breaker per HTTP link. It implements `plexspaces_actor::OutboundHttpClient`, which the WASM host
 (`host-http.http-fetch`) and the Rust SDK call with a link name and a request.
 
+```mermaid
+flowchart LR
+    G[WASM guest or SDK] -->|link name + request| V[Validate path, headers, body]
+    V --> C{Circuit breaker}
+    C -->|open| R[Reject]
+    C -->|admit| S[Send with link credentials]
+    S -->|retriable failure| B[Backoff with jitter]
+    B --> S
+    S --> P[Response]
+```
+
 ## Behaviour
 
 | Concern | Rule |
@@ -20,6 +31,7 @@ breaker per HTTP link. It implements `plexspaces_actor::OutboundHttpClient`, whi
 | Link headers | `default_headers`, the API key and the bearer token are parsed once at startup; an invalid header name or value fails `from_runtime_config` instead of being dropped. Every link header value is marked sensitive. |
 | Credentials | The API key and bearer token are read from the environment variables the link names. A variable that is unset or empty fails `from_runtime_config` with `OutboundHttpConfigError::MissingCredential` (link and variable name, never the value) and the node does not start; rejected alternative: a warning and unauthenticated requests. |
 | Circuit breaker | One per link, shared by every tenant using it. Only 5xx, 408 and 429 count as link failures; other 4xx answers are the peer rejecting the request and count as success. Each admission is a `BreakerPermit`: it ends in a success or failure verdict, or gives its half-open probe slot back when dropped (cancelled call). |
+| Retries | Only when the link policy has a retry block (else one attempt). Idempotent methods (GET, HEAD, OPTIONS, TRACE) retry on 408, 425, 429, 500, 502, 503, 504 and on timeout, connect and request-build errors; other methods only with `allow_non_idempotent`. The last attempt returns its response. One breaker verdict covers all attempts. Delay is exponential with full jitter (defaults 100 ms initial, 30 s cap, multiplier 2). |
 | Timeouts | The policy's `request_timeout` and `connect_timeout`; when unset, 30 s per attempt and 10 s to connect. |
 | Redirects | Followed only within the link's origin **and base path**, up to the policy's `max_redirects` (default 10); otherwise the 3xx is returned. |
 | Tenants | `link_allows_tenant(link, tenant)` implements the link's `allowed_tenants` (empty = every tenant); `HostFunctions::http_fetch` calls it on every request. `validate_application_service_links(runtime, tenant, required)` applies the same list at deploy time. |
@@ -59,6 +71,11 @@ if client.link_allows_tenant("weather-api", "acme") {
 `plexspaces_outbound_http_errors_total{kind}`, `plexspaces_outbound_http_retry_total` and
 `plexspaces_outbound_http_circuit_reject_total`, all labelled with the (operator-defined) link
 name.
+
+## Dependencies
+
+Depends on `plexspaces-actor` (the `OutboundHttpClient` trait), `plexspaces-common` (circuit
+breaker), `plexspaces-proto` and `reqwest`. Only `plexspaces-services` depends on this crate.
 
 ## References
 

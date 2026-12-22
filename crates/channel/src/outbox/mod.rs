@@ -18,11 +18,9 @@
 
 //! Flow-controlled messaging for PlexSpaces (feature `outbox`).
 //!
-//! ## Purpose
 //! Provides sender-side (outbox relay + AIMD concurrency) and receiver-side
 //! (bounded mailbox backpressure) flow control for high-fan-out messaging scenarios.
 //!
-//! ## Architecture Context
 //! Lives in `plexspaces-channel` behind the `outbox` feature. The relays drain a durable
 //! [`Channel`](crate::Channel); the WASM runtime uses the limiter for host-side dispatch
 //! throttling. Other dependencies:

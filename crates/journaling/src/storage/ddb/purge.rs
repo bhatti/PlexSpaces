@@ -94,9 +94,8 @@ impl DynamoDBJournalStorage {
 
 /// `(pk, sk)` of an indexed item.
 fn row_key(item: &Item) -> JournalResult<(String, String)> {
-    let pk = item
-        .get("pk")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| JournalError::Serialization("stored item has no partition key".to_string()))?;
+    let pk = item.get("pk").and_then(|v| v.as_s().ok()).ok_or_else(|| {
+        JournalError::Serialization("stored item has no partition key".to_string())
+    })?;
     Ok((pk.clone(), sort_key_of(item)?.to_string()))
 }

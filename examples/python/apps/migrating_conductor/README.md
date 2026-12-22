@@ -44,3 +44,7 @@ Conductor uses a **JSON-based workflow DSL**. The same order flow is defined dec
 ## References
 
 - [Netflix Conductor](https://github.com/Netflix/conductor)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

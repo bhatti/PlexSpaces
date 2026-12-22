@@ -17,6 +17,10 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Local message dispatch, including on-demand virtual actor activation.
+//!
+//! Called by the `messaging` module after it has decided the target is on this node. A
+//! virtual actor is one that is created on first message and may be passivated (stopped to
+//! save memory) when idle. Invariant: every lookup here is scoped to the caller's tenant.
 
 use std::sync::Arc;
 
@@ -25,7 +29,9 @@ use plexspaces_proto::common::v1::Message;
 use super::error::box_err_to_registry;
 use super::{ActorRegistry, ActorRegistryError};
 use crate::virtual_actor_manager::{ActivationAttempt, ACTIVATION_WAIT_TIMEOUT};
-use crate::{ActorFactory, ActorId, ActorRefError, RequestContext, RequestContextExt, VirtualActorManager};
+use crate::{
+    ActorFactory, ActorId, ActorRefError, RequestContext, RequestContextExt, VirtualActorManager,
+};
 
 /// Activation rounds one delivery attempts (waiting for another caller's activation, or
 /// winning and activating) before giving up. Activations that keep failing or an actor that
@@ -98,7 +104,8 @@ impl ActorRegistry {
         if refused {
             return self.defer_refused(ctx, actor_id, message, &manager);
         }
-        self.activate_and_deliver(ctx, actor_id, message, &manager).await
+        self.activate_and_deliver(ctx, actor_id, message, &manager)
+            .await
     }
 
     /// Hands a message that a draining incarnation refused to the next incarnation of the
@@ -113,10 +120,12 @@ impl ActorRegistry {
         manager: &Arc<VirtualActorManager>,
     ) -> Result<(), ActorRegistryError> {
         let metrics = self.scope_metrics(ctx, actor_id);
-        manager.defer_to_successor(ctx, actor_id, message).map_err(|error| {
-            metrics.record_message_failed("successor_queue_full");
-            ActorRegistryError::SendFailed(error.to_string())
-        })?;
+        manager
+            .defer_to_successor(ctx, actor_id, message)
+            .map_err(|error| {
+                metrics.record_message_failed("successor_queue_full");
+                ActorRegistryError::SendFailed(error.to_string())
+            })?;
         metrics.record_deferred();
         Ok(())
     }
@@ -162,7 +171,9 @@ impl ActorRegistry {
                 actor_id
             )));
         }
-        let resolved = self.pending_asks.resolve(&corr_id, ctx.tenant_id(), message);
+        let resolved = self
+            .pending_asks
+            .resolve(&corr_id, ctx.tenant_id(), message);
         if !resolved && tracing::enabled!(tracing::Level::DEBUG) {
             // Entry already resolved, expired, or cancelled: not an error.
             tracing::debug!(
@@ -300,12 +311,20 @@ mod tests {
 
     #[test]
     fn the_tenant_isolation_errors_do_not_name_the_owning_tenant() {
-        let caller = RequestContext::new_without_auth("caller-tenant".to_string(), "ns".to_string());
-        let mismatch = check_virtual_actor_tenant(&caller, "secret-owner").unwrap_err().to_string();
-        assert!(mismatch.contains("caller-tenant") && !mismatch.contains("secret-owner"), "{mismatch}");
+        let caller =
+            RequestContext::new_without_auth("caller-tenant".to_string(), "ns".to_string());
+        let mismatch = check_virtual_actor_tenant(&caller, "secret-owner")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch.contains("caller-tenant") && !mismatch.contains("secret-owner"),
+            "{mismatch}"
+        );
 
         let anonymous = RequestContext::new_without_auth(String::new(), "ns".to_string());
-        let denied = check_virtual_actor_tenant(&anonymous, "secret-owner").unwrap_err().to_string();
+        let denied = check_virtual_actor_tenant(&anonymous, "secret-owner")
+            .unwrap_err()
+            .to_string();
         assert!(!denied.contains("secret-owner"), "{denied}");
     }
 }

@@ -30,190 +30,87 @@ pub struct HttpFetchResponse {
     #[prost(bytes="vec", tag="4")]
     pub body: ::prost::alloc::vec::Vec<u8>,
 }
-/// WebAssembly module definition
-///
-/// ## Purpose
-/// Represents a compiled WebAssembly module that can be deployed to nodes
-/// and instantiated as actors. Modules are immutable and content-addressed
-/// for caching and deduplication.
-///
-/// ## Why This Exists
-/// - Enables dynamic code deployment (like Java classloader)
-/// - Content-addressed hash allows efficient caching across nodes
-/// - Metadata enables version management and dependency tracking
-/// - Separation of code (module) and state (actor instance) enables fast migration
-///
-/// ## Design Notes
-/// - `module_bytes` is the compiled WASM binary (Component Model format)
-/// - `module_hash` is SHA-256 for cache lookup and verification
-/// - `wit_interface` is optional WIT definition for tooling/debugging
-/// - Modules are immutable - updates create new versions with different hashes
+/// A compiled WebAssembly Component Model module that can be deployed to nodes and instantiated as actors.
+/// Modules are immutable and content-addressed (SHA-256), so nodes cache and deduplicate by hash and an
+/// update is a new module with a new hash. Code is separate from actor state, which makes migration cheap.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WasmModule {
-    /// Module name (e.g., "counter-actor", "chat-room-actor")
-    ///
-    /// Used for human-readable identification and registry lookups.
+    /// Module name (e.g., "counter-actor"); for humans and registry lookups.
     #[prost(string, tag="1")]
     pub name: ::prost::alloc::string::String,
-    /// Module version (semantic versioning: "1.2.3")
-    ///
-    /// Enables gradual rollout and rollback of actor code.
+    /// Semantic version ("1.2.3"); lets you roll code out and back.
     #[prost(string, tag="2")]
     pub version: ::prost::alloc::string::String,
-    /// Compiled WebAssembly Component Model bytes
-    ///
-    /// This is the actual WASM binary that will be loaded and instantiated.
-    /// Must be a valid WASM Component Model module (not legacy WASM).
+    /// Compiled WASM bytes. Must be a Component Model component, not a core WASM module.
     #[prost(bytes="vec", tag="3")]
     pub module_bytes: ::prost::alloc::vec::Vec<u8>,
-    /// SHA-256 hash of module_bytes (for content-addressable caching)
-    ///
-    /// Format: hex-encoded 64-character string
-    /// Example: "a1b2c3d4e5f6..."
-    ///
-    /// Why content-addressed:
-    /// - Deduplication: Same module hash = same module, cache once
-    /// - Verification: Ensure module integrity during distribution
-    /// - Efficient lookup: Nodes can check cache before downloading
+    /// SHA-256 of module_bytes as 64 hex characters. The cache key and integrity check: the same hash is
+    /// cached once, and nodes check their cache by hash before downloading.
     #[prost(string, tag="4")]
     pub module_hash: ::prost::alloc::string::String,
-    /// WIT (WebAssembly Interface Types) interface definition (optional)
-    ///
-    /// Human-readable interface for tooling, debugging, and documentation.
-    /// Not required for runtime (Component Model is self-describing).
+    /// Optional WIT (WebAssembly Interface Types) text for tooling; the runtime does not need it.
     #[prost(string, tag="5")]
     pub wit_interface: ::prost::alloc::string::String,
-    /// Supported languages (e.g., "rust", "javascript", "go")
-    ///
-    /// Indicates source language for debugging and tooling.
+    /// Source languages (e.g., "rust", "go"), informational.
     #[prost(string, repeated, tag="6")]
     pub source_languages: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Module metadata (tags, labels, annotations)
-    ///
-    /// Examples:
-    /// - tags: \["production", "stateless", "compute-intensive"\]
-    /// - labels: {"team": "backend", "service": "payment"}
+    /// Tags, labels and annotations.
     #[prost(message, optional, tag="7")]
     pub metadata: ::core::option::Option<super::super::common::v1::Metadata>,
-    /// Upload timestamp (when module was first deployed to registry)
+    /// When the module was first deployed.
     #[prost(message, optional, tag="8")]
     pub created_at: ::core::option::Option<::prost_types::Timestamp>,
-    /// Module size in bytes (uncompressed)
-    ///
-    /// Used for bandwidth estimation and pre-warming decisions.
+    /// Module size in bytes, used for the module cache's byte budget.
     #[prost(uint64, tag="9")]
     pub size_bytes: u64,
     /// Schema version for forward compatibility
     #[prost(uint32, tag="10")]
     pub version_number: u32,
 }
-/// Resource limits for WASM actor instances
-///
-/// ## Purpose
-/// Defines resource constraints for WASM actors to prevent resource exhaustion
-/// and ensure fair scheduling. Enforced by wasmtime runtime.
-///
-/// ## Why This Exists
-/// - Memory limits prevent OOM crashes (multi-tenant safety)
-/// - Fuel metering prevents infinite loops (gas-style execution limits)
-/// - Time limits prevent hung actors
-/// - Stack limits prevent stack overflow
-///
-/// ## Design Notes
-/// - Limits are per-instance (each actor has own quota)
-/// - Fuel is like Ethereum gas - metered during execution
-/// - Defaults chosen for balanced workloads (can override per-actor)
+/// Per-instance limits enforced by wasmtime, so one guest cannot exhaust a shared node. Each actor has
+/// its own quota. Defaults are those of WasmConfig::default() in crates/wasm-runtime/src/lib.rs.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ResourceLimits {
-    /// Maximum linear memory size in bytes (default: 16MB)
-    ///
-    /// WASM linear memory is contiguous, growable.
-    /// 16MB default balances:
-    /// - Enough for most actors (2MB-8MB typical)
-    /// - 64 actors per GB of RAM
-    /// - 32x more efficient than JavaNow (64MB per actor)
+    /// Maximum linear memory in bytes (default: 64 MB; Python guests need the headroom).
     #[prost(uint64, tag="1")]
     pub max_memory_bytes: u64,
-    /// Maximum stack size in bytes (default: 512KB)
-    ///
-    /// Stack overflow protection. Most actors use < 100KB.
+    /// Maximum stack in bytes (default: 8 MB; Python guests need it).
     #[prost(uint64, tag="2")]
     pub max_stack_bytes: u64,
-    /// Maximum fuel units (gas-style execution limit)
-    ///
-    /// Fuel is consumed during execution (ops, memory access, calls).
-    /// Default: 10 billion units = ~1 second CPU time
-    /// Zero = unlimited (not recommended for untrusted code)
+    /// Fuel budget, a gas-style instruction limit; exhausting it fails the call (default: 10 billion).
     #[prost(uint64, tag="3")]
     pub max_fuel: u64,
-    /// Maximum execution time per message (optional)
-    ///
-    /// If set, each guest call (init, handle, state hooks) must complete within this duration,
-    /// host calls it waits on included; fuel only bounds instructions the guest executes. On expiry
-    /// the call fails and the instance is poisoned, so the supervisor restarts the actor.
-    /// Default: None (rely on fuel metering instead)
+    /// Optional wall-clock limit per guest call (init, handle, state hooks), including host calls the
+    /// guest waits on; fuel bounds only guest instructions. On expiry the call fails and the instance is
+    /// poisoned, so the supervisor restarts the actor. Default: none (fuel only).
     #[prost(message, optional, tag="4")]
     pub max_execution_time: ::core::option::Option<::prost_types::Duration>,
-    /// Maximum table elements (for indirect calls)
-    ///
-    /// Default: 10,000 (enough for most actors)
+    /// Maximum table elements, which bound indirect calls (default: 10,000).
     #[prost(uint32, tag="5")]
     pub max_table_elements: u32,
 }
-/// WASM actor configuration
-///
-/// ## Purpose
-/// Combines resource limits and runtime switches into a complete configuration
-/// for instantiating a WASM actor. Can be templated per actor type.
-///
-/// ## Why This Exists
-/// - **Reusable Profiles**: Define once, apply to many actors
-/// - **Resource Management**: Prevent resource exhaustion
-///
-/// ## Design Notes
-/// - Immutable after instantiation
-/// - There is no capability allow-list: what a guest can call is the set of host
-///    interfaces the host links, and HTTP links are limited to the ones the
-///    application declares in required_service_links
+/// Resource limits plus runtime switches for instantiating one WASM actor. Immutable after instantiation.
+/// There is no capability allow-list: a guest can call the host interfaces the host links, and HTTP only
+/// through the links the application declares in required_service_links.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WasmConfig {
-    /// Resource limits for this actor
     #[prost(message, optional, tag="1")]
     pub limits: ::core::option::Option<ResourceLimits>,
-    /// Configuration name (e.g., "default", "untrusted", "compute-intensive")
-    ///
-    /// Allows reusing configurations across actors.
+    /// Profile name (e.g., "default", "untrusted") so a configuration can be reused across actors.
     #[prost(string, tag="2")]
     pub profile_name: ::prost::alloc::string::String,
-    /// Enable checkpoint/restore durability (load on init, save on terminate).
-    ///
-    /// Off by default for performance. When true, actor state is loaded from
-    /// journal on init and saved on terminate (Cloudflare Durable Objects pattern).
+    /// Load state from the journal on init and save it on terminate. Off by default for speed.
     #[prost(bool, tag="3")]
     pub durability_enabled: bool,
-    /// Maximum concurrent Wasmtime instantiations (actor start and restart) per runtime.
-    ///
-    /// Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
-    /// exhausting CPU and memory.
-    /// When 0, the code default (7) applies.
+    /// Maximum concurrent wasmtime instantiations (start and restart) per runtime. Extra ones wait for a
+    /// permit instead of exhausting CPU and memory during spawn bursts. 0 means the default (7).
     #[prost(uint32, tag="4")]
     pub max_concurrent_instantiations: u32,
 }
-/// Deploy WASM module request
-///
-/// ## Purpose
-/// Uploads a WASM module to the cluster registry and optionally pre-warms
-/// nodes by pushing the module to their caches.
-///
-/// ## Why This Exists
-/// - **Hybrid Distribution**: Push announces availability, nodes can pull
-/// - **Pre-warming**: Reduce cold start latency by pre-fetching modules
-/// - **Version Management**: Deploy new versions without disrupting running actors
-///
-/// ## Design Notes
-/// - Module stored in cluster registry (e.g., S3, Redis, etcd)
-/// - Nodes notified of new module (can pre-fetch if heuristics match)
-/// - Idempotent: Re-deploying same module (same hash) is no-op
+/// Uploads a module to the node that receives the request, which compiles and caches it by hash.
+/// Re-deploying the same bytes (same hash) is a no-op, and running actors keep their old module.
+/// pre_warm and pre_warm_tags are accepted but the runtime does not act on them yet: only the receiving
+/// node is warmed (nodes_pre_warmed is 1 on success).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeployWasmModuleRequest {
     /// WASM module to deploy
@@ -221,27 +118,26 @@ pub struct DeployWasmModuleRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag="2")]
     pub module: ::core::option::Option<WasmModule>,
-    /// How to distribute module to nodes
     #[prost(enumeration="deploy_wasm_module_request::PreWarmStrategy", tag="3")]
     pub pre_warm: i32,
-    /// Node tags for PUSH_TAGGED strategy (e.g., \["us-east-1", "production"\])
+    /// Node tags for PUSH_TAGGED (e.g., \["us-east-1"\]).
     #[prost(string, repeated, tag="4")]
     pub target_node_tags: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Nested message and enum types in `DeployWasmModuleRequest`.
 pub mod deploy_wasm_module_request {
-    /// Pre-warm strategy
+    /// How a module would be spread to other nodes (not yet acted on; see the message comment).
     #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
     #[repr(i32)]
     pub enum PreWarmStrategy {
         PreWarmStrategyUnspecified = 0,
-        /// No pre-warming - nodes fetch on-demand (lazy)
+        /// Nodes fetch on demand.
         None = 1,
-        /// Announce to all nodes - they decide whether to pre-fetch
+        /// Announce to all nodes; each decides whether to pre-fetch.
         Announce = 2,
-        /// Push to all nodes immediately (eager)
+        /// Push to all nodes immediately.
         PushAll = 3,
-        /// Push to subset of nodes (e.g., based on tags)
+        /// Push to the nodes matching pre_warm_tags.
         PushTagged = 4,
     }
     impl PreWarmStrategy {
@@ -274,164 +170,70 @@ pub mod deploy_wasm_module_request {
 /// Deploy WASM module response
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeployWasmModuleResponse {
-    /// Was deployment successful?
+    /// True if the module was compiled and cached.
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
     #[prost(bool, tag="2")]
     pub success: bool,
-    /// Module hash (for cache lookup)
+    /// Hex SHA-256 of the module bytes; the cache key.
     #[prost(string, tag="3")]
     pub module_hash: ::prost::alloc::string::String,
-    /// Number of nodes that received the module (for pre-warming)
+    /// Nodes that now hold the module (1 today: the receiving node).
     #[prost(uint32, tag="4")]
     pub nodes_pre_warmed: u32,
-    /// Error details if deployment failed (replaces error_message)
-    ///
-    /// If deployment succeeded, this field is not set (code = OK).
-    /// If deployment failed, code indicates failure reason.
+    /// Set only when deployment failed; code says why.
     #[prost(message, optional, tag="5")]
     pub error: ::core::option::Option<WasmError>,
 }
-/// WASM error details
-///
-/// ## Purpose
-/// Provides structured error information for debugging and error handling.
-/// Replaces simple string error messages with typed, actionable error data.
-///
-/// ## Why This Exists
-/// - **Debugging**: Details map provides context (module name, actor ID, stack trace)
-/// - **Client Handling**: Clients can programmatically handle specific error codes
-/// - **Observability**: Error metrics can be tracked by code
-/// - **Hash Mismatch**: Special fields for integrity check failures
-///
-/// ## Design Notes
-/// - Compatible with gRPC Status (code + message + details)
-/// - Details map is extensible (add any key-value metadata)
-/// - expected_hash/actual_hash only populated for HASH_MISMATCH errors
-///
-/// ## Examples
-/// ```
-/// WasmError {
-///    code: RESOURCE_LIMIT_EXCEEDED,
-///    message: "Memory limit exceeded: 18MB > 16MB",
-///    details: {
-///      "actor_id": "calc-001@node2",
-///      "limit": "16777216",
-///      "actual": "18874368",
-///      "resource": "memory"
-///    }
-/// }
-/// ```
+/// Structured WASM error: a code, a message and free-form context, shaped like a gRPC Status.
+/// expected_hash and actual_hash are set only for HASH_MISMATCH.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WasmError {
-    /// Error code category
     #[prost(enumeration="WasmErrorCode", tag="1")]
     pub code: i32,
-    /// Human-readable error message
-    ///
-    /// Format: Brief description suitable for logging and user display
-    /// Example: "Module compilation failed: invalid opcode at offset 0x1234"
+    /// Short human-readable description for logs and display.
     #[prost(string, tag="2")]
     pub message: ::prost::alloc::string::String,
-    /// Additional context for debugging
-    ///
-    /// Common keys:
-    /// - "actor_id": Actor that failed
-    /// - "module_name": Module that failed
-    /// - "module_hash": Module hash for integrity errors
-    /// - "stack_trace": Stack trace if available
-    /// - "resource": Resource type (memory, fuel, cpu_time)
-    /// - "limit": Resource limit value
-    /// - "actual": Actual resource usage
+    /// Free-form context. Common keys: actor_id, module_name, module_hash, stack_trace, resource, limit, actual.
     #[prost(map="string, string", tag="3")]
     pub details: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    /// For HASH_MISMATCH: expected hash (SHA-256 hex)
+    /// HASH_MISMATCH only: the expected hash (SHA-256 hex).
     #[prost(string, tag="4")]
     pub expected_hash: ::prost::alloc::string::String,
-    /// For HASH_MISMATCH: actual hash (SHA-256 hex)
+    /// HASH_MISMATCH only: the computed hash (SHA-256 hex).
     #[prost(string, tag="5")]
     pub actual_hash: ::prost::alloc::string::String,
 }
-/// WASM runtime error codes
-///
-/// ## Purpose
-/// Defines error categories for WASM operations. Used for gRPC status codes
-/// and error reporting across language boundaries.
-///
-/// ## Why This Exists
-/// - **Proto-First**: Errors are part of the API contract (not Rust-only)
-/// - **Multi-Language**: Error types available in all supported languages (TypeScript, Python SDKs)
-/// - **gRPC Compatibility**: Maps to gRPC status codes for proper error handling
-/// - **Structured Errors**: Clients can handle specific error types programmatically
-///
-/// ## Design Notes
-/// - Error codes are stable (don't reorder or change values)
-/// - New error codes can be added at the end
-/// - OK = 0 for consistency with gRPC conventions
+/// Error categories for WASM operations, available to every SDK so clients can branch on them.
+/// Numbers are stable; add new codes at the end. OK = 0 follows gRPC convention.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum WasmErrorCode {
-    /// Success (not an error)
+    /// Success, not an error.
     WasmErrorCodeOk = 0,
-    /// Module compilation failed
-    ///
-    /// Causes: Invalid WASM bytecode, unsupported features, syntax errors
-    /// Recovery: Fix WASM module, use compatible toolchain
+    /// Compilation failed: invalid bytecode or an unsupported feature.
     WasmErrorCodeCompilationFailed = 1,
-    /// Module instantiation failed
-    ///
-    /// Causes: Import resolution errors, initialization errors, memory allocation failure
-    /// Recovery: Check module dependencies, ensure host functions available
+    /// Instantiation failed: an unresolved import, init error or memory allocation failure.
     WasmErrorCodeInstantiationFailed = 2,
-    /// Resource limit exceeded (memory, fuel, CPU time)
-    ///
-    /// Causes: Actor exceeded memory/fuel/time quota
-    /// Recovery: Increase limits or optimize actor code
+    /// A resource limit (memory, fuel, time) was exceeded; raise the limit or optimize the actor.
     WasmErrorCodeResourceLimitExceeded = 3,
-    /// Capability denied (missing permission)
-    ///
-    /// Causes: Actor attempted unauthorized operation (filesystem, network, spawn)
-    /// Recovery: Grant capability or remove unauthorized code
+    /// The guest tried an operation the host does not allow.
     WasmErrorCodeCapabilityDenied = 4,
-    /// Host function call failed
-    ///
-    /// Causes: Host function error (send_message failed, tuplespace_write failed)
-    /// Recovery: Check host function arguments, retry
+    /// A host function failed (e.g. send or tuplespace write); check its arguments and retry.
     WasmErrorCodeHostFunctionError = 5,
-    /// Actor function call failed
-    ///
-    /// Causes: Actor's exported function (init, handle_message) threw error or trapped
-    /// Recovery: Fix actor code, check logs
+    /// An exported guest function (init, handle) returned an error or trapped.
     WasmErrorCodeActorFunctionError = 6,
-    /// Module cache error
-    ///
-    /// Causes: Cache lookup failed, eviction error, storage backend error
-    /// Recovery: Retry, check cache backend health
+    /// Module cache lookup, eviction or storage error; retry.
     WasmErrorCodeCacheError = 7,
-    /// Module hash mismatch (integrity check failed)
-    ///
-    /// Causes: Module bytes corrupted during transfer, malicious modification
-    /// Recovery: Re-deploy module, check network integrity
+    /// Computed hash differs from the supplied one: bytes were corrupted or altered in transit; re-deploy.
     WasmErrorCodeHashMismatch = 8,
-    /// Module not found
-    ///
-    /// Causes: Module not deployed, evicted from cache, wrong name/version
-    /// Recovery: Deploy module first, check name/version
+    /// Module not deployed, evicted from the cache, or wrong name/version.
     WasmErrorCodeModuleNotFound = 9,
-    /// Serialization/deserialization error
-    ///
-    /// Causes: Invalid protobuf, incompatible schema version
-    /// Recovery: Check message format, ensure compatible versions
+    /// Invalid protobuf or incompatible schema version.
     WasmErrorCodeSerializationError = 10,
-    /// Internal wasmtime runtime error
-    ///
-    /// Causes: wasmtime internal error, runtime bug
-    /// Recovery: Check logs, report bug, try different wasmtime version
+    /// Internal wasmtime error; check logs.
     WasmErrorCodeWasmtimeError = 11,
-    /// A guest call trapped (out of fuel or memory, unreachable, ...)
-    ///
-    /// Causes: the guest hit a limit or a fatal condition; its instance cannot run again
-    /// Recovery: the actor is restarted with a fresh instance by its supervisor
+    /// A guest call trapped (out of fuel or memory, unreachable); that instance cannot run again and its supervisor restarts the actor with a fresh one.
     WasmErrorCodeGuestTrapped = 12,
 }
 impl WasmErrorCode {

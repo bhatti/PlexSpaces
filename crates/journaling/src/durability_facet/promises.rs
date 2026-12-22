@@ -79,14 +79,8 @@ impl Promises {
 }
 
 impl DurabilityFacet {
-    /// Create a durable promise
-    ///
-    /// The existence check, the journal write and the registration happen under one lock, so
-    /// concurrent creators of the same id cannot both succeed.
-    ///
-    /// ## Arguments
-    /// * `promise_id` - Unique identifier for the promise
-    /// * `timeout` - Optional timeout duration
+    /// Creates a durable promise. The existence check, the journal write and the registration
+    /// happen under one lock, so concurrent creators of the same id cannot both succeed.
     ///
     /// ## Errors
     /// - `JournalError::NotAttached` before the facet is attached
@@ -124,14 +118,9 @@ impl DurabilityFacet {
         Ok(())
     }
 
-    /// Resolve a promise (fulfilled or rejected)
-    ///
-    /// The pending check, the journal write and the state change happen under one lock, so a
-    /// promise resolves exactly once.
-    ///
-    /// ## Arguments
-    /// * `promise_id` - Promise identifier
-    /// * `result` - Result: `Ok(Vec<u8>)` for success, `Err(String)` for error
+    /// Resolves a promise: `Ok(bytes)` fulfils it, `Err(text)` rejects it. The pending check,
+    /// the journal write and the state change happen under one lock, so a promise resolves
+    /// exactly once.
     ///
     /// ## Errors
     /// - `JournalError::NotAttached` before the facet is attached
@@ -168,23 +157,14 @@ impl DurabilityFacet {
         Ok(())
     }
 
-    /// Get list of pending promises (not yet resolved)
-    ///
-    /// ## Returns
-    /// `JournalResult<Vec<String>>` - List of pending promise IDs
+    /// Ids of promises created but not yet resolved.
     pub async fn get_pending_promises(&self) -> JournalResult<Vec<String>> {
         Ok(self.promises.read().await.pending.keys().cloned().collect())
     }
 
-    /// Get promise result if resolved
-    ///
-    /// ## Arguments
-    /// * `promise_id` - Promise identifier
-    ///
-    /// ## Returns
-    /// The result and resolution time if the promise is resolved. `None` if it is pending,
-    /// unknown, or resolved so long ago that it was evicted (only the most recent
-    /// resolutions are kept and recovery only sees those after the latest checkpoint).
+    /// The result and resolution time, or `None` if the promise is pending, unknown, or
+    /// resolved so long ago that it was evicted (only the most recent resolutions are kept,
+    /// and recovery only sees those after the latest checkpoint).
     pub async fn get_promise_result(
         &self,
         promise_id: &str,
@@ -197,7 +177,9 @@ impl DurabilityFacet {
         let mut loaded = Promises::default();
         for entry in delta {
             match &entry.entry {
-                Some(Entry::PromiseCreated(created)) if !loaded.resolved.contains_key(&created.promise_id) => {
+                Some(Entry::PromiseCreated(created))
+                    if !loaded.resolved.contains_key(&created.promise_id) =>
+                {
                     loaded
                         .pending
                         .insert(created.promise_id.clone(), created.timeout.clone());

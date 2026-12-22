@@ -139,6 +139,5 @@ The example includes comprehensive metrics:
 
 ## See Also
 
-- [Architecture: Supervision Trees](../../../../docs/architecture.md#supervision-trees)
-- [Actor System: Supervision System](../../../../docs/actor-system.md#supervision-system)
+- [Actor System: Supervision](../../../../docs/actor-system.md#6-supervision-crashes-restarts-links-monitors)
 - [SDK: Spawn Helpers](../../../../docs/sdk.md#spawn-helpers)

@@ -33,7 +33,8 @@ use super::state::{ActorDiagnostics, ActorRuntimeHandle, LoopHandle, Teardown};
 use super::ActorState;
 use crate::actor_registry::ActorRegistrationParams;
 use crate::resource::{
-    ActorHealth, ActorHealthExt, ResourceContract, ResourceContractExt, ResourceProfile, ResourceUsage,
+    ActorHealth, ActorHealthExt, ResourceContract, ResourceContractExt, ResourceProfile,
+    ResourceUsage,
 };
 use crate::{Actor as ActorTrait, ActorContext, ActorError, ActorId, ExitReason};
 
@@ -161,7 +162,10 @@ impl ActorInstance {
 
     /// Health as of `now`.
     pub(super) fn health_at(&self, now: Instant) -> ActorHealth {
-        <ActorHealth as ActorHealthExt>::check_stuck(self.diagnostics.since_last_message_at(now), STUCK_THRESHOLD)
+        <ActorHealth as ActorHealthExt>::check_stuck(
+            self.diagnostics.since_last_message_at(now),
+            STUCK_THRESHOLD,
+        )
     }
 
     /// Validates current resource usage against the contract, if one is set.
@@ -241,7 +245,10 @@ impl ActorInstance {
         use crate::{ActorRef, MessageSender, RequestContext, RequestContextExt};
 
         // tenant-source: the actor's own tenant and namespace; it registers itself.
-        let ctx = RequestContext::new_without_auth(self.context.tenant_id.clone(), self.context.namespace.clone());
+        let ctx = RequestContext::new_without_auth(
+            self.context.tenant_id.clone(),
+            self.context.namespace.clone(),
+        );
         let actor_ref = ActorRef::local(
             ActorId::clone(&self.id),
             self.context.tenant_id.clone(),
@@ -276,6 +283,8 @@ impl ActorInstance {
     /// Locks the behavior stack, tolerating poisoning (the stack holds no invariant a panic
     /// could break).
     pub(super) fn behavior_stack(&self) -> std::sync::MutexGuard<'_, Vec<Box<dyn ActorTrait>>> {
-        self.behavior_stack.lock().unwrap_or_else(PoisonError::into_inner)
+        self.behavior_stack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }

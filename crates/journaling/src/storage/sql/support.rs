@@ -36,8 +36,12 @@ use std::future::Future;
 use std::time::SystemTime;
 
 /// Tables holding per-actor state, in purge order.
-pub(super) const ACTOR_TABLES: [&str; 4] =
-    ["journal_entries", "checkpoints", "actor_events", "reminders"];
+pub(super) const ACTOR_TABLES: [&str; 4] = [
+    "journal_entries",
+    "checkpoints",
+    "actor_events",
+    "reminders",
+];
 
 /// Map a database error to `JournalError::Storage`.
 pub(super) fn db_err(e: impl std::fmt::Display) -> JournalError {
@@ -87,25 +91,39 @@ impl AppendError {
     /// maximum; the next attempt reads the new maximum. On an explicit sequence it is a
     /// genuine duplicate.
     pub(super) fn from_db(e: sqlx::Error, actor_id: &str, sequence: u64) -> Self {
-        let unique = e.as_database_error().is_some_and(|d| d.is_unique_violation());
+        let unique = e
+            .as_database_error()
+            .is_some_and(|d| d.is_unique_violation());
         if unique {
             Self {
-                error: JournalError::SequenceConflict { actor_id: actor_id.to_string(), sequence },
+                error: JournalError::SequenceConflict {
+                    actor_id: actor_id.to_string(),
+                    sequence,
+                },
                 retryable: sequence == 0,
             }
         } else {
-            Self { error: db_err(e), retryable: false }
+            Self {
+                error: db_err(e),
+                retryable: false,
+            }
         }
     }
 
     /// A payload that could not be encoded; retrying cannot fix it.
     pub(super) fn encoding(error: JournalError) -> Self {
-        Self { error, retryable: false }
+        Self {
+            error,
+            retryable: false,
+        }
     }
 
     /// A database failure that retrying cannot fix (for example a failed `BEGIN`).
     pub(super) fn fatal(e: sqlx::Error) -> Self {
-        Self { error: db_err(e), retryable: false }
+        Self {
+            error: db_err(e),
+            retryable: false,
+        }
     }
 }
 
@@ -164,7 +182,10 @@ impl ReminderRow {
                 "reminder registration scope differs from the request context".to_string(),
             ));
         }
-        for fire_time in [&reg.first_fire_time, &state.next_fire_time].into_iter().flatten() {
+        for fire_time in [&reg.first_fire_time, &state.next_fire_time]
+            .into_iter()
+            .flatten()
+        {
             validate_fire_time(fire_time)?;
         }
         Ok(Self {
@@ -183,7 +204,10 @@ impl ReminderRow {
             next_fire_seconds: state.next_fire_time.as_ref().map(|t| t.seconds),
             // Fire times have millisecond resolution so the claim and advance compare-and-set
             // operations, which address a fire time in milliseconds, always match what is stored.
-            next_fire_nanos: state.next_fire_time.as_ref().map(|t| t.nanos - t.nanos % 1_000_000),
+            next_fire_nanos: state
+                .next_fire_time
+                .as_ref()
+                .map(|t| t.nanos - t.nanos % 1_000_000),
             fire_count: state.fire_count,
             // The column is a signed INTEGER; attempts are capped far below `i32::MAX`.
             delivery_attempts: i32::try_from(state.delivery_attempts).unwrap_or(i32::MAX),
@@ -353,7 +377,9 @@ impl Fragments {
         Self {
             placeholder: dialect.placeholder,
             active: dialect.active,
-            columns: [KEY_COLUMNS.as_slice(), VALUE_COLUMNS.as_slice()].concat().join(", "),
+            columns: [KEY_COLUMNS.as_slice(), VALUE_COLUMNS.as_slice()]
+                .concat()
+                .join(", "),
             key_filter: format!(
                 "tenant_id = {} AND namespace = {} AND actor_id = {} AND reminder_name = {}",
                 p(1),
@@ -505,7 +531,10 @@ pub(super) struct SqlReminders<DB: Database> {
 
 impl<DB: Database> Clone for SqlReminders<DB> {
     fn clone(&self) -> Self {
-        Self { pool: self.pool.clone(), sql: self.sql.clone() }
+        Self {
+            pool: self.pool.clone(),
+            sql: self.sql.clone(),
+        }
     }
 }
 
@@ -532,7 +561,10 @@ where
 {
     /// Reminder statements of `dialect` over `pool`.
     pub(super) fn new(pool: Pool<DB>, dialect: ReminderDialect) -> Self {
-        Self { pool, sql: ReminderSql::new(dialect) }
+        Self {
+            pool,
+            sql: ReminderSql::new(dialect),
+        }
     }
 
     /// Binds the key and value columns of `row` (binds 1..=17).
@@ -587,7 +619,9 @@ where
         query: Query<'q, DB, <DB as Database>::Arguments>,
     ) -> JournalResult<Vec<ReminderState>> {
         let rows = query.fetch_all(&self.pool).await.map_err(db_err)?;
-        rows.iter().map(|row| Ok(ReminderRow::from_db_row::<DB>(row)?.into_state())).collect()
+        rows.iter()
+            .map(|row| Ok(ReminderRow::from_db_row::<DB>(row)?.into_state()))
+            .collect()
     }
 
     /// Runs a statement keyed by the four key columns plus, when `expected` is given, its
@@ -613,9 +647,15 @@ where
     }
 
     /// Insert or overwrite a reminder, keeping `created_at` of an existing one.
-    pub(super) async fn register(&self, ctx: &RequestContext, state: &ReminderState) -> JournalResult<()> {
+    pub(super) async fn register(
+        &self,
+        ctx: &RequestContext,
+        state: &ReminderState,
+    ) -> JournalResult<()> {
         let now = system_time_to_unix_ms(SystemTime::now());
-        self.write(Scope::of(ctx)?, state, &self.sql.upsert, &[now, now], None).await.map(|_| ())
+        self.write(Scope::of(ctx)?, state, &self.sql.upsert, &[now, now], None)
+            .await
+            .map(|_| ())
     }
 
     /// Delete a reminder.
@@ -625,9 +665,15 @@ where
         actor_id: &str,
         reminder_name: &str,
     ) -> JournalResult<()> {
-        self.delete_keyed(&self.sql.delete, Scope::of(ctx)?, actor_id, reminder_name, None)
-            .await
-            .map(|_| ())
+        self.delete_keyed(
+            &self.sql.delete,
+            Scope::of(ctx)?,
+            actor_id,
+            reminder_name,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Delete an active reminder still scheduled at `expected_next_fire_ms`.
@@ -652,7 +698,11 @@ where
     }
 
     /// Active reminders of one actor.
-    pub(super) async fn load(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<Vec<ReminderState>> {
+    pub(super) async fn load(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<Vec<ReminderState>> {
         let scope = Scope::of(ctx)?;
         self.fetch(
             sqlx::query(sqlx::AssertSqlSafe(self.sql.load_active.as_str()))
@@ -664,9 +714,15 @@ where
     }
 
     /// Overwrite an existing reminder.
-    pub(super) async fn update(&self, ctx: &RequestContext, state: &ReminderState) -> JournalResult<()> {
+    pub(super) async fn update(
+        &self,
+        ctx: &RequestContext,
+        state: &ReminderState,
+    ) -> JournalResult<()> {
         let now = system_time_to_unix_ms(SystemTime::now());
-        self.write(Scope::of(ctx)?, state, &self.sql.update, &[now], None).await.map(|_| ())
+        self.write(Scope::of(ctx)?, state, &self.sql.update, &[now], None)
+            .await
+            .map(|_| ())
     }
 
     /// Lease a reminder: move its fire time from `expected_next_fire_ms` to `new_next_fire_ms`.
@@ -707,7 +763,13 @@ where
         let expected = checked_unix_ms_parts(expected_next_fire_ms)?;
         let now = system_time_to_unix_ms(SystemTime::now());
         let changed = self
-            .write(Scope::of(ctx)?, state, &self.sql.update_if_matches, &[now], Some(expected))
+            .write(
+                Scope::of(ctx)?,
+                state,
+                &self.sql.update_if_matches,
+                &[now],
+                Some(expected),
+            )
             .await?;
         Ok(changed > 0)
     }
@@ -720,7 +782,13 @@ where
     ) -> JournalResult<Vec<ReminderState>> {
         let (seconds, nanos) = unix_ms_parts(system_time_to_unix_ms(before_time));
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.fetch(sqlx::query(sqlx::AssertSqlSafe(self.sql.due.as_str())).bind(seconds).bind(nanos).bind(limit)).await
+        self.fetch(
+            sqlx::query(sqlx::AssertSqlSafe(self.sql.due.as_str()))
+                .bind(seconds)
+                .bind(nanos)
+                .bind(limit),
+        )
+        .await
     }
 }
 
@@ -804,7 +872,9 @@ where
     for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
     for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 {
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(scope.tenant).bind(scope.namespace);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(scope.tenant)
+        .bind(scope.namespace);
     if let Some(aid) = actor_id {
         query = query.bind(aid);
     }
@@ -839,7 +909,12 @@ where
     .map_err(db_err)?;
     Ok(rows
         .iter()
-        .map(|row| (row.get::<String, _>("actor_id"), row.get::<i64, _>("count") as u64))
+        .map(|row| {
+            (
+                row.get::<String, _>("actor_id"),
+                row.get::<i64, _>("count") as u64,
+            )
+        })
         .collect())
 }
 
@@ -849,14 +924,23 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn sql(placeholder: char, active: &'static str) -> ReminderSql {
-        ReminderSql::new(ReminderDialect { placeholder, active })
+        ReminderSql::new(ReminderDialect {
+            placeholder,
+            active,
+        })
     }
 
     #[test]
     fn reminder_statements_follow_the_dialect_and_share_one_shape() {
         let (lite, pg) = (sql('?', "1"), sql('$', "TRUE"));
-        assert!(lite.claim.contains("next_fire_time_seconds = ?8") && lite.claim.contains("is_active = 1"));
-        assert!(pg.claim.contains("next_fire_time_seconds = $8") && pg.claim.contains("is_active = TRUE"));
+        assert!(
+            lite.claim.contains("next_fire_time_seconds = ?8")
+                && lite.claim.contains("is_active = 1")
+        );
+        assert!(
+            pg.claim.contains("next_fire_time_seconds = $8")
+                && pg.claim.contains("is_active = TRUE")
+        );
         for (statement, placeholder) in [(&lite, '?'), (&pg, '$')] {
             assert!(
                 statement.due.contains(&format!(
@@ -864,10 +948,16 @@ mod tests {
                 )),
                 "the due scan uses a row comparison the index can serve"
             );
-            assert!(statement.delete_if_matches.contains("is_active ="), "only active reminders are leased");
+            assert!(
+                statement.delete_if_matches.contains("is_active ="),
+                "only active reminders are leased"
+            );
             assert!(statement.update_if_matches.contains("is_active ="));
             let conflict = &statement.upsert[statement.upsert.find("DO UPDATE SET").unwrap()..];
-            assert!(!conflict.contains("created_at"), "an upsert keeps created_at");
+            assert!(
+                !conflict.contains("created_at"),
+                "an upsert keeps created_at"
+            );
             assert!(conflict.contains("updated_at = excluded.updated_at"));
         }
     }
@@ -1010,7 +1100,10 @@ mod tests {
 
     fn lost_race() -> AppendError {
         AppendError {
-            error: JournalError::SequenceConflict { actor_id: "a".to_string(), sequence: 0 },
+            error: JournalError::SequenceConflict {
+                actor_id: "a".to_string(),
+                sequence: 0,
+            },
             retryable: true,
         }
     }
@@ -1047,7 +1140,9 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let failed: JournalResult<u64> = retrying(|| async {
             calls.fetch_add(1, Ordering::SeqCst);
-            Err(AppendError::encoding(JournalError::Serialization("bad".to_string())))
+            Err(AppendError::encoding(JournalError::Serialization(
+                "bad".to_string(),
+            )))
         })
         .await;
         assert!(matches!(failed, Err(JournalError::Serialization(_))));

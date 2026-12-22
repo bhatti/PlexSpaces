@@ -54,7 +54,9 @@ pub(crate) const MESSAGE_DRAIN_TIMEOUT: Duration = HANDLER_SHUTDOWN_GRACE;
 /// handler running at its deadline, and the durable mailbox flush. A supervisor must not give
 /// up on a child before this.
 pub(crate) const MAX_GRACEFUL_STOP: Duration = Duration::from_secs(
-    MESSAGE_DRAIN_TIMEOUT.as_secs() + HANDLER_SHUTDOWN_GRACE.as_secs() + MAILBOX_DRAIN_TIMEOUT.as_secs(),
+    MESSAGE_DRAIN_TIMEOUT.as_secs()
+        + HANDLER_SHUTDOWN_GRACE.as_secs()
+        + MAILBOX_DRAIN_TIMEOUT.as_secs(),
 );
 
 /// Why the runtime terminates an actor; the closed value set of the `reason` label of
@@ -121,7 +123,8 @@ impl ActorInstance {
 impl ActorRuntimeHandle {
     /// Explicit stop; see [`ActorInstance::stop`].
     pub(super) async fn shutdown(&self) -> ShutdownOutcome {
-        self.terminate(TerminateReason::Shutdown, &ExitReason::Shutdown).await
+        self.terminate(TerminateReason::Shutdown, &ExitReason::Shutdown)
+            .await
     }
 
     /// Runs the teardown once for `cause`, with `exit_reason` as the reason the behavior and the
@@ -140,9 +143,20 @@ impl ActorRuntimeHandle {
     /// `terminate()` must not leave facets attached.
     ///
     /// [`LoopHandle`]: super::state::LoopHandle
-    pub(super) async fn terminate(&self, cause: TerminateReason, exit_reason: &ExitReason) -> ShutdownOutcome {
+    pub(super) async fn terminate(
+        &self,
+        cause: TerminateReason,
+        exit_reason: &ExitReason,
+    ) -> ShutdownOutcome {
         let labels = ActorLabels::new(&self.context);
-        match begin_transition(&self.state, &labels, can_stop, ActorState::ActorStateStopping).await {
+        match begin_transition(
+            &self.state,
+            &labels,
+            can_stop,
+            ActorState::ActorStateStopping,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(ActorState::ActorStateStopping) if self.loop_handle.is_some() => {
                 self.teardown.wait().await;
@@ -162,15 +176,22 @@ impl ActorRuntimeHandle {
     }
 
     /// The teardown sequence; runs once, in the task [`terminate`](Self::terminate) spawns.
-    async fn run_teardown(&self, labels: &ActorLabels, cause: TerminateReason, exit_reason: &ExitReason) {
+    async fn run_teardown(
+        &self,
+        labels: &ActorLabels,
+        cause: TerminateReason,
+        exit_reason: &ExitReason,
+    ) {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(actor_id = %self.id, "Stopping actor");
         }
 
         self.stop_message_loop().await;
         self.flush_mailbox().await;
-        self.notify_facets_terminate_start(labels, exit_reason).await;
-        self.notify_behavior_facets_detaching(labels, exit_reason).await;
+        self.notify_facets_terminate_start(labels, exit_reason)
+            .await;
+        self.notify_behavior_facets_detaching(labels, exit_reason)
+            .await;
         self.terminate_behavior(labels, cause, exit_reason).await;
         self.detach_facets(labels).await;
         on_deactivate(&self.state, &self.id, labels).await;
@@ -196,7 +217,10 @@ impl ActorRuntimeHandle {
         self.mailbox.close_intake();
         loop_handle.signal_shutdown(tokio::time::Instant::now() + MESSAGE_DRAIN_TIMEOUT);
         match loop_handle
-            .stop(MESSAGE_DRAIN_TIMEOUT + HANDLER_SHUTDOWN_GRACE, HANDLER_SHUTDOWN_GRACE)
+            .stop(
+                MESSAGE_DRAIN_TIMEOUT + HANDLER_SHUTDOWN_GRACE,
+                HANDLER_SHUTDOWN_GRACE,
+            )
             .await
         {
             LoopStop::Exited => {}
@@ -221,7 +245,11 @@ impl ActorRuntimeHandle {
         if self.mailbox.is_in_memory() {
             return;
         }
-        if let Err(error) = self.mailbox.graceful_shutdown(Some(MAILBOX_DRAIN_TIMEOUT)).await {
+        if let Err(error) = self
+            .mailbox
+            .graceful_shutdown(Some(MAILBOX_DRAIN_TIMEOUT))
+            .await
+        {
             tracing::warn!(
                 actor_id = %self.id,
                 tenant_id = %self.context.tenant_id,
@@ -234,20 +262,38 @@ impl ActorRuntimeHandle {
 
     /// Lets facets clean up before the actor terminates (cancel timers, flush the journal).
     async fn notify_facets_terminate_start(&self, labels: &ActorLabels, exit_reason: &ExitReason) {
-        let errors = self.facets.write().await.call_on_terminate_start(&self.id, exit_reason).await;
+        let errors = self
+            .facets
+            .write()
+            .await
+            .call_on_terminate_start(&self.id, exit_reason)
+            .await;
         report_facet_errors(labels, &self.id, "on_terminate_start", &errors);
     }
 
     /// Lets the behavior clean up while the facets are still attached.
-    async fn notify_behavior_facets_detaching(&self, labels: &ActorLabels, exit_reason: &ExitReason) {
+    async fn notify_behavior_facets_detaching(
+        &self,
+        labels: &ActorLabels,
+        exit_reason: &ExitReason,
+    ) {
         let started = std::time::Instant::now();
-        let result = self.behavior.write().await.on_facets_detaching(&self.context, exit_reason).await;
+        let result = self
+            .behavior
+            .write()
+            .await
+            .on_facets_detaching(&self.context, exit_reason)
+            .await;
         let elapsed = started.elapsed();
         match result {
             Ok(()) => {}
             Err(error) => {
                 labels
-                    .counter_with("plexspaces_actor_facets_detaching_errors_total", "reason", error_kind(&error))
+                    .counter_with(
+                        "plexspaces_actor_facets_detaching_errors_total",
+                        "reason",
+                        error_kind(&error),
+                    )
                     .increment(1);
                 tracing::warn!(
                     actor_id = %self.id,
@@ -262,16 +308,30 @@ impl ActorRuntimeHandle {
     }
 
     /// Calls `Actor::terminate`; no message is delivered after it starts.
-    async fn terminate_behavior(&self, labels: &ActorLabels, cause: TerminateReason, exit_reason: &ExitReason) {
+    async fn terminate_behavior(
+        &self,
+        labels: &ActorLabels,
+        cause: TerminateReason,
+        exit_reason: &ExitReason,
+    ) {
         let started = std::time::Instant::now();
-        let result = self.behavior.write().await.terminate(&self.context, exit_reason).await;
+        let result = self
+            .behavior
+            .write()
+            .await
+            .terminate(&self.context, exit_reason)
+            .await;
         let elapsed = started.elapsed();
         labels
             .counter_with("plexspaces_actor_terminate_total", "reason", cause.label())
             .increment(1);
         if let Err(error) = result {
             labels
-                .counter_with("plexspaces_actor_terminate_errors_total", "reason", error_kind(&error))
+                .counter_with(
+                    "plexspaces_actor_terminate_errors_total",
+                    "reason",
+                    error_kind(&error),
+                )
                 .increment(1);
             tracing::warn!(
                 actor_id = %self.id,

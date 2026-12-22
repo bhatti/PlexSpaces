@@ -16,13 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! SQL-based journal storage (SQLite and PostgreSQL).
+//! SQL journal storage (SQLite and PostgreSQL).
 //!
-//! ## Purpose
-//! Durable, transactional journal storage on relational databases.
-//!
-//! ## Architecture Context
-//! [`SqliteJournalStorage`] (feature `sqlite-backend`) and [`PostgresJournalStorage`]
+//! [`SqliteJournalStorage`] (feature `sqlite-backend`) and `PostgresJournalStorage`
 //! (feature `postgres-backend`) implement
 //! [`JournalStorage`](plexspaces_service_traits::JournalStorage) over the tables
 //! `journal_entries`, `checkpoints`, `actor_events` and `reminders`. SQL-dialect-independent
@@ -32,12 +28,8 @@
 //! expects the node (or `plexspaces_db::run_migrations`) to have applied them.
 //! Storage-assigned sequences are computed by the database inside the `INSERT`, so any
 //! number of writers (threads, processes, nodes) can append to one actor safely.
-//!
-//! ## Performance Characteristics
-//! - Append entry: O(1) with index update
-//! - Replay: sequential scan on `(actor_id, sequence)`
-//! - Checkpoint lookup: index scan on `(actor_id, sequence DESC)`
-//! - Truncate: O(m) where m = entries deleted
+//! Replay scans `(actor_id, sequence)` and checkpoint lookup scans `(actor_id, sequence DESC)`,
+//! so both rely on those index orders.
 
 mod support;
 

@@ -20,7 +20,7 @@
 
 use crate::ActorId;
 
-/// Error types for ActorRef operations
+/// Why a `tell` or `ask` on an `ActorRef` failed.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ActorRefError {
     /// The target actor could not be found in the registry.
@@ -35,9 +35,8 @@ pub enum ActorRefError {
     #[error("Failed to send message: {0}")]
     SendFailed(String),
 
-    /// The actor's mailbox is full and cannot accept new messages.
-    /// `retry_after_ms` is the hint from MailboxConfig; callers should back off
-    /// at least this long before retrying. Maps to gRPC RESOURCE_EXHAUSTED (code 8).
+    /// The mailbox is full. Callers should back off at least `retry_after_ms` (from
+    /// `MailboxConfig`). Maps to gRPC RESOURCE_EXHAUSTED (code 8).
     #[error("Mailbox full (depth={depth}, capacity={capacity}, retry_after_ms={retry_after_ms})")]
     MailboxFull {
         /// Current queue depth at the time of rejection.
@@ -61,11 +60,11 @@ pub enum ActorRefError {
     #[error("Actor is stopping and not accepting new messages")]
     ActorStopping(Box<plexspaces_proto::common::v1::Message>),
 
-    /// An ask() call did not receive a reply within the timeout period.
+    /// An `ask` got no reply within its timeout.
     #[error("Timeout waiting for response")]
     Timeout,
 
-    /// Remote messaging is not yet implemented for this operation.
+    /// Remote messaging is not supported for this operation.
     #[error("Remote messaging not implemented: {0}")]
     RemoteNotImplemented(String),
 
@@ -79,7 +78,7 @@ pub enum ActorRefError {
     NamespaceNotAllowed,
 }
 
-/// Closed set of values [`ActorRefError::reason`] returns; the `reason` label of the routing
+/// Closed set of values `ActorRefError::reason` returns; the `reason` label of the routing
 /// failure series. Producers that report failures from outside the actor runtime fold anything
 /// else into `other`.
 pub const ROUTING_FAILURE_REASONS: [&str; 10] = [
@@ -123,7 +122,11 @@ mod tests {
             ActorRefError::ActorNotFound(ActorId::new("a", "worker", "ns", "n").unwrap()),
             ActorRefError::InvalidActorId("x".into()),
             ActorRefError::SendFailed("x".into()),
-            ActorRefError::MailboxFull { depth: 1, capacity: 1, retry_after_ms: 1 },
+            ActorRefError::MailboxFull {
+                depth: 1,
+                capacity: 1,
+                retry_after_ms: 1,
+            },
             ActorRefError::ActorTerminated,
             ActorRefError::ActorStopping(Box::default()),
             ActorRefError::Timeout,
@@ -132,7 +135,10 @@ mod tests {
             ActorRefError::NamespaceNotAllowed,
         ];
         let mut reasons: Vec<&str> = errors.iter().map(ActorRefError::reason).collect();
-        assert!(reasons.iter().all(|r| ROUTING_FAILURE_REASONS.contains(r)), "{reasons:?}");
+        assert!(
+            reasons.iter().all(|r| ROUTING_FAILURE_REASONS.contains(r)),
+            "{reasons:?}"
+        );
         reasons.sort_unstable();
         reasons.dedup();
         assert_eq!(reasons.len(), ROUTING_FAILURE_REASONS.len());
@@ -142,7 +148,13 @@ mod tests {
     fn every_namespace_denial_has_the_one_fixed_text() {
         let text = plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE;
         assert_eq!(ActorRefError::NamespaceNotAllowed.to_string(), text);
-        assert_eq!(crate::ActorRegistryError::NamespaceNotAllowed.to_string(), text);
-        assert_eq!(plexspaces_common::RequestContextError::NamespaceNotAllowed.to_string(), text);
+        assert_eq!(
+            crate::ActorRegistryError::NamespaceNotAllowed.to_string(),
+            text
+        );
+        assert_eq!(
+            plexspaces_common::RequestContextError::NamespaceNotAllowed.to_string(),
+            text
+        );
     }
 }

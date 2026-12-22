@@ -9,7 +9,7 @@ import (
 	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 )
 
-// MarshalStateWASM snapshots weatherActor after each message.
+// MarshalStateWASM snapshots weatherActor for a checkpoint.
 func (a *weatherActor) MarshalStateWASM() string {
 	return plexspaces.SafeMarshal(map[string]any{
 		"actor_id":     a.ActorID,

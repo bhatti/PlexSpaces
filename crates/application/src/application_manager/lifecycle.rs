@@ -118,7 +118,10 @@ struct StartRun {
 
 fn shutdown_timeout(limit: Duration) -> ApplicationError {
     ApplicationError::ShutdownTimeout(prost_types::Duration::try_from(limit).unwrap_or(
-        prost_types::Duration { seconds: limit.as_secs() as i64, nanos: 0 },
+        prost_types::Duration {
+            seconds: limit.as_secs() as i64,
+            nanos: 0,
+        },
     ))
 }
 
@@ -308,8 +311,8 @@ impl TransitionGuard {
     /// Changes the state the application is left in if the transition is abandoned from now on.
     /// An abandoned transition that ends `Failed` is recorded as [`FailureCause::Abandoned`].
     fn abandon_to(&mut self, state: ApplicationState) {
-        self.fallback_failure = (state == ApplicationState::ApplicationStateFailed)
-            .then_some(FailureCause::Abandoned);
+        self.fallback_failure =
+            (state == ApplicationState::ApplicationStateFailed).then_some(FailureCause::Abandoned);
         self.fallback = Some(state);
     }
 
@@ -412,7 +415,10 @@ fn ensure_dependencies_running(
                 "application '{}' requires '{}', which is {}",
                 key.name,
                 dependency,
-                state.map_or_else(|| "not registered".to_string(), |state| format!("{state:?}")),
+                state.map_or_else(
+                    || "not registered".to_string(),
+                    |state| format!("{state:?}")
+                ),
             )));
         }
     }
@@ -451,7 +457,10 @@ enum TreeFailureDecision {
     /// The run is over (stopped, started again or gone): nothing to do.
     Ignore,
     /// Stop and start it again after `backoff`.
-    Restart { backoff: Duration, stop_limit: Duration },
+    Restart {
+        backoff: Duration,
+        stop_limit: Duration,
+    },
     /// No budget left: stop it and mark it failed.
     Fail { stop_limit: Duration },
 }
@@ -507,21 +516,11 @@ impl ApplicationManagerImpl {
 
     /// Start an application
     ///
-    /// ## Purpose
     /// Start a registered application by calling its `start()` method, after the applications it
     /// declares as dependencies: those of them that are not running yet are started first, in
     /// dependency order (see [`Self::start_many`] for the rules, errors and rollback).
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    ///
-    /// ## Returns
-    /// * `Ok(())` - Application started successfully
-    /// * `Err(ApplicationError::InvalidState)` - The application is not `Created`, `Stopped` or
-    ///   `Failed`, e.g. it is running or another start is in flight
-    /// * `Err(ApplicationError::DependencyCycle)` / `MissingDependency` - Nothing was started
-    /// * `Err(ApplicationError)` - Start failed, or the tenant has no such application
+    /// `InvalidState` if it is not `Created`, `Stopped` or `Failed` (running, or another start is
+    /// in flight); a dependency cycle or missing dependency starts nothing.
     ///
     /// ## State Transitions
     /// Created, Stopped or Failed -> Starting -> Running (or Failed after a best-effort
@@ -576,8 +575,10 @@ impl ApplicationManagerImpl {
             "Starting application"
         );
 
-        let node_context =
-            self.get_node_context().await.ok_or(ApplicationError::NodeContextNotSet)?;
+        let node_context = self
+            .get_node_context()
+            .await
+            .ok_or(ApplicationError::NodeContextNotSet)?;
         // From here the application may be half started, so abandoning it is a failure.
         claimed
             .guard
@@ -630,8 +631,17 @@ impl ApplicationManagerImpl {
         } else {
             0
         };
-        let tree_failure = if result.is_ok() { app.tree_failure().await } else { None };
-        StartRun { result, supervisor_count, cleaned, tree_failure }
+        let tree_failure = if result.is_ok() {
+            app.tree_failure().await
+        } else {
+            None
+        };
+        StartRun {
+            result,
+            supervisor_count,
+            cleaned,
+            tree_failure,
+        }
     }
 
     /// Handles the loss of the application's supervision tree: restarts the application while its
@@ -656,8 +666,13 @@ impl ApplicationManagerImpl {
             tracing::error!(application = %key.name, "Supervision tree lost a child for good");
             match decision {
                 TreeFailureDecision::Ignore => {}
-                TreeFailureDecision::Restart { backoff, stop_limit } => {
-                    manager.restart_after_tree_failure(&key, backoff, stop_limit).await;
+                TreeFailureDecision::Restart {
+                    backoff,
+                    stop_limit,
+                } => {
+                    manager
+                        .restart_after_tree_failure(&key, backoff, stop_limit)
+                        .await;
                 }
                 TreeFailureDecision::Fail { stop_limit } => {
                     manager.stop_failed_tree(&key, stop_limit).await;
@@ -679,11 +694,16 @@ impl ApplicationManagerImpl {
         {
             return TreeFailureDecision::Ignore;
         }
-        let stop_limit = instance.shutdown_timeout.unwrap_or(TREE_RESTART_STOP_TIMEOUT);
+        let stop_limit = instance
+            .shutdown_timeout
+            .unwrap_or(TREE_RESTART_STOP_TIMEOUT);
         let now = tokio::time::Instant::now();
         if let Some(budget) = instance.restart_budget.as_mut() {
             if budget.take(now) {
-                return TreeFailureDecision::Restart { backoff: budget.backoff, stop_limit };
+                return TreeFailureDecision::Restart {
+                    backoff: budget.backoff,
+                    stop_limit,
+                };
             }
         }
         TreeFailureDecision::Fail { stop_limit }
@@ -696,7 +716,9 @@ impl ApplicationManagerImpl {
         let (manager, task_key) = (self.clone(), key.clone());
         let stopped = self
             .run_owned(async move {
-                manager.stop_cascade(&task_key, &task_key.name, stop_limit, false).await
+                manager
+                    .stop_cascade(&task_key, &task_key.name, stop_limit, false)
+                    .await
             })
             .await;
         if let Err(e) = stopped {
@@ -719,7 +741,8 @@ impl ApplicationManagerImpl {
             // Not if it was started again meanwhile
             if matches!(
                 instance.state,
-                ApplicationState::ApplicationStateStopped | ApplicationState::ApplicationStateFailed
+                ApplicationState::ApplicationStateStopped
+                    | ApplicationState::ApplicationStateFailed
             ) {
                 instance.state = ApplicationState::ApplicationStateFailed;
                 instance.failure = Some(FailureCause::TreeFailed);
@@ -747,7 +770,9 @@ impl ApplicationManagerImpl {
         let (manager, task_key) = (self.clone(), key.clone());
         let stopped = self
             .run_owned(async move {
-                manager.stop_cascade(&task_key, &task_key.name, stop_limit, true).await
+                manager
+                    .stop_cascade(&task_key, &task_key.name, stop_limit, true)
+                    .await
             })
             .await;
         let stopped = match stopped {
@@ -757,10 +782,15 @@ impl ApplicationManagerImpl {
                 return;
             }
         };
-        let planned: Vec<AppKey> =
-            stopped.iter().map(|name| AppKey::new(&key.tenant_id, name)).collect();
+        let planned: Vec<AppKey> = stopped
+            .iter()
+            .map(|name| AppKey::new(&key.tenant_id, name))
+            .collect();
         // A dependent's own restart budget is not charged, so say why it went down.
-        for dependent in planned.iter().filter(|dependent| dependent.name != key.name) {
+        for dependent in planned
+            .iter()
+            .filter(|dependent| dependent.name != key.name)
+        {
             let scope = self.scope(dependent);
             metrics::counter!("plexspaces_application_cascaded_restarts_total",
                 "tenant_id" => scope.tenant_id.clone(),
@@ -787,7 +817,10 @@ impl ApplicationManagerImpl {
             let manager = self.clone();
             let report = self
                 .run_owned(async move {
-                    manager.start_batch(&roots, false).await.map(|r| r.into_single_result())
+                    manager
+                        .start_batch(&roots, false)
+                        .await
+                        .map(|r| r.into_single_result())
                 })
                 .await;
             let error = match report {
@@ -798,8 +831,7 @@ impl ApplicationManagerImpl {
                 Ok(Err(e)) | Err(e) => e,
             };
             tracing::error!(application = %key.name, error = %error, "Restart: the start failed");
-            if matches!(error, ApplicationError::ShuttingDown)
-                || !self.take_restart_slot(key).await
+            if matches!(error, ApplicationError::ShuttingDown) || !self.take_restart_slot(key).await
             {
                 self.mark_tree_failed(key).await;
                 return;
@@ -846,10 +878,13 @@ impl ApplicationManagerImpl {
     async fn mark_restart_pending(&self, planned: &[AppKey]) {
         let mut applications = self.applications.write().await;
         for key in planned {
-            let Some(instance) = applications.get_mut(key) else { continue };
+            let Some(instance) = applications.get_mut(key) else {
+                continue;
+            };
             if matches!(
                 instance.state,
-                ApplicationState::ApplicationStateStopped | ApplicationState::ApplicationStateFailed
+                ApplicationState::ApplicationStateStopped
+                    | ApplicationState::ApplicationStateFailed
             ) {
                 instance.restart_pending = true;
             }
@@ -933,24 +968,11 @@ impl ApplicationManagerImpl {
 
     /// Stop an application gracefully
     ///
-    /// ## Purpose
     /// Stop an application by calling its `stop()` method with timeout. The running applications
     /// that depend on it, directly or through others, are stopped first, dependents before the
-    /// applications they depend on (see the `dependencies` module).
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    /// * `timeout_duration` - Maximum time to wait for the graceful shutdown of each application
-    ///
-    /// ## Returns
-    /// * `Ok(stopped)` - Names of the applications this call stopped, in the order they were
-    ///   stopped: the dependents that were cascaded to, then the application itself. Empty if
-    ///   the application was not running and nothing depended on it
-    /// * `Err(ApplicationError::InvalidState)` - A start or stop of it is in flight
-    /// * `Err(ApplicationError::StopAborted)` - Several applications were to stop and one failed
-    ///   or timed out; the ones before it are stopped, the rest were left alone
-    /// * `Err(ApplicationError)` - Stop failed or timed out, or the tenant has no such application
+    /// applications they depend on (see the `dependencies` module). Returns the names stopped, in
+    /// stop order (empty if nothing was running). `StopAborted` carries the ones stopped before a
+    /// failure; the rest are left alone.
     ///
     /// ## State Transitions
     /// Running -> Stopping -> Stopped (or Failed, also when the call is abandoned)
@@ -965,7 +987,9 @@ impl ApplicationManagerImpl {
         let requested = name.to_string();
         // Owned by the manager: a caller that gives up cannot leave the cascade half done.
         self.run_owned(async move {
-            manager.stop_cascade(&key, &requested, timeout_duration, false).await
+            manager
+                .stop_cascade(&key, &requested, timeout_duration, false)
+                .await
         })
         .await
     }
@@ -1009,7 +1033,8 @@ impl ApplicationManagerImpl {
         timeout_duration: Duration,
         restart_pending: bool,
     ) -> Result<bool, ApplicationError> {
-        self.wait_for_stopping_dependents(key, timeout_duration).await;
+        self.wait_for_stopping_dependents(key, timeout_duration)
+            .await;
         let mut claimed = match self
             .claim(
                 key,
@@ -1061,8 +1086,16 @@ impl ApplicationManagerImpl {
         );
 
         let result = self.run_stop(&claimed.app, &scope, timeout_duration).await;
-        self.finish_stop(key, &scope, claimed, started, timeout_duration, restart_pending, result)
-            .await?;
+        self.finish_stop(
+            key,
+            &scope,
+            claimed,
+            started,
+            timeout_duration,
+            restart_pending,
+            result,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -1155,17 +1188,9 @@ impl ApplicationManagerImpl {
 
     /// Stop all applications of every tenant in reverse dependency order
     ///
-    /// ## Purpose
     /// Node-internal shutdown path: gracefully stop all running applications, dependents before
     /// the applications they depend on and otherwise last registered first. It acts on the
     /// stored `(tenant, name)` keys, so each application is stopped in its own tenant.
-    ///
-    /// ## Arguments
-    /// * `timeout_duration` - Maximum time to wait for each application
-    ///
-    /// ## Returns
-    /// * `Ok(())` - All applications stopped successfully
-    /// * `Err(ApplicationError)` - One or more applications failed to stop
     pub async fn stop_all(&self, timeout_duration: Duration) -> Result<(), ApplicationError> {
         // Mark shutdown as requested
         self.request_shutdown().await;
@@ -1211,17 +1236,8 @@ impl ApplicationManagerImpl {
 
     /// Get application health status
     ///
-    /// ## Purpose
-    /// Check health of a specific application.
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context; only the applications of its tenant are reachable
-    /// * `name` - Application name
-    ///
-    /// ## Returns
-    /// * `Ok(HealthStatus)` - Application health; `Unhealthy` when the probe, lock wait
-    ///   included, exceeds `HEALTH_CHECK_TIMEOUT` (5 s)
-    /// * `Err(ApplicationError)` - The tenant has no such application
+    /// Check health of a specific application. The probe, lock wait included, is bounded by
+    /// `HEALTH_CHECK_TIMEOUT` (5 s); on expiry the status is `Unhealthy`.
     pub async fn health_check(
         &self,
         ctx: &RequestContext,

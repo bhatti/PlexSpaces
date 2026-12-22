@@ -45,15 +45,14 @@ impl Node {
         // The embedded rustfs subprocess serves on blob_http_port (same port as blob REST).
         let embedded_port = resolve_blob_http_port(&self.config);
 
-        let (service_arc, embedded_store) =
-            crate::blob_startup::create_and_register_blob_service(
-                locator,
-                &db_url,
-                blob_config,
-                embedded_port,
-            )
-            .await
-            .map_err(|e| NodeError::ConfigError(e.to_string()))?;
+        let (service_arc, embedded_store) = crate::blob_startup::create_and_register_blob_service(
+            locator,
+            &db_url,
+            blob_config,
+            embedded_port,
+        )
+        .await
+        .map_err(|e| NodeError::ConfigError(e.to_string()))?;
         {
             let mut blob_service_guard = self.blob_service.write().await;
             *blob_service_guard = Some(service_arc.clone());

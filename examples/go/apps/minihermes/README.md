@@ -2,6 +2,8 @@
 
 MiniHermes is a PlexSpaces example application inspired by [Hermes Agent (Nous Research)](https://hermes-agent.nousresearch.com/). It demonstrates how a **single self-improving agent** can learn from experience, manage tiered memory, schedule background tasks, and swap AI providers — all built from composable PlexSpaces actor primitives compiled to a single Go WASM binary.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 For the Python implementation see: [`examples/python/apps/minihermes`](../../../python/apps/minihermes/README.md)
 
 ---

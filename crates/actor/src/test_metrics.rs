@@ -39,9 +39,13 @@ pub fn series_label_keys(emit: impl FnOnce()) -> SeriesKeys {
     for (key, ..) in snapshotter.snapshot().into_vec() {
         let mut keys: Vec<String> = key.key().labels().map(|l| l.key().to_string()).collect();
         keys.sort();
-        sets.entry(key.key().name().to_string()).or_default().insert(keys);
+        sets.entry(key.key().name().to_string())
+            .or_default()
+            .insert(keys);
     }
-    sets.into_iter().map(|(name, keys)| (name, keys.into_iter().collect())).collect()
+    sets.into_iter()
+        .map(|(name, keys)| (name, keys.into_iter().collect()))
+        .collect()
 }
 
 /// Like [`series_label_keys`] for an async scenario, driven on a current-thread runtime so every
@@ -102,7 +106,9 @@ pub fn counter_totals(snapshotter: &metrics_util::debugging::Snapshotter) -> Cou
                 .map(|label| (label.key().to_string(), label.value().to_string()))
                 .collect();
             labels.sort();
-            *totals.entry((key.key().name().to_string(), labels)).or_default() += count;
+            *totals
+                .entry((key.key().name().to_string(), labels))
+                .or_default() += count;
         }
     }
     totals

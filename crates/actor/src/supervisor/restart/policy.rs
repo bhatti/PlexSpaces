@@ -20,18 +20,31 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Runtime view of the proto `RestartPolicy` enum (`ChildSpec.restart`) plus the exponential
-/// backoff parameters of `ChildSpec.exponential_backoff`; `TryFrom<&ChildSpec>` builds it and
+/// Whether and when a supervisor restarts a child after it exits.
+///
+/// Runtime view of the proto `RestartPolicy` (`ChildSpec.restart`) plus the parameters of
+/// `ChildSpec.exponential_backoff`. `TryFrom<&ChildSpec>` builds it and
 /// [`RestartPolicy::to_proto`] returns the proto kind.
+///
+/// # Examples
+/// ```
+/// use plexspaces_actor::RestartPolicy;
+/// // Wait 100 ms before the first restart, then double the wait, up to 30 s.
+/// let policy = RestartPolicy::ExponentialBackoff {
+///     initial_delay_ms: 100,
+///     max_delay_ms: 30_000,
+///     factor: 2.0,
+/// };
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RestartPolicy {
-    /// Always restart
+    /// Restart after any exit, normal or not.
     Permanent,
-    /// Restart only on abnormal exit
+    /// Restart only after an abnormal exit (a failure).
     Transient,
-    /// Never restart
+    /// Never restart.
     Temporary,
-    /// Exponential backoff
+    /// Restart after a delay that grows by `factor` on each restart.
     ExponentialBackoff {
         /// Initial delay in milliseconds before the first restart attempt.
         initial_delay_ms: u64,
@@ -90,9 +103,15 @@ impl TryFrom<&plexspaces_proto::supervision::v1::ChildSpec> for RestartPolicy {
                     .filter(|factor| *factor != 0.0)
                     .unwrap_or(DEFAULT_BACKOFF_FACTOR);
                 if !factor.is_finite() || factor < 1.0 {
-                    return Err(config_error("backoff multiplier (must be finite and at least 1)"));
+                    return Err(config_error(
+                        "backoff multiplier (must be finite and at least 1)",
+                    ));
                 }
-                Ok(RestartPolicy::ExponentialBackoff { initial_delay_ms, max_delay_ms, factor })
+                Ok(RestartPolicy::ExponentialBackoff {
+                    initial_delay_ms,
+                    max_delay_ms,
+                    factor,
+                })
             }
             Err(_) => Err(crate::supervisor::SupervisorError::ConfigError(format!(
                 "Unknown restart policy for child {:?}: {}",
@@ -117,7 +136,7 @@ impl RestartPolicy {
     }
 }
 
-/// Calculate exponential backoff delay
+/// Delay in ms before restart number `restart_count`: `initial * factor^count`, capped at `max`.
 pub(crate) fn calculate_backoff_delay(
     restart_count: u32,
     initial_delay_ms: u64,

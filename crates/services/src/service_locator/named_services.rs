@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! Typed registration and lookup of the node's core services (actor registry, virtual actor
 //! manager, facet manager and registry, and the concrete services the node's gRPC layer wraps).
 

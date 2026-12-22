@@ -43,7 +43,9 @@ impl TestServiceLocatorStub {
     /// Creates the stub.
     pub fn new() -> Self {
         let channels = std::sync::Arc::new(plexspaces_channel::ChannelServiceImpl::new());
-        Self { bus: std::sync::Arc::new(plexspaces_common::event_bus::EventBus::new(channels)) }
+        Self {
+            bus: std::sync::Arc::new(plexspaces_common::event_bus::EventBus::new(channels)),
+        }
     }
 }
 
@@ -79,5 +81,4 @@ impl ServiceLocator for TestServiceLocatorStub {
     }
 
     fn request_shutdown(&self) {}
-
 }

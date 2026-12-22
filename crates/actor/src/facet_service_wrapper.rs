@@ -16,46 +16,35 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Service wrappers for facet types
-//!
-//! ## Purpose
-//! Provides Service trait implementations for facet types to break circular dependencies.
-//! Facet types are defined in plexspaces-facet but need to implement Service from core.
+//! Wrappers that let facet types act as `Service`s. The facet crate cannot implement this crate's
+//! `Service` trait (that would be a dependency cycle), so the wrappers do it here.
 
 use crate::Service;
 use plexspaces_common::ServiceNameExt;
 use std::sync::Arc;
 
-/// Wrapper for FacetRegistry to implement Service trait
-///
-/// ## Purpose
-/// Allows FacetRegistry to be registered in ServiceLocator without creating
-/// a circular dependency between core and facet crates.
+/// `FacetRegistry` as a `Service`; derefs to the registry.
 pub struct FacetRegistryServiceWrapper {
     inner: Arc<plexspaces_facet::FacetRegistry>,
 }
 
-/// Wrapper for FacetManager to implement Service trait
-///
-/// ## Purpose
-/// Allows FacetManager to be registered in ServiceLocator without creating
-/// a circular dependency between core and facet crates.
+/// `FacetManager` as a `Service`.
 pub struct FacetManagerServiceWrapper {
     inner: Arc<plexspaces_facet::FacetManager>,
 }
 
 impl FacetManagerServiceWrapper {
-    /// Create a new wrapper
+    /// Wraps `manager`.
     pub fn new(manager: Arc<plexspaces_facet::FacetManager>) -> Self {
         Self { inner: manager }
     }
 
-    /// Get the inner FacetManager
+    /// The wrapped manager.
     pub fn inner(&self) -> &Arc<plexspaces_facet::FacetManager> {
         &self.inner
     }
 
-    /// Clone the inner FacetManager
+    /// A cloned handle to the wrapped manager.
     pub fn inner_clone(&self) -> Arc<plexspaces_facet::FacetManager> {
         self.inner.clone()
     }
@@ -85,17 +74,17 @@ impl Service for FacetManagerServiceWrapper {
 }
 
 impl FacetRegistryServiceWrapper {
-    /// Create a new wrapper
+    /// Wraps `registry`.
     pub fn new(registry: Arc<plexspaces_facet::FacetRegistry>) -> Self {
         Self { inner: registry }
     }
 
-    /// Get the inner FacetRegistry
+    /// The wrapped registry.
     pub fn inner(&self) -> &Arc<plexspaces_facet::FacetRegistry> {
         &self.inner
     }
 
-    /// Clone the inner FacetRegistry
+    /// A cloned handle to the wrapped registry.
     pub fn inner_clone(&self) -> Arc<plexspaces_facet::FacetRegistry> {
         self.inner.clone()
     }

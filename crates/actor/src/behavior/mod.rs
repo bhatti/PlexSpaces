@@ -16,13 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! OTP-style behaviors for PlexSpaces actors
+//! Actor behaviors modelled on Erlang/OTP: ready-made message-handling patterns.
 //!
-//! This module provides Erlang/OTP-inspired behaviors for actors:
-//! - GenServer: Request/reply patterns
-//! - GenEvent: Event handling
-//! - GenStateMachine: Finite state machines
-//! - Workflow: Restate-inspired durable workflows
+//! - `GenServer`: request/reply (the caller waits for an answer).
+//! - `GenEvent`: fan-out of fire-and-forget events to a list of handlers.
+//! - `GenStateMachine`: a finite state machine driven by typed events.
+//! - `Workflow`: `run` / `signal` / `query` entry points for long-running processes.
+//!
+//! Each is a trait or struct on top of the base `Actor` trait. The actor's message loop calls
+//! `Actor::handle_message`, which these behaviors route by message type. Users normally get them
+//! through SDK annotations such as `#[gen_server_actor]` instead of writing them by hand.
 
 mod genevent;
 mod genfsm;

@@ -7,7 +7,7 @@ Demonstrates **outbound HTTP via a named service link** combined with **KV-based
 | Feature | Details |
 |---------|---------|
 | `ServiceHttpClient` | Ergonomic HTTP client backed by `"weather-api"` service link and shared protobuf HTTP models |
-| KV caching | `host.kv_get` / `host.kv_put` cache protobuf-backed weather entries for 5 minutes |
+| KV caching | `host.kv.get` / `host.kv.put` cache protobuf-backed weather entries for 5 minutes |
 | Service link config | `runtime.service_links` in `release.yaml` |
 | Required link validation | `[[required_service_links]]` in `app-config.toml` (also the only link `http-fetch` may use) |
 | Example harness | `./test.sh` runs contract tests, builds WASM, deploys the actor, exercises cache/API paths, and prints output + metrics |

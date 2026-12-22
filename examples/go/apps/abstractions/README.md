@@ -2,6 +2,8 @@
 
 This is a real deployable Go WASM app example, not a local-only SDK contract test.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 It exercises the same node-backed lifecycle as the Rust abstractions example:
 
 - durable virtual GenServer actor with checkpointed reactivation
@@ -35,3 +37,7 @@ cd ../../../../sdks/go && go test ./plexspaces/... -count=1
 ```
 
 To capture server-side traces while debugging, enable debug logging on the node and keep a log file (for example `plexspaces-node-8091.log`) open; tuple matching issues usually show up as empty reads or decode errors on the WASM host path.
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md) · [Durability](../../../../docs/durability.md)

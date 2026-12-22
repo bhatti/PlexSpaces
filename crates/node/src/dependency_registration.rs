@@ -20,11 +20,9 @@
 
 //! # Automatic Dependency Registration
 //!
-//! ## Purpose
 //! Automatically registers health checkers for dependencies discovered via
 //! object-registry by name/type.
 //!
-//! ## Architecture Context
 //! This module integrates with:
 //! - Object-registry for service discovery
 //! - Health service for dependency checks
@@ -52,15 +50,8 @@ use tokio::time::timeout;
 
 /// Register built-in dependencies (Redis, PostgreSQL, Kafka) if enabled
 ///
-/// ## Purpose
 /// Automatically registers health checkers for database and messaging backends
 /// that are enabled via environment variables or configuration.
-///
-/// ## Arguments
-/// * `reporter` - Health reporter to register checkers with
-///
-/// ## Returns
-/// Number of dependencies registered
 pub async fn register_builtin_dependencies(
     reporter: Arc<PlexSpacesHealthReporter>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
@@ -72,7 +63,10 @@ pub async fn register_builtin_dependencies(
         register_dynamodb(&reporter).await,
         register_sqs(&reporter).await,
     ];
-    Ok(registered.into_iter().filter(|registered| *registered).count())
+    Ok(registered
+        .into_iter()
+        .filter(|registered| *registered)
+        .count())
 }
 
 /// Registers `checker` behind a circuit breaker for readiness, and for startup when the
@@ -147,7 +141,10 @@ async fn register_object_store(reporter: &PlexSpacesHealthReporter) -> bool {
     if backend != "embedded" && backend != "s3" {
         return false;
     }
-    let checker = Arc::new(EmbeddedObjectStoreHealthChecker::new(blob_endpoint.clone(), true));
+    let checker = Arc::new(EmbeddedObjectStoreHealthChecker::new(
+        blob_endpoint.clone(),
+        true,
+    ));
     register_with_circuit_breaker(reporter, checker, true).await;
     tracing::info!(
         endpoint = %blob_endpoint,
@@ -257,14 +254,6 @@ async fn register_checker(reporter: &PlexSpacesHealthReporter, checker: Dependen
 }
 
 /// Register dependencies automatically based on configuration
-///
-/// ## Arguments
-/// * `reporter` - Health reporter to register checkers with
-/// * `registry` - Object registry for service discovery
-/// * `config` - Dependency registration configuration
-///
-/// ## Returns
-/// Number of dependencies registered
 pub async fn register_dependencies(
     reporter: Arc<PlexSpacesHealthReporter>,
     registry: Arc<dyn ObjectRegistry>,
@@ -584,10 +573,22 @@ mod tests {
     #[test]
     fn dependency_spec_parsing() {
         let cases = [
-            ("db:service", Some(("db", ObjectType::ObjectTypeService, true))),
-            ("db:service:false", Some(("db", ObjectType::ObjectTypeService, false))),
-            ("db:actor:true", Some(("db", ObjectType::ObjectTypeActor, true))),
-            ("ts:tuplespace:yes", Some(("ts", ObjectType::ObjectTypeTuplespace, false))),
+            (
+                "db:service",
+                Some(("db", ObjectType::ObjectTypeService, true)),
+            ),
+            (
+                "db:service:false",
+                Some(("db", ObjectType::ObjectTypeService, false)),
+            ),
+            (
+                "db:actor:true",
+                Some(("db", ObjectType::ObjectTypeActor, true)),
+            ),
+            (
+                "ts:tuplespace:yes",
+                Some(("ts", ObjectType::ObjectTypeTuplespace, false)),
+            ),
             ("db", None),
             ("db:queue", None),
         ];

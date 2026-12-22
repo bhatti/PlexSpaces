@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Construction of a supervisor.
+//! Construction and basic accessors of a [`Supervisor`].
 
 use crate::{ActorId, ActorRegistry, RequestContext, RequestContextExt};
 use std::time::Duration;
@@ -34,20 +34,13 @@ use plexspaces_facet::FacetRegistry;
 use plexspaces_proto::supervision::v1::SupervisorStats;
 
 impl Supervisor {
-    /// Create a new supervisor
+    /// Creates a supervisor and the receiver of its events (a channel of 100; when it is full
+    /// new events are dropped).
     ///
-    /// ## Arguments
-    /// * `supervisor_id` - The supervisor's own id. The registry hierarchy and links record the
-    ///   supervisor under it. It must not be reused as a child's instance `name` or as
-    ///   `ActorIdentity.name` in application specs; workers and nested supervisors have their
-    ///   own ids via [`crate::ChildSpec::actor_id`].
-    /// * `strategy` - Supervision strategy (OneForOne, OneForAll, RestForOne)
-    /// * `actor_registry` - The node's registry: children are registered in it and their
-    ///   `ActorRef`s route through it
-    /// * `facet_registry` - Creates the facets declared on child specs
-    ///
-    /// ## Returns
-    /// Tuple of (Supervisor, event receiver channel)
+    /// `supervisor_id` is the supervisor's own id, under which the registry hierarchy and links
+    /// record it. Do not reuse it as a child's `name`: workers and nested supervisors get their
+    /// own ids from [`crate::ChildSpec::actor_id`]. Children register in `actor_registry` and
+    /// `facet_registry` creates the facets declared on child specs.
     pub fn new(
         supervisor_id: ActorId,
         strategy: SupervisionStrategy,
@@ -81,7 +74,12 @@ impl Supervisor {
             failed: Arc::new(tokio::sync::watch::channel(false).0),
         };
 
-        (Supervisor { inner: Arc::new(state) }, event_rx)
+        (
+            Supervisor {
+                inner: Arc::new(state),
+            },
+            event_rx,
+        )
     }
 
     /// Sets the tenant scope of this supervisor (default: the no-auth tenant). Nested
@@ -112,13 +110,15 @@ impl Supervisor {
     /// The stop budget of a child without its own shutdown timeout.
     pub(in crate::supervisor) fn default_shutdown_timeout(&self) -> Duration {
         Duration::from_millis(
-            self.default_shutdown_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
+            self.default_shutdown_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
         )
     }
 
     /// The next position in the start order shared by workers and child supervisors.
     pub(in crate::supervisor) fn next_start_seq(&self) -> u64 {
-        self.next_start_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        self.next_start_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Receiver of the failure latch: `true` once a child of this supervisor is gone for good and
@@ -135,7 +135,10 @@ impl Supervisor {
 
     /// The parent supervisor, `None` for a root or once the parent was dropped.
     pub(in crate::supervisor) fn parent_supervisor(&self) -> Option<Supervisor> {
-        self.parent.get()?.upgrade().map(|inner| Supervisor { inner })
+        self.parent
+            .get()?
+            .upgrade()
+            .map(|inner| Supervisor { inner })
     }
 
     /// Links this supervisor to `parent`, which it does not keep alive. A fresh supervisor has

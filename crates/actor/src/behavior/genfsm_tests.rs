@@ -324,7 +324,9 @@ mod tests {
         let (ctx, _) = create_test_context_and_message(event_to_message(TrafficLightEvent::Timer));
         let result = fsm.transition(&*ctx, TrafficLightEvent::Timer).await;
 
-        assert!(matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Handler failed"));
+        assert!(
+            matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Handler failed")
+        );
     }
 
     // Test 8: State handler overriding transition

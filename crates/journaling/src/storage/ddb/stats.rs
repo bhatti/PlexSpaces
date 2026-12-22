@@ -77,7 +77,11 @@ impl DynamoDBJournalStorage {
                 .send()
                 .await
                 .map_err(sdk_err("query"))?;
-            Ok::<_, JournalError>(page.items().first().and_then(|item| number_of(item, "ts_ms")))
+            Ok::<_, JournalError>(
+                page.items()
+                    .first()
+                    .and_then(|item| number_of(item, "ts_ms")),
+            )
         };
         Ok(EntryRange {
             count,

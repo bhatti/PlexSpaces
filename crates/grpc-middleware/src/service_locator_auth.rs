@@ -3,7 +3,7 @@
 //
 // This file is part of PlexSpaces.
 
-//! Resolve HTTP / gRPC-gateway auth parameters from a [`ServiceLocator`](plexspaces_actor::ServiceLocator).
+//! Resolve HTTP / gRPC-gateway auth parameters from a [`ServiceLocator`].
 
 use std::sync::Arc;
 
@@ -58,7 +58,11 @@ pub async fn resolve_auth_snapshot(
                 "configured JWT key is unusable; continuing because authentication is disabled"
             );
         }
-        return Ok(ResolvedAuth { auth_disabled: true, key_pair, key_error });
+        return Ok(ResolvedAuth {
+            auth_disabled: true,
+            key_pair,
+            key_error,
+        });
     }
 
     // `from_config` applies the shared key-source rule (config fields, then environment).
@@ -69,7 +73,11 @@ pub async fn resolve_auth_snapshot(
     let has_seeds = !cluster_seed_nodes(&*service_locator).await.is_empty();
     refuse_generated_key_in_cluster(&pem, &file, has_seeds)?;
     let key = crate::jwt_keys::JwtKeyPair::from_config(&pem, &file, false)?;
-    Ok(ResolvedAuth { auth_disabled: false, key_pair: Some(Arc::new(key)), key_error: None })
+    Ok(ResolvedAuth {
+        auth_disabled: false,
+        key_pair: Some(Arc::new(key)),
+        key_error: None,
+    })
 }
 
 /// The authentication switch and JWT key a node resolved at startup.
@@ -96,7 +104,10 @@ fn key_when_auth_disabled(
     private_key_pem: &str,
     private_key_file: &str,
     auto_generate_key: bool,
-) -> (Option<Arc<crate::jwt_keys::JwtKeyPair>>, Option<crate::jwt_keys::JwtKeyError>) {
+) -> (
+    Option<Arc<crate::jwt_keys::JwtKeyPair>>,
+    Option<crate::jwt_keys::JwtKeyError>,
+) {
     use crate::jwt_keys::{JwtKeyError, JwtKeyPair};
     match JwtKeyPair::from_config(private_key_pem, private_key_file, auto_generate_key) {
         Ok(key) => (Some(Arc::new(key)), None),
@@ -108,7 +119,9 @@ fn key_when_auth_disabled(
 /// The cluster seed nodes of the node config; empty when none are configured or the node
 /// config is not registered. The one lookup behind both "does this node have peers" decisions
 /// of startup: whether it may generate a JWT key and whether its node token needs TLS.
-pub async fn cluster_seed_nodes(service_locator: &(dyn ServiceLocator + Send + Sync)) -> Vec<String> {
+pub async fn cluster_seed_nodes(
+    service_locator: &(dyn ServiceLocator + Send + Sync),
+) -> Vec<String> {
     service_locator
         .get_node_config()
         .await
@@ -165,11 +178,17 @@ mod tests {
 
         let (key, error) = key_when_auth_disabled("garbage pem", "", false);
         assert!(key.is_none());
-        assert!(matches!(error, Some(JwtKeyError::NoPrivateKey)), "{error:?}");
+        assert!(
+            matches!(error, Some(JwtKeyError::NoPrivateKey)),
+            "{error:?}"
+        );
 
         let (key, error) = key_when_auth_disabled("", broken_file, false);
         assert!(key.is_none());
-        assert!(matches!(error, Some(JwtKeyError::NoPrivateKey)), "{error:?}");
+        assert!(
+            matches!(error, Some(JwtKeyError::NoPrivateKey)),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -204,7 +223,10 @@ mod tests {
 
         let error = refuse_generated_key_in_cluster("", missing, true).unwrap_err();
 
-        assert!(matches!(&error, JwtKeyError::Io(m) if m.contains(missing)), "{error}");
+        assert!(
+            matches!(&error, JwtKeyError::Io(m) if m.contains(missing)),
+            "{error}"
+        );
     }
 
     #[test]
@@ -234,6 +256,9 @@ mod tests {
 
         let error = result.unwrap_err();
         let missing = missing.to_str().unwrap();
-        assert!(matches!(&error, JwtKeyError::Io(m) if m.contains(missing)), "{error}");
+        assert!(
+            matches!(&error, JwtKeyError::Io(m) if m.contains(missing)),
+            "{error}"
+        );
     }
 }

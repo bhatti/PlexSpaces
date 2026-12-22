@@ -44,7 +44,10 @@ pub(super) fn can_start(state: &ActorState) -> bool {
 /// already past the point where `terminate()` may run, and an actor that never became active has
 /// nothing to stop.
 pub(super) fn can_stop(state: &ActorState) -> bool {
-    matches!(state, ActorState::ActorStateActive | ActorState::ActorStateInactive)
+    matches!(
+        state,
+        ActorState::ActorStateActive | ActorState::ActorStateInactive
+    )
 }
 
 /// Closed set of state names for the `from` and `to` labels of the transition metric.
@@ -151,7 +154,8 @@ impl ActorDiagnostics {
 
     /// Records that a message is being processed at `now`.
     pub(super) fn touch_at(&self, now: Instant) {
-        let offset = u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX);
+        let offset = u64::try_from(now.saturating_duration_since(self.epoch).as_millis())
+            .unwrap_or(u64::MAX);
         self.last_message_offset_ms.store(offset, Ordering::Relaxed);
     }
 
@@ -159,7 +163,8 @@ impl ActorDiagnostics {
     /// negative.
     pub(super) fn since_last_message_at(&self, now: Instant) -> Duration {
         let last = Duration::from_millis(self.last_message_offset_ms.load(Ordering::Relaxed));
-        now.saturating_duration_since(self.epoch).saturating_sub(last)
+        now.saturating_duration_since(self.epoch)
+            .saturating_sub(last)
     }
 }
 
@@ -206,7 +211,12 @@ impl LoopHandle {
         cancel: Arc<Notify>,
         done: watch::Receiver<bool>,
     ) -> Self {
-        Self { abort, shutdown_tx, cancel, done }
+        Self {
+            abort,
+            shutdown_tx,
+            cancel,
+            done,
+        }
     }
 
     /// Asks the loop to process what is queued until `drain_deadline`, then exit.
@@ -234,7 +244,9 @@ impl LoopHandle {
 
     async fn wait_for_exit(&self, grace: Duration) -> bool {
         let mut done = self.done.clone();
-        let exited = tokio::time::timeout(grace, done.wait_for(|finished| *finished)).await.is_ok();
+        let exited = tokio::time::timeout(grace, done.wait_for(|finished| *finished))
+            .await
+            .is_ok();
         exited
     }
 }
@@ -252,7 +264,9 @@ pub(super) struct Teardown {
 impl Teardown {
     /// Signal for an actor whose teardown has not run.
     pub(super) fn new() -> Self {
-        Self { done: watch::channel(false).0 }
+        Self {
+            done: watch::channel(false).0,
+        }
     }
 
     /// Waits until the teardown has finished. Cancel-safe: dropping the wait changes nothing.

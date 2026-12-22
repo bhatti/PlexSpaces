@@ -38,15 +38,33 @@ struct ScopedKv {
 }
 
 fn key(ctx: &RequestContext, k: &str) -> Key {
-    (ctx.tenant_id().to_string(), ctx.namespace().to_string(), k.to_string())
+    (
+        ctx.tenant_id().to_string(),
+        ctx.namespace().to_string(),
+        k.to_string(),
+    )
 }
 
 #[async_trait]
 impl KeyValueStore for ScopedKv {
-    async fn get(&self, ctx: &RequestContext, k: &str) -> Result<Option<Vec<u8>>, KeyValueStoreError> {
-        Ok(self.data.lock().unwrap().get(&key(ctx, k)).map(|(v, _)| v.clone()))
+    async fn get(
+        &self,
+        ctx: &RequestContext,
+        k: &str,
+    ) -> Result<Option<Vec<u8>>, KeyValueStoreError> {
+        Ok(self
+            .data
+            .lock()
+            .unwrap()
+            .get(&key(ctx, k))
+            .map(|(v, _)| v.clone()))
     }
-    async fn put(&self, ctx: &RequestContext, k: &str, v: Vec<u8>) -> Result<(), KeyValueStoreError> {
+    async fn put(
+        &self,
+        ctx: &RequestContext,
+        k: &str,
+        v: Vec<u8>,
+    ) -> Result<(), KeyValueStoreError> {
         self.data.lock().unwrap().insert(key(ctx, k), (v, None));
         Ok(())
     }
@@ -57,7 +75,10 @@ impl KeyValueStore for ScopedKv {
         v: Vec<u8>,
         ttl: Duration,
     ) -> Result<(), KeyValueStoreError> {
-        self.data.lock().unwrap().insert(key(ctx, k), (v, Some(ttl)));
+        self.data
+            .lock()
+            .unwrap()
+            .insert(key(ctx, k), (v, Some(ttl)));
         Ok(())
     }
     async fn delete(&self, ctx: &RequestContext, k: &str) -> Result<(), KeyValueStoreError> {
@@ -67,7 +88,11 @@ impl KeyValueStore for ScopedKv {
     async fn exists(&self, ctx: &RequestContext, k: &str) -> Result<bool, KeyValueStoreError> {
         Ok(self.data.lock().unwrap().contains_key(&key(ctx, k)))
     }
-    async fn list_keys(&self, ctx: &RequestContext, prefix: &str) -> Result<Vec<String>, KeyValueStoreError> {
+    async fn list_keys(
+        &self,
+        ctx: &RequestContext,
+        prefix: &str,
+    ) -> Result<Vec<String>, KeyValueStoreError> {
         let scope = key(ctx, "");
         Ok(self
             .data
@@ -87,11 +112,25 @@ impl KeyValueStore for ScopedKv {
     ) -> Result<bool, KeyValueStoreError> {
         unimplemented!("the task store never uses cas")
     }
-    async fn increment(&self, _: &RequestContext, _: &str, _: i64) -> Result<i64, KeyValueStoreError> {
+    async fn increment(
+        &self,
+        _: &RequestContext,
+        _: &str,
+        _: i64,
+    ) -> Result<i64, KeyValueStoreError> {
         unimplemented!("the task store never counts")
     }
-    async fn get_ttl(&self, ctx: &RequestContext, k: &str) -> Result<Option<Duration>, KeyValueStoreError> {
-        Ok(self.data.lock().unwrap().get(&key(ctx, k)).and_then(|(_, ttl)| *ttl))
+    async fn get_ttl(
+        &self,
+        ctx: &RequestContext,
+        k: &str,
+    ) -> Result<Option<Duration>, KeyValueStoreError> {
+        Ok(self
+            .data
+            .lock()
+            .unwrap()
+            .get(&key(ctx, k))
+            .and_then(|(_, ttl)| *ttl))
     }
     async fn multi_get(
         &self,
@@ -104,7 +143,11 @@ impl KeyValueStore for ScopedKv {
         }
         Ok(out)
     }
-    async fn multi_put(&self, ctx: &RequestContext, pairs: &[(&str, Vec<u8>)]) -> Result<(), KeyValueStoreError> {
+    async fn multi_put(
+        &self,
+        ctx: &RequestContext,
+        pairs: &[(&str, Vec<u8>)],
+    ) -> Result<(), KeyValueStoreError> {
         for (k, v) in pairs {
             self.put(ctx, k, v.clone()).await?;
         }
@@ -137,7 +180,11 @@ impl TaskWorkerClient for Scripted {
         if self.hold.load(Ordering::SeqCst) {
             self.release.notified().await;
         }
-        self.script.lock().unwrap().pop_front().unwrap_or_else(|| Ok(b"done".to_vec()))
+        self.script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(b"done".to_vec()))
     }
 }
 
@@ -156,7 +203,10 @@ fn queue(max_attempts: u32) -> TaskQueueConfig {
     TaskQueueConfig {
         name: "jobs".to_string(),
         pool_name: "workers".to_string(),
-        retry_policy: Some(RetryPolicy { max_attempts, ..Default::default() }),
+        retry_policy: Some(RetryPolicy {
+            max_attempts,
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -167,7 +217,10 @@ fn pool_template() -> PoolConfig {
         min_size: 1,
         max_size: 2,
         initial_size: 1,
-        actor_config: Some(ActorConfig { actor_type: "Worker".to_string(), ..Default::default() }),
+        actor_config: Some(ActorConfig {
+            actor_type: "Worker".to_string(),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -183,10 +236,16 @@ fn fixture_on(
 ) -> Fixture {
     let clock = Arc::new(ManualClock::new());
     let worker = Arc::new(Scripted::default());
-    let bus = Arc::new(EventBus::new(Arc::new(plexspaces_channel::ChannelServiceImpl::new())));
+    let bus = Arc::new(EventBus::new(Arc::new(
+        plexspaces_channel::ChannelServiceImpl::new(),
+    )));
     let pools = Arc::new(
-        PoolRegistry::new(Arc::new(FakeFactory::default()), vec![pool_template()], PoolQuota::default())
-            .unwrap(),
+        PoolRegistry::new(
+            Arc::new(FakeFactory::default()),
+            vec![pool_template()],
+            PoolQuota::default(),
+        )
+        .unwrap(),
     );
     let service = TaskService::start(TaskServiceDeps {
         queues: vec![queue],
@@ -199,7 +258,12 @@ fn fixture_on(
         clock: clock.clone(),
     })
     .unwrap();
-    Fixture { service, worker, bus, clock }
+    Fixture {
+        service,
+        worker,
+        bus,
+        clock,
+    }
 }
 
 fn fixture() -> Fixture {
@@ -217,7 +281,13 @@ fn spec() -> TaskSpec {
 
 /// Polls `get` (virtual sleeps; the manual clock is advanced by `advance` each round, which is
 /// how a backoff or delay is let to pass) until the task reaches `want`.
-async fn wait_for(f: &Fixture, who: &RequestContext, id: &str, want: TaskStatus, advance: Duration) -> TaskRecord {
+async fn wait_for(
+    f: &Fixture,
+    who: &RequestContext,
+    id: &str,
+    want: TaskStatus,
+    advance: Duration,
+) -> TaskRecord {
     let code = want.clone() as i32;
     for _ in 0..2_000 {
         let record = f.service.get(who, id).await.unwrap();
@@ -233,25 +303,49 @@ async fn wait_for(f: &Fixture, who: &RequestContext, id: &str, want: TaskStatus,
 #[tokio::test(start_paused = true)]
 async fn a_submitted_task_runs_on_a_pool_worker_and_records_its_result() {
     let f = fixture();
-    let mut done = f.bus.subscribe_system::<TaskCompletedEvent>().await.unwrap();
+    let mut done = f
+        .bus
+        .subscribe_system::<TaskCompletedEvent>()
+        .await
+        .unwrap();
     let a = ctx("a");
     let id = f.service.submit(&a, spec()).await.unwrap();
     let record = wait_for(&f, &a, &id, TaskStatus::TaskStatusSucceeded, Duration::ZERO).await;
     assert_eq!(record.attempts, 1);
     assert_eq!(record.result.unwrap().payload, b"done");
     let event = done.next().await.unwrap();
-    assert_eq!((event.task_id, event.status), (id.clone(), TaskStatus::TaskStatusSucceeded as i32));
-    let pool = f.service.inner.pools.get_metrics(&a, "workers").await.unwrap();
+    assert_eq!(
+        (event.task_id, event.status),
+        (id.clone(), TaskStatus::TaskStatusSucceeded as i32)
+    );
+    let pool = f
+        .service
+        .inner
+        .pools
+        .get_metrics(&a, "workers")
+        .await
+        .unwrap();
     assert_eq!(pool.busy_actors, 0, "the worker is checked back in");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_failing_task_retries_with_backoff_and_ends_failed_at_the_cap() {
     let f = fixture();
-    f.worker.script.lock().unwrap().extend((0..3).map(|_| Err("boom".to_string())));
+    f.worker
+        .script
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| Err("boom".to_string())));
     let a = ctx("a");
     let id = f.service.submit(&a, spec()).await.unwrap();
-    let record = wait_for(&f, &a, &id, TaskStatus::TaskStatusFailed, Duration::from_secs(1)).await;
+    let record = wait_for(
+        &f,
+        &a,
+        &id,
+        TaskStatus::TaskStatusFailed,
+        Duration::from_secs(1),
+    )
+    .await;
     assert_eq!(record.attempts, 3);
     assert_eq!(f.worker.calls.load(Ordering::SeqCst), 3);
     let result = record.result.unwrap();
@@ -261,18 +355,44 @@ async fn a_failing_task_retries_with_backoff_and_ends_failed_at_the_cap() {
 #[tokio::test(start_paused = true)]
 async fn the_retry_policy_not_the_channel_default_sets_how_often_a_task_runs() {
     let f = fixture_with(queue(8), None);
-    f.worker.script.lock().unwrap().extend((0..8).map(|_| Err("boom".to_string())));
+    f.worker
+        .script
+        .lock()
+        .unwrap()
+        .extend((0..8).map(|_| Err("boom".to_string())));
     let a = ctx("a");
     let id = f.service.submit(&a, spec()).await.unwrap();
-    let record = wait_for(&f, &a, &id, TaskStatus::TaskStatusFailed, Duration::from_secs(60)).await;
-    assert_eq!((record.attempts, f.worker.calls.load(Ordering::SeqCst)), (8, 8));
+    let record = wait_for(
+        &f,
+        &a,
+        &id,
+        TaskStatus::TaskStatusFailed,
+        Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(
+        (record.attempts, f.worker.calls.load(Ordering::SeqCst)),
+        (8, 8)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_retry_policy_above_the_bound_is_refused() {
     let f = fixture();
-    let policy = RetryPolicy { max_attempts: 1001, ..Default::default() };
-    let refused = f.service.submit(&ctx("a"), TaskSpec { retry_policy: Some(policy), ..spec() }).await;
+    let policy = RetryPolicy {
+        max_attempts: 1001,
+        ..Default::default()
+    };
+    let refused = f
+        .service
+        .submit(
+            &ctx("a"),
+            TaskSpec {
+                retry_policy: Some(policy),
+                ..spec()
+            },
+        )
+        .await;
     assert!(matches!(refused, Err(TaskServiceError::InvalidSpec(_))));
 }
 
@@ -280,23 +400,65 @@ async fn a_retry_policy_above_the_bound_is_refused() {
 async fn a_finished_record_expires_after_the_result_ttl_and_a_pending_one_never_does() {
     let f = fixture();
     let a = ctx("a");
-    let id = f.service.submit(&a, TaskSpec { initial_delay: Some(prost_types::Duration { seconds: 3600, nanos: 0 }), ..spec() }).await.unwrap();
+    let id = f
+        .service
+        .submit(
+            &a,
+            TaskSpec {
+                initial_delay: Some(prost_types::Duration {
+                    seconds: 3600,
+                    nanos: 0,
+                }),
+                ..spec()
+            },
+        )
+        .await
+        .unwrap();
     let kv = &f.service.inner.store;
     assert_eq!(kv.ttl_of(&a, &id).await, None, "pending: no TTL");
     f.clock.advance(Duration::from_secs(3601));
     wait_for(&f, &a, &id, TaskStatus::TaskStatusSucceeded, Duration::ZERO).await;
-    assert_eq!(kv.ttl_of(&a, &id).await, Some(Duration::from_secs(DEFAULT_RESULT_TTL_SECONDS)));
+    assert_eq!(
+        kv.ttl_of(&a, &id).await,
+        Some(Duration::from_secs(DEFAULT_RESULT_TTL_SECONDS))
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancelling_a_pending_task_prevents_it_from_ever_running() {
     let f = fixture();
     let a = ctx("a");
-    let delay = prost_types::Duration { seconds: 3600, nanos: 0 };
-    let id = f.service.submit(&a, TaskSpec { initial_delay: Some(delay), ..spec() }).await.unwrap();
-    assert_eq!(f.service.cancel(&a, &id).await.unwrap(), TaskStatus::TaskStatusCancelled);
-    assert_eq!(f.service.get(&a, &id).await.unwrap().status, TaskStatus::TaskStatusCancelled as i32);
-    wait_for(&f, &a, &id, TaskStatus::TaskStatusCancelled, Duration::from_secs(7200)).await;
+    let delay = prost_types::Duration {
+        seconds: 3600,
+        nanos: 0,
+    };
+    let id = f
+        .service
+        .submit(
+            &a,
+            TaskSpec {
+                initial_delay: Some(delay),
+                ..spec()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service.cancel(&a, &id).await.unwrap(),
+        TaskStatus::TaskStatusCancelled
+    );
+    assert_eq!(
+        f.service.get(&a, &id).await.unwrap().status,
+        TaskStatus::TaskStatusCancelled as i32
+    );
+    wait_for(
+        &f,
+        &a,
+        &id,
+        TaskStatus::TaskStatusCancelled,
+        Duration::from_secs(7200),
+    )
+    .await;
     assert_eq!(f.worker.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -308,7 +470,10 @@ async fn a_running_task_cannot_be_cancelled() {
     let id = f.service.submit(&a, spec()).await.unwrap();
     f.worker.entered.notified().await;
     wait_for(&f, &a, &id, TaskStatus::TaskStatusRunning, Duration::ZERO).await;
-    assert_eq!(f.service.cancel(&a, &id).await, Err(TaskServiceError::AlreadyFinished));
+    assert_eq!(
+        f.service.cancel(&a, &id).await,
+        Err(TaskServiceError::AlreadyFinished)
+    );
     f.worker.release.notify_one();
     wait_for(&f, &a, &id, TaskStatus::TaskStatusSucceeded, Duration::ZERO).await;
 }
@@ -319,12 +484,25 @@ async fn a_task_whose_deadline_passed_while_pending_is_cancelled_not_run() {
     let a = ctx("a");
     let now = f.clock.now_ms() / 1000;
     let spec = TaskSpec {
-        initial_delay: Some(prost_types::Duration { seconds: 10, nanos: 0 }),
-        deadline: Some(prost_types::Timestamp { seconds: now + 5, nanos: 0 }),
+        initial_delay: Some(prost_types::Duration {
+            seconds: 10,
+            nanos: 0,
+        }),
+        deadline: Some(prost_types::Timestamp {
+            seconds: now + 5,
+            nanos: 0,
+        }),
         ..spec()
     };
     let id = f.service.submit(&a, spec).await.unwrap();
-    wait_for(&f, &a, &id, TaskStatus::TaskStatusCancelled, Duration::from_secs(20)).await;
+    wait_for(
+        &f,
+        &a,
+        &id,
+        TaskStatus::TaskStatusCancelled,
+        Duration::from_secs(20),
+    )
+    .await;
     assert_eq!(f.worker.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -332,25 +510,50 @@ async fn a_task_whose_deadline_passed_while_pending_is_cancelled_not_run() {
 async fn a_repeated_idempotency_key_returns_the_first_task() {
     let f = fixture();
     let a = ctx("a");
-    let keyed = TaskSpec { idempotency_key: "order-1".to_string(), ..spec() };
+    let keyed = TaskSpec {
+        idempotency_key: "order-1".to_string(),
+        ..spec()
+    };
     let first = f.service.submit(&a, keyed.clone()).await.unwrap();
     assert_eq!(f.service.submit(&a, keyed.clone()).await.unwrap(), first);
-    assert_ne!(f.service.submit(&ctx("b"), keyed).await.unwrap(), first, "keys are per scope");
+    assert_ne!(
+        f.service.submit(&ctx("b"), keyed).await.unwrap(),
+        first,
+        "keys are per scope"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn invalid_submits_are_typed_errors() {
     let f = fixture();
     let a = ctx("a");
-    let unknown = TaskSpec { queue_name: "nope".to_string(), ..spec() };
-    assert_eq!(f.service.submit(&a, unknown).await, Err(TaskServiceError::QueueNotFound("nope".into())));
-    let no_method = TaskSpec { method: String::new(), ..spec() };
-    assert!(matches!(f.service.submit(&a, no_method).await, Err(TaskServiceError::InvalidSpec(_))));
-    let late = TaskSpec {
-        deadline: Some(prost_types::Timestamp { seconds: 1, nanos: 0 }),
+    let unknown = TaskSpec {
+        queue_name: "nope".to_string(),
         ..spec()
     };
-    assert!(matches!(f.service.submit(&a, late).await, Err(TaskServiceError::InvalidSpec(_))));
+    assert_eq!(
+        f.service.submit(&a, unknown).await,
+        Err(TaskServiceError::QueueNotFound("nope".into()))
+    );
+    let no_method = TaskSpec {
+        method: String::new(),
+        ..spec()
+    };
+    assert!(matches!(
+        f.service.submit(&a, no_method).await,
+        Err(TaskServiceError::InvalidSpec(_))
+    ));
+    let late = TaskSpec {
+        deadline: Some(prost_types::Timestamp {
+            seconds: 1,
+            nanos: 0,
+        }),
+        ..spec()
+    };
+    assert!(matches!(
+        f.service.submit(&a, late).await,
+        Err(TaskServiceError::InvalidSpec(_))
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -358,31 +561,68 @@ async fn an_initial_delay_outside_the_supported_range_is_refused() {
     let f = fixture();
     let a = ctx("a");
     for seconds in [-1, 7 * 24 * 3600 + 1, i64::MAX] {
-        let delayed = TaskSpec { initial_delay: Some(prost_types::Duration { seconds, nanos: 0 }), ..spec() };
+        let delayed = TaskSpec {
+            initial_delay: Some(prost_types::Duration { seconds, nanos: 0 }),
+            ..spec()
+        };
         assert!(
-            matches!(f.service.submit(&a, delayed).await, Err(TaskServiceError::InvalidSpec(_))),
+            matches!(
+                f.service.submit(&a, delayed).await,
+                Err(TaskServiceError::InvalidSpec(_))
+            ),
             "{seconds}"
         );
     }
-    let huge = TaskSpec { deadline: Some(prost_types::Timestamp { seconds: i64::MAX, nanos: 0 }), ..spec() };
-    f.service.submit(&a, huge).await.expect("an out-of-range deadline saturates instead of overflowing");
+    let huge = TaskSpec {
+        deadline: Some(prost_types::Timestamp {
+            seconds: i64::MAX,
+            nanos: 0,
+        }),
+        ..spec()
+    };
+    f.service
+        .submit(&a, huge)
+        .await
+        .expect("an out-of-range deadline saturates instead of overflowing");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_deferred_first_run_still_counts_as_attempt_one() {
     let f = fixture();
     let a = ctx("a");
-    let delayed = TaskSpec { initial_delay: Some(prost_types::Duration { seconds: 5, nanos: 0 }), ..spec() };
+    let delayed = TaskSpec {
+        initial_delay: Some(prost_types::Duration {
+            seconds: 5,
+            nanos: 0,
+        }),
+        ..spec()
+    };
     let id = f.service.submit(&a, delayed).await.unwrap();
-    let record = wait_for(&f, &a, &id, TaskStatus::TaskStatusSucceeded, Duration::from_secs(10)).await;
+    let record = wait_for(
+        &f,
+        &a,
+        &id,
+        TaskStatus::TaskStatusSucceeded,
+        Duration::from_secs(10),
+    )
+    .await;
     assert_eq!(record.attempts, 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_pending_quota_of_a_scope_is_enforced_per_scope() {
-    let quota = TaskQuotaConfig { max_pending: 1, max_queues: 0 };
+    let quota = TaskQuotaConfig {
+        max_pending: 1,
+        max_queues: 0,
+    };
     let f = fixture_with(queue(3), Some(quota));
-    let delayed = TaskSpec { initial_delay: Some(prost_types::Duration { seconds: 3600, nanos: 0 }), ..spec() };
+    let delayed = TaskSpec {
+        initial_delay: Some(prost_types::Duration {
+            seconds: 3600,
+            nanos: 0,
+        }),
+        ..spec()
+    };
     f.service.submit(&ctx("a"), delayed.clone()).await.unwrap();
     assert!(matches!(
         f.service.submit(&ctx("a"), delayed.clone()).await,
@@ -393,11 +633,21 @@ async fn the_pending_quota_of_a_scope_is_enforced_per_scope() {
 
 #[tokio::test(start_paused = true)]
 async fn a_settled_task_frees_its_place_in_the_pending_quota() {
-    let quota = TaskQuotaConfig { max_pending: 1, max_queues: 0 };
+    let quota = TaskQuotaConfig {
+        max_pending: 1,
+        max_queues: 0,
+    };
     let f = fixture_with(queue(3), Some(quota));
     let a = ctx("a");
     let first = f.service.submit(&a, spec()).await.unwrap();
-    wait_for(&f, &a, &first, TaskStatus::TaskStatusSucceeded, Duration::ZERO).await;
+    wait_for(
+        &f,
+        &a,
+        &first,
+        TaskStatus::TaskStatusSucceeded,
+        Duration::ZERO,
+    )
+    .await;
     // The record is stored just before the row settles, so yield until the place is free.
     for _ in 0..1_000 {
         match f.service.submit(&a, spec()).await {
@@ -413,11 +663,21 @@ async fn one_tenant_never_sees_or_cancels_another_tenants_tasks() {
     let f = fixture();
     let (a, b) = (ctx("a"), ctx("b"));
     let id = f.service.submit(&a, spec()).await.unwrap();
-    assert_eq!(f.service.get(&b, &id).await, Err(TaskServiceError::NotFound));
-    assert_eq!(f.service.cancel(&b, &id).await, Err(TaskServiceError::NotFound));
+    assert_eq!(
+        f.service.get(&b, &id).await,
+        Err(TaskServiceError::NotFound)
+    );
+    assert_eq!(
+        f.service.cancel(&b, &id).await,
+        Err(TaskServiceError::NotFound)
+    );
     assert!(f.service.list(&b, 0, 10, None).await.unwrap().0.is_empty());
     wait_for(&f, &a, &id, TaskStatus::TaskStatusSucceeded, Duration::ZERO).await;
-    let (listed, more) = f.service.list(&a, 0, 10, Some(TaskStatus::TaskStatusSucceeded)).await.unwrap();
+    let (listed, more) = f
+        .service
+        .list(&a, 0, 10, Some(TaskStatus::TaskStatusSucceeded))
+        .await
+        .unwrap();
     assert_eq!((listed.len(), more), (1, false));
 }
 
@@ -425,15 +685,30 @@ async fn one_tenant_never_sees_or_cancels_another_tenants_tasks() {
 async fn list_pages_in_submission_order() {
     let f = fixture();
     let a = ctx("a");
-    let delayed = TaskSpec { initial_delay: Some(prost_types::Duration { seconds: 3600, nanos: 0 }), ..spec() };
+    let delayed = TaskSpec {
+        initial_delay: Some(prost_types::Duration {
+            seconds: 3600,
+            nanos: 0,
+        }),
+        ..spec()
+    };
     let mut ids = Vec::new();
     for _ in 0..3 {
         ids.push(f.service.submit(&a, delayed.clone()).await.unwrap());
     }
     let (first, more) = f.service.list(&a, 0, 2, None).await.unwrap();
-    assert_eq!((first.iter().map(|r| r.task_id.clone()).collect::<Vec<_>>(), more), (ids[..2].to_vec(), true));
+    assert_eq!(
+        (
+            first.iter().map(|r| r.task_id.clone()).collect::<Vec<_>>(),
+            more
+        ),
+        (ids[..2].to_vec(), true)
+    );
     let (rest, more) = f.service.list(&a, 2, 2, None).await.unwrap();
-    assert_eq!((rest[0].task_id.clone(), rest.len(), more), (ids[2].clone(), 1, false));
+    assert_eq!(
+        (rest[0].task_id.clone(), rest.len(), more),
+        (ids[2].clone(), 1, false)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -447,8 +722,14 @@ async fn shutdown_lets_a_running_task_finish_and_refuses_new_submits() {
     let stopping = tokio::spawn(async move { service.shutdown(Duration::from_secs(60)).await });
     f.worker.release.notify_one();
     stopping.await.unwrap();
-    assert_eq!(f.service.get(&a, &id).await.unwrap().status, TaskStatus::TaskStatusSucceeded as i32);
-    assert!(matches!(f.service.submit(&a, spec()).await, Err(TaskServiceError::Backend(_))));
+    assert_eq!(
+        f.service.get(&a, &id).await.unwrap().status,
+        TaskStatus::TaskStatusSucceeded as i32
+    );
+    assert!(matches!(
+        f.service.submit(&a, spec()).await,
+        Err(TaskServiceError::Backend(_))
+    ));
 }
 
 #[test]
@@ -466,15 +747,32 @@ async fn an_idle_lane_is_retired_and_a_later_submit_starts_it_again() {
     let f = fixture();
     let a = ctx("a");
     let first = f.service.submit(&a, spec()).await.unwrap();
-    wait_for(&f, &a, &first, TaskStatus::TaskStatusSucceeded, Duration::from_secs(1)).await;
+    wait_for(
+        &f,
+        &a,
+        &first,
+        TaskStatus::TaskStatusSucceeded,
+        Duration::from_secs(1),
+    )
+    .await;
     assert_eq!(f.service.inner.lanes.lock().unwrap().len(), 1);
 
     f.clock.advance(LANE_IDLE_RETIRE + Duration::from_secs(1));
     f.service.inner.sweep().await;
-    assert!(f.service.inner.lanes.lock().unwrap().is_empty(), "the idle lane was retired");
+    assert!(
+        f.service.inner.lanes.lock().unwrap().is_empty(),
+        "the idle lane was retired"
+    );
 
     let second = f.service.submit(&a, spec()).await.unwrap();
-    wait_for(&f, &a, &second, TaskStatus::TaskStatusSucceeded, Duration::from_secs(1)).await;
+    wait_for(
+        &f,
+        &a,
+        &second,
+        TaskStatus::TaskStatusSucceeded,
+        Duration::from_secs(1),
+    )
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -531,13 +829,30 @@ async fn a_sweep_starts_a_lane_for_durable_work_left_by_an_earlier_run() {
         .await
         .unwrap();
 
-    let queue = TaskQueueConfig { durable: true, visibility_timeout_seconds: 30, ..queue(3) };
+    let queue = TaskQueueConfig {
+        durable: true,
+        visibility_timeout_seconds: 30,
+        ..queue(3)
+    };
     let f = fixture_on(queue, None, Some(repository));
-    let mut done = f.bus.subscribe_system::<TaskCompletedEvent>().await.unwrap();
-    assert!(f.service.inner.lanes.lock().unwrap().is_empty(), "nothing submitted yet");
+    let mut done = f
+        .bus
+        .subscribe_system::<TaskCompletedEvent>()
+        .await
+        .unwrap();
+    assert!(
+        f.service.inner.lanes.lock().unwrap().is_empty(),
+        "nothing submitted yet"
+    );
 
     f.service.inner.sweep().await;
     // Generous ceiling: only reached when the task never ran.
-    let event = tokio::time::timeout(Duration::from_secs(30), done.next()).await.expect("task ran").unwrap();
-    assert_eq!((event.task_id.as_str(), event.status), ("left-over", TaskStatus::TaskStatusSucceeded as i32));
+    let event = tokio::time::timeout(Duration::from_secs(30), done.next())
+        .await
+        .expect("task ran")
+        .unwrap();
+    assert_eq!(
+        (event.task_id.as_str(), event.status),
+        ("left-over", TaskStatus::TaskStatusSucceeded as i32)
+    );
 }

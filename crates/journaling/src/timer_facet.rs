@@ -16,23 +16,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Timer Facet (Non-Durable Timers)
-//!
-//! ## Purpose
-//! Provides non-durable, in-memory timers for actors. Timers are lost on actor
-//! deactivation, making them suitable for transient, high-frequency operations.
-//!
-//! ## Architecture Context
-//! Implements Orleans-style timers as an opt-in facet (not default):
-//! - Regular actors: No timers (simple, predictable)
-//! - Actors with TimerFacet: Can register timers (for heartbeats, polling)
+//! Non-durable, in-memory timers (Orleans-style) for actors that attach the facet, e.g.
+//! heartbeats and polling. Timers are lost on actor deactivation; use reminders for durability.
 //!
 //! Each registered timer is one tokio task owned by the facet. The task delivers a
 //! `TimerFired` message through the injected `ActorService` (which routes locally or
 //! remotely), in the tenant and namespace the facet was attached with. A one-shot task
 //! removes its own entry once it has fired, so its name can be registered again.
 //!
-//! ## How It Works
+//! Flow:
 //! ```text
 //! 1. Actor attaches TimerFacet
 //! 2. Actor registers timer via facet
@@ -92,7 +84,9 @@ struct TimerHandle {
 
 type TimerTable = Arc<Mutex<HashMap<String, TimerHandle>>>;
 
-fn lock_table(table: &Mutex<HashMap<String, TimerHandle>>) -> MutexGuard<'_, HashMap<String, TimerHandle>> {
+fn lock_table(
+    table: &Mutex<HashMap<String, TimerHandle>>,
+) -> MutexGuard<'_, HashMap<String, TimerHandle>> {
     table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -223,13 +217,8 @@ impl TimerTask {
     }
 }
 
-/// Timer Facet for non-durable, in-memory timers
+/// Non-durable, in-memory timers (Orleans-inspired), lost on actor deactivation.
 ///
-/// ## Purpose
-/// Implements Orleans-inspired non-durable timers. Timers are in-memory only
-/// and lost on actor deactivation.
-///
-/// ## Thread Safety
 /// The timer table sits behind a `std::sync::Mutex` that is never held across an `.await`.
 pub struct TimerFacet {
     config: Value,
@@ -243,15 +232,7 @@ pub struct TimerFacet {
 }
 
 impl TimerFacet {
-    /// Create a new timer facet
-    ///
-    /// ## Arguments
-    /// * `config` - Facet configuration (can be empty object `{}` for defaults)
-    /// * `priority` - Facet priority (default: 50)
-    /// * `actor_service` - ActorService used to deliver TimerFired messages
-    ///
-    /// ## Returns
-    /// New TimerFacet ready to attach to an actor
+    /// Create the facet; `actor_service` delivers `TimerFired` messages.
     pub fn new(config: Value, priority: i32, actor_service: Arc<dyn ActorService>) -> Self {
         let scope = TenantScope::default();
         TimerFacet {
@@ -270,14 +251,8 @@ impl TimerFacet {
         lock_table(&self.timers)
     }
 
-    /// Register a timer
-    ///
-    /// ## Arguments
-    /// * `registration` - Timer registration details
-    ///
-    /// ## Returns
-    /// Timer name (for unregistration) or error. A name whose task has already ended
-    /// without cleaning up (for example after a panic) is replaced rather than rejected.
+    /// Register a timer; returns its name (for unregistration). A name whose task has already
+    /// ended without cleaning up (for example after a panic) is replaced rather than rejected.
     pub async fn register_timer(
         &self,
         registration: TimerRegistration,
@@ -323,10 +298,7 @@ impl TimerFacet {
         Ok(name)
     }
 
-    /// Unregister a timer
-    ///
-    /// ## Arguments
-    /// * `timer_name` - Name of timer to unregister
+    /// Unregister a timer by name.
     pub async fn unregister_timer(&self, timer_name: &str) -> Result<(), TimerError> {
         self.timers()
             .remove(timer_name)
@@ -334,10 +306,7 @@ impl TimerFacet {
             .ok_or_else(|| TimerError::TimerNotFound(timer_name.to_string()))
     }
 
-    /// List all timers for this actor
-    ///
-    /// ## Returns
-    /// Vector of timer registrations
+    /// List all timers for this actor.
     pub async fn list_timers(&self) -> Vec<TimerRegistration> {
         self.timers()
             .values()
@@ -451,20 +420,13 @@ impl Facet for TimerFacet {
     }
 }
 
-/// Factory for creating TimerFacet instances
-///
-/// ## Purpose
-/// Creates TimerFacet instances that send TimerFired messages through the injected
-/// ActorService.
+/// Creates `TimerFacet`s that send `TimerFired` through the injected `ActorService`.
 pub struct TimerFacetFactory {
     actor_service: Arc<dyn ActorService>,
 }
 
 impl TimerFacetFactory {
-    /// Create a new TimerFacetFactory
-    ///
-    /// ## Arguments
-    /// * `actor_service` - ActorService used by timers to deliver TimerFired messages
+    /// Create the factory; `actor_service` is used by timers to deliver `TimerFired` messages.
     pub fn new(actor_service: Arc<dyn ActorService>) -> Self {
         Self { actor_service }
     }

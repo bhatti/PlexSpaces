@@ -55,7 +55,6 @@ metrics = "0.23"
 # Database backends (all optional)
 sqlx = { workspace = true, optional = true }
 plexspaces-db = { path = "../../db", optional = true }
-redis = { version = "0.24", features = ["tokio-comp", "connection-manager"], optional = true }
 aws-sdk-dynamodb = { version = "1", optional = true }
 aws-config = { version = "1", optional = true }
 
@@ -64,12 +63,11 @@ default = ["sqlite-backend"]
 
 # Backend features
 postgres-backend = ["sqlx", "sqlx/postgres"]
-redis-backend = ["redis"]
 sqlite-backend = ["sqlx", "sqlx/sqlite", "dep:plexspaces-db"]
 ddb-backend = ["aws-sdk-dynamodb", "aws-config"]
 
 # All backends
-all-backends = ["postgres-backend", "redis-backend", "sqlite-backend", "ddb-backend"]
+all-backends = ["postgres-backend", "sqlite-backend", "ddb-backend"]
 
 [dev-dependencies]
 plexspaces-actor = { path = "../actor", features = ["test-support"] }

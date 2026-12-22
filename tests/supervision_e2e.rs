@@ -55,13 +55,8 @@ fn create_test_message(payload: Vec<u8>) -> Message {
         ..Default::default()
     }
 }
-use plexspaces_actor::supervisor::{
-    SupervisionStrategy, Supervisor, SupervisorEventType,
-};
-use plexspaces_actor::{
-    child_spec::ShutdownSpec,
-    ChildSpec,
-};
+use plexspaces_actor::supervisor::{SupervisionStrategy, Supervisor, SupervisorEventType};
+use plexspaces_actor::{child_spec::ShutdownSpec, ChildSpec};
 use plexspaces_proto::supervision::v1::RestartPolicy as RestartStrategy;
 
 fn test_actor_id(name: &str) -> ActorId {
@@ -85,8 +80,14 @@ async fn next_event_of(
 ) -> plexspaces_actor::SupervisorEvent {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let event = events.recv().await.expect("the supervisor outlives the test");
-            if wanted.iter().any(|kind| event.event_type == kind.clone() as i32) {
+            let event = events
+                .recv()
+                .await
+                .expect("the supervisor outlives the test");
+            if wanted
+                .iter()
+                .any(|kind| event.event_type == kind.clone() as i32)
+            {
                 return event;
             }
         }
@@ -132,7 +133,6 @@ impl FaultyWorker {
             message_count: Arc::new(AtomicU32::new(0)),
         }
     }
-
 }
 
 #[async_trait]
@@ -174,7 +174,6 @@ impl CounterWorker {
             count: Arc::new(AtomicU32::new(0)),
         }
     }
-
 }
 
 #[async_trait]
@@ -201,10 +200,22 @@ impl ActorTrait for CounterWorker {
 async fn test_one_for_one_restart() {
     // Create supervisor with ONE_FOR_ONE strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("one-for-one-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("one-for-one-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add two workers: one faulty, one stable
     let faulty_spec = create_child_spec(
@@ -218,7 +229,14 @@ async fn test_one_for_one_restart() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -252,7 +270,14 @@ async fn test_one_for_one_restart() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -296,8 +321,16 @@ async fn test_one_for_one_restart() {
         .expect("the failure is handled");
 
     // ONE_FOR_ONE restarts only the faulty worker
-    let restarted = next_event_of(&mut event_rx, &[SupervisorEventType::SupervisorEventChildRestarted]).await;
-    assert!(restarted.actor_id.contains("faulty-worker"), "{}", restarted.actor_id);
+    let restarted = next_event_of(
+        &mut event_rx,
+        &[SupervisorEventType::SupervisorEventChildRestarted],
+    )
+    .await;
+    assert!(
+        restarted.actor_id.contains("faulty-worker"),
+        "{}",
+        restarted.actor_id
+    );
 
     // Everything the supervisor published meanwhile is queued: the stable worker never failed.
     while let Ok(event) = event_rx.try_recv() {
@@ -307,7 +340,6 @@ async fn test_one_for_one_restart() {
             "Stable worker should not fail in ONE_FOR_ONE"
         );
     }
-
 }
 
 // ============================================================================
@@ -318,10 +350,22 @@ async fn test_one_for_one_restart() {
 async fn test_one_for_all_restart() {
     // Create supervisor with ONE_FOR_ALL strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("one-for-all-supervisor"), SupervisionStrategy::OneForAll {
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("one-for-all-supervisor"),
+        SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add two workers
     let worker1_spec = create_child_spec(
@@ -334,7 +378,14 @@ async fn test_one_for_all_restart() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -367,7 +418,14 @@ async fn test_one_for_all_restart() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -412,9 +470,16 @@ async fn test_one_for_all_restart() {
     // ONE_FOR_ALL restarts every child when one fails
     let mut restarted = std::collections::BTreeSet::new();
     while restarted.len() < 2 {
-        let event =
-            next_event_of(&mut event_rx, &[SupervisorEventType::SupervisorEventChildRestarted]).await;
-        restarted.insert(if event.actor_id.contains("worker1") { "worker1" } else { "worker2" });
+        let event = next_event_of(
+            &mut event_rx,
+            &[SupervisorEventType::SupervisorEventChildRestarted],
+        )
+        .await;
+        restarted.insert(if event.actor_id.contains("worker1") {
+            "worker1"
+        } else {
+            "worker2"
+        });
     }
     assert_eq!(restarted.len(), 2, "both workers were restarted");
 }
@@ -427,10 +492,22 @@ async fn test_one_for_all_restart() {
 async fn test_rest_for_one_restart() {
     // Create supervisor with REST_FOR_ONE strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("rest-for-one-supervisor"), SupervisionStrategy::RestForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("rest-for-one-supervisor"),
+        SupervisionStrategy::RestForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add three workers in order
     for i in 1..=3 {
@@ -450,7 +527,14 @@ async fn test_rest_for_one_restart() {
                         .enable_all()
                         .build()
                         .expect("Failed to create runtime for mailbox");
-                    rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                    rt.block_on(Mailbox::new(
+                        Default::default(),
+                        mailbox_id.clone(),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
+                    ))
                 })
                 .join()
                 .expect("Thread panicked")
@@ -493,10 +577,22 @@ async fn test_rest_for_one_restart() {
 async fn test_restart_limits() {
     // Create supervisor with low restart limit
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("limited-supervisor"), SupervisionStrategy::OneForOne {
-            max_restarts: 2, 
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("limited-supervisor"),
+        SupervisionStrategy::OneForOne {
+            max_restarts: 2,
             within_seconds: 10,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add worker that always crashes
     let spec = create_child_spec(
@@ -509,7 +605,14 @@ async fn test_restart_limits() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -571,16 +674,40 @@ async fn test_restart_limits() {
 async fn test_hierarchical_supervision() {
     // Create root supervisor (held for the duration of the test)
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (_root_supervisor, _root_events) = Supervisor::new(test_actor_id("root-supervisor"), SupervisionStrategy::OneForOne {
+    let (_root_supervisor, _root_events) = Supervisor::new(
+        test_actor_id("root-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Create child supervisor
-    let (child_supervisor, mut child_events) = Supervisor::new(test_actor_id("child-supervisor"), SupervisionStrategy::OneForOne {
+    let (child_supervisor, mut child_events) = Supervisor::new(
+        test_actor_id("child-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add worker to child supervisor
     let worker_spec = create_child_spec(
@@ -593,7 +720,14 @@ async fn test_hierarchical_supervision() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -633,10 +767,22 @@ async fn test_hierarchical_supervision() {
 #[tokio::test]
 async fn test_permanent_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("policy-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("policy-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // PERMANENT: Always restart
     let permanent_spec = create_child_spec(
@@ -649,7 +795,14 @@ async fn test_permanent_restart_policy() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -684,10 +837,22 @@ async fn test_permanent_restart_policy() {
 #[tokio::test]
 async fn test_temporary_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("temp-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("temp-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // TEMPORARY: Never restart
     let temp_spec = create_child_spec(
@@ -700,7 +865,14 @@ async fn test_temporary_restart_policy() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")
@@ -735,10 +907,22 @@ async fn test_temporary_restart_policy() {
 #[tokio::test]
 async fn test_transient_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("transient-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(
+        test_actor_id("transient-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // TRANSIENT: Restart only on abnormal exit
     let transient_spec = create_child_spec(
@@ -751,7 +935,14 @@ async fn test_transient_restart_policy() {
                     .enable_all()
                     .build()
                     .expect("Failed to create runtime for mailbox");
-                rt.block_on(Mailbox::new(Default::default(), mailbox_id.clone(), String::new(), String::new(), None, None))
+                rt.block_on(Mailbox::new(
+                    Default::default(),
+                    mailbox_id.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                ))
             })
             .join()
             .expect("Thread panicked")

@@ -24,67 +24,20 @@ use plexspaces_proto::supervision::v1::{EventPropagation, SupervisorEventType};
 use tokio::sync::{mpsc, RwLock};
 use tracing::debug;
 
+use super::super::builder::StopTaskFailure;
 use super::super::{
     RestartPolicy, SupervisedSupervisor, Supervisor, SupervisorError, SupervisorEvent,
 };
-use super::super::builder::StopTaskFailure;
 use super::child_trait::SupervisedChild;
 use crate::ActorId;
 
 impl Supervisor {
-    /// Add a child supervisor (for hierarchical supervision trees)
+    /// Starts `child_supervisor` under this one. Its events (`child_event_rx`) are forwarded to
+    /// this supervisor's subscriber according to `event_propagation`, by a task that is not
+    /// stored in the child entry. `shutdown_timeout_ms` is the child's stop budget.
     ///
-    /// ## Purpose
-    /// Adds a child supervisor to this parent supervisor, creating a hierarchical
-    /// supervision tree (Erlang/OTP-style). Events from the child supervisor are
-    /// forwarded to the parent according to the event propagation policy.
-    ///
-    /// ## Arguments
-    /// * `child_supervisor` - The child supervisor instance (with its own event receiver)
-    /// * `child_event_rx` - Event receiver from child supervisor
-    /// * `event_propagation` - How child events propagate to parent (proto-defined policy)
-    /// * `restart` - Restart policy for this child supervisor
-    /// * `shutdown_timeout_ms` - Shutdown timeout for graceful stop
-    ///
-    /// ## Event Forwarding (Proto-First Design)
-    /// This method spawns a task to forward events from child to parent:
-    /// ```text
-    /// ChildSupervisor -> ForwardingTask -> ParentSupervisor
-    /// ```
-    /// The forwarding task is NOT stored in SupervisedSupervisor struct (proto-first principle).
-    /// When channel abstraction arrives, we replace mpsc with Channel, no refactoring needed.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// use plexspaces_supervisor::*;
-    /// use plexspaces_proto::supervision::v1::EventPropagation;
-    /// use std::sync::Arc;
-    ///
-    /// # async fn example(registry: Arc<crate::ActorRegistry>, facets: Arc<plexspaces_facet::FacetRegistry>) -> Result<(), SupervisorError> {
-    /// let (parent, _) = Supervisor::new(
-    ///     "parent".to_string(),
-    ///     SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 },
-    ///     registry.clone(),
-    ///     facets.clone(),
-    /// );
-    ///
-    /// let (child, child_rx) = Supervisor::new(
-    ///     "child".to_string(),
-    ///     SupervisionStrategy::OneForAll { max_restarts: 3, within_seconds: 60 },
-    ///     registry,
-    ///     facets,
-    /// );
-    ///
-    /// parent.add_supervisor_child(
-    ///     child,
-    ///     child_rx,
-    ///     EventPropagation::EventPropagationForwardAll,
-    ///     RestartPolicy::Permanent,
-    ///     Some(5000)  // 5 second shutdown timeout
-    /// ).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// When the child spends its restart budget, this supervisor restarts it per `restart` or
+    /// escalates.
     pub async fn add_supervisor_child(
         &self,
         child_supervisor: Supervisor,
@@ -148,22 +101,17 @@ impl Supervisor {
         );
         drop(supervisors);
 
-        self.register_child_relationship(&self.scope(), &child_id).await;
-        self.emit(SupervisorEventType::SupervisorEventChildStarted, child_id.to_string());
+        self.register_child_relationship(&self.scope(), &child_id)
+            .await;
+        self.emit(
+            SupervisorEventType::SupervisorEventChildStarted,
+            child_id.to_string(),
+        );
         Ok(())
     }
 
-    /// Remove a child supervisor from this supervisor
-    ///
-    /// ## Purpose
-    /// Stops and removes a child supervisor, cleaning up parent-child relationships
-    /// and unregistering from ActorRegistry.
-    ///
-    /// ## Arguments
-    /// * `supervisor_id` - ID of the child supervisor to remove
-    ///
-    /// ## Returns
-    /// Success or error if supervisor not found
+    /// Stops a child supervisor and its whole subtree, and removes it from this one and from
+    /// the registry hierarchy.
     pub async fn remove_supervisor_child(
         &self,
         supervisor_id: &ActorId,
@@ -175,7 +123,8 @@ impl Supervisor {
                 "Removing child supervisor from supervisor"
             );
         }
-        self.unregister_child_relationship(&self.scope(), supervisor_id).await;
+        self.unregister_child_relationship(&self.scope(), supervisor_id)
+            .await;
 
         let Some(mut supervised) = self
             .child_supervisors
@@ -192,11 +141,15 @@ impl Supervisor {
         // a silent skip that leaves its workers running unowned.
         let deadline = self.child_deadline(
             self.default_deadline(),
-            supervised.shutdown_timeout_ms.map(std::time::Duration::from_millis),
+            supervised
+                .shutdown_timeout_ms
+                .map(std::time::Duration::from_millis),
         );
         let stopped = match tokio::time::timeout_at(deadline, supervised.supervisor.read()).await {
             Ok(child_supervisor) => child_supervisor.stop_tree(deadline).await,
-            Err(_) => Err(SupervisorError::ShutdownTaskFailed(StopTaskFailure::SupervisorBusy)),
+            Err(_) => Err(SupervisorError::ShutdownTaskFailed(
+                StopTaskFailure::SupervisorBusy,
+            )),
         };
         self.emit(
             SupervisorEventType::SupervisorEventChildStopped,
@@ -265,7 +218,10 @@ mod forward_tests {
 
         assert!(parent_rx.try_recv().is_ok(), "the first event fits");
         assert!(
-            matches!(parent_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
+            matches!(
+                parent_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
             "the rest were dropped, not queued"
         );
     }

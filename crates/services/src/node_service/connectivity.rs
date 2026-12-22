@@ -67,18 +67,11 @@ impl NodeServiceImpl {
     /// How much longer than the connect timeout the transport may take for one ping.
     const TRANSPORT_DEADLINE_SLACK: Duration = Duration::from_secs(1);
 
-    /// Connect to remote nodes (Erlang-style net_adm:ping)
+    /// Connect to remote nodes by address (like Erlang `net_adm:ping`). Each address gets a gRPC
+    /// Ping to learn the real node id, then is registered so SWIM takes over failure detection.
     ///
-    /// ## Purpose
-    /// Establishes connections to remote nodes by address. For each address:
-    /// 1. Attempts gRPC Ping to verify node is alive and get node_id
-    /// 2. Registers node in NodeRegistry for SWIM protocol membership
-    /// 3. SWIM protocol handles ongoing failure detection
-    ///
-    /// ## Semantics
-    /// - Idempotent: connecting to already-connected node succeeds
-    /// - Partial success: some connections may succeed while others fail
-    /// - Returns map of successful connections (node_id -> address)
+    /// Idempotent. Partial success is normal: the response maps node id to address for the
+    /// connections that worked.
     pub(super) async fn connect_nodes_rpc(
         &self,
         request: Request<ConnectNodesRequest>,
@@ -139,18 +132,11 @@ impl NodeServiceImpl {
         }))
     }
 
-    /// Disconnect from nodes (Erlang-style erlang:disconnect_node)
+    /// Disconnect from nodes (like Erlang `erlang:disconnect_node`): mark them `Left` in SWIM and
+    /// drop them from the registry, so they are no longer probed.
     ///
-    /// ## Purpose
-    /// Removes nodes from the local node's membership. The disconnected nodes:
-    /// 1. Are marked as 'Left' in SWIM protocol
-    /// 2. Are removed from NodeRegistry
-    /// 3. Will no longer receive gossip or be probed
-    ///
-    /// ## Semantics
-    /// - Idempotent: disconnecting from unknown node succeeds
-    /// - Does NOT notify remote node (they will detect via SWIM timeout)
-    /// - Partial success: some disconnections may succeed while others fail
+    /// Idempotent, and partial success is normal. The remote node is not told; it notices through
+    /// its own SWIM timeout.
     pub(super) async fn disconnect_nodes_rpc(
         &self,
         request: Request<DisconnectNodesRequest>,
@@ -221,7 +207,10 @@ impl NodeServiceImpl {
             // Look up node address first
             if let Ok(Some(node_info)) = node_registry.lookup_node(ctx, node_id).await {
                 // Best-effort notification - don't fail if this doesn't work
-                if let Err(e) = self.notify_disconnect(node_id, &node_info.node_address).await {
+                if let Err(e) = self
+                    .notify_disconnect(node_id, &node_info.node_address)
+                    .await
+                {
                     debug!(
                         node_id = %node_id,
                         error = %e,
@@ -293,7 +282,11 @@ impl NodeServiceImpl {
     }
 
     /// Notify a remote node that we are disconnecting (best-effort)
-    pub(super) async fn notify_disconnect(&self, node_id: &str, remote_address: &str) -> Result<(), String> {
+    pub(super) async fn notify_disconnect(
+        &self,
+        node_id: &str,
+        remote_address: &str,
+    ) -> Result<(), String> {
         let connections = self
             .service_locator
             .get_grpc_connection_manager()
@@ -599,7 +592,10 @@ impl NodeServiceImpl {
                 Err(failure) => {
                     // The seed may simply not be up yet: SWIM keeps probing its address.
                     let _ = node_registry
-                        .kickoff_seed_reconcile_ping(seed.node_id.clone(), seed.node_address.clone())
+                        .kickoff_seed_reconcile_ping(
+                            seed.node_id.clone(),
+                            seed.node_address.clone(),
+                        )
                         .await;
                     warn!(
                         entry = %seed.entry,
@@ -644,7 +640,12 @@ impl NodeServiceImpl {
         let transport_deadline = timeout.saturating_add(Self::TRANSPORT_DEADLINE_SLACK);
         match tokio::time::timeout(
             timeout,
-            transport.ping(&seed.node_id, &seed.node_address, request, transport_deadline),
+            transport.ping(
+                &seed.node_id,
+                &seed.node_address,
+                request,
+                transport_deadline,
+            ),
         )
         .await
         {

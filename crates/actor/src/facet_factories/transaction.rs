@@ -30,11 +30,8 @@ use serde_json::Value;
 use super::config::{config_priority, default_metadata};
 use crate::ServiceLocator;
 
-/// Factory for creating TransactionFacet instances.
-///
-/// ## Purpose
-/// Creates facets over the node's key-value store, looked up when a facet is created (the
-/// store registers after the factories). A node without one answers a configuration error.
+/// Builds `TransactionFacet`s over the node's key-value store, looked up per facet (the store
+/// registers after the factories). A node without one fails creation with a configuration error.
 pub struct TransactionFacetFactory {
     service_locator: Arc<dyn ServiceLocator>,
 }

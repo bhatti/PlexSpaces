@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-
 //! An object registry for tests that need a registry which fails, panics or parks on removal,
 //! fails listings, or counts its calls; the other tests use the real in-memory registry.
 
@@ -210,7 +209,9 @@ impl ObjectRegistry for FaultyObjectRegistry {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<String>, Failure> {
-        self.inner.list_tenant_ids_by_object_type(ctx, object_type, offset, limit).await
+        self.inner
+            .list_tenant_ids_by_object_type(ctx, object_type, offset, limit)
+            .await
     }
 
     async fn count_tenant_ids_by_object_type(
@@ -218,7 +219,9 @@ impl ObjectRegistry for FaultyObjectRegistry {
         ctx: &RequestContext,
         object_type: ObjectType,
     ) -> Result<usize, Failure> {
-        self.inner.count_tenant_ids_by_object_type(ctx, object_type).await
+        self.inner
+            .count_tenant_ids_by_object_type(ctx, object_type)
+            .await
     }
 
     async fn unregister(
@@ -228,7 +231,10 @@ impl ObjectRegistry for FaultyObjectRegistry {
         object_id: &str,
     ) -> Result<(), Failure> {
         if let Some(victim) = self.unregister_panics_for {
-            assert!(!object_id.contains(victim), "the registry panicked on removal");
+            assert!(
+                !object_id.contains(victim),
+                "the registry panicked on removal"
+            );
         }
         let entered = self.park_first_unregister.lock().unwrap().take();
         if let Some(entered) = entered {
@@ -271,7 +277,9 @@ impl ObjectRegistry for FaultyObjectRegistry {
         registration: ObjectRegistration,
         enforce_unique: bool,
     ) -> Result<RegisterResult, Failure> {
-        self.inner.register_with_unique_alias(ctx, registration, enforce_unique).await
+        self.inner
+            .register_with_unique_alias(ctx, registration, enforce_unique)
+            .await
     }
 
     async fn record_heartbeat_failure(
@@ -280,7 +288,9 @@ impl ObjectRegistry for FaultyObjectRegistry {
         object_type: ObjectType,
         object_id: &str,
     ) -> Result<HealthStatus, Failure> {
-        self.inner.record_heartbeat_failure(ctx, object_type, object_id).await
+        self.inner
+            .record_heartbeat_failure(ctx, object_type, object_id)
+            .await
     }
 
     async fn record_stale_heartbeat_failure(
@@ -290,7 +300,9 @@ impl ObjectRegistry for FaultyObjectRegistry {
         object_id: &str,
         observed: StaleObservation,
     ) -> Result<HeartbeatFailureOutcome, Failure> {
-        self.inner.record_stale_heartbeat_failure(ctx, object_type, object_id, observed).await
+        self.inner
+            .record_stale_heartbeat_failure(ctx, object_type, object_id, observed)
+            .await
     }
 
     async fn mark_objects_dead_by_node(
@@ -313,6 +325,8 @@ impl ObjectRegistry for FaultyObjectRegistry {
         object_type: Option<ObjectType>,
         limit: usize,
     ) -> Result<Vec<ObjectRegistration>, Failure> {
-        self.inner.find_stale_heartbeats(ctx, threshold_seconds, object_type, limit).await
+        self.inner
+            .find_stale_heartbeats(ctx, threshold_seconds, object_type, limit)
+            .await
     }
 }

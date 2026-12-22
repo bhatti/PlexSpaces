@@ -47,7 +47,10 @@ async fn test_spawn_built_actor_virtual_eager() {
     let actor = ActorBuilder::new(behavior)
         .with_name("virtual-eager")
         .with_namespace("default".to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -80,7 +83,6 @@ async fn test_spawn_built_actor_virtual_eager() {
             .is_some(),
         "eager virtual actor should use the same live runtime registration path as regular actors"
     );
-
 }
 
 #[tokio::test]
@@ -100,7 +102,10 @@ async fn test_spawn_built_actor_virtual_lazy() {
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
         .with_namespace(actor_id.namespace().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -145,7 +150,10 @@ async fn lazy_virtual_actor_reference_activates_the_actor_on_tell() {
     let actor = ActorBuilder::new(Box::new(TestBehavior::new()))
         .with_name("lazy-routed")
         .with_namespace("default".to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     actor
@@ -210,7 +218,10 @@ async fn test_spawn_built_actor_virtual_prewarm() {
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
         .with_namespace(actor_id.namespace().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -281,8 +292,13 @@ async fn test_spawn_built_actor_service_not_found() {
     );
     let spec = make_spawn_spec(&actor_id, "test", None, std::collections::HashMap::new());
     let result = factory.spawn_actor(&ctx, &spec, vec![]).await;
-    let error = result.err().expect("Should fail when ActorRegistry not found");
-    assert_eq!(error.to_string(), "ActorRegistry not found in ServiceLocator");
+    let error = result
+        .err()
+        .expect("Should fail when ActorRegistry not found");
+    assert_eq!(
+        error.to_string(),
+        "ActorRegistry not found in ServiceLocator"
+    );
 }
 
 #[tokio::test]

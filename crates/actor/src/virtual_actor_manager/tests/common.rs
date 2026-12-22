@@ -45,10 +45,18 @@ pub(super) async fn create_test_manager() -> VirtualActorManager {
 }
 
 /// A manager together with the manual clock it reads, for tests that move time.
-pub(super) async fn create_test_manager_with_clock() -> (VirtualActorManager, Arc<plexspaces_common::ManualClock>) {
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+pub(super) async fn create_test_manager_with_clock(
+) -> (VirtualActorManager, Arc<plexspaces_common::ManualClock>) {
+    let actor_registry = Arc::new(ActorRegistry::new(
+        "test-node".to_string(),
+        crate::in_memory_object_registry().await,
+        Arc::new(crate::NoMetricScopes),
+    ));
     let clock = Arc::new(plexspaces_common::ManualClock::new());
-    (VirtualActorManager::new(actor_registry, clock.clone()), clock)
+    (
+        VirtualActorManager::new(actor_registry, clock.clone()),
+        clock,
+    )
 }
 
 /// Build a minimal ActorSpawnSpec for testing.

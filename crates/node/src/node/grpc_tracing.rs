@@ -18,7 +18,6 @@
 
 //! OpenTelemetry server spans for node gRPC calls (`runtime.grpc.tracing`).
 //!
-//! ## Purpose
 //! One trace across the cluster: each call gets a server span that continues the caller's W3C
 //! `traceparent`, and the node's own peer calls carry the current context on
 //! (`NodeTokenInterceptor`), so Jaeger/Tempo show a request through every node it touched.
@@ -99,7 +98,11 @@ impl GrpcTracer {
             .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
                 config.sampling_rate,
             ))))
-            .with_resource(Resource::builder().with_service_name(service_name.to_string()).build())
+            .with_resource(
+                Resource::builder()
+                    .with_service_name(service_name.to_string())
+                    .build(),
+            )
             .build();
         // The OTel API has one process-wide propagator by design; the peer-call interceptor of
         // the actor crate reads it.
@@ -144,7 +147,9 @@ impl GrpcTracer {
                 KeyValue::new("rpc.method", method.to_string()),
             ])
             .start_with_context(&self.tracer, &parent);
-        ServerSpan { cx: parent.with_span(span) }
+        ServerSpan {
+            cx: parent.with_span(span),
+        }
     }
 }
 
@@ -183,12 +188,20 @@ pub(super) struct TraceSlot {
 
 impl TraceSlot {
     pub(super) fn new(service: &str, method: &str) -> Self {
-        Self { service: service.to_string(), method: method.to_string(), span: Mutex::default() }
+        Self {
+            service: service.to_string(),
+            method: method.to_string(),
+            span: Mutex::default(),
+        }
     }
 
     /// Ends the span if the tracing layer started one (a call refused before it never did).
     pub(super) fn finish(&self, grpc_code: Option<&str>) {
-        let span = self.span.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        let span = self
+            .span
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(span) = span {
             span.finish(grpc_code);
         }
@@ -209,7 +222,10 @@ async fn trace(State(tracer): State<Arc<GrpcTracer>>, request: Request, next: Ne
     };
     let span = tracer.begin(request.headers(), &slot.service, &slot.method);
     let cx = span.context();
-    *slot.span.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(span);
+    *slot
+        .span
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(span);
     // The handler runs in the span's context so the peer calls it makes continue the trace.
     next.run(request).with_context(cx).await
 }
@@ -239,7 +255,9 @@ mod tests {
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
-            .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(rate))))
+            .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+                rate,
+            ))))
             .build();
         (GrpcTracer::over(provider), exporter)
     }
@@ -261,19 +279,26 @@ mod tests {
         };
         let tracer = GrpcTracer::start(&config("http://127.0.0.1:4317")).expect("valid endpoint");
         tracer.shutdown().await;
-        let error = GrpcTracer::start(&config("not a url")).err().expect("malformed endpoint");
+        let error = GrpcTracer::start(&config("not a url"))
+            .err()
+            .expect("malformed endpoint");
         assert!(matches!(error, NodeError::ConfigError(message) if message.contains("tracing")));
     }
 
     #[test]
     fn a_call_continues_the_trace_of_its_caller() {
         let (tracer, exporter) = tracer(0.0);
-        tracer.begin(&headers(true), "ActorService", "SpawnActor").finish(Some("0"));
+        tracer
+            .begin(&headers(true), "ActorService", "SpawnActor")
+            .finish(Some("0"));
         let spans = exporter.get_finished_spans().unwrap();
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
         assert_eq!(span.span_context.trace_id().to_string(), TRACE_ID);
-        assert_eq!(span.parent_span_id, SpanId::from_hex(CALLER_SPAN_ID).unwrap());
+        assert_eq!(
+            span.parent_span_id,
+            SpanId::from_hex(CALLER_SPAN_ID).unwrap()
+        );
         assert_eq!(span.name, "ActorService/SpawnActor");
         assert_eq!(span.span_kind, SpanKind::Server);
         assert_eq!(span.status, Status::Unset);
@@ -303,8 +328,15 @@ mod tests {
             tracer.begin(&HeaderMap::new(), "S", "M").finish(Some(code));
         }
         let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans[0].status, Status::Unset, "NOT_FOUND is the caller's doing");
-        assert!(matches!(spans[1].status, Status::Error { .. }), "INTERNAL is the server's");
+        assert_eq!(
+            spans[0].status,
+            Status::Unset,
+            "NOT_FOUND is the caller's doing"
+        );
+        assert!(
+            matches!(spans[1].status, Status::Error { .. }),
+            "INTERNAL is the server's"
+        );
     }
 
     #[test]

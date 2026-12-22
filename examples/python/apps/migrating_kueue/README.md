@@ -48,3 +48,7 @@ Kueue uses Kubernetes ClusterQueue/LocalQueue and Job priority/quota. See **`nat
 ## References
 
 - [Kueue](https://k8s.io/docs/concepts/scheduling/kueue/)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

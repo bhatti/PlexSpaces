@@ -55,8 +55,8 @@ pub use service::MetricsServiceImpl;
 pub use user_series::{MAX_USER_METRIC_SERIES, MAX_USER_METRIC_SERIES_PER_TENANT};
 
 pub(crate) use definitions::unified_metric_definitions;
-pub(crate) use scope_admission::admit_established_scope;
 pub use exposition::MetricsVisibility;
 pub(crate) use exposition::{metric_name_matches, parse_prometheus_text};
+pub(crate) use scope_admission::admit_established_scope;
 #[cfg(test)]
 pub(crate) use test_support::RecordingMetricsAccess;

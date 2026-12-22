@@ -79,7 +79,8 @@ Web crawl (Python) test passed.
 ## SDK Import (external project)
 
 ```bash
-pip install plexspaces==0.1.0
+# From the repo root (builds against the repo SDK, as build.sh does)
+pip install -e sdks/python --no-build-isolation
 ```
 
 ```python

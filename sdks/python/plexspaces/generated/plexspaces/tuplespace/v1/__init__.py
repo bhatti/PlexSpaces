@@ -133,17 +133,8 @@ class TupleField(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class PatternField(betterproto.Message):
     """
-    Pattern field for tuple matching
-
-     ## Purpose
-     Enables flexible pattern matching beyond exact value comparison.
-     Supports wildcards, type constraints, and range queries.
-
-     ## Design Decisions
-     - **Wildcard**: Match any value (Linda "?" operator)
-     - **Type**: Match by type (e.g., any string) without knowing value
-     - **Exact**: Match specific value
-     - **Range**: Future support for numeric ranges
+    One field of a pattern: a wildcard (matches anything, Linda's "?"), a type constraint
+     (any string) or an exact value. Numeric ranges are not supported yet.
     """
 
     exact: "TupleField" = betterproto.message_field(1, group="matcher")
@@ -154,16 +145,8 @@ class PatternField(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class Lease(betterproto.Message):
     """
-    Lease for automatic tuple expiry
-
-     ## Purpose
-     Manages tuple lifetime with TTL and renewal capabilities.
-     Prevents tuple accumulation and enables resource cleanup.
-
-     ## Design Decisions
-     - **Renewable**: Allows lease extension without tuple recreation
-     - **Owner**: Identifies lease holder for access control
-     - **TTL**: Time-to-live for automatic expiry
+    Tuple lifetime: expires after `ttl` unless renewed (when renewable); `owner` identifies the
+     holder. Stops tuples accumulating forever.
     """
 
     ttl: timedelta = betterproto.message_field(1)
@@ -376,33 +359,14 @@ class RenewLeaseResponse(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class GetStatsResponse(betterproto.Message):
     """
-    Response message for GetStats RPC
-
-     ## Purpose
-     Returns TupleSpace storage statistics for monitoring and performance analysis.
-
-     ## Why This Exists
-     - Enables monitoring dashboards to track TupleSpace health
-     - Provides metrics for auto-scaling decisions
-     - Helps identify performance bottlenecks
-
-     ## Design Notes
-     - Uses StorageStats from tuplespace_storage.proto
-     - All storage backends (Memory, Redis, PostgreSQL, SQLite) populate these stats
+    TupleSpace storage statistics for dashboards and capacity planning. All storage backends
+     (memory, Redis, PostgreSQL, SQLite) populate them.
     """
 
     request_id: str = betterproto.string_field(1)
     """
-    Storage statistics (from tuplespace_storage.proto)
-    
-     Includes:
-     - tuple_count: Number of tuples currently stored
-     - memory_bytes: Memory usage (approximate for distributed backends)
-     - total_operations: Total operations since start
-     - read_operations: Count of read operations
-     - write_operations: Count of write operations
-     - take_operations: Count of take operations
-     - avg_latency_ms: Average operation latency in milliseconds
+    Storage statistics (see StorageStats in tuplespace_storage.proto): tuple count, memory use
+     (approximate for distributed backends), operation counts and average latency in ms.
     """
 
     stats: "StorageStats" = betterproto.message_field(2)

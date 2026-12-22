@@ -56,7 +56,10 @@ pub(super) fn worker_child(instance_name: &str) -> ChildSpec {
 }
 
 /// Declared **supervisor** instance name (behavior class `test_supervisor_class`); distinct from worker names.
-pub(super) fn supervisor_child(supervisor_instance_name: &str, nested: SupervisorSpec) -> ChildSpec {
+pub(super) fn supervisor_child(
+    supervisor_instance_name: &str,
+    nested: SupervisorSpec,
+) -> ChildSpec {
     ChildSpec {
         actor_identity: Some(plexspaces_proto::common::v1::ActorIdentity {
             name: supervisor_instance_name.to_string(),
@@ -110,7 +113,10 @@ pub(super) struct MockNode {
 
 impl MockNode {
     pub(super) fn new() -> Self {
-        Self { id: "test-node".to_string(), addr: "0.0.0.0:9000".to_string() }
+        Self {
+            id: "test-node".to_string(),
+            addr: "0.0.0.0:9000".to_string(),
+        }
     }
 }
 
@@ -267,7 +273,6 @@ impl Application for MockApplication {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
-
 }
 
 /// A healthy mock application `name` at version 0.1.0.

@@ -67,7 +67,10 @@ impl DynamoDBWorkflowStorage {
                 Err(e) if Self::delete_condition_failed(&e) => continue,
                 Err(e) => {
                     error!(error = %e, execution_id = %execution_id, "Failed to consume signal");
-                    return Err(super::super::transient::sdk_error("DynamoDB delete_item failed", &e));
+                    return Err(super::super::transient::sdk_error(
+                        "DynamoDB delete_item failed",
+                        &e,
+                    ));
                 }
             }
         }
@@ -86,7 +89,10 @@ impl DynamoDBWorkflowStorage {
             .delete_item()
             .table_name(table_name)
             .key("pk", AttributeValue::S(pk.to_string()))
-            .key("sk", AttributeValue::S(Self::string_attr(item, "sk").to_string()))
+            .key(
+                "sk",
+                AttributeValue::S(Self::string_attr(item, "sk").to_string()),
+            )
             .condition_expression("attribute_exists(pk)")
             .return_values(ReturnValue::AllOld)
             .send()
@@ -106,7 +112,9 @@ impl DynamoDBWorkflowStorage {
     /// from creation, so the fallback matters only for an item written by something else; such
     /// an item is not in the sparse `recovery_index` (its sort key is the heartbeat), so the
     /// scan does not nominate it, while a claim by id still treats it as stale by `updated_at`.
-    pub(super) fn stale_entry(item: &Item) -> Result<(i64, RequestContext, WorkflowExecution), WorkflowError> {
+    pub(super) fn stale_entry(
+        item: &Item,
+    ) -> Result<(i64, RequestContext, WorkflowExecution), WorkflowError> {
         // tenant-source: the stored row's own tenant and namespace (`require_scope` rejects a
         // row without a complete scope).
         let scope = RequestContext::new_without_auth(
@@ -127,8 +135,15 @@ impl DynamoDBWorkflowStorage {
     /// the caller's scope in `status`: `{tenant}#{namespace}#{STATUS}`. Computed from the scope
     /// and the status alone, so a status write sets it in the same `UpdateItem` without reading
     /// the item first (a sort key built from stored attributes could not be).
-    pub(super) fn status_scope(ctx: &RequestContext, status: &ExecutionStatus) -> Result<String, WorkflowError> {
-        Ok(format!("{}{KEY_DELIMITER}{}", Self::tenant_namespace_key(ctx)?, status.as_sql_str()))
+    pub(super) fn status_scope(
+        ctx: &RequestContext,
+        status: &ExecutionStatus,
+    ) -> Result<String, WorkflowError> {
+        Ok(format!(
+            "{}{KEY_DELIMITER}{}",
+            Self::tenant_namespace_key(ctx)?,
+            status.as_sql_str()
+        ))
     }
 
     /// The `node_owner` attribute (partition key of the `node_index`) of the executions node
@@ -141,7 +156,10 @@ impl DynamoDBWorkflowStorage {
     /// claim, release, the node filter) checks the id here.
     pub(super) fn node_owner(ctx: &RequestContext, node_id: &str) -> Result<String, WorkflowError> {
         require_node_id(node_id)?;
-        Ok(format!("{}{KEY_DELIMITER}{node_id}", Self::tenant_namespace_key(ctx)?))
+        Ok(format!(
+            "{}{KEY_DELIMITER}{node_id}",
+            Self::tenant_namespace_key(ctx)?
+        ))
     }
 
     /// The partition of the recovery index for `status` and shard number `shard`.
@@ -208,9 +226,8 @@ impl DynamoDBWorkflowStorage {
     /// The `recovery_shard` attribute of an execution in `status`: set while the execution is
     /// in flight, `None` (the attribute is removed, so the item leaves the index) otherwise.
     pub(super) fn recovery_shard(status: &ExecutionStatus, execution_id: &str) -> Option<String> {
-        is_in_flight(status).then(|| {
-            Self::recovery_shard_key(status, stable_bucket(execution_id, RECOVERY_SHARDS))
-        })
+        is_in_flight(status)
+            .then(|| Self::recovery_shard_key(status, stable_bucket(execution_id, RECOVERY_SHARDS)))
     }
 
     /// Helper: the item of a new PENDING execution.
@@ -232,7 +249,10 @@ impl DynamoDBWorkflowStorage {
         let text = |value: &str| AttributeValue::S(value.to_string());
         let pending = ExecutionStatus::ExecutionStatusPending;
         let mut item = HashMap::from([
-            ("pk".to_string(), AttributeValue::S(Self::composite_key(ctx, execution_id)?)),
+            (
+                "pk".to_string(),
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            ),
             ("sk".to_string(), text(EXECUTION_SORT_KEY)),
             ("execution_id".to_string(), text(execution_id)),
             ("definition_id".to_string(), text(definition_id)),
@@ -240,7 +260,11 @@ impl DynamoDBWorkflowStorage {
             // For the definition_index GSI; never changed after creation
             (
                 "definition_ref".to_string(),
-                AttributeValue::S(Self::definition_reference_key(ctx, definition_id, definition_version)?),
+                AttributeValue::S(Self::definition_reference_key(
+                    ctx,
+                    definition_id,
+                    definition_version,
+                )?),
             ),
             ("status".to_string(), text(pending.as_sql_str())),
             ("input_json".to_string(), AttributeValue::S(input_json)),
@@ -255,9 +279,15 @@ impl DynamoDBWorkflowStorage {
             ("resume_attempts".to_string(), number(0)),
             // Sort key of the status_index and node_index GSIs: the creation time and the id,
             // never rewritten
-            ("created_key".to_string(), AttributeValue::S(created_key(now_secs, execution_id))),
+            (
+                "created_key".to_string(),
+                AttributeValue::S(created_key(now_secs, execution_id)),
+            ),
             // Partition key of the status_index GSI, rewritten by every status write
-            ("status_scope".to_string(), AttributeValue::S(Self::status_scope(ctx, &pending)?)),
+            (
+                "status_scope".to_string(),
+                AttributeValue::S(Self::status_scope(ctx, &pending)?),
+            ),
         ]);
         if let Some(shard) = Self::recovery_shard(&pending, execution_id) {
             item.insert("recovery_shard".to_string(), AttributeValue::S(shard));
@@ -265,10 +295,16 @@ impl DynamoDBWorkflowStorage {
         if let Some(node) = node_id {
             item.insert("node_id".to_string(), text(node));
             // Partition key of the node_index GSI
-            item.insert("node_owner".to_string(), AttributeValue::S(Self::node_owner(ctx, node)?));
+            item.insert(
+                "node_owner".to_string(),
+                AttributeValue::S(Self::node_owner(ctx, node)?),
+            );
         }
         if !labels.is_empty() {
-            let labels = labels.iter().map(|(key, value)| (key.clone(), text(value))).collect();
+            let labels = labels
+                .iter()
+                .map(|(key, value)| (key.clone(), text(value)))
+                .collect();
             item.insert("labels".to_string(), AttributeValue::M(labels));
         }
         Ok(item)
@@ -294,19 +330,30 @@ impl DynamoDBWorkflowStorage {
                 "definition_order".to_string(),
                 AttributeValue::S(Self::definition_order(&def.id, &def.version)),
             ),
-            ("definition_id".to_string(), AttributeValue::S(def.id.clone())),
-            ("version".to_string(), AttributeValue::S(def.version.clone())),
+            (
+                "definition_id".to_string(),
+                AttributeValue::S(def.id.clone()),
+            ),
+            (
+                "version".to_string(),
+                AttributeValue::S(def.version.clone()),
+            ),
             ("name".to_string(), AttributeValue::S(def.name.clone())),
             (
                 "definition_json".to_string(),
                 AttributeValue::S(BASE64.encode(def.encode_to_vec())),
             ),
-            ("created_at".to_string(), AttributeValue::N(now_secs.clone())),
+            (
+                "created_at".to_string(),
+                AttributeValue::N(now_secs.clone()),
+            ),
             ("updated_at".to_string(), AttributeValue::N(now_secs)),
-            ("schema_version".to_string(), AttributeValue::N(schema_version.to_string())),
+            (
+                "schema_version".to_string(),
+                AttributeValue::N(schema_version.to_string()),
+            ),
         ]))
     }
-
 
     /// Helper: the query that lists the executions of ONE index partition in `created_key`
     /// order: the executions of the scope in one status (`status_index`, partition
@@ -335,7 +382,9 @@ impl DynamoDBWorkflowStorage {
         }
         let mut filters = Vec::new();
         if !statuses.is_empty() {
-            let names: Vec<String> = (0..statuses.len()).map(|number| format!(":status{number}")).collect();
+            let names: Vec<String> = (0..statuses.len())
+                .map(|number| format!(":status{number}"))
+                .collect();
             filters.push(format!("#status IN ({})", names.join(", ")));
             spec = spec.name("#status", "status");
             for (name, status) in names.into_iter().zip(statuses) {
@@ -344,7 +393,10 @@ impl DynamoDBWorkflowStorage {
         }
         if let Some(definition_id) = definition_id {
             filters.push("definition_id = :definition_id".to_string());
-            spec = spec.value(":definition_id", AttributeValue::S(definition_id.to_string()));
+            spec = spec.value(
+                ":definition_id",
+                AttributeValue::S(definition_id.to_string()),
+            );
         }
         if filters.is_empty() {
             spec
@@ -374,7 +426,11 @@ impl DynamoDBWorkflowStorage {
             None => statuses
                 .iter()
                 .map(|status| -> Result<QuerySpec, WorkflowError> {
-                    let partition = (STATUS_INDEX, "status_scope", Self::status_scope(ctx, status)?);
+                    let partition = (
+                        STATUS_INDEX,
+                        "status_scope",
+                        Self::status_scope(ctx, status)?,
+                    );
                     Ok(self.execution_query(partition, &[], definition_id, after))
                 })
                 .collect::<Result<_, _>>()?,
@@ -383,7 +439,11 @@ impl DynamoDBWorkflowStorage {
             .into_iter()
             .map(|spec| {
                 let client = self.client.clone();
-                async move { query_items(client, spec, None, want).await.map(execution_stream) }
+                async move {
+                    query_items(client, spec, None, want)
+                        .await
+                        .map(execution_stream)
+                }
             })
             .collect();
         run_bounded(jobs, RECOVERY_QUERY_CONCURRENCY).await
@@ -407,25 +467,40 @@ impl DynamoDBWorkflowStorage {
         // nothing in this shard can follow it (the cutoff is exclusive and the keys after it
         // are not smaller), so the shard has ended.
         if after.as_ref().is_some_and(|key| key.heartbeat >= cutoff) {
-            return Ok(Stream { items: Vec::new(), horizon: None });
+            return Ok(Stream {
+                items: Vec::new(),
+                horizon: None,
+            });
         }
-        let spec = QuerySpec::new(table_name, "recovery_shard = :shard AND last_heartbeat < :cutoff")
-            .index(RECOVERY_INDEX)
-            // A backed-off execution is dropped here, before its table read (the index projects
-            // `not_before` for this)
-            .filter("attribute_not_exists(not_before) OR not_before <= :now".to_string())
-            .value(":shard", AttributeValue::S(shard.clone()))
-            .value(":cutoff", AttributeValue::N(cutoff.to_string()))
-            .value(":now", AttributeValue::N(now.to_string()))
-            .pk_prefix(pk_prefix);
+        let spec = QuerySpec::new(
+            table_name,
+            "recovery_shard = :shard AND last_heartbeat < :cutoff",
+        )
+        .index(RECOVERY_INDEX)
+        // A backed-off execution is dropped here, before its table read (the index projects
+        // `not_before` for this)
+        .filter("attribute_not_exists(not_before) OR not_before <= :now".to_string())
+        .value(":shard", AttributeValue::S(shard.clone()))
+        .value(":cutoff", AttributeValue::N(cutoff.to_string()))
+        .value(":now", AttributeValue::N(now.to_string()))
+        .pk_prefix(pk_prefix);
         // The cursor is the key of the last entry of this shard that a previous page returned:
         // a key DynamoDB itself returned
         let start = after.map(|key| {
             HashMap::from([
-                ("recovery_shard".to_string(), AttributeValue::S(shard.clone())),
-                ("last_heartbeat".to_string(), AttributeValue::N(key.heartbeat.to_string())),
+                (
+                    "recovery_shard".to_string(),
+                    AttributeValue::S(shard.clone()),
+                ),
+                (
+                    "last_heartbeat".to_string(),
+                    AttributeValue::N(key.heartbeat.to_string()),
+                ),
                 ("pk".to_string(), AttributeValue::S(key.pk())),
-                ("sk".to_string(), AttributeValue::S(EXECUTION_SORT_KEY.to_string())),
+                (
+                    "sk".to_string(),
+                    AttributeValue::S(EXECUTION_SORT_KEY.to_string()),
+                ),
             ])
         });
         let read = query_items(client, spec, start, want).await?;
@@ -497,10 +572,8 @@ impl DynamoDBWorkflowStorage {
         let scope_prefix = only_scope
             .map(|(tenant_id, namespace)| {
                 // tenant-source: the scope the scan was asked for.
-                let scope = RequestContext::new_without_auth(
-                    tenant_id.to_string(),
-                    namespace.to_string(),
-                );
+                let scope =
+                    RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
                 Self::composite_key(&scope, "")
             })
             .transpose()?;
@@ -537,8 +610,13 @@ impl DynamoDBWorkflowStorage {
         read.sort_by_key(|(index, _)| *index);
         let merged = merge(read.into_iter().map(|(_, stream)| stream).collect(), limit);
 
-        let next = merged.more.then(|| next_stale_cursors(&cursors, &merged.streams));
-        Ok((merged.emitted.into_iter().map(|(key, ())| key).collect(), next))
+        let next = merged
+            .more
+            .then(|| next_stale_cursors(&cursors, &merged.streams));
+        Ok((
+            merged.emitted.into_iter().map(|(key, ())| key).collect(),
+            next,
+        ))
     }
 
     /// The token key of stale-scan cursors: per cursor `[shard, heartbeat ("" before the first
@@ -546,14 +624,31 @@ impl DynamoDBWorkflowStorage {
     pub(super) fn stale_token_key(cursors: &[StaleCursor]) -> Vec<u8> {
         let heartbeats: Vec<String> = cursors
             .iter()
-            .map(|cursor| cursor.after.as_ref().map(|key| key.heartbeat.to_string()).unwrap_or_default())
+            .map(|cursor| {
+                cursor
+                    .after
+                    .as_ref()
+                    .map(|key| key.heartbeat.to_string())
+                    .unwrap_or_default()
+            })
             .collect();
         let mut fields: Vec<&str> = Vec::with_capacity(cursors.len() * STALE_CURSOR_FIELDS);
         for (cursor, heartbeat) in cursors.iter().zip(&heartbeats) {
-            let (tenant, namespace, execution_id) = cursor.after.as_ref().map_or(("", "", ""), |key| {
-                (key.tenant.as_str(), key.namespace.as_str(), key.execution_id.as_str())
-            });
-            fields.extend([cursor.shard.as_str(), heartbeat.as_str(), tenant, namespace, execution_id]);
+            let (tenant, namespace, execution_id) =
+                cursor.after.as_ref().map_or(("", "", ""), |key| {
+                    (
+                        key.tenant.as_str(),
+                        key.namespace.as_str(),
+                        key.execution_id.as_str(),
+                    )
+                });
+            fields.extend([
+                cursor.shard.as_str(),
+                heartbeat.as_str(),
+                tenant,
+                namespace,
+                execution_id,
+            ]);
         }
         encode_key(&fields)
     }
@@ -585,9 +680,11 @@ impl DynamoDBWorkflowStorage {
             let still_in_flight = wanted.contains(Self::string_attr(&item, "status"));
             let id = Self::string_attr(&item, "execution_id");
             let entry = skip_unreadable("execution", id, Self::stale_entry(&item));
-            stale.extend(entry.filter(|(last_seen, _, _)| {
-                still_in_flight && !backed_off && *last_seen < cutoff
-            }));
+            stale.extend(
+                entry.filter(|(last_seen, _, _)| {
+                    still_in_flight && !backed_off && *last_seen < cutoff
+                }),
+            );
         }
         // The reads finish in any order; the page keeps the order of the index
         let rank: HashMap<String, usize> = candidates
@@ -602,7 +699,10 @@ impl DynamoDBWorkflowStorage {
                 .unwrap_or(usize::MAX)
         };
         stale.sort_by_cached_key(|(_, scope, execution)| rank_of(scope, execution));
-        Ok(stale.into_iter().map(|(_, scope, execution)| (scope, execution)).collect())
+        Ok(stale
+            .into_iter()
+            .map(|(_, scope, execution)| (scope, execution))
+            .collect())
     }
 
     /// Helper: up to [`RELEASE_PAGE_SIZE`] RUNNING executions owned by `node_id` in the caller's
@@ -637,22 +737,34 @@ impl DynamoDBWorkflowStorage {
             .client
             .update_item()
             .table_name(self.executions_table())
-            .key("pk", AttributeValue::S(Self::composite_key(ctx, execution_id)?))
+            .key(
+                "pk",
+                AttributeValue::S(Self::composite_key(ctx, execution_id)?),
+            )
             .key("sk", AttributeValue::S(EXECUTION_SORT_KEY.to_string()))
             .update_expression(
                 "SET last_heartbeat = :epoch, updated_at = :now, version = version + :one, \
                  resume_attempts = :zero REMOVE node_id, node_owner, not_before",
             )
-            .condition_expression("attribute_exists(pk) AND #status = :running AND node_id = :node_id")
+            .condition_expression(
+                "attribute_exists(pk) AND #status = :running AND node_id = :node_id",
+            )
             .expression_attribute_names("#status", "status")
             .expression_attribute_values(":epoch", AttributeValue::N("0".to_string()))
             .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
-            .expression_attribute_values(":now", AttributeValue::N(Utc::now().timestamp().to_string()))
+            .expression_attribute_values(
+                ":now",
+                AttributeValue::N(Utc::now().timestamp().to_string()),
+            )
             .expression_attribute_values(":one", AttributeValue::N("1".to_string()))
             .expression_attribute_values(":node_id", AttributeValue::S(node_id.to_string()))
             .expression_attribute_values(
                 ":running",
-                AttributeValue::S(ExecutionStatus::ExecutionStatusRunning.as_sql_str().to_string()),
+                AttributeValue::S(
+                    ExecutionStatus::ExecutionStatusRunning
+                        .as_sql_str()
+                        .to_string(),
+                ),
             )
             .send()
             .await;
@@ -661,7 +773,10 @@ impl DynamoDBWorkflowStorage {
             Err(e) if Self::condition_failed(&e) => Ok(false),
             Err(e) => {
                 error!(error = %e, execution_id = %execution_id, "Failed to release execution");
-                Err(super::super::transient::sdk_error("DynamoDB update_item failed", &e))
+                Err(super::super::transient::sdk_error(
+                    "DynamoDB update_item failed",
+                    &e,
+                ))
             }
         }
     }

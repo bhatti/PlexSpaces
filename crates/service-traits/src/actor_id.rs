@@ -315,7 +315,7 @@ fn clamp_valid_actor_type_slug(mut slug: String, fallback: &'static str) -> Stri
 
 /// Stable behavior-class slug for a leaf WASM worker when no supervisor tree is configured.
 ///
-/// The result matches [`validate_actor_type`] so it can be placed in [`ProtoActorIdentity::actor_type`].
+/// The result matches `validate_actor_type` so it can be placed in [`ProtoActorIdentity::actor_type`].
 /// Distinct from [`wasm_root_supervisor_actor_type_from_application_name`] (root supervisor process).
 pub fn wasm_worker_actor_type_from_application_name(app_name: &str) -> String {
     let mut slug = wasm_application_slug_base(app_name);

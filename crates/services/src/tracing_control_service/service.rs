@@ -63,8 +63,8 @@ impl TracingControlService for TracingControlServiceImpl {
         request: Request<EnableTracingRequest>,
     ) -> Result<Response<EnableTracingResponse>, Status> {
         let req = request.into_inner();
-        let target = TracingTarget::try_from(req.target)
-            .unwrap_or(TracingTarget::TracingTargetUnspecified);
+        let target =
+            TracingTarget::try_from(req.target).unwrap_or(TracingTarget::TracingTargetUnspecified);
         match target {
             TracingTarget::TracingTargetAll | TracingTarget::TracingTargetUnspecified => {
                 self.global_enabled.store(true, Ordering::Relaxed);
@@ -72,14 +72,18 @@ impl TracingControlService for TracingControlServiceImpl {
             }
             TracingTarget::TracingTargetActorType => {
                 if req.actor_type.is_empty() {
-                    return Err(Status::invalid_argument("actor_type required for ACTOR_TYPE target"));
+                    return Err(Status::invalid_argument(
+                        "actor_type required for ACTOR_TYPE target",
+                    ));
                 }
                 self.enabled_types.insert(req.actor_type.clone(), true);
                 tracing::info!(actor_type = %req.actor_type, "Tracing enabled for actor type");
             }
             TracingTarget::TracingTargetActorId => {
                 if req.actor_id.is_empty() {
-                    return Err(Status::invalid_argument("actor_id required for ACTOR_ID target"));
+                    return Err(Status::invalid_argument(
+                        "actor_id required for ACTOR_ID target",
+                    ));
                 }
                 self.enabled_actors.insert(req.actor_id.clone(), true);
                 tracing::info!(actor_id = %req.actor_id, "Tracing enabled for actor id");
@@ -96,8 +100,8 @@ impl TracingControlService for TracingControlServiceImpl {
         request: Request<DisableTracingRequest>,
     ) -> Result<Response<DisableTracingResponse>, Status> {
         let req = request.into_inner();
-        let target = TracingTarget::try_from(req.target)
-            .unwrap_or(TracingTarget::TracingTargetUnspecified);
+        let target =
+            TracingTarget::try_from(req.target).unwrap_or(TracingTarget::TracingTargetUnspecified);
         match target {
             TracingTarget::TracingTargetAll | TracingTarget::TracingTargetUnspecified => {
                 self.global_enabled.store(false, Ordering::Relaxed);
@@ -107,7 +111,9 @@ impl TracingControlService for TracingControlServiceImpl {
             }
             TracingTarget::TracingTargetActorType => {
                 if req.actor_type.is_empty() {
-                    return Err(Status::invalid_argument("actor_type required for ACTOR_TYPE target"));
+                    return Err(Status::invalid_argument(
+                        "actor_type required for ACTOR_TYPE target",
+                    ));
                 }
                 // Insert false rather than remove so that is_enabled() returns false even
                 // when global_enabled is true (removal would fall through to global=true).
@@ -116,7 +122,9 @@ impl TracingControlService for TracingControlServiceImpl {
             }
             TracingTarget::TracingTargetActorId => {
                 if req.actor_id.is_empty() {
-                    return Err(Status::invalid_argument("actor_id required for ACTOR_ID target"));
+                    return Err(Status::invalid_argument(
+                        "actor_id required for ACTOR_ID target",
+                    ));
                 }
                 // Same reasoning as ACTOR_TYPE above.
                 self.enabled_actors.insert(req.actor_id.clone(), false);

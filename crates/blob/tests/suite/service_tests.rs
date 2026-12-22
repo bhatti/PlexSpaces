@@ -18,6 +18,9 @@
 
 //! Unit tests for blob service using local filesystem backend
 
+use super::service_scenarios::{
+    self, assert_blob_not_found, service_scenarios, upload, walk_files,
+};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
@@ -26,12 +29,9 @@ use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOpts,
     PutOptions, PutPayload, PutResult,
 };
-use super::service_scenarios::{
-    self, assert_blob_not_found, service_scenarios, upload, walk_files,
-};
 use plexspaces_blob::{
-    repository::sql::SqlBlobRepository, repository::ListFilters, BlobError, BlobRepository, BlobService,
-    UploadBlobParams,
+    repository::sql::SqlBlobRepository, repository::ListFilters, BlobError, BlobRepository,
+    BlobService, UploadBlobParams,
 };
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobConfig as ProtoBlobConfig;
@@ -171,10 +171,7 @@ async fn test_identical_bytes_under_the_same_name_update_the_attributes() {
         &first.blob_id,
     );
     assert_eq!(
-        service
-            .download_blob(&ctx, &second.blob_id)
-            .await
-            .unwrap(),
+        service.download_blob(&ctx, &second.blob_id).await.unwrap(),
         b"Duplicate content"
     );
     let (_, total) = service
@@ -283,7 +280,10 @@ async fn test_invalid_expiry_and_name_are_rejected_without_storing_anything() {
                 },
             )
             .await;
-        assert!(matches!(result, Err(BlobError::InvalidInput(_))), "{after:?}");
+        assert!(
+            matches!(result, Err(BlobError::InvalidInput(_))),
+            "{after:?}"
+        );
     }
     let too_long = "n".repeat(513);
     let result = upload(&service, &ctx, &too_long, b"x").await;
@@ -575,7 +575,10 @@ impl ObjectStore for SwitchablePutStore {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -864,11 +867,22 @@ async fn test_reaper_removes_expired_blobs_across_scopes_and_keeps_the_rest() {
     }
 
     assert_eq!(service.reap_expired().await.unwrap(), 4);
-    assert_eq!(walk_files(temp_dir.path()), 1, "only the live blob's object remains");
-    assert!(repository.list_expired(chrono::Utc::now(), 10).await.unwrap().is_empty());
+    assert_eq!(
+        walk_files(temp_dir.path()),
+        1,
+        "only the live blob's object remains"
+    );
+    assert!(repository
+        .list_expired(chrono::Utc::now(), 10)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(service.reap_expired().await.unwrap(), 0);
     assert_eq!(
-        service.download_blob_by_name(&ctx, "live.txt").await.unwrap(),
+        service
+            .download_blob_by_name(&ctx, "live.txt")
+            .await
+            .unwrap(),
         b"data"
     );
 }

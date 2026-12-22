@@ -28,20 +28,13 @@ use super::config::config_priority;
 
 use crate::{ProcessGroupService, RequestContext};
 
-/// Factory for creating ProcessGroupFacet instances
-///
-/// ## Purpose
-/// Creates ProcessGroupFacet instances over the node's ProcessGroupService (configured in the
-/// runtime config).
+/// Builds `ProcessGroupFacet`s over the node's `ProcessGroupService`.
 pub struct ProcessGroupFacetFactory {
     process_groups: Arc<dyn ProcessGroupService>,
 }
 
 impl ProcessGroupFacetFactory {
-    /// Create a new ProcessGroupFacetFactory
-    ///
-    /// ## Arguments
-    /// * `process_groups` - The node's process group service
+    /// Creates the factory over `process_groups`.
     pub fn new(process_groups: Arc<dyn ProcessGroupService>) -> Self {
         Self { process_groups }
     }
@@ -76,7 +69,7 @@ impl FacetFactory for ProcessGroupFacetFactory {
     }
 }
 
-/// Adapter that converts core::ProcessGroupService to facet::ProcessGroupBackend trait
+/// Lets the facet crate's `ProcessGroupBackend` use the node's `ProcessGroupService`.
 struct ProcessGroupRegistryAdapter {
     inner: Arc<dyn ProcessGroupService>,
 }
@@ -150,7 +143,6 @@ impl plexspaces_facet::capabilities::process_groups::ProcessGroupBackend
         topic: Option<&str>,
         message: Vec<u8>,
     ) -> Result<Vec<String>, String> {
-        // ProcessGroupService::publish_to_group takes Message, not Vec<u8>
         use crate::Message;
         let msg = Message {
             id: ulid::Ulid::new().to_string(),
@@ -165,9 +157,9 @@ impl plexspaces_facet::capabilities::process_groups::ProcessGroupBackend
             .map_err(|e| e.to_string())?
             .delivered;
 
-        // Get members to return as recipients
         let members = self.get_members(ctx, group_name).await?;
-        // Return first N members where N = recipient_count
+        // The service reports only a count, so these are the first `delivered` members, not
+        // necessarily the ones that received the message.
         Ok(members.into_iter().take(recipient_count as usize).collect())
     }
 }

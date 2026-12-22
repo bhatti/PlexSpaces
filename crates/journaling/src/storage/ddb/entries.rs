@@ -59,7 +59,11 @@ impl AppendRow for JournalEntry {
 
 impl DynamoDBJournalStorage {
     /// Store one entry and return its sequence.
-    pub(super) async fn put_entry(&self, scope: Scope<'_>, entry: &JournalEntry) -> JournalResult<u64> {
+    pub(super) async fn put_entry(
+        &self,
+        scope: Scope<'_>,
+        entry: &JournalEntry,
+    ) -> JournalResult<u64> {
         let sequences = self
             .append_rows(&self.tables.entries, scope, std::slice::from_ref(entry))
             .await?;
@@ -75,7 +79,9 @@ impl DynamoDBJournalStorage {
         if entries.is_empty() {
             return Ok((0, 0, 0));
         }
-        let sequences = self.append_rows(&self.tables.entries, scope, entries).await?;
+        let sequences = self
+            .append_rows(&self.tables.entries, scope, entries)
+            .await?;
         let (first, last) = sequence_bounds(&sequences);
         Ok((first, last, sequences.len()))
     }
@@ -86,7 +92,13 @@ impl DynamoDBJournalStorage {
         key: &ActorKey<'_>,
         from_sequence: u64,
     ) -> JournalResult<Vec<JournalEntry>> {
-        let query = self.sequence_range(&self.tables.entries, key, ENTRY_PREFIX, from_sequence, u64::MAX);
+        let query = self.sequence_range(
+            &self.tables.entries,
+            key,
+            ENTRY_PREFIX,
+            from_sequence,
+            u64::MAX,
+        );
         collect_pages(query)
             .await?
             .iter()
@@ -107,6 +119,7 @@ impl DynamoDBJournalStorage {
         let query = self
             .sequence_range(&self.tables.entries, key, ENTRY_PREFIX, 0, sequence)
             .projection_expression("sk");
-        self.delete_matching(&self.tables.entries, &key.pk, query).await
+        self.delete_matching(&self.tables.entries, &key.pk, query)
+            .await
     }
 }

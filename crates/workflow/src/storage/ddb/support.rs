@@ -67,7 +67,8 @@ impl StaleKey {
     /// `last_heartbeat` and the table key `{tenant}#{namespace}#{execution id}`. `None` if the
     /// item has neither.
     pub(super) fn from_item(item: &Item) -> Option<Self> {
-        let heartbeat = DynamoDBWorkflowStorage::number_attr::<i64>(item, "last_heartbeat").ok()??;
+        let heartbeat =
+            DynamoDBWorkflowStorage::number_attr::<i64>(item, "last_heartbeat").ok()??;
         let pk = DynamoDBWorkflowStorage::string_attr(item, "pk");
         let mut parts = pk.splitn(3, KEY_DELIMITER);
         Some(Self {
@@ -80,7 +81,10 @@ impl StaleKey {
 
     /// The table key of the execution.
     pub(super) fn pk(&self) -> String {
-        format!("{}{KEY_DELIMITER}{}{KEY_DELIMITER}{}", self.tenant, self.namespace, self.execution_id)
+        format!(
+            "{}{KEY_DELIMITER}{}{KEY_DELIMITER}{}",
+            self.tenant, self.namespace, self.execution_id
+        )
     }
 }
 
@@ -104,7 +108,10 @@ pub(super) fn created_key(created_at: i64, execution_id: &str) -> String {
 /// `None` for a key that is not one.
 pub(super) fn created_key_parts(key: &str) -> Option<(i64, &str)> {
     let (created_at, execution_id) = key.split_once('#')?;
-    Some((created_at.parse::<i64>().ok().filter(|time| *time >= 0)?, execution_id))
+    Some((
+        created_at.parse::<i64>().ok().filter(|time| *time >= 0)?,
+        execution_id,
+    ))
 }
 
 /// Definitions of one scope, keyed by `tenant_namespace` and `pk`.
@@ -152,7 +159,8 @@ pub(super) const CLAIM_UPDATE: &str = "SET node_id = :node_id, version = version
 /// What a takeover (or an exhaustion) requires: an execution in flight whose last heartbeat, or
 /// without one the last update, predates the cutoff; not backed off; with the attempt count the
 /// caller read. Checked on the base table, whatever an index said.
-pub(super) const CLAIM_CONDITION: &str = "attribute_exists(pk) AND #status IN (:running, :pending) AND \
+pub(super) const CLAIM_CONDITION: &str =
+    "attribute_exists(pk) AND #status IN (:running, :pending) AND \
      (last_heartbeat < :cutoff OR \
      (attribute_not_exists(last_heartbeat) AND updated_at < :cutoff)) AND \
      (attribute_not_exists(not_before) OR not_before <= :now) AND resume_attempts = :expected";
@@ -296,8 +304,8 @@ where
         let Some(joined) = running.join_next().await else {
             return Ok(results);
         };
-        let outcome = joined
-            .map_err(|e| WorkflowError::Storage(format!("DynamoDB task failed: {}", e)))?;
+        let outcome =
+            joined.map_err(|e| WorkflowError::Storage(format!("DynamoDB task failed: {}", e)))?;
         results.push(outcome?);
     }
 }
@@ -370,7 +378,12 @@ impl QuerySpec {
     }
 
     /// One `Query` request of this spec, evaluating at most `limit` items after `start`.
-    pub(super) fn request(&self, client: &DynamoDbClient, limit: usize, start: Option<Item>) -> QueryFluentBuilder {
+    pub(super) fn request(
+        &self,
+        client: &DynamoDbClient,
+        limit: usize,
+        start: Option<Item>,
+    ) -> QueryFluentBuilder {
         let mut query = client
             .query()
             .table_name(&self.table)
@@ -459,7 +472,10 @@ pub(super) async fn query_items(
 /// finished, the key of the last entry the page took from it; a shard the page took nothing from
 /// keeps its cursor, or, if it was cut short with nothing to give, moves to the position its read
 /// reached (always a key DynamoDB returned).
-pub(super) fn next_stale_cursors(cursors: &[StaleCursor], streams: &[StreamOutcome<StaleKey>]) -> Vec<StaleCursor> {
+pub(super) fn next_stale_cursors(
+    cursors: &[StaleCursor],
+    streams: &[StreamOutcome<StaleKey>],
+) -> Vec<StaleCursor> {
     cursors
         .iter()
         .zip(streams)
@@ -471,7 +487,10 @@ pub(super) fn next_stale_cursors(cursors: &[StaleCursor], streams: &[StreamOutco
                 // Nothing left in this shard: it is finished
                 (Some(_), false, None) | (None, false, None) => return None,
             };
-            Some(StaleCursor { shard: cursor.shard.clone(), after })
+            Some(StaleCursor {
+                shard: cursor.shard.clone(),
+                after,
+            })
         })
         .collect()
 }
@@ -482,6 +501,10 @@ pub(super) fn execution_stream(read: Read) -> Stream<String, Item> {
     let key = |item: &Item| DynamoDBWorkflowStorage::string_attr(item, "created_key").to_string();
     Stream {
         horizon: read.resume.as_ref().map(key),
-        items: read.items.into_iter().map(|item| (key(&item), item)).collect(),
+        items: read
+            .items
+            .into_iter()
+            .map(|item| (key(&item), item))
+            .collect(),
     }
 }

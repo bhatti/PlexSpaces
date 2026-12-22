@@ -16,362 +16,27 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-// PlexSpaces Actor Runtime API
+// Actor runtime API: create, message, query and manage actors and their facets.
 //
-// ## Purpose
-// Defines THE core actor abstraction for PlexSpaces - the fundamental unit of computation
-// that unifies Virtual Actors (Orbit/Orleans), OTP GenServers (Erlang), Durable Workflows
-// (Restate), and Mobile Agents (Voyager). Rather than creating 20 different actor types,
-// PlexSpaces provides ONE powerful Actor with composable capabilities via Facets.
+// There is one Actor type. Extra abilities (virtual activation, durability, timers,
+// mobility, stateless pools) are added by attaching facets, not by new actor kinds.
+// See docs/actor-system.md for how the pieces fit together.
 //
-// ## Architecture Context
-// This proto file is **foundational to ALL PlexSpaces pillars** - it's the substrate upon
-// which everything else is built:
-// - **Pillar 1 (TupleSpace)**: Actors use TupleSpace for decoupled coordination
-// - **Pillar 2 (Erlang/OTP)**: Actors implement GenServer, GenEvent, Supervisor patterns
-// - **Pillar 3 (Durability)**: All actor operations journaled for replay after failures
-// - **Pillar 4 (WASM)**: Actors execute as WASM modules for language-agnostic behavior
-// - **Pillar 5 (Firecracker)**: Actors run in isolated microVMs for security
+// Design decisions:
+// - `actor_id` is a canonical string on the wire: "{name}//{actor_type}::{namespace}@{node_id}".
+//   plexspaces.common.v1.ActorId is the structured form.
+// - `priority` is an int32 so control traffic can outrank data traffic. Standard values:
+//   Signal 100, System 75, High 50, Normal 25, Low 0.
+// - `ttl` on a message bounds mailbox growth: an expired message is dropped, not delivered.
+// - Core lifecycle, supervision and messaging fields are static. Everything else is a facet.
 //
-// ### The Actor Philosophy: Generalized Abstractions
-// **Problem**: How to support Virtual Actors, Mobile Agents, OTP GenServers, Workflows
-// WITHOUT creating 20 different implementations?
+// Actor lifecycle (ActorState):
+//   CREATING -> ACTIVATING -> ACTIVE -> DEACTIVATING -> INACTIVE -> TERMINATED
+//   ACTIVE -> FAILED -> (supervisor restart) ACTIVATING, replaying the journal if durable.
+//   ACTIVE -> MIGRATING -> ACTIVATING on the target node.
 //
-// **Solution**: ONE powerful Actor type + composable Facets
-// ```
-// Virtual Actor = Actor + VirtualActorFacet (Orbit-inspired activation)
-// Mobile Agent = Actor + MobilityFacet (Voyager-inspired migration)
-// GenServer = Actor + OTPGenServerFacet (Erlang patterns)
-// Durable Workflow = Actor + DurableExecutionFacet + WorkflowFacet (Restate patterns)
-// Stateless Worker = Actor + StatelessWorkerFacet (Orleans-inspired pools)
-// Data-Parallel = Actor + DataParallelFacet (NSDI'22 lattice actors)
-// ```
-//
-// ### Integration with Other PlexSpaces Components
-// - **Used by**: SupervisionService (fault tolerance), WorkflowService (orchestration),
-//   MobilityService (agent migration), TupleSpaceService (coordination), NodeService (placement)
-// - **Depends on**: common.proto (Metadata, Facet, RetryPolicy), facets.proto (capability management)
-// - **Provides**: Core abstraction for ALL distributed computation in PlexSpaces
-//
-// ## Design Decisions
-// - **Why actor_id remains a string field here**:
-//   - Actor identity is defined structurally by plexspaces.common.v1.ActorId
-//   - Runtime envelopes still carry the canonical string for storage and wire compatibility
-//   - Format: "{name}//{actor_type}::{namespace}@{node_id}"
-//
-// - **Why separate ActorState enum**:
-//   - Enables state machine validation (can't go from TERMINATED to ACTIVE)
-//   - Supervision logic uses state for restart decisions
-//   - Clear lifecycle tracking for observability
-//   - Supports graceful activation/deactivation (Orbit-inspired)
-//
-// - **Why facets field in Actor message**:
-//   - **Core features are static** (lifecycle, supervision, messaging) - always present
-//   - **Extensions are dynamic** (mobility, metrics, workflows) - attached via facets
-//   - See "Static vs Dynamic Design Principle" in CLAUDE.md
-//   - Avoids proto bloat (don't add every possible field to Actor)
-//   - Enables user-defined capabilities (custom facets for domain-specific features)
-//
-// - **Why priority as int32** (not just High/Low):
-//   - Allows N-level priorities (100+ levels)
-//   - Standard mapping: Signal(100), System(75), High(50), Normal(25), Low(0)
-//   - Enables fine-grained control plane vs data plane separation (Quickwit-inspired)
-//   - Custom priority schemes possible (e.g., deadline-based priorities)
-//
-// - **Why TTL on messages**:
-//   - Prevents message accumulation in failure scenarios (actor offline for hours)
-//   - Enables automatic cleanup of stale messages (e.g., 5-minute-old price quote)
-//   - Bounded memory growth in mailboxes
-//   - Supports time-sensitive workflows (don't process expired requests)
-//
-// - **Why resource requirements** (ResourceRequirements message):
-//   - Quickwit-inspired resource contracts for intelligent scheduling
-//   - Enables bin-packing placement (optimize node utilization)
-//   - Prevents OOM by rejecting actors that don't fit
-//   - Supports heterogeneous clusters (GPU nodes, high-memory nodes)
-//
-// - **Why placement hints** (PlacementHint message):
-//   - Orleans-inspired placement strategies
-//   - Supports affinity (co-locate related actors)
-//   - Enables custom placement logic (e.g., data locality)
-//   - Balances between random (load) and deterministic (affinity)
-//
-// - **Why stateless worker config** (StatelessWorkerConfig):
-//   - Orleans-inspired worker pools for stateless operations
-//   - Scales horizontally without coordination (no single-actor bottleneck)
-//   - Load balancing strategies (round-robin, least-loaded, random)
-//   - Auto-scaling based on load (min/max instances)
-//
-// - **Why data-parallel config** (DataParallelConfig):
-//   - NSDI'22 lattice actors pattern for coordination-free parallelism
-//   - Enables sharding (partition state across actors)
-//   - Supports rebalancing when shards added/removed
-//   - Use with STATE_MGMT_MODE_LATTICE for CRDT-based state
-//
-// ## Core Design Principles (Implementation Priorities)
-//
-// These principles guide ALL implementation decisions in PlexSpaces. They are listed in
-// priority order - foundational principles come first, advanced features come later.
-//
-// ### 1. Remoting First (Erlang/OTP Parity)
-// **Why**: Actor-to-actor communication is fundamental to the actor model. Without remoting,
-// we cannot properly test distributed supervision, clustering, or any distributed features.
-//
-// - **Location Transparency**: Same API for local and remote actors
-//   - `actor_ref.send(message)` works whether actor is in same process or different node
-//   - ActorRef abstracts physical location (like Erlang's `node@actor` addressing)
-//   - Example: `send("local-node/actor-123", msg)` vs `send("remote-node/actor-456", msg)`
-//
-// - **gRPC for All Distribution**: All cross-node communication uses gRPC
-//   - ActorService.Send for fire-and-forget messaging
-//   - ActorService.Ask for request-reply patterns
-//   - ActorService.Stream for bidirectional streaming
-//   - See implementation phases in CLAUDE.md (Weeks 1-8)
-//
-// - **Test-Driven with Byzantine Generals**: Distributed consensus algorithm validates everything
-//   - Phase 1: Local actors in single process (4 generals, 1 traitor)
-//   - Phase 2: Remote actors across processes/VMs (distributed consensus)
-//   - Phase 3: Distributed TupleSpace for coordination
-//   - Phase 4: Cross-node supervision and fault tolerance
-//
-// ### 2. WebAssembly as Universal Runtime
-// **CORE PRINCIPLE**: All actors compile to WASM for portability and dynamic deployment.
-//
-// - **Portable Execution**: Same actor runs on Docker/Kubernetes/Firecracker
-//   - Actor code compiled to WASM module (.wasm file)
-//   - WASM module executed by wasmtime/wasmer runtime
-//   - No platform-specific binaries (works on x86, ARM, etc.)
-//
-// - **Dynamic Deployment**: Send WASM code to nodes at runtime (like Java classloader)
-//   - DeployActorCodeRequest sends WASM bytes over gRPC
-//   - Node compiles and caches WASM module
-//   - Multiple actors instantiated from same WASM module
-//   - Example: Deploy 100 "general" actors from single WASM module
-//
-// - **Sandboxed Isolation**: WASM provides secure execution boundaries
-//   - Memory isolation (actor can't access other actors' memory)
-//   - Resource limits (CPU time, memory allocation)
-//   - Capability-based security (only allowed host functions)
-//   - See Phase 6 in CLAUDE.md (Week 11-12)
-//
-// ### 3. Service Mesh for Non-Functional Requirements (Istio-Inspired)
-// **CORE PRINCIPLE**: Embed Istio-like capabilities for security, reliability, observability.
-//
-// - **Security**:
-//   - mTLS: Mutual TLS for all node-to-node communication
-//   - Authentication: Node identity verification via certificates
-//   - Authorization: RBAC for actor operations (who can spawn, send, query)
-//
-// - **Reliability**:
-//   - Circuit Breaker: Fail fast on unhealthy nodes (prevent cascading failures)
-//   - Retry Policies: Exponential backoff for transient failures
-//   - Timeout Policies: Per-operation deadlines (prevent hanging requests)
-//   - Load Balancing: Round-robin, least-connections, weighted distribution
-//
-// - **Observability**:
-//   - Distributed Tracing: OpenTelemetry spans track message flow
-//   - Metrics: Prometheus format (actor count, message rate, latency percentiles)
-//   - Access Logs: Structured JSON logs for all actor operations
-//
-// - **Deployment Pattern**:
-//   - Embedded: Service mesh logic in same process (no sidecar overhead)
-//   - Sidecar: Optional Envoy proxy for advanced features (future)
-//   - See Phase 8 in CLAUDE.md (Week 15-16)
-//
-// ### 4. Deployment Flexibility (Docker/Kubernetes/Firecracker)
-// **CORE PRINCIPLE**: Actors run anywhere - containers, VMs, or bare metal.
-//
-// - **Docker/Kubernetes**: Standard container orchestration
-//   - Dockerfile for node images
-//   - Helm charts for deployment
-//   - Service discovery via DNS (k8s services)
-//   - See Phase 5 in CLAUDE.md (Week 9-10)
-//
-// - **Firecracker MicroVMs**: Strong isolation with low overhead
-//   - Boot VMs in < 125ms (custom kernel + rootfs)
-//   - Run WASM actors inside Firecracker VMs
-//   - VM-to-VM networking via TAP devices
-//   - See Phase 7 in CLAUDE.md (Week 13-14)
-//
-// ### 5. Durability AFTER Distributed Foundation (Restate-Inspired)
-// **Why**: Journaling only makes sense once remoting and deployment work.
-//
-// - **Event Sourcing**: All actor operations journaled for replay
-// - **Deterministic Replay**: Recover to exact pre-crash state
-// - **Side Effect Caching**: External calls cached to avoid duplication
-// - **Durable Promises**: Promises that survive actor failures
-// - See Phase 9 in CLAUDE.md (Week 17-18)
-//
-// ### 6. Mobile Agents (Voyager-Inspired)
-// **CORE PRINCIPLE**: Actors migrate with state + code + journal.
-//
-// - **State Migration**: Serialize and transfer actor state
-// - **Code Migration**: Transfer WASM module to destination
-// - **Journal Migration**: Move execution history for replay
-// - **Resume Execution**: Continue from last journal entry after migration
-// - See Phase 11 in CLAUDE.md (Week 21-22)
-//
-// ## Actor Lifecycle Examples
-//
-// ### Basic Actor Creation
-// ```protobuf
-// CreateActorRequest {
-//   actor_type: "counter"
-//   config: {
-//     enable_persistence: true
-//     checkpoint_interval: { seconds: 60 }
-//     supervision_strategy: SUPERVISION_STRATEGY_ONE_FOR_ONE
-//   }
-// }
-// // Result: Actor created in CREATING state, transitions to ACTIVATING -> ACTIVE
-// ```
-//
-// ### Virtual Actor (Orbit-Inspired Auto-Activation)
-// ```protobuf
-// CreateActorRequest {
-//   actor_type: "user-session"
-//   config: { /* ... */ }
-// }
-// // Attach VirtualActorFacet to enable auto-activation
-// AttachFacetRequest {
-//   actor_id: "user-session-123"
-//   facet_type: "virtual_actor"
-//   config: {
-//     "activation_strategy": "lazy",        // Activate on first message
-//     "deactivation_timeout": "5m"          // Deactivate after 5 min idle
-//   }
-// }
-// // Actor auto-activates on first message, auto-deactivates when idle
-// ```
-//
-// ### Stateless Worker Pool (Orleans-Inspired)
-// ```protobuf
-// CreateActorRequest {
-//   actor_type: "image-processor"
-//   config: {
-//     stateless_worker_config: {
-//       max_instances: 100
-//       min_instances: 5
-//       strategy: LOAD_BALANCING_LEAST_LOADED
-//     }
-//     placement_hint: {
-//       strategy: PLACEMENT_STRATEGY_RESOURCE_BASED
-//       requirements: {
-//         min_memory_mb: 512
-//         min_cpu_cores: 1.0
-//       }
-//     }
-//   }
-// }
-// // System auto-scales between 5-100 instances based on load
-// ```
-//
-// ### Data-Parallel Actor Group (NSDI'22 Pattern)
-// ```protobuf
-// CreateActorRequest {
-//   actor_type: "counter-shard"
-//   config: {
-//     data_parallel_config: {
-//       group_id: "global-counter"
-//       shard_count: 16
-//       shard_id: 0  // Create shard 0
-//       partition_strategy: PARTITION_STRATEGY_HASH
-//       rebalance_policy: REBALANCE_POLICY_LOAD_BASED
-//     }
-//     state_management_mode: STATE_MGMT_MODE_LATTICE
-//     consistency_level: CONSISTENCY_LEVEL_EVENTUAL
-//   }
-// }
-// // Create 16 shards, each handles 1/16th of key space
-// // State merges via CRDT (coordination-free)
-// ```
-//
-// ## Message Passing Examples
-//
-// ### Fire-and-Forget (Async)
-// ```protobuf
-// SendMessageRequest {
-//   message: {
-//     id: "msg-001"
-//     sender_id: "actor-a"
-//     receiver_id: "actor-b"
-//     message_type: "increment"
-//     payload: [serialized data]
-//     priority: 25  // Normal priority
-//   }
-//   wait_for_response: false
-// }
-// ```
-//
-// ### Request-Reply (Sync, Erlang gen_server:call pattern)
-// ```protobuf
-// SendMessageRequest {
-//   message: {
-//     id: "msg-002"
-//     sender_id: "actor-a"
-//     receiver_id: "actor-b"
-//     message_type: "get_count"
-//     payload: []
-//     priority: 50  // High priority
-//   }
-//   wait_for_response: true
-//   timeout: { seconds: 5 }
-// }
-// // Response: SendMessageResponse { message_id: "msg-002", response: {...} }
-// ```
-//
-// ### Time-Sensitive Message (TTL)
-// ```protobuf
-// SendMessageRequest {
-//   message: {
-//     id: "msg-003"
-//     receiver_id: "trader"
-//     message_type: "price_quote"
-//     payload: [quote data]
-//     ttl: { seconds: 30 }  // Expire after 30 seconds
-//   }
-// }
-// // Message dropped if not processed within 30s
-// ```
-//
-// ## Actor State Transitions
-//
-// ### Normal Lifecycle
-// ```
-// CREATING (spawn)
-//    ↓
-// ACTIVATING (on_activate hook)
-//    ↓
-// ACTIVE (processing messages)
-//    ↓
-// DEACTIVATING (on_deactivate hook)
-//    ↓
-// INACTIVE (idle but restorable)
-//    ↓
-// TERMINATED (permanent deletion)
-// ```
-//
-// ### Failure & Recovery
-// ```
-// ACTIVE (processing message)
-//    ↓ [crash]
-// FAILED
-//    ↓ [supervisor restart]
-// ACTIVATING (replay journal)
-//    ↓
-// ACTIVE (resume execution)
-// ```
-//
-// ### Migration
-// ```
-// ACTIVE (on node-1)
-//    ↓ [migrate request]
-// MIGRATING (serialize state + journal)
-//    ↓ [transfer to node-2]
-// ACTIVATING (on node-2, restore state)
-//    ↓
-// ACTIVE (on node-2)
-// ```
+// Request-reply: SendMessageRequest with wait_for_response=true and a timeout. Fire-and-forget:
+// wait_for_response=false.
 
 // Code generated by protoc-gen-go. DO NOT EDIT.
 // versions:
@@ -971,110 +636,7 @@ func (ConsistencyLevel) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP(), []int{9}
 }
 
-// Request to spawn an actor on a specific remote node (Erlang spawn/4 equivalent)
-//
-// ## Purpose
-// Spawns an actor on a specified remote node using pre-deployed actor type.
-// Returns an ActorRef for location-transparent messaging.
-//
-// ## Erlang Philosophy
-// In Erlang:
-// ```erlang
-// % Local spawn (current node)
-// Pid = spawn(Module, Function, Args)
-//
-// % Remote spawn (specific node)
-// Pid = spawn(Node, Module, Function, Args)
-// ```
-// - Node: Target node (atom, e.g., 'worker@host1')
-// - Module: Pre-compiled module on remote node (e.g., 'gen_server')
-// - Function: Exported function to run (e.g., 'start_link')
-// - Args: Arguments to function (e.g., [initial_state])
-// - Returns: Pid that works for local and remote sends (location transparent)
-//
-// ## PlexSpaces Approach
-// ```rust
-// // Local spawn (current node)
-// let actor = node.spawn_actor("worker", state, config).await?;
-//
-// // Remote spawn (specific node)
-// let actor_ref = node.spawn_remote("node2", "worker", state, config).await?;
-// ```
-// - target_node_id: Target node (string, e.g., "node2")
-// - actor_type: Pre-deployed actor type on remote node (string, e.g., "worker")
-// - initial_state: Serialized initial state (bytes)
-// - config: Actor configuration
-// - Returns: ActorRef in format "actor_id@node_id" for location-transparent messaging
-//
-// ## Key Assumptions (Erlang-Compatible)
-// 1. **Code Pre-Deployed**: The actor_type must already exist on the target node
-//   - Like Erlang: Module must be loaded on remote node
-//   - Use CreateActor first to deploy actor type, or ensure it's in node's registry
-//
-// 2. **Location Transparency**: Returned ActorRef works the same for local and remote sends
-//   - Like Erlang: Pid works for both local send (Pid ! Msg) and remote send
-//   - ActorRef.tell() / ActorRef.ask() automatically routes to correct node
-//
-// ## Extensibility for WASM (Future - Week 11-12)
-// Phase 6 will add dynamic WASM deployment support via reserved fields:
-// ```protobuf
-//
-//	oneof code_source {
-//	  string actor_type = 2;        // Pre-deployed type (current)
-//	  WasmModule wasm_module = 10;  // Deploy WASM on-the-fly (future)
-//	  string wasm_url = 11;         // Fetch WASM from URL (future)
-//	}
-//
-// ```
-// This enables:
-// - **Pre-deployed**: spawn_remote("node2", "worker", ...) - code already on node2
-// - **Dynamic WASM**: spawn_remote_wasm("node2", wasm_bytes, ...) - deploy code + spawn
-// - **URL-based**: spawn_remote_url("node2", "https://cdn/worker.wasm", ...) - fetch + deploy + spawn
-//
-// ## Use Cases
-//  1. **Distributed Testing**: Spawn Byzantine generals on specific nodes
-//     ```rust
-//     for (i, node) in nodes.iter().enumerate() {
-//     node.spawn_remote(&node.id, "general", state, config).await?;
-//     }
-//     ```
-//  2. **Load Distribution**: Explicitly place workers across cluster
-//     ```rust
-//     let worker_node = pick_least_loaded_node();
-//     worker_node.spawn_remote(&worker_node.id, "worker", state, config).await?;
-//     ```
-//  3. **Data Locality**: Spawn actor near data source
-//     ```rust
-//     let db_node = find_node_with_shard(shard_id);
-//     db_node.spawn_remote(&db_node.id, "processor", state, config).await?;
-//     ```
-//  4. **Affinity**: Co-locate related actors on same node
-//     ```rust
-//     let parent_node = get_actor_node(&parent_id);
-//     parent_node.spawn_remote(&parent_node.id, "child", state, config).await?;
-//     ```
-//
-// ## Comparison to CreateActor
-// | Feature | CreateActor | SpawnActor |
-// |---------|-------------|------------------|
-// | Node selection | Placement strategy / current node | Explicit target node |
-// | Use case | General actor creation | Explicit remote placement |
-// | Fallback | Can fall back to other nodes | Fails if target unavailable |
-// | Erlang equivalent | spawn/3 (local) | spawn/4 (remote) |
-// | Code deployment | Any node can have code | Target node must have code |
-//
-// ## Implementation Flow
-// When node1 calls SpawnRemoteActor targeting node2:
-// 1. node1 validates target_node_id exists in registry
-// 2. node1 sends gRPC SpawnRemoteActor request to node2
-// 3. node2 validates actor_type exists in local registry
-// 4. node2 spawns actor locally: Actor::spawn(actor_type, state, config)
-// 5. node2 returns ActorRef with format "actor-123@node2"
-// 6. node1 caches remote ActorRef for future messaging
-// 7. Subsequent tell/ask automatically routes via gRPC to node2
-//
-// Who may invoke tell/ask on the spawned actor (enforced in ActorRef).
-// UNSPECIFIED is treated as PUBLIC by the runtime.
+// Who may send tell/ask to an actor (enforced in ActorRef). UNSPECIFIED is treated as PUBLIC.
 type ActorVisibility int32
 
 const (
@@ -1130,27 +692,9 @@ func (ActorVisibility) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP(), []int{10}
 }
 
-// / Monitor type (distinguishes Monitor from Link)
-// /
-// / ## Purpose
-// / Distinguishes between one-way monitoring (Monitor) and two-way death propagation (Link).
-// / This enables clear API separation and proper handling of each type.
-// /
-// / ## Erlang Philosophy
-// / - **MONITOR**: One-way notification (Erlang `monitor/2`)
-// /   - Supervisor gets notified when actor dies
-// /   - Supervisor does NOT die when actor dies
-// /   - Used for observability, health checks
-// /
-// / - **LINK**: Two-way death propagation (Erlang `link/1`)
-// /   - If actor1 dies, actor2 automatically dies (cascading)
-// /   - If actor2 dies, actor1 automatically dies (cascading)
-// /   - Used for tight coupling, supervision trees
-// /
-// / ## Design Notes
-// / - Monitors remain separate (existing functionality)
-// / - Links enable cascading failures (new functionality)
-// / - Supervision uses links internally (cohesive design)
+// / MONITOR is one-way: the watcher is told when the actor dies and survives (observability,
+// / health checks). LINK is two-way: an abnormal death of either actor kills the other (tight
+// / coupling; supervision uses it).
 type MonitorType int32
 
 const (
@@ -1613,25 +1157,10 @@ func (ActorHealthStatus) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP(), []int{18}
 }
 
-// Actor instance representation.
+// A durable actor instance: identity, lifecycle state, config, metrics and attached facets.
 //
-// ## Purpose
-// Defines the complete state of a durable actor instance including its
-// identity, lifecycle state, configuration, resource usage, and attached capabilities.
-//
-// ## Why This Exists
-// - Actors are the fundamental unit of computation in PlexSpaces (Pillar 2: Erlang/OTP)
-// - Supports durable actors that survive restarts (Pillar 3: Restate durability)
-// - Enables resource-aware scheduling (Quickwit-inspired resource contracts)
-// - Provides facet extensibility (Static vs Dynamic principle)
-// - Tracks metrics for monitoring and health checks
-//
-// ## Design Notes
-// - actor_id uses ActorId from common.proto for consistency across services
-// - state tracks lifecycle for supervision and recovery logic
-// - node_id and vm_id support distributed placement and Firecracker isolation
-// - facets enable dynamic capability composition without changing core proto
-// - metrics enable health monitoring and auto-scaling decisions
+// `actor_id` follows common.proto's ActorId. `node_id` and `vm_id` say where it is placed.
+// Optional abilities come from `facets`, not extra fields.
 type Actor struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	ActorId    string                 `protobuf:"bytes,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
@@ -1646,118 +1175,15 @@ type Actor struct {
 	// FACET EXTENSIBILITY: Attached facets provide additional capabilities
 	// Examples: virtual_actor, otp_genserver, otp_supervisor, durable_execution, workflow
 	Facets []*common.Facet `protobuf:"bytes,10,rep,name=facets,proto3" json:"facets,omitempty"`
-	// Schema version of actor_state serialization for format evolution
-	//
-	// ## Purpose
-	// Enables safe actor state evolution across deployments and restarts.
-	// Actors may be inactive for extended periods (days/weeks/months) and must
-	// safely load old state when reactivated with newer actor code.
-	//
-	// ## Why This Exists
-	// - Actor state schemas evolve over time (new fields, removed fields, type changes)
-	// - Actors persist state to disk via checkpoints (see journaling.proto)
-	// - Actors may migrate between nodes with different code versions
-	// - Loading incompatible state causes corruption or panics
-	// - Prevents data loss during rolling upgrades
-	//
-	// ## Version Rules
-	// - **Version 0** = unversioned (assume version 1, best-effort deserialization)
-	// - **Version >= 1** = explicit schema version tracked with actor state
-	// - **Same version** (e.g., both v2) → Load directly, no migration needed
-	// - **Older version** (state v1, actor v2) → Attempt migration if migration exists, else reject
-	// - **Newer version** (state v3, actor v2) → **REJECT** with error (upgrade actor code first)
-	//
-	// ## Migration Strategy
-	// ```
-	// Version 1 → 2: Add new field with default value (no migration needed)
-	// Version 2 → 3: Remove field (no migration needed)
-	// Version 3 → 4: Change field type (BREAKING - requires explicit migration function)
-	// Version 4 → 5: Restructure nested fields (BREAKING - requires migration)
-	// ```
-	//
-	// ## Example Usage
-	// ```rust
-	// // Actor implementation defines current schema version
-	//
-	//	impl CounterActor {
-	//	    const SCHEMA_VERSION: u32 = 2;
-	//
-	//	    fn save_state(&self) -> Result<Actor, PersistenceError> {
-	//	        Ok(Actor {
-	//	            actor_id: self.id.clone(),
-	//	            actor_state: serialize(&self.internal_state)?,
-	//	            actor_state_schema_version: Self::SCHEMA_VERSION,
-	//	            // ... other fields ...
-	//	        })
-	//	    }
-	//
-	//	    fn load_state(actor: &Actor) -> Result<Self, PersistenceError> {
-	//	        // Version compatibility check
-	//	        match actor.actor_state_schema_version {
-	//	            // Same version - direct load
-	//	            v if v == Self::SCHEMA_VERSION => {
-	//	                let state: CounterState = deserialize(&actor.actor_state)?;
-	//	                Ok(Self::from_state(state))
-	//	            }
-	//
-	//	            // Older version - migrate forward
-	//	            v if v < Self::SCHEMA_VERSION => {
-	//	                let migrated = migrate_counter_state(
-	//	                    &actor.actor_state,
-	//	                    v,
-	//	                    Self::SCHEMA_VERSION,
-	//	                )?;
-	//	                let state: CounterState = deserialize(&migrated)?;
-	//	                Ok(Self::from_state(state))
-	//	            }
-	//
-	//	            // Newer version - reject (cannot load future state)
-	//	            v => Err(PersistenceError::IncompatibleSchemaVersion {
-	//	                actor_version: Self::SCHEMA_VERSION,
-	//	                state_version: v,
-	//	                message: format!(
-	//	                    "Actor state v{} is newer than actor code v{}. Upgrade actor first.",
-	//	                    v, Self::SCHEMA_VERSION
-	//	                ),
-	//	            }),
-	//	        }
-	//	    }
-	//	}
-	//
-	// ```
-	//
-	// ## Integration with Checkpointing
-	// This field works in conjunction with `Checkpoint.state_schema_version` from journaling.proto:
-	// - **Actor.actor_state_schema_version**: Version of in-memory actor state (current)
-	// - **Checkpoint.state_schema_version**: Version of checkpointed actor state (persistent)
-	//
-	// When creating checkpoint:
-	// ```rust
-	//
-	//	let checkpoint = Checkpoint {
-	//	    actor_id: actor.actor_id.clone(),
-	//	    state_data: actor.actor_state.clone(),
-	//	    state_schema_version: actor.actor_state_schema_version,  // Copy version
-	//	    // ...
-	//	};
-	//
-	// ```
-	//
-	// ## See Also
-	// - `proto/plexspaces/v1/journaling.proto` - Checkpoint.state_schema_version (lines 241-321)
-	// - `docs/SCHEMA_VERSIONING_REVIEW.md` - Complete versioning strategy
-	// - Migration registry pattern for centralized v1→v2→v3 transitions
+	// Schema version of the serialized `actor_state`, so old state can be loaded after an upgrade.
+	// 0 means unversioned (treated as 1). Same version: load directly. Older state than the actor
+	// code: migrate if a migration exists, else reject. Newer state than the code: reject (upgrade
+	// the actor code first).
 	ActorStateSchemaVersion uint32 `protobuf:"varint,12,opt,name=actor_state_schema_version,json=actorStateSchemaVersion,proto3" json:"actor_state_schema_version,omitempty"`
 	// Error message when actor is in FAILED state
 	//
-	// ## Purpose
 	// Provides error details when actor.state == ACTOR_STATE_FAILED.
 	// Used for debugging, logging, and supervisor restart decisions.
-	//
-	// ## Usage
-	// - Only populated when state == ACTOR_STATE_FAILED
-	// - Empty string when state != ACTOR_STATE_FAILED
-	// - Contains error message from actor crash or failure
 	ErrorMessage string `protobuf:"bytes,13,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
 	// Namespace for this actor's data isolation.
 	// When actor is part of an application deployment, namespace must match application namespace.
@@ -1898,7 +1324,11 @@ func (x *Actor) GetName() string {
 	return ""
 }
 
-// Actor configuration
+// Actor configuration.
+//
+// Actors are always isolated: one message at a time, state shared only by messaging, as in
+// Erlang/OTP. There is no "nonisolated" mode. For parallel read-only work use
+// StatelessWorkerConfig (worker pools) or DataParallelConfig (CRDT-based sharding).
 type ActorConfig struct {
 	state               protoimpl.MessageState          `protogen:"open.v1"`
 	MailboxTimeout      *durationpb.Duration            `protobuf:"bytes,1,opt,name=mailbox_timeout,json=mailboxTimeout,proto3" json:"mailbox_timeout,omitempty"`    // Max 1 hour timeout
@@ -1925,52 +1355,8 @@ type ActorConfig struct {
 	// `max_mailbox_size` stays the capacity shorthand; `mailbox.capacity` wins when both are set.
 	// Fields 8-10 are intentionally unused and must not be reused.
 	Mailbox *mailbox.MailboxConfig `protobuf:"bytes,18,opt,name=mailbox,proto3" json:"mailbox,omitempty"`
-	// Schema version of properties map for configuration evolution
-	//
-	// ## Purpose
-	// Enables safe evolution of actor configuration across deployments.
-	// The `properties` map (field 7) contains opaque configuration that may
-	// change as actor types evolve, requiring versioning for compatibility.
-	//
-	// ## Why This Exists
-	// - Actor configuration schemas evolve (new config options, deprecated settings)
-	// - Actors may be created with old config and reactivated with new code
-	// - Configuration migration needed during rolling upgrades
-	// - Prevents invalid configuration causing actor startup failures
-	//
-	// ## Version Rules
-	// - **Version 0** = unversioned (assume version 1)
-	// - **Version >= 1** = explicit config schema version
-	// - **Same version** → Use config directly
-	// - **Older version** → Migrate config forward (e.g., add new defaults, remove deprecated)
-	// - **Newer version** → REJECT (upgrade actor code first)
-	//
-	// ## Example Migration
-	// ```rust
-	// // Version 1: Simple timeout config
-	// properties: {"timeout_ms": 5000}
-	//
-	// // Version 2: Added retry config
-	//
-	//	properties: {
-	//	    "timeout_ms": 5000,
-	//	    "max_retries": 3,      // NEW: defaults to 3
-	//	    "retry_backoff_ms": 100 // NEW: defaults to 100ms
-	//	}
-	//
-	// // Migration v1→v2: Add defaults for new fields
-	//
-	//	fn migrate_config_v1_to_v2(config: &mut ActorConfig) {
-	//	    config.properties.entry("max_retries").or_insert(Any::from(3u32));
-	//	    config.properties.entry("retry_backoff_ms").or_insert(Any::from(100u32));
-	//	    config.config_schema_version = 2;
-	//	}
-	//
-	// ```
-	//
-	// ## See Also
-	// - `Actor.actor_state_schema_version` - For actor state versioning
-	// - `docs/SCHEMA_VERSIONING_REVIEW.md` - Complete versioning strategy
+	// Schema version of the `properties` map, with the same rules as `actor_state_schema_version`:
+	// 0 means unversioned (treated as 1), older is migrated forward, newer is rejected.
 	ConfigSchemaVersion uint32 `protobuf:"varint,15,opt,name=config_schema_version,json=configSchemaVersion,proto3" json:"config_schema_version,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
@@ -4987,20 +4373,10 @@ func (x *SpawnActorRequest) GetInstancesCount() uint32 {
 	return 0
 }
 
-// Response from SpawnActor
+// Response from SpawnActor.
 //
-// ## Purpose
-// Returns reference to newly spawned actor on the node receiving the request.
-//
-// ## Design Notes
-// - actor_ref: String in format "actor_id@target_node_id"
-//   - Can be used immediately for tell/ask operations
-//   - Location transparent - same API as local actors
-//   - Example: "actor-abc123@node2"
-//
-// - actor: Full Actor details for inspection
-//   - Contains state, config, metrics, etc.
-//   - Useful for monitoring and debugging
+// `actor_ref` is "actor_id@target_node_id" (for example "actor-abc123@node2"). It works at once
+// for tell/ask, with the same API as a local actor. `actor` has the full details for inspection.
 type SpawnActorResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Reference to spawned actor (format: "actor_id@node_id")
@@ -5957,38 +5333,9 @@ func (x *DeleteActorRequest) GetNamespace() string {
 	return ""
 }
 
-// Actor lifecycle event
+// A state change in an actor's lifecycle, for monitoring and supervision.
 //
-// ## Purpose
-// Represents a state transition in an actor's lifecycle. Used for monitoring,
-// observability, and triggering supervision actions.
-//
-// ## Architecture Context
-// - Emitted by Actor implementation when state changes occur
-// - Consumed by Node for monitoring callbacks
-// - Consumed by observability systems (metrics, tracing, logging)
-// - Enables location-transparent monitoring (Erlang-style)
-//
-// ## Design Decisions
-// - Proto-based for distributed type safety across nodes
-// - event_type as oneof for type-safe event variants
-// - Timestamp for event ordering and time-travel debugging
-// - Extensible for future event types without breaking changes
-//
-// ## Usage
-// ```rust
-// // Actor emits event
-//
-//	let event = ActorLifecycleEvent {
-//	    actor_id: "worker@node1".to_string(),
-//	    timestamp: Some(Timestamp::now()),
-//	    event_type: Some(actor_lifecycle_event::EventType::Terminated(
-//	        ActorTerminated { reason: "normal".to_string() }
-//	    )),
-//	};
-//
-// node.handle_lifecycle_event(event).await?;
-// ```
+// `event_type` is a oneof so each variant is type-safe. `timestamp` orders events.
 type ActorLifecycleEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Actor that emitted this event
@@ -6197,16 +5544,7 @@ func (*ActorLifecycleEvent_Failed) isActorLifecycleEvent_EventType() {}
 
 func (*ActorLifecycleEvent_Migrating) isActorLifecycleEvent_EventType() {}
 
-// Actor created (construction complete, not yet started)
-//
-// ## Purpose
-// Emitted after Actor::new() completes successfully.
-//
-// ## State Transition
-// [none] -> Created
-//
-// ## Supervisor Action
-// None (waiting for activation)
+// Actor constructed but not started. State: none -> Created. No supervisor action.
 type ActorCreated struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -6243,16 +5581,7 @@ func (*ActorCreated) Descriptor() ([]byte, []int) {
 	return file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP(), []int{54}
 }
 
-// Actor starting (spawning message processing task)
-//
-// ## Purpose
-// Emitted when Actor::start() is called, before tokio::spawn().
-//
-// ## State Transition
-// Created -> Starting
-//
-// ## Supervisor Action
-// None (normal startup)
+// Actor is spawning its message-processing task. State: Created -> Starting. No supervisor action.
 type ActorStarting struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -6289,16 +5618,7 @@ func (*ActorStarting) Descriptor() ([]byte, []int) {
 	return file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP(), []int{55}
 }
 
-// Actor activated (ready to process messages)
-//
-// ## Purpose
-// Emitted after actor's message loop starts and on_activate() hook completes.
-//
-// ## State Transition
-// Starting -> Activated
-//
-// ## Supervisor Action
-// None (actor running normally)
+// Message loop is running and the on_activate hook finished. State: Starting -> Activated.
 type ActorActivated struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -6335,16 +5655,7 @@ func (*ActorActivated) Descriptor() ([]byte, []int) {
 	return file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP(), []int{56}
 }
 
-// Actor deactivating (graceful shutdown initiated)
-//
-// ## Purpose
-// Emitted when actor receives shutdown signal or supervisor requests stop.
-//
-// ## State Transition
-// Activated -> Deactivating
-//
-// ## Supervisor Action
-// None (expected shutdown)
+// Graceful shutdown began (shutdown signal or supervisor stop). State: Activated -> Deactivating.
 type ActorDeactivating struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Why deactivation was initiated
@@ -6391,16 +5702,7 @@ func (x *ActorDeactivating) GetReason() string {
 	return ""
 }
 
-// Actor deactivated (shutdown complete, but not destroyed)
-//
-// ## Purpose
-// Emitted after on_deactivate() hook completes. Actor can be reactivated.
-//
-// ## State Transition
-// Deactivating -> Deactivated
-//
-// ## Supervisor Action
-// None (actor cleanly stopped, can be restarted if needed)
+// Shutdown finished and the on_deactivate hook ran; the actor can be reactivated. State: Deactivating -> Deactivated.
 type ActorDeactivated struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Why deactivation occurred
@@ -6446,23 +5748,11 @@ func (x *ActorDeactivated) GetReason() string {
 	return ""
 }
 
-// Actor terminated (permanently stopped, not restartable)
+// Actor stopped for good (not restartable). Triggers monitor callbacks (NotifyActorDown).
 //
-// ## Purpose
-// Emitted when actor's task completes normally (loop exits without error).
-// Triggers monitoring callbacks (NotifyActorDown).
-//
-// ## State Transition
-// Activated|Deactivating -> Terminated
-//
-// ## Supervisor Action
-// - If restart strategy allows, restart actor
-// - Notify all monitors (local + remote via NotifyActorDown RPC)
-//
-// ## Design Notes
-// - reason="normal": Graceful shutdown completed
-// - reason="shutdown": Supervisor-initiated shutdown
-// - reason="killed": Forcefully terminated
+// State: Activated or Deactivating -> Terminated. Supervisor: restarts per strategy if allowed
+// and notifies all monitors, local and remote.
+// `reason` is "normal" (graceful), "shutdown" (supervisor-initiated) or "killed" (forced).
 type ActorTerminated struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Termination reason
@@ -6511,23 +5801,11 @@ func (x *ActorTerminated) GetReason() string {
 	return ""
 }
 
-// Actor failed (crashed, needs supervision action)
+// Actor crashed (panic or error return). Triggers the supervisor's restart logic and monitors.
 //
-// ## Purpose
-// Emitted when actor's task panics or returns error. Triggers supervision
-// restart logic and monitoring callbacks.
-//
-// ## State Transition
-// Activated -> Failed
-//
-// ## Supervisor Action
-// - Apply restart strategy (OneForOne, OneForAll, RestForOne)
-// - Notify all monitors with error details
-// - Increment failure counter for escalation
-//
-// ## Design Notes
-// - error: Full panic/error message for debugging
-// - Supervision tree decides whether to restart based on restart strategy
+// State: Activated -> Failed. Supervisor: applies the restart strategy, notifies monitors with
+// the error and increments the failure counter used for escalation.
+// `error` is the full panic or error message, for debugging.
 type ActorFailed struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Error/panic message
@@ -6586,21 +5864,10 @@ func (x *ActorFailed) GetStackTrace() string {
 	return ""
 }
 
-// Actor migrating (moving to different node)
+// A mobile actor started moving to another node. `target_node` is the destination.
 //
-// ## Purpose
-// Emitted when mobile agent starts migration to another node.
-//
-// ## State Transition
-// Activated -> Migrating
-//
-// ## Supervisor Action
-// - Update actor location in registry
-// - If migration fails, restart on original node
-//
-// ## Design Notes
-// - target_node: Destination node address (e.g., "node2")
-// - Future: Add migration_id for tracking migration progress
+// State: Activated -> Migrating. The registry location is updated; if migration fails the actor
+// restarts on its original node.
 type ActorMigrating struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Target node where actor is migrating
@@ -6646,26 +5913,13 @@ func (x *ActorMigrating) GetTargetNode() string {
 	return ""
 }
 
-// Request to monitor an actor (Erlang-style)
+// Ask the node hosting `actor_id` to watch it for `supervisor_id`.
 //
-// ## Purpose
-// Establishes a monitor from `supervisor_id` to `actor_id` on the **node that hosts
-// `actor_id`**. When that actor terminates, that node runs termination handling and
-// delivers a `__DOWN__` **mailbox message** to `supervisor_id` (same Erlang semantics
-// as `{'DOWN', Ref, process, Pid, Reason}`), routing remotely via `ActorService` when
-// the supervisor lives on another node.
-//
-// ## Erlang Philosophy
-// Equivalent to: Ref = erlang:monitor(process, Pid)
-// Works the same for local and remote processes (location transparent).
-//
-// ## Design Notes
-//   - actor_id: Canonical actor ID for the actor to monitor
-//   - supervisor_id: Canonical actor ID of the process that receives `__DOWN__` in its mailbox
-//   - supervisor_callback: **Reserved / wire compatibility.** The Rust server implementation
-//     does not use this field today; DOWN is sent with `ActorRegistry::tell` to `supervisor_id`.
-//     Clients should still populate it per validation (e.g. supervisor node's ActorService URL)
-//     for forward compatibility with a possible push-style callback path.
+// When the actor terminates, that node delivers a `__DOWN__` mailbox message to `supervisor_id`
+// (like Erlang's {'DOWN', Ref, process, Pid, Reason}), routing through ActorService if the
+// supervisor is on another node. Both ids are canonical actor ids.
+// `supervisor_callback` is not used by the server today (DOWN goes through `ActorRegistry::tell`);
+// clients still fill it to satisfy validation and for a future push-style callback.
 type MonitorActorRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	RequestId          string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -6736,15 +5990,10 @@ func (x *MonitorActorRequest) GetSupervisorCallback() string {
 
 // Response to MonitorActor request
 //
-// ## Purpose
-// Returns a monitor reference that can be used to demonitor in future.
-//
-// ## Erlang Philosophy
-// Equivalent to the Ref returned by erlang:monitor(process, Pid).
+// Returns a monitor reference; pass it to DemonitorActor to cancel the monitor.
 //
 // ## Design Notes
-// - monitor_ref: Unique ID for this monitoring link (ULID)
-// - Can be used for future demonitor() operation
+// - monitor_ref: unique ID (ULID) of this monitoring link, accepted by DemonitorActor
 type MonitorActorResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -6799,7 +6048,6 @@ func (x *MonitorActorResponse) GetMonitorRef() string {
 
 // Request to remove a monitor (Erlang demonitor/1 equivalent)
 //
-// ## Purpose
 // Cancels a monitor previously established via MonitorActor on the node that hosts
 // the **monitored** actor (`actor_id`). The caller must supply the same `monitor_ref`
 // returned by MonitorActor.
@@ -6871,24 +6119,11 @@ func (x *DemonitorActorRequest) GetMonitorRef() string {
 	return ""
 }
 
-// Notification that a monitored actor has terminated
+// Sent by the node hosting a monitored actor to the supervisor's node when the actor terminates.
+// Internal: user code does not send it.
 //
-// ## Purpose
-// Sent by the node hosting the actor to the supervisor when actor terminates.
-// This is an internal message, not typically sent by user code.
-//
-// ## Erlang Philosophy
-// Equivalent to receiving: {'DOWN', Ref, process, Pid, Reason}
-// Supervisor receives this asynchronously when monitored actor exits.
-//
-// ## Design Notes
-// - actor_id: The actor that terminated
-// - supervisor_id: The supervisor that was monitoring (for routing)
-// - reason: Why actor terminated:
-//   - "normal": Graceful shutdown
-//   - "shutdown": Supervisor-initiated shutdown
-//   - "killed": Forcefully terminated
-//   - Error message: Crash reason (e.g., "panic: index out of bounds")
+// `reason` is "normal", "shutdown", "killed", or a crash message such as
+// "panic: index out of bounds".
 type ActorDownNotification struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	ActorId      string                 `protobuf:"bytes,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
@@ -6972,7 +6207,6 @@ func (x *ActorDownNotification) GetIsLinkSignal() bool {
 
 // Request to batch-check actor states — used by stale-monitor GC task
 //
-// ## Purpose
 // Efficiently checks the lifecycle state of multiple actors in a single RPC call.
 // Used by the background monitor GC task to detect stale monitor entries for actors
 // that no longer exist on their hosting node.
@@ -7084,30 +6318,8 @@ func (x *GetActorStatesResponse) GetStates() map[string]ActorState {
 	return nil
 }
 
-// / Actor link for two-way death propagation
-// /
-// / ## Purpose
-// / Represents a link between two actors. When one actor dies, the linked actor
-// / automatically dies (cascading failure). This is the foundation for supervision trees.
-// /
-// / ## Erlang Philosophy
-// / Equivalent to Erlang's `link/1` - creates a bidirectional link between processes.
-// / If either process dies abnormally, the other dies too.
-// /
-// / ## Design Notes
-// / - Links are bidirectional (if A links to B, B is linked to A)
-// / - Links propagate death (if A dies, B dies; if B dies, A dies)
-// / - Links are used internally by supervision (parent-child relationships)
-// / - Links can also be created explicitly via API
-// /
-// / ## Example
-// / ```rust
-// / // Link two actors
-// / node.link("actor-1", "actor-2").await?;
-// /
-// / // If actor-1 dies abnormally, actor-2 automatically dies
-// / // If actor-2 dies abnormally, actor-1 automatically dies
-// / ```
+// / A two-way link between two actors: if either dies abnormally, the other dies too. Supervision
+// / creates links for parent-child relationships; they can also be created through the API.
 type ActorLink struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// / First actor in the link
@@ -7180,30 +6392,8 @@ func (x *ActorLink) GetMetadata() map[string]string {
 	return nil
 }
 
-// / Link two actors (Erlang link/1 equivalent)
-// /
-// / ## Purpose
-// / Creates a bidirectional link between two actors. When one actor dies abnormally,
-// / the linked actor automatically dies (cascading failure).
-// /
-// / ## Erlang Philosophy
-// / Equivalent to Erlang's `link(Pid)` - creates bidirectional link.
-// / If either process dies abnormally, the other dies too.
-// /
-// / ## Design Notes
-// / - Links are bidirectional (if A links to B, B is linked to A)
-// / - Links only propagate abnormal deaths (not "normal" shutdowns)
-// / - Links are used internally by supervision (parent-child relationships)
-// / - Links can be created explicitly via this API
-// /
-// / ## Example
-// / ```rust
-// / // Link two actors
-// / node.link("actor-1", "actor-2").await?;
-// /
-// / // If actor-1 dies abnormally, actor-2 automatically dies
-// / // If actor-2 dies abnormally, actor-1 automatically dies
-// / ```
+// / Link two actors (Erlang link/1). Links are two-way and carry only abnormal deaths, not "normal"
+// / shutdowns. Supervision uses them for parent-child relationships; they can also be made here.
 type LinkActorRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -7319,12 +6509,8 @@ func (x *LinkActorResponse) GetSuccess() bool {
 
 // / Unlink two actors (Erlang unlink/1 equivalent)
 // /
-// / ## Purpose
 // / Removes the bidirectional link between two actors. After unlinking,
 // / actors can die independently without cascading failures.
-// /
-// / ## Erlang Philosophy
-// / Equivalent to Erlang's `unlink(Pid)` - removes bidirectional link.
 type UnlinkActorRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -7566,7 +6752,6 @@ func (x *CheckActorExistsResponse) GetIsVirtual() bool {
 
 // Request to ask an actor via HTTP-like interface (FaaS-style)
 //
-// ## Purpose
 // Enables ask-style requests to actors via HTTP GET/POST/PUT routes.
 // The tenant_id, namespace, and actor_type are extracted from the HTTP path.
 //
@@ -7775,7 +6960,6 @@ func (x *AskReplyRequest) GetActorName() string {
 
 // Response from asking an actor
 //
-// ## Purpose
 // Returns the result of an actor ask request.
 type AskReplyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -7869,35 +7053,11 @@ func (x *AskReplyResponse) GetErrorMessage() string {
 
 // Lifecycle event filter for subscribers
 //
-// ## Purpose
 // Defines what events a subscriber wants to receive. Supports filtering by:
 // - Event types (Created, Terminated, Failed, etc.)
 // - Actor ID patterns (regex)
 // - Node ID patterns (regex)
 // - Custom tags
-//
-// ## Examples
-// ```
-// // Prometheus exporter - only care about actor spawn/terminate for counts
-//
-//	EventFilter {
-//	  event_types: [ACTOR_CREATED, ACTOR_TERMINATED, ACTOR_FAILED]
-//	}
-//
-// // Tracing system - want all events for specific actor group
-//
-//	EventFilter {
-//	  actor_id_pattern: "worker-.*@node1"
-//	  event_types: [ACTOR_ACTIVATED, ACTOR_DEACTIVATED]
-//	}
-//
-// // Monitoring dashboard - all critical events across cluster
-//
-//	EventFilter {
-//	  event_types: [ACTOR_FAILED, ACTOR_MIGRATING]
-//	}
-//
-// ```
 type LifecycleEventFilter struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Subscription ID (ULID, generated by subscriber)
@@ -8003,55 +7163,11 @@ func (x *LifecycleEventFilter) GetDropPolicy() DropPolicy {
 	return DropPolicy_DROP_POLICY_UNSPECIFIED
 }
 
-// Virtual Actor Lifecycle (Orleans-inspired)
+// Activation metadata for a virtual actor (one that is always addressable but only in memory on
+// demand): activation timestamps, counts, idle timeout and pending messages.
 //
-// ## Purpose
-// Tracks activation/deactivation state for virtual actors (actors that exist virtually,
-// activated on-demand). Virtual actors are always addressable but not always in memory.
-//
-// ## When Used
-// Only present when actor has VirtualActorFacet attached (opt-in pattern).
-// Regular actors (explicit creation) don't have this lifecycle tracking.
-//
-// ## Design Decision
-// Virtual actor lifecycle is tracked separately from core ActorState to maintain
-// simplicity: core actors are explicit, virtual actors are opt-in via facet.
-//
-// ## Example
-// ```protobuf
-//
-//	Actor {
-//	  actor_id: "user-123"
-//	  state: ACTOR_STATE_INACTIVE  // Virtual actor, not in memory
-//	  facets: [
-//	    Facet {
-//	      type: "virtual_actor"
-//	      config: {
-//	        "idle_timeout": "5m",
-//	        "activation_strategy": "lazy"
-//	      }
-//	    }
-//	  ]
-//	}
-//
-// ```
-// Virtual Actor Lifecycle Metadata
-//
-// ## Purpose
-// Provides metadata about virtual actor activation/deactivation (timestamps, counts, etc.).
-// This is METADATA only - the actual lifecycle state is tracked in Actor.state (ActorState enum).
-//
-// ## Design Decision
-// All actors (virtual or not) use the same ActorState enum for state consistency.
-// VirtualActorLifecycle provides additional metadata useful for virtual actors:
-// - Activation timestamps (for monitoring/debugging)
-// - Activation counts (for metrics)
-// - Idle timeout configuration
-// - Pending message counts
-//
-// ## Usage
-// - Actor.state: Source of truth for lifecycle state (CREATING, ACTIVE, INACTIVE, etc.)
-// - VirtualActorLifecycle: Optional metadata for virtual actors only
+// Present only when the VirtualActorFacet is attached. This is metadata; the actual lifecycle
+// state is `Actor.state` (ActorState), the same enum for every actor.
 type VirtualActorLifecycle struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Last time actor was activated (loaded into memory)
@@ -8127,22 +7243,7 @@ func (x *VirtualActorLifecycle) GetPendingMessageCount() uint32 {
 
 // Virtual Actor Configuration (for VirtualActorFacet)
 //
-// ## Purpose
 // Configuration for virtual actor behavior (activation strategy, idle timeout, etc.)
-//
-// ## Usage
-// This config is stored in the VirtualActorFacet's config map:
-// ```protobuf
-//
-//	Facet {
-//	  type: "virtual_actor"
-//	  config: {
-//	    "idle_timeout": "5m",
-//	    "activation_strategy": "lazy"
-//	  }
-//	}
-//
-// ```
 //
 // ## Design Decision
 // Config is stored as string map in Facet (simplicity, flexibility).
@@ -8561,26 +7662,13 @@ func (x *ActorHealth) GetFailureReason() string {
 	return ""
 }
 
-// Complete specification for spawning or reactivating any actor.
+// Everything needed to spawn or reactivate an actor, whether from TOML app-config, SDK
+// annotations, gRPC or virtual-actor reactivation.
 //
-// ## Purpose
-// Single source of truth for all information needed to spawn an actor, whether
-// from TOML app-config, SDK annotations, gRPC, or virtual actor reactivation.
-// Replaces the fragmented triple of (init_config_template, initial_state, labels)
-// and the VirtualActorDefinitionRegistration intermediary.
-//
-// ## Design
-// - node_id is NOT included: ActorFactory always resolves local_node_id at spawn time.
-// - tenant_id is overridden from JWT at request time if available.
-// - args map is the canonical user-supplied init payload: becomes "args" key in WASM init().
-// - facets carry the full facet declaration (type, config, priority) verbatim from ChildSpec.
-//
-// ## Usage
-// - TOML ChildSpec → ActorSpawnSpec via actor_spawn_spec_from_child_spec()
-// - SDK annotations → ActorSpawnSpec built from behavior + declared facets
-// - VirtualActorMetadata stores ActorSpawnSpec as its spec field
-// - ActorBuilder.from_spec() accepts ActorSpawnSpec
-// - ActorFactory.spawn_actor() accepts ActorSpawnSpec
+// - `node_id` is absent: ActorFactory always uses the local node at spawn time.
+// - `tenant_id` is overridden from the JWT at request time when available.
+// - `args` is the user-supplied init payload; it becomes the "args" key in the WASM guest's init().
+// - `facets` carries the declared facets (type, config, priority) as written in ChildSpec.
 type ActorSpawnSpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Instance name + behavior class (namespace and tenant added in fields below).

@@ -18,29 +18,16 @@
 
 //! JWT Validation Helpers
 //!
-//! ## Purpose
 //! Provides shared JWT validation logic for both gRPC (AuthInterceptor) and HTTP
 //! (Axum gateway) authentication. Centralizes token parsing, validation, and
 //! claim extraction.
-//!
-//! ## Usage
-//! ```rust,ignore
-//! use plexspaces_grpc_middleware::jwt::{validate_bearer_token_with_keypair, JwtClaims};
-//!
-//! // From HTTP Authorization header
-//! let claims = validate_bearer_token_with_keypair(&key_pair, Some("Bearer eyJ..."))?;
-//! println!("Tenant: {}", claims.tenant_id);
-//!
-//! // Or just the token (without Bearer prefix)
-//! let claims = validate_jwt_token_with_keypair(&key_pair, "eyJ...")?;
-//! ```
 
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use plexspaces_common::RequestContextExt;
 
 use plexspaces_common::{
-    allowed_namespaces_header_value, namespace_grant_covers, ADMIN_HEADER, NAMESPACE_HEADER,
-    GROUPS_HEADER, ROLES_HEADER, TENANT_HEADER, USER_ID_HEADER,
+    allowed_namespaces_header_value, namespace_grant_covers, ADMIN_HEADER, GROUPS_HEADER,
+    NAMESPACE_HEADER, ROLES_HEADER, TENANT_HEADER, USER_ID_HEADER,
 };
 
 use crate::jwt_keys::JwtKeyPair;
@@ -121,7 +108,9 @@ pub fn cap_requested_namespaces(
         let target_covers =
             target.is_none_or(|(held, admin)| namespace_grant_covers(held, admin, entry));
         if !minter.allows_namespace(request_tenant, entry) || !target_covers {
-            return Err(NamespaceGrantDenied { entry: entry.clone() });
+            return Err(NamespaceGrantDenied {
+                entry: entry.clone(),
+            });
         }
     }
     let mut granted = requested.to_vec();
@@ -199,24 +188,8 @@ impl JwtClaimsExt for JwtClaims {
 
     /// Convert JWT claims to RequestContext
     ///
-    /// ## Purpose
     /// Creates a properly-constructed `RequestContext` from validated JWT claims.
     /// This is the canonical way to convert authentication info to request context.
-    ///
-    /// ## Arguments
-    /// * `namespace` - Namespace from request (path, header, or default)
-    /// * `auth_enabled` - Whether authentication is enabled (from SecurityConfig)
-    ///
-    /// ## Returns
-    /// `RequestContext` with tenant_id from JWT, user_id from sub, and admin flag.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// use plexspaces_grpc_middleware::jwt::{validate_bearer_token_with_keypair, JwtClaims};
-    ///
-    /// let claims = validate_bearer_token_with_keypair(&key_pair, Some("Bearer eyJ..."))?;
-    /// let ctx = claims.to_request_context("my-namespace".to_string(), true);
-    /// ```
     fn to_request_context(
         &self,
         namespace: String,
@@ -235,13 +208,9 @@ impl JwtClaimsExt for JwtClaims {
 
     /// Convert JWT claims to RequestContext with default namespace
     ///
-    /// ## Purpose
     /// Convenience method when namespace is not available from request.
     /// Uses empty string as namespace.
-    fn to_request_context_default(
-        &self,
-        auth_enabled: bool,
-    ) -> plexspaces_common::RequestContext {
+    fn to_request_context_default(&self, auth_enabled: bool) -> plexspaces_common::RequestContext {
         self.to_request_context(String::new(), auth_enabled)
     }
 }
@@ -289,7 +258,8 @@ pub fn forward_identity(from: &axum::http::HeaderMap, to: &mut tonic::metadata::
         .get(NAMESPACE_HEADER)
         .and_then(|v| v.to_str().ok())
         .filter(|ns| plexspaces_common::validate_namespace_name(ns).is_ok());
-    if let Some(value) = namespace.and_then(|ns| tonic::metadata::MetadataValue::try_from(ns).ok()) {
+    if let Some(value) = namespace.and_then(|ns| tonic::metadata::MetadataValue::try_from(ns).ok())
+    {
         to.insert(NAMESPACE_HEADER, value);
     }
 }
@@ -435,7 +405,10 @@ pub(crate) fn validate_es256_token(
     reject_node_token(&claims)?;
 
     if claims.tenant_id.is_empty() {
-        return Err(JwtRejection::new(RejectionKind::Refused, "token has no tenant_id claim"));
+        return Err(JwtRejection::new(
+            RejectionKind::Refused,
+            "token has no tenant_id claim",
+        ));
     }
 
     Ok(claims)
@@ -458,7 +431,10 @@ pub(crate) mod test_support {
     /// `kind` nor any environment hint.
     pub(crate) fn assert_client_reason(message: &str, kind: ErrorKind, reason: &str) {
         assert_eq!(message, reason);
-        assert!(!message.contains(&Error::from(kind).to_string()), "{message:?}");
+        assert!(
+            !message.contains(&Error::from(kind).to_string()),
+            "{message:?}"
+        );
         assert!(!message.contains("PLEXSPACES"), "{message:?}");
     }
 }
@@ -472,7 +448,10 @@ pub(crate) fn reject_node_token(claims: &JwtClaims) -> Result<(), JwtRejection> 
             .iter()
             .any(|a| a == crate::node_token::NODE_TOKEN_AUDIENCE)
     {
-        return Err(JwtRejection::new(RejectionKind::Refused, "a node token is not a user token"));
+        return Err(JwtRejection::new(
+            RejectionKind::Refused,
+            "a node token is not a user token",
+        ));
     }
     Ok(())
 }
@@ -603,7 +582,12 @@ mod tests {
         assert_eq!(to.get("x-admin").unwrap(), "false");
         assert_eq!(to.get("x-allowed-namespaces").unwrap(), "a");
         assert_eq!(to.get("x-namespace").unwrap(), "a");
-        for dropped in ["x-user-roles", "x-user-groups", "x-node-caller", "authorization"] {
+        for dropped in [
+            "x-user-roles",
+            "x-user-groups",
+            "x-node-caller",
+            "authorization",
+        ] {
             assert!(to.get(dropped).is_none(), "{dropped} must not be forwarded");
         }
     }
@@ -612,15 +596,23 @@ mod tests {
     fn forward_identity_forwards_only_a_valid_text_namespace() {
         let forwarded = |value: &[u8]| {
             let mut from = axum::http::HeaderMap::new();
-            from.insert("x-namespace", axum::http::HeaderValue::from_bytes(value).unwrap());
+            from.insert(
+                "x-namespace",
+                axum::http::HeaderValue::from_bytes(value).unwrap(),
+            );
             let mut to = tonic::metadata::MetadataMap::new();
             forward_identity(&from, &mut to);
-            to.get("x-namespace").map(|v| v.to_str().unwrap().to_string())
+            to.get("x-namespace")
+                .map(|v| v.to_str().unwrap().to_string())
         };
         assert_eq!(forwarded(b"ns-1").as_deref(), Some("ns-1"));
         // An empty value is a statement ("no namespace named") and is kept.
         assert_eq!(forwarded(b"").as_deref(), Some(""));
-        assert_eq!(forwarded(b"a b"), None, "characters outside the namespace charset");
+        assert_eq!(
+            forwarded(b"a b"),
+            None,
+            "characters outside the namespace charset"
+        );
         assert_eq!(forwarded(b"a/b"), None);
         assert_eq!(forwarded(&[0xff, 0xfe]), None, "not text");
     }
@@ -632,7 +624,10 @@ mod tests {
         assert!(claims.reaches_named_namespace(""));
         assert!(claims.reaches_named_namespace("a"));
         assert!(!claims.reaches_named_namespace("b"));
-        assert!(!claims_with("t1", &[]).reaches_named_namespace("a"), "no namespaces, no reach");
+        assert!(
+            !claims_with("t1", &[]).reaches_named_namespace("a"),
+            "no namespaces, no reach"
+        );
     }
 
     #[test]
@@ -642,13 +637,19 @@ mod tests {
         let headers = claims.identity_headers();
         assert_eq!(headers.get("x-allowed-namespaces").unwrap(), "ok");
         claims.namespaces = strings(&["a,*"]);
-        assert!(claims.identity_headers().get("x-allowed-namespaces").is_none());
+        assert!(claims
+            .identity_headers()
+            .get("x-allowed-namespaces")
+            .is_none());
     }
 
     #[test]
     fn the_forwarded_headers_are_a_subset_of_the_identity_headers() {
         for name in FORWARDED_IDENTITY_HEADERS {
-            assert!(IDENTITY_HEADERS.contains(&name), "{name} is not an identity header");
+            assert!(
+                IDENTITY_HEADERS.contains(&name),
+                "{name} is not an identity header"
+            );
         }
         assert!(
             !FORWARDED_IDENTITY_HEADERS.contains(&plexspaces_actor::NODE_CALL_KIND_HEADER),
@@ -776,8 +777,12 @@ mod tests {
         if let Some(nbf) = nbf {
             claims["nbf"] = nbf.into();
         }
-        jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::ES256), &claims, kp.encoding_key())
-            .unwrap()
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::ES256),
+            &claims,
+            kp.encoding_key(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -822,14 +827,16 @@ mod tests {
         let cases = [
             (None, "missing credential"),
             (Some("Bearer garbage".to_string()), "invalid credential"),
-            (Some(format!("Bearer {signed_by_other}")), "invalid credential"),
+            (
+                Some(format!("Bearer {signed_by_other}")),
+                "invalid credential",
+            ),
             (Some(format!("Bearer {expired}")), "expired credential"),
             (Some(format!("Bearer {future}")), "expired credential"),
             (Some(format!("Bearer {node_token}")), "invalid credential"),
         ];
         for (header, reason) in cases {
-            let rejection =
-                validate_bearer_token_with_keypair(&kp, header.as_deref()).unwrap_err();
+            let rejection = validate_bearer_token_with_keypair(&kp, header.as_deref()).unwrap_err();
             assert_eq!(rejection.message(), reason, "{header:?}");
             assert_eq!(rejection.to_string(), reason);
         }
@@ -838,7 +845,11 @@ mod tests {
     #[test]
     fn signing_with_a_pair_succeeds_and_reports_a_typed_error_type() {
         let kp = key_pair();
-        let claims = JwtClaims { tenant_id: "t".into(), exp: i64::MAX / 2, ..Default::default() };
+        let claims = JwtClaims {
+            tenant_id: "t".into(),
+            exp: i64::MAX / 2,
+            ..Default::default()
+        };
         assert!(sign_jwt_with_keypair(&kp, &claims).is_ok());
         let err: JwtSignError = jsonwebtoken::errors::Error::from(ErrorKind::InvalidToken).into();
         assert_eq!(err.to_string(), "failed to sign JWT: InvalidToken");
@@ -1022,8 +1033,9 @@ mod tests {
             )
             .unwrap();
         let payload = token.split('.').nth(1).unwrap();
-        let json = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
-            .unwrap();
+        let json =
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
+                .unwrap();
         let claims: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert!(claims.get("aud").is_none(), "{claims}");
         assert_eq!(claims["jti"], "tok-1");
@@ -1062,7 +1074,10 @@ mod tests {
     #[test]
     fn minter_cap_refuses_over_grants_and_sorts_the_rest() {
         let minter = with_namespaces(&["a", "b"], false, "t1");
-        assert_eq!(cap(&minter, None, &strings(&["b", "a", "b"])), Ok(strings(&["a", "b"])));
+        assert_eq!(
+            cap(&minter, None, &strings(&["b", "a", "b"])),
+            Ok(strings(&["a", "b"]))
+        );
         assert_eq!(cap(&minter, None, &[]), Ok(vec![]));
         assert_eq!(
             cap(&minter, None, &strings(&["a", "c"])),
@@ -1073,7 +1088,10 @@ mod tests {
             Err(NamespaceGrantDenied { entry: "*".into() })
         );
         let wildcard = with_namespaces(&["*"], false, "t1");
-        assert_eq!(cap(&wildcard, None, &strings(&["*", "x"])), Ok(strings(&["*", "x"])));
+        assert_eq!(
+            cap(&wildcard, None, &strings(&["*", "x"])),
+            Ok(strings(&["*", "x"]))
+        );
         let admin = with_namespaces(&[], true, "t1");
         assert_eq!(cap(&admin, None, &strings(&["*"])), Ok(strings(&["*"])));
     }
@@ -1093,7 +1111,10 @@ mod tests {
     #[test]
     fn grant_denied_names_the_entry() {
         let denied = NamespaceGrantDenied { entry: "c".into() };
-        assert_eq!(denied.to_string(), "namespace \"c\" exceeds the caller's own namespaces");
+        assert_eq!(
+            denied.to_string(),
+            "namespace \"c\" exceeds the caller's own namespaces"
+        );
     }
 
     #[test]
@@ -1123,7 +1144,10 @@ mod tests {
             Ok(strings(&["a"]))
         );
         let admin = with_namespaces(&[], true, "t1");
-        assert_eq!(cap(&admin, Some((&[], true)), &strings(&["*"])), Ok(strings(&["*"])));
+        assert_eq!(
+            cap(&admin, Some((&[], true)), &strings(&["*"])),
+            Ok(strings(&["*"]))
+        );
     }
 
     #[test]

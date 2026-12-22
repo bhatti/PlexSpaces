@@ -9,8 +9,8 @@
 //! Implemented by `plexspaces-elastic-pool`. Lives in `plexspaces-common` because the
 //! STATELESS_WORKER facet, which sits below service-traits, uses it.
 
-use async_trait::async_trait;
 use crate::RequestContext;
+use async_trait::async_trait;
 use std::time::Duration;
 
 /// Errors from elastic pool service operations.

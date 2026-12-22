@@ -27,9 +27,7 @@ use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{ActorId, RequestContextExt, ServiceLocator};
 use plexspaces_node::{default_node_config, Node, NodeId};
 use plexspaces_proto::{
-    actor::v1::{
-        ActorSpawnSpec, ActorVisibility, SpawnActorRequest,
-    },
+    actor::v1::{ActorSpawnSpec, ActorVisibility, SpawnActorRequest},
     common::v1::ActorIdentity,
     ActorService as ActorServiceTrait, ActorServiceServer,
 };
@@ -99,7 +97,11 @@ async fn test_spawn_actor_basic() {
     // Register a behavior so ActorFactory can create "test_actor" type actors
     use plexspaces_actor::behavior::MockBehavior;
     use plexspaces_actor::ServiceLocator;
-    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let behavior_registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     behavior_registry
         .register_simple(&behavior_scope(), "test", "test_actor", || {
             Box::pin(async move {
@@ -201,7 +203,11 @@ async fn test_spawn_remote_actor_wrong_node() {
     // Register behavior so ActorFactory can create "test_actor" type actors
     use plexspaces_actor::behavior::MockBehavior;
     use plexspaces_actor::ServiceLocator;
-    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let behavior_registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     behavior_registry
         .register_simple(&behavior_scope(), "test", "test_actor", || {
             Box::pin(async move {
@@ -242,7 +248,11 @@ async fn test_spawn_multiple_remote_actors() {
     // Register behavior so ActorFactory can create each actor type
     use plexspaces_actor::behavior::MockBehavior;
     use plexspaces_actor::ServiceLocator;
-    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let behavior_registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     for i in 0..3 {
         let type_name = format!("test_actor_{}", i);
         behavior_registry
@@ -304,7 +314,11 @@ async fn test_spawn_remote_actor_via_grpc() {
     );
 
     // Register a behavior so spawn can succeed
-    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let behavior_registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     behavior_registry
         .register_simple(&behavior_scope(), "test", "remote_test_actor", || {
             Box::pin(async move {
@@ -355,9 +369,7 @@ async fn test_spawn_remote_actor_via_grpc() {
 // =============================================================================
 
 use plexspaces_actor::ActorRef;
-use plexspaces_actor::{
-    Actor, ActorBuilder, ActorContext, BehaviorError, BehaviorType, Message,
-};
+use plexspaces_actor::{Actor, ActorBuilder, ActorContext, BehaviorError, BehaviorType, Message};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_services::actor_service::ActorServiceImpl;
 use tonic::transport::Server;
@@ -425,7 +437,11 @@ async fn start_test_server(node: Arc<Node>) -> String {
     });
 
     assert!(
-        plexspaces_test_utils::net::wait_until_listening(bound_addr, super::test_helpers::HANG_GUARD).await,
+        plexspaces_test_utils::net::wait_until_listening(
+            bound_addr,
+            super::test_helpers::HANG_GUARD
+        )
+        .await,
         "gRPC test server on {bound_addr} never listened"
     );
 
@@ -448,10 +464,16 @@ async fn test_node_route_local_message() {
     let actor_id = test_runtime_actor_id("test-actor", "node1");
     let mut mailbox_config = MailboxConfig::default();
     mailbox_config.capacity = 1000;
-    let (mailbox_inner, mut mailbox_rx) =
-        Mailbox::new(mailbox_config, actor_id.to_string(), String::new(), String::new(), None, None)
-            .await
-            .unwrap();
+    let (mailbox_inner, mut mailbox_rx) = Mailbox::new(
+        mailbox_config,
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let service_locator = node.service_locator().clone();
     let actor_ref = ActorRef::local(
@@ -459,7 +481,10 @@ async fn test_node_route_local_message() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -468,7 +493,10 @@ async fn test_node_route_local_message() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        service_locator.actor_registry().await.expect("actor registry"),
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry: Arc<plexspaces_actor::ActorRegistry> = node
@@ -495,7 +523,8 @@ async fn test_node_route_local_message() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     let message = create_routing_test_message(vec![1, 2, 3]);
     let result = actor_ref.tell(&ctx, message).await;
@@ -532,7 +561,10 @@ async fn test_node_route_remote_message() {
     let behavior = Box::new(CountingActor::new(notify.clone(), count.clone()));
     let actor_instance = ActorBuilder::new(behavior)
         .with_name("remote-actor")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     let actor_ref2 = spawn_actor_helper(&node2, actor_instance).await.unwrap();
@@ -567,7 +599,11 @@ async fn test_node_route_remote_message() {
         "".to_string(),
         "default".to_string(),
         "route-msg-node2".to_string(),
-        node1.service_locator().actor_registry().await.expect("actor registry"),
+        node1
+            .service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let tell_ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -661,7 +697,10 @@ async fn test_connection_pooling() {
     let behavior = Box::new(CountingActor::new(notify.clone(), count.clone()));
     let actor_instance = ActorBuilder::new(behavior)
         .with_name("pooled-actor")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     let actor_ref2 = spawn_actor_helper(&node2, actor_instance).await.unwrap();
@@ -696,7 +735,11 @@ async fn test_connection_pooling() {
         "".to_string(),
         "default".to_string(),
         "pool-node2".to_string(),
-        node1.service_locator().actor_registry().await.expect("actor registry"),
+        node1
+            .service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let tell_ctx = plexspaces_actor::RequestContext::new_without_auth(

@@ -34,7 +34,6 @@ pub(super) type AuthSnapshot = (bool, Option<Arc<JwtKeyPair>>);
 impl Node {
     /// Resolves the authentication setup of the node and installs its node credentials.
     ///
-    /// ## Purpose
     /// With authentication enabled the node needs one persistent JWT key (shared by token
     /// signing and verification), a safe transport for the node token, and the token source
     /// installed on the connection manager *before* the first outbound call.
@@ -71,7 +70,7 @@ impl Node {
     async fn resolve_auth_snapshot(&self) -> Result<AuthSnapshot, NodeError> {
         // A key error with authentication off is already logged by the resolver; the node starts.
         plexspaces_grpc_middleware::resolve_auth_snapshot(
-            self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator + Send + Sync>,
+            self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator + Send + Sync>
         )
         .await
         .map(|resolved| (resolved.auth_disabled, resolved.key_pair))
@@ -131,7 +130,9 @@ impl Node {
             .service_locator
             .get_grpc_connection_manager()
             .await
-            .ok_or_else(|| NodeError::ConfigError("GrpcConnectionManager is not initialized".into()))?;
+            .ok_or_else(|| {
+                NodeError::ConfigError("GrpcConnectionManager is not initialized".into())
+            })?;
         let allow_insecure = self
             .service_locator
             .get_runtime_config()
@@ -185,7 +186,12 @@ mod tests {
 
     #[test]
     fn only_loopback_ips_count_as_local() {
-        for local in ["127.0.0.1:8000", "127.0.0.1:0", "[::1]:8000", "127.1.2.3:80"] {
+        for local in [
+            "127.0.0.1:8000",
+            "127.0.0.1:0",
+            "[::1]:8000",
+            "127.1.2.3:80",
+        ] {
             assert!(bind_is_loopback(local), "{local}");
         }
         for public in [

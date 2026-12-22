@@ -87,11 +87,19 @@ fn other_registry_errors_become_send_failures() {
 
 #[test]
 fn a_full_mailbox_and_a_visibility_denial_keep_their_kind() {
-    let full = ActorRegistryError::MailboxFull { depth: 3, capacity: 4, retry_after_ms: 9 }
-        .into_ref_error(&target());
+    let full = ActorRegistryError::MailboxFull {
+        depth: 3,
+        capacity: 4,
+        retry_after_ms: 9,
+    }
+    .into_ref_error(&target());
     assert!(matches!(
         full,
-        ActorRefError::MailboxFull { depth: 3, capacity: 4, retry_after_ms: 9 }
+        ActorRefError::MailboxFull {
+            depth: 3,
+            capacity: 4,
+            retry_after_ms: 9
+        }
     ));
     let denied = ActorRegistryError::VisibilityDenied("no".to_string()).into_ref_error(&target());
     assert!(matches!(denied, ActorRefError::VisibilityDenied(m) if m == "no"));

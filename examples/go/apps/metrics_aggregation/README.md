@@ -2,6 +2,8 @@
 
 Production-grade metrics pipeline — Go WASM implementation.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 StatsD/OTLP-style metrics ingestion, tumbling window aggregation, cascading rollup (1s->1m->1h), Z-score anomaly detection, and alerting.
 
 ## Features

@@ -326,7 +326,9 @@ mod tests {
 
     #[test]
     fn test_managed_tap_has_no_host_device_yet() {
-        assert!(NetworkInterfaceConfig::managed_tap().host_dev_name.is_empty());
+        assert!(NetworkInterfaceConfig::managed_tap()
+            .host_dev_name
+            .is_empty());
     }
 
     fn with_id(vm_id: &str) -> VmConfig {
@@ -363,7 +365,10 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(
-                matches!(with_id(id).validate(), Err(FirecrackerError::InvalidId { .. })),
+                matches!(
+                    with_id(id).validate(),
+                    Err(FirecrackerError::InvalidId { .. })
+                ),
                 "{id:?}"
             );
         }
@@ -377,7 +382,10 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                matches!(config.validate(), Err(FirecrackerError::ConfigurationError(_))),
+                matches!(
+                    config.validate(),
+                    Err(FirecrackerError::ConfigurationError(_))
+                ),
                 "vcpu {vcpu}"
             );
         }
@@ -387,7 +395,10 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                matches!(config.validate(), Err(FirecrackerError::ConfigurationError(_))),
+                matches!(
+                    config.validate(),
+                    Err(FirecrackerError::ConfigurationError(_))
+                ),
                 "mem {mem}"
             );
         }
@@ -405,17 +416,24 @@ mod tests {
     fn test_validate_rejects_ids_that_would_be_spliced_into_rest_paths() {
         let mut config = VmConfig::default();
         config.rootfs.drive_id = "../machine-config".to_string();
-        assert!(matches!(config.validate(), Err(FirecrackerError::InvalidId { .. })));
+        assert!(matches!(
+            config.validate(),
+            Err(FirecrackerError::InvalidId { .. })
+        ));
 
         let mut config = VmConfig::default();
         config.network_interfaces = vec![NetworkInterfaceConfig {
             iface_id: "eth0/../x".to_string(),
             ..NetworkInterfaceConfig::managed_tap()
         }];
-        assert!(matches!(config.validate(), Err(FirecrackerError::InvalidId { .. })));
+        assert!(matches!(
+            config.validate(),
+            Err(FirecrackerError::InvalidId { .. })
+        ));
 
         let mut config = VmConfig::default();
-        config.network_interfaces = vec![NetworkInterfaceConfig::default_with_tap("-h".to_string())];
+        config.network_interfaces =
+            vec![NetworkInterfaceConfig::default_with_tap("-h".to_string())];
         assert!(matches!(
             config.validate(),
             Err(FirecrackerError::ConfigurationError(_))
@@ -424,8 +442,9 @@ mod tests {
 
     #[test]
     fn test_invalid_id_error_is_escaped_and_truncated() {
-        let message = FirecrackerError::invalid_id("VM", &format!("{}\nforged line", "a".repeat(500)))
-            .to_string();
+        let message =
+            FirecrackerError::invalid_id("VM", &format!("{}\nforged line", "a".repeat(500)))
+                .to_string();
         assert!(!message.contains('\n'));
         assert!(message.len() < 200);
     }

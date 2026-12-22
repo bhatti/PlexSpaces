@@ -1,267 +1,92 @@
-# TupleSpace - Linda-Style Coordination
+# plexspaces-tuplespace
 
-**Purpose**: Provides distributed shared memory abstraction with pattern matching for actor coordination.
+Linda-style shared space: actors coordinate by writing tuples and reading or taking them by
+pattern, without knowing each other. New to the idea? See [concepts](../../docs/concepts.md#tuplespace).
 
-## Overview
+Every space belongs to one `(tenant, namespace)`. Tuples never cross that boundary, in any backend.
 
-TupleSpace implements the Linda coordination model, enabling decoupled communication between actors through a shared space of tuples. Actors can write, read, and take tuples using pattern matching.
-
-## Key Components
-
-### TupleSpace
-
-Main tuplespace implementation:
-
-```rust
-// Obtained from a TupleSpaceFactory (or TupleSpace::with_tenant_namespace for in-memory use).
-// Holds the storage (memory or scoped backend), local watchers, operation counters, and its
-// tenant and namespace.
-pub struct TupleSpace { /* private */ }
+```mermaid
+flowchart LR
+  P[Producer actor] -->|write| S[TupleSpace]
+  S -->|read / take by pattern| C[Consumer actor]
+  F[TupleSpaceFactory] -->|space tenant, namespace| S
+  S --> M[(In-memory)]
+  S --> B[(Scoped storage: SQL, Redis, DynamoDB)]
 ```
 
-Operations: `write`, `read` (first match), `read_all`, `take` (first match), `take_all`, `count`,
-`exists`, `watch`, `eval`, `clear`, `stats`. Watchers receive `WatchEvent::Added` / `Removed`
-over a bounded channel; a watcher that stops draining loses events rather than blocking writers.
+## Key types
 
-### Tuple
+| Type | What it is |
+|------|------------|
+| `TupleSpace` | The space: `write`, `write_batch`, `read`, `read_all`, `take`, `take_all`, `count`, `exists`, `watch`, `eval`, `clear`, `stats` |
+| `Tuple`, `TupleField` | A list of fields: string, integer, float, boolean, binary, null. A tuple can carry a `Lease` (expiry) |
+| `Pattern`, `PatternField` | `Exact`, `Wildcard`, `Type`, or `Predicate` (a closure, so not serializable) |
+| `TupleSpaceFactory` | One per node. Returns the space for a `(tenant, namespace)`, created on first use |
+| `TupleSpaceProvider` | Trait for a scoped backend; `capabilities()` is a string map (`storage`, `leases`, ...) |
+| `LatticeTupleSpace` | Coordination-free replica built on CRDTs, merged by gossip |
 
-A tuple is a vector of fields:
-
-```rust
-pub struct Tuple {
-    fields: Vec<TupleField>,
-}
-
-pub enum TupleField {
-    String(String),
-    Integer(i64),
-    Float(OrderedFloat),
-    Boolean(bool),
-    Binary(Vec<u8>),
-    Null,
-}
-```
-
-### Pattern
-
-Pattern matching for tuple queries:
+## Use
 
 ```rust
-pub struct Pattern {
-    fields: Vec<PatternField>,
-}
+use plexspaces_tuplespace::{Pattern, PatternField, Tuple, TupleField, TupleSpace};
 
-pub enum PatternField {
-    Exact(TupleField),
-    Wildcard,
-    Type(FieldType),                                         // any value of a type
-    Predicate(Arc<dyn Fn(&TupleField) -> bool + Send + Sync>), // not serializable
-}
-```
-
-## Operations
-
-### Write
-
-Write a tuple to the space:
-
-```rust
-let tuple = Tuple::new(vec![
-    TupleField::String("result".to_string()),
+let space = TupleSpace::with_tenant_namespace("acme", "prod"); // in-memory
+space.write(Tuple::new(vec![
+    TupleField::String("result".into()),
     TupleField::Integer(42),
-]);
-tuplespace.write(tuple).await?;
-```
+])).await?;
 
-### Read
-
-Read the first tuple matching a pattern (non-destructive; `read_all` returns every match):
-
-```rust
 let pattern = Pattern::new(vec![
-    PatternField::Exact(TupleField::String("result".to_string())),
+    PatternField::Exact(TupleField::String("result".into())),
     PatternField::Wildcard,
 ]);
-let tuple: Option<Tuple> = tuplespace.read(pattern).await?;
+let peek = space.read(pattern.clone()).await?;   // Option<Tuple>, stays in the space
+let taken = space.take(pattern).await?;          // Option<Tuple>, removed
 ```
 
-### Take
+- `read` and `take` return at once; use `watch` to wait for new tuples. A watcher receives
+  `WatchEvent::Added` / `Removed` on a bounded channel and loses events if it stops draining.
+- `take` is atomic on every backend: concurrent takers never get the same tuple.
+- `write_batch` is all-or-nothing on in-memory, SQL and Redis. DynamoDB writes 25-item chunks and
+  is not atomic.
 
-Take the first matching tuple (destructive; `take_all` removes every match):
+Actors normally get their space from `ActorContext::get_tuplespace()`.
 
-```rust
-let tuple: Option<Tuple> = tuplespace.take(pattern).await?;
-```
+## Storage backends
 
-## Storage Backends and the Factory
+Pick one with `runtime.tuplespace_provider.provider_type` in the release config
+(`sqlite`, `postgres`, `redis`, `dynamodb`); unset means in-memory.
+`create_tuplespace_factory_from_runtime` builds the factory. SQL providers reuse
+`runtime.db.connection_string` unless they carry their own.
 
-Spaces are scoped to a `(tenant, namespace)` pair. A `TupleSpaceFactory` hands out one space per
-pair and decides where tuples live; spaces of different tenants or namespaces never see each
-other's tuples, in any backend.
-
-```rust
-// Unset provider: in-memory spaces
-let factory = TupleSpaceFactory::in_memory();
-let space = factory.space("tenant", "namespace");
-
-// Provider chosen by RuntimeConfig.tuplespace_provider (shared database for SQL providers)
-let factory = create_tuplespace_factory_from_runtime(&runtime_config).await?;
-```
-
-Release YAML:
-
-```yaml
-runtime:
-  db:
-    connection_string: "sqlite://./plexspaces.db?mode=rwc"   # also used by SQL providers
-  tuplespace_provider:
-    provider_type: sqlite   # sqlite | postgres | redis | dynamodb
-```
-
-| Provider | Feature | Layout |
-|----------|---------|--------|
-| In-memory (unset) | none | per-space `Vec`, lost on restart |
+| Backend | Cargo feature | Layout |
+|---------|---------------|--------|
+| In-memory | none | per-space `Vec`, lost on restart |
 | SQLite / PostgreSQL | `sql-backend` | shared `tuples` table with `tenant_id`, `namespace` columns |
-| Redis | `redis-backend` | per-scope keys and sorted index, scoped pub/sub channel |
+| Redis | `redis-backend` | per-scope keys, sorted index, pub/sub channel for watches |
 | DynamoDB | `ddb-backend` | partition key = scope, sort key = creation time and id |
 
-`take` is atomic on every backend: concurrent takers never receive the same tuple.
+Tenant and namespace are percent-encoded in Redis and DynamoDB keys, so a value containing `:`
+or `#` cannot address another scope. Storage-level reads with a timeout poll with exponential backoff (10 ms to 500 ms).
 
-`write_batch` stores the whole batch or none on in-memory, SQL and Redis; DynamoDB applies 25-item chunks and is not atomic. `TupleSpaceProvider::write_batch` is a required method (no looping default).
+## CRDT lattices
 
-## Usage Examples
+`crdt` holds lattices whose `merge` is associative, commutative and idempotent:
+`LWWLattice`, `SetLattice`, `OrSetLattice` (add wins over a concurrent remove), `CounterLattice`,
+`MaxLattice`, `MinLattice`, `MapLattice`, `PairLattice` and `VectorClock`.
+`TupleSpaceGossiper` merges two `LatticeTupleSpace` replicas on a timer. A `take` on a lattice
+space is local, so two replicas can both take the same tuple until they merge.
 
-### Basic Coordination
+## Dependencies and dependents
 
-```rust
-use plexspaces_tuplespace::{TupleSpace, Tuple, Pattern, TupleField, PatternField};
+- Uses `plexspaces-proto`, `plexspaces-common` (key-segment encoding), `plexspaces-db` (SQL
+  migrations, `sql-backend` only), and `sqlx`, `redis` or `aws-sdk-dynamodb` per feature.
+- Used by `plexspaces-actor` (`ActorContext`), `plexspaces-services` (gRPC `TupleService`, the
+  service locator's factory), `plexspaces-node`, `plexspaces-application`, `plexspaces-wasm-runtime`.
 
-let tuplespace = TupleSpace::with_tenant_namespace("tenant", "namespace");
+## More
 
-// Producer writes result
-let result = Tuple::new(vec![
-    TupleField::String("calculation".to_string()),
-    TupleField::String("add".to_string()),
-    TupleField::Integer(5),
-    TupleField::Integer(3),
-    TupleField::Integer(8),
-]);
-tuplespace.write(result).await?;
-
-// Consumer reads result
-let pattern = Pattern::new(vec![
-    PatternField::Exact(TupleField::String("calculation".to_string())),
-    PatternField::Wildcard,  // operation
-    PatternField::Wildcard,  // operand1
-    PatternField::Wildcard,  // operand2
-    PatternField::Wildcard,  // result
-]);
-let tuples = tuplespace.read_all(pattern).await?;
-```
-
-
-## CRDT Lattices (`crdt` module)
-
-Lattice CRDTs back `LatticeTupleSpace`. All types implement `Lattice` with associative, commutative and idempotent merge. Also re-exported as `plexspaces::lattice`.
-
-| Type | Description |
-|------|-------------|
-| `LWWLattice<T>` | Last-Writer-Wins — keeps value with highest timestamp |
-| `SetLattice<T>` | Add-only monotonic set |
-| `OrSetLattice<T>` | Observed-Remove set — supports conflict-free add and remove |
-| `CounterLattice` | Distributed vector-clock counter |
-| `MaxLattice<T>` | Keeps maximum value |
-| `MinLattice<T>` | Keeps minimum value |
-| `MapLattice<K,V>` | Map with lattice values, merges on key conflict |
-| `VectorClock` | Causal ordering via logical clocks |
-| `PairLattice<A,B>` | Combines two independent lattices |
-
-### CRDT usage
-
-### LWWLattice
-
-```rust
-use plexspaces_tuplespace::crdt::{LWWLattice, Lattice};
-
-let a = LWWLattice::new("hello", 100, "node1".to_string());
-let b = LWWLattice::new("world", 200, "node2".to_string());
-let merged = a.merge(&b);
-assert_eq!(merged.value, "world"); // higher timestamp wins
-```
-
-### SetLattice
-
-```rust
-use plexspaces_tuplespace::crdt::{SetLattice, Lattice};
-
-let s1 = SetLattice::singleton("item1");
-let s2 = SetLattice::singleton("item2");
-let merged = s1.merge(&s2);
-assert!(merged.contains(&"item1"));
-assert!(merged.contains(&"item2"));
-```
-
-### CounterLattice
-
-```rust
-use plexspaces_tuplespace::crdt::{CounterLattice, Lattice};
-
-let c1 = CounterLattice::inc("node1".to_string(), 5);
-let c2 = CounterLattice::inc("node2".to_string(), 3);
-let merged = c1.merge(&c2);
-assert_eq!(merged.total(), 8);
-```
-
-### VectorClock
-
-```rust
-use plexspaces_tuplespace::crdt::VectorClock;
-
-let mut vc1 = VectorClock::new();
-vc1.inc("node1".to_string());
-let mut vc2 = VectorClock::new();
-vc2.inc("node2".to_string());
-assert!(vc1.concurrent(&vc2));
-```
-
-## Design Principles
-
-### Linda Model
-
-- **Associative addressing**: Find tuples by content, not address
-- **Time uncoupling**: Producers and consumers don't need to exist simultaneously
-- **Space uncoupling**: Producers and consumers don't need to know each other
-
-### Multi-Tenancy
-
-Tuplespaces are scoped by tenant and namespace:
-
-```rust
-let tuplespace = TupleSpace::with_tenant_namespace("acme-corp", "production");
-```
-
-## Dependencies
-
-This crate depends on:
-- `plexspaces_proto`: Protocol buffer definitions
-- `plexspaces_common`: key-segment encoding and storage-config helpers
-- `plexspaces_db`: unified SQL migrations (`sql-backend`)
-- `sqlx` (`sql-backend`), `redis` (`redis-backend`), `aws-sdk-dynamodb` (`ddb-backend`)
-
-## Dependents
-
-This crate is used by:
-- `plexspaces_services`: the gRPC `TupleSpaceServiceImpl` and the service locator's tuplespace factory
-- `plexspaces_actor`: `ActorContext::get_tuplespace()` resolves the actor's `(tenant, namespace)` space
-- `plexspaces_node`: builds the factory from `RuntimeConfig`
-
-## References
-
-- [PlexSpaces Architecture](../../docs/architecture.md) - System design overview
-- [Detailed Design - TupleSpace](../../docs/detailed-design.md#tuplespace) - Comprehensive TupleSpace documentation
-- [Getting Started Guide](../../docs/getting-started.md) - Quick start with TupleSpace
-- Implementation: `crates/tuplespace/src/`
-- Tests: unit tests in `src/`; `crates/tuplespace/tests/main.rs` (one binary); SQL, Redis and DynamoDB suites share `storage/conformance.rs`
-- Proto definitions: `proto/plexspaces/v1/tuplespace/tuplespace.proto`
-- Inspiration: Linda coordination model
-
+- [Detailed design: TupleSpace](../../docs/detailed-design.md#tuplespace)
+- [Architecture](../../docs/architecture.md)
+- Proto contract: `proto/plexspaces/v1/tuplespace/`
+- Tests: unit tests in `src/`, `tests/main.rs`; the SQL, Redis and DynamoDB suites share `src/storage/conformance.rs`

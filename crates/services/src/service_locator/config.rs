@@ -22,7 +22,7 @@ use super::{fatal_exit, ServiceLocatorImpl};
 
 impl ServiceLocatorImpl {
     /// Register NodeConfig for accessing node_id, cluster_name, auth settings
-    /// Note: This should be called once during node initialization
+    /// Call once, during node initialization.
     pub async fn register_node_config(&self, config: plexspaces_proto::node::v1::NodeConfig) {
         let mut node_config = self.node_config.lock().await;
         *node_config = Some(config);
@@ -82,7 +82,10 @@ impl ServiceLocatorImpl {
         }
 
         let runtime_config = self.runtime_config.lock().await;
-        match runtime_config.as_ref().and_then(|runtime| runtime.security.as_ref()) {
+        match runtime_config
+            .as_ref()
+            .and_then(|runtime| runtime.security.as_ref())
+        {
             Some(security) => security.disable_auth,
             None => false, // Auth enabled by default if no config
         }
@@ -94,31 +97,18 @@ impl ServiceLocatorImpl {
         runtime_config.clone()
     }
 
-    /// Register RuntimeConfig
-    ///
-    /// ## Purpose
-    /// Registers runtime configuration for accessing wasm_apps_directory, save_wasm_apps, etc.
-    /// It replaces the whole config, including its `security` section.
-    ///
-    /// ## Arguments
-    /// * `config` - RuntimeConfig to register
+    /// Registers the runtime config (wasm_apps_directory, save_wasm_apps, ...). Replaces the
+    /// whole config, including its `security` section.
     pub async fn register_runtime_config(&self, config: plexspaces_proto::node::v1::RuntimeConfig) {
         let mut runtime_config = self.runtime_config.lock().await;
         *runtime_config = Some(config);
     }
 
-    /// Register SecurityConfig
+    /// Validates the security config and stores it as `RuntimeConfig.security` (the one place
+    /// security settings live), creating a default runtime config if none is registered.
     ///
-    /// ## Purpose
-    /// Validates the security configuration and stores it as `RuntimeConfig.security` (the one
-    /// place security settings live), creating a default runtime config when none is registered.
-    /// Exits with non-zero code if auth is enabled but required keys/secrets are missing.
-    ///
-    /// ## Arguments
-    /// * `config` - SecurityConfig to register
-    ///
-    /// ## Errors
-    /// Exits with code 1 if auth is enabled but keys/secrets are missing (fatal error).
+    /// # Errors
+    /// Exits the process with code 1 if auth is enabled but required keys/secrets are missing.
     pub async fn register_security_config(
         &self,
         config: plexspaces_proto::node::v1::SecurityConfig,

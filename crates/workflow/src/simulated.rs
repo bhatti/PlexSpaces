@@ -18,7 +18,6 @@
 
 //! A step dispatcher for tests
 //!
-//! ## Purpose
 //! [`SimulatedStepDispatcher`] runs task steps without an actor, driven by the step's `action`
 //! config, so tests of the executor, the runner and the storage backends can exercise retries,
 //! failures and data flow.
@@ -139,7 +138,16 @@ mod tests {
     use crate::types::StepType;
 
     fn step(config: Value) -> Step {
-        make_step("test", "Test", StepType::StepTypeTask, config, None, None, None).unwrap()
+        make_step(
+            "test",
+            "Test",
+            StepType::StepTypeTask,
+            config,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
     }
 
     fn simulate(config: Value, input: Value, attempt: u32) -> Result<Value, String> {
@@ -150,7 +158,11 @@ mod tests {
     fn test_simulate_step_execution_actions() {
         assert!(simulate(json!({"action": "succeed"}), json!({}), 1).is_ok());
 
-        let failed = simulate(json!({"action": "fail", "error": "Test error"}), json!({}), 1);
+        let failed = simulate(
+            json!({"action": "fail", "error": "Test error"}),
+            json!({}),
+            1,
+        );
         assert_eq!(failed.unwrap_err(), "Test error");
 
         let output = simulate(json!({"action": "generate"}), json!({}), 1).unwrap();
@@ -173,7 +185,10 @@ mod tests {
         let second = simulate(config.clone(), json!({}), 2);
         assert_eq!(second.unwrap_err(), "Flaky failure (attempt 2)");
         let output = simulate(config, json!({}), 3).unwrap();
-        assert_eq!(output.get("succeeded_on_attempt").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(
+            output.get("succeeded_on_attempt").and_then(|v| v.as_u64()),
+            Some(3)
+        );
     }
 
     #[test]
@@ -182,7 +197,10 @@ mod tests {
         let negative = simulate(multiply.clone(), json!(-3), 1);
         assert!(negative.unwrap_err().contains("non-negative whole number"));
         let text = simulate(multiply, json!("3"), 1);
-        assert_eq!(text.unwrap_err(), "multiply needs a non-negative whole number as input");
+        assert_eq!(
+            text.unwrap_err(),
+            "multiply needs a non-negative whole number as input"
+        );
         let huge = json!({"action": "multiply", "factor": 1u64 << 52});
         let overflow = simulate(huge, json!(1u64 << 52), 1);
         assert_eq!(overflow.unwrap_err(), "multiply overflowed");
@@ -200,8 +218,16 @@ mod tests {
         let ctx = RequestContext::new_without_auth("t".into(), "n".into());
         let step = step(json!({"action": "fail", "error": "boom"}));
         let input = json!({});
-        let call = StepCall { execution_id: "e", step: &step, input: &input, attempt: 1 };
-        let error = SimulatedStepDispatcher.dispatch(&ctx, call).await.unwrap_err();
+        let call = StepCall {
+            execution_id: "e",
+            step: &step,
+            input: &input,
+            attempt: 1,
+        };
+        let error = SimulatedStepDispatcher
+            .dispatch(&ctx, call)
+            .await
+            .unwrap_err();
         assert!(matches!(error, StepDispatchError::StepFailed(text) if text == "boom"));
     }
 }

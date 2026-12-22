@@ -49,7 +49,9 @@ pub fn default_shard_timeout() -> Duration {
 /// Convert an optional proto `prost_types::Duration` to a `std::time::Duration`,
 /// falling back to [`default_shard_timeout`] when `None`.
 pub fn resolve_timeout(proto: Option<&prost_types::Duration>) -> Duration {
-    proto.map(clamp_proto_timeout).unwrap_or_else(default_shard_timeout)
+    proto
+        .map(clamp_proto_timeout)
+        .unwrap_or_else(default_shard_timeout)
 }
 
 /// A request's proto duration as a `Duration` in `0..=MAX_SHARD_TIMEOUT_SECS`: a negative or
@@ -200,9 +202,11 @@ pub fn select_collective_value(
     }
     let mut current = &value;
     for segment in target.value_path.split('.') {
-        current = current.get(segment).ok_or_else(|| ReductionError::PathNotFound {
-            path: target.value_path.clone(),
-        })?;
+        current = current
+            .get(segment)
+            .ok_or_else(|| ReductionError::PathNotFound {
+                path: target.value_path.clone(),
+            })?;
     }
     Ok(current.clone())
 }
@@ -224,18 +228,24 @@ pub fn reduce_values(
             fold_numbers(values, "SUM", 0, i64::checked_add, |sum, n| sum + n)
         }
         CollectiveReduction::CollectiveReductionProduct => {
-            fold_numbers(values, "PRODUCT", 1, i64::checked_mul, |product, n| product * n)
+            fold_numbers(values, "PRODUCT", 1, i64::checked_mul, |product, n| {
+                product * n
+            })
         }
         CollectiveReduction::CollectiveReductionMin => {
             let numbers = as_numbers(values, "MIN")?;
             Ok(serde_json::Value::from(
-                numbers.iter().fold(numbers[0], |min, &n| if n < min { n } else { min }),
+                numbers
+                    .iter()
+                    .fold(numbers[0], |min, &n| if n < min { n } else { min }),
             ))
         }
         CollectiveReduction::CollectiveReductionMax => {
             let numbers = as_numbers(values, "MAX")?;
             Ok(serde_json::Value::from(
-                numbers.iter().fold(numbers[0], |max, &n| if n > max { n } else { max }),
+                numbers
+                    .iter()
+                    .fold(numbers[0], |max, &n| if n > max { n } else { max }),
             ))
         }
         CollectiveReduction::CollectiveReductionConcat => {
@@ -256,9 +266,7 @@ pub fn reduce_values(
             let flags = as_booleans(values, "BOOL_OR")?;
             Ok(serde_json::Value::from(flags.iter().any(|&flag| flag)))
         }
-        CollectiveReduction::CollectiveReductionUnspecified => {
-            Err(ReductionError::Unspecified)
-        }
+        CollectiveReduction::CollectiveReductionUnspecified => Err(ReductionError::Unspecified),
     }
 }
 
@@ -271,7 +279,9 @@ fn fold_numbers(
     exact: fn(i64, i64) -> Option<i64>,
     inexact: fn(f64, f64) -> f64,
 ) -> Result<serde_json::Value, ReductionError> {
-    let overflow = || ReductionError::Overflow { reduction: reduction.to_string() };
+    let overflow = || ReductionError::Overflow {
+        reduction: reduction.to_string(),
+    };
     if values.iter().all(serde_json::Value::is_i64) {
         let total = values
             .iter()
@@ -281,7 +291,9 @@ fn fold_numbers(
         return Ok(serde_json::Value::from(total));
     }
     let numbers = as_numbers(values, reduction)?;
-    let total = numbers.iter().fold(identity as f64, |acc, &n| inexact(acc, n));
+    let total = numbers
+        .iter()
+        .fold(identity as f64, |acc, &n| inexact(acc, n));
     if total.is_finite() {
         Ok(serde_json::Value::from(total))
     } else {
@@ -294,9 +306,9 @@ fn as_numbers(values: Vec<serde_json::Value>, reduction: &str) -> Result<Vec<f64
     values
         .iter()
         .map(|value| {
-            value
-                .as_f64()
-                .ok_or_else(|| ReductionError::NotNumeric { reduction: reduction.to_string() })
+            value.as_f64().ok_or_else(|| ReductionError::NotNumeric {
+                reduction: reduction.to_string(),
+            })
         })
         .collect()
 }
@@ -309,9 +321,9 @@ fn as_booleans(
     values
         .iter()
         .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| ReductionError::NotBoolean { reduction: reduction.to_string() })
+            value.as_bool().ok_or_else(|| ReductionError::NotBoolean {
+                reduction: reduction.to_string(),
+            })
         })
         .collect()
 }
@@ -415,7 +427,11 @@ mod tests {
     fn barrier_message_is_recognised_and_acked() {
         let mut request = barrier_message("phase", 3);
         assert!(is_barrier_message(&request));
-        assert!(!is_barrier_message(&build_collective_message("call", vec![], HashMap::new())));
+        assert!(!is_barrier_message(&build_collective_message(
+            "call",
+            vec![],
+            HashMap::new()
+        )));
         request.sender_id = "tmp-sender".to_string();
         request.correlation_id = "corr-1".to_string();
         let ack = barrier_ack("worker@node", &request);
@@ -441,23 +457,33 @@ mod tests {
         assert_eq!(resolve_barrier_round(0, 1), Ok(1));
         assert_eq!(resolve_barrier_round(4, 0), Ok(5));
         assert_eq!(resolve_barrier_round(4, 5), Ok(5));
-        assert_eq!(resolve_barrier_round(4, 4), Ok(4), "retry of the last round");
+        assert_eq!(
+            resolve_barrier_round(4, 4),
+            Ok(4),
+            "retry of the last round"
+        );
         assert_eq!(
             resolve_barrier_round(4, 6),
-            Err("barrier round 6 is out of sequence: last completed round is 4, expected 5"
-                .to_string()),
+            Err(
+                "barrier round 6 is out of sequence: last completed round is 4, expected 5"
+                    .to_string()
+            ),
             "skipped round"
         );
         assert_eq!(
             resolve_barrier_round(4, 2),
-            Err("barrier round 2 is out of sequence: last completed round is 4, expected 5"
-                .to_string()),
+            Err(
+                "barrier round 2 is out of sequence: last completed round is 4, expected 5"
+                    .to_string()
+            ),
             "stale round"
         );
         assert_eq!(
             resolve_barrier_round(0, 2),
-            Err("barrier round 2 is out of sequence: last completed round is 0, expected 1"
-                .to_string())
+            Err(
+                "barrier round 2 is out of sequence: last completed round is 0, expected 1"
+                    .to_string()
+            )
         );
     }
 
@@ -561,13 +587,21 @@ mod tests {
     fn sum_and_product_overflow_are_errors_not_null() {
         let sum = CollectiveReduction::CollectiveReductionSum as i32;
         let product = CollectiveReduction::CollectiveReductionProduct as i32;
-        let overflow = |reduction: &str| ReductionError::Overflow { reduction: reduction.into() };
-        assert_eq!(reduce_values(vec![json!(i64::MAX), json!(1)], sum).unwrap_err(), overflow("SUM"));
+        let overflow = |reduction: &str| ReductionError::Overflow {
+            reduction: reduction.into(),
+        };
+        assert_eq!(
+            reduce_values(vec![json!(i64::MAX), json!(1)], sum).unwrap_err(),
+            overflow("SUM")
+        );
         assert_eq!(
             reduce_values(vec![json!(i64::MAX), json!(2)], product).unwrap_err(),
             overflow("PRODUCT")
         );
-        assert_eq!(reduce_values(vec![json!(1e308), json!(1e308)], sum).unwrap_err(), overflow("SUM"));
+        assert_eq!(
+            reduce_values(vec![json!(1e308), json!(1e308)], sum).unwrap_err(),
+            overflow("SUM")
+        );
         assert_eq!(
             reduce_values(vec![json!(1e200), json!(1e200)], product).unwrap_err(),
             overflow("PRODUCT")
@@ -578,8 +612,14 @@ mod tests {
     fn integer_sums_stay_exact_integers() {
         let sum = CollectiveReduction::CollectiveReductionSum as i32;
         let big = 9_007_199_254_740_993_i64; // 2^53 + 1, not representable as f64
-        assert_eq!(reduce_values(vec![json!(big), json!(2)], sum).unwrap(), json!(big + 2));
-        assert_eq!(reduce_values(vec![json!(1), json!(2.5)], sum).unwrap(), json!(3.5));
+        assert_eq!(
+            reduce_values(vec![json!(big), json!(2)], sum).unwrap(),
+            json!(big + 2)
+        );
+        assert_eq!(
+            reduce_values(vec![json!(1), json!(2.5)], sum).unwrap(),
+            json!(3.5)
+        );
     }
 
     #[test]
@@ -596,14 +636,22 @@ mod tests {
         );
         assert_eq!(
             result.unwrap_err(),
-            ReductionError::NotBoolean { reduction: "BOOL_AND".to_string() }
+            ReductionError::NotBoolean {
+                reduction: "BOOL_AND".to_string()
+            }
         );
     }
 
     #[test]
     fn a_shard_response_that_is_not_json_is_a_typed_error() {
-        let msg = Message { payload: b"not json".to_vec(), ..Default::default() };
-        assert_eq!(select_collective_value(&msg, None).unwrap_err(), ReductionError::NotJson);
+        let msg = Message {
+            payload: b"not json".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_collective_value(&msg, None).unwrap_err(),
+            ReductionError::NotJson
+        );
     }
 
     #[test]
@@ -622,7 +670,9 @@ mod tests {
         let result = reduce_values(values, CollectiveReduction::CollectiveReductionSum as i32);
         assert_eq!(
             result.unwrap_err(),
-            ReductionError::NotNumeric { reduction: "SUM".to_string() }
+            ReductionError::NotNumeric {
+                reduction: "SUM".to_string()
+            }
         );
     }
 
@@ -674,7 +724,12 @@ mod tests {
             value_path: "b.c".to_string(),
         };
         let result = select_collective_value(&msg, Some(&target));
-        assert_eq!(result.unwrap_err(), ReductionError::PathNotFound { path: "b.c".to_string() });
+        assert_eq!(
+            result.unwrap_err(),
+            ReductionError::PathNotFound {
+                path: "b.c".to_string()
+            }
+        );
     }
 
     // --- build_collective_message ---

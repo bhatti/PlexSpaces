@@ -16,16 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Partition strategies for ShardGroup routing and the ShardGroup operations built on them
-//!
-//! ## Purpose
-//! Implements partitioning strategies for routing messages to shards in a ShardGroup.
-//! Inspired by NSDI'22 Data-Parallel Actors paper.
-//!
-//! ## Strategies
-//! - **Hash**: Simple hash-based partitioning (uniform distribution)
-//! - **ConsistentHash**: Consistent hashing with virtual nodes (minimal rebalancing)
-//! - **Range**: Range-based partitioning (ordered keys)
+//! Partition strategies for ShardGroup routing and the ShardGroup operations built on them,
+//! inspired by the NSDI'22 Data-Parallel Actors paper. Strategies: hash (uniform), consistent hash
+//! (virtual nodes, minimal rebalancing) and range (ordered keys).
 //!
 //! ## Files
 //! - `strategies`: the pure key-to-shard functions
@@ -44,6 +37,6 @@ mod parallel;
 mod scatter;
 mod strategies;
 
-pub use key::ShardGroupKey;
 pub(super) use key::is_stopping;
+pub use key::ShardGroupKey;
 pub use strategies::calculate_shard_id;

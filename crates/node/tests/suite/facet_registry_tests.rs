@@ -8,8 +8,8 @@
 // ObjectRegistry from the node's ServiceLocator.
 
 use super::test_helpers::{build_facet_test_node, json_message, spawn_facet_actor};
-use plexspaces_actor::{ActorRef, RequestContext, RequestContextExt, ServiceLocator};
 use plexspaces_actor::RegistryFacetFactory;
+use plexspaces_actor::{ActorRef, RequestContext, RequestContextExt, ServiceLocator};
 use plexspaces_facet::FacetFactory;
 use plexspaces_node::Node;
 use serde_json::json;
@@ -31,18 +31,10 @@ async fn spawn_registry_facet_actor(node: &Arc<Node>) -> ActorRef {
         .await
         .expect("registry facet");
 
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
     let name = format!("reg-tbl-{}", ulid::Ulid::new());
-    let (actor_ref, _) = spawn_facet_actor(
-        node,
-        &ctx,
-        &name,
-        vec![registry_facet],
-    )
-    .await;
+    let (actor_ref, _) = spawn_facet_actor(node, &ctx, &name, vec![registry_facet]).await;
     actor_ref
 }
 
@@ -61,10 +53,8 @@ const REGISTRY_FACET_CASES: &[RegistryFacetCase] = &[
 
 async fn run_registry_facet_case(node: &Arc<Node>, case: RegistryFacetCase, case_ulid: &str) {
     let actor_ref = spawn_registry_facet_actor(node).await;
-    let ctx = RequestContext::new_without_auth(
-        "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    );
+    let ctx =
+        RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
 
     match case {
         RegistryFacetCase::RegisterLookup => {

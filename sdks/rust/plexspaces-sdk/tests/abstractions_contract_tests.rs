@@ -5,8 +5,8 @@ use plexspaces_actor::TestServiceLocatorStub;
 use plexspaces_journaling::SqliteJournalStorage;
 use plexspaces_sdk::{
     create_facets_with_storage, event_actor, gen_server_actor, json, new_message,
-    plexspaces_handlers, workflow_actor, Actor,
-    ActorContext, BehaviorError, DeclaredFacets, Message, Value,
+    plexspaces_handlers, workflow_actor, Actor, ActorContext, BehaviorError, DeclaredFacets,
+    Message, Value,
 };
 use std::sync::Arc;
 

@@ -6,12 +6,12 @@
 
 #[cfg(feature = "firecracker")]
 mod firecracker_integration_tests {
-    use plexspaces_test_utils::service_guards::{docker_available, firecracker_available};
     use plexspaces_proto::firecracker::v1::{
         firecracker_vm_service_client::FirecrackerVmServiceClient, CreateVmRequest,
         DeployApplicationRequest, GetVmStateRequest, ListVmsRequest, StopVmRequest,
         VmConfig as ProtoVmConfig,
     };
+    use plexspaces_test_utils::service_guards::{docker_available, firecracker_available};
     use std::process::Command;
     use std::time::Duration;
     use tokio::time::sleep;
@@ -341,7 +341,6 @@ mod firecracker_integration_tests {
     #[tokio::test]
     #[ignore = "requires docker + firecracker + /dev/kvm, and a node that registers FirecrackerVmService (none does yet)"]
     async fn test_get_vm_state_via_grpc() {
-
         build_docker_image().expect("Failed to build Docker image");
         start_docker_container().expect("Failed to start container");
         let _guard = TestGuard;

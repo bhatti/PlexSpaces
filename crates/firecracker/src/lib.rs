@@ -18,78 +18,52 @@
 
 //! # PlexSpaces Firecracker Integration
 //!
-//! ## Purpose
-//! Launches and controls Firecracker microVMs on the local host: spawn the VMM, configure it
-//! over its REST API, boot, pause, stop, and clean up.
+//! Starts and controls Firecracker microVMs on the local host: spawn the VMM, configure it over
+//! its REST API, boot, pause, stop, clean up.
 //!
-//! ## Status
-//! Phase 0 (host safety) is done; the VM *product* is not built. Nothing runs a PlexSpaces
-//! application inside a VM: there is no guest image, agent or cluster join, and
-//! [`ApplicationDeployment::deploy`] boots a bare VM. The node does not expose this crate
-//! over gRPC (the `FirecrackerVmService` is built but not registered, and its policy entries
-//! deny every caller). The operator entry point is the `plexspaces vm` CLI.
+//! **Status: partial.** Only host-side VM lifecycle exists. Nothing runs a PlexSpaces
+//! application inside a VM (no guest image, agent or cluster join), and
+//! [`ApplicationDeployment::deploy`] boots a bare VM. The node does not expose this crate over
+//! gRPC (`FirecrackerVmService` is not registered and its policy entries deny every caller).
+//! The operator entry point is the `plexspaces vm` CLI.
 //!
-//! ## Key Components
-//! - [`config`]: VM configuration types and their validation ([`VmConfig::validate`])
-//! - [`error`]: Firecracker-specific errors
-//! - [`api_client`]: HTTP client for Firecracker REST API
-//! - [`vm`]: VM lifecycle management (create, boot, pause, stop)
-//! - [`runtime_dir`]: the per-node 0700 directory that holds every VM's socket, pid and log
+//! Scope: VM lifecycle only. Actor deployment, WASM execution and restart policy belong to
+//! the application layer, `crates/wasm-runtime` and the application supervisor.
+//!
+//! ## Modules
+//! - [`config`]: VM configuration and validation ([`VmConfig::validate`])
+//! - [`api_client`]: HTTP client for the Firecracker REST API over a Unix socket
+//! - [`vm`]: VM lifecycle (create, boot, pause, stop)
+//! - [`runtime_dir`]: per-node 0700 directory for every VM's socket, pid and log
 //! - [`vm_registry`]: finds and stops the VMs of a runtime directory
-//! - [`health`]: polling health monitor that reports status changes
+//! - [`health`]: polling health monitor
 //! - [`network`]: TAP device naming and management
 //!
-//! ## Design Philosophy
-//! This crate focuses **only on VM lifecycle management**. It does NOT handle:
-//! - Actor deployment (belongs in application deployment layer)
-//! - WASM execution (belongs in `crates/wasm-runtime/`)
-//! - Application management (belongs in node/application layer)
-//! - Restart policy (belongs to the application supervisor)
-//!
 //! ## Host safety
-//! - VM, drive and interface ids are `^[A-Za-z0-9_-]{1,64}$`; vCPU 1-32 and memory
-//!   128-32768 MiB are enforced by [`VmConfig::validate`], called by [`FirecrackerVm::create`]
-//! - All files are in the runtime directory ([`runtime_dir::default_root`], never `/tmp`),
-//!   mode 0700, and every removal proves it stays inside it
-//! - The Firecracker process is killed on drop and on every failed start
-//! - Kernel, rootfs and boot arguments are trusted configuration, never caller input
+//! - VM, drive and interface ids match `^[A-Za-z0-9_-]{1,64}$`; vCPU 1-32 and memory
+//!   128-32768 MiB; both enforced by [`VmConfig::validate`], which [`FirecrackerVm::create`] calls.
+//! - Files live only in the runtime directory ([`runtime_dir::default_root`], never `/tmp`),
+//!   mode 0700; every removal proves it stays inside it.
+//! - The Firecracker process is killed on drop and on every failed start.
+//! - Kernel, rootfs and boot arguments are trusted configuration, never caller input.
 //!
-//! ## Usage
+//! ## Example
 //! ```rust,no_run
 //! use plexspaces_firecracker::{FirecrackerVm, VmConfig};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create VM configuration
-//! let config = VmConfig::default();
-//!
-//! // Create, start the Firecracker process, and boot the VM
-//! let mut vm = FirecrackerVm::create(config).await?;
+//! let mut vm = FirecrackerVm::create(VmConfig::default()).await?;
 //! vm.start_firecracker().await?;
 //! vm.boot().await?;
-//!
-//! // Stop VM
 //! vm.stop().await?;
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! ## Requirements
-//! - Linux kernel 4.14+ with KVM (`/dev/kvm`)
-//! - Firecracker binary (`/usr/bin/firecracker`)
-//! - Kernel image (`/var/lib/firecracker/vmlinux`)
-//! - Rootfs image (`/var/lib/firecracker/rootfs.ext4`)
-//! - Root or `CAP_NET_ADMIN` for TAP devices
-//!
-//! ## Design Targets (not measured guarantees)
-//! - Boot time: < 200ms (goal: 125ms)
-//! - Memory overhead: < 10MB per VM
-//! - Network latency: < 1ms VM-to-VM
-//! - Actor instantiation: < 50ms in running VM
-//!
-//! ## Testing
-//! `tests/fake_firecracker` is a stand-in `firecracker` binary that serves the REST API on a
-//! unix socket, records the requests and injects failures, so lifecycle, cleanup and timeout
-//! behavior are tested without KVM. Tests against a real Firecracker are `#[ignore]`d.
+//! Needs Linux with `/dev/kvm`, the `firecracker` binary, a kernel and rootfs image, and root
+//! or `CAP_NET_ADMIN` for TAP devices. `tests/fake_firecracker` stands in for the binary so
+//! lifecycle, cleanup and timeout tests run without KVM; tests against a real Firecracker are
+//! `#[ignore]`d.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]

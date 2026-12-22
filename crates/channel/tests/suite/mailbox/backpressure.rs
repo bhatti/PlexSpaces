@@ -19,7 +19,11 @@ async fn error_policy_rejects_with_full_and_keeps_the_queued_messages() {
     mailbox.enqueue(msg("first")).await.unwrap();
     mailbox.enqueue(msg("second")).await.unwrap();
     match mailbox.enqueue(msg("third")).await {
-        Err(MailboxError::Full { depth, capacity, retry_after_ms }) => {
+        Err(MailboxError::Full {
+            depth,
+            capacity,
+            retry_after_ms,
+        }) => {
             assert_eq!((depth, capacity, retry_after_ms), (2, 2, 100));
         }
         other => panic!("expected Full, got {other:?}"),
@@ -34,7 +38,10 @@ async fn unspecified_policy_behaves_as_error() {
     let unspecified = BackpressureStrategy::BackpressureStrategyUnspecified;
     let (mailbox, _rx) = open(config(FIFO, unspecified, 1)).await;
     mailbox.enqueue(msg("a")).await.unwrap();
-    assert!(matches!(mailbox.enqueue(msg("b")).await, Err(MailboxError::Full { .. })));
+    assert!(matches!(
+        mailbox.enqueue(msg("b")).await,
+        Err(MailboxError::Full { .. })
+    ));
 }
 
 #[tokio::test]
@@ -94,7 +101,10 @@ async fn drop_oldest_with_priority_never_displaces_higher_priority_work() {
 async fn consuming_a_message_frees_capacity_for_the_next_enqueue() {
     let (mailbox, mut rx) = open(config(FIFO, ERROR, 1)).await;
     mailbox.enqueue(msg("a")).await.unwrap();
-    assert!(matches!(mailbox.enqueue(msg("b")).await, Err(MailboxError::Full { .. })));
+    assert!(matches!(
+        mailbox.enqueue(msg("b")).await,
+        Err(MailboxError::Full { .. })
+    ));
     assert_eq!(take(&mut rx, 1).await, ["a"]);
     mailbox.enqueue(msg("b")).await.unwrap();
     assert_eq!(take(&mut rx, 1).await, ["b"]);

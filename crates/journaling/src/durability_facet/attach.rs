@@ -26,9 +26,7 @@ use super::config::checkpoint_config;
 use super::metrics::DurabilityMetrics;
 use super::{Attached, DurabilityFacet};
 use crate::tenant_scope::TenantScope;
-use crate::{
-    Checkpoint, CheckpointManager, DurabilityConfig, JournalEntry, JournalError,
-};
+use crate::{Checkpoint, CheckpointManager, DurabilityConfig, JournalEntry, JournalError};
 use plexspaces_common::RequestContextExt;
 use plexspaces_facet::FacetError;
 use serde_json::Value;
@@ -47,10 +45,7 @@ impl DurabilityFacet {
         actor_id: &str,
         attach_config: &Value,
     ) -> Result<(), FacetError> {
-        let config = self
-            .config
-            .clone()
-            .map_err(FacetError::InvalidConfig)?;
+        let config = self.config.clone().map_err(FacetError::InvalidConfig)?;
         self.attach_identity(actor_id, attach_config, &config)?;
 
         let recovered = match self.attached.as_ref() {
@@ -74,7 +69,8 @@ impl DurabilityFacet {
         let scope = TenantScope::required("durability", attach_config)?;
         let ctx = scope.request_context();
         let metrics = DurabilityMetrics::new(&scope);
-        self.context.bind(ctx.clone(), actor_id, metrics.entries_appended.clone());
+        self.context
+            .bind(ctx.clone(), actor_id, metrics.entries_appended.clone());
         self.attached = Some(Attached {
             actor_id: actor_id.to_string(),
             metrics,
@@ -113,7 +109,9 @@ impl DurabilityFacet {
         let checkpoint = self.load_checkpoint(attached).await?;
         let from_sequence = checkpoint.as_ref().map_or(0, |c| c.sequence + 1);
         if let Some(checkpoint) = &checkpoint {
-            attached.checkpoints.seed_last_checkpoint(checkpoint.sequence);
+            attached
+                .checkpoints
+                .seed_last_checkpoint(checkpoint.sequence);
             if config.replay_on_activation {
                 self.restore_checkpoint_state(attached, checkpoint).await?;
             }
@@ -124,7 +122,8 @@ impl DurabilityFacet {
             .replay_from(&attached.ctx, &attached.actor_id, from_sequence)
             .await
             .map_err(attachment_error)?;
-        self.context.restore_sequence(Self::last_sequence(&delta, checkpoint.as_ref()));
+        self.context
+            .restore_sequence(Self::last_sequence(&delta, checkpoint.as_ref()));
 
         if config.replay_on_activation {
             let start = Instant::now();
@@ -183,7 +182,9 @@ impl DurabilityFacet {
             let restored = adapter
                 .restore_state(&checkpoint.state_data)
                 .await
-                .map_err(|e| attachment_error(format!("Failed to restore checkpoint state: {e}")))?;
+                .map_err(|e| {
+                    attachment_error(format!("Failed to restore checkpoint state: {e}"))
+                })?;
             if restored {
                 Self::log_checkpoint_restored(attached, checkpoint, "adapter");
                 return Ok(());
@@ -194,10 +195,9 @@ impl DurabilityFacet {
             let state = loader.deserialize(&checkpoint.state_data).map_err(|e| {
                 attachment_error(format!("Failed to deserialize checkpoint state: {e}"))
             })?;
-            loader
-                .restore_state(&state)
-                .await
-                .map_err(|e| attachment_error(format!("Failed to restore checkpoint state: {e}")))?;
+            loader.restore_state(&state).await.map_err(|e| {
+                attachment_error(format!("Failed to restore checkpoint state: {e}"))
+            })?;
             Self::log_checkpoint_restored(attached, checkpoint, "state_loader");
         }
         Ok(())

@@ -11,7 +11,9 @@
 use std::sync::{Arc, Mutex};
 
 use plexspaces_actor::{grpc_client, GrpcConnectionManager, NodeChannel, ServiceType};
-use plexspaces_grpc_middleware::{validate_node_token, CertificateGenerator, JwtKeyPair, NodeTokenMinter};
+use plexspaces_grpc_middleware::{
+    validate_node_token, CertificateGenerator, JwtKeyPair, NodeTokenMinter,
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_health::pb::HealthCheckRequest;
@@ -31,7 +33,11 @@ fn certs() -> Certs {
     let dir = tempfile::tempdir().unwrap();
     let paths = CertificateGenerator::new(dir.path())
         .unwrap()
-        .generate_server_cert("plexspaces.local", vec!["plexspaces.local".to_string()], None)
+        .generate_server_cert(
+            "plexspaces.local",
+            vec!["plexspaces.local".to_string()],
+            None,
+        )
         .unwrap();
     let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
     Certs {
@@ -65,7 +71,9 @@ async fn serve(certs: Option<&Certs>) -> (String, Seen) {
             std::fs::read(&certs.cert).unwrap(),
             std::fs::read(&certs.key).unwrap(),
         );
-        server = server.tls_config(ServerTlsConfig::new().identity(identity)).unwrap();
+        server = server
+            .tls_config(ServerTlsConfig::new().identity(identity))
+            .unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -103,7 +111,9 @@ async fn check(manager: &GrpcConnectionManager, address: &str) -> Result<(), ton
         .unwrap();
     let mut health = grpc_client!(tonic_health::pb::health_client::HealthClient, channel);
     health
-        .check(HealthCheckRequest { service: String::new() })
+        .check(HealthCheckRequest {
+            service: String::new(),
+        })
         .await
         .map(|_| ())
         .map_err(|status| status.code())
@@ -143,7 +153,10 @@ async fn a_tls_manager_never_sends_the_token_to_a_plaintext_peer() {
         Err(tonic::Code::Unavailable),
         "the TLS handshake with a plaintext peer fails"
     );
-    assert!(seen.lock().unwrap().is_empty(), "no request, and so no token, reached the plaintext peer");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no request, and so no token, reached the plaintext peer"
+    );
 }
 
 #[tokio::test]
@@ -152,7 +165,10 @@ async fn a_plaintext_manager_withholds_the_token_from_every_peer() {
     for (address, seen) in [serve(None).await, serve(Some(&certs)).await] {
         let manager = GrpcConnectionManager::new(Some(1));
         enable_node_auth(&manager, &key(), false);
-        assert_eq!(check(&manager, &address).await, Err(tonic::Code::Unauthenticated));
+        assert_eq!(
+            check(&manager, &address).await,
+            Err(tonic::Code::Unauthenticated)
+        );
         assert!(seen.lock().unwrap().is_empty());
     }
 }
@@ -166,8 +182,14 @@ async fn with_the_insecure_opt_in_only_a_trusted_seed_gets_the_token_over_plaint
     manager.trust_peer(&seed);
 
     assert_eq!(check(&manager, &seed).await, Ok(()));
-    assert!(seed_seen.lock().unwrap()[0].as_deref().unwrap().starts_with("Bearer "));
+    assert!(seed_seen.lock().unwrap()[0]
+        .as_deref()
+        .unwrap()
+        .starts_with("Bearer "));
 
-    assert_eq!(check(&manager, &stranger).await, Err(tonic::Code::Unauthenticated));
+    assert_eq!(
+        check(&manager, &stranger).await,
+        Err(tonic::Code::Unauthenticated)
+    );
     assert!(stranger_seen.lock().unwrap().is_empty());
 }

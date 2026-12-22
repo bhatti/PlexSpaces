@@ -8,8 +8,7 @@
 
 use plexspaces_actor::{Actor, BehaviorType};
 use plexspaces_sdk::{
-    actor, event_actor, fsm_actor, gen_server_actor, json,
-    plexspaces_handlers,
+    actor, event_actor, fsm_actor, gen_server_actor, json, plexspaces_handlers,
     simple_actor::ActorWorldHandlers, workflow_actor, ActorContext, BehaviorError, Message, Value,
 };
 

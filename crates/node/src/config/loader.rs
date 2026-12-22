@@ -16,19 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Config Loader with Environment Variable Precedence and Security Validation
+//! Loads a `ReleaseSpec` from a YAML release file.
 //!
-//! ## Purpose
-//! Loads ReleaseSpec from YAML files with:
-//! - Environment variable substitution (${VAR_NAME} or ${VAR_NAME:-default})
-//! - Environment variable precedence over file config
-//! - Security validation (secrets must be in env vars, not config files)
-//!
-//! ## Design Principles
-//! 1. **Env Var Precedence**: Environment variables override file config
-//! 2. **Security First**: Secrets must be in env vars, validated at load time
-//! 3. **Flexible**: Supports defaults in env var syntax
-//! 4. **Production-Ready**: Comprehensive error handling and validation
+//! - `${VAR}` and `${VAR:-default}` are substituted from the environment before parsing.
+//! - Env vars override file values.
+//! - Secrets must come from env vars; the loader rejects them in the file (checked at load
+//!   time, so a bad config fails at start, not at first use).
 
 use plexspaces_proto::node::v1::ReleaseSpec;
 use regex::Regex;
@@ -101,15 +94,9 @@ impl ConfigLoader {
         }
     }
 
-    /// Load ReleaseSpec from YAML file with environment variable substitution
+    /// Reads `path`, substitutes env vars, parses and validates it.
     ///
-    /// ## Arguments
-    /// * `path` - Path to YAML config file
-    ///
-    /// ## Returns
-    /// Parsed ReleaseSpec with env vars substituted
-    ///
-    /// ## Errors
+    /// # Errors
     /// - `ConfigLoaderError::IoError` if file cannot be read
     /// - `ConfigLoaderError::YamlError` if YAML parsing fails
     /// - `ConfigLoaderError::SecurityError` if security validation fails
@@ -253,7 +240,10 @@ mod tests {
             let text = std::fs::read_to_string(root.join(name)).expect(name);
             let release: ReleaseYaml = serde_yaml::from_str(&text).expect(name);
             let links = release.runtime.service_links;
-            assert!(!links.is_empty(), "{name}: no service links found, the test reads nothing");
+            assert!(
+                !links.is_empty(),
+                "{name}: no service links found, the test reads nothing"
+            );
             for link in links {
                 let needs_credential =
                     link.api_key_env_var.is_some() || link.bearer_token_env_var.is_some();

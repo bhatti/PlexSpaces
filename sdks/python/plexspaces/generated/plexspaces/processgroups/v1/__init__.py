@@ -70,13 +70,7 @@ class ProcessGroup(betterproto.Message):
     """
     Process group metadata
 
-     ## Purpose
      Represents a named group of actors for pub/sub coordination.
-
-     ## Why This Exists
-     - Groups are the fundamental unit for broadcast messaging
-     - Enables discovery (what groups exist?)
-     - Tracks group metadata (creation time, member count)
 
      ## Storage
      Stored in KeyValueStore with key format: `tenant:{tenant_id}:group:{group_name}`
@@ -85,21 +79,13 @@ class ProcessGroup(betterproto.Message):
 
     group_name: str = betterproto.string_field(1)
     """
-    Unique group name (within tenant + namespace)
-    
-     Format: 1 to 255 printable characters: no control character (Unicode Cc), no format
-     character (Unicode Cf: bidirectional overrides, zero-width characters), no other
-     invisible or blank-looking character (whitespace other than a plain space, variation
-     selectors, Hangul filler, braille blank, combining grapheme joiner, ...), and no `:member`
-     segment (the substring `:member:`, or the name ending in `:member`). The pattern below is
-     only a coarse first filter. The registry (`validate_group_name`) is the authority: it
-     enforces the full rule for every operation and answers INVALID_GROUP_NAME. The `:member`
-     rule cannot be written as a pattern, and a second copy of the invisible-character list
-     in proto would drift. Storage keys
-     are `tenant:{tenant_id}:group:{group_name}[:member:{actor_id}]`, and a name with a
-     `:member` segment would address the member key of another group. A `:` anywhere else is
-     allowed and is the usual way to namespace a group ("channel:general").
-     Example: "config-updates", "user_events", "channel:general"
+    Group name, unique within tenant + namespace. 1 to 255 printable characters: no control or
+     format characters, no invisible or blank-looking characters, and no `:member` segment (the
+     substring `:member:`, or a name ending in `:member`). The pattern below is only a coarse first
+     filter; the registry's `validate_group_name` enforces the full rule and answers
+     INVALID_GROUP_NAME. The `:member` rule exists because storage keys are
+     `tenant:{tenant_id}:group:{group_name}[:member:{actor_id}]`, so such a name would address
+     another group's member key. A `:` elsewhere is fine ("channel:general").
     """
 
     tenant_id: str = betterproto.string_field(2)
@@ -133,13 +119,7 @@ class GroupMembership(betterproto.Message):
     """
     Group membership entry (internal storage representation)
 
-     ## Purpose
      Tracks individual actor membership in a group with join_count for multiple joins.
-
-     ## Why This Exists
-     - Erlang pg2 allows multiple joins (must leave equally)
-     - Tracks which node hosts each member (for routing optimization)
-     - Enables fast local vs remote member filtering
 
      ## Storage
      Stored in KeyValueStore with key format:
@@ -170,22 +150,9 @@ class GroupMembership(betterproto.Message):
 
     topics: List[str] = betterproto.string_field(8)
     """
-    Topics this actor is subscribed to within the group (Erlang pg2 pub/sub pattern)
-    
-     ## Purpose
-     Enables topic-based filtering within a group.
-     Actor only receives messages published to topics they're subscribed to.
-    
-     ## Semantics
-     - Empty list means actor receives all messages (no topic filtering)
-     - Non-empty list means actor only receives messages for subscribed topics
-     - Topics are hierarchical (e.g., "config.database", "events.user.login")
-     - Actor can subscribe to multiple topics within same group
-    
-     ## Examples
-     - ["config.database", "config.cache"] → receives database and cache config updates
-     - ["events.user.*"] → receives all user events (wildcard support, future)
-     - [] → receives all messages regardless of topic
+    Topics this actor subscribes to within the group. Empty means it receives every message;
+     otherwise only messages published to one of these exact topic strings (no wildcards or
+     hierarchy; "config.database" is just a name). Joining again adds topics (union).
     """
 
     joined_at: datetime = betterproto.message_field(6)
@@ -242,22 +209,8 @@ class JoinGroupRequest(betterproto.Message):
 
     topics: List[str] = betterproto.string_field(6)
     """
-    Topics to subscribe to within the group (optional - empty = all topics)
-    
-     ## Purpose
-     Enables topic-based pub/sub filtering (Erlang pg2 pattern).
-     Actor only receives messages published to subscribed topics.
-    
-     ## Semantics
-     - Empty list: Actor receives all messages (no filtering)
-     - Non-empty list: Actor only receives messages for specified topics
-     - Topics are hierarchical (e.g., "config.database", "events.user.login")
-     - Actor can subscribe to multiple topics in single join call
-    
-     ## Examples
-     - ["config.database"] → only database config updates
-     - ["events.user.login", "events.user.logout"] → only user login/logout events
-     - [] → all messages (default)
+    Topics to subscribe to in this group. Empty leaves existing subscriptions unchanged; a member
+     with none receives all messages. Matching is exact string equality.
     """
 
 
@@ -348,35 +301,14 @@ class PublishToGroupRequest(betterproto.Message):
     group_name: str = betterproto.string_field(2)
     topic: str = betterproto.string_field(5)
     """
-    Topic within the group (optional - if not specified, publishes to all members)
-    
-     ## Purpose
-     Enables topic-based pub/sub within a group (Erlang pg2 pattern).
-     Actors can subscribe to specific topics within a group.
-    
-     ## Semantics
-     - If topic is empty, message is broadcast to all group members
-     - If topic is specified, only members subscribed to that topic receive the message
-     - Topics are hierarchical (e.g., "config.database", "events.user.login")
-     - Topic matching supports wildcards (future: "*", "config.*")
-    
-     ## Examples
-     - group_name="config-updates", topic="database" → only database config subscribers
-     - group_name="events", topic="user.login" → only user login event subscribers
-     - group_name="events", topic="" → all event subscribers
+    Optional topic. Empty broadcasts to every member; otherwise only members subscribed to exactly
+     this topic receive the message (no wildcards).
     """
 
     message: "__common_v1__.Message" = betterproto.message_field(4)
     """
-    Message to broadcast to all members
-    
-     Uses existing Message type from actor_runtime.proto:
-     - sender_id: Actor publishing the message
-     - receiver_id: Will be set to each member's actor_id
-     - message_type: Type of broadcast (e.g., "config_update", "event")
-     - payload: Message content
-     - priority: Message priority (system=75, high=50, normal=25, low=0)
-     - ttl: How long to retry failed deliveries
+    Message to broadcast. `receiver_id` is set per member; `ttl` bounds retries of failed
+     deliveries; `priority` follows the standard scale (system 75, high 50, normal 25, low 0).
     """
 
 

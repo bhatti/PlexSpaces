@@ -108,7 +108,10 @@ print(f"  Transformed={r.get('transformed_count',0)}, deduped={r.get('deduplicat
 ss = r.get("sink_stats",{})
 print(f"  Sinks: search={ss.get('search_index',0)}, analytics={ss.get('analytics',0)}, cache_inv={ss.get('cache_invalidation',0)}")
 print("═" * 72)
-assert r.get("transformed_count",0) > 0; assert r.get("error_count",0) == 0
+assert r.get("error_count",0) == 0
+# Each event fans out to at most 3 sinks. A larger count means every shard processed the whole
+# batch (broadcast) instead of its own share.
+assert 0 < r.get("transformed_count",0) <= 3 * r.get("event_count",0), "events not partitioned across workers"
 print("  ✓ Passed")
 PY
 echo -e "${GREEN}Step 2 passed${NC}"

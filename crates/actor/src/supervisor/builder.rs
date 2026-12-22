@@ -25,55 +25,23 @@ use crate::ActorId;
 
 use super::{SupervisionStrategy, Supervisor, SupervisorEvent};
 
-/// Supervisor errors
-///
-/// ## Error Types
-/// All errors are returned when supervisor operations fail.
-/// Errors are designed to be actionable and include context.
+/// Errors from supervisor operations. Each carries enough context to act on.
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
-    /// Actor creation failed
-    ///
-    /// ## When This Occurs
-    /// - Factory function returns an error
-    /// - Actor initialization fails
-    ///
-    /// ## Context
-    /// The error message includes the original error from the factory.
+    /// The child's start function or initialization failed; carries the original error.
     #[error("Actor creation failed: {0}")]
     ActorCreationFailed(String),
 
-    /// Child not found
-    ///
-    /// ## When This Occurs
-    /// - Attempting to remove a child that doesn't exist
-    /// - Attempting to restart a child that doesn't exist
-    ///
-    /// ## Context
-    /// The `ActorId` of the missing child is included.
+    /// No child with this id (to remove or restart).
     #[error("Child not found: {0:?}")]
     ChildNotFound(ActorId),
 
-    /// Maximum restarts exceeded
-    ///
-    /// ## When This Occurs
-    /// - Child has been restarted more than `max_restarts` times
-    /// - Restarts occurred within the `within_seconds` time window
-    ///
-    /// ## Behavior
-    /// When this error occurs, the supervisor stops attempting to restart
-    /// the child and may escalate to the parent supervisor (if present).
+    /// More than `max_restarts` restarts inside the `within_seconds` window. The supervisor stops
+    /// restarting the child and escalates to its parent, if it has one.
     #[error("Max restarts exceeded")]
     MaxRestartsExceeded,
 
-    /// Restart failed
-    ///
-    /// ## When This Occurs
-    /// - Actor factory fails during restart
-    /// - Actor start fails during restart
-    ///
-    /// ## Context
-    /// The error message includes the original error from the restart attempt.
+    /// The start function or the start itself failed during a restart; carries the cause.
     #[error("Restart failed: {0}")]
     RestartFailed(String),
 
@@ -87,40 +55,21 @@ pub enum SupervisorError {
     #[error("Behavior class '{0}' is not registered")]
     ActorClassNotRegistered(String),
 
-    /// Configuration error
-    ///
-    /// ## When This Occurs
-    /// - Invalid supervisor configuration from proto/TOML
-    /// - Missing required fields
-    /// - Invalid enum values
-    ///
-    /// ## Context
-    /// The error message includes details about what is invalid.
+    /// The supervisor or child spec is invalid (bad enum value, out-of-range window or delay).
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
-    /// A facet declared on a child could not be created or attached
-    ///
-    /// ## When This Occurs
-    /// - The facet type is not in the facet registry
-    /// - The facet factory or its `on_attach` fails (for example durability with its storage down)
-    ///
-    /// ## Behavior
-    /// The child is not started (or, on a restart, the replacement counts as failed): it never
-    /// runs without a facet it declared. Facets already attached to it are detached.
+    /// A facet declared on a child could not be created or attached (unknown facet type, or the
+    /// factory or `on_attach` failed, e.g. durability with its storage down). The child is not
+    /// started, or on a restart the replacement counts as failed; it never runs without a facet
+    /// it declared.
     #[error("Facet failed: {0}")]
     FacetFailed(String),
 
-    /// A task that stops part of the supervision tree did not finish
-    ///
-    /// ## When This Occurs
-    /// - A stop task panicked (a fault in the supervisor or in registry teardown; an actor's
-    ///   own `terminate` panic is contained by its teardown task and is not one)
-    /// - A child supervisor could not be locked by its deadline
-    ///
-    /// ## Behavior
-    /// The other children are still stopped; the first failure is returned afterwards. The
-    /// error names the cause, never the panic payload (it may hold a tenant's text).
+    /// A task that stops part of the tree did not finish: a stop task panicked (an actor's own
+    /// `terminate` panic is contained and does not count) or a child supervisor stayed locked
+    /// past its deadline. The other children are still stopped and the first failure is returned
+    /// afterwards. The cause is named, never the panic payload, which may hold tenant text.
     #[error("Shutdown task failed: {0}")]
     ShutdownTaskFailed(StopTaskFailure),
 }
@@ -175,11 +124,11 @@ impl SupervisorError {
     }
 }
 
-/// Supervisor builder for fluent API
+/// Fluent builder for a [`Supervisor`] and its initial children.
 ///
-/// ## Example
+/// # Examples
 /// ```rust,ignore
-/// let (supervisor, event_rx) = SupervisorBuilder::new("my-supervisor-label".to_string())
+/// let (supervisor, event_rx) = SupervisorBuilder::new(supervisor_id)
 ///     .with_strategy(SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 60 })
 ///     .add_child(ChildSpec::worker_sync(
 ///         child_actor_id,
@@ -191,11 +140,11 @@ impl SupervisorError {
 pub struct SupervisorBuilder {
     /// Opaque supervisor label (same semantics as [`Supervisor::new`] first argument).
     id: ActorId,
-    /// Supervision strategy
+    /// Restart strategy; one-for-one, 3 restarts per 60 s by default.
     strategy: SupervisionStrategy,
-    /// Children to add (ChildSpec - proto-first design)
+    /// Children to start, in order, when built.
     children: Vec<crate::ChildSpec>,
-    /// Parent supervisor (for hierarchical trees)
+    /// Parent to escalate to, if any.
     parent: Option<Supervisor>,
     /// Tenant scope of the supervisor; the no-auth tenant when unset.
     scope: Option<crate::RequestContext>,
@@ -205,9 +154,7 @@ pub struct SupervisorBuilder {
 }
 
 impl SupervisorBuilder {
-    /// Create a new supervisor builder.
-    ///
-    /// `id` is the supervisor's own id, as for [`Supervisor::new`].
+    /// Starts a builder; `id` is the supervisor's own id, as for [`Supervisor::new`].
     pub fn new(id: ActorId) -> Self {
         SupervisorBuilder {
             id,
@@ -222,22 +169,13 @@ impl SupervisorBuilder {
         }
     }
 
-    /// Set supervision strategy
+    /// Sets the restart strategy.
     pub fn with_strategy(mut self, strategy: SupervisionStrategy) -> Self {
         self.strategy = strategy;
         self
     }
 
-    /// Add a child specification (ChildSpec - proto-first design)
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let child_actor_id = ActorId::new("worker1", "worker", "ns", "node1").unwrap();
-    /// builder.add_child(ChildSpec::worker_sync(
-    ///     child_actor_id,
-    ///     Arc::new(|| Ok(actor)),
-    /// ))
-    /// ```
+    /// Queues a child spec; it is started by [`Self::build`].
     pub fn add_child(mut self, spec: crate::ChildSpec) -> Self {
         self.children.push(spec);
         self
@@ -256,7 +194,7 @@ impl SupervisorBuilder {
         self
     }
 
-    /// Set parent supervisor
+    /// Links this supervisor under `parent`, so failures it cannot handle escalate there.
     pub fn with_parent(mut self, parent: Supervisor) -> Self {
         self.parent = Some(parent);
         self
@@ -283,7 +221,6 @@ impl SupervisorBuilder {
             supervisor = supervisor.with_default_shutdown_timeout(timeout);
         }
 
-        // Add all children
         for spec in self.children {
             supervisor.add_child(spec).await?;
         }

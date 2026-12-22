@@ -79,8 +79,8 @@ mod reminders;
 mod stats;
 mod tables;
 
-use self::metrics::DdbMetrics;
 use self::items::ActorKey;
+use self::metrics::DdbMetrics;
 use self::tables::Tables;
 use crate::storage::support::Scope;
 use crate::{ActorEvent, ActorHistory, Checkpoint, JournalEntry, JournalStats};
@@ -89,7 +89,9 @@ use aws_sdk_dynamodb::Client as DynamoDbClient;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
 use plexspaces_proto::timer::v1::ReminderState;
-use plexspaces_service_traits::{JournalResult, CheckpointStore, EventStore, JournalEntryStore, ReminderStore, ScopedPurge};
+use plexspaces_service_traits::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalResult, ReminderStore, ScopedPurge,
+};
 use std::time::SystemTime;
 
 /// DynamoDB JournalStorage implementation.
@@ -101,12 +103,8 @@ pub struct DynamoDBJournalStorage {
 }
 
 impl DynamoDBJournalStorage {
-    /// Create a new DynamoDB JournalStorage, creating missing tables.
-    ///
-    /// ## Arguments
-    /// * `region` - AWS region (e.g., "us-east-1")
-    /// * `table_prefix` - Table name prefix
-    /// * `endpoint_url` - Optional endpoint URL (for DynamoDB Local testing)
+    /// Creates any missing tables named `<table_prefix>...`. `endpoint_url` points at
+    /// DynamoDB Local for tests.
     pub async fn new(
         region: String,
         table_prefix: String,
@@ -144,7 +142,10 @@ impl JournalEntryStore for DynamoDBJournalStorage {
         entries: &[JournalEntry],
     ) -> JournalResult<(u64, u64, usize)> {
         let scope = Scope::of(ctx)?;
-        self.metrics.append.time(self.put_entries(scope, entries)).await
+        self.metrics
+            .append
+            .time(self.put_entries(scope, entries))
+            .await
     }
 
     async fn replay_from(
@@ -237,7 +238,11 @@ impl ScopedPurge for DynamoDBJournalStorage {
 
 #[async_trait]
 impl EventStore for DynamoDBJournalStorage {
-    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+    async fn last_event_sequence(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<u64> {
         let key = ActorKey::new(Scope::of(ctx)?, actor_id);
         self.last_event_sequence_of(&key).await
     }
@@ -263,7 +268,10 @@ impl EventStore for DynamoDBJournalStorage {
         events: &[ActorEvent],
     ) -> JournalResult<(u64, u64, usize)> {
         let scope = Scope::of(ctx)?;
-        self.metrics.append.time(self.put_events(scope, events)).await
+        self.metrics
+            .append
+            .time(self.put_events(scope, events))
+            .await
     }
 
     async fn replay_events_from(

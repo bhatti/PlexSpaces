@@ -18,16 +18,12 @@
 
 //! Side-effect recorder: the actor-facing capability behind `ActorContext::run`.
 //!
-//! # Purpose
-//! Lets a message handler perform a non-deterministic or externally visible step (HTTP call,
-//! random number, clock read) exactly once across crashes. A durable implementation journals
-//! the step's result when it first runs and hands the journaled result back when the handler
-//! is replayed after a restart, without running the step again.
+//! Lets a handler run a non-deterministic or external step (HTTP call, random number, clock
+//! read) exactly once across crashes: a durable implementation journals the first result and
+//! returns it on replay without re-running the step.
 //!
-//! # Architecture Context
-//! The trait lives here so `plexspaces-actor` (which exposes it on `ActorContext`) and
-//! `plexspaces-journaling` (which implements it in `DurabilityFacet`) share it without
-//! depending on each other.
+//! The trait lives here so `plexspaces-actor` (exposes it on `ActorContext`) and
+//! `plexspaces-journaling` (implements it in `DurabilityFacet`) need not depend on each other.
 
 use crate::JournalError;
 use async_trait::async_trait;
@@ -150,12 +146,16 @@ pub trait SideEffectRecorder: Send + Sync {
         effect_type: SideEffectType,
         op: SideEffectOp<'a>,
     ) -> Result<Vec<u8>, SideEffectError> {
-        let failed = |message: String| SideEffectError::Failed { name: name.to_string(), message };
+        let failed = |message: String| SideEffectError::Failed {
+            name: name.to_string(),
+            message,
+        };
         match self.claim(name).await? {
             SideEffectClaim::Replayed(outcome) => outcome.map_err(failed),
             SideEffectClaim::Live(step) => {
                 let outcome = op.await.map_err(|e| e.to_string());
-                self.record(step, name, effect_type, outcome.clone()).await?;
+                self.record(step, name, effect_type, outcome.clone())
+                    .await?;
                 outcome.map_err(failed)
             }
         }

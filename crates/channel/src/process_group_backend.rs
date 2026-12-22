@@ -8,12 +8,10 @@
 
 //! Process-group backend: channel pub/sub over a `ProcessGroupService`.
 //!
-//! ## Purpose
 //! Gives actors Erlang `pg`-style fan-out through the [`Channel`] trait without an external
 //! broker: `publish` reaches every member of the group, and local subscribers also see
 //! the message directly.
 //!
-//! ## Architecture Context
 //! The group name is resolved by the service under the tenant and namespace of the channel's
 //! [`ChannelScope`] (carried in the `RequestContext` of every call), so scopes never share a
 //! group. The channel is live fan-out: it retains nothing and has no per-message state, so
@@ -45,22 +43,6 @@ const RECEIVE_WAIT: Duration = Duration::from_secs(5);
 /// - Distributed pub/sub using Erlang pg/pg2-style process groups
 /// - No external dependencies (Redis, Kafka, etc.)
 /// - Tenant and namespace isolation through the service's `RequestContext`
-///
-/// ## Example
-/// ```rust,no_run
-/// # use plexspaces_channel::{Channel, ChannelScope, ProcessGroupChannel};
-/// # use plexspaces_proto::channel::v1::ChannelConfig;
-/// # use plexspaces_proto::common::v1::Message;
-/// # use plexspaces_service_traits::ProcessGroupService;
-/// # use std::sync::Arc;
-/// # async fn example(pg_service: Arc<dyn ProcessGroupService>) -> Result<(), Box<dyn std::error::Error>> {
-/// let scope = ChannelScope::new("tenant-1", "default");
-/// let config = ChannelConfig::default();
-/// let channel = ProcessGroupChannel::new(pg_service, &scope, "my-group".to_string(), config).await?;
-/// channel.publish(Message::default()).await?;
-/// # Ok(())
-/// # }
-/// ```
 pub struct ProcessGroupChannel {
     pg_service: Arc<dyn ProcessGroupService>,
     group_name: String,
@@ -74,12 +56,6 @@ pub struct ProcessGroupChannel {
 
 impl ProcessGroupChannel {
     /// Creates the channel and the process group behind it (idempotent).
-    ///
-    /// ## Arguments
-    /// * `pg_service` - Service that owns the groups
-    /// * `scope` - Tenant and namespace the group is created in
-    /// * `group_name` - Name of the process group
-    /// * `config` - Channel configuration (`capacity` sizes the local broadcast buffer)
     ///
     /// ## Errors
     /// - [`ChannelError::BackendError`]: the service failed to create the group
@@ -108,7 +84,11 @@ impl ProcessGroupChannel {
         }
         let capacity = std::cmp::max(config.capacity as usize, DEFAULT_BROADCAST_CAPACITY);
         Ok(ProcessGroupChannel {
-            telemetry: Arc::new(ChannelTelemetry::new(config.provider(), scope, &config.name)),
+            telemetry: Arc::new(ChannelTelemetry::new(
+                config.provider(),
+                scope,
+                &config.name,
+            )),
             actor_id: format!("pg-channel-{group_name}-{}", ulid::Ulid::new()),
             broadcast_tx: broadcast::channel(capacity).0,
             closed: AtomicBool::new(false),
@@ -133,7 +113,12 @@ impl ProcessGroupChannel {
         let topic = message.headers.get("topic").cloned();
         let recipients = self
             .pg_service
-            .publish_to_group(&self.ctx, &self.group_name, topic.as_deref(), message.clone())
+            .publish_to_group(
+                &self.ctx,
+                &self.group_name,
+                topic.as_deref(),
+                message.clone(),
+            )
             .await
             .map_err(|e| {
                 self.telemetry.failed(operation);
@@ -236,7 +221,12 @@ impl Channel for ProcessGroupChannel {
         ))
     }
 
-    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+    async fn nack(
+        &self,
+        _message_id: &str,
+        _requeue: bool,
+        _delay: Option<Duration>,
+    ) -> ChannelResult<()> {
         Err(ChannelError::NotSupported(
             "process group delivery is fan-out; messages cannot be redelivered".to_string(),
         ))
@@ -279,8 +269,8 @@ mod tests {
     use super::*;
     use crate::conformance::{run_all, Fixture, Options};
     use futures::StreamExt;
-    use plexspaces_service_traits::PublishOutcome;
     use plexspaces_proto::channel::v1::ChannelProvider;
+    use plexspaces_service_traits::PublishOutcome;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
@@ -296,48 +286,101 @@ mod tests {
 
     impl InMemoryGroups {
         fn key(ctx: &RequestContext, group: &str) -> GroupKey {
-            (ctx.tenant_id().to_string(), ctx.namespace().to_string(), group.to_string())
+            (
+                ctx.tenant_id().to_string(),
+                ctx.namespace().to_string(),
+                group.to_string(),
+            )
         }
 
         fn members_of(&self, ctx: &RequestContext, group: &str) -> Option<HashSet<String>> {
-            self.members.lock().unwrap().get(&Self::key(ctx, group)).cloned()
+            self.members
+                .lock()
+                .unwrap()
+                .get(&Self::key(ctx, group))
+                .cloned()
         }
     }
 
     #[async_trait]
     impl ProcessGroupService for InMemoryGroups {
         async fn create_group(&self, ctx: &RequestContext, group: &str) -> ServiceResult<()> {
-            self.members.lock().unwrap().entry(Self::key(ctx, group)).or_default();
+            self.members
+                .lock()
+                .unwrap()
+                .entry(Self::key(ctx, group))
+                .or_default();
             Ok(())
         }
         async fn delete_group(&self, ctx: &RequestContext, group: &str) -> ServiceResult<()> {
             self.members.lock().unwrap().remove(&Self::key(ctx, group));
             Ok(())
         }
-        async fn join_group(&self, ctx: &RequestContext, group: &str, actor_id: &str, _topics: Vec<String>) -> ServiceResult<()> {
-            self.members.lock().unwrap().entry(Self::key(ctx, group)).or_default().insert(actor_id.to_string());
+        async fn join_group(
+            &self,
+            ctx: &RequestContext,
+            group: &str,
+            actor_id: &str,
+            _topics: Vec<String>,
+        ) -> ServiceResult<()> {
+            self.members
+                .lock()
+                .unwrap()
+                .entry(Self::key(ctx, group))
+                .or_default()
+                .insert(actor_id.to_string());
             Ok(())
         }
-        async fn leave_group(&self, ctx: &RequestContext, group: &str, actor_id: &str) -> ServiceResult<()> {
+        async fn leave_group(
+            &self,
+            ctx: &RequestContext,
+            group: &str,
+            actor_id: &str,
+        ) -> ServiceResult<()> {
             if let Some(m) = self.members.lock().unwrap().get_mut(&Self::key(ctx, group)) {
                 m.remove(actor_id);
             }
             Ok(())
         }
-        async fn get_members(&self, ctx: &RequestContext, group: &str) -> ServiceResult<Vec<String>> {
-            Ok(self.members_of(ctx, group).unwrap_or_default().into_iter().collect())
+        async fn get_members(
+            &self,
+            ctx: &RequestContext,
+            group: &str,
+        ) -> ServiceResult<Vec<String>> {
+            Ok(self
+                .members_of(ctx, group)
+                .unwrap_or_default()
+                .into_iter()
+                .collect())
         }
-        async fn get_local_members(&self, ctx: &RequestContext, group: &str) -> ServiceResult<Vec<String>> {
+        async fn get_local_members(
+            &self,
+            ctx: &RequestContext,
+            group: &str,
+        ) -> ServiceResult<Vec<String>> {
             self.get_members(ctx, group).await
         }
         async fn list_groups(&self, ctx: &RequestContext) -> ServiceResult<Vec<String>> {
             let (tenant, namespace) = (ctx.tenant_id(), ctx.namespace());
             let members = self.members.lock().unwrap();
-            Ok(members.keys().filter(|(t, n, _)| t == tenant && n == namespace).map(|(_, _, g)| g.clone()).collect())
+            Ok(members
+                .keys()
+                .filter(|(t, n, _)| t == tenant && n == namespace)
+                .map(|(_, _, g)| g.clone())
+                .collect())
         }
-        async fn publish_to_group(&self, ctx: &RequestContext, group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<PublishOutcome> {
+        async fn publish_to_group(
+            &self,
+            ctx: &RequestContext,
+            group: &str,
+            _topic: Option<&str>,
+            _message: Message,
+        ) -> ServiceResult<PublishOutcome> {
             let delivered = self.members_of(ctx, group).map_or(0, |m| m.len() as u32);
-            Ok(PublishOutcome { delivered, failed: 0 })
+            Ok(PublishOutcome {
+                delivered,
+                failed: 0,
+            })
         }
     }
 
@@ -354,22 +397,47 @@ mod tests {
         async fn delete_group(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<()> {
             Ok(())
         }
-        async fn join_group(&self, _ctx: &RequestContext, _group: &str, _actor_id: &str, _topics: Vec<String>) -> ServiceResult<()> {
+        async fn join_group(
+            &self,
+            _ctx: &RequestContext,
+            _group: &str,
+            _actor_id: &str,
+            _topics: Vec<String>,
+        ) -> ServiceResult<()> {
             Ok(())
         }
-        async fn leave_group(&self, _ctx: &RequestContext, _group: &str, _actor_id: &str) -> ServiceResult<()> {
+        async fn leave_group(
+            &self,
+            _ctx: &RequestContext,
+            _group: &str,
+            _actor_id: &str,
+        ) -> ServiceResult<()> {
             Ok(())
         }
-        async fn get_members(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<Vec<String>> {
+        async fn get_members(
+            &self,
+            _ctx: &RequestContext,
+            _group: &str,
+        ) -> ServiceResult<Vec<String>> {
             Ok(Vec::new())
         }
-        async fn get_local_members(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<Vec<String>> {
+        async fn get_local_members(
+            &self,
+            _ctx: &RequestContext,
+            _group: &str,
+        ) -> ServiceResult<Vec<String>> {
             Ok(Vec::new())
         }
         async fn list_groups(&self, _ctx: &RequestContext) -> ServiceResult<Vec<String>> {
             Ok(Vec::new())
         }
-        async fn publish_to_group(&self, _ctx: &RequestContext, _group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<PublishOutcome> {
+        async fn publish_to_group(
+            &self,
+            _ctx: &RequestContext,
+            _group: &str,
+            _topic: Option<&str>,
+            _message: Message,
+        ) -> ServiceResult<PublishOutcome> {
             Ok(PublishOutcome::default())
         }
     }
@@ -378,8 +446,13 @@ mod tests {
         fail: fn() -> Box<dyn std::error::Error + Send + Sync>,
     ) -> ChannelResult<ProcessGroupChannel> {
         let scope = ChannelScope::new("t1", "ns");
-        ProcessGroupChannel::new(Arc::new(CreateFails { fail }), &scope, "g".to_string(), config("g"))
-            .await
+        ProcessGroupChannel::new(
+            Arc::new(CreateFails { fail }),
+            &scope,
+            "g".to_string(),
+            config("g"),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -438,11 +511,21 @@ mod tests {
     }
 
     fn message(id: &str) -> Message {
-        Message { id: id.to_string(), payload: id.as_bytes().to_vec(), ..Default::default() }
+        Message {
+            id: id.to_string(),
+            payload: id.as_bytes().to_vec(),
+            ..Default::default()
+        }
     }
 
-    async fn open(service: &Arc<InMemoryGroups>, scope: &ChannelScope, group: &str) -> ProcessGroupChannel {
-        ProcessGroupChannel::new(service.clone(), scope, group.to_string(), config(group)).await.unwrap()
+    async fn open(
+        service: &Arc<InMemoryGroups>,
+        scope: &ChannelScope,
+        group: &str,
+    ) -> ProcessGroupChannel {
+        ProcessGroupChannel::new(service.clone(), scope, group.to_string(), config(group))
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -453,7 +536,9 @@ mod tests {
         let ctx = |t: &str, n: &str| RequestContext::new_without_auth(t.to_string(), n.to_string());
         assert!(service.members_of(&ctx("tenant-1", "ns"), "feed").is_some());
         assert!(service.members_of(&ctx("tenant-2", "ns"), "feed").is_none());
-        assert!(service.members_of(&ctx("tenant-1", "other"), "feed").is_none());
+        assert!(service
+            .members_of(&ctx("tenant-1", "other"), "feed")
+            .is_none());
     }
 
     #[tokio::test]
@@ -492,8 +577,14 @@ mod tests {
     async fn ack_and_nack_are_not_supported() {
         let service = Arc::new(InMemoryGroups::default());
         let channel = open(&service, &ChannelScope::new("t", "ns"), "feed").await;
-        assert!(matches!(channel.ack("m").await, Err(ChannelError::NotSupported(_))));
-        assert!(matches!(channel.nack("m", true, None).await, Err(ChannelError::NotSupported(_))));
+        assert!(matches!(
+            channel.ack("m").await,
+            Err(ChannelError::NotSupported(_))
+        ));
+        assert!(matches!(
+            channel.nack("m", true, None).await,
+            Err(ChannelError::NotSupported(_))
+        ));
     }
 
     struct GroupFixture(Arc<InMemoryGroups>);
@@ -504,7 +595,12 @@ mod tests {
             ChannelProvider::ChannelProviderProcessGroup
         }
 
-        async fn open(&self, scope: &ChannelScope, name: &str, _options: &Options) -> Arc<dyn Channel> {
+        async fn open(
+            &self,
+            scope: &ChannelScope,
+            name: &str,
+            _options: &Options,
+        ) -> Arc<dyn Channel> {
             Arc::new(open(&self.0, scope, name).await)
         }
 

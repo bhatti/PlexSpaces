@@ -72,7 +72,6 @@ pub enum ServiceHttpClientError {
 
 /// Ergonomic outbound HTTP client backed by a named service link.
 ///
-/// ## Architecture Context
 /// - `link_name` must match a `ServiceLinkConfig.name` in `RuntimeConfig.service_links`.
 /// - The underlying `OutboundHttpClient` handles retries, circuit breaking, timeouts.
 /// - Auth headers declared in `ServiceLinkConfig` are injected transparently.
@@ -123,7 +122,12 @@ impl ServiceHttpClient {
         ctx: &plexspaces_actor::ActorContext,
         link_name: impl Into<String>,
     ) -> Result<Self, ServiceHttpClientError> {
-        Self::from_locator(ctx.service_locator.clone(), ctx.tenant_id.clone(), link_name).await
+        Self::from_locator(
+            ctx.service_locator.clone(),
+            ctx.tenant_id.clone(),
+            link_name,
+        )
+        .await
     }
 
     /// GET JSON from the service link.

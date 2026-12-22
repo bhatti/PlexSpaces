@@ -105,7 +105,12 @@ mod tests {
     fn barrier_request_carries_round_and_quorum() {
         let request = barrier_shard_group_request("g".into(), "phase".into(), 3, 2);
         assert_eq!(
-            (request.group_id.as_str(), request.barrier_id.as_str(), request.round, request.min_acks),
+            (
+                request.group_id.as_str(),
+                request.barrier_id.as_str(),
+                request.round,
+                request.min_acks
+            ),
             ("g", "phase", 3, 2)
         );
         assert!(request.timeout.is_some());
@@ -946,7 +951,9 @@ impl UnifiedShardGroupClient {
         node_addr: impl Into<String>,
         config: &crate::grpc_client::GrpcClientConfig,
     ) -> Result<Self> {
-        Ok(Self::Grpc(ShardGroupClientGrpc::connect(node_addr, config).await?))
+        Ok(Self::Grpc(
+            ShardGroupClientGrpc::connect(node_addr, config).await?,
+        ))
     }
 }
 

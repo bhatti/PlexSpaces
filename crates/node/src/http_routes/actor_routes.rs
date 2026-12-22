@@ -25,10 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
-    extract::{
-        rejection::BytesRejection,
-        Path, Query, State,
-    },
+    extract::{rejection::BytesRejection, Path, Query, State},
     http::StatusCode,
     response::Json,
     routing::{get, MethodRouter},
@@ -132,7 +129,16 @@ fn ask_routes(subpath: &'static str) -> MethodRouter<ActorRouteState> {
               query: Query<HashMap<String, String>>,
               headers: axum::http::HeaderMap,
               body: Result<axum::body::Bytes, BytesRejection>| {
-            handle_ask(s, jwt, target, query, headers, Method::POST, subpath, Some(body))
+            handle_ask(
+                s,
+                jwt,
+                target,
+                query,
+                headers,
+                Method::POST,
+                subpath,
+                Some(body),
+            )
         },
     )
     .put(
@@ -142,7 +148,16 @@ fn ask_routes(subpath: &'static str) -> MethodRouter<ActorRouteState> {
               query: Query<HashMap<String, String>>,
               headers: axum::http::HeaderMap,
               body: Result<axum::body::Bytes, BytesRejection>| {
-            handle_ask(s, jwt, target, query, headers, Method::PUT, subpath, Some(body))
+            handle_ask(
+                s,
+                jwt,
+                target,
+                query,
+                headers,
+                Method::PUT,
+                subpath,
+                Some(body),
+            )
         },
     )
 }
@@ -151,12 +166,19 @@ fn ask_routes(subpath: &'static str) -> MethodRouter<ActorRouteState> {
 /// the extractor's own text names internals of the transport.
 fn unreadable_body(rejection: BytesRejection) -> (StatusCode, Json<Value>) {
     let (status, message) = match rejection.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => {
-            (StatusCode::PAYLOAD_TOO_LARGE, "the request body exceeds the size limit")
-        }
-        _ => (StatusCode::BAD_REQUEST, "the request body could not be read"),
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the request body exceeds the size limit",
+        ),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            "the request body could not be read",
+        ),
     };
-    (status, Json(serde_json::json!({ "code": status.as_u16(), "message": message })))
+    (
+        status,
+        Json(serde_json::json!({ "code": status.as_u16(), "message": message })),
+    )
 }
 
 async fn handle_stop(
@@ -194,7 +216,11 @@ mod tests {
         let token = bearer(&key, true);
         for method in ["GET", "POST", "PUT", "DELETE"] {
             let req = request(method, ASK, Some(&token), None);
-            assert_eq!(status_of(router.clone(), req).await, StatusCode::UNAUTHORIZED, "{method}");
+            assert_eq!(
+                status_of(router.clone(), req).await,
+                StatusCode::UNAUTHORIZED,
+                "{method}"
+            );
         }
     }
 
@@ -205,8 +231,14 @@ mod tests {
         use crate::http_gateway::test_support::{behind_auth, signed_api_token_for};
         let key = test_key();
         let state = gateway_state(Some(key.clone()), Ok(false));
-        let router = behind_auth(actor_router(state.0.clone(), false, Some(key.clone())), state);
-        let token = format!("Bearer {}", signed_api_token_for(&key, "tenant-a", false, namespaces));
+        let router = behind_auth(
+            actor_router(state.0.clone(), false, Some(key.clone())),
+            state,
+        );
+        let token = format!(
+            "Bearer {}",
+            signed_api_token_for(&key, "tenant-a", false, namespaces)
+        );
         status_of(router, request(method, uri, Some(&token), None)).await
     }
 
@@ -226,7 +258,10 @@ mod tests {
             }
         }
         // The explicit `/ask` route serves GET, POST and PUT.
-        for uri in ["/api/v1/actors/a/x%2F%2Ft::b@n1/ask", "/api/v1/actors/a/x%2Fy/ask"] {
+        for uri in [
+            "/api/v1/actors/a/x%2F%2Ft::b@n1/ask",
+            "/api/v1/actors/a/x%2Fy/ask",
+        ] {
             for method in ["GET", "POST", "PUT"] {
                 assert_eq!(
                     status_for(method, uri, &["a"]).await,
@@ -241,16 +276,30 @@ mod tests {
     async fn a_decoded_slash_in_the_namespace_segment_is_refused() {
         // Tier 1 reads the raw segment `x%2Fy` (not an allowed name); a wildcard holder gets
         // past it and meets the edge check.
-        assert_eq!(status_for("GET", "/api/v1/actors/x%2Fy/counter", &["a"]).await, StatusCode::FORBIDDEN);
-        assert_eq!(status_for("GET", "/api/v1/actors/x%2Fy/counter", &["*"]).await, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            status_for("GET", "/api/v1/actors/x%2Fy/counter", &["a"]).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status_for("GET", "/api/v1/actors/x%2Fy/counter", &["*"]).await,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
     async fn a_path_namespace_the_token_does_not_reach_is_forbidden_on_every_verb() {
         for method in VERBS {
             for uri in ["/api/v1/actors/b/counter", "/api/v1/actors/b/counter/ask"] {
-                assert_eq!(status_for(method, uri, &["a"]).await, StatusCode::FORBIDDEN, "{method} {uri}");
-                assert_eq!(status_for(method, uri, &[]).await, StatusCode::FORBIDDEN, "{method} {uri} no claim");
+                assert_eq!(
+                    status_for(method, uri, &["a"]).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {uri}"
+                );
+                assert_eq!(
+                    status_for(method, uri, &[]).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {uri} no claim"
+                );
             }
         }
     }
@@ -296,7 +345,10 @@ mod tests {
         use crate::http_gateway::test_support::{behind_auth, signed_api_token_for};
         let key = test_key();
         let state = gateway_state(Some(key.clone()), Ok(false));
-        let router = behind_auth(actor_router(state.0.clone(), false, Some(key.clone())), state);
+        let router = behind_auth(
+            actor_router(state.0.clone(), false, Some(key.clone())),
+            state,
+        );
         let mut builder = axum::http::Request::builder().method(method).uri(uri);
         if let Some(namespaces) = namespaces {
             let token = signed_api_token_for(&key, "tenant-a", false, namespaces);

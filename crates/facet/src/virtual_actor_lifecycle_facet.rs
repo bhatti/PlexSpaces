@@ -16,23 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Virtual Actor Lifecycle Facet Trait
+//! Lifecycle trait for virtual-actor facets.
 //!
-//! ## Purpose
-//! Defines the interface for virtual actor lifecycle management without creating
-//! circular dependencies. This trait is implemented by `VirtualActorFacet` in
-//! the `journaling` crate, allowing the actor crate to work with virtual actor facets
-//! without depending on `journaling`.
-//!
-//! ## Architecture Context
-//! - Defined in the `facet` crate (no dependencies on `journaling`)
-//! - Implemented by `VirtualActorFacet` in `journaling` crate
-//! - Used by `VirtualActorManager` to store and manage virtual actor lifecycle
-//!
-//! ## Design Decision
-//! Uses trait-based design instead of `Any` types for type safety and clarity.
-//! This eliminates the need for unsafe downcasting and provides compile-time
-//! guarantees.
+//! Defined here and implemented by `VirtualActorFacet` in `plexspaces-journaling`, so
+//! `VirtualActorManager` in the actor crate can drive it without depending on journaling (that
+//! would be a cycle). A trait, not `dyn Any` downcasting, keeps it type-checked.
 
 use async_trait::async_trait;
 use plexspaces_common::ActivationStrategy;

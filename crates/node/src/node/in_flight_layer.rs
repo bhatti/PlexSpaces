@@ -18,7 +18,6 @@
 
 //! Counts the requests the node's server is handling, so a shutdown can wait for them.
 //!
-//! ## Purpose
 //! The shutdown drain waits for in-flight requests and the readiness probe reports the queue
 //! depth; both read the count of [`InFlightRequests`]. This layer is what feeds it.
 //!
@@ -100,7 +99,10 @@ mod tests {
 
     impl Held {
         fn new() -> Arc<Self> {
-            Arc::new(Self { started: Notify::new(), release: Notify::new() })
+            Arc::new(Self {
+                started: Notify::new(),
+                release: Notify::new(),
+            })
         }
 
         /// A handler answering `status` once released.
@@ -125,12 +127,19 @@ mod tests {
         let app = Router::new()
             .route(GRPC_METHOD, post(move || grpc.clone().handle(status)))
             .route(HTTP_ROUTE, get(move || http.clone().handle(status)))
-            .route(BEGIN_SHUTDOWN, post(move || draining.clone().handle(status)));
+            .route(
+                BEGIN_SHUTDOWN,
+                post(move || draining.clone().handle(status)),
+            );
         (count_in_flight_requests(app, requests.clone()), requests)
     }
 
     fn request(method: Method, path: &str) -> Request<Body> {
-        Request::builder().method(method).uri(path).body(Body::empty()).unwrap()
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap()
     }
 
     async fn started(held: &Held) {

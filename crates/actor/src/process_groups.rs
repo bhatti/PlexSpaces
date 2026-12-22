@@ -16,72 +16,39 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! # PlexSpaces Process Groups
+//! Process groups: named sets of actors for pub/sub and broadcast (like Erlang `pg`).
 //!
-//! ## Purpose
-//! Distributed pub/sub and broadcast messaging for actor coordination (Erlang pg/pg2-inspired).
-//! Enables named groups where actors subscribe to topics and receive broadcast messages.
+//! An actor joins a group, optionally with topics. A publisher asks the registry for the
+//! recipients of a message and sends to them itself. The registry only stores membership.
 //!
-//! ## Architecture Context
-//! Process groups integrate with PlexSpaces core components:
-//! - **ActorRegistry**: Validates actor IDs, uses same KeyValueStore backend
-//! - **Multi-Tenancy**: Groups scoped by tenant_id + namespace
-//! - **Distributed Storage**: Group membership in KeyValueStore (Redis, PostgreSQL, etc.)
-//! - **Messaging**: PublishToGroup broadcasts using Message from actor_runtime.proto
+//! How it fits:
+//! - Membership lives in a `KeyValueStore`, so it is shared by every node on the same store.
+//! - Groups are scoped by tenant and namespace; every call authorizes the caller's namespace.
+//! - Callers: the process-groups gRPC service, the WASM host and the channel backend.
 //!
-//! ## Key Components
-//! - [`ProcessGroupRegistry`]: Main service for group operations
-//! - [`ProcessGroupError`]: Error types for group operations
+//! Invariant: every storage key is built through the key builders, which validate the group
+//! name (see [`validate_group_name`]). Never format a key by hand.
 //!
-//! ## Use Cases
+//! Sub-modules: `membership` (join, leave, publish targets) and `queries` (lookups).
 //!
-//! ### Configuration Updates (Broadcast Pattern)
 //! ```rust,ignore
-//! use plexspaces_actor::process_groups::*;
-//! use plexspaces_actor::RequestContext;
-//!
 //! let ctx = RequestContext::new_without_auth("tenant-1".into(), "namespace".into());
-//!
-//! // All actors subscribe to "config-updates" group
 //! registry.join_group(&ctx, "config-updates", &actor_id, vec![]).await?;
-//!
-//! // Admin publishes new config
-//! registry.recipients_for_publish(&ctx, "config-updates", None).await?;
+//! let recipients = registry.recipients_for_publish(&ctx, "config-updates", None).await?;
 //! ```
-//!
-//! ### Event Notification (Pub/Sub Pattern)
-//! ```rust,ignore
-//! // Actors interested in user events join group
-//! registry.join_group(&ctx, "user-events", &actor_id, vec![]).await?;
-//!
-//! // When user action occurs, publish to group
-//! registry.recipients_for_publish(&ctx, "user-events", None).await?;
-//! ```
-//!
-//! ## Design Principles
-//!
-//! ### Proto-First
-//! All data models defined in `process_groups.proto` first, Rust implements the contract.
-//!
-//! ### Group Membership Semantics
-//! Supports multiple joins per actor, get_members (cluster-wide), and get_local_members
-//! (node-local).
-//!
-//! ### Test-Driven Development
-//! All features developed with tests first (RED → GREEN → REFACTOR).
 
 #![warn(clippy::all)]
 
 use crate::{ActorId, RequestContext, RequestContextExt, Service};
-use plexspaces_common::ServiceNameExt;
 use plexspaces_common::KeyValueStore;
+use plexspaces_common::ServiceNameExt;
 use plexspaces_proto::processgroups::v1::ProcessGroup;
 use prost::Message as ProstMessage;
 use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
-/// The error of a process group operation; defined in `plexspaces-service-traits` so the channel
-/// backend can read its code (docs/detailed-design.md, "Error codes").
+/// Error of a process group operation. Defined in `plexspaces-service-traits` so the channel
+/// backend can read its code.
 pub use plexspaces_service_traits::ProcessGroupError;
 
 /// Longest group name, matching the `max_len` of `group_name` in the process-groups proto.
@@ -161,7 +128,10 @@ pub fn validate_group_name(group_name: &str) -> Result<(), ProcessGroupError> {
             "length must be 1 to 255 characters".into(),
         ));
     }
-    if group_name.chars().any(|c| c.is_control() || is_invisible_char(c)) {
+    if group_name
+        .chars()
+        .any(|c| c.is_control() || is_invisible_char(c))
+    {
         return Err(ProcessGroupError::InvalidGroupName(
             "must not contain control or invisible characters or whitespace other than a plain \
              space"
@@ -176,24 +146,16 @@ pub fn validate_group_name(group_name: &str) -> Result<(), ProcessGroupError> {
     Ok(())
 }
 
-/// Process group registry for distributed pub/sub
+/// Stores process group membership in a `KeyValueStore`.
 ///
-/// ## Purpose
-/// Implements Erlang pg/pg2-style process groups for actor coordination.
-///
-/// ## Architecture
-/// Uses KeyValueStore backend for distributed membership tracking:
-/// - Group metadata: `tenant:{tenant_id}:group:{group_name}`
-/// - Membership: `tenant:{tenant_id}:group:{group_name}:member:{actor_id}`
-///
-/// ## Thread Safety
-/// ProcessGroupRegistry is `Send + Sync`, safe to share across threads via Arc.
+/// Keys: group `tenant:{tenant_id}:group:{group_name}`, member
+/// `tenant:{tenant_id}:group:{group_name}:member:{actor_id}`. Cheap to clone and safe to share.
 #[derive(Clone)]
 pub struct ProcessGroupRegistry {
-    /// Distributed storage backend
+    /// Shared store; all nodes see the same membership.
     storage: Arc<dyn KeyValueStore>,
 
-    /// This node's identifier
+    /// Id of this node.
     node_id: String,
 }
 
@@ -206,20 +168,7 @@ impl Service for ProcessGroupRegistry {
 }
 
 impl ProcessGroupRegistry {
-    /// Create a new process group registry
-    ///
-    /// ## Arguments
-    /// - `node_id`: Unique identifier for this node
-    /// - `storage`: KeyValueStore backend for distributed storage
-    ///
-    /// ## Examples
-    /// ```rust,ignore
-    /// use plexspaces_keyvalue::sql::SqlKVStore;
-    /// use plexspaces_actor::process_groups::ProcessGroupRegistry;
-    ///
-    /// let kv = Arc::new(SqlKVStore::new_sqlite("sqlite::memory:").await?);
-    /// let registry = ProcessGroupRegistry::new("node-1", kv);
-    /// ```
+    /// Creates a registry for node `node_id` that keeps membership in `storage`.
     pub fn new(node_id: impl Into<String>, storage: Arc<dyn KeyValueStore>) -> Self {
         Self {
             storage,
@@ -227,49 +176,41 @@ impl ProcessGroupRegistry {
         }
     }
 
-    // Decision: the three key builders are fallible and check the group name themselves
-    // ([`validate_group_name`]), so no operation can build a key from a name that collides with
-    // the member keys of another group, whichever entry point it came through (the gRPC service,
-    // the WASM host, the channel backend, the facets) and whether it reads, writes or deletes.
-    // The gRPC service still validates first, only to answer with a clean `InvalidArgument`.
-    // Rejected alternative: validating in each public operation (`delete_group("g:member:A")`
-    // was the operation that had no check, and the next one added would have none either).
+    // Decision: the three key builders validate the group name themselves, so no entry point
+    // (gRPC, WASM host, channel backend, facets) can build a key that collides with another
+    // group's member keys. The gRPC service validates first only to return a clean
+    // `InvalidArgument`. Rejected: validating in each public operation (the next one added
+    // could forget it).
 
-    /// Group metadata key format
+    /// Key of the group record.
     fn group_key(tenant_id: &str, group_name: &str) -> Result<String, ProcessGroupError> {
         validate_group_name(group_name)?;
         Ok(format!("tenant:{}:group:{}", tenant_id, group_name))
     }
 
-    /// Group membership key format
+    /// Key of one member record.
     fn membership_key(
         tenant_id: &str,
         group_name: &str,
         actor_id: &ActorId,
     ) -> Result<String, ProcessGroupError> {
         validate_group_name(group_name)?;
-        Ok(format!("tenant:{}:group:{}:member:{}", tenant_id, group_name, actor_id))
+        Ok(format!(
+            "tenant:{}:group:{}:member:{}",
+            tenant_id, group_name, actor_id
+        ))
     }
 
-    /// Membership prefix for listing all members
+    /// Key prefix shared by all member records of a group.
     fn membership_prefix(tenant_id: &str, group_name: &str) -> Result<String, ProcessGroupError> {
         validate_group_name(group_name)?;
         Ok(format!("tenant:{}:group:{}:member:", tenant_id, group_name))
     }
 
-    /// Create a new process group
+    /// Creates an empty group in the tenant and namespace of `ctx`.
     ///
-    /// ## Arguments
-    /// - `group_name`: Unique group identifier within tenant
-    /// - `tenant_id`: Tenant for multi-tenancy isolation
-    /// - `namespace`: Namespace within tenant (optional)
-    ///
-    /// ## Returns
-    /// `Ok(ProcessGroup)` on success
-    ///
-    /// ## Errors
-    /// - `GroupAlreadyExists`: Group with this name already exists
-    /// - `StorageError`: Backend storage failure
+    /// # Errors
+    /// `GroupAlreadyExists` if the name is taken; `StorageError` on backend failure.
     pub async fn create_group(
         &self,
         ctx: &RequestContext,
@@ -292,18 +233,20 @@ impl ProcessGroupRegistry {
 
         let key = Self::group_key(&tenant_id, &group_name)?;
 
-        // Drop span guard before await to avoid "tried to clone Id, but no span exists" panic.
+        // The span guard must be dropped before the first await, or tracing can panic.
         drop(_guard);
         authorize_namespaces(ctx, &[ctx.namespace()])?;
 
-        // Check if group already exists
         if self.storage.get(ctx, &key).await?.is_some() {
-            count_error(ctx, "plexspaces_process_groups_create_errors_total", "already_exists");
+            count_error(
+                ctx,
+                "plexspaces_process_groups_create_errors_total",
+                "already_exists",
+            );
             warn!(%group_name, "Group already exists");
             return Err(ProcessGroupError::GroupAlreadyExists(group_name));
         }
 
-        // Create group metadata
         let now = chrono::Utc::now();
         let group = ProcessGroup {
             group_name: group_name.clone(),
@@ -318,7 +261,6 @@ impl ProcessGroupRegistry {
             }),
         };
 
-        // Store in KeyValueStore
         let value = group.encode_to_vec();
         self.storage.put(ctx, &key, value).await?;
 
@@ -331,19 +273,10 @@ impl ProcessGroupRegistry {
         Ok(group)
     }
 
-    /// Delete a process group
+    /// Deletes the group and all its member records. Deleting a missing group is a no-op.
     ///
-    /// ## Arguments
-    /// - `group_name`: Group to delete
-    /// - `tenant_id`: Tenant for security validation
-    ///
-    /// ## Semantics
-    /// - All members automatically removed
-    /// - All published messages automatically removed
-    /// - Idempotent (deleting non-existent group is no-op)
-    ///
-    /// ## Errors
-    /// - `StorageError`: Backend storage failure
+    /// # Errors
+    /// `StorageError` on backend failure.
     pub async fn delete_group(
         &self,
         ctx: &RequestContext,
@@ -365,15 +298,12 @@ impl ProcessGroupRegistry {
 
         let group_key = Self::group_key(tenant_id, group_name)?;
 
-        // Delete group metadata (idempotent - no error if doesn't exist)
         self.storage.delete(ctx, &group_key).await?;
 
-        // Delete all memberships (prefix scan - optimized batch delete)
         let membership_prefix = Self::membership_prefix(tenant_id, group_name)?;
         let keys = self.storage.list(ctx, &membership_prefix).await?;
         let member_count = keys.len();
 
-        // Batch delete memberships (sequential for simplicity - KeyValueStore handles concurrency)
         for key in keys {
             self.storage.delete(ctx, &key).await?;
         }
@@ -390,7 +320,6 @@ impl ProcessGroupRegistry {
 
         Ok(())
     }
-
 }
 
 /// Adds `topics` to a member's subscriptions (union); no topics leaves them unchanged, which

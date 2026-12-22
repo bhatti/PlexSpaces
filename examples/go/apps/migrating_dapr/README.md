@@ -2,6 +2,8 @@
 
 Durable job queue with **retries** and **dead-letter queue (DLQ)**. Uses **Workflow** behavior plus **virtual_actor** and **durability** facets; queue and DLQ held in actor state (checkpointed). Optionally uses host KV for external queue storage.
 
+**Build tools:** `build.sh` needs `tinygo`, `wasm-tools`, `wasm-opt` (binaryen) and `jco`; see [docs/agents/wasm-actor-go.md](../../../../docs/agents/wasm-actor-go.md).
+
 ## Purpose
 
 - **WorkflowActor**: `Run(payload)` for enqueue and process actions; `Signal(cancel)`; `Query(status)` for queue depth and DLQ size.
@@ -53,3 +55,7 @@ See **`native/job_processor_dapr.go`** for a reference snippet and comments. Tha
 
 - [Dapr State Management](https://docs.dapr.io/developing-applications/building-blocks/state-management/)
 - [Dapr Workflow](https://docs.dapr.io/developing-applications/building-blocks/workflow/)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Go recipe](../../../../docs/agents/wasm-actor-go.md)

@@ -36,14 +36,17 @@ impl Supervisor {
     /// # Errors
     /// The first worker that cannot start; the ones before it run, every spec stays declared and
     /// the latch stays set.
-    pub(in crate::supervisor) fn rebuild_subtree(&self) -> BoxFuture<'_, Result<(), SupervisorError>> {
+    pub(in crate::supervisor) fn rebuild_subtree(
+        &self,
+    ) -> BoxFuture<'_, Result<(), SupervisorError>> {
         Box::pin(async move {
             // A tree that is shutting down is never rebuilt: the children would outlive the stop.
             self.ensure_open()?;
             // Workers only: child supervisors stay registered and rebuild themselves below.
             self.unregister_actor_children().await;
             let running = self.take_child_actors().await;
-            self.stop_in_reverse_start_order(Vec::new(), running, self.default_deadline()).await?;
+            self.stop_in_reverse_start_order(Vec::new(), running, self.default_deadline())
+                .await?;
 
             // Cloned, not taken: a spec stays declared until its child runs, so a start that
             // fails here loses no spec for the next rebuild.

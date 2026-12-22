@@ -50,19 +50,11 @@ pub struct ModuleCache {
 
 impl ModuleCache {
     /// Create new module cache bounded by entry count only
-    ///
-    /// ## Arguments
-    /// * `capacity` - Maximum number of modules to cache
     pub fn new(capacity: usize) -> Self {
         Self::with_limits(capacity, usize::MAX)
     }
 
     /// Create new module cache bounded by entry count and by the summed source size of its modules
-    ///
-    /// ## Arguments
-    /// * `capacity` - Maximum number of modules to cache
-    /// * `max_bytes` - Maximum summed `WasmModule::size_bytes`; least recently used modules are
-    ///   evicted until the cache fits
     pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity,
@@ -78,9 +70,6 @@ impl ModuleCache {
     }
 
     /// Get module by hash (marks it most recently used)
-    ///
-    /// ## Returns
-    /// Cloned `Arc<WasmModule>` if found, None otherwise
     pub fn get(&self, hash: &str) -> Option<Arc<WasmModule>> {
         match self.modules.get(hash) {
             Some(entry) => {
@@ -96,10 +85,6 @@ impl ModuleCache {
     }
 
     /// Insert module into cache (evicts least recently used modules while over a bound)
-    ///
-    /// ## Arguments
-    /// * `hash` - SHA-256 hash of module bytes
-    /// * `module` - Compiled WASM module
     pub fn insert(&mut self, hash: String, module: Arc<WasmModule>) {
         // If already exists, just update LRU order
         if let Some(entry) = self.modules.get(&hash) {
@@ -281,7 +266,10 @@ mod tests {
 
         cache.insert("c".to_string(), module("c", 40));
 
-        assert!(cache.get("a").is_none(), "oldest evicted until the cache fits");
+        assert!(
+            cache.get("a").is_none(),
+            "oldest evicted until the cache fits"
+        );
         assert!(cache.get("b").is_some());
         assert!(cache.get("c").is_some());
         assert_eq!(cache.total_bytes(), 70);

@@ -18,17 +18,11 @@
 
 //! State store for scheduling requests.
 //!
-//! ## Purpose
-//! Stores scheduling requests and their status for tracking and recovery.
-//! Uses SQL database for efficient queries by status (especially PENDING for recovery).
+//! Stores scheduling requests and their status so pending work survives a restart.
 //!
-//! ## Design
-//! Following the workflow_executions pattern:
-//! - SQL table for queryable metadata
-//! - Indexed on status for efficient PENDING queries
-//! - Atomic updates via SQL transactions
-//! - Recovery support via query_pending_requests() (PENDING and lapsed CLAIMED requests)
-//! - Schedulers coordinate through claim_request(), one conditional write per request
+//! Same shape as the workflow executions store: a SQL table indexed on status, so
+//! `query_pending_requests` (PENDING and lapsed CLAIMED) is cheap. Schedulers coordinate only
+//! through `claim_request`, one conditional write per request.
 
 use async_trait::async_trait;
 use plexspaces_actor::RequestContext;
@@ -40,19 +34,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A backend failure with the backend's own message.
-#[cfg(any(feature = "sqlite-backend", feature = "postgres-backend", feature = "ddb-backend"))]
+#[cfg(any(
+    feature = "sqlite-backend",
+    feature = "postgres-backend",
+    feature = "ddb-backend"
+))]
 pub(crate) fn backend_error(error: impl std::fmt::Display) -> SchedulingStoreError {
     SchedulingStoreError::Backend(error.to_string())
 }
 
 /// The outcome of a finished request is terminal; a pending or claimed status would re-queue it.
-#[cfg(any(feature = "sqlite-backend", feature = "postgres-backend", feature = "ddb-backend"))]
+#[cfg(any(
+    feature = "sqlite-backend",
+    feature = "postgres-backend",
+    feature = "ddb-backend"
+))]
 pub(crate) fn check_outcome_status(status: i32) -> Result<(), SchedulingStoreError> {
     use plexspaces_proto::scheduling::v1::SchedulingStatus;
     match SchedulingStatus::try_from(status) {
-        Ok(SchedulingStatus::SchedulingStatusScheduled | SchedulingStatus::SchedulingStatusFailed) => {
-            Ok(())
-        }
+        Ok(
+            SchedulingStatus::SchedulingStatusScheduled | SchedulingStatus::SchedulingStatusFailed,
+        ) => Ok(()),
         _ => Err(SchedulingStoreError::InvalidRequest(
             "a finished request must be SCHEDULED or FAILED".to_string(),
         )),
@@ -120,29 +122,15 @@ impl SchedulingStoreError {
     }
 }
 
-/// Trait for scheduling state store.
+/// Persistent store of scheduling requests and their status.
 ///
-/// ## Purpose
-/// Stores scheduling requests and their status for tracking and recovery.
-///
-/// ## Multi-Tenancy
-/// **CRITICAL**: All methods require `RequestContext` for proper tenant/namespace isolation.
-/// All operations MUST filter by tenant_id and namespace to prevent data leakage between tenants.
-///
-/// ## Backend Support
-/// - SQL: PostgreSQL/SQLite for persistence (use `:memory:` for in-memory testing)
-/// - DynamoDB: AWS DynamoDB for distributed persistence
+/// Every method takes a `RequestContext` and MUST filter by its tenant and namespace, or one
+/// tenant could read another's requests. Backends: SQL (PostgreSQL, SQLite; `:memory:` for
+/// tests) and DynamoDB.
 #[async_trait]
 pub trait SchedulingStateStore: Send + Sync {
-    /// Store a scheduling request
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (REQUIRED for tenant/namespace isolation)
-    /// * `request` - Scheduling request to store
-    ///
-    /// ## Security
-    /// The request's tenant_id and namespace MUST match the context's tenant_id and namespace.
-    /// The implementation MUST validate this to prevent data leakage.
+    /// Store a new request. Its tenant and namespace MUST match the context's; implementations
+    /// validate this.
     ///
     /// ## Errors
     /// `ScopeMismatch`, `InvalidRequest` (no requirements), `AlreadyExists`, `Backend`.
@@ -152,30 +140,14 @@ pub trait SchedulingStateStore: Send + Sync {
         request: SchedulingRequest,
     ) -> Result<(), SchedulingStoreError>;
 
-    /// Get a scheduling request by ID
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (REQUIRED for tenant/namespace isolation)
-    /// * `request_id` - Request ID to lookup
-    ///
-    /// ## Security
-    /// MUST only return requests that match the context's tenant_id and namespace.
-    /// MUST NOT return requests from other tenants/namespaces.
+    /// Get a request by id; never returns another tenant's or namespace's request.
     async fn get_request(
         &self,
         ctx: &RequestContext,
         request_id: &str,
     ) -> Result<Option<SchedulingRequest>, SchedulingStoreError>;
 
-    /// Update a scheduling request
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (REQUIRED for tenant/namespace isolation)
-    /// * `request` - Scheduling request to update
-    ///
-    /// ## Security
-    /// The request's tenant_id and namespace MUST match the context's tenant_id and namespace.
-    /// The implementation MUST validate this to prevent data leakage.
+    /// Update a request; its tenant and namespace MUST match the context's.
     ///
     /// The request's claim fields are stored as given: a finished request carries none.
     ///
@@ -193,10 +165,6 @@ pub trait SchedulingStateStore: Send + Sync {
     /// Decision: a plain limit, no cursor. A request the caller claimed leaves the result (its
     /// claim holds until it lapses), so the next call returns the next oldest ones.
     ///
-    /// ## Arguments
-    /// * `ctx` - Request context (REQUIRED for tenant/namespace isolation)
-    ///
-    /// ## Security
     /// MUST only return requests that match the context's tenant_id and namespace, except for
     /// the system-admin scope (`RequestContext::system_admin()`), which the background
     /// scheduler uses to discover the work of every tenant. Claiming still takes the request's
@@ -262,7 +230,11 @@ pub mod ddb;
 fn redact_credentials(connection_string: &str) -> String {
     match (connection_string.find("//"), connection_string.rfind('@')) {
         (Some(scheme_end), Some(at)) if scheme_end + 2 < at => {
-            format!("{}***{}", &connection_string[..scheme_end + 2], &connection_string[at..])
+            format!(
+                "{}***{}",
+                &connection_string[..scheme_end + 2],
+                &connection_string[at..]
+            )
         }
         _ => connection_string.to_string(),
     }
@@ -307,8 +279,14 @@ mod tests {
     #[test]
     fn every_store_error_maps_to_its_proto_code() {
         let cases = [
-            (SchedulingStoreError::NotFound(String::new()), Code::SchedulingStoreErrorNotFound),
-            (SchedulingStoreError::already_exists("r"), Code::SchedulingStoreErrorAlreadyExists),
+            (
+                SchedulingStoreError::NotFound(String::new()),
+                Code::SchedulingStoreErrorNotFound,
+            ),
+            (
+                SchedulingStoreError::already_exists("r"),
+                Code::SchedulingStoreErrorAlreadyExists,
+            ),
             (
                 SchedulingStoreError::ScopeMismatch(String::new()),
                 Code::SchedulingStoreErrorScopeMismatch,
@@ -317,7 +295,10 @@ mod tests {
                 SchedulingStoreError::InvalidRequest(String::new()),
                 Code::SchedulingStoreErrorInvalidRequest,
             ),
-            (SchedulingStoreError::Backend(String::new()), Code::SchedulingStoreErrorBackend),
+            (
+                SchedulingStoreError::Backend(String::new()),
+                Code::SchedulingStoreErrorBackend,
+            ),
         ];
         for (error, code) in cases {
             assert_eq!(error.code(), code, "{error}");
@@ -330,7 +311,10 @@ mod tests {
             super::redact_credentials("postgres://app:s3cret@db.internal:5432/plex"),
             "postgres://***@db.internal:5432/plex"
         );
-        assert_eq!(super::redact_credentials("postgres://localhost/plex"), "postgres://localhost/plex");
+        assert_eq!(
+            super::redact_credentials("postgres://localhost/plex"),
+            "postgres://localhost/plex"
+        );
     }
 
     #[tokio::test]

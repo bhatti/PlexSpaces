@@ -72,3 +72,7 @@ See **`native/merlin_ref.md`** for Merlin/HPC parameter-sweep concepts and the P
 
 - [Python SDK – host.ts and process groups](../../../../sdks/python/README.md)
 - [Merlin (LLNL)](https://github.com/LLNL/merlin)
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [Polyglot WASM actors](../../../../docs/polyglot.md) · [Python recipe](../../../../docs/agents/wasm-actor-python.md)

@@ -22,9 +22,6 @@ class ReceiptStorageService:
         return {"status": "ok", "id": receipt_id}
 ```
 
-**Before SDK**: 181 lines with manual WIT interface  
-**After SDK**: 110 lines with decorators
-
 ## Quick Start
 
 ```bash

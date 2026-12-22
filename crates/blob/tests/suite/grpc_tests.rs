@@ -37,7 +37,9 @@ use tonic::{Code, Request};
 /// authentication off (the marker says so, so the request is unrestricted).
 fn as_caller<T>(message: T, tenant: Option<&str>, namespace: Option<&str>) -> Request<T> {
     let mut request = Request::new(message);
-    request.extensions_mut().insert(AuthLayerApplied::new(false));
+    request
+        .extensions_mut()
+        .insert(AuthLayerApplied::new(false));
     if let Some(tenant) = tenant {
         request
             .metadata_mut()
@@ -442,7 +444,11 @@ async fn out_of_range_or_negative_durations_are_invalid_argument() {
                 ..Default::default()
             }))
             .await;
-        assert_eq!(upload.unwrap_err().code(), Code::InvalidArgument, "{duration:?}");
+        assert_eq!(
+            upload.unwrap_err().code(),
+            Code::InvalidArgument,
+            "{duration:?}"
+        );
 
         let presign = server
             .generate_presigned_url(alice.req(GeneratePresignedUrlRequest {
@@ -452,7 +458,11 @@ async fn out_of_range_or_negative_durations_are_invalid_argument() {
                 ..Default::default()
             }))
             .await;
-        assert_eq!(presign.unwrap_err().code(), Code::InvalidArgument, "{duration:?}");
+        assert_eq!(
+            presign.unwrap_err().code(),
+            Code::InvalidArgument,
+            "{duration:?}"
+        );
     }
 }
 
@@ -485,9 +495,19 @@ fn arriving<T>(message: T, arrival: Arrival) -> Request<T> {
 async fn codes_of_every_rpc(arrival: Arrival<'_>) -> Vec<Code> {
     let (server, _dir) = server().await;
     let blob_id = "01HZZZZZZZZZZZZZZZZZZZZZZZ".to_string();
-    let upload = UploadBlobRequest { name: "a".into(), data: vec![1], ..Default::default() };
-    let download = DownloadBlobRequest { blob_id: blob_id.clone(), ..Default::default() };
-    let delete = DeleteBlobRequest { blob_id: blob_id.clone(), ..Default::default() };
+    let upload = UploadBlobRequest {
+        name: "a".into(),
+        data: vec![1],
+        ..Default::default()
+    };
+    let download = DownloadBlobRequest {
+        blob_id: blob_id.clone(),
+        ..Default::default()
+    };
+    let delete = DeleteBlobRequest {
+        blob_id: blob_id.clone(),
+        ..Default::default()
+    };
     let presign = GeneratePresignedUrlRequest {
         blob_id: blob_id.clone(),
         operation: "GET".into(),
@@ -495,41 +515,89 @@ async fn codes_of_every_rpc(arrival: Arrival<'_>) -> Vec<Code> {
     };
     let code = |status: Result<(), tonic::Status>| status.err().map_or(Code::Ok, |s| s.code());
     vec![
-        code(server.upload_blob(arriving(upload, arrival)).await.map(drop)),
-        code(server.download_blob(arriving(download, arrival)).await.map(drop)),
-        code(server.delete_blob(arriving(delete, arrival)).await.map(drop)),
+        code(
+            server
+                .upload_blob(arriving(upload, arrival))
+                .await
+                .map(drop),
+        ),
+        code(
+            server
+                .download_blob(arriving(download, arrival))
+                .await
+                .map(drop),
+        ),
+        code(
+            server
+                .delete_blob(arriving(delete, arrival))
+                .await
+                .map(drop),
+        ),
         code(
             server
                 .get_blob_metadata(arriving(metadata_request(&blob_id), arrival))
                 .await
                 .map(drop),
         ),
-        code(server.list_blobs(arriving(ListBlobsRequest::default(), arrival)).await.map(drop)),
-        code(server.generate_presigned_url(arriving(presign, arrival)).await.map(drop)),
+        code(
+            server
+                .list_blobs(arriving(ListBlobsRequest::default(), arrival))
+                .await
+                .map(drop),
+        ),
+        code(
+            server
+                .generate_presigned_url(arriving(presign, arrival))
+                .await
+                .map(drop),
+        ),
     ]
 }
 
 #[tokio::test]
 async fn every_rpc_refuses_a_namespace_outside_the_grant() {
-    let outside = Arrival::Layered { grant: "ns", namespace: "other" };
-    assert_eq!(codes_of_every_rpc(outside).await, vec![Code::PermissionDenied; 6]);
+    let outside = Arrival::Layered {
+        grant: "ns",
+        namespace: "other",
+    };
+    assert_eq!(
+        codes_of_every_rpc(outside).await,
+        vec![Code::PermissionDenied; 6]
+    );
     // The empty namespace is a scope of its own that a restricted grant does not cover.
-    let empty = Arrival::Layered { grant: "ns", namespace: "" };
-    assert_eq!(codes_of_every_rpc(empty).await, vec![Code::PermissionDenied; 6]);
+    let empty = Arrival::Layered {
+        grant: "ns",
+        namespace: "",
+    };
+    assert_eq!(
+        codes_of_every_rpc(empty).await,
+        vec![Code::PermissionDenied; 6]
+    );
 }
 
 #[tokio::test]
 async fn every_rpc_authorizes_a_namespace_inside_the_grant_or_a_wildcard() {
     for arrival in [
-        Arrival::Layered { grant: "ns", namespace: "ns" },
-        Arrival::Layered { grant: "*", namespace: "any" },
-        Arrival::Layered { grant: "*", namespace: "" },
+        Arrival::Layered {
+            grant: "ns",
+            namespace: "ns",
+        },
+        Arrival::Layered {
+            grant: "*",
+            namespace: "any",
+        },
+        Arrival::Layered {
+            grant: "*",
+            namespace: "",
+        },
     ] {
         // Past the authorization the fixed blob id does not exist (or the call succeeds), but it
         // is never a denial.
         let codes = codes_of_every_rpc(arrival).await;
         assert!(
-            codes.iter().all(|c| !matches!(c, Code::PermissionDenied | Code::Unauthenticated)),
+            codes
+                .iter()
+                .all(|c| !matches!(c, Code::PermissionDenied | Code::Unauthenticated)),
             "{codes:?}"
         );
     }
@@ -537,5 +605,8 @@ async fn every_rpc_authorizes_a_namespace_inside_the_grant_or_a_wildcard() {
 
 #[tokio::test]
 async fn every_rpc_refuses_a_request_that_skipped_the_auth_layer() {
-    assert_eq!(codes_of_every_rpc(Arrival::Skipped).await, vec![Code::Unauthenticated; 6]);
+    assert_eq!(
+        codes_of_every_rpc(Arrival::Skipped).await,
+        vec![Code::Unauthenticated; 6]
+    );
 }

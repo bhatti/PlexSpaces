@@ -286,23 +286,11 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Monitor an actor (Erlang-style location transparent monitoring)
+        /** Monitor an actor from anywhere in the cluster.
 
- ## Purpose
- Establishes a monitor on the node hosting `actor_id`. When that actor terminates,
- the hosting node delivers `__DOWN__` to `supervisor_id`'s mailbox (via `tell` /
- `SendMessage` when the supervisor is remote).
-
- ## Erlang Philosophy
- In Erlang, monitor(process, Pid) works the same for local and remote processes.
- The runtime handles location transparency - same API whether the process is
- in the same node or a different node.
-
- ## Design Notes
- - supervisor_id: Canonical actor that receives `__DOWN__` (mailbox message)
- - supervisor_callback: Reserved for forward compatibility; see `MonitorActorRequest`
- - actor_id uses canonical ActorId format
- - Returns monitor_ref for `DemonitorActor` / local demonitor
+ The node hosting `actor_id` delivers `__DOWN__` to `supervisor_id`'s mailbox when it terminates
+ (through tell/SendMessage if the supervisor is remote). Returns `monitor_ref` for
+ DemonitorActor. See MonitorActorRequest for `supervisor_callback`.
 */
         pub async fn monitor_actor(
             &mut self,
@@ -332,7 +320,6 @@ pub mod actor_service_client {
         }
         /** Remove a monitor (Erlang demonitor/1 equivalent, location-transparent)
 
- ## Purpose
  Deletes the monitor entry on the node hosting `actor_id`. Used when the supervisor
  calls demonitor on a **remote** monitored actor; local demonitor uses the registry directly.
 */
@@ -1024,23 +1011,11 @@ pub mod actor_service_server {
             tonic::Response<super::super::super::common::v1::Empty>,
             tonic::Status,
         >;
-        /** Monitor an actor (Erlang-style location transparent monitoring)
+        /** Monitor an actor from anywhere in the cluster.
 
- ## Purpose
- Establishes a monitor on the node hosting `actor_id`. When that actor terminates,
- the hosting node delivers `__DOWN__` to `supervisor_id`'s mailbox (via `tell` /
- `SendMessage` when the supervisor is remote).
-
- ## Erlang Philosophy
- In Erlang, monitor(process, Pid) works the same for local and remote processes.
- The runtime handles location transparency - same API whether the process is
- in the same node or a different node.
-
- ## Design Notes
- - supervisor_id: Canonical actor that receives `__DOWN__` (mailbox message)
- - supervisor_callback: Reserved for forward compatibility; see `MonitorActorRequest`
- - actor_id uses canonical ActorId format
- - Returns monitor_ref for `DemonitorActor` / local demonitor
+ The node hosting `actor_id` delivers `__DOWN__` to `supervisor_id`'s mailbox when it terminates
+ (through tell/SendMessage if the supervisor is remote). Returns `monitor_ref` for
+ DemonitorActor. See MonitorActorRequest for `supervisor_callback`.
 */
         async fn monitor_actor(
             &self,
@@ -1051,7 +1026,6 @@ pub mod actor_service_server {
         >;
         /** Remove a monitor (Erlang demonitor/1 equivalent, location-transparent)
 
- ## Purpose
  Deletes the monitor entry on the node hosting `actor_id`. Used when the supervisor
  calls demonitor on a **remote** monitored actor; local demonitor uses the registry directly.
 */

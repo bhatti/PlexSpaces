@@ -35,12 +35,16 @@ async fn test_monitor_local_actor() {
     );
 
     // Register a local actor
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let monitored_actor_id = test_runtime_actor_id("monitored-actor", "test-node");
     let supervisor_id = test_runtime_actor_id("supervisor", "test-node");
@@ -49,7 +53,10 @@ async fn test_monitor_local_actor() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -75,15 +82,20 @@ async fn test_monitor_local_actor() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
-
-    // Register supervisor so it has a mailbox to receive __DOWN__ messages.
-    let (sup_mailbox_inner, mut sup_mailbox_receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("sup-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
         .await
         .unwrap();
+
+    // Register supervisor so it has a mailbox to receive __DOWN__ messages.
+    let (sup_mailbox_inner, mut sup_mailbox_receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("sup-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let sup_mailbox = Arc::new(sup_mailbox_inner);
     register_actor_for_test(&node, &supervisor_id, sup_mailbox.clone()).await;
 
@@ -224,12 +236,16 @@ async fn test_handle_actor_termination_multiple_monitors() {
     );
 
     // Register a local actor
-    let (mailbox_inner, _receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, _receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let watched_actor_id = test_runtime_actor_id("watched-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -237,7 +253,10 @@ async fn test_handle_actor_termination_multiple_monitors() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -263,33 +282,46 @@ async fn test_handle_actor_termination_multiple_monitors() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // Register 3 supervisor actors with mailboxes.
     let sup1_id = test_runtime_actor_id("sup1", "test-node");
     let sup2_id = test_runtime_actor_id("sup2", "test-node");
     let sup3_id = test_runtime_actor_id("sup3", "test-node");
 
-    let (sup1_mbox_inner, mut sup1_mbox_receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("sup1-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (sup1_mbox_inner, mut sup1_mbox_receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("sup1-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let sup1_mbox = Arc::new(sup1_mbox_inner);
-    let (sup2_mbox_inner, mut sup2_mbox_receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("sup2-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (sup2_mbox_inner, mut sup2_mbox_receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("sup2-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let sup2_mbox = Arc::new(sup2_mbox_inner);
-    let (sup3_mbox_inner, mut sup3_mbox_receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("sup3-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (sup3_mbox_inner, mut sup3_mbox_receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("sup3-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let sup3_mbox = Arc::new(sup3_mbox_inner);
     register_actor_for_test(&node, &sup1_id, sup1_mbox.clone()).await;
     register_actor_for_test(&node, &sup2_id, sup2_mbox.clone()).await;
@@ -310,7 +342,9 @@ async fn test_handle_actor_termination_multiple_monitors() {
     actor_registry
         .handle_actor_termination(
             &empty_scope(),
-            &watched_actor_id, ExitReason::Error("crashed".to_string()))
+            &watched_actor_id,
+            ExitReason::Error("crashed".to_string()),
+        )
         .await;
 
     // All 3 supervisor mailboxes should receive __DOWN__ messages.
@@ -321,10 +355,7 @@ async fn test_handle_actor_termination_multiple_monitors() {
     ] {
         let mut found = false;
         for _ in 0..10 {
-            if let Some(msg) = sup_rx
-                .dequeue_with_timeout(Some(MAILBOX_WAIT))
-                .await
-            {
+            if let Some(msg) = sup_rx.dequeue_with_timeout(Some(MAILBOX_WAIT)).await {
                 if msg.message_type == "__DOWN__" {
                     assert_eq!(
                         msg.headers.get("down_reason").map(|s| s.as_str()),

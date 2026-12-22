@@ -5,23 +5,19 @@
 
 //! Embedded S3-compatible object store process manager.
 //!
-//! # Purpose
-//! Starts a local S3-compatible object store subprocess when no external blob endpoint
-//! is configured, providing out-of-the-box storage with no external dependencies.
+//! Starts a local S3-compatible object store subprocess when no external blob endpoint is
+//! configured, so blob storage works with no external dependencies.
 //!
-//! # Configuring the implementation
-//! Set `EMBEDDED_OBJECT_STORE_BIN` to the path of your preferred S3-compatible server binary.
-//! By default uses `rustfs` (https://github.com/rustfs/rustfs), a pure-Rust implementation.
-//! Any S3-compatible server binary that accepts `server --address HOST:PORT --data DIR` can be used.
+//! The binary defaults to `rustfs`; set `EMBEDDED_OBJECT_STORE_BIN` to use any S3-compatible
+//! server that accepts `server --address HOST:PORT --data DIR`.
 //!
-//! # Usage
 //! ```rust,no_run
 //! use plexspaces_blob::embedded_object_store::EmbeddedObjectStore;
 //!
 //! # async fn example() -> Result<(), plexspaces_blob::BlobError> {
+//! // The store keeps the subprocess alive; dropping it stops the process.
 //! let store = EmbeddedObjectStore::start(9100).await?;
 //! println!("S3 endpoint: {}", store.s3_endpoint);
-//! // store keeps the subprocess alive; drop it to stop the process
 //! # Ok(())
 //! # }
 //! ```

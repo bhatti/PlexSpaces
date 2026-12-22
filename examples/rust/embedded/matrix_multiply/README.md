@@ -148,3 +148,7 @@ Granularity Analysis:
 - [Heat Diffusion](../heat_diffusion/) - TupleSpace coordination for stencil computation
 - [MPI Collectives (Go WASM)](../../../go/apps/mpi_collectives/) - Collective communication patterns with shard-group APIs
 - [Event Analytics](../event_analytics/) - Shard groups for distributed analytics
+
+## See also
+
+[Getting started](../../../../docs/getting-started.md) · [SDK](../../../../docs/sdk.md) · [Actor system](../../../../docs/actor-system.md) · [Message routing and shard groups](../../../../docs/message-routing.md)

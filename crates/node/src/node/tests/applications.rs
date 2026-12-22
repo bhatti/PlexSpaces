@@ -112,7 +112,6 @@ impl Application for MockTestApplication {
     async fn health_check(&self) -> HealthStatus {
         HealthStatus::HealthStatusHealthy
     }
-
 }
 
 #[tokio::test]
@@ -130,7 +129,10 @@ async fn test_register_application() {
         .unwrap();
 
     // Verify application is registered
-    let state = node.application_manager().get_state(&ctx(), "test-app").await;
+    let state = node
+        .application_manager()
+        .get_state(&ctx(), "test-app")
+        .await;
     assert_eq!(state, Some(ApplicationState::ApplicationStateCreated));
 }
 
@@ -181,10 +183,16 @@ async fn test_start_application() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
 
     // Verify application started
-    let state = node.application_manager().get_state(&ctx(), "test-app").await;
+    let state = node
+        .application_manager()
+        .get_state(&ctx(), "test-app")
+        .await;
     assert_eq!(state, Some(ApplicationState::ApplicationStateRunning));
 
     // Verify start was called
@@ -216,7 +224,10 @@ async fn test_start_application_failure() {
     assert!(matches!(&result, Err(ApplicationError::StartupFailed(m)) if m == "mock failure"));
 
     // State should be Failed
-    let state = node.application_manager().get_state(&ctx(), "test-app").await;
+    let state = node
+        .application_manager()
+        .get_state(&ctx(), "test-app")
+        .await;
     assert_eq!(state, Some(ApplicationState::ApplicationStateFailed));
 }
 
@@ -240,14 +251,20 @@ async fn test_stop_application() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
     node.application_manager()
         .stop(&ctx(), "test-app", tokio::time::Duration::from_secs(5))
         .await
         .unwrap();
 
     // Verify application stopped
-    let state = node.application_manager().get_state(&ctx(), "test-app").await;
+    let state = node
+        .application_manager()
+        .get_state(&ctx(), "test-app")
+        .await;
     assert_eq!(state, Some(ApplicationState::ApplicationStateStopped));
 
     // Verify stop was called
@@ -272,7 +289,10 @@ async fn test_stop_application_failure() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
 
     let result = node
         .application_manager()
@@ -283,7 +303,10 @@ async fn test_stop_application_failure() {
     assert!(matches!(&result, Err(ApplicationError::ShutdownFailed(m)) if m == "mock failure"));
 
     // State should be Failed
-    let state = node.application_manager().get_state(&ctx(), "test-app").await;
+    let state = node
+        .application_manager()
+        .get_state(&ctx(), "test-app")
+        .await;
     assert_eq!(state, Some(ApplicationState::ApplicationStateFailed));
 }
 
@@ -314,15 +337,24 @@ async fn test_shutdown_multiple_applications() {
     node.application_manager()
         .set_node_context(node.clone())
         .await;
-    node.application_manager().start(&ctx(), "app1").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "app1")
+        .await
+        .unwrap();
     node.application_manager()
         .set_node_context(node.clone())
         .await;
-    node.application_manager().start(&ctx(), "app2").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "app2")
+        .await
+        .unwrap();
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "app3").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "app3")
+        .await
+        .unwrap();
 
     // Shutdown all applications
     node.shutdown(tokio::time::Duration::from_secs(10))
@@ -377,7 +409,10 @@ async fn test_start_nonexistent_application() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    let result = node.application_manager().start(&ctx(), "nonexistent").await;
+    let result = node
+        .application_manager()
+        .start(&ctx(), "nonexistent")
+        .await;
 
     // Should fail with not found error
     assert!(result.unwrap_err().to_string().contains("not found"));
@@ -422,7 +457,9 @@ async fn test_application_lifecycle_full_cycle() {
         .await
         .unwrap();
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "lifecycle-test").await,
+        node.application_manager()
+            .get_state(&ctx(), "lifecycle-test")
+            .await,
         Some(ApplicationState::ApplicationStateCreated)
     );
 
@@ -434,17 +471,25 @@ async fn test_application_lifecycle_full_cycle() {
         .await
         .unwrap();
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "lifecycle-test").await,
+        node.application_manager()
+            .get_state(&ctx(), "lifecycle-test")
+            .await,
         Some(ApplicationState::ApplicationStateRunning)
     );
     assert!(*start_called.read().await);
 
     node.application_manager()
-        .stop(&ctx(), "lifecycle-test", tokio::time::Duration::from_secs(5))
+        .stop(
+            &ctx(),
+            "lifecycle-test",
+            tokio::time::Duration::from_secs(5),
+        )
         .await
         .unwrap();
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "lifecycle-test").await,
+        node.application_manager()
+            .get_state(&ctx(), "lifecycle-test")
+            .await,
         Some(ApplicationState::ApplicationStateStopped)
     );
     assert!(*stop_called.read().await);
@@ -476,11 +521,17 @@ async fn test_shutdown_with_partial_failure() {
     node.application_manager()
         .set_node_context(node.clone())
         .await;
-    node.application_manager().start(&ctx(), "good-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "good-app")
+        .await
+        .unwrap();
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "bad-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "bad-app")
+        .await
+        .unwrap();
 
     // Shutdown should fail due to bad-app
     let result = node.shutdown(tokio::time::Duration::from_secs(5)).await;
@@ -489,13 +540,17 @@ async fn test_shutdown_with_partial_failure() {
 
     // good-app should still be stopped
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "good-app").await,
+        node.application_manager()
+            .get_state(&ctx(), "good-app")
+            .await,
         Some(ApplicationState::ApplicationStateStopped)
     );
 
     // bad-app should be in Failed state
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "bad-app").await,
+        node.application_manager()
+            .get_state(&ctx(), "bad-app")
+            .await,
         Some(ApplicationState::ApplicationStateFailed)
     );
 }
@@ -522,7 +577,10 @@ async fn test_shutdown_request_flag() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
 
     // Shutdown
     node.shutdown(tokio::time::Duration::from_secs(5))
@@ -590,9 +648,14 @@ async fn test_multiple_start_attempts() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "test-app").await,
+        node.application_manager()
+            .get_state(&ctx(), "test-app")
+            .await,
         Some(ApplicationState::ApplicationStateRunning)
     );
 
@@ -622,7 +685,10 @@ async fn test_stop_already_stopped_application() {
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
 
     // First stop succeeds
     node.application_manager()
@@ -630,7 +696,9 @@ async fn test_stop_already_stopped_application() {
         .await
         .unwrap();
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "test-app").await,
+        node.application_manager()
+            .get_state(&ctx(), "test-app")
+            .await,
         Some(ApplicationState::ApplicationStateStopped)
     );
 
@@ -682,7 +750,6 @@ async fn test_shutdown_stops_all_applications() {
         async fn health_check(&self) -> HealthStatus {
             HealthStatus::HealthStatusHealthy
         }
-
     }
 
     // Register and start multiple apps
@@ -736,14 +803,19 @@ async fn test_shutdown_stops_manual_applications_with_runtime_only_release_spec(
     node.application_manager()
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
-    node.application_manager().start(&ctx(), "test-app").await.unwrap();
+    node.application_manager()
+        .start(&ctx(), "test-app")
+        .await
+        .unwrap();
 
     node.shutdown(tokio::time::Duration::from_secs(5))
         .await
         .unwrap();
 
     assert_eq!(
-        node.application_manager().get_state(&ctx(), "test-app").await,
+        node.application_manager()
+            .get_state(&ctx(), "test-app")
+            .await,
         Some(ApplicationState::ApplicationStateStopped)
     );
     assert!(
@@ -756,7 +828,10 @@ async fn test_shutdown_stops_manual_applications_with_runtime_only_release_spec(
 async fn a_release_entry_with_a_reserved_tenant_gets_no_context() {
     use plexspaces_proto::application::v1::ApplicationSpec;
 
-    let node = NodeBuilder::new("test-node").with_in_memory_backends().build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_in_memory_backends()
+        .build()
+        .await;
     let spec = |tenant: &str| ApplicationSpec {
         name: "chat".to_string(),
         tenant_id: tenant.to_string(),
@@ -765,9 +840,17 @@ async fn a_release_entry_with_a_reserved_tenant_gets_no_context() {
 
     node.service_locator().freeze_auth_disabled(false).unwrap();
     for reserved in ["system", "SYSTEM", "plexspaces", "default"] {
-        assert!(node.release_application_context(&spec(reserved)).await.is_none(), "{reserved}");
+        assert!(
+            node.release_application_context(&spec(reserved))
+                .await
+                .is_none(),
+            "{reserved}"
+        );
     }
-    let ctx = node.release_application_context(&spec("acme")).await.unwrap();
+    let ctx = node
+        .release_application_context(&spec("acme"))
+        .await
+        .unwrap();
     assert_eq!(ctx.tenant_id(), "acme");
 }
 
@@ -775,9 +858,15 @@ async fn a_release_entry_with_a_reserved_tenant_gets_no_context() {
 async fn a_release_entry_may_name_the_default_tenant_when_authentication_is_off() {
     use plexspaces_proto::application::v1::ApplicationSpec;
 
-    let node = NodeBuilder::new("test-node").with_in_memory_backends().build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_in_memory_backends()
+        .build()
+        .await;
     node.service_locator().freeze_auth_disabled(true).unwrap();
-    let spec = ApplicationSpec { name: "chat".to_string(), ..Default::default() };
+    let spec = ApplicationSpec {
+        name: "chat".to_string(),
+        ..Default::default()
+    };
     let ctx = node.release_application_context(&spec).await.unwrap();
     assert_eq!(ctx.tenant_id(), "default");
 }
@@ -791,10 +880,20 @@ async fn test_shutdown_unregisters_only_the_local_node() {
         HealthStatus as ObjectHealth, ObjectRegistration, ObjectType,
     };
 
-    let node = NodeBuilder::new("local").with_in_memory_backends().build().await;
+    let node = NodeBuilder::new("local")
+        .with_in_memory_backends()
+        .build()
+        .await;
     node.initialize_services().await.unwrap();
-    let admin = node.service_locator().request_context_for_system_operations().await;
-    let node_registry = node.service_locator().get_node_registry().await.expect("node registry");
+    let admin = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let node_registry = node
+        .service_locator()
+        .get_node_registry()
+        .await
+        .expect("node registry");
     for node_id in ["local", "peer"] {
         node_registry
             .register_node(
@@ -810,7 +909,11 @@ async fn test_shutdown_unregisters_only_the_local_node() {
             .unwrap();
     }
     let tenant = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-    let object_registry = node.service_locator().get_object_registry().await.expect("object registry");
+    let object_registry = node
+        .service_locator()
+        .get_object_registry()
+        .await
+        .expect("object registry");
     object_registry
         .register(
             &tenant,
@@ -829,10 +932,16 @@ async fn test_shutdown_unregisters_only_the_local_node() {
         .await
         .unwrap();
 
-    node.shutdown(tokio::time::Duration::from_secs(5)).await.unwrap();
+    node.shutdown(tokio::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 
     assert!(
-        node_registry.lookup_node(&admin, "peer").await.unwrap().is_some(),
+        node_registry
+            .lookup_node(&admin, "peer")
+            .await
+            .unwrap()
+            .is_some(),
         "the peer's registration survives the local shutdown"
     );
     let hosted = object_registry
@@ -840,7 +949,10 @@ async fn test_shutdown_unregisters_only_the_local_node() {
         .await
         .unwrap()
         .expect("the peer's object is still registered");
-    assert_eq!(hosted.health_status, ObjectHealth::HealthStatusHealthy as i32);
+    assert_eq!(
+        hosted.health_status,
+        ObjectHealth::HealthStatusHealthy as i32
+    );
     let local = object_registry
         .lookup_full(&admin, ObjectType::ObjectTypeNode, "local")
         .await

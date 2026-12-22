@@ -64,7 +64,8 @@ async fn test_tell_sends_message_local() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     let message = create_test_message(b"hello".to_vec());
@@ -111,7 +112,8 @@ async fn test_tell_with_context_local() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     let message = create_test_message(b"hello".to_vec());
@@ -144,15 +146,29 @@ async fn a_local_tell_is_refused_outside_the_grant_and_for_a_forged_sender() {
     let extra_guest =
         RequestContext::deployed_code("t1".to_string(), "other".to_string(), &["test".to_string()]);
 
-    let refused = actor_ref.tell(&foreign_guest, create_test_message(b"x".to_vec())).await;
-    assert!(matches!(refused, Err(ActorRefError::NamespaceNotAllowed)), "{refused:?}");
+    let refused = actor_ref
+        .tell(&foreign_guest, create_test_message(b"x".to_vec()))
+        .await;
+    assert!(
+        matches!(refused, Err(ActorRefError::NamespaceNotAllowed)),
+        "{refused:?}"
+    );
 
     let victim = crate::ActorId::new("victim", "worker", "secret", "node1").unwrap();
-    let forged = Message { sender_id: victim.to_string(), ..create_test_message(b"y".to_vec()) };
+    let forged = Message {
+        sender_id: victim.to_string(),
+        ..create_test_message(b"y".to_vec())
+    };
     let refused = actor_ref.tell(&extra_guest, forged).await;
-    assert!(matches!(refused, Err(ActorRefError::NamespaceNotAllowed)), "{refused:?}");
+    assert!(
+        matches!(refused, Err(ActorRefError::NamespaceNotAllowed)),
+        "{refused:?}"
+    );
 
-    actor_ref.tell(&extra_guest, create_test_message(b"z".to_vec())).await.unwrap();
+    actor_ref
+        .tell(&extra_guest, create_test_message(b"z".to_vec()))
+        .await
+        .unwrap();
     // The first delivery is the allowed one: the refused messages never reached the mailbox.
     assert_eq!(receiver.dequeue().await.unwrap().payload, b"z");
 }
@@ -173,8 +189,13 @@ async fn a_remote_tell_is_refused_outside_the_grant() {
     );
     let guest = RequestContext::deployed_code("t1".to_string(), "other".to_string(), &[]);
 
-    let refused = actor_ref.tell(&guest, create_test_message(b"x".to_vec())).await;
-    assert!(matches!(refused, Err(ActorRefError::NamespaceNotAllowed)), "{refused:?}");
+    let refused = actor_ref
+        .tell(&guest, create_test_message(b"x".to_vec()))
+        .await;
+    assert!(
+        matches!(refused, Err(ActorRefError::NamespaceNotAllowed)),
+        "{refused:?}"
+    );
 }
 
 /// TEST 12: tell() - remote actor (different node) using unified API
@@ -264,7 +285,8 @@ async fn test_tell_reply_routing() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     // Send reply message with correlation_id (simulating reply from another actor)
@@ -316,7 +338,8 @@ async fn test_tell_node_id_comparison() {
                     behavior_kind: None,
                 },
             )
-            .await.unwrap();
+            .await
+            .unwrap();
     }
 
     let ctx = tell_test_ctx();
@@ -367,7 +390,10 @@ fn routing_series_carry_exactly_tenant_namespace_and_closed_reasons() {
             ActorVisibility::ActorVisibilityPublic,
         );
         let ctx = tell_test_ctx();
-        local.tell(&ctx, create_test_message(b"ok".to_vec())).await.unwrap();
+        local
+            .tell(&ctx, create_test_message(b"ok".to_vec()))
+            .await
+            .unwrap();
 
         // A reference to another node with no route to it fails in the registry.
         let remote = ActorRef::remote(
@@ -378,14 +404,26 @@ fn routing_series_carry_exactly_tenant_namespace_and_closed_reasons() {
             registry.clone(),
             ActorVisibility::ActorVisibilityPublic,
         );
-        let told = remote.tell(&ctx, create_test_message(b"fails".to_vec())).await;
-        assert!(matches!(told, Err(crate::ActorRefError::SendFailed(_))), "{told:?}");
+        let told = remote
+            .tell(&ctx, create_test_message(b"fails".to_vec()))
+            .await;
+        assert!(
+            matches!(told, Err(crate::ActorRefError::SendFailed(_))),
+            "{told:?}"
+        );
         // An ask names the caller's namespace in its reply address, so it needs a non-empty one.
         let ask_ctx = crate::RequestContext::new_without_auth("t1".to_string(), "test".to_string());
         let asked = remote
-            .ask(&ask_ctx,create_test_message(b"unanswered".to_vec()), std::time::Duration::from_millis(1))
+            .ask(
+                &ask_ctx,
+                create_test_message(b"unanswered".to_vec()),
+                std::time::Duration::from_millis(1),
+            )
             .await;
-        assert!(matches!(asked, Err(crate::ActorRefError::SendFailed(_))), "{asked:?}");
+        assert!(
+            matches!(asked, Err(crate::ActorRefError::SendFailed(_))),
+            "{asked:?}"
+        );
     });
 
     let scope = keys(&["tenant_id", "namespace"]);
@@ -399,7 +437,9 @@ fn routing_series_carry_exactly_tenant_namespace_and_closed_reasons() {
         ("plexspaces_actor_registry_tell_total", with("outcome")),
     ];
     for (name, key_set) in expected {
-        let found = series.get(name).unwrap_or_else(|| panic!("{name} missing in {:?}", series.keys()));
+        let found = series
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} missing in {:?}", series.keys()));
         assert_eq!(found, &[key_set], "{name}");
     }
 }

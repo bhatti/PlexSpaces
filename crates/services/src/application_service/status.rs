@@ -18,8 +18,8 @@
 
 //! Read side: listing applications and reporting the status of one.
 
-use plexspaces_actor::grpc_request_context::derive;
 use super::ApplicationServiceImpl;
+use plexspaces_actor::grpc_request_context::derive;
 use plexspaces_actor::{ApplicationManager as ApplicationManagerTrait, RequestContextExt};
 use plexspaces_proto::application::v1::{
     ApplicationRuntimeState, GetApplicationStatusRequest, GetApplicationStatusResponse,
@@ -64,7 +64,9 @@ impl ApplicationServiceImpl {
         request: Request<ListApplicationsRequest>,
     ) -> Result<Response<ListApplicationsResponse>, Status> {
         // Only the caller's own tenant's applications are listed.
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         self.count_application_event(
             "plexspaces_node_application_list_requests_total",
             ctx.tenant_id(),
@@ -88,7 +90,9 @@ impl ApplicationServiceImpl {
     ) -> Result<Response<GetApplicationStatusResponse>, Status> {
         // A peer node asks in the tenant of its caller; an application of another tenant is
         // reported as not found.
-        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let ctx = self
+            .caller_context(request.metadata(), request.extensions())
+            .await?;
         let req = request.into_inner();
 
         if req.application_id.is_empty() {
@@ -109,7 +113,9 @@ impl ApplicationServiceImpl {
         match state {
             Some(_) => {
                 // Get full ApplicationInfo from ApplicationManager
-                let application = app_manager.get_application_info(&ctx, &req.application_id).await;
+                let application = app_manager
+                    .get_application_info(&ctx, &req.application_id)
+                    .await;
 
                 let env = application_env(&application_manager, &ctx, &req.application_id).await;
 

@@ -18,13 +18,10 @@
 
 //! gRPC-only implementations of `ActorTransportClient` and `NodeTransportClient`.
 //!
-//! # Purpose
-//! These implementations delegate directly to the existing `GrpcConnectionManager`
-//! pool. They are the default transport used when no WebSocket registry is registered.
-//! When WS support is active, `WsActorTransportClient` / `WsNodeTransportClient`
-//! (in `plexspaces-node`) wrap these as gRPC fallback.
+//! They borrow channels from the shared `GrpcConnectionManager` pool. They are the default
+//! transport; when WebSocket support is active, `WsActorTransportClient` /
+//! `WsNodeTransportClient` (in `plexspaces-node`) wrap them as the gRPC fallback.
 //!
-//! # Architecture
 //! The actor client resolves a node id to a dialable address (ObjectRegistry first, then
 //! NodeRegistry) and borrows the channel from the shared `GrpcConnectionManager`; the node
 //! client is given the address by SWIM and only needs the connection manager.
@@ -114,20 +111,8 @@ pub async fn actor_service_channel(
         .map_err(|e| format!("Connection failed: {}", e).into())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GrpcActorTransportClient
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// gRPC implementation of `ActorTransportClient`.
-///
-/// # Purpose
-/// Used when there is no active WebSocket session for the target node.
-/// Routes actor calls through the pooled gRPC channels managed by
-/// `GrpcConnectionManager`.
-///
-/// # Lifecycle
-/// Constructed at node startup and registered via
-/// `ClientsManager::register_actor_transport_client()`.
+/// gRPC `ActorTransportClient`, used when there is no WebSocket session to the target node.
+/// Built at node startup and registered with `ClientsManager::register_actor_transport_client`.
 pub struct GrpcActorTransportClient {
     object_registry: Arc<dyn ObjectRegistry>,
     node_registry: Arc<dyn NodeRegistryTrait>,
@@ -135,7 +120,7 @@ pub struct GrpcActorTransportClient {
 }
 
 impl GrpcActorTransportClient {
-    /// Create a client that resolves nodes through the two registries and dials through
+    /// Creates a client that resolves nodes through the two registries and dials through
     /// `connections`.
     pub fn new(
         object_registry: Arc<dyn ObjectRegistry>,
@@ -164,10 +149,12 @@ impl ActorTransportClient for GrpcActorTransportClient {
             node_id,
         )
         .await
-            .map_err(|e| {
-                tonic::Status::unavailable(format!("Cannot connect to node '{}': {}", node_id, e))
-            })?;
-        crate::grpc_client!(ActorServiceClient, channel).send_message(request).await
+        .map_err(|e| {
+            tonic::Status::unavailable(format!("Cannot connect to node '{}': {}", node_id, e))
+        })?;
+        crate::grpc_client!(ActorServiceClient, channel)
+            .send_message(request)
+            .await
     }
 
     async fn ask_reply(
@@ -182,28 +169,23 @@ impl ActorTransportClient for GrpcActorTransportClient {
             node_id,
         )
         .await
-            .map_err(|e| {
-                tonic::Status::unavailable(format!("Cannot connect to node '{}': {}", node_id, e))
-            })?;
-        crate::grpc_client!(ActorServiceClient, channel).ask_reply(request).await
+        .map_err(|e| {
+            tonic::Status::unavailable(format!("Cannot connect to node '{}': {}", node_id, e))
+        })?;
+        crate::grpc_client!(ActorServiceClient, channel)
+            .ask_reply(request)
+            .await
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GrpcNodeTransportClient
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// gRPC implementation of `NodeTransportClient`.
-///
-/// # Purpose
-/// Used by the SWIM protocol (`NodeRegistry::direct_ping`, `indirect_ping`) and
-/// `NodeService::notify_disconnect` when no WS session exists for the target node.
+/// gRPC `NodeTransportClient`. The SWIM failure detector (`direct_ping`, `indirect_ping`) and
+/// `NodeService::notify_disconnect` use it when no WebSocket session exists for the target.
 pub struct GrpcNodeTransportClient {
     connections: Arc<GrpcConnectionManager>,
 }
 
 impl GrpcNodeTransportClient {
-    /// Create a client that dials through `connections`.
+    /// Creates a client that dials through `connections`.
     pub fn new(connections: Arc<GrpcConnectionManager>) -> Self {
         Self { connections }
     }
@@ -238,7 +220,10 @@ impl NodeTransportClient for GrpcNodeTransportClient {
             // Keeps the gRPC code (as a `tonic::Status`): callers and tests read the kind, never
             // the rendered text, which tonic changes between releases.
             .map_err(|e| {
-                tonic::Status::new(e.code(), format!("Ping to '{}' failed: {}", node_id, e.message()))
+                tonic::Status::new(
+                    e.code(),
+                    format!("Ping to '{}' failed: {}", node_id, e.message()),
+                )
             })?;
         Ok(response.into_inner())
     }
@@ -258,7 +243,10 @@ impl NodeTransportClient for GrpcNodeTransportClient {
             // Keeps the gRPC code (as a `tonic::Status`) so the failure detector can tell an
             // intermediary that cannot probe (`Unimplemented`) from one that failed.
             .map_err(|e| {
-                tonic::Status::new(e.code(), format!("PingReq to '{}' failed: {}", node_id, e.message()))
+                tonic::Status::new(
+                    e.code(),
+                    format!("PingReq to '{}' failed: {}", node_id, e.message()),
+                )
             })?;
         Ok(response.into_inner())
     }
@@ -297,7 +285,9 @@ mod tests {
         .await;
 
         let error = refused.err().expect("a tenant's NODE row is not a node");
-        let status = error.downcast::<tonic::Status>().expect("an unavailable status");
+        let status = error
+            .downcast::<tonic::Status>()
+            .expect("an unavailable status");
         assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
@@ -310,13 +300,26 @@ mod tests {
         let client = GrpcNodeTransportClient::new(Arc::new(GrpcConnectionManager::new(Some(1))));
         let timeout = Duration::from_secs(1);
 
-        let ping = client.ping("peer", &address, PingRequest::default(), timeout).await;
+        let ping = client
+            .ping("peer", &address, PingRequest::default(), timeout)
+            .await;
         let status = ping.err().expect("a timeout").downcast::<tonic::Status>();
-        assert_eq!(status.expect("a status").code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            status.expect("a status").code(),
+            tonic::Code::DeadlineExceeded
+        );
 
-        let ping_req = client.ping_req("peer", &address, PingReqRequest::default(), timeout).await;
-        let status = ping_req.err().expect("a timeout").downcast::<tonic::Status>();
-        assert_eq!(status.expect("a status").code(), tonic::Code::DeadlineExceeded);
+        let ping_req = client
+            .ping_req("peer", &address, PingReqRequest::default(), timeout)
+            .await;
+        let status = ping_req
+            .err()
+            .expect("a timeout")
+            .downcast::<tonic::Status>();
+        assert_eq!(
+            status.expect("a status").code(),
+            tonic::Code::DeadlineExceeded
+        );
     }
 
     #[test]

@@ -88,7 +88,12 @@ pub(crate) async fn open(
         let name = Some(channel.get_config().name.clone())
             .filter(|n| !n.is_empty())
             .unwrap_or(default_name);
-        return Ok(Backing::Durable(DurableBackend { channel, name, provider, owned: false }));
+        return Ok(Backing::Durable(DurableBackend {
+            channel,
+            name,
+            provider,
+            owned: false,
+        }));
     }
     if settings.is_in_memory() {
         return Ok(Backing::Memory);
@@ -98,9 +103,9 @@ pub(crate) async fn open(
     let name = channel_config.name.clone();
     // tenant-source: the mailbox's own tenant and namespace (`scope`), fixed at construction.
     let ctx = RequestContext::new_without_auth(scope.0.to_string(), scope.1.to_string());
-    let channel = create_channel(&ctx, channel_config)
-        .await
-        .map_err(|e| MailboxError::StorageError(format!("Failed to create channel backend: {e}")))?;
+    let channel = create_channel(&ctx, channel_config).await.map_err(|e| {
+        MailboxError::StorageError(format!("Failed to create channel backend: {e}"))
+    })?;
     Ok(Backing::Durable(DurableBackend {
         channel: Arc::from(channel),
         name,
@@ -110,11 +115,19 @@ pub(crate) async fn open(
 }
 
 /// The configured channel, or a default one named after the mailbox.
-fn channel_config_for(settings: &MailboxSettings, config: &MailboxConfig, default_name: String) -> ChannelConfig {
+fn channel_config_for(
+    settings: &MailboxSettings,
+    config: &MailboxConfig,
+    default_name: String,
+) -> ChannelConfig {
     let mut channel_config = config.channel_config.clone().unwrap_or_else(|| {
         let dlq = capabilities(settings.provider.clone()).dead_letter;
         ChannelConfig {
-            dead_letter_queue: if dlq { format!("{default_name}:dlq") } else { String::new() },
+            dead_letter_queue: if dlq {
+                format!("{default_name}:dlq")
+            } else {
+                String::new()
+            },
             dlq_enabled: dlq,
             name: default_name.clone(),
             provider: settings.provider.clone() as i32,

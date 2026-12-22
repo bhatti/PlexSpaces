@@ -67,15 +67,24 @@ async fn test_lifecycle_event_unsubscribe() {
     let actor_registry = get_actor_registry(&node).await;
 
     actor_registry.publish_lifecycle_event(created_event("tenant-a", "first@test-node"));
-    assert!(leaving.events.recv().await.is_some(), "subscribed before the unsubscribe");
+    assert!(
+        leaving.events.recv().await.is_some(),
+        "subscribed before the unsubscribe"
+    );
 
     node.unsubscribe_lifecycle_events(leaving.id).await.unwrap();
     actor_registry.publish_lifecycle_event(created_event("tenant-a", "second@test-node"));
 
     // The ended subscription's receiver is closed; the other subscriber is unaffected.
     assert!(leaving.events.recv().await.is_none());
-    assert_eq!(staying.events.recv().await.unwrap().actor_id, "first@test-node");
-    assert_eq!(staying.events.recv().await.unwrap().actor_id, "second@test-node");
+    assert_eq!(
+        staying.events.recv().await.unwrap().actor_id,
+        "first@test-node"
+    );
+    assert_eq!(
+        staying.events.recv().await.unwrap().actor_id,
+        "second@test-node"
+    );
 }
 
 fn created_event(tenant_id: &str, actor_id: &str) -> plexspaces_proto::ActorLifecycleEvent {
@@ -111,12 +120,16 @@ async fn test_stats_tracking() {
     assert_eq!(node_metrics.active_actors, 0);
 
     // Register an actor
-    let (mailbox_inner, mut mailbox_receiver) =
-        Mailbox::new(
-            mailbox_config_default(), format!("test-mailbox-{}", ulid::Ulid::new()), String::new(), String::new(), None, None,
-        )
-        .await
-        .unwrap();
+    let (mailbox_inner, mut mailbox_receiver) = Mailbox::new(
+        mailbox_config_default(),
+        format!("test-mailbox-{}", ulid::Ulid::new()),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
     let actor_ref = ActorRef::local(
@@ -124,7 +137,10 @@ async fn test_stats_tracking() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        node.service_locator().actor_registry().await.expect("actor registry"),
+        node.service_locator()
+            .actor_registry()
+            .await
+            .expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -150,12 +166,15 @@ async fn test_stats_tracking() {
                 behavior_kind: None,
             },
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
     // active_actors is only updated when actors are spawned via ActorFactory, not when registered
     // So we check that the actor is registered instead
     let actor_registry = get_actor_registry(&node).await;
-    let lookup_result = actor_registry.lookup_actor(&empty_scope(), actor_ref.id()).await;
+    let lookup_result = actor_registry
+        .lookup_actor(&empty_scope(), actor_ref.id())
+        .await;
     assert!(lookup_result.is_some(), "Actor should be registered");
 
     // Send local message via ActorRef directly to mailbox

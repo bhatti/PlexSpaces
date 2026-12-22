@@ -1,391 +1,273 @@
 # CLI Reference
 
-The `plexspaces` CLI starts nodes, deploys and manages applications, queries node status, controls node connectivity, and generates configuration and credentials. It talks to a node over gRPC (and HTTP for large uploads); the node address is `host:port`, with gRPC and HTTP sharing a single port.
+`plexspaces` is one binary that starts nodes, deploys applications, checks a node, and makes certificates, release configs and login tokens.
+It talks to a node over gRPC (large uploads go over HTTP). gRPC and HTTP share one port, and a node address is `host:port`.
+This page matches the clap definitions in `crates/cli/src/main.rs`; `plexspaces --help` prints the same list.
 
-The set of subcommands below is exactly what `plexspaces --help` prints (source: `crates/cli/src/main.rs`). There are no global flags beyond `--help`.
+## Contents
 
-## Installation
+1. [Install](#install)
+2. [Commands at a glance](#commands-at-a-glance)
+3. [Talking to a node: token and TLS](#talking-to-a-node-token-and-tls)
+4. [start](#start)
+5. [Application commands](#application-commands)
+6. [invoke and status](#invoke-and-status)
+7. [node connect, disconnect, list](#node-connect-disconnect-list)
+8. [generate-release-config, generate-mtls, jwt-create](#generate-release-config-generate-mtls-jwt-create)
+9. [Firecracker VM management](#firecracker-vm-management)
+10. [Environment variables](#environment-variables)
+11. [Recipes](#recipes)
 
-```bash
-# Install from source
-cargo install --path crates/cli
+Related: [Quick start server](quick-start-server.md), [Installation](installation.md), [WASM deployment](wasm-deployment.md), [Security](security.md).
 
-# Or use the binary directly
-cargo run --bin plexspaces -- --help
-```
+---
 
-## Commands
-
-| Command | Purpose |
-|---------|---------|
-| `start` | Start a node |
-| `deploy` | Deploy a WASM application |
-| `invoke` | Send a message to an actor |
-| `list` | List deployed applications |
-| `undeploy` | Gracefully stop an application |
-| `status` | Node health |
-| `node connect` / `disconnect` / `list` | Node-to-node connectivity |
-| `vm start` / `stop` / `list` / `status` | Firecracker VM lifecycle (`firecracker` feature only) |
-| `generate-mtls` | Generate mTLS certificates |
-| `generate-release-config` | Write a default release configuration |
-| `jwt-create` | Create a signed JWT for API authentication |
-
-### Start Node
+## Install
 
 ```bash
-# Start with defaults
-plexspaces start
-
-# Start with custom node ID and address
-plexspaces start --node-id node1 --listen-addr 0.0.0.0:8000
-
-# Start with a release configuration file (any file name or path)
-plexspaces start \
-  --node-id node1 \
-  --listen-addr 0.0.0.0:8000 \
-  --release-config release.yaml
+make build-cli                    # writes target/debug/plexspaces
+cargo install --path crates/cli   # or install it on your PATH
 ```
 
-Options:
+The `vm` commands exist only when the CLI is built with `--features firecracker` (see [Firecracker VM management](#firecracker-vm-management)). The only global flag is `--help`.
 
-- `--node-id`: Node ID (default: `node-1`)
-- `--listen-addr`: Listen address for the gRPC and HTTP server (default: `0.0.0.0:8000`)
-- `--release-config <FILE>`: Release config file (YAML). Without it, the node reads `PLEXSPACES_RELEASE_CONFIG_PATH`, then `release.yaml` in the current directory, and otherwise creates a default configuration.
+## Commands at a glance
 
-Logging uses `RUST_LOG` (default level `warn`), for example `RUST_LOG=info plexspaces start`.
+| Command | What it does | Needs a running node? |
+|---|---|---|
+| `start` | Run a node in the foreground | No (it is the node) |
+| `deploy` | Upload a WASM application | Yes |
+| `list` | List deployed applications | Yes |
+| `undeploy` | Gracefully stop an application | Yes |
+| `invoke` | Send a fire-and-forget message to an actor | Yes |
+| `status` | Print the node's overall health | Yes |
+| `node connect` / `disconnect` / `list` | Manage links to other nodes | Yes (auth must be off, see below) |
+| `generate-release-config` | Write a default release YAML | No |
+| `generate-mtls` | Write a CA and a server certificate | No |
+| `jwt-create` | Sign a login token with the node's ES256 key | No |
+| `vm start` / `stop` / `list` / `status` | Firecracker VM lifecycle (feature `firecracker`) | No |
 
-Stopping: SIGTERM and SIGINT (Ctrl+C) start a graceful shutdown bounded by the release's `shutdown:` block (defaults: 30 s overall, 25 s to stop the applications, 10 s to drain in-flight requests; zero or unset means the default, grace and drain must not exceed the overall bound, maximum 3600). Applications that do not stop within their share of the grace period are abandoned and listed by name in the log. See [Installation: Shutdown limits](installation.md#shutdown-limits-shutdown).
+There is no command to stop a node. Stop the `plexspaces start` process.
 
-Exit status: on SIGTERM or SIGINT `plexspaces start` calls the node's shutdown itself (the same single-flight `Node::shutdown` the node's own handlers run, so the call joins a sequence already started and never runs a second one), then keeps waiting for the node, at most the global bound plus 2 s from the signal. It exits **0** when the node reported a clean shutdown and **1** when the shutdown failed or hit the global bound (an application could not be stopped, the sequence was cut off), when the node failed or was still running at that limit, and on a fatal startup error. A signal sent while the node is still starting (before it has installed its own handlers) is handled the same way: the process stops the node and exits 0 when the shutdown is clean. Readiness: the "Node started successfully" line is logged when `Node::wait_ready()` resolves, i.e. when every listener is bound and the node serves; it replaces a fixed 200 ms pause that guessed (and printed "started" for a node that had failed). The wait runs next to the node task and the stop signals, never in front of them: a node that fails to start ends the process with exit 1 at once, and a signal before the node is ready is still answered by the one single-flight `Node::shutdown` call. Design decision: the signal is set by the node (a `watch` channel, see [Detailed Design: Node readiness](detailed-design.md#node-readiness)), not inferred by the CLI by polling the port or the health probe. A shutdown requested while the node is still starting cancels the startup at its next `.await`: `Node::start` returns without ever serving once the shutdown is over, so the process exits 0 instead of the node initializing until it serves and then stopping. The one step running at that moment finishes first, and a background task it spawns can start just after the shutdown stopped that kind of task; the process exit removes it.
+## Talking to a node: token and TLS
 
-```yaml
-# release.yaml: give slow applications more time
-shutdown:
-  global_timeout_seconds: 60
-  grace_period_seconds: 50
-  grpc_drain_timeout_seconds: 10
-```
+Every command that calls a node (`deploy`, `list`, `undeploy`, `invoke`, `status`, `node ...`) uses the same connection rules.
 
-### Application deployment
+| Rule | Detail |
+|---|---|
+| Token | If `PLEXSPACES_TOKEN` is set it is sent as `Authorization: Bearer <token>`. A node with authentication on needs it, or the call fails with `UNAUTHENTICATED`. |
+| Plaintext | A token is sent over `http://` only to `localhost` or a loopback address. For any other host the CLI refuses, unless `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN=true`. |
+| TLS | An `https://` address needs `PLEXSPACES_TLS_CA`, a PEM file of the CA that signed the node certificate. System roots are not used. |
+| Redirects | HTTP redirects are not followed, so a token cannot be forwarded to another host. |
+| Address forms | `host:port`, `http://host:port` or `https://host:port`. |
 
-Application commands use the gRPC `ApplicationService`, and `deploy` the `ApplicationDeployService` (see `proto/plexspaces/v1/application/application.proto`); large uploads use the HTTP deploy endpoint on the same port. When the node has authentication enabled, set `PLEXSPACES_TOKEN` (see [Client environment variables](#client-environment-variables)).
+Get a token with [`jwt-create`](#generate-release-config-generate-mtls-jwt-create).
 
-#### Deploy application
+---
+
+## start
+
+Runs a node in the foreground.
 
 ```bash
-plexspaces deploy \
-  --node localhost:8000 \
-  --app-id my-app-id \
-  --version 1.0.0 \
-  --wasm app.wasm \
-  --config app-config.toml
+plexspaces start [--node-id <ID>] [--listen-addr <ADDR>] [--release-config <FILE>]
 ```
 
-Options:
+| Flag | Default | Meaning |
+|---|---|---|
+| `--node-id` | `node-1` | Unique node name. It beats `node.id` in the release file and `PLEXSPACES_NODE_ID`. |
+| `--listen-addr` | `0.0.0.0:8000` | One address for gRPC and HTTP. |
+| `--release-config` | none | Release YAML ([keys](installation.md#release-config)). Without it the CLI builds a built-in default config. |
 
-- `--node`: Node address (default: `localhost:8000`)
-- `-i, --app-id`: Application ID (required); also the application's namespace
-- `-v, --version`: Application version. With neither this flag nor a `version` in the config file the version is `1.0.0`; the file's version is used when only it is present; when both are given and differ the command fails naming both values
-- `-w, --wasm` (alias `--wasm-module`): WASM file path
-- `-c, --config`: Application config in `app-config.toml` format ([keys](wasm-deployment.md#app-configtoml-keys)). Strict: an unknown key, an invalid value or a `tenant_id` key is an error. The file is validated **locally**, with the same parser the node uses (`load_app_spec_file`, files up to 1 MiB), before the WASM file is read and before any connection is opened; the full spec is sent in the request. The tenant is never sent by the CLI: it comes from the token (`PLEXSPACES_TOKEN`). Without `--config` the CLI sends the default spec the server would build itself (one permanent `worker` child named after the application)
-
-`deploy` has no `--release-config` option: a node release config is given to `plexspaces start --release-config`, and `ApplicationSpec` settings belong in `--config`. `enabled`, `auto_start`, `type` and `metadata` are release-config settings, not keys of `--config`.
-
-How the request is sent depends on the size of the module plus the encoded spec:
-
-- **Encoded request up to 5 MiB (the gRPC message limit)**: gRPC `DeployApplication`. The CLI builds the request first and compares its exact encoded length (module, spec and ids, plus the 5-byte gRPC frame header) with the limit; the size of the config file plays no part, because the spec the server receives can be much larger than the file (defaults added, numbers in `args` sent as text). All application commands (`deploy`, `undeploy`, `list`, and the `--app` deploy of `vm start`) use the same 5 MiB message limits as the server.
-- **Over 5MB, up to 100MB**: HTTP multipart upload to `POST /api/v1/applications/deploy`. The CLI builds the app zip in memory (`app.wasm` plus the `--config` file as `app-config.toml`), sends it as the single `app_file` field together with `application_id` and `version`, and presents `PLEXSPACES_TOKEN` as `Authorization: Bearer <token>`. The node accepts a zip of up to 200MB; the zip is deflate-compressed.
-- **Over 100MB**: rejected; shrink the module first (for example with `wasm-opt -Oz`).
-
-The upload follows the same transport rules as the gRPC calls: the token is never sent in plaintext to a non-loopback node unless `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN=true`, an `https://` node address needs `PLEXSPACES_TLS_CA`, and redirects are not followed so the token cannot be forwarded to another host. A `401` reply is reported with a reminder to set `PLEXSPACES_TOKEN`.
+Good to know:
+- `plexspaces start` never reads `PLEXSPACES_RELEASE_CONFIG_PATH` or a `release.yaml` in the current directory. Pass `--release-config`. (The Docker image does this for you, see [Installation](installation.md#docker).)
+- The built-in default has authentication on, so it needs an ES256 key (`PLEXSPACES_JWT_PRIVATE_KEY_FILE`). For local work set `PLEXSPACES_DISABLE_AUTH=1` and listen on loopback, or use the repo's `release.yaml`.
+- Logging uses `RUST_LOG` (default `warn`). There is no `--verbose` flag.
+- SIGTERM or SIGINT (Ctrl+C) start a graceful shutdown limited by the release `shutdown:` block ([limits](installation.md#shutdown-limits-shutdown)). Exit code is `0` after a clean shutdown and `1` if shutdown failed or timed out, or if startup failed.
 
 ```bash
-# A large module to a TLS node with authentication enabled
-export PLEXSPACES_TOKEN=<api token>
-export PLEXSPACES_TLS_CA=./certs/ca.pem
-plexspaces deploy --node https://node1.example.com:8000 \
-  --app-id big-app --wasm big-app.wasm --config app-config.toml
+PLEXSPACES_DISABLE_AUTH=1 plexspaces start --node-id node1 --listen-addr 127.0.0.1:8000
 ```
 
-`--config` (a supervisor tree, `seed_nodes`, `[[required_service_links]]`, and so on) must be in `app-config.toml` format and is carried on both routes: in the request on gRPC, as `app-config.toml` in the zip on HTTP. The CLI does not add a `static/` directory to the zip.
+## Application commands
 
-See [WASM Deployment](wasm-deployment.md) for the HTTP form fields, the default application spec, and the app zip layout.
-
-#### List applications
+### Deploy application
 
 ```bash
-plexspaces list --node localhost:8000
-plexspaces list --node localhost:8000 --json
+plexspaces deploy --app-id my-app --wasm app.wasm --config app-config.toml
 ```
 
-`--json` prints a single JSON object shaped like `ListApplicationsResponse` (snake_case, for scripts and tooling; `status` is the enum name, such as `APPLICATION_STATUS_RUNNING`).
+| Flag | Default | Meaning |
+|---|---|---|
+| `--node` | `localhost:8000` | Node address. |
+| `-i`, `--app-id` | required | Application id. It is also the application's namespace. |
+| `-v`, `--version` | `1.0.0` | Version. If both this flag and the config file give one, they must match. |
+| `-w`, `--wasm` | none | WASM file. `--wasm-module` is an alias. |
+| `-c`, `--config` | none | `app-config.toml` ([keys](wasm-deployment.md#app-configtoml-keys)). |
 
-#### Undeploy application
+- `--config` is checked locally before anything is sent. An unknown key or a `tenant_id` key is an error. The tenant always comes from the token.
+- Without `--config` the node builds a default spec: one permanent `worker` child named after the application.
+- Size decides the route. Up to 5 MiB goes over gRPC. Above that, up to 100 MB, the CLI zips the module and config and uploads them over HTTP to `POST /api/v1/applications/deploy`. Above 100 MB it refuses; shrink the module with `wasm-opt -Oz`.
+- There is no `--release-config` here. Node settings belong to `start`.
 
-Gracefully stops an application.
+### List applications
 
 ```bash
-plexspaces undeploy --node localhost:8000 --app-id my-app-id
+plexspaces list [--node <ADDR>] [--json]
 ```
 
-### Invoke an actor
+`--json` prints one JSON object shaped like `ListApplicationsResponse` (snake_case, `status` as an enum name such as `APPLICATION_STATUS_RUNNING`).
+
+### Undeploy application
 
 ```bash
-plexspaces invoke \
-  --node localhost:8000 \
-  --actor my-actor \
-  --payload '{"msg_type": "increment", "amount": 5}'
+plexspaces undeploy [--node <ADDR>] --app-id <ID>      # short flags: -n, -a
 ```
 
-`invoke` sends the payload as a fire-and-forget (`SendMessage`) request and prints a confirmation; it does not wait for or print a reply. For request-reply calls use the HTTP `/ask` route (`POST /api/v1/actors/{namespace}/{actor_type}/ask`) or an SDK client.
-
-### Node status
+## invoke and status
 
 ```bash
-plexspaces status --node localhost:8000
+plexspaces invoke --actor <ID> --payload '<JSON>' [--node <ADDR>]   # short flags: -n, -a, -p
+plexspaces status [--node <ADDR>]                                   # short flag: -n
 ```
 
-Prints the node's overall health status and the number of health checks.
+- `invoke` sends the payload as fire-and-forget (`SendMessage`) and prints a confirmation. It does not wait for or print a reply. For request and reply use `POST /api/v1/actors/{app_id}/{actor}/ask` or an SDK ([example](getting-started.md#6-call-it)).
+- `invoke` sends an empty namespace. A token restricted to named namespaces is refused (`PermissionDenied`); use an admin token or a `*` namespace grant. See [Security](security.md#namespace-authorization).
+- `status` prints the overall health and the number of checks.
 
-### Node connectivity
+## node connect, disconnect, list
+
+Manage links between nodes of one cluster.
 
 ```bash
-# Connect the node at --node to remote nodes of the same cluster
-plexspaces node connect --node localhost:8000 \
-  --addresses node2:8000,192.168.1.10:8000 \
-  --cluster my-cluster --timeout-secs 5
-
-# List connected nodes (optionally by cluster, with health)
-plexspaces node list --node localhost:8000 --include-health
-
-# Disconnect by node ID (see `node list` for IDs)
-plexspaces node disconnect --node localhost:8000 --node-ids node2,node3 --notify-remote
+plexspaces node connect --addresses node2:8000,node3:8000 [--cluster <NAME>] [--timeout-secs 5]
+plexspaces node list [--cluster <NAME>] [--include-health]
+plexspaces node disconnect --node-ids node2,node3 [--notify-remote]
 ```
 
-- `node connect`: `--node` (default `localhost:8000`), `-a, --addresses` (comma-separated), `--cluster` (optional cluster name), `--timeout-secs` (per attempt, default 5).
-- `node disconnect`: `--node`, `-i, --node-ids` (comma-separated), `--notify-remote`.
-- `node list`: `--node`, `--cluster` (filter), `--include-health`.
+| Subcommand | Flags (all also take `--node`, default `localhost:8000`) |
+|---|---|
+| `connect` | `-a`, `--addresses` (comma list), `--cluster` (default empty), `--timeout-secs` (default `5`, per attempt) |
+| `disconnect` | `-i`, `--node-ids` (comma list), `--notify-remote` |
+| `list` | `--cluster` (filter), `--include-health` |
 
-**Authentication.** `ConnectNodes`, `DisconnectNodes` and `ListConnectedNodes` are system-only calls on the gRPC API: a node with authentication on refuses them for every user token, an administrator's included (`PERMISSION_DENIED`); only another node, with its node token, may call them. These three commands therefore work against a node started with authentication off (development, tests). Cluster membership of an authenticated node comes from `cluster_seed_nodes` and its own connection management.
+These three are system-only gRPC calls. A node with authentication on refuses them for every user token, including an admin's (`PERMISSION_DENIED`), so they work against a node with authentication off (development, tests). An authenticated node gets its peers from `cluster_seed_nodes`.
 
-There is no command to stop a node; stop the `plexspaces start` process.
+---
 
-### Firecracker VM Management
+## generate-release-config, generate-mtls, jwt-create
 
-The `plexspaces vm` command group controls the lifecycle of Firecracker microVMs on this host. It is only compiled when the CLI is built with the `firecracker` cargo feature (`plexspaces-cli/firecracker`, not a default feature; the node's `firecracker` feature is opt-in too) and needs a Linux host with KVM, a Firecracker binary (`/usr/bin/firecracker`), a kernel image, and a root filesystem. There is no in-VM PlexSpaces runtime yet, so a started VM does not run the framework by itself; see the Firecracker integration design (archived, not published) for the intended application-per-VM model and its status.
+### generate-release-config
 
-The commands find VMs through the node-private **runtime directory**: `PLEXSPACES_FIRECRACKER_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/plexspaces/firecracker`, else `~/.plexspaces/run/firecracker` (mode 0700; never `/tmp`). Run `start` and `stop` as the same user.
+Writes a default release YAML. The file has the node, gRPC, health, security (JWT, mTLS auto-generate) and `shutdown:` sections. Compare it with `release.yaml` and `release-auth.yaml` in the repo root before using it.
 
-#### Start VM
+| Flag | Default |
+|---|---|
+| `-o`, `--output` | `release.yaml` |
+| `--release-name` | `plexspaces-cluster` |
+| `--release-version` | `1.0.0` |
+| `--node-id` | `node-1` |
+| `--listen-addr` | `0.0.0.0:8000` |
 
-```bash
-# Create and boot a VM (--kernel and --rootfs override the config file)
-plexspaces vm start --id vm-001 --kernel /path/to/vmlinux --rootfs /path/to/rootfs.ext4
+### generate-mtls
 
-# Start a VM with settings from a JSON or YAML file
-plexspaces vm start --id vm-001 --config vm.yaml
+Writes `ca.crt`, `ca.key`, `server.crt` and `server.key` (keys are mode 0600). A run replaces all four. The server certificate names are `plexspaces.local`, `localhost` and the common name when it is a host name. Nodes verify each other as `plexspaces.local`.
 
-# Start a VM and deploy nothing (the default; --empty only rejects --app)
-plexspaces vm start --id vm-001 --empty
+| Flag | Default |
+|---|---|
+| `-o`, `--output` | `./certs` |
+| `--ca-common-name` | `PlexSpaces CA` |
+| `--server-common-name` | `PlexSpaces Server` |
+| `--validity-days` | `90` (server certificate) |
 
-# Boot the VM, then deploy a WASM file to the PlexSpaces node at --node
-# (the application runs on that node, not inside the VM; --node is required with --app)
-plexspaces vm start --id vm-001 --app app.wasm --node localhost:8000
-```
+Point nodes at the files with `PLEXSPACES_MTLS_CA_CERT`, `PLEXSPACES_MTLS_SERVER_CERT` and `PLEXSPACES_MTLS_SERVER_KEY` ([TLS](security.md#certificate-management)).
 
-`vm start` runs **in the foreground**: it starts Firecracker, boots the guest, and then waits. Ctrl-C (or SIGTERM) shuts the guest down (Ctrl+Alt+Del, then a kill after a bounded wait) and removes its socket and TAP devices; the command also ends if the guest powers off. The Firecracker process belongs to the CLI process, so it never outlives it; to keep a VM up, run `vm start` under `systemd`, `tmux` or a container. Failing to boot stops the VM and returns the error.
+### Create a JWT
 
-The VM ID may contain letters, digits, `-` and `_` (at most 64 characters). `--config` takes a JSON file, or YAML for `.yaml`/`.yml`, with `vcpu_count` (1-32), `mem_size_mib` (128-32768), `kernel_image_path`, `boot_args`, `rootfs` and `network_interfaces` (an empty `host_dev_name` makes the VM create and delete its own TAP device); missing settings take defaults and unknown ones are an error. `vm_id` always comes from `--id` and `socket_path` is always chosen by the CLI. `--empty` and `--app` are mutually exclusive.
+Prints a signed ES256 token on stdout (info goes to stderr, so `$(...)` captures only the token).
 
-#### List VMs
+| Flag | Default | Meaning |
+|---|---|---|
+| `--tenant-id` | required | Tenant the token belongs to. |
+| `--sub` | `cli-user` | User id. |
+| `--roles` | none | Comma list, for example `admin,user`. |
+| `--groups` | none | Comma list. |
+| `--namespaces` | none | Comma list of reachable namespaces, or `*` for all. Without it the token reaches no namespace (a hint is printed). |
+| `--is-admin` | off | Sets the `is_admin` claim. |
+| `--exp-hours` | `24` | Validity. |
+| `--private-key-file` | `$PLEXSPACES_JWT_PRIVATE_KEY_FILE` | ES256 PEM. Inline `PLEXSPACES_JWT_PRIVATE_KEY` also works. |
 
-```bash
-plexspaces vm list
-```
+The key must be the one the node verifies with. The file must already exist; `jwt-create` never creates one. See [Security: key management](security.md#key-management).
 
-#### VM Status
+---
 
-```bash
-plexspaces vm status --id vm-001
-```
+## Firecracker VM management
 
-#### Stop VM
+Status: partial. These commands control a Firecracker microVM on this host. There is no PlexSpaces runtime inside the VM yet, so a started VM does not run the framework by itself.
 
-Stops a VM started by another `vm start` process: sends Ctrl+Alt+Del, waits up to 10 seconds for the Firecracker process to exit, and otherwise kills it by the pid recorded in the runtime directory (and waits up to 10 more seconds). The foreground `vm start` process sees the exit and finishes.
+Needs the `firecracker` cargo feature (`cargo build -p plexspaces-cli --features firecracker`), a Linux host with KVM, `/usr/bin/firecracker`, a kernel image and a root filesystem.
 
-```bash
-plexspaces vm stop --id vm-001
-```
+| Subcommand | Flags |
+|---|---|
+| `vm start` | `-i`, `--id` (required; letters, digits, `-`, `_`; at most 64), `-c`, `--config` (JSON, or YAML for `.yaml`/`.yml`), `-k`, `--kernel`, `-r`, `--rootfs`, `--empty`, `--app <WASM>`, `--node <ADDR>` |
+| `vm stop` | `-i`, `--id` |
+| `vm status` | `-i`, `--id` |
+| `vm list` | none |
 
-### Security Operations
+- `vm start` runs in the foreground until Ctrl+C or the guest powers off. Run it under `systemd` or `tmux` to keep a VM up.
+- `--config` keys: `vcpu_count`, `mem_size_mib`, `kernel_image_path`, `boot_args`, `rootfs`, `network_interfaces`. Unknown keys are an error. `--kernel` and `--rootfs` override the file.
+- `--app` deploys a WASM file to the node given by `--node` (required with `--app`). The application runs on that node, not in the VM. `--empty` and `--app` cannot be combined.
+- VMs are found through the runtime directory `PLEXSPACES_FIRECRACKER_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/plexspaces/firecracker`, else `~/.plexspaces/run/firecracker` (mode 0700). Run `start` and `stop` as the same user.
+- `vm stop` presses Ctrl+Alt+Del, waits 10 s, then kills the process and waits 10 s more.
 
-#### Generate mTLS Certificates
+---
 
-Generate CA and server certificates for mTLS node-to-node authentication:
-
-```bash
-# Generate certificates with defaults (saves to ./certs)
-plexspaces generate-mtls
-
-# Generate with custom output directory and names
-plexspaces generate-mtls \
-  --output /path/to/certs \
-  --ca-common-name "My Company CA" \
-  --server-common-name "my-node.example.com" \
-  --validity-days 365
-```
-
-Options:
-
-- `-o, --output`: Output directory (default: `./certs`)
-- `--ca-common-name`: CA common name (default: `PlexSpaces CA`)
-- `--server-common-name`: Server common name (default: `PlexSpaces Server`)
-- `--validity-days`: Server certificate validity in days (default: 90)
-
-This generates:
-
-- `ca.crt` - CA certificate (valid 1 year, or as long as the server certificate when that is longer)
-- `ca.key` - CA private key (mode 0600)
-- `server.crt` - Server certificate (signed by the CA); its names are `plexspaces.local`, `localhost` and the server common name when that is a host name (no spaces). Nodes verify each other as `plexspaces.local`.
-- `server.key` - Server private key (mode 0600)
-
-The files are written by the framework's `CertificateGenerator` (the same code the node uses to generate development certificates); a run replaces all four files together.
-
-To use them, set the mTLS variables (see [Environment Variables](#environment-variables)) or configure the paths in the release config:
-
-```bash
-export PLEXSPACES_MTLS_CA_CERT="./certs/ca.crt"
-export PLEXSPACES_MTLS_SERVER_CERT="./certs/server.crt"
-export PLEXSPACES_MTLS_SERVER_KEY="./certs/server.key"
-```
-
-#### Generate Default Release Configuration
-
-```bash
-# Generate with defaults (saves to release.yaml)
-plexspaces generate-release-config
-
-# Generate with custom values
-plexspaces generate-release-config \
-  --output my-release.yaml \
-  --release-name "production-cluster" \
-  --release-version "2.0.0" \
-  --node-id "prod-node-1" \
-  --listen-addr "0.0.0.0:8000"
-```
-
-Options:
-
-- `-o, --output`: Output file (default: `release.yaml`)
-- `--release-name`: Release name (default: `plexspaces-cluster`)
-- `--release-version`: Release version (default: `1.0.0`)
-- `--node-id`: Node ID (default: `node-1`)
-- `--listen-addr`: Listen address (default: `0.0.0.0:8000`)
-
-The generated file includes the node configuration (ID, listen address, clustering), runtime configuration (gRPC, health checks), security configuration (JWT, mTLS with auto-generation enabled) and a shutdown section. Review it against the maintained `release.yaml` and `release-auth.yaml` at the repository root before using it.
-
-```bash
-plexspaces generate-release-config
-vim release.yaml
-plexspaces start --node-id node1 --release-config release.yaml
-```
-
-#### Create a JWT
-
-Creates a signed ES256 JWT for API and CLI authentication and prints it:
-
-```bash
-plexspaces jwt-create \
-  --tenant-id my-tenant \
-  --sub alice \
-  --roles admin,user \
-  --groups team-a,team-b \
-  --namespaces staging,prod \
-  --is-admin \
-  --exp-hours 24 \
-  --private-key-file certs/jwt-es256.pem
-
-# Use it with the CLI and curl
-export PLEXSPACES_TOKEN="<printed token>"
-```
-
-Options:
-
-- `--tenant-id` (required): Tenant ID the token is scoped to
-- `--sub`: Subject / user ID (default: `cli-user`)
-- `--roles`: Comma-separated roles
-- `--groups`: Comma-separated groups
-- `--namespaces`: Comma-separated namespaces of the tenant the token may reach, or `"*"` for all of them (the `namespaces` claim, see [Security](security.md#jwt-claims-http-and-grpc)). Without it the token reaches no namespace and the command prints a hint on stderr. Invalid entries (empty, characters outside `[A-Za-z0-9._-]`, more than 64) are refused
-- `--is-admin`: Set the `is_admin` claim
-- `--exp-hours`: Validity in hours (default: 24)
-- `--private-key-file`: ES256 private key PEM; defaults to `PLEXSPACES_JWT_PRIVATE_KEY_FILE` (or the inline `PLEXSPACES_JWT_PRIVATE_KEY`), using the same precedence as the node ([Key Management](security.md#key-management))
-
-The key must be the one the node verifies with (see [Security](security.md)). The file must already exist: unlike a node, `jwt-create` never generates a missing key file, so a mistyped path fails with "does not exist" instead of producing a token no node accepts.
-
-## Configuration
+## Environment variables
 
 ### Client environment variables
 
-The commands that call a node (`deploy`, `invoke`, `list`, `undeploy`, `status`, `node ...`) read:
+Client side (every command that calls a node):
 
-- `PLEXSPACES_TOKEN`: User token (API token or session JWT) sent as `Authorization: Bearer <token>` on every gRPC and HTTP request. Required against a node with authentication enabled; without it such calls fail with `UNAUTHENTICATED`.
-- `PLEXSPACES_TLS_CA`: PEM file with the CA that signed the node's certificate. Required to dial an `https://` node address (system roots are not consulted).
-- `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN`: Set to `true` to let the CLI send the token to a non-loopback node over plaintext HTTP/2. Anyone on the network path can read such a token; prefer TLS. By default the token is only sent in plaintext to `localhost` and loopback addresses.
+| Variable | Meaning |
+|---|---|
+| `PLEXSPACES_TOKEN` | Bearer token sent on every request. |
+| `PLEXSPACES_TLS_CA` | CA PEM for `https://` node addresses. |
+| `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN` | `true` allows a token over plaintext to a non-loopback host. |
 
-Node addresses may be given as `host:port`, `http://host:port` or `https://host:port`.
+### Process and node variables
 
-### Environment Variables
+Process side:
 
-These apply to the node (`start`) and to commands noted below. The full table, with defaults, is in [Installation](installation.md#environment-variables).
+| Variable | Meaning |
+|---|---|
+| `RUST_LOG` | Log filter (`warn` default). |
+| `PLEXSPACES_WORKER_THREADS`, `PLEXSPACES_MAX_BLOCKING_THREADS` | Tokio sizing. Default is the CPU count and 512. A value that is not a positive number is ignored. |
+| `PLEXSPACES_JWT_PRIVATE_KEY_FILE` | Signing key for `jwt-create` and for `start` when auth is on. |
 
-- `PLEXSPACES_NODE_ID`: Node ID override for nodes started without the CLI flag (embedded nodes, release-config loading). `plexspaces start` always passes its `--node-id` value (default `node-1`) explicitly into config initialization, which wins over this variable, and the process never writes the variable back; only the Firecracker image entrypoints forward the variable as `--node-id`
-- `PLEXSPACES_LISTEN_ADDR`: Listen address override
-- `PLEXSPACES_RELEASE_CONFIG_PATH`: Release config file the node loads when `--release-config` is not given
-- `PLEXSPACES_CLUSTER_NAME`: Overrides release `node.cluster_name` (multinode: use the same value on every node for registry and `from_registry` placement)
-- `PLEXSPACES_JWT_PRIVATE_KEY_FILE`: Path to the ES256 PEM private key (required when authentication is enabled, unless `PLEXSPACES_JWT_PRIVATE_KEY` holds the PEM inline); also the default for `jwt-create --private-key-file`. HS256 secrets are not supported
-- `PLEXSPACES_MTLS_CA_CERT`: Path to the CA certificate for outbound node-to-node TLS
-- `PLEXSPACES_MTLS_SERVER_CERT`: Path to the certificate presented to peers
-- `PLEXSPACES_MTLS_SERVER_KEY`: Path to its private key
-- `PLEXSPACES_MTLS_CERT_DIR`: Directory `mtls.auto_generate_certs` writes development certificates to (default: `/app/certs`)
-- `PLEXSPACES_DISABLE_AUTH`: Disable auth validation (testing only, never in production)
-- `PLEXSPACES_WORKER_THREADS`, `PLEXSPACES_MAX_BLOCKING_THREADS`: Tokio runtime sizing for the CLI process (defaults: CPU count and 512; a value that is not a positive number is ignored)
-- `RUST_LOG`: Log level and filters (`debug`, `info`, `warn`, `error`); the CLI has no `--verbose` or `--quiet` flag
+The node's own variables (`PLEXSPACES_DISABLE_AUTH`, `PLEXSPACES_MTLS_*`, `PLEXSPACES_DATABASE_URL` and more) are listed once in [Installation: environment variables](installation.md#environment-variables).
 
-## Examples
+## Recipes
 
-### Start a node and deploy an application
+Local node without authentication, then deploy and call:
 
 ```bash
-# Start a node (authentication disabled in release.yaml)
-plexspaces start --node-id node1 --listen-addr 0.0.0.0:8000 --release-config release.yaml
-
-# In another shell: deploy a WASM module
-plexspaces deploy --node localhost:8000 \
-  --app-id my-app --wasm my_app.wasm --config app-config.toml
-
-# Check it
-plexspaces list --node localhost:8000
-plexspaces status --node localhost:8000
-
-# Remove it
-plexspaces undeploy --node localhost:8000 --app-id my-app
+PLEXSPACES_DISABLE_AUTH=1 plexspaces start --node-id node1 --listen-addr 127.0.0.1:8000 &
+plexspaces deploy --app-id my-app --wasm app.wasm --config app-config.toml
+plexspaces list
+plexspaces undeploy --app-id my-app
 ```
 
-### Against a node with authentication
+Node with authentication:
 
 ```bash
-export PLEXSPACES_TOKEN="$(plexspaces jwt-create --tenant-id my-tenant --is-admin \
-  --private-key-file certs/jwt-es256.pem)"
+export PLEXSPACES_JWT_PRIVATE_KEY_FILE=./certs/jwt-es256.pem
+export PLEXSPACES_TOKEN="$(plexspaces jwt-create --tenant-id my-tenant --namespaces '*' --is-admin)"
 plexspaces list --node localhost:8000
 ```
 
-`jwt-create` writes only the token to stdout (its informational messages go to stderr), so it can be captured with `$(...)`.
+Large module to a TLS node:
 
-**Namespace-restricted tokens.** The actor command (`plexspaces invoke`) sends its `SendMessage` request with an empty `namespace` and does not send an `x-namespace` header. `ActorService` and the process-group service refuse an empty namespace unless the token grants `*` or has the admin flag, so a token restricted to named namespaces is refused with `PermissionDenied`. Use a token with the `*` grant (or an admin token) for CLI actor calls, or call the HTTP/gRPC API with an `x-namespace` header; see [Security: Namespace authorization](security.md#namespace-authorization).
-
-## See Also
-
-- [Getting Started](getting-started.md): Quick start guide
-- [Installation](installation.md): Installation instructions
-- [WASM Deployment](wasm-deployment.md): Deploy forms, app zip layout, default application spec
-- [Architecture](architecture.md): System design
+```bash
+export PLEXSPACES_TLS_CA=./certs/ca.crt
+plexspaces deploy --node https://node1.example.com:8000 --app-id big-app --wasm big.wasm
+```

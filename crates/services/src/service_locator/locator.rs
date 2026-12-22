@@ -82,13 +82,16 @@ pub struct ServiceLocatorImpl {
 
     /// The SQL channel store of durable mailboxes and the outbox (absent when the shared
     /// database offers none).
-    pub(super) channel_repository: Arc<RwLock<Option<Arc<dyn plexspaces_channel::ChannelRepository>>>>,
+    pub(super) channel_repository:
+        Arc<RwLock<Option<Arc<dyn plexspaces_channel::ChannelRepository>>>>,
 
     /// The node outbox; present only when `runtime.outbox` is enabled.
-    pub(super) outbox_service: Arc<RwLock<Option<Arc<dyn plexspaces_common::outbox_service::OutboxService>>>>,
+    pub(super) outbox_service:
+        Arc<RwLock<Option<Arc<dyn plexspaces_common::outbox_service::OutboxService>>>>,
 
     /// The background task service; present only when `runtime.tasks` configures queues.
-    pub(super) task_service: Arc<RwLock<Option<Arc<dyn plexspaces_common::task_service::BackgroundTaskService>>>>,
+    pub(super) task_service:
+        Arc<RwLock<Option<Arc<dyn plexspaces_common::task_service::BackgroundTaskService>>>>,
 
     /// Registered JournalStorage (stored separately for type-safe access)
     /// This allows components to retrieve JournalStorage as a trait object without knowing the concrete type
@@ -153,7 +156,7 @@ pub struct ServiceLocatorImpl {
     /// This allows WASM actors and other components to access shared KV storage
     pub(super) keyvalue_store: Arc<RwLock<Option<Arc<dyn plexspaces_common::KeyValueStore>>>>,
 
-    /// Registered ProcessGroupRegistry (as Arc<dyn Any> to avoid dependency on process-groups crate)
+    /// Registered ProcessGroupRegistry (as `Arc<dyn Any>` to avoid dependency on process-groups crate)
     /// Created during node startup from the shared KeyValueStore
     pub(super) process_group_registry: Arc<RwLock<Option<Arc<ProcessGroupRegistry>>>>,
 
@@ -205,17 +208,16 @@ impl ServiceLocatorImpl {
         Self::with_clock(Arc::new(plexspaces_common::SystemClock))
     }
 
-    /// Creates an empty ServiceLocator whose services read the time from `clock`.
-    ///
-    /// ## Purpose
-    /// Lets tests drive time-based behavior (idle passivation) with a `ManualClock` instead of
-    /// waiting.
+    /// Creates an empty locator whose services read time from `clock`, so tests can drive idle
+    /// passivation with a `ManualClock` instead of waiting.
     pub fn with_clock(clock: Arc<dyn plexspaces_common::Clock>) -> Self {
         // The default channel service and the event bus over it exist from the start. The channel
         // provider config decides whether topics stay in-process or cross the cluster.
         let channel_service: Arc<dyn ChannelService> =
             Arc::new(plexspaces_channel::ChannelServiceImpl::new());
-        let event_bus = Arc::new(plexspaces_common::event_bus::EventBus::new(channel_service.clone()));
+        let event_bus = Arc::new(plexspaces_common::event_bus::EventBus::new(
+            channel_service.clone(),
+        ));
         Self {
             clock,
             actor_registry: Arc::new(RwLock::new(None)),

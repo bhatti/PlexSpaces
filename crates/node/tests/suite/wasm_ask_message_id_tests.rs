@@ -22,8 +22,8 @@ use super::test_helpers::app_request_with_tenant;
 use plexspaces_actor::RequestContextExt;
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::application::v1::{
-    application_deploy_service_server::ApplicationDeployService, ApplicationSpec,
-    ApplicationType, DeployApplicationRequest,
+    application_deploy_service_server::ApplicationDeployService, ApplicationSpec, ApplicationType,
+    DeployApplicationRequest,
 };
 use plexspaces_proto::common::v1::{Message, Metadata};
 use plexspaces_proto::supervision::v1::{
@@ -133,7 +133,8 @@ async fn test_wasm_ask_single_message_id_flow() {
     let service = ApplicationServiceImpl::new(
         node.service_locator().clone(),
         None,
-        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+        node.configured_shutdown_grace().await,
+        std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
     )
     .with_application_manager(node.application_manager())
     .with_wasm_runtime(node.ensure_wasm_runtime().await.unwrap());

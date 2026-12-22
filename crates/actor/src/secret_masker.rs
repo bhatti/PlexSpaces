@@ -16,39 +16,25 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Secret Masking Utilities
+//! Hides secrets (passwords, keys, tokens) in config before it is returned by an API or logged.
 //!
-//! ## Purpose
-//! Provides utilities for masking sensitive data (passwords, API keys, tokens, etc.)
-//! before exposing configurations via APIs. This prevents credential leakage in logs,
-//! API responses, and error messages.
+//! A field counts as secret when its lower-cased name contains any pattern (so broad names such
+//! as `key` or `auth` match too). Masking is for display only; it never changes stored config.
 //!
-//! ## Design Principles
-//! - **Zero-Copy Where Possible**: Uses string replacement only when needed
-//! - **Configurable**: Supports custom masking patterns and masks
-//! - **Production-Ready**: Thread-safe, no panics, comprehensive error handling
-//! - **Extensible**: Easy to add new secret field patterns
-//!
-//! ## Usage
 //! ```rust,ignore
 //! use plexspaces_actor::secret_masker::{SecretMasker, mask_release_spec};
 //!
-//! // Create a masker with default patterns
 //! let masker = SecretMasker::default();
-//!
-//! // Mask a string
 //! let masked = masker.mask("my-secret-password");
-//!
-//! // Mask a ReleaseSpec
 //! let masked_spec = mask_release_spec(release_spec);
 //! ```
 
 use std::collections::HashSet;
 
-/// Default mask string used to replace sensitive values
+/// Text that replaces a secret value.
 pub const DEFAULT_MASK: &str = "***REDACTED***";
 
-/// Default patterns for identifying secret field names
+/// Field-name fragments that mark a value as secret.
 const DEFAULT_SECRET_PATTERNS: &[&str] = &[
     "password",
     "secret",
@@ -71,20 +57,12 @@ const DEFAULT_SECRET_PATTERNS: &[&str] = &[
     "privatekey",
 ];
 
-/// Secret field masker for configuration objects
-///
-/// ## Thread Safety
-/// SecretMasker is `Send + Sync` and can be safely shared across threads.
-///
-/// ## Performance
-/// - Field pattern matching is O(n * m) where n = patterns, m = field name length
-/// - For typical configs with <100 fields, performance is negligible
-/// - Consider caching masked configs for high-frequency access
+/// Decides which fields are secret and replaces their values with a mask. `Send + Sync`.
 #[derive(Debug, Clone)]
 pub struct SecretMasker {
-    /// Patterns that identify secret fields (case-insensitive substring match)
+    /// Lower-cased fragments; a field matches if its lower-cased name contains one.
     secret_patterns: HashSet<String>,
-    /// The mask string to use for replacement
+    /// Replacement text.
     mask: String,
 }
 
@@ -101,11 +79,7 @@ impl Default for SecretMasker {
 }
 
 impl SecretMasker {
-    /// Create a new SecretMasker with custom patterns and mask
-    ///
-    /// ## Arguments
-    /// * `secret_patterns` - Patterns to match against field names (case-insensitive)
-    /// * `mask` - The string to replace secret values with
+    /// A masker with custom `secret_patterns` (matched case-insensitively) and `mask` text.
     pub fn new(secret_patterns: Vec<String>, mask: String) -> Self {
         Self {
             secret_patterns: secret_patterns
@@ -116,13 +90,7 @@ impl SecretMasker {
         }
     }
 
-    /// Check if a field name matches any secret pattern
-    ///
-    /// ## Arguments
-    /// * `field_name` - The field name to check (case-insensitive)
-    ///
-    /// ## Returns
-    /// `true` if the field name contains any secret pattern
+    /// True if `field_name` contains any secret pattern (case-insensitive).
     pub fn is_secret_field(&self, field_name: &str) -> bool {
         let lower = field_name.to_lowercase();
         self.secret_patterns
@@ -130,13 +98,7 @@ impl SecretMasker {
             .any(|pattern| lower.contains(pattern))
     }
 
-    /// Mask a value if it's considered secret
-    ///
-    /// ## Arguments
-    /// * `value` - The value to potentially mask
-    ///
-    /// ## Returns
-    /// The mask string if value is non-empty, empty string if value is empty
+    /// The mask for a non-empty `value`, or an empty string for an empty one.
     pub fn mask(&self, value: &str) -> String {
         if value.is_empty() {
             String::new()
@@ -145,14 +107,7 @@ impl SecretMasker {
         }
     }
 
-    /// Mask a field value if the field name matches a secret pattern
-    ///
-    /// ## Arguments
-    /// * `field_name` - The field name to check
-    /// * `value` - The value to potentially mask
-    ///
-    /// ## Returns
-    /// Masked value if field is secret, original value otherwise
+    /// The mask if `field_name` is secret, else `value` unchanged.
     pub fn mask_field(&self, field_name: &str, value: &str) -> String {
         if self.is_secret_field(field_name) {
             self.mask(value)
@@ -161,40 +116,21 @@ impl SecretMasker {
         }
     }
 
-    /// Get the mask string
+    /// The replacement text.
     pub fn mask_string(&self) -> &str {
         &self.mask
     }
 }
 
-/// Mask secrets in a ReleaseSpec
-///
-/// ## Purpose
-/// Returns a copy of the ReleaseSpec with sensitive fields masked.
-/// This should be used before returning configs via APIs.
-///
-/// ## Masked Fields
-/// - `runtime.blob.secret_access_key`
-/// - `runtime.blob.access_key_id`
-/// - `runtime.blob.azure_account_key`
-/// - `runtime.blob.gcp_service_account_json`
-/// - `runtime.security.jwt.private_key_pem`
-/// - `runtime.security.service_identity.private_key`
-/// - `runtime.db.connection_string` (password portion)
-///
-/// ## Arguments
-/// * `spec` - The ReleaseSpec to mask
-///
-/// ## Returns
-/// A new ReleaseSpec with secrets masked
+/// Copy of `spec` with secrets masked: blob keys, the inline JWT private key, the service
+/// identity private key, and the password in the DB connection string. Use before returning
+/// config through an API.
 pub fn mask_release_spec(
     spec: plexspaces_proto::node::v1::ReleaseSpec,
 ) -> plexspaces_proto::node::v1::ReleaseSpec {
     let mut masked = spec;
 
-    // Mask runtime config secrets
     if let Some(ref mut runtime) = masked.runtime {
-        // Mask blob storage secrets
         if let Some(ref mut blob) = runtime.blob {
             if !blob.secret_access_key.is_empty() {
                 blob.secret_access_key = DEFAULT_MASK.to_string();
@@ -210,16 +146,13 @@ pub fn mask_release_spec(
             }
         }
 
-        // Mask security config secrets
         if let Some(ref mut security) = runtime.security {
-            // Mask the inline JWT signing key
             if let Some(ref mut jwt) = security.jwt {
                 if !jwt.private_key_pem.is_empty() {
                     jwt.private_key_pem = DEFAULT_MASK.to_string();
                 }
             }
 
-            // Mask service identity secrets (private_key is bytes)
             if let Some(ref mut identity) = security.service_identity {
                 if !identity.private_key.is_empty() {
                     identity.private_key = DEFAULT_MASK.as_bytes().to_vec();
@@ -227,7 +160,6 @@ pub fn mask_release_spec(
             }
         }
 
-        // Mask database passwords in db config
         if let Some(ref mut db_config) = runtime.db {
             mask_database_url(&mut db_config.connection_string);
         }
@@ -236,23 +168,12 @@ pub fn mask_release_spec(
     masked
 }
 
-/// Mask password in a database URL
-///
-/// ## Purpose
-/// Replaces password in database connection URLs with mask.
-///
-/// ## Supported Formats
-/// - `postgres://user:password@host:port/db`
-/// - `postgresql://user:password@host:port/db`
-/// - `mysql://user:password@host:port/db`
-/// - `sqlite://path` (no masking needed)
+/// Replaces the password in `scheme://user:password@host/db` URLs. SQLite URLs have none.
 fn mask_database_url(url: &mut String) {
     if url.is_empty() || url.starts_with("sqlite:") {
         return;
     }
 
-    // Parse URL to find and mask password
-    // Format: scheme://user:password@host:port/path
     if let Some(at_pos) = url.find('@') {
         if let Some(scheme_end) = url.find("://") {
             let credentials_start = scheme_end + 3;
@@ -269,14 +190,7 @@ fn mask_database_url(url: &mut String) {
     }
 }
 
-/// Mask secrets in a map of string values
-///
-/// ## Purpose
-/// Masks values in a HashMap where keys match secret patterns.
-///
-/// ## Arguments
-/// * `map` - Mutable reference to the map
-/// * `masker` - The SecretMasker to use
+/// Masks the non-empty values of `map` whose key is secret according to `masker`.
 pub fn mask_map_secrets(
     map: &mut std::collections::HashMap<String, String>,
     masker: &SecretMasker,

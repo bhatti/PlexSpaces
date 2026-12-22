@@ -83,10 +83,12 @@ fn application(fields: &Value) -> ApplicationInfo {
         tenant_id: text(fields, "tenant_id"),
         version: text(fields, "version"),
         status: fields["status"].as_str().map(status).unwrap_or_default(),
-        deployed_at: fields.get("deployed_at_seconds").map(|seconds| prost_types::Timestamp {
-            seconds: seconds.as_i64().expect("seconds"),
-            nanos: 0,
-        }),
+        deployed_at: fields
+            .get("deployed_at_seconds")
+            .map(|seconds| prost_types::Timestamp {
+                seconds: seconds.as_i64().expect("seconds"),
+                nanos: 0,
+            }),
         metrics: fields.get("metrics").map(metrics),
         namespace: text(fields, "namespace"),
     }
@@ -125,7 +127,11 @@ fn application_status_golden_vectors_match_what_prost_emits_and_reads() {
 
         match vector["host"].as_str().unwrap() {
             "encodes" => {
-                assert_eq!(hex::encode(expected.encode_to_vec()), hex::encode(&wire), "{name}: encoding");
+                assert_eq!(
+                    hex::encode(expected.encode_to_vec()),
+                    hex::encode(&wire),
+                    "{name}: encoding"
+                );
                 let decoded = GetApplicationStatusResponse::decode(wire.as_slice()).unwrap();
                 assert_eq!(decoded, expected, "{name}: decoding");
             }
@@ -133,7 +139,10 @@ fn application_status_golden_vectors_match_what_prost_emits_and_reads() {
                 let decoded = GetApplicationStatusResponse::decode(wire.as_slice()).unwrap();
                 // Only the fields the vector lists are compared: the other bytes are a payload
                 // that merely must not read as an application.
-                assert_eq!(decoded.application, expected.application, "{name}: application");
+                assert_eq!(
+                    decoded.application, expected.application,
+                    "{name}: application"
+                );
                 assert_eq!(decoded.error, expected.error, "{name}: error");
             }
             "rejects" => {

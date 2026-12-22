@@ -26,18 +26,14 @@
 //! - Deep hierarchies (4+ levels)
 //! - Edge cases (empty supervisors, single child, etc.)
 
-use plexspaces_actor::ServiceLocator as _;
 use async_trait::async_trait;
 use plexspaces_actor::child_spec::ShutdownSpec;
 use plexspaces_actor::supervisor::{
     RestartPolicy, SupervisionStrategy, Supervisor, SupervisorEvent,
 };
-use plexspaces_actor::{
-    ActorContext, ActorError, BehaviorError, Message,
-};
-use plexspaces_actor::{
-    ActorInstance, ActorInstance as Actor, ChildSpec,
-};
+use plexspaces_actor::ServiceLocator as _;
+use plexspaces_actor::{ActorContext, ActorError, BehaviorError, Message};
+use plexspaces_actor::{ActorInstance, ActorInstance as Actor, ChildSpec};
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -64,7 +60,6 @@ fn create_child_spec_from_factory(
     restart_policy: RestartPolicy,
     shutdown_timeout_ms: Option<u64>,
 ) -> ChildSpec {
-    
     let restart_policy_proto = restart_policy.to_proto();
 
     let mut spec = ChildSpec::worker_sync(actor_id_from_legacy(&id), factory)
@@ -148,10 +143,22 @@ impl plexspaces_actor::Actor for TestActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(test_actor_id("test-supervisor"), SupervisionStrategy::OneForOne {
+    Supervisor::new(
+        test_actor_id("test-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    )
 }
 
 /// Test bottom-up startup with 3-level hierarchy
@@ -175,7 +182,12 @@ async fn test_bottom_up_startup_3_level_hierarchy() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -211,7 +223,12 @@ async fn test_bottom_up_startup_3_level_hierarchy() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -273,7 +290,12 @@ async fn test_startup_rollback_on_failure() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -316,7 +338,12 @@ async fn test_startup_rollback_on_failure() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -363,16 +390,40 @@ async fn test_top_down_shutdown_nested_supervisors() {
     // Create root supervisor
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    let (root_supervisor, _root_event_rx) = Supervisor::new(test_actor_id("root"), SupervisionStrategy::OneForOne {
+    let (root_supervisor, _root_event_rx) = Supervisor::new(
+        test_actor_id("root"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Create child supervisor
-    let (child_supervisor, _child_event_rx) = Supervisor::new(test_actor_id("child-supervisor"), SupervisionStrategy::OneForOne {
+    let (child_supervisor, _child_event_rx) = Supervisor::new(
+        test_actor_id("child-supervisor"),
+        SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
+        },
+        service_locator
+            .actor_registry()
+            .await
+            .expect("actor registry"),
+        service_locator
+            .get_facet_registry()
+            .await
+            .expect("facet registry")
+            .inner_clone(),
+    );
 
     // Add actor to child supervisor
     let actor_id = test_actor_id("actor1").to_string();
@@ -389,7 +440,12 @@ async fn test_top_down_shutdown_nested_supervisors() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id_for_mailbox.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id_for_mailbox.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -447,7 +503,12 @@ async fn test_shutdown_brutal_kill() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -505,7 +566,12 @@ async fn test_shutdown_timeout() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -537,7 +603,10 @@ async fn test_shutdown_timeout() {
     // The child's terminate() never returns, so the shutdown completes only because the
     // child's 100ms shutdown timeout fires; the outer bound only guards against a hang.
     let result = tokio_timeout(Duration::from_secs(30), supervisor.shutdown()).await;
-    assert!(result.is_ok(), "Shutdown should respect the child's timeout");
+    assert!(
+        result.is_ok(),
+        "Shutdown should respect the child's timeout"
+    );
 }
 
 /// Test empty supervisor
@@ -577,7 +646,12 @@ async fn test_single_child_supervisor() {
                         .build()
                         .expect("Failed to create runtime for mailbox");
                     rt.block_on(Mailbox::new(
-                        MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                        MailboxConfig::default(),
+                        format!("mailbox-{}", actor_id.clone()),
+                        String::new(),
+                        String::new(),
+                        None,
+                        None,
                     ))
                 })
                 .join()
@@ -643,7 +717,12 @@ async fn test_deep_hierarchy_4_levels() {
                             .build()
                             .expect("Failed to create runtime for mailbox");
                         rt.block_on(Mailbox::new(
-                            MailboxConfig::default(), format!("mailbox-{}", actor_id.clone()), String::new(), String::new(), None, None,
+                            MailboxConfig::default(),
+                            format!("mailbox-{}", actor_id.clone()),
+                            String::new(),
+                            String::new(),
+                            None,
+                            None,
                         ))
                     })
                     .join()

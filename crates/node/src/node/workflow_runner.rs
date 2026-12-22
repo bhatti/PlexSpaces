@@ -18,7 +18,6 @@
 
 //! The node's workflow runner: start, health, metrics and the shutdown steps.
 //!
-//! ## Purpose
 //! The node owns one [`WorkflowRunner`] (`plexspaces_workflow`) per process. It owns the
 //! executions the node runs, heartbeats them, takes over the executions of dead nodes and gives
 //! its own back on shutdown. The runner is node-agnostic; this module is the node-side wiring.
@@ -57,12 +56,12 @@
 use super::definition::Node;
 use super::error::NodeError;
 use plexspaces_actor::{
-    HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker, PlexSpacesHealthReporter,
-    ScopeLabels,
+    HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
+    PlexSpacesHealthReporter, ScopeLabels,
 };
 use plexspaces_workflow::{
-    ActorStepDispatcher, ClaimResult, RunOutcome, RunnerConfig, RunnerMetrics, ScanResult, RunnerStopReport, WorkflowRunner,
-    WorkflowStorage,
+    ActorStepDispatcher, ClaimResult, RunOutcome, RunnerConfig, RunnerMetrics, RunnerStopReport,
+    ScanResult, WorkflowRunner, WorkflowStorage,
 };
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -174,8 +173,9 @@ impl Node {
         health_reporter: &Arc<PlexSpacesHealthReporter>,
     ) -> Result<Option<Arc<dyn WorkflowStorage>>, NodeError> {
         let runtime = self.service_locator.get_runtime_config().await;
-        let config = RunnerConfig::from_proto(runtime.as_ref().and_then(|r| r.workflow_runner.as_ref()))
-            .map_err(|error| NodeError::ConfigError(error.to_string()))?;
+        let config =
+            RunnerConfig::from_proto(runtime.as_ref().and_then(|r| r.workflow_runner.as_ref()))
+                .map_err(|error| NodeError::ConfigError(error.to_string()))?;
         let storage = match plexspaces_services::dashboard_service::open_workflow_storage(
             self.service_locator.as_ref(),
         )
@@ -189,9 +189,15 @@ impl Node {
             }
         };
         // Registered before the services are created (see `ensure_actor_service_registered`)
-        let actor_service = self.service_locator.get_actor_service().await.ok_or_else(|| {
-            NodeError::NotReady("the actor service is not registered; no step dispatcher".into())
-        })?;
+        let actor_service = self
+            .service_locator
+            .get_actor_service()
+            .await
+            .ok_or_else(|| {
+                NodeError::NotReady(
+                    "the actor service is not registered; no step dispatcher".into(),
+                )
+            })?;
         let runner = WorkflowRunner::with_metrics(
             storage.clone(),
             Arc::new(ActorStepDispatcher::new(actor_service)),

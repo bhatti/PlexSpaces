@@ -6,7 +6,9 @@
 use super::common::*;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use metrics_util::MetricKind;
-use plexspaces_channel::mailbox::{mailbox_config_default, BackpressureStrategy, Mailbox, MailboxError, OrderingStrategy};
+use plexspaces_channel::mailbox::{
+    mailbox_config_default, BackpressureStrategy, Mailbox, MailboxError, OrderingStrategy,
+};
 use std::collections::BTreeMap;
 
 type Series = BTreeMap<(String, Vec<(String, String)>), u64>;
@@ -18,7 +20,9 @@ fn counters(snapshotter: &metrics_util::debugging::Snapshotter) -> Series {
         .into_iter()
         .filter(|(key, ..)| key.kind() == MetricKind::Counter)
         .filter_map(|(key, _, _, value)| {
-            let DebugValue::Counter(n) = value else { return None };
+            let DebugValue::Counter(n) = value else {
+                return None;
+            };
             let labels = key
                 .key()
                 .labels()
@@ -33,7 +37,9 @@ fn count(series: &Series, name: &str, outcome: &str) -> u64 {
     series
         .iter()
         .filter(|((n, labels), _)| {
-            n == name && (outcome.is_empty() || labels.iter().any(|(k, v)| k == "outcome" && v == outcome))
+            n == name
+                && (outcome.is_empty()
+                    || labels.iter().any(|(k, v)| k == "outcome" && v == outcome))
         })
         .map(|(_, v)| *v)
         .sum()
@@ -51,14 +57,26 @@ async fn enqueue_counters_use_outcome_tenant_namespace_and_backend_labels_only()
         1,
     );
     let mailbox_id = "mailbox-id-must-not-be-a-label";
-    let (mailbox, mut rx) =
-        Mailbox::new(cfg, mailbox_id.into(), "acme".into(), "prod".into(), None, None)
-            .await
-            .unwrap();
+    let (mailbox, mut rx) = Mailbox::new(
+        cfg,
+        mailbox_id.into(),
+        "acme".into(),
+        "prod".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     mailbox.enqueue(msg("a")).await.unwrap();
-    assert!(matches!(mailbox.enqueue(msg("b")).await, Err(MailboxError::Full { .. })));
+    assert!(matches!(
+        mailbox.enqueue(msg("b")).await,
+        Err(MailboxError::Full { .. })
+    ));
     mailbox.enqueue(typed("sig", "__DOWN__")).await.unwrap();
-    mailbox.enqueue(typed("sig", "__user_defined_unbounded_type__")).await.unwrap();
+    mailbox
+        .enqueue(typed("sig", "__user_defined_unbounded_type__"))
+        .await
+        .unwrap();
     rx.dequeue().await.unwrap();
     rx.dequeue().await.unwrap();
 
@@ -66,18 +84,41 @@ async fn enqueue_counters_use_outcome_tenant_namespace_and_backend_labels_only()
     let enqueue = "plexspaces_mailbox_enqueue_total";
     assert_eq!(count(&series, enqueue, "accepted"), 1);
     assert_eq!(count(&series, enqueue, "rejected_full"), 1);
-    assert_eq!(count(&series, "plexspaces_mailbox_ctrl_enqueued_total", ""), 2);
-    assert_eq!(count(&series, "plexspaces_mailbox_ctrl_dequeued_total", ""), 2);
+    assert_eq!(
+        count(&series, "plexspaces_mailbox_ctrl_enqueued_total", ""),
+        2
+    );
+    assert_eq!(
+        count(&series, "plexspaces_mailbox_ctrl_dequeued_total", ""),
+        2
+    );
 
-    let allowed = ["tenant_id", "namespace", "backend", "outcome", "message_type"];
+    let allowed = [
+        "tenant_id",
+        "namespace",
+        "backend",
+        "outcome",
+        "message_type",
+    ];
     for (name, labels) in series.keys() {
         assert!(name.starts_with("plexspaces_mailbox_"), "{name}");
         for (key, value) in labels {
-            assert!(allowed.contains(&key.as_str()), "unbounded label {key} on {name}");
+            assert!(
+                allowed.contains(&key.as_str()),
+                "unbounded label {key} on {name}"
+            );
             assert!(!value.contains(mailbox_id), "mailbox id leaked into {name}");
-            assert!(!value.contains("user_defined"), "free-form type leaked into {name}");
+            assert!(
+                !value.contains("user_defined"),
+                "free-form type leaked into {name}"
+            );
         }
-        let get = |k: &str| labels.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        let get = |k: &str| {
+            labels
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
         assert_eq!(get("tenant_id"), Some("acme"), "{name}");
         assert_eq!(get("namespace"), Some("prod"), "{name}");
         assert_eq!(get("backend"), Some("in_memory"), "{name}");
@@ -112,7 +153,10 @@ async fn drop_policy_and_duplicate_outcomes_are_exported() {
     plain.enqueue(overwrite("v1", "k", None)).await.unwrap();
     plain.enqueue(overwrite("v0", "k", Some(0))).await.unwrap();
     plain.enqueue(overwrite("v9", "k", Some(9))).await.unwrap();
-    plain.enqueue(overwrite("v1-stale", "k", Some(1))).await.unwrap();
+    plain
+        .enqueue(overwrite("v1-stale", "k", Some(1)))
+        .await
+        .unwrap();
 
     let series = counters(&snapshotter);
     let enqueue = "plexspaces_mailbox_enqueue_total";
@@ -134,15 +178,22 @@ async fn delivery_counters_record_acks_and_nacks_with_bounded_labels() {
     let ok = rx.dequeue().await.unwrap();
     let bad = rx.dequeue().await.unwrap();
     mailbox.ack_message(&ok).await.unwrap();
-    mailbox.nack_message(&bad, Some("handler failed with a long free-form error")).await.unwrap();
+    mailbox
+        .nack_message(&bad, Some("handler failed with a long free-form error"))
+        .await
+        .unwrap();
 
     let series = counters(&snapshotter);
     let delivery = "plexspaces_mailbox_delivery_total";
     assert_eq!(count(&series, delivery, "acked"), 1);
     assert_eq!(count(&series, delivery, "nacked"), 1);
     for (name, labels) in series.keys().filter(|(n, _)| n == delivery) {
-        assert!(labels.iter().all(|(k, v)| {
-            ["tenant_id", "namespace", "backend", "outcome"].contains(&k.as_str()) && !v.contains("free-form")
-        }), "{name}: {labels:?}");
+        assert!(
+            labels.iter().all(|(k, v)| {
+                ["tenant_id", "namespace", "backend", "outcome"].contains(&k.as_str())
+                    && !v.contains("free-form")
+            }),
+            "{name}: {labels:?}"
+        );
     }
 }

@@ -25,10 +25,10 @@ use plexspaces_actor::grpc_connection_manager::ServiceType;
 use plexspaces_actor::grpc_request_context::listable_namespaces;
 use plexspaces_actor::{DiscoverOptions, RequestContext, RequestContextExt};
 use plexspaces_common::MAX_PAGE_SIZE;
+use plexspaces_proto::common::v1::PageResponse;
 use plexspaces_proto::dashboard::v1::{
     GetObjectsRequest, GetObjectsResponse, GetServiceLinksRequest, GetServiceLinksResponse,
 };
-use plexspaces_proto::common::v1::PageResponse;
 use plexspaces_proto::object_registry::v1::{
     DiscoverRequest, HealthStatus, ObjectRegistration, ObjectType,
 };
@@ -107,7 +107,9 @@ fn scanned_page_start(token: &str) -> Result<usize, Status> {
     if token.is_empty() {
         return Ok(0);
     }
-    token.parse().map_err(|_| Status::internal("the local scan produced a corrupt page token"))
+    token
+        .parse()
+        .map_err(|_| Status::internal("the local scan produced a corrupt page token"))
 }
 
 /// One page of registrations from some source, with the token of the next page (empty on the
@@ -150,8 +152,12 @@ where
             } else {
                 MAX_PAGE_SIZE
             };
-            let answer = source(namespace.clone(), std::mem::take(&mut page_token), page_size)
-                .await?;
+            let answer = source(
+                namespace.clone(),
+                std::mem::take(&mut page_token),
+                page_size,
+            )
+            .await?;
             scanned += answer.rows.len();
             if scanned > MAX_SCANNED_ROWS {
                 return Err(Status::resource_exhausted(SCAN_CAP_MESSAGE));
@@ -246,8 +252,16 @@ fn object_row(r: ObjectRegistration, caller: &RequestContext) -> ObjectRegistrat
         version: r.version,
         tenant_id: r.tenant_id,
         namespace: r.namespace,
-        node_id: if topology_visible { r.node_id } else { String::new() },
-        grpc_address: if topology_visible { r.grpc_address } else { String::new() },
+        node_id: if topology_visible {
+            r.node_id
+        } else {
+            String::new()
+        },
+        grpc_address: if topology_visible {
+            r.grpc_address
+        } else {
+            String::new()
+        },
         object_category: r.object_category,
         capabilities: r.capabilities,
         metadata: None,
@@ -396,12 +410,18 @@ impl LocalObjectQuery<'_> {
             let start = scanned_page_start(&token)?;
             let rows = self.read(start, size).await?;
             // The token is the offset of the next page; a short page is the last.
-            let next_page_token =
-                if rows.len() == size { (start + size).to_string() } else { String::new() };
-            Ok(SourcePage { rows, next_page_token })
+            let next_page_token = if rows.len() == size {
+                (start + size).to_string()
+            } else {
+                String::new()
+            };
+            Ok(SourcePage {
+                rows,
+                next_page_token,
+            })
         };
-        let fetched = collect_matching(vec![String::new()], wanted, pattern_lowercase, source)
-            .await?;
+        let fetched =
+            collect_matching(vec![String::new()], wanted, pattern_lowercase, source).await?;
         Ok(objects_page(fetched, self.ctx, offset, limit))
     }
 }
@@ -497,10 +517,17 @@ impl DashboardServiceImpl {
         let mut fetched = Vec::new();
         // The channel setup and every call share the node budget (docs/services.md, "Peer calls,
         // node table and scan caps").
-        self.within_node_budget("Remote object registry", &req.node_id, PEER_NODE_BUDGET, async {
-            fetched = self.fetch_remote_objects(req, ctx, namespaces, wanted).await?;
-            Ok(())
-        })
+        self.within_node_budget(
+            "Remote object registry",
+            &req.node_id,
+            PEER_NODE_BUDGET,
+            async {
+                fetched = self
+                    .fetch_remote_objects(req, ctx, namespaces, wanted)
+                    .await?;
+                Ok(())
+            },
+        )
         .await?;
         let (objects, page) = objects_page(fetched, ctx, offset, limit);
         Ok(Response::new(GetObjectsResponse {
@@ -520,10 +547,7 @@ impl DashboardServiceImpl {
         wanted: usize,
     ) -> Result<Vec<ObjectRegistration>, Status> {
         let channel = self
-            .get_remote_channel(
-                &req.node_id,
-                ServiceType::ServiceNameObjectRegistry,
-            )
+            .get_remote_channel(&req.node_id, ServiceType::ServiceNameObjectRegistry)
             .await?;
         let client = plexspaces_actor::grpc_client!(
             plexspaces_proto::object_registry::v1::object_registry_client::ObjectRegistryClient,
@@ -547,16 +571,23 @@ impl DashboardServiceImpl {
                     ..Default::default()
                 });
                 *remote_req.metadata_mut() = Self::remote_metadata(&scope);
-                let answer = self.peer_call(
-                    "Remote object registry",
-                    node_id,
-                    client.discover(remote_req),
-                )
-                .await?
-                .into_inner();
-                let next_page_token =
-                    if answer.has_more { answer.next_page_token } else { String::new() };
-                Ok(SourcePage { rows: answer.registrations, next_page_token })
+                let answer = self
+                    .peer_call(
+                        "Remote object registry",
+                        node_id,
+                        client.discover(remote_req),
+                    )
+                    .await?
+                    .into_inner();
+                let next_page_token = if answer.has_more {
+                    answer.next_page_token
+                } else {
+                    String::new()
+                };
+                Ok(SourcePage {
+                    rows: answer.registrations,
+                    next_page_token,
+                })
             }
         };
         collect_matching(namespaces, wanted, &pattern, source).await
@@ -625,13 +656,14 @@ impl DashboardServiceImpl {
                     };
                     let mut remote_req = tonic::Request::new(list_req);
                     *remote_req.metadata_mut() = Self::remote_metadata(caller);
-                    let answer = self.peer_call(
-                        "Remote service links",
-                        node_id,
-                        client.list_service_links(remote_req),
-                    )
-                    .await?
-                    .into_inner();
+                    let answer = self
+                        .peer_call(
+                            "Remote service links",
+                            node_id,
+                            client.list_service_links(remote_req),
+                        )
+                        .await?
+                        .into_inner();
                     Ok((answer.links, answer.next_page_token))
                 }
             })
@@ -664,7 +696,9 @@ fn links_for_caller(
     }
     links
         .iter()
-        .filter_map(|link| crate::service_link_service::redacted_for_tenant(link, caller.tenant_id()))
+        .filter_map(|link| {
+            crate::service_link_service::redacted_for_tenant(link, caller.tenant_id())
+        })
         .collect()
 }
 
@@ -708,7 +742,11 @@ mod tests {
 
     #[test]
     fn a_peers_links_of_other_tenants_never_reach_the_caller() {
-        let answer = vec![link("open", &[]), link("mine", &["t1", "t2"]), link("theirs", &["t9"])];
+        let answer = vec![
+            link("open", &[]),
+            link("mine", &["t1", "t2"]),
+            link("theirs", &["t9"]),
+        ];
         let names = |links: &[ServiceLinkConfig]| -> Vec<String> {
             links.iter().map(|l| l.name.clone()).collect()
         };
@@ -726,7 +764,9 @@ mod tests {
     fn a_peers_links_are_redacted_like_the_local_view() {
         let mut secret = link("mine", &["t1", "t2"]);
         secret.base_url = "https://user:pw@peer.example/api?key=1".to_string();
-        secret.default_headers.insert("authorization".to_string(), "Bearer x".to_string());
+        secret
+            .default_headers
+            .insert("authorization".to_string(), "Bearer x".to_string());
         secret.api_key_header_name = Some("x-api-key".to_string());
         secret.api_key_env_var = Some("PEER_KEY".to_string());
         secret.bearer_token_env_var = Some("PEER_TOKEN".to_string());
@@ -750,14 +790,25 @@ mod tests {
     #[test]
     fn a_peer_is_asked_about_the_namespaces_the_caller_may_list_in_registry_order() {
         let named = caller_holding(&["*"]).with_namespace("ns-b".to_string());
-        assert_eq!(peer_namespaces(&named).unwrap(), ["ns-b"], "the namespace it works in");
+        assert_eq!(
+            peer_namespaces(&named).unwrap(),
+            ["ns-b"],
+            "the namespace it works in"
+        );
 
         let restricted = caller_holding(&["ns-b", "ns-a", "ns-b"]);
-        assert_eq!(peer_namespaces(&restricted).unwrap(), ["ns-a", "ns-b"], "sorted, once each");
+        assert_eq!(
+            peer_namespaces(&restricted).unwrap(),
+            ["ns-a", "ns-b"],
+            "sorted, once each"
+        );
 
         // Whoever may name the empty namespace is served by one tenant-wide call.
         assert_eq!(peer_namespaces(&caller_holding(&["*"])).unwrap(), [""]);
-        assert_eq!(peer_namespaces(&RequestContext::system_admin()).unwrap(), [""]);
+        assert_eq!(
+            peer_namespaces(&RequestContext::system_admin()).unwrap(),
+            [""]
+        );
 
         // A token with no grant lists nothing, so the peer is not asked at all.
         assert!(peer_namespaces(&caller_holding(&[])).unwrap().is_empty());
@@ -789,11 +840,18 @@ mod tests {
         let (first, page) = objects_page(fetched.clone(), &caller, 0, 2);
         assert_eq!(ids(&first), ["a1", "a2"]);
         assert!(page.has_next, "a3 follows the page");
-        assert!(!page.total_size_known && page.total_size == 0, "the registry is not counted");
+        assert!(
+            !page.total_size_known && page.total_size == 0,
+            "the registry is not counted"
+        );
         assert_eq!((page.offset, page.limit), (0, 2));
 
         let (last, page) = objects_page(fetched.clone(), &caller, 2, 2);
-        assert_eq!(ids(&last), ["a3"], "the hidden row neither counts nor shows");
+        assert_eq!(
+            ids(&last),
+            ["a3"],
+            "the hidden row neither counts nor shows"
+        );
         assert!(!page.has_next);
 
         let (none, page) = objects_page(fetched, &caller, 9, 2);
@@ -807,8 +865,14 @@ mod tests {
         let (tenant_rows, _) = objects_page(rows(), &caller_holding(&["*"]), 0, 10);
         let row = &tenant_rows[0];
         assert!(row.metadata.is_none(), "metadata is never shown");
-        assert!(row.node_id.is_empty() && row.grpc_address.is_empty(), "topology is hidden");
-        assert_eq!((row.object_id.as_str(), row.tenant_id.as_str()), ("a1", "t1"));
+        assert!(
+            row.node_id.is_empty() && row.grpc_address.is_empty(),
+            "topology is hidden"
+        );
+        assert_eq!(
+            (row.object_id.as_str(), row.tenant_id.as_str()),
+            ("a1", "t1")
+        );
 
         let (system_rows, _) = objects_page(rows(), &RequestContext::system_admin(), 0, 10);
         assert_eq!(system_rows[0].node_id, "node-1");
@@ -825,7 +889,11 @@ mod tests {
         assert_eq!(ids(&tenant_rows), ["a1"]);
 
         let (system_rows, _) = objects_page(fetched, &RequestContext::system_admin(), 0, 10);
-        assert_eq!(ids(&system_rows), ["a1", "x1"], "the system scope spans tenants");
+        assert_eq!(
+            ids(&system_rows),
+            ["a1", "x1"],
+            "the system scope spans tenants"
+        );
     }
 
     #[test]
@@ -845,7 +913,10 @@ mod tests {
         asked: std::sync::Arc<std::sync::Mutex<Vec<(String, String, usize)>>>,
     ) -> impl FnMut(String, String, usize) -> std::future::Ready<Result<SourcePage, Status>> {
         move |namespace, token, size| {
-            asked.lock().unwrap().push((namespace.clone(), token.clone(), size));
+            asked
+                .lock()
+                .unwrap()
+                .push((namespace.clone(), token.clone(), size));
             let index: usize = token.parse().unwrap_or(0);
             let (_, namespace_pages) = pages
                 .iter()
@@ -857,7 +928,10 @@ mod tests {
             } else {
                 String::new()
             };
-            std::future::ready(Ok(SourcePage { rows, next_page_token }))
+            std::future::ready(Ok(SourcePage {
+                rows,
+                next_page_token,
+            }))
         }
     }
 
@@ -869,18 +943,26 @@ mod tests {
             vec![
                 vec![registration("hay-1", "ns-a"), registration("hay-2", "ns-a")],
                 vec![registration("hay-3", "ns-a"), registration("hay-4", "ns-a")],
-                vec![registration("NEEDLE-1", "ns-a"), registration("needle-2", "ns-a")],
+                vec![
+                    registration("NEEDLE-1", "ns-a"),
+                    registration("needle-2", "ns-a"),
+                ],
             ],
         )];
         let asked = Default::default();
         let source = stub_source(pages, std::sync::Arc::clone(&asked));
 
-        let fetched = collect_matching(vec![String::new()], 3, "needle", source).await.unwrap();
+        let fetched = collect_matching(vec![String::new()], 3, "needle", source)
+            .await
+            .unwrap();
 
         assert_eq!(ids(&fetched), ["NEEDLE-1", "needle-2"]);
         let tokens: Vec<String> = asked.lock().unwrap().iter().map(|a| a.1.clone()).collect();
         assert_eq!(tokens, ["", "1", "2"], "every page was followed to the end");
-        assert!(asked.lock().unwrap().iter().all(|a| a.2 == MAX_PAGE_SIZE), "full pages");
+        assert!(
+            asked.lock().unwrap().iter().all(|a| a.2 == MAX_PAGE_SIZE),
+            "full pages"
+        );
 
         let (page, info) = objects_page(fetched, &caller_holding(&["*"]), 0, 1);
         assert_eq!(ids(&page), ["NEEDLE-1"]);
@@ -890,7 +972,10 @@ mod tests {
     #[tokio::test]
     async fn the_scan_stops_once_the_wanted_rows_are_in_hand() {
         let pages = vec![
-            ("ns-a", vec![vec![registration("a1", "ns-a"), registration("a2", "ns-a")]]),
+            (
+                "ns-a",
+                vec![vec![registration("a1", "ns-a"), registration("a2", "ns-a")]],
+            ),
             ("ns-b", vec![vec![registration("b1", "ns-b")]]),
         ];
         let asked = Default::default();
@@ -907,7 +992,11 @@ mod tests {
         assert_eq!(ids(&fetched), ["a1", "a2"]);
         let namespaces: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
         assert_eq!(namespaces, ["ns-a"], "ns-b is not asked");
-        assert_eq!(asked.lock().unwrap()[0].2, 2, "without a pattern only missing rows are asked");
+        assert_eq!(
+            asked.lock().unwrap()[0].2,
+            2,
+            "without a pattern only missing rows are asked"
+        );
     }
 
     #[tokio::test]
@@ -916,7 +1005,9 @@ mod tests {
             std::future::ready(Err::<SourcePage, Status>(Status::permission_denied("no")))
         };
 
-        let status = collect_matching(vec![String::new()], 1, "", source).await.unwrap_err();
+        let status = collect_matching(vec![String::new()], 1, "", source)
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
     }
@@ -928,7 +1019,11 @@ mod tests {
         next: Vec<&'static str>,
     ) -> impl FnMut(String) -> std::future::Ready<Result<(Vec<u32>, String), Status>> {
         move |token| {
-            let index: usize = if token.is_empty() { 0 } else { token.parse().unwrap() };
+            let index: usize = if token.is_empty() {
+                0
+            } else {
+                token.parse().unwrap()
+            };
             std::future::ready(Ok((pages[index].clone(), next[index].to_string())))
         }
     }
@@ -965,7 +1060,10 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert_eq!(status.message(), SCAN_CAP_MESSAGE);
         // The cap is ten pages plus the look-ahead page that shows whether anything is left.
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), MAX_SCANNED_PAGES + 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_SCANNED_PAGES + 1
+        );
     }
 
     #[test]
@@ -973,7 +1071,10 @@ mod tests {
         assert_eq!(scanned_page_start("").unwrap(), 0);
         assert_eq!(scanned_page_start("1000").unwrap(), 1000);
         for corrupt in ["abc", "-1", "1.5"] {
-            assert_eq!(scanned_page_start(corrupt).unwrap_err().code(), tonic::Code::Internal);
+            assert_eq!(
+                scanned_page_start(corrupt).unwrap_err().code(),
+                tonic::Code::Internal
+            );
         }
     }
 
@@ -985,13 +1086,22 @@ mod tests {
         let source = |_ns: String, token: String, _size: usize| {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let page: usize = token.parse().unwrap_or(0);
-            let next_page_token = if page < 8 { (page + 1).to_string() } else { String::new() };
-            std::future::ready(Ok::<_, Status>(SourcePage { rows: Vec::new(), next_page_token }))
+            let next_page_token = if page < 8 {
+                (page + 1).to_string()
+            } else {
+                String::new()
+            };
+            std::future::ready(Ok::<_, Status>(SourcePage {
+                rows: Vec::new(),
+                next_page_token,
+            }))
         };
         let namespaces: Vec<String> = (0..3).map(|n| format!("ns-{n}")).collect();
         let total_bound = MAX_SCANNED_PAGES + namespaces.len();
 
-        let status = collect_matching(namespaces, 1, "needle", source).await.unwrap_err();
+        let status = collect_matching(namespaces, 1, "needle", source)
+            .await
+            .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert_eq!(status.message(), SCAN_CAP_MESSAGE);
@@ -1044,9 +1154,18 @@ mod tests {
         move |_ns, token, size| {
             let start: usize = token.parse().unwrap_or(0);
             let end = (start + size).min(total);
-            let rows = (start..end).map(|i| registration(&format!("hay-{i}"), "ns-a")).collect();
-            let next_page_token = if end > start { end.to_string() } else { String::new() };
-            std::future::ready(Ok(SourcePage { rows, next_page_token }))
+            let rows = (start..end)
+                .map(|i| registration(&format!("hay-{i}"), "ns-a"))
+                .collect();
+            let next_page_token = if end > start {
+                end.to_string()
+            } else {
+                String::new()
+            };
+            std::future::ready(Ok(SourcePage {
+                rows,
+                next_page_token,
+            }))
         }
     }
 
@@ -1093,7 +1212,10 @@ mod tests {
             std::future::ready(Ok::<_, Status>((rows, next)))
         };
 
-        assert_eq!(collect_all_pages(source).await.unwrap().len(), MAX_SCANNED_PAGES);
+        assert_eq!(
+            collect_all_pages(source).await.unwrap().len(),
+            MAX_SCANNED_PAGES
+        );
     }
 
     #[tokio::test]
@@ -1101,7 +1223,11 @@ mod tests {
         let source = |token: String| {
             let index: usize = token.parse().unwrap_or(0);
             let rows = vec![0_u32; if index < 10 { MAX_PAGE_SIZE } else { 1 }];
-            let next = if index < 10 { (index + 1).to_string() } else { String::new() };
+            let next = if index < 10 {
+                (index + 1).to_string()
+            } else {
+                String::new()
+            };
             std::future::ready(Ok::<_, Status>((rows, next)))
         };
 
@@ -1124,7 +1250,9 @@ mod tests {
 
         // The page plus its look-ahead row: `offset + limit + 1` rows.
         let wanted = MAX_SCAN_WINDOW + 1;
-        let fetched = collect_matching(vec![String::new()], wanted, "", source).await.unwrap();
+        let fetched = collect_matching(vec![String::new()], wanted, "", source)
+            .await
+            .unwrap();
 
         assert_eq!(fetched.len(), MAX_SCANNED_ROWS);
     }

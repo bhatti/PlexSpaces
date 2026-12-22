@@ -30,20 +30,18 @@
 //!   - Slower, requires WASM runtime
 
 use async_trait::async_trait;
-use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::Message;
 use plexspaces_actor::ActorBuilder;
+use plexspaces_actor::Message;
 use plexspaces_actor::{Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType};
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::{Node, NodeBuilder};
-use plexspaces_proto::application::v1::{
-    ApplicationSpec, ApplicationType,
-};
+use plexspaces_proto::application::v1::{ApplicationSpec, ApplicationType};
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
 };
 use plexspaces_proto::v1::common::Facet;
+use plexspaces_test_utils::test_db::TestDb;
 use prost_types::Duration as ProstDuration;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -159,7 +157,9 @@ async fn create_test_node() -> (TestDb, Arc<Node>) {
 /// events (see [`wait_until_registered`] for the hang guard).
 async fn wait_for_actors_registered(node: &Node, expected_actor_ids: &[ActorId]) -> bool {
     wait_until_registered(node, |registered| {
-        expected_actor_ids.iter().all(|expected| registered.contains(expected))
+        expected_actor_ids
+            .iter()
+            .all(|expected| registered.contains(expected))
     })
     .await
 }
@@ -217,8 +217,7 @@ async fn test_eager_virtual_actors_activation() {
         let _actor_ref_1 = spawn_actor_helper(&node, actor).await.unwrap();
 
         // Wait for actor to be registered and active
-        let registered =
-            wait_for_actors_registered(&node, &[actor_id_1.clone()]).await;
+        let registered = wait_for_actors_registered(&node, &[actor_id_1.clone()]).await;
         assert!(registered, "Eager virtual actor should be registered");
 
         // Check if eager actor is active (should activate immediately)
@@ -229,7 +228,8 @@ async fn test_eager_virtual_actors_activation() {
             .expect("ActorRegistry not found");
 
         let active = registry
-            .is_actor_activated(&super::test_helpers::helper_ctx(&actor_id_1), &actor_id_1).await;
+            .is_actor_activated(&super::test_helpers::helper_ctx(&actor_id_1), &actor_id_1)
+            .await;
         assert!(active, "Eager virtual actor should be active");
 
         // Verify actor is accessible
@@ -272,8 +272,7 @@ async fn test_lazy_virtual_actors_registration() {
         let _actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
         // Wait for actor to be registered
-        let registered =
-            wait_for_actors_registered(&node, &[actor_id.clone()]).await;
+        let registered = wait_for_actors_registered(&node, &[actor_id.clone()]).await;
         assert!(registered, "Lazy virtual actor should be registered");
 
         // Lazy actor should be routable (registered) even if not active
@@ -358,8 +357,7 @@ async fn test_mixed_eager_lazy_virtual_actors() {
 
         // Wait for both actors to be registered
         let expected_actors = vec![eager_id.clone(), lazy_id.clone()];
-        let registered =
-            wait_for_actors_registered(&node, &expected_actors).await;
+        let registered = wait_for_actors_registered(&node, &expected_actors).await;
         assert!(registered, "Mixed virtual actors should be registered");
 
         // Check if eager actor is active (should activate immediately)
@@ -370,7 +368,8 @@ async fn test_mixed_eager_lazy_virtual_actors() {
             .expect("ActorRegistry not found");
 
         let eager_active = registry
-            .is_actor_activated(&super::test_helpers::helper_ctx(&eager_id), &eager_id).await;
+            .is_actor_activated(&super::test_helpers::helper_ctx(&eager_id), &eager_id)
+            .await;
         assert!(eager_active, "Eager virtual actor should be active");
 
         // Lazy actor should be registered but not active

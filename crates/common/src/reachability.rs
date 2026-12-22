@@ -40,8 +40,13 @@ use crate::event_bus::EventBus;
 
 /// One observed transition.
 enum Change {
-    Reachable { node_id: String, source: NodeReachableSource },
-    Unreachable { node_id: String },
+    Reachable {
+        node_id: String,
+        source: NodeReachableSource,
+    },
+    Unreachable {
+        node_id: String,
+    },
 }
 
 /// Handle producers call; cheap to clone. The forwarder ends when every clone is dropped.
@@ -67,7 +72,11 @@ impl ReachabilitySink {
                         .await
                     }
                     Change::Unreachable { node_id } => {
-                        bus.publish_system(&NodeUnreachableEvent { node_id, observed_at: now }).await
+                        bus.publish_system(&NodeUnreachableEvent {
+                            node_id,
+                            observed_at: now,
+                        })
+                        .await
                     }
                 };
                 if let Err(error) = published {
@@ -81,12 +90,17 @@ impl ReachabilitySink {
     /// `node_id` was observed reachable through `source`.
     pub fn reachable(&self, node_id: &str, source: NodeReachableSource) {
         // A closed queue means the node is shutting down: nothing is listening.
-        let _ = self.changes.send(Change::Reachable { node_id: node_id.to_string(), source });
+        let _ = self.changes.send(Change::Reachable {
+            node_id: node_id.to_string(),
+            source,
+        });
     }
 
     /// `node_id` was observed unreachable.
     pub fn unreachable(&self, node_id: &str) {
-        let _ = self.changes.send(Change::Unreachable { node_id: node_id.to_string() });
+        let _ = self.changes.send(Change::Unreachable {
+            node_id: node_id.to_string(),
+        });
     }
 }
 
@@ -103,17 +117,36 @@ mod tests {
 
     #[async_trait]
     impl ChannelService for Tap {
-        async fn send_to_queue(&self, _: &RequestContext, _: &str, _: Message) -> Result<String, ChannelServiceError> {
+        async fn send_to_queue(
+            &self,
+            _: &RequestContext,
+            _: &str,
+            _: Message,
+        ) -> Result<String, ChannelServiceError> {
             unreachable!()
         }
-        async fn publish_to_topic(&self, _: &RequestContext, _: &str, m: Message) -> Result<String, ChannelServiceError> {
+        async fn publish_to_topic(
+            &self,
+            _: &RequestContext,
+            _: &str,
+            m: Message,
+        ) -> Result<String, ChannelServiceError> {
             let _ = self.0.send(m);
             Ok("1".into())
         }
-        async fn subscribe_to_topic(&self, _: &RequestContext, _: &str) -> Result<MessageStream, ChannelServiceError> {
+        async fn subscribe_to_topic(
+            &self,
+            _: &RequestContext,
+            _: &str,
+        ) -> Result<MessageStream, ChannelServiceError> {
             unreachable!()
         }
-        async fn receive_from_queue(&self, _: &RequestContext, _: &str, _: Option<std::time::Duration>) -> Result<Option<Message>, ChannelServiceError> {
+        async fn receive_from_queue(
+            &self,
+            _: &RequestContext,
+            _: &str,
+            _: Option<std::time::Duration>,
+        ) -> Result<Option<Message>, ChannelServiceError> {
             unreachable!()
         }
         async fn shutdown(&self) {}
@@ -128,7 +161,10 @@ mod tests {
     async fn reachable_and_unreachable_reach_the_bus_in_order() {
         let (bus, mut seen) = tapped_bus();
         let sink = ReachabilitySink::spawn(bus);
-        sink.reachable("n1", NodeReachableSource::NodeReachableSourceWebsocketConnect);
+        sink.reachable(
+            "n1",
+            NodeReachableSource::NodeReachableSourceWebsocketConnect,
+        );
         sink.unreachable("n1");
         let first = seen.recv().await.unwrap();
         let second = seen.recv().await.unwrap();
@@ -141,7 +177,10 @@ mod tests {
         let (changes, queue) = mpsc::unbounded_channel();
         drop(queue);
         let sink = ReachabilitySink { changes };
-        sink.reachable("n", NodeReachableSource::NodeReachableSourceWebsocketConnect);
+        sink.reachable(
+            "n",
+            NodeReachableSource::NodeReachableSourceWebsocketConnect,
+        );
         sink.unreachable("n");
     }
 }

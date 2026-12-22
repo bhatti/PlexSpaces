@@ -105,7 +105,10 @@ impl RegistrationKind {
 
     /// Whether the call names a path as its first argument.
     fn has_path(self) -> bool {
-        matches!(self, Self::Route | Self::Nest | Self::NestService | Self::RouteService)
+        matches!(
+            self,
+            Self::Route | Self::Nest | Self::NestService | Self::RouteService
+        )
     }
 }
 
@@ -154,7 +157,9 @@ impl RouteScan {
 
     /// The `.route(` registrations.
     pub fn routes(&self) -> impl Iterator<Item = &Registration> {
-        self.registrations.iter().filter(|r| r.kind == RegistrationKind::Route)
+        self.registrations
+            .iter()
+            .filter(|r| r.kind == RegistrationKind::Route)
     }
 
     /// The registrations of any kind that are not in `allowed`; a completeness check passes the
@@ -163,7 +168,9 @@ impl RouteScan {
         &'a self,
         allowed: &'a [RegistrationKind],
     ) -> impl Iterator<Item = &'a Registration> {
-        self.registrations.iter().filter(|r| !allowed.contains(&r.kind))
+        self.registrations
+            .iter()
+            .filter(|r| !allowed.contains(&r.kind))
     }
 
     /// The registrations whose path the scan could not read (a variable or another expression).
@@ -198,7 +205,11 @@ impl Collector {
                 collect_handlers(arg, &mut handlers);
             }
         }
-        self.scan.registrations.push(Registration { kind, path, handlers });
+        self.scan.registrations.push(Registration {
+            kind,
+            path,
+            handlers,
+        });
     }
 }
 
@@ -272,7 +283,9 @@ impl<'ast> Visit<'ast> for Collector {
 
 fn is_const_name(ident: &str) -> bool {
     ident.chars().any(|c| c.is_ascii_uppercase())
-        && ident.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && ident
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// The last segment of `expr` when it is a path.
@@ -285,9 +298,10 @@ fn last_segment(expr: &syn::Expr) -> Option<String> {
 
 fn route_path(expr: &syn::Expr) -> RoutePath {
     match expr {
-        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }) => {
-            RoutePath::Literal(text.value())
-        }
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => RoutePath::Literal(text.value()),
         syn::Expr::Paren(inner) => route_path(&inner.expr),
         syn::Expr::Path(_) => match last_segment(expr) {
             Some(name) if is_const_name(&name) => RoutePath::Const(name),
@@ -333,9 +347,10 @@ fn collect_handlers(expr: &syn::Expr, out: &mut Vec<HandlerUse>) {
     match expr {
         syn::Expr::MethodCall(call) => {
             collect_handlers(&call.receiver, out);
-            if let (Some(method), [handler]) =
-                (verb(&call.method.to_string()), call.args.iter().collect::<Vec<_>>().as_slice())
-            {
+            if let (Some(method), [handler]) = (
+                verb(&call.method.to_string()),
+                call.args.iter().collect::<Vec<_>>().as_slice(),
+            ) {
                 out.push(HandlerUse {
                     method: Some(method.to_string()),
                     handler: handler_name(handler),
@@ -349,10 +364,16 @@ fn collect_handlers(expr: &syn::Expr, out: &mut Vec<HandlerUse>) {
                     method: Some(method.to_string()),
                     handler: handler_name(handler),
                 }),
-                _ => out.push(HandlerUse { method: None, handler: name }),
+                _ => out.push(HandlerUse {
+                    method: None,
+                    handler: name,
+                }),
             }
         }
-        other => out.push(HandlerUse { method: None, handler: handler_name(other) }),
+        other => out.push(HandlerUse {
+            method: None,
+            handler: handler_name(other),
+        }),
     }
 }
 
@@ -362,7 +383,11 @@ fn collect_handlers(expr: &syn::Expr, out: &mut Vec<HandlerUse>) {
 ///
 /// Limit: a helper the function calls is not followed, so a name used only inside the helper
 /// is not reported.
-pub fn names_used_by_fn(file: &syn::File, name: &str, needles: &[&str]) -> Option<BTreeSet<String>> {
+pub fn names_used_by_fn(
+    file: &syn::File,
+    name: &str,
+    needles: &[&str],
+) -> Option<BTreeSet<String>> {
     struct Find<'a, 'ast> {
         name: &'a str,
         found: Option<&'ast syn::ItemFn>,
@@ -408,7 +433,10 @@ pub fn names_used_by_fn(file: &syn::File, name: &str, needles: &[&str]) -> Optio
     let mut find = Find { name, found: None };
     find.visit_file(file);
     let function = find.found?;
-    let mut names = Names { needles, used: BTreeSet::new() };
+    let mut names = Names {
+        needles,
+        used: BTreeSet::new(),
+    };
     names.visit_item_fn(function);
     Some(names.used)
 }
@@ -422,18 +450,26 @@ mod tests {
     }
 
     fn handler(method: &str, name: &str) -> HandlerUse {
-        HandlerUse { method: Some(method.to_string()), handler: name.to_string() }
+        HandlerUse {
+            method: Some(method.to_string()),
+            handler: name.to_string(),
+        }
     }
 
     #[test]
     fn a_literal_route_lists_the_methods_of_its_chain() {
-        let found = scan(r#"fn f() { r.route("/a", get(show).post(create)).route("/b", axum::routing::delete(rm)); }"#);
+        let found = scan(
+            r#"fn f() { r.route("/a", get(show).post(create)).route("/b", axum::routing::delete(rm)); }"#,
+        );
 
         let routes: Vec<_> = found.routes().collect();
 
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].path, Some(RoutePath::Literal("/a".to_string())));
-        assert_eq!(routes[0].handlers, [handler("GET", "show"), handler("POST", "create")]);
+        assert_eq!(
+            routes[0].handlers,
+            [handler("GET", "show"), handler("POST", "create")]
+        );
         assert_eq!(routes[1].path, Some(RoutePath::Literal("/b".to_string())));
         assert_eq!(routes[1].handlers, [handler("DELETE", "rm")]);
     }
@@ -448,13 +484,17 @@ mod tests {
 
         assert_eq!(
             paths,
-            [RoutePath::Const("DEPLOY".to_string()), RoutePath::Const("WS_UPGRADE_PATH".to_string())]
+            [
+                RoutePath::Const("DEPLOY".to_string()),
+                RoutePath::Const("WS_UPGRADE_PATH".to_string())
+            ]
         );
     }
 
     #[test]
     fn a_variable_or_computed_path_is_flagged_dynamic() {
-        let found = scan(r#"fn f(p: &str) { r.route(p, get(h)).route(&format!("/{p}"), get(h)); }"#);
+        let found =
+            scan(r#"fn f(p: &str) { r.route(p, get(h)).route(&format!("/{p}"), get(h)); }"#);
 
         assert_eq!(found.dynamic_paths().count(), 2);
     }
@@ -482,11 +522,18 @@ mod tests {
 
     #[test]
     fn nest_service_is_a_registration_with_a_path_also_inside_a_macro() {
-        let found = scan(r#"fn f() { r.nest_service("/files", svc); mount!(r.nest_service("/m", s)); }"#);
+        let found =
+            scan(r#"fn f() { r.nest_service("/files", svc); mount!(r.nest_service("/m", s)); }"#);
 
         assert_eq!(found.registrations.len(), 2);
-        assert!(found.registrations.iter().all(|r| r.kind == RegistrationKind::NestService));
-        assert_eq!(found.registrations[0].path, Some(RoutePath::Literal("/files".to_string())));
+        assert!(found
+            .registrations
+            .iter()
+            .all(|r| r.kind == RegistrationKind::NestService));
+        assert_eq!(
+            found.registrations[0].path,
+            Some(RoutePath::Literal("/files".to_string()))
+        );
         let unreadable = scan(r#"fn f() { weird!(=> r.nest_service("/x", s)); }"#);
         assert_eq!(unreadable.unreadable_macros.len(), 1);
     }
@@ -533,7 +580,10 @@ mod tests {
             "#,
         );
 
-        let paths: Vec<_> = found.routes().filter_map(|r| r.path.as_ref()?.literal()).collect();
+        let paths: Vec<_> = found
+            .routes()
+            .filter_map(|r| r.path.as_ref()?.literal())
+            .collect();
 
         assert_eq!(paths, ["/live", "/real"]);
     }
@@ -560,7 +610,10 @@ mod tests {
         let routes: Vec<_> = found.routes().collect();
 
         assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].path, Some(RoutePath::Literal("/ufcs".to_string())));
+        assert_eq!(
+            routes[0].path,
+            Some(RoutePath::Literal("/ufcs".to_string()))
+        );
         assert_eq!(routes[0].handlers, [handler("GET", "h")]);
     }
 
@@ -572,7 +625,13 @@ mod tests {
 
         assert_eq!(
             routes[0].handlers,
-            [HandlerUse { method: None, handler: "ask_routes".to_string() }, handler("DELETE", "stop")]
+            [
+                HandlerUse {
+                    method: None,
+                    handler: "ask_routes".to_string()
+                },
+                handler("DELETE", "stop")
+            ]
         );
     }
 

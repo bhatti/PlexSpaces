@@ -48,7 +48,9 @@ fn registration(
 async fn put_actors(repo: &dyn ObjectRegistryRepository, ctx: &RequestContext, count: usize) {
     for n in 0..count {
         let id = format!("actor-{n}");
-        repo.put(ctx, &registration(ctx, ObjectType::ObjectTypeActor, &id)).await.unwrap();
+        repo.put(ctx, &registration(ctx, ObjectType::ObjectTypeActor, &id))
+            .await
+            .unwrap();
     }
 }
 
@@ -59,7 +61,10 @@ async fn page(
     filter: &DiscoverFilter,
     cursor: DiscoverCursor,
 ) -> (Vec<String>, DiscoverCursor) {
-    let filter = DiscoverFilter { cursor: Some(cursor.clone()), ..filter.clone() };
+    let filter = DiscoverFilter {
+        cursor: Some(cursor.clone()),
+        ..filter.clone()
+    };
     let found = repo.discover(ctx, &filter, 0, PAGE).await.unwrap();
     let next = found.last().map_or(cursor, DiscoverCursor::after);
     (found.into_iter().map(|r| r.object_id).collect(), next)
@@ -91,11 +96,19 @@ where
 }
 
 /// Every entry is read exactly once, in key order, whatever the page size divides into.
-pub(super) async fn pages_cover_every_entry_once(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+pub(super) async fn pages_cover_every_entry_once(
+    repo: &dyn ObjectRegistryRepository,
+    tenant: &str,
+) {
     let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
     put_actors(repo, &ctx, 7).await;
     // Same ids under another type are different keys and must be paged too.
-    repo.put(&ctx, &registration(&ctx, ObjectType::ObjectTypeService, "actor-0")).await.unwrap();
+    repo.put(
+        &ctx,
+        &registration(&ctx, ObjectType::ObjectTypeService, "actor-0"),
+    )
+    .await
+    .unwrap();
 
     let all = walk(repo, &ctx, &DiscoverFilter::default(), |_| async {}).await;
 
@@ -111,32 +124,62 @@ pub(super) async fn owner_node_id_round_trips(repo: &dyn ObjectRegistryRepositor
     let mut owned = registration(&ctx, ObjectType::ObjectTypeNode, "thin:owner:c1");
     owned.owner_node_id = "node-a".to_string();
     repo.put(&ctx, &owned).await.unwrap();
-    repo.put(&ctx, &registration(&ctx, ObjectType::ObjectTypeNode, "plain")).await.unwrap();
+    repo.put(
+        &ctx,
+        &registration(&ctx, ObjectType::ObjectTypeNode, "plain"),
+    )
+    .await
+    .unwrap();
 
-    let read = repo.get(&ctx, ObjectType::ObjectTypeNode, "thin:owner:c1").await.unwrap().unwrap();
+    let read = repo
+        .get(&ctx, ObjectType::ObjectTypeNode, "thin:owner:c1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(read.owner_node_id, "node-a");
-    let plain = repo.get(&ctx, ObjectType::ObjectTypeNode, "plain").await.unwrap().unwrap();
+    let plain = repo
+        .get(&ctx, ObjectType::ObjectTypeNode, "plain")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(plain.owner_node_id, "");
 
-    let filter = DiscoverFilter { object_type: Some(ObjectType::ObjectTypeNode), ..Default::default() };
+    let filter = DiscoverFilter {
+        object_type: Some(ObjectType::ObjectTypeNode),
+        ..Default::default()
+    };
     let listed = repo.discover(&ctx, &filter, 0, PAGE).await.unwrap();
-    let owner_of = |id: &str| listed.iter().find(|r| r.object_id == id).map(|r| r.owner_node_id.clone());
+    let owner_of = |id: &str| {
+        listed
+            .iter()
+            .find(|r| r.object_id == id)
+            .map(|r| r.owner_node_id.clone())
+    };
     assert_eq!(owner_of("thin:owner:c1").as_deref(), Some("node-a"));
     assert_eq!(owner_of("plain").as_deref(), Some(""));
 }
 
 /// The address-key filter returns exactly the rows whose address has that canonical form,
 /// whatever scheme they were registered with, and follows a re-registration to a new address.
-pub(super) async fn address_key_filter_finds_one_address(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+pub(super) async fn address_key_filter_finds_one_address(
+    repo: &dyn ObjectRegistryRepository,
+    tenant: &str,
+) {
     let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
     let at = |id: &str, address: &str| {
         let mut row = registration(&ctx, ObjectType::ObjectTypeNode, id);
         row.grpc_address = address.to_string();
         row
     };
-    repo.put(&ctx, &at("a", "http://host-a:9000")).await.unwrap();
-    repo.put(&ctx, &at("b", "https://host-a:9000")).await.unwrap();
-    repo.put(&ctx, &at("c", "http://host-c:9000")).await.unwrap();
+    repo.put(&ctx, &at("a", "http://host-a:9000"))
+        .await
+        .unwrap();
+    repo.put(&ctx, &at("b", "https://host-a:9000"))
+        .await
+        .unwrap();
+    repo.put(&ctx, &at("c", "http://host-c:9000"))
+        .await
+        .unwrap();
 
     let by_key = |key: &str| DiscoverFilter {
         object_type: Some(ObjectType::ObjectTypeNode),
@@ -148,18 +191,51 @@ pub(super) async fn address_key_filter_finds_one_address(repo: &dyn ObjectRegist
         ids.sort();
         ids
     };
-    assert_eq!(ids(repo.discover(&ctx, &by_key("host-a:9000"), 0, 10).await.unwrap()), ["a", "b"]);
-    assert_eq!(ids(repo.discover(&ctx, &by_key("host-c:9000"), 0, 10).await.unwrap()), ["c"]);
-    assert!(repo.discover(&ctx, &by_key("nowhere:1"), 0, 10).await.unwrap().is_empty());
+    assert_eq!(
+        ids(repo
+            .discover(&ctx, &by_key("host-a:9000"), 0, 10)
+            .await
+            .unwrap()),
+        ["a", "b"]
+    );
+    assert_eq!(
+        ids(repo
+            .discover(&ctx, &by_key("host-c:9000"), 0, 10)
+            .await
+            .unwrap()),
+        ["c"]
+    );
+    assert!(repo
+        .discover(&ctx, &by_key("nowhere:1"), 0, 10)
+        .await
+        .unwrap()
+        .is_empty());
 
-    repo.put(&ctx, &at("a", "http://host-z:9000")).await.unwrap();
-    assert_eq!(ids(repo.discover(&ctx, &by_key("host-a:9000"), 0, 10).await.unwrap()), ["b"]);
-    assert_eq!(ids(repo.discover(&ctx, &by_key("host-z:9000"), 0, 10).await.unwrap()), ["a"]);
+    repo.put(&ctx, &at("a", "http://host-z:9000"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(repo
+            .discover(&ctx, &by_key("host-a:9000"), 0, 10)
+            .await
+            .unwrap()),
+        ["b"]
+    );
+    assert_eq!(
+        ids(repo
+            .discover(&ctx, &by_key("host-z:9000"), 0, 10)
+            .await
+            .unwrap()),
+        ["a"]
+    );
 }
 
 /// Every discover path reports the live health columns, not the health the blob was stored
 /// with: a filter on DEAD returns registrations that say DEAD with their failure counts.
-pub(super) async fn discover_reports_live_health(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+pub(super) async fn discover_reports_live_health(
+    repo: &dyn ObjectRegistryRepository,
+    tenant: &str,
+) {
     let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
     for id in ["actor-0", "actor-1", "actor-2"] {
         let mut stored = registration(&ctx, ObjectType::ObjectTypeActor, id);
@@ -168,33 +244,64 @@ pub(super) async fn discover_reports_live_health(repo: &dyn ObjectRegistryReposi
     }
     // actor-0 dies by missed heartbeats, actor-1 is administratively marked, actor-2 degrades.
     for _ in 0..2 {
-        repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-0").await.unwrap();
+        repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-0")
+            .await
+            .unwrap();
     }
-    repo.update_health_status(&ctx, ObjectType::ObjectTypeActor, "actor-1", HealthStatus::HealthStatusDead)
+    repo.update_health_status(
+        &ctx,
+        ObjectType::ObjectTypeActor,
+        "actor-1",
+        HealthStatus::HealthStatusDead,
+    )
+    .await
+    .unwrap();
+    repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-2")
         .await
         .unwrap();
-    repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-2").await.unwrap();
 
     let dead = DiscoverFilter {
         health_status: Some(HealthStatus::HealthStatusDead),
         ..Default::default()
     };
-    let keyset = DiscoverFilter { cursor: Some(DiscoverCursor::First), ..dead.clone() };
+    let keyset = DiscoverFilter {
+        cursor: Some(DiscoverCursor::First),
+        ..dead.clone()
+    };
     for filter in [&dead, &keyset] {
         let found = repo.discover(&ctx, filter, 0, 10).await.unwrap();
         let mut seen: Vec<(&str, i32, u32)> = found
             .iter()
-            .map(|r| (r.object_id.as_str(), r.health_status, r.heartbeat_failure_count))
+            .map(|r| {
+                (
+                    r.object_id.as_str(),
+                    r.health_status,
+                    r.heartbeat_failure_count,
+                )
+            })
             .collect();
         // Offset paging orders by creation time, which ties within a second.
         seen.sort();
         let dead_code = HealthStatus::HealthStatusDead as i32;
-        assert_eq!(seen, [("actor-0", dead_code, 2), ("actor-1", dead_code, 0)], "{filter:?}");
+        assert_eq!(
+            seen,
+            [("actor-0", dead_code, 2), ("actor-1", dead_code, 0)],
+            "{filter:?}"
+        );
     }
 
-    let everything = repo.discover(&ctx, &DiscoverFilter::default(), 0, 10).await.unwrap();
-    let degraded = everything.iter().find(|r| r.object_id == "actor-2").unwrap();
-    assert_eq!(degraded.health_status, HealthStatus::HealthStatusDegraded as i32);
+    let everything = repo
+        .discover(&ctx, &DiscoverFilter::default(), 0, 10)
+        .await
+        .unwrap();
+    let degraded = everything
+        .iter()
+        .find(|r| r.object_id == "actor-2")
+        .unwrap();
+    assert_eq!(
+        degraded.health_status,
+        HealthStatus::HealthStatusDegraded as i32
+    );
     assert_eq!(degraded.heartbeat_failure_count, 1);
     assert_eq!(degraded.max_heartbeat_failures, 2);
 }
@@ -210,8 +317,14 @@ pub(super) async fn only_live_objects_take_heartbeat_failures(
     stored.max_heartbeat_failures = 3;
     repo.put(&ctx, &stored).await.unwrap();
 
-    let first = repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-0").await.unwrap();
-    assert_eq!((first.failures, first.status), (1, HealthStatus::HealthStatusDegraded));
+    let first = repo
+        .record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-0")
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.failures, first.status),
+        (1, HealthStatus::HealthStatusDegraded)
+    );
 
     for status in [
         HealthStatus::HealthStatusDead,
@@ -222,22 +335,42 @@ pub(super) async fn only_live_objects_take_heartbeat_failures(
         repo.update_health_status(&ctx, ObjectType::ObjectTypeActor, "actor-0", status.clone())
             .await
             .unwrap();
-        let outcome =
-            repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-0").await.unwrap();
-        assert_eq!((outcome.failures, outcome.status), (1, status.clone()), "{status:?} is not failed");
-        let stored = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-0").await.unwrap().unwrap();
+        let outcome = repo
+            .record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "actor-0")
+            .await
+            .unwrap();
+        assert_eq!(
+            (outcome.failures, outcome.status),
+            (1, status.clone()),
+            "{status:?} is not failed"
+        );
+        let stored = repo
+            .get(&ctx, ObjectType::ObjectTypeActor, "actor-0")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.health_status, code);
         assert_eq!(stored.heartbeat_failure_count, 1);
     }
 
-    repo.record_heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-0", 1_700_000_000).await.unwrap();
-    let revived = repo.get(&ctx, ObjectType::ObjectTypeActor, "actor-0").await.unwrap().unwrap();
-    assert_eq!(revived.health_status, HealthStatus::HealthStatusHealthy as i32);
+    repo.record_heartbeat(&ctx, ObjectType::ObjectTypeActor, "actor-0", 1_700_000_000)
+        .await
+        .unwrap();
+    let revived = repo
+        .get(&ctx, ObjectType::ObjectTypeActor, "actor-0")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        revived.health_status,
+        HealthStatus::HealthStatusHealthy as i32
+    );
     assert_eq!(revived.heartbeat_failure_count, 0);
 
     // A missing object stays an error.
     assert!(matches!(
-        repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "ghost").await,
+        repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "ghost")
+            .await,
         Err(RepositoryError::NotFound(_))
     ));
 }
@@ -254,31 +387,70 @@ pub(super) async fn stale_failures_are_recorded_once_per_heartbeat_and_slot(
     let kind = ObjectType::ObjectTypeNode;
     let mut stored = registration(&ctx, kind.clone(), "node-0");
     stored.max_heartbeat_failures = 3;
-    stored.last_heartbeat = Some(prost_types::Timestamp { seconds: HEARTBEAT, nanos: 0 });
+    stored.last_heartbeat = Some(prost_types::Timestamp {
+        seconds: HEARTBEAT,
+        nanos: 0,
+    });
     repo.put(&ctx, &stored).await.unwrap();
-    let seen = |heartbeat: Option<i64>, slot: i64| StaleObservation { last_heartbeat_secs: heartbeat, slot };
+    let seen = |heartbeat: Option<i64>, slot: i64| StaleObservation {
+        last_heartbeat_secs: heartbeat,
+        slot,
+    };
     let record = |observed: StaleObservation| {
         let (repo, ctx, kind) = (repo, ctx.clone(), kind.clone());
-        async move { repo.record_stale_heartbeat_failure(&ctx, kind, "node-0", observed).await.unwrap() }
+        async move {
+            repo.record_stale_heartbeat_failure(&ctx, kind, "node-0", observed)
+                .await
+                .unwrap()
+        }
     };
     let degraded = HealthStatus::HealthStatusDegraded;
 
-    assert_eq!(record(seen(Some(HEARTBEAT), 3)).await, HeartbeatFailureOutcome::Recorded(degraded.clone()));
-    assert_eq!(record(seen(Some(HEARTBEAT), 3)).await, HeartbeatFailureOutcome::AlreadyRecorded(degraded.clone()));
-    assert_eq!(record(seen(Some(HEARTBEAT), 2)).await, HeartbeatFailureOutcome::AlreadyRecorded(degraded.clone()), "earlier slot");
+    assert_eq!(
+        record(seen(Some(HEARTBEAT), 3)).await,
+        HeartbeatFailureOutcome::Recorded(degraded.clone())
+    );
+    assert_eq!(
+        record(seen(Some(HEARTBEAT), 3)).await,
+        HeartbeatFailureOutcome::AlreadyRecorded(degraded.clone())
+    );
+    assert_eq!(
+        record(seen(Some(HEARTBEAT), 2)).await,
+        HeartbeatFailureOutcome::AlreadyRecorded(degraded.clone()),
+        "earlier slot"
+    );
     assert_eq!(
         record(seen(Some(HEARTBEAT + 5), 4)).await,
         HeartbeatFailureOutcome::AlreadyRecorded(degraded.clone()),
         "a heartbeat the scanner did not see"
     );
-    assert_eq!(repo.get(&ctx, kind.clone(), "node-0").await.unwrap().unwrap().heartbeat_failure_count, 1);
+    assert_eq!(
+        repo.get(&ctx, kind.clone(), "node-0")
+            .await
+            .unwrap()
+            .unwrap()
+            .heartbeat_failure_count,
+        1
+    );
 
-    assert_eq!(record(seen(Some(HEARTBEAT), 4)).await, HeartbeatFailureOutcome::Recorded(degraded.clone()));
-    assert_eq!(repo.get(&ctx, kind.clone(), "node-0").await.unwrap().unwrap().heartbeat_failure_count, 2);
+    assert_eq!(
+        record(seen(Some(HEARTBEAT), 4)).await,
+        HeartbeatFailureOutcome::Recorded(degraded.clone())
+    );
+    assert_eq!(
+        repo.get(&ctx, kind.clone(), "node-0")
+            .await
+            .unwrap()
+            .unwrap()
+            .heartbeat_failure_count,
+        2
+    );
 
     // A heartbeat resets the count and the slot: the new heartbeat records from slot 0 again,
     // the old observation no longer matches.
-    repo.record_heartbeat(&ctx, kind.clone(), "node-0", HEARTBEAT + 10).await.unwrap();
+    repo.record_heartbeat(&ctx, kind.clone(), "node-0", HEARTBEAT + 10)
+        .await
+        .unwrap();
     assert_eq!(
         record(seen(Some(HEARTBEAT), 9)).await,
         HeartbeatFailureOutcome::AlreadyRecorded(HealthStatus::HealthStatusHealthy)
@@ -287,7 +459,14 @@ pub(super) async fn stale_failures_are_recorded_once_per_heartbeat_and_slot(
         record(seen(Some(HEARTBEAT + 10), 3)).await,
         HeartbeatFailureOutcome::Recorded(degraded.clone())
     );
-    assert_eq!(repo.get(&ctx, kind.clone(), "node-0").await.unwrap().unwrap().heartbeat_failure_count, 1);
+    assert_eq!(
+        repo.get(&ctx, kind.clone(), "node-0")
+            .await
+            .unwrap()
+            .unwrap()
+            .heartbeat_failure_count,
+        1
+    );
 
     // The failure budget still ends in DEAD, and a DEAD object takes no more.
     assert_eq!(
@@ -304,14 +483,23 @@ pub(super) async fn stale_failures_are_recorded_once_per_heartbeat_and_slot(
     );
 
     // An object that never heartbeated is observed with no heartbeat.
-    repo.put(&ctx, &registration(&ctx, kind.clone(), "node-1")).await.unwrap();
-    let first = repo.record_stale_heartbeat_failure(&ctx, kind.clone(), "node-1", seen(None, 1)).await.unwrap();
+    repo.put(&ctx, &registration(&ctx, kind.clone(), "node-1"))
+        .await
+        .unwrap();
+    let first = repo
+        .record_stale_heartbeat_failure(&ctx, kind.clone(), "node-1", seen(None, 1))
+        .await
+        .unwrap();
     assert_eq!(first, HeartbeatFailureOutcome::Recorded(degraded.clone()));
-    let again = repo.record_stale_heartbeat_failure(&ctx, kind.clone(), "node-1", seen(None, 1)).await.unwrap();
+    let again = repo
+        .record_stale_heartbeat_failure(&ctx, kind.clone(), "node-1", seen(None, 1))
+        .await
+        .unwrap();
     assert_eq!(again, HeartbeatFailureOutcome::AlreadyRecorded(degraded));
 
     assert!(matches!(
-        repo.record_stale_heartbeat_failure(&ctx, kind, "ghost", seen(None, 1)).await,
+        repo.record_stale_heartbeat_failure(&ctx, kind, "ghost", seen(None, 1))
+            .await,
         Err(RepositoryError::NotFound(_))
     ));
 }
@@ -336,28 +524,47 @@ pub(super) async fn paging_is_stable_while_health_changes(
         async move {
             // Every entry just read leaves the filtered set, as a recorded failure does.
             for id in &ids {
-                repo.update_health_status(ctx, ObjectType::ObjectTypeActor, id, HealthStatus::HealthStatusDegraded)
-                    .await
-                    .unwrap();
+                repo.update_health_status(
+                    ctx,
+                    ObjectType::ObjectTypeActor,
+                    id,
+                    HealthStatus::HealthStatusDegraded,
+                )
+                .await
+                .unwrap();
             }
             if first_page {
                 // An entry not read yet dies meanwhile: legitimately never read.
-                repo.update_health_status(ctx, ObjectType::ObjectTypeActor, "actor-4", HealthStatus::HealthStatusDead)
-                    .await
-                    .unwrap();
+                repo.update_health_status(
+                    ctx,
+                    ObjectType::ObjectTypeActor,
+                    "actor-4",
+                    HealthStatus::HealthStatusDead,
+                )
+                .await
+                .unwrap();
             }
         }
     })
     .await;
 
-    let expected: Vec<String> =
-        ["actor-0", "actor-1", "actor-2", "actor-3", "actor-5", "actor-6"].map(String::from).to_vec();
-    assert_eq!(read, expected, "offset paging would have skipped entries here");
+    let expected: Vec<String> = [
+        "actor-0", "actor-1", "actor-2", "actor-3", "actor-5", "actor-6",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(
+        read, expected,
+        "offset paging would have skipped entries here"
+    );
 }
 
 /// A multi-status filter reads every matching entry once even as the reads move entries between
 /// the statuses it names, and a single `health_status` joins the set rather than replacing it.
-pub(super) async fn health_set_reads_each_entry_once(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+pub(super) async fn health_set_reads_each_entry_once(
+    repo: &dyn ObjectRegistryRepository,
+    tenant: &str,
+) {
     let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
     put_actors(repo, &ctx, 7).await;
     for (id, status) in [
@@ -366,10 +573,15 @@ pub(super) async fn health_set_reads_each_entry_once(repo: &dyn ObjectRegistryRe
         ("actor-4", HealthStatus::HealthStatusStarting),
         ("actor-5", HealthStatus::HealthStatusDegraded),
     ] {
-        repo.update_health_status(&ctx, ObjectType::ObjectTypeActor, id, status).await.unwrap();
+        repo.update_health_status(&ctx, ObjectType::ObjectTypeActor, id, status)
+            .await
+            .unwrap();
     }
     let live = DiscoverFilter {
-        health_statuses: vec![HealthStatus::HealthStatusHealthy, HealthStatus::HealthStatusDegraded],
+        health_statuses: vec![
+            HealthStatus::HealthStatusHealthy,
+            HealthStatus::HealthStatusDegraded,
+        ],
         ..Default::default()
     };
 
@@ -378,18 +590,27 @@ pub(super) async fn health_set_reads_each_entry_once(repo: &dyn ObjectRegistryRe
         async move {
             // A sweep records a miss on what it read: HEALTHY becomes DEGRADED, DEGRADED DEAD.
             for id in &ids {
-                let current = repo.get(ctx, ObjectType::ObjectTypeActor, id).await.unwrap().unwrap();
+                let current = repo
+                    .get(ctx, ObjectType::ObjectTypeActor, id)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let next = if current.health_status == HealthStatus::HealthStatusHealthy as i32 {
                     HealthStatus::HealthStatusDegraded
                 } else {
                     HealthStatus::HealthStatusDead
                 };
-                repo.update_health_status(ctx, ObjectType::ObjectTypeActor, id, next).await.unwrap();
+                repo.update_health_status(ctx, ObjectType::ObjectTypeActor, id, next)
+                    .await
+                    .unwrap();
             }
         }
     })
     .await;
-    assert_eq!(read, ["actor-0", "actor-1", "actor-3", "actor-5", "actor-6"].map(String::from));
+    assert_eq!(
+        read,
+        ["actor-0", "actor-1", "actor-3", "actor-5", "actor-6"].map(String::from)
+    );
 
     // `health_status` and `health_statuses` together match the union.
     let union = DiscoverFilter {
@@ -398,17 +619,26 @@ pub(super) async fn health_set_reads_each_entry_once(repo: &dyn ObjectRegistryRe
         ..Default::default()
     };
     let found = walk(repo, &ctx, &union, |_| async {}).await;
-    assert_eq!(found, ["actor-0", "actor-3", "actor-4", "actor-6"].map(String::from));
+    assert_eq!(
+        found,
+        ["actor-0", "actor-3", "actor-4", "actor-6"].map(String::from)
+    );
 }
 
 /// The label and capability filters run after the database limit, yet a page still fills up.
-pub(super) async fn sparse_matches_still_fill_a_page(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+pub(super) async fn sparse_matches_still_fill_a_page(
+    repo: &dyn ObjectRegistryRepository,
+    tenant: &str,
+) {
     let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
     put_actors(repo, &ctx, 6).await;
     let mut labelled = registration(&ctx, ObjectType::ObjectTypeActor, "actor-5");
     labelled.labels = vec!["wanted".to_string()];
     repo.put(&ctx, &labelled).await.unwrap();
-    let filter = DiscoverFilter { labels: Some(vec!["wanted".to_string()]), ..Default::default() };
+    let filter = DiscoverFilter {
+        labels: Some(vec!["wanted".to_string()]),
+        ..Default::default()
+    };
 
     let (ids, next) = page(repo, &ctx, &filter, DiscoverCursor::First).await;
 
@@ -442,29 +672,79 @@ pub(super) async fn namespace_restriction_keeps_pages_exact(
     let (first, next) = page(repo, &caller, &restricted, DiscoverCursor::First).await;
     assert_eq!(first, ["actor-0", "actor-1"]);
     let (second, next) = page(repo, &caller, &restricted, next).await;
-    assert_eq!(second, ["actor-2", "actor-0"], "the page crosses from ns-a into ns-c");
+    assert_eq!(
+        second,
+        ["actor-2", "actor-0"],
+        "the page crosses from ns-a into ns-c"
+    );
     let (third, next) = page(repo, &caller, &restricted, next).await;
     assert_eq!(third, ["actor-1"]);
     assert!(page(repo, &caller, &restricted, next).await.0.is_empty());
 
     assert_eq!(repo.count(&caller, &restricted).await.unwrap(), 5);
-    assert_eq!(repo.discover(&caller, &restricted, 0, 100).await.unwrap().len(), 5);
-    assert_eq!(repo.discover(&caller, &restricted, 3, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        repo.discover(&caller, &restricted, 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        repo.discover(&caller, &restricted, 3, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 
     // Unrestricted: every namespace of the tenant.
-    assert_eq!(repo.count(&caller, &DiscoverFilter::default()).await.unwrap(), 8);
+    assert_eq!(
+        repo.count(&caller, &DiscoverFilter::default())
+            .await
+            .unwrap(),
+        8
+    );
 
     // The empty restriction matches no row, on every path, and is not "no restriction".
-    let nothing = DiscoverFilter { namespaces: Some(Vec::new()), ..Default::default() };
-    assert!(repo.discover(&caller, &nothing, 0, 100).await.unwrap().is_empty());
-    assert!(repo.discover(&caller, &DiscoverFilter { cursor: Some(DiscoverCursor::First), ..nothing.clone() }, 0, 100).await.unwrap().is_empty());
+    let nothing = DiscoverFilter {
+        namespaces: Some(Vec::new()),
+        ..Default::default()
+    };
+    assert!(repo
+        .discover(&caller, &nothing, 0, 100)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(repo
+        .discover(
+            &caller,
+            &DiscoverFilter {
+                cursor: Some(DiscoverCursor::First),
+                ..nothing.clone()
+            },
+            0,
+            100
+        )
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(repo.count(&caller, &nothing).await.unwrap(), 0);
 
     // Both conditions hold: the context's namespace and the restriction.
     let in_b = scoped("ns-b");
-    assert!(repo.discover(&in_b, &restricted, 0, 100).await.unwrap().is_empty());
+    assert!(repo
+        .discover(&in_b, &restricted, 0, 100)
+        .await
+        .unwrap()
+        .is_empty());
     let in_a = scoped("ns-a");
-    assert_eq!(repo.discover(&in_a, &restricted, 0, 100).await.unwrap().len(), 3);
+    assert_eq!(
+        repo.discover(&in_a, &restricted, 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 /// A cursor never leaves the caller's tenant and namespace; an offset cannot be combined.
@@ -488,7 +768,10 @@ pub(super) async fn cursors_are_tenant_scoped(
         .await
         .unwrap();
     let foreign_cursor = DiscoverCursor::after(&foreign[0]);
-    let with = |cursor| DiscoverFilter { cursor: Some(cursor), ..Default::default() };
+    let with = |cursor| DiscoverFilter {
+        cursor: Some(cursor),
+        ..Default::default()
+    };
     assert!(matches!(
         repo.discover(&ctx, &with(foreign_cursor), 0, PAGE).await,
         Err(RepositoryError::InvalidInput(_))
@@ -507,7 +790,8 @@ pub(super) async fn cursors_are_tenant_scoped(
     ));
 
     // A tenant admin is still confined to its tenant.
-    let admin = RequestContext::new_without_auth(tenant.to_string(), String::new()).with_admin(true);
+    let admin =
+        RequestContext::new_without_auth(tenant.to_string(), String::new()).with_admin(true);
     let foreign_for_admin = DiscoverCursor::After(ObjectKey {
         tenant_id: other_tenant.to_string(),
         namespace: "ns".to_string(),
@@ -515,13 +799,15 @@ pub(super) async fn cursors_are_tenant_scoped(
         object_id: "actor-0".to_string(),
     });
     assert!(matches!(
-        repo.discover(&admin, &with(foreign_for_admin), 0, PAGE).await,
+        repo.discover(&admin, &with(foreign_for_admin), 0, PAGE)
+            .await,
         Err(RepositoryError::InvalidInput(_))
     ));
 
     // Offset and cursor are exclusive.
     assert!(matches!(
-        repo.discover(&ctx, &with(DiscoverCursor::First), 1, PAGE).await,
+        repo.discover(&ctx, &with(DiscoverCursor::First), 1, PAGE)
+            .await,
         Err(RepositoryError::InvalidInput(_))
     ));
 }

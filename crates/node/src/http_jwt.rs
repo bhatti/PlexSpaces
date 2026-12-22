@@ -18,7 +18,6 @@
 
 //! HTTP JWT Validation
 //!
-//! ## Purpose
 //! Re-exports shared JWT validation from grpc-middleware for HTTP gateway use.
 //! This ensures consistent JWT validation between HTTP and gRPC endpoints.
 //!
@@ -26,14 +25,6 @@
 //! - Single source of truth: `plexspaces_grpc_middleware::jwt`
 //! - `JwtClaims` contains all needed fields (tenant_id, sub, is_admin)
 //! - `JwtClaims::to_request_context()` converts to proper `RequestContext`
-//!
-//! ## Usage
-//! ```rust,ignore
-//! use plexspaces_node::http_jwt::{validate_bearer_token_with_keypair, JwtClaims};
-//!
-//! let claims = validate_bearer_token_with_keypair(&key_pair, Some("Bearer eyJ..."))?;
-//! let ctx = claims.to_request_context("namespace".to_string(), true);
-//! ```
 
 // Re-export everything from grpc-middleware JWT module
 pub use plexspaces_grpc_middleware::jwt::{
@@ -96,7 +87,10 @@ mod tests {
     #[test]
     fn test_validate_bearer_token_empty() {
         let out = validate_bearer_token_with_keypair(&key_pair(), Some("Bearer "));
-        assert_eq!(out.unwrap_err().kind(), plexspaces_grpc_middleware::jwt::RejectionKind::BadToken);
+        assert_eq!(
+            out.unwrap_err().kind(),
+            plexspaces_grpc_middleware::jwt::RejectionKind::BadToken
+        );
     }
 
     #[test]
@@ -133,7 +127,10 @@ mod tests {
         let kp = key_pair();
         let token = make_token(&kp, "t", 3600);
         let out = validate_bearer_token_with_keypair(&kp, Some(&token)); // no "Bearer " prefix
-        assert_eq!(out.unwrap_err().kind(), plexspaces_grpc_middleware::jwt::RejectionKind::Missing);
+        assert_eq!(
+            out.unwrap_err().kind(),
+            plexspaces_grpc_middleware::jwt::RejectionKind::Missing
+        );
     }
 
     #[test]

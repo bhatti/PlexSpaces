@@ -3,25 +3,26 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::Message;
 use plexspaces_actor::ActorBuilder;
-use plexspaces_test_utils::test_db::TestDb;
+use plexspaces_actor::Message;
+use plexspaces_actor::ServiceLocator;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
     RequestContext, RequestContextExt,
 };
-use plexspaces_actor::ServiceLocator;
 use plexspaces_common::ManualClock;
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
 use super::test_helpers::{
-    activate_virtual_actor, assert_virtual_actor_active, check_virtual_actor_exists_triplet, lookup_actor_ref, registry_ask, registry_tell, spawn_actor_helper,
-    test_runtime_actor_id, virtual_actor_metadata_optional,
+    activate_virtual_actor, assert_virtual_actor_active, check_virtual_actor_exists_triplet,
+    lookup_actor_ref, registry_ask, registry_tell, spawn_actor_helper, test_runtime_actor_id,
+    virtual_actor_metadata_optional,
 };
 use plexspaces_test_utils::messages::create_test_message;
 
@@ -95,12 +96,21 @@ async fn register_counter_factory(
     make: Arc<dyn Fn() -> CounterActor + Send + Sync>,
 ) {
     use plexspaces_actor::ServiceLocator;
-    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let behavior_registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     behavior_registry
-        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", move || {
-            let make = Arc::clone(&make);
-            Box::pin(async move { Ok(Box::new(make()) as Box<dyn plexspaces_actor::Actor>) })
-        })
+        .register_simple(
+            &super::test_helpers::default_behavior_scope(),
+            "test",
+            "gen_server",
+            move || {
+                let make = Arc::clone(&make);
+                Box::pin(async move { Ok(Box::new(make()) as Box<dyn plexspaces_actor::Actor>) })
+            },
+        )
         .await
         .unwrap();
 }
@@ -153,7 +163,10 @@ impl CounterActor {
 
     /// An actor whose `Hold` message blocks on `gate`.
     fn gated(gate: Arc<HoldGate>) -> Self {
-        Self { gate: Some(gate), ..Self::new() }
+        Self {
+            gate: Some(gate),
+            ..Self::new()
+        }
     }
 }
 
@@ -208,7 +221,11 @@ impl GenServer for CounterActor {
                     BehaviorError::ProcessingError("Hold needs a gated actor".to_string())
                 })?;
                 let _ = gate.entered.send(());
-                gate.release.acquire().await.expect("the gate is never closed").forget();
+                gate.release
+                    .acquire()
+                    .await
+                    .expect("the gate is never closed")
+                    .forget();
                 create_test_message(
                     serde_json::to_vec(&TestMessage::Pong("held".to_string())).unwrap(),
                 )
@@ -271,7 +288,10 @@ async fn test_lazy_activation_concurrent_requests() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -279,7 +299,8 @@ async fn test_lazy_activation_concurrent_requests() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -343,7 +364,10 @@ async fn test_lazy_activation_pending_messages_processed() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -351,7 +375,8 @@ async fn test_lazy_activation_pending_messages_processed() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -394,7 +419,10 @@ async fn test_lazy_activation_activation_failure_handling() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -402,7 +430,8 @@ async fn test_lazy_activation_activation_failure_handling() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -441,7 +470,10 @@ async fn test_regular_actor_tell_then_ask() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -484,7 +516,10 @@ async fn test_lazy_activation_tell_then_ask() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -492,7 +527,8 @@ async fn test_lazy_activation_tell_then_ask() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -508,8 +544,7 @@ async fn test_lazy_activation_tell_then_ask() {
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
 
     // Verify actor is active
-    let (exists, is_active, _) =
-        check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    let (exists, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Actor should exist");
     assert!(is_active, "Actor should be active after tell()");
 
@@ -543,7 +578,10 @@ async fn test_eager_activation_immediate_availability() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -551,7 +589,8 @@ async fn test_eager_activation_immediate_availability() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -599,7 +638,8 @@ async fn test_eager_activation_multiple_actors() {
                 "idle_timeout": "5m",
                 "activation_strategy": "eager"
             });
-            let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+            let virtual_facet =
+                Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
             actor.attach_facet(virtual_facet).await.unwrap();
 
             spawn_actor_helper(&node_clone, actor).await.unwrap();
@@ -644,7 +684,10 @@ async fn test_passivation_idle_timeout_expiration() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -653,7 +696,8 @@ async fn test_passivation_idle_timeout_expiration() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -703,7 +747,10 @@ async fn test_idle_monitor_tick_passivates_idle_actor() {
 
     let actor = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     let virtual_facet = Box::new(
@@ -721,7 +768,10 @@ async fn test_idle_monitor_tick_passivates_idle_actor() {
     let _ = registry_ask(&node, &actor_id, msg, Duration::from_secs(5)).await;
     assert_virtual_actor_active(&node, &actor_id).await;
 
-    let mut events = node.subscribe_lifecycle_events(&messaging_ctx()).await.unwrap();
+    let mut events = node
+        .subscribe_lifecycle_events(&messaging_ctx())
+        .await
+        .unwrap();
     // Paused only now: SQLite I/O during the setup above would auto-advance a paused clock.
     tokio::time::pause();
     node.start_idle_timeout_monitor();
@@ -729,7 +779,11 @@ async fn test_idle_monitor_tick_passivates_idle_actor() {
     // The actor becomes idle for its whole timeout; the paused runtime jumps to the next tick.
     clock.advance(Duration::from_secs(2));
     loop {
-        let event = events.events.recv().await.expect("lifecycle events stay open");
+        let event = events
+            .events
+            .recv()
+            .await
+            .expect("lifecycle events stay open");
         if matches!(event.event_type, Some(EventType::Deactivated(_)))
             && event.actor_id == actor_id.to_string()
         {
@@ -765,7 +819,10 @@ async fn test_passivation_reactivation_after_timeout() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -773,7 +830,8 @@ async fn test_passivation_reactivation_after_timeout() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -859,7 +917,10 @@ async fn test_passivation_message_resets_idle_timer() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -867,7 +928,8 @@ async fn test_passivation_message_resets_idle_timer() {
         "idle_timeout": "3s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -937,7 +999,10 @@ async fn test_mixed_lazy_eager_actors() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(lazy_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -945,7 +1010,8 @@ async fn test_mixed_lazy_eager_actors() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -955,7 +1021,10 @@ async fn test_mixed_lazy_eager_actors() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(eager_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -963,7 +1032,8 @@ async fn test_mixed_lazy_eager_actors() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     let _eager_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -1002,7 +1072,10 @@ async fn test_virtual_actor_state_preservation() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1010,7 +1083,8 @@ async fn test_virtual_actor_state_preservation() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1109,7 +1183,10 @@ async fn test_virtual_actor_manual_deactivation() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1117,7 +1194,8 @@ async fn test_virtual_actor_manual_deactivation() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1145,8 +1223,7 @@ async fn test_virtual_actor_manual_deactivation() {
         .unwrap();
 
     // Verify deactivated (but still exists as virtual)
-    let (exists, _, is_virtual) =
-        check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    let (exists, _, is_virtual) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Virtual actor should still exist");
     assert!(is_virtual, "Actor should still be registered as virtual");
 }
@@ -1168,7 +1245,10 @@ async fn test_stopping_a_passivated_virtual_actor_announces_nothing() {
     let actor_id = runtime_actor_id("counter-stop-twice");
     let actor = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     let virtual_facet = Box::new(
@@ -1183,12 +1263,21 @@ async fn test_stopping_a_passivated_virtual_actor_announces_nothing() {
     let activate_msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
-    let mut events = node.subscribe_lifecycle_events(&messaging_ctx()).await.unwrap();
-    let stop_ctx = node.service_locator().request_context_for_system_operations().await;
+    let mut events = node
+        .subscribe_lifecycle_events(&messaging_ctx())
+        .await
+        .unwrap();
+    let stop_ctx = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     let factory = node.service_locator().get_actor_factory().await.unwrap();
 
     factory.stop_actor(&stop_ctx, &actor_id).await.unwrap();
-    let first = events.events.try_recv().expect("the running actor announces its deactivation");
+    let first = events
+        .events
+        .try_recv()
+        .expect("the running actor announces its deactivation");
     let second = events.events.try_recv().expect("and its deactivated state");
     assert!(matches!(first.event_type, Some(EventType::Deactivating(_))));
     assert!(matches!(second.event_type, Some(EventType::Deactivated(_))));
@@ -1219,7 +1308,10 @@ async fn test_virtual_actor_full_lifecycle() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1227,7 +1319,8 @@ async fn test_virtual_actor_full_lifecycle() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1302,7 +1395,10 @@ async fn test_virtual_actor_high_throughput() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1310,7 +1406,8 @@ async fn test_virtual_actor_high_throughput() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1372,7 +1469,6 @@ impl DurableCounterActor {
             count: Arc::new(tokio::sync::Mutex::new(0)),
         }
     }
-
 }
 
 #[async_trait]
@@ -1515,13 +1611,22 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
 
     // Register behavior for actor recreation
     use plexspaces_actor::ServiceLocator;
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     registry
-        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
-            Box::pin(async move {
-                Ok(Box::new(DurableCounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
-            })
-        })
+        .register_simple(
+            &super::test_helpers::default_behavior_scope(),
+            "test",
+            "gen_server",
+            || {
+                Box::pin(async move {
+                    Ok(Box::new(DurableCounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+                })
+            },
+        )
         .await
         .unwrap();
 
@@ -1543,7 +1648,10 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         .with_name(actor_id.name().to_string())
         .with_tenant_id("default")
         .with_namespace("default")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1552,7 +1660,8 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     // Attach DurabilityFacet with StateLoader
@@ -1709,13 +1818,22 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
 
     // Register behavior for actor recreation
     use plexspaces_actor::ServiceLocator;
-    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .unwrap();
     registry
-        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
-            Box::pin(async move {
-                Ok(Box::new(DurableCounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
-            })
-        })
+        .register_simple(
+            &super::test_helpers::default_behavior_scope(),
+            "test",
+            "gen_server",
+            || {
+                Box::pin(async move {
+                    Ok(Box::new(DurableCounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+                })
+            },
+        )
         .await
         .unwrap();
 
@@ -1737,7 +1855,10 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         .with_name(actor_id.name().to_string())
         .with_tenant_id("default")
         .with_namespace("default")
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1746,7 +1867,8 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     // Attach DurabilityFacet with StateLoader
@@ -1901,7 +2023,10 @@ async fn test_eager_activation_tell_then_ask() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1909,7 +2034,8 @@ async fn test_eager_activation_tell_then_ask() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1954,7 +2080,10 @@ async fn test_lazy_activation_ask_directly() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -1962,7 +2091,8 @@ async fn test_lazy_activation_ask_directly() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1994,7 +2124,10 @@ async fn test_lazy_activation_multiple_messages() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2002,7 +2135,8 @@ async fn test_lazy_activation_multiple_messages() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2052,14 +2186,22 @@ async fn test_virtual_actor_implicit_activation() {
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy =
+        plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
         plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id = runtime_actor_id("virtual-actor-implicit-1");
-    let mailbox_pair = Mailbox::new(mailbox_config, actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        mailbox_config,
+        actor_id.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = plexspaces_actor::ActorInstance::new(
         actor_id.clone(),
@@ -2087,8 +2229,7 @@ async fn test_virtual_actor_implicit_activation() {
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
     // Check that actor is registered as virtual but not yet active
-    let (exists, _, is_virtual) =
-        check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    let (exists, _, is_virtual) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Virtual actor should exist");
     assert!(is_virtual, "Actor should be registered as virtual");
 
@@ -2097,8 +2238,7 @@ async fn test_virtual_actor_implicit_activation() {
     actor_ref.tell(&messaging_ctx(), message).await.unwrap();
 
     // Actor should now be active
-    let (exists_after, _, _) =
-        check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    let (exists_after, _, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists_after, "Actor should still exist after activation");
 }
 
@@ -2113,14 +2253,22 @@ async fn test_virtual_actor_idle_deactivation() {
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy =
+        plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
         plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id2 = runtime_actor_id("virtual-actor-idle-2");
-    let mailbox_pair = Mailbox::new(mailbox_config, actor_id2.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        mailbox_config,
+        actor_id2.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = plexspaces_actor::ActorInstance::new(
         actor_id2.clone(),
@@ -2185,7 +2333,10 @@ async fn test_idle_check_covers_every_activation_strategy() {
         let actor_id = runtime_actor_id(&format!("counter-idle-{strategy}"));
         let actor = ActorBuilder::new(Box::new(CounterActor::new()))
             .with_name(actor_id.name().to_string())
-            .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+            .build(
+                std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                "unassigned",
+            )
             .await
             .unwrap();
         let facet_config = serde_json::json!({
@@ -2237,14 +2388,22 @@ async fn test_virtual_actor_pending_messages() {
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy =
+        plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
         plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id3 = runtime_actor_id("virtual-actor-pending-3");
-    let mailbox_pair = Mailbox::new(mailbox_config, actor_id3.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        mailbox_config,
+        actor_id3.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = plexspaces_actor::ActorInstance::new(
         actor_id3.clone(),
@@ -2294,14 +2453,22 @@ async fn test_activate_actor_manual() {
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy =
+        plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
         plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id4 = runtime_actor_id("virtual-actor-manual-4");
-    let mailbox_pair = Mailbox::new(mailbox_config, actor_id4.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        mailbox_config,
+        actor_id4.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = plexspaces_actor::ActorInstance::new(
         actor_id4.clone(),
@@ -2347,14 +2514,22 @@ async fn test_deactivate_actor_manual() {
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy =
+        plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
         plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id5 = runtime_actor_id("virtual-actor-deact-5");
-    let mailbox_pair = Mailbox::new(mailbox_config, actor_id5.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        mailbox_config,
+        actor_id5.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = plexspaces_actor::ActorInstance::new(
         actor_id5.clone(),
@@ -2400,8 +2575,7 @@ async fn test_deactivate_actor_manual() {
         .unwrap();
 
     // Verify deactivated
-    let (exists, _, is_virtual) =
-        check_virtual_actor_exists_triplet(&node, &actor_id5).await;
+    let (exists, _, is_virtual) = check_virtual_actor_exists_triplet(&node, &actor_id5).await;
     assert!(exists, "Virtual actor should still exist");
     assert!(is_virtual, "Actor should still be registered as virtual");
 }
@@ -2428,9 +2602,16 @@ async fn test_check_actor_exists() {
 
     let mailbox_config = MailboxConfig::default();
     let actor_id6 = runtime_actor_id("virtual-actor-check-6");
-    let mailbox_pair = Mailbox::new(mailbox_config, actor_id6.to_string(), String::new(), String::new(), None, None)
-        .await
-        .unwrap();
+    let mailbox_pair = Mailbox::new(
+        mailbox_config,
+        actor_id6.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let actor = plexspaces_actor::ActorInstance::new(
         actor_id6.clone(),
@@ -2456,8 +2637,7 @@ async fn test_check_actor_exists() {
     let _actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
     // Check virtual actor
-    let (exists_va, _, is_virtual_va) =
-        check_virtual_actor_exists_triplet(&node, &actor_id6).await;
+    let (exists_va, _, is_virtual_va) = check_virtual_actor_exists_triplet(&node, &actor_id6).await;
     assert!(exists_va, "Virtual actor should exist");
     assert!(is_virtual_va, "Actor should be registered as virtual");
 
@@ -2491,7 +2671,10 @@ async fn test_tell_with_virtual_actor_eager() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2499,7 +2682,8 @@ async fn test_tell_with_virtual_actor_eager() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2540,7 +2724,10 @@ async fn test_ask_with_virtual_actor_eager() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2548,7 +2735,8 @@ async fn test_ask_with_virtual_actor_eager() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2587,7 +2775,10 @@ async fn test_tell_with_virtual_actor_lazy() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2595,7 +2786,8 @@ async fn test_tell_with_virtual_actor_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2641,7 +2833,10 @@ async fn test_ask_with_virtual_actor_lazy() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2649,7 +2844,8 @@ async fn test_ask_with_virtual_actor_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2684,7 +2880,10 @@ async fn test_multiple_ask_with_virtual_actor_lazy() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2692,7 +2891,8 @@ async fn test_multiple_ask_with_virtual_actor_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2745,7 +2945,10 @@ async fn test_ask_with_virtual_actor_lazy_reproduce_issue() {
     let behavior = Box::new(CounterActor::new());
     let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
 
@@ -2753,7 +2956,8 @@ async fn test_ask_with_virtual_actor_lazy_reproduce_issue() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
+    let virtual_facet =
+        Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -2788,14 +2992,15 @@ async fn register_counter_type(node: &plexspaces_node::Node, namespace: &str, ac
         .await
         .expect("VirtualActorManager not available");
     manager
-        .register_virtual_actor_definition(
-            plexspaces_test_utils::actors::virtual_actor_type_spec(
-                &actor_type.to_string(),
-                &namespace.to_string(),
-                &"default".to_string(),
-                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "10m"), ("activation_strategy", "lazy")])],
-            ),
-        )
+        .register_virtual_actor_definition(plexspaces_test_utils::actors::virtual_actor_type_spec(
+            &actor_type.to_string(),
+            &namespace.to_string(),
+            &"default".to_string(),
+            vec![plexspaces_test_utils::actors::proto_facet(
+                "virtual_actor",
+                &[("idle_timeout", "10m"), ("activation_strategy", "lazy")],
+            )],
+        ))
         .await
         .expect("type registration must succeed");
 }
@@ -2833,7 +3038,9 @@ async fn test_single_ask_type_registered_virtual_actor() {
         message_type: "call".to_string(),
         ..Default::default()
     };
-    let result = registry.ask(&ctx, &actor_id, msg, Duration::from_secs(10)).await;
+    let result = registry
+        .ask(&ctx, &actor_id, msg, Duration::from_secs(10))
+        .await;
     assert!(
         result.is_ok(),
         "Single ask to type-registered virtual actor must succeed: {:?}",
@@ -2941,7 +3148,10 @@ async fn spawn_virtual_counter(
     let actor_id = runtime_actor_id(name);
     let actor = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
         .await
         .unwrap();
     let facet_config = serde_json::json!({
@@ -2956,7 +3166,9 @@ async fn spawn_virtual_counter(
     if strategy == "lazy" {
         let msg =
             create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-        registry_ask(node, &actor_id, msg, Duration::from_secs(5)).await.unwrap();
+        registry_ask(node, &actor_id, msg, Duration::from_secs(5))
+            .await
+            .unwrap();
     }
     assert_virtual_actor_active(node, &actor_id).await;
     actor_id
@@ -2995,7 +3207,11 @@ async fn test_lru_eviction_sees_activity_through_a_direct_ref() {
     let clock = Arc::new(ManualClock::new());
     let node = node_with_clock(&test_db, &clock).await;
     register_counter_behavior(&node).await;
-    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+    let manager = node
+        .service_locator()
+        .virtual_actor_manager()
+        .await
+        .unwrap();
 
     // Activation re-records the actor under the type of its rebuilt spec ("gen_server", where
     // the spawn helper used "GenServer"), so an actor must have been activated once before its
@@ -3011,13 +3227,20 @@ async fn test_lru_eviction_sees_activity_through_a_direct_ref() {
 
     // The oldest actor is used last, through its direct ref only.
     let first_ref = lookup_actor_ref(&node, &first).await.unwrap().unwrap();
-    let msg = create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-    first_ref.ask(&messaging_ctx(), msg, Duration::from_secs(5)).await.unwrap();
+    let msg =
+        create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    first_ref
+        .ask(&messaging_ctx(), msg, Duration::from_secs(5))
+        .await
+        .unwrap();
     clock.advance(Duration::from_secs(1));
 
     // Passivate the fourth and bring it back into a pool of 3: it needs a slot, and the least
     // recently used actor is the second.
-    let stop_ctx = node.service_locator().request_context_for_system_operations().await;
+    let stop_ctx = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     node.service_locator()
         .get_actor_factory()
         .await
@@ -3026,10 +3249,18 @@ async fn test_lru_eviction_sees_activity_through_a_direct_ref() {
         .await
         .unwrap();
     manager.set_max_pool_per_actor_type(3).await;
-    let msg = create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-    registry_ask(&node, &fourth, msg, Duration::from_secs(5)).await.unwrap();
+    let msg =
+        create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    registry_ask(&node, &fourth, msg, Duration::from_secs(5))
+        .await
+        .unwrap();
 
-    for (id, expected_active) in [(&first, true), (&second, false), (&third, true), (&fourth, true)] {
+    for (id, expected_active) in [
+        (&first, true),
+        (&second, false),
+        (&third, true),
+        (&fourth, true),
+    ] {
         let (_, active, _) = check_virtual_actor_exists_triplet(&node, id).await;
         assert_eq!(active, expected_active, "{}", id.name());
     }
@@ -3043,7 +3274,9 @@ async fn ask_through_registry(
     message: &TestMessage,
 ) -> Result<(), plexspaces_node::NodeError> {
     let msg = create_test_message_with_type(serde_json::to_vec(message).unwrap(), "call");
-    registry_ask(node, actor_id, msg, Duration::from_secs(30)).await.map(|_| ())
+    registry_ask(node, actor_id, msg, Duration::from_secs(30))
+        .await
+        .map(|_| ())
 }
 
 /// An eviction stops its victim while the victim is still handling a message and has asks
@@ -3054,10 +3287,17 @@ async fn test_eviction_drains_its_victim_and_reactivates_it_for_mail_that_arrive
     let test_db = TestDb::new();
     let clock = Arc::new(ManualClock::new());
     let node = node_with_clock(&test_db, &clock).await;
-    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+    let manager = node
+        .service_locator()
+        .virtual_actor_manager()
+        .await
+        .unwrap();
 
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
-    let gate = Arc::new(HoldGate { entered: entered_tx, release: tokio::sync::Semaphore::new(0) });
+    let gate = Arc::new(HoldGate {
+        entered: entered_tx,
+        release: tokio::sync::Semaphore::new(0),
+    });
     // Every incarnation shares the gate, but only the victim is sent `Hold`.
     register_counter_factory(&node, {
         let gate = Arc::clone(&gate);
@@ -3079,7 +3319,9 @@ async fn test_eviction_drains_its_victim_and_reactivates_it_for_mail_that_arrive
     for _ in 0..3 {
         let node = node.clone();
         let victim = victim.clone();
-        queued.push(tokio::spawn(async move { ask_through_registry(&node, &victim, &TestMessage::Ping).await }));
+        queued.push(tokio::spawn(async move {
+            ask_through_registry(&node, &victim, &TestMessage::Ping).await
+        }));
     }
 
     clock.advance(Duration::from_secs(1));
@@ -3088,7 +3330,10 @@ async fn test_eviction_drains_its_victim_and_reactivates_it_for_mail_that_arrive
     spawn_virtual_counter(&node, "counter-drain-third", "lazy", "5m").await;
     clock.advance(Duration::from_secs(1));
     let fourth = spawn_virtual_counter(&node, "counter-drain-fourth", "lazy", "5m").await;
-    let stop_ctx = node.service_locator().request_context_for_system_operations().await;
+    let stop_ctx = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
     node.service_locator()
         .get_actor_factory()
         .await
@@ -3131,11 +3376,21 @@ async fn test_eviction_drains_its_victim_and_reactivates_it_for_mail_that_arrive
 
     gate.release.add_permits(1);
 
-    in_flight.await.unwrap().expect("the message in flight when the eviction started is answered");
+    in_flight
+        .await
+        .unwrap()
+        .expect("the message in flight when the eviction started is answered");
     for ask in queued {
-        ask.await.unwrap().expect("an ask queued for the victim is answered, not dropped");
+        ask.await
+            .unwrap()
+            .expect("an ask queued for the victim is answered, not dropped");
     }
-    late.await.unwrap().expect("mail that arrived while the victim was stopping is delivered");
-    eviction.await.unwrap().expect("the activation that evicted the victim is answered");
+    late.await
+        .unwrap()
+        .expect("mail that arrived while the victim was stopping is delivered");
+    eviction
+        .await
+        .unwrap()
+        .expect("the activation that evicted the victim is answered");
     assert_virtual_actor_active(&node, &victim).await;
 }

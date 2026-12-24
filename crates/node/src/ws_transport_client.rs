@@ -231,6 +231,16 @@ impl ActorTransportClient for WsActorTransportClient {
                 request_id: request_id.clone(),
                 payload: Some(ws_frame::Payload::Ask(inner)),
             };
+            // The end of a session removes it before it cancels its asks: an ask filed after
+            // that cancel sees the route gone here and fails at once instead of waiting out its
+            // timeout.
+            if !self.ws_registry.still_routes(&route, node_id) {
+                self.pending_asks.remove(&request_id);
+                return Err(tonic::Status::unavailable(format!(
+                    "WS session to '{}' closed",
+                    node_id
+                )));
+            }
             if let Err(_) = route.sender.send(frame.encode_to_vec()).await {
                 // Session closed between registry lookup and send — clean up so the
                 // pending entry doesn't leak until the disconnect cancel_for_node runs.
@@ -542,7 +552,7 @@ mod tests {
                 let frame = WsFrame::decode(bytes.as_slice()).expect("Decode ask frame");
                 pending2
                     .resolve(
-                        "ws-ask-node",
+                        &crate::ws_registry::session_peer("ws-ask-node", "session-1"),
                         &frame.request_id,
                         AskReplyResponse {
                             request_id: frame.request_id.clone(),

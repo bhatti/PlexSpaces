@@ -30,7 +30,7 @@ Related: [getting started](getting-started.md), [security](security.md), [durabi
 | Doc tests | `///` examples in source | Compiled by `cargo test --doc`; use `no_run` where a node is needed |
 | Example tests | `examples/<lang>/apps/<name>/test.sh` and Rust example crates | Run against a started node, see [below](#example-testsh-scripts) |
 | Benchmarks | `#[ignore = "benchmark"]` tests named `bench_*` | Never part of `make test` |
-| SDK tests | `sdks/go`, `sdks/typescript`, `sdks/python` | `go test`, `npm test`, `pytest` |
+| SDK tests | `sdks/go`, `sdks/typescript`, `sdks/python` | `go test`, `npm test`, `pytest` (needs `pip install -e 'sdks/python[dev]'`) |
 
 Everything in `make test` is designed to run **offline**, with in-memory or temporary services.
 
@@ -44,12 +44,14 @@ During development, run only what you changed, one cargo job at a time:
 cargo check -p <crate> --all-targets
 cargo test -p <crate> --lib                 # unit tests of one crate
 cargo test -p <crate> --tests               # its integration tests
-cargo test -p plexspaces-node --test node_integration_tests <filter>
+cargo test -p plexspaces-node --all-features --test node_integration_tests <filter>
 cargo test -p plexspaces-wasm-runtime --test all_tests suite::durability_host_functions_integration
 cargo test -p plexspaces-journaling --lib --features all-compression   # compression tests need the features
 ```
 
-Use `CARGO_BUILD_JOBS=3` to keep the machine responsive. Add `-- --nocapture` to see output.
+Use `CARGO_BUILD_JOBS=3` to keep the machine responsive; add `-- --nocapture` to see Rust test output. **Run `cargo test -p <crate> --all-features` for every crate a change touches**: `make test` builds with all features, and some tests exist only there (for example the outbox service tests in `plexspaces-channel`), so a run with the default or a partial feature set can pass while `make test` fails. The thin-worker kill test starts a helper process (`crates/node/tests/bin/thin_worker_probe.rs`, feature `test-probe`); `--all-features` builds it.
+
+**Python SDK tests.** `pip install -e 'sdks/python[dev]'` (the `dev` extra has `pytest`, `pytest-asyncio` and `websockets`), then `cd sdks/python && pytest tests/test_ws_thin_client.py` for the thin client or `pytest` for all (`-s` shows output).
 
 Whole-repository targets (slow, run them before a merge):
 

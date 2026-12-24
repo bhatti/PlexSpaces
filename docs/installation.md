@@ -174,6 +174,15 @@ cargo tree -p plexspaces-node --no-default-features -e normal | grep -c wasmtime
 
 `--features wasm` and `--features dashboard` add either back. See [plexspaces-node features](../crates/node/README.md#features).
 
+**CLI features and the worker build.** `plexspaces-cli` has the default features `wasm`, `dashboard` and `jemalloc`. A thin worker ([WebSocket](websocket.md#no-listening-port-the-thin_worker-profile)) needs none of them, and drops jemalloc to stay within its memory target:
+
+```bash
+cargo build --release -p plexspaces-cli --no-default-features   # worker
+cargo build --release -p plexspaces-cli                        # leader / full node
+```
+
+`--features jemalloc` adds the allocator back (better throughput under many threads, more idle memory). Measured sizes: [WebSocket](websocket.md#no-listening-port-the-thin_worker-profile).
+
 `scripts/server.sh [PORT]` starts a local development node on a port (default 8091) with certificates and logs for the repo's example tests; it stops whatever listens on that port first, and `AUTH_ENABLED=false` skips the OIDC settings it otherwise requires. To run under a service manager (systemd, launchd), run the same command in the foreground; SIGTERM triggers a graceful shutdown.
 
 ---

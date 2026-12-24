@@ -89,6 +89,8 @@ wasm = ["dep:plexspaces-wasm-runtime", "plexspaces-services/wasm", "plexspaces-a
 # Opt-in: links the VM crate and builds the Firecracker service for the node's VM tests.
 firecracker = ["plexspaces-firecracker", "plexspaces-services/firecracker"]
 dashboard = ["plexspaces-dashboard"]
+# Builds the test-only `thin_worker_probe` binary that `node_integration_tests` starts and kills.
+test-probe = []
 # Builds the DynamoDB backends of the services (workflow storage today), so that a release
 # config can select `dynamodb` providers; forwarded by the root package's `ddb-backend`
 ddb-backend = ["plexspaces-services/ddb-backend"]
@@ -121,13 +123,20 @@ syn = { workspace = true, features = ["full", "visit"] }
 name = "plexspaces_node"
 path = "src/lib.rs"
 
+# Test-only: a killable thin-worker process for `thin_worker_tests` (cargo builds it for the test
+# and sets CARGO_BIN_EXE_thin_worker_probe). Behind `test-probe`, so normal builds never see it.
+[[bin]]
+name = "thin_worker_probe"
+path = "tests/bin/thin_worker_probe.rs"
+required-features = ["test-probe"]
+
 # Explicit name to avoid collision with plexspaces-services integration_tests
 # (so "cargo test --test integration_tests -- auth_tests" runs only services' tests)
 [[test]]
 name = "node_integration_tests"
 path = "tests/integration_tests.rs"
 # The suite deploys WASM guests and drives the dashboard, so it needs the default features.
-required-features = ["wasm", "dashboard"]
+required-features = ["wasm", "dashboard", "test-probe"]
 
 [[test]]
 name = "performance_tests"

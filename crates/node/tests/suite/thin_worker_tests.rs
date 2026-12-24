@@ -193,6 +193,9 @@ struct Session {
     inbound: mpsc::UnboundedReceiver<WsFrame>,
     /// Frames to the worker. Dropping this ends the session.
     outbound: mpsc::UnboundedSender<WsFrame>,
+    /// Ends the session with a close frame of this code and reason, like a leader whose token
+    /// check failed.
+    closer: mpsc::UnboundedSender<(u16, String)>,
 }
 
 /// Accepts every connection, registers it under `thin:default:{requested id}` and hands the
@@ -235,10 +238,12 @@ async fn test_leader() -> (String, mpsc::UnboundedReceiver<Session>, Arc<AtomicB
                     .unwrap();
                 let (inbound_tx, inbound) = mpsc::unbounded_channel();
                 let (outbound, mut outbound_rx) = mpsc::unbounded_channel::<WsFrame>();
+                let (closer, mut closer_rx) = mpsc::unbounded_channel::<(u16, String)>();
                 let _ = sessions.send(Session {
                     requested_id: registration.node_id,
                     inbound,
                     outbound,
+                    closer,
                 });
                 loop {
                     tokio::select! {
@@ -249,6 +254,17 @@ async fn test_leader() -> (String, mpsc::UnboundedReceiver<Session>, Arc<AtomicB
                             Some(Ok(_)) => {}
                             _ => break,
                         },
+                        close = closer_rx.recv() => {
+                            if let Some((code, reason)) = close {
+                                let _ = socket
+                                    .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                        code: code.into(),
+                                        reason: reason.into(),
+                                    }))
+                                    .await;
+                            }
+                            break;
+                        }
                         frame = outbound_rx.recv() => match frame {
                             Some(frame) => {
                                 if socket.send(Wire::Binary(frame.encode_to_vec())).await.is_err() {
@@ -310,7 +326,11 @@ async fn a_node_on_the_thin_worker_profile_listens_on_no_port_and_still_dials_it
 
     assert_eq!(session.requested_id, "worker-profile");
     let refused = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
-    assert!(refused.is_err(), "the worker listens on {port}");
+    assert_eq!(
+        refused.expect_err("the worker listens on a port").kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "port {port}"
+    );
     node.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
@@ -365,6 +385,18 @@ async fn a_worker_dials_again_with_the_same_id_after_the_session_is_lost_and_ser
     };
     assert!(answer.success, "{}", answer.error_message);
     assert_eq!(answer.payload, vec![9, 0, 255]);
+}
+
+#[tokio::test]
+async fn a_worker_dials_again_after_the_leader_closes_its_session_with_token_expired() {
+    let (url, mut sessions, _open) = test_leader().await;
+    let (_db, _worker) = start("worker-token", Some(quick_reconnect(url))).await;
+
+    let first = next_session(&mut sessions).await;
+    first.closer.send((1008, "token expired".into())).unwrap();
+
+    let second = next_session(&mut sessions).await;
+    assert_eq!(second.requested_id, "worker-token", "the same id dials again");
 }
 
 /// An outbox whose breaker stays closed through an outage, so the relay retries at its own pace.
@@ -517,4 +549,55 @@ async fn messages_stored_before_the_worker_is_killed_arrive_in_order_after_it_re
     .await
     .unwrap_or_else(|_| panic!("only {arrived:?} arrived after the restart"));
     assert_eq!(arrived, ["m1", "m2", "m3"]);
+}
+
+/// Starts the probe process (`tests/bin/thin_worker_probe.rs`) on `db` against `leader_url`.
+fn spawn_probe(db: &TestDb, leader_url: &str, mode: &str) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_thin_worker_probe"))
+        .args([db.url().as_str(), leader_url, mode])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the probe process")
+}
+
+#[tokio::test]
+async fn messages_stored_by_a_worker_process_killed_with_sigkill_arrive_in_order_after_it_restarts() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (url, mut sessions, open) = test_leader().await;
+    open.store(false, Ordering::Release);
+    let db = TestDb::new();
+
+    let mut first = spawn_probe(&db, &url, "store");
+    let mut lines = BufReader::new(first.stdout.take().unwrap()).lines();
+    tokio::time::timeout(HANG_GUARD, async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line == "STORED" {
+                return;
+            }
+        }
+        panic!("the probe exited before it stored its messages");
+    })
+    .await
+    .expect("the probe never stored its messages");
+    // SIGKILL: no shutdown hook, no flush, no lease release.
+    first.kill().await.expect("kill the probe");
+
+    open.store(true, Ordering::Release);
+    let mut second = spawn_probe(&db, &url, "idle");
+    let mut session = next_session(&mut sessions).await;
+    let mut arrived = Vec::new();
+    tokio::time::timeout(HANG_GUARD, async {
+        while arrived.len() < 3 {
+            let frame = session.inbound.recv().await.expect("session open");
+            if let Some(ws_frame::Payload::Tell(tell)) = frame.payload {
+                arrived.push(String::from_utf8(tell.payload).unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only {arrived:?} arrived after the restart"));
+    assert_eq!(arrived, ["m1", "m2", "m3"]);
+    second.kill().await.expect("stop the second probe");
 }

@@ -270,7 +270,7 @@ impl CloseReason {
 
     /// The close frame the node sends for an ending it caused (1008, policy violation, with the
     /// reason text); `None` when the client or the socket already ended the session.
-    fn close_frame(self) -> Option<CloseFrame> {
+    fn close_frame(self) -> Option<plexspaces_ws_session::Close> {
         let reason = match self {
             Self::Expired => "token expired",
             Self::Revoked => "token revoked",
@@ -278,9 +278,9 @@ impl CloseReason {
             Self::Replaced => "session replaced",
             Self::Client | Self::Error => return None,
         };
-        Some(CloseFrame {
+        Some(plexspaces_ws_session::Close {
             code: close_code::POLICY,
-            reason: reason.into(),
+            reason: reason.to_string(),
         })
     }
 }
@@ -638,50 +638,39 @@ fn record_session_closed(node_id: &str, reason: CloseReason) {
 /// so a peer that stopped reading cannot hold the session. Rejected: one data+close channel
 /// shared with `WsSession` (the close would queue behind the data).
 async fn deliver_close(
-    close_tx: oneshot::Sender<CloseFrame>,
-    frame: CloseFrame,
+    close_tx: oneshot::Sender<Option<plexspaces_ws_session::Close>>,
+    frame: plexspaces_ws_session::Close,
     writer: &mut tokio::task::JoinHandle<()>,
 ) {
-    if close_tx.send(frame).is_ok() {
+    if close_tx.send(Some(frame)).is_ok() {
         let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, writer).await;
     }
 }
 
-/// Spawns the task that drains `rx` to the socket and sends the frame arriving on `close_rx`
-/// ahead of any queued data.
-///
-/// Decision: one task owns the sink (`biased` select, close first), so writes are ordered and the
-/// close is last. Rejected: a sink behind a lock shared with the handler (a slow peer would block
-/// the handler); see [`deliver_close`].
+/// Spawns the shared session writer (`plexspaces_ws_session::spawn_writer`) over the axum
+/// socket: the ordering and close rules are defined once, there; this only turns its
+/// [`plexspaces_ws_session::Outgoing`] into axum messages.
 fn spawn_writer<W>(
-    mut ws_sender: W,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    mut close_rx: oneshot::Receiver<CloseFrame>,
+    ws_sender: W,
+    rx: mpsc::Receiver<Vec<u8>>,
+    close_rx: oneshot::Receiver<Option<plexspaces_ws_session::Close>>,
 ) -> tokio::task::JoinHandle<()>
 where
     W: futures::Sink<Message> + Unpin + Send + 'static,
+    <W as futures::Sink<Message>>::Error: Send,
 {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                close = &mut close_rx => {
-                    if let Ok(frame) = close {
-                        let _ = ws_sender.send(Message::Close(Some(frame))).await;
-                    }
-                    break;
-                }
-                bytes = rx.recv() => match bytes {
-                    Some(bytes) => {
-                        if ws_sender.send(Message::Binary(bytes.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
-            }
-        }
-    })
+    use futures::SinkExt as _;
+    use plexspaces_ws_session::Outgoing;
+    let sink = ws_sender.with(|outgoing: Outgoing| {
+        std::future::ready(Ok::<_, <W as futures::Sink<Message>>::Error>(match outgoing {
+            Outgoing::Binary(bytes) => Message::Binary(bytes.into()),
+            Outgoing::Close(close) => Message::Close(close.map(|close| CloseFrame {
+                code: close.code,
+                reason: close.reason.into(),
+            })),
+        }))
+    });
+    plexspaces_ws_session::spawn_writer(Box::pin(sink), rx, close_rx)
 }
 
 /// Sends the client a `WsError` answering its registration frame.
@@ -1079,15 +1068,17 @@ async fn close_session(
     node_id: &str,
     session_id: &str,
 ) {
-    // Cancels asks addressed to this node id. The session still holds the id here (the reaper
-    // and a replacement only signal it), so no successor exists whose asks this could cancel.
-    state
-        .pending_asks
-        .cancel_for_node(node_id, "WS session closed");
     if let Some(membership) = membership {
         membership.end().await;
     }
+    // Removed first, so no new ask finds the route; the asks filed before that are cancelled
+    // next, and one filed in between sees the route gone (`WsRegistry::still_routes`). They are
+    // filed under this session's own key, so a successor of the same node id is not touched.
     state.ws_registry.unregister(node_id, session_id).await;
+    state.pending_asks.cancel_for_node(
+        &crate::ws_registry::session_peer(node_id, session_id),
+        "WS session closed",
+    );
     let active_after_disconnect = state.ws_registry.session_count().await as f64;
     metrics::gauge!("plexspaces_ws_thin_nodes_active").set(active_after_disconnect);
 }
@@ -1265,7 +1256,12 @@ async fn dispatch_frame(frame: WsFrame, session: &FrameSession<'_>, state: &WsRo
     let request_id = frame.request_id.clone();
     let node_id = session.node_id;
     // Tell, Ask, AskResponse and answers to our asks are the same on both ends (`ws_peer`).
-    let Some(frame) = plexspaces_ws_session::route_frame(frame, node_id, &state.pending_asks, session.inbox) else {
+    let Some(frame) = plexspaces_ws_session::route_frame(
+        frame,
+        &crate::ws_registry::session_peer(node_id, session.session_id),
+        &state.pending_asks,
+        session.inbox,
+    ) else {
         return;
     };
     match frame.payload {
@@ -1768,10 +1764,17 @@ mod tests {
         messages
     }
 
-    fn expired_close() -> CloseFrame {
+    fn expired_close() -> plexspaces_ws_session::Close {
         CloseReason::Expired
             .close_frame()
             .expect("expired sends a close frame")
+    }
+
+    fn expired_message() -> Message {
+        Message::Close(Some(CloseFrame {
+            code: close_code::POLICY,
+            reason: "token expired".into(),
+        }))
     }
 
     #[tokio::test(start_paused = true)]
@@ -1789,7 +1792,8 @@ mod tests {
             sent(received),
             vec![
                 Message::Binary(vec![1].into()),
-                Message::Binary(vec![2].into())
+                Message::Binary(vec![2].into()),
+                Message::Close(None),
             ]
         );
     }
@@ -1806,7 +1810,7 @@ mod tests {
 
         assert!(writer.is_finished());
         assert_eq!(start.elapsed(), Duration::ZERO);
-        assert_eq!(sent(received), vec![Message::Close(Some(expired_close()))]);
+        assert_eq!(sent(received), vec![expired_message()]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1816,11 +1820,11 @@ mod tests {
         let (close_tx, close_rx) = oneshot::channel();
         tx.send(vec![1]).await.unwrap();
         tx.send(vec![2]).await.unwrap();
-        assert!(close_tx.send(expired_close()).is_ok());
+        assert!(close_tx.send(Some(expired_close())).is_ok());
 
         spawn_writer(sink, rx, close_rx).await.unwrap();
 
-        assert_eq!(sent(received), vec![Message::Close(Some(expired_close()))]);
+        assert_eq!(sent(received), vec![expired_message()]);
     }
 
     #[tokio::test(start_paused = true)]

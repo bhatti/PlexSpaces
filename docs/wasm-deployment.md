@@ -330,5 +330,5 @@ Quick checks: node up (`curl http://localhost:8000/api/v1/nodes`, with a token w
 
 - [polyglot](polyglot.md), [sdk](sdk.md), [wit-design](wit-design.md), [wasm-performance](wasm-performance.md)
 - [cli](cli.md), [installation](installation.md), [security](security.md), [services](services.md), [durability](durability.md)
-- Integration tests: `cargo test -p plexspaces-node --test node_integration_tests wasm_application`
+- Integration tests: `cargo test -p plexspaces-node --all-features --test node_integration_tests wasm_application`
 - Examples: [examples](../examples/README.md); Rust WASM: `examples/rust/apps/calculator`, `heat_diffusion`

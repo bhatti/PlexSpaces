@@ -95,6 +95,27 @@ mod tests {
     }
 
     #[test]
+    fn the_visibility_filter_hides_worker_series_that_carry_no_tenant_label() {
+        use plexspaces_services::metrics_service::MetricsVisibility;
+        let worker = "node_uptime 9\nactors{tenant_id=\"acme\",namespace=\"ns1\"} 2\nactors{tenant_id=\"other\",namespace=\"ns1\"} 5\n";
+        let text = label_series(worker, "thin:acme:w1");
+
+        let tenant = MetricsVisibility::Tenant("acme".into()).filter_text(&text);
+        assert!(tenant.contains("tenant_id=\"acme\""), "{tenant}");
+        assert!(!tenant.contains("node_uptime"), "{tenant}");
+        assert!(!tenant.contains("\"other\""), "{tenant}");
+
+        let narrow = MetricsVisibility::Namespaces {
+            tenant: "acme".into(),
+            allowed: vec!["ns2".into()],
+        }
+        .filter_text(&text);
+        assert!(narrow.trim().is_empty(), "{narrow}");
+
+        assert_eq!(MetricsVisibility::All.filter_text(&text), text);
+    }
+
+    #[test]
     fn a_node_id_cannot_break_out_of_the_label() {
         let out = label_series("a 1\n", "x\"y\\z");
         assert_eq!(out, "a{thin_node=\"x\\\"y\\\\z\"} 1\n");

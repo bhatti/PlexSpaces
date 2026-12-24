@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::SplitStream;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
 use prost::Message as _;
 use tokio::net::TcpStream;
@@ -35,7 +35,7 @@ use crate::handshake::{heartbeat_frame, Connected, HEARTBEAT_INTERVAL};
 use crate::inbox::{spawn_inbox, Inbox, RequestHandler, INBOX_CAPACITY};
 use crate::pending_asks::WsPendingAsks;
 use crate::route::route_frame;
-use crate::writer::spawn_writer;
+use crate::writer::{spawn_writer, Close, Outgoing};
 use tokio_tungstenite::tungstenite::Message;
 
 /// A session that receives nothing this long is dead.
@@ -109,7 +109,7 @@ pub struct Session {
     stream: Stream,
     out: mpsc::Sender<Vec<u8>>,
     stop: Arc<Notify>,
-    close: oneshot::Sender<()>,
+    close: oneshot::Sender<Option<Close>>,
     writer: JoinHandle<()>,
     inbox: Inbox,
     inbox_task: JoinHandle<()>,
@@ -126,7 +126,11 @@ pub fn start(connected: Connected, handler: Arc<dyn RequestHandler>) -> (Session
     let (out, queued) = mpsc::channel::<Vec<u8>>(OUTGOING_QUEUE);
     let (close, close_rx) = oneshot::channel();
     let stop = Arc::new(Notify::new());
-    let writer = spawn_writer(sink, queued, close_rx);
+    let writer = spawn_writer(
+        sink.with(|outgoing: Outgoing| std::future::ready(Ok::<_, tokio_tungstenite::tungstenite::Error>(Message::from(outgoing)))),
+        queued,
+        close_rx,
+    );
     let (inbox, inbox_task) = spawn_inbox(handler, out.clone(), INBOX_CAPACITY);
     let session = Session {
         node_id,
@@ -162,7 +166,7 @@ impl Session {
             out,
             stop,
             close,
-            writer,
+            mut writer,
             inbox,
             inbox_task,
         } = self;
@@ -203,9 +207,12 @@ impl Session {
         };
 
         inbox_task.abort();
-        let _ = close.send(());
-        // The writer bounds its own close, so this wait is bounded too.
-        let _ = writer.await;
+        let _ = close.send(None);
+        // The writer bounds its close, but not a frame it is already sending on a stalled
+        // socket (the half-open case that ends a session as idle): bound the wait, then cut it.
+        if tokio::time::timeout(crate::CLOSE_TIMEOUT, &mut writer).await.is_err() {
+            writer.abort();
+        }
         metrics::counter!(ENDED, "reason" => reason.as_str()).increment(1);
         SessionEnd {
             lasted: started.elapsed(),

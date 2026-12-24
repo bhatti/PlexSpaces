@@ -97,7 +97,7 @@ Every message is a binary protobuf `WsFrame` with a `request_id` (client-chosen,
 | to client | `metrics_response` | 27 | `NodeMetrics` | Node metrics |
 | to client | `error` | 30 | `WsError` | Error with a code |
 
-**Ask correlation.** For an ask, use the same `request_id` in the outer `WsFrame` and in `AskReplyRequest.request_id`. The server side (`WsActorTransportClient`) keeps a one-shot channel keyed by `request_id` and resolves it when the `ask_response` arrives. On disconnect all in-flight asks for that node are cancelled.
+**Ask correlation.** For an ask, use the same `request_id` in the outer `WsFrame` and in `AskReplyRequest.request_id`. The server side (`WsActorTransportClient`) keeps a one-shot channel keyed by `request_id` and resolves it when the `ask_response` arrives. On disconnect all in-flight asks to that session are cancelled.
 
 **Resource hints.** `PingResponse.resources` (`NodeResourceHints`: `cpu_percent`, `memory_available_mb`, `available_cores`) is filled live by the server. A thin node may advertise its own estimate in `NodeRegistration.resource_hints`.
 
@@ -118,7 +118,7 @@ Notes:
 - Reconnect by the **same user** (the token `sub`) replaces the old session; the node waits for the old one to close (at most about 40 s) and then acks. A different user, or any reconnect with authentication off, gets the "already registered" error while the old session lives: wait and retry. Give each device its own client id.
 - A failed revocation recheck keeps the session open and counts `plexspaces_ws_revocation_recheck_errors_total`.
 - **Session caps** (`max_thin_sessions_per_tenant`, default 256; `max_thin_sessions`, default 4096; `0` selects the default; `NodeBuilder::with_max_thin_sessions(per_tenant, per_node)`): over the tenant cap the upgrade gets HTTP 429, over the node cap 503. A user who already holds a session may replace it at the cap.
-- **Disconnect order:** cancel in-flight asks, unregister from the node registry, then free the id in `WsRegistry`.
+- **Disconnect order:** leave the node registry, unregister the session from `WsRegistry` (no route can find it), then cancel the asks in flight to it. Asks are keyed by `{node}#{session}`, so a cancel never touches a later session of the same node, and an ask that registers just after the unregister sees `still_routes` is false and fails at once instead of waiting for its timeout.
 - Memory: an idle connection costs tens of KB (the server sets a 16 KiB read buffer). The caps are a denial-of-service control, so raise them for load tests.
 
 ---
@@ -167,7 +167,7 @@ runtime:
 
 ### No listening port: the `thin_worker` profile
 
-A node with a gateway can also stop listening. `runtime.services` chooses which services start; the default (`full`) is today's node.
+A node with a gateway can also stop listening. `runtime.services` chooses which services start; the default (`full`) starts every service.
 
 ```yaml
 runtime:
@@ -178,7 +178,19 @@ runtime:
   gateway: { ws_url: wss://leader.example.com/ws, tenant_id: acme }
 ```
 
-`thin_worker` starts the actor runtime, outbox, journal and key-value, the object store (a worker may keep its configuration there) and the gateway session. It starts no gRPC/HTTP listener (and so no blob REST port and no inbound TLS), and no SWIM; the node is reachable only through its session. A node without a listener and without a gateway would be unreachable, so it fails to start. In code: `NodeBuilder::as_thin_worker(gateway)`. A worker binary also drops what it never uses: `cargo build --release -p plexspaces-cli --no-default-features --features jemalloc` leaves out the `wasm` (wasmtime) and `dashboard` features. Measured idle, on macOS, with the leader unreachable: full build 63.7 MB binary, 49.9 MB RSS, 30.1 MB footprint; that build 43.7 MB, 47.2 MB RSS, 27.9 MB footprint, and no listening port. Most of the RSS is the mapped binary and the runtime's thread stacks and heap, so a 15 MB worker needs a smaller node, not only fewer services. The effective services are logged at start.
+`thin_worker` starts the actor runtime, outbox, journal and key-value, the object store (a worker may keep its configuration there) and the gateway session. It starts no gRPC/HTTP listener (and so no blob REST port and no inbound TLS), and no SWIM; the node is reachable only through its session. A node without a listener and without a gateway would be unreachable, so it fails to start. In code: `NodeBuilder::as_thin_worker(gateway)`. A worker binary also drops what it never uses: `cargo build --release -p plexspaces-cli --no-default-features` leaves out the `wasm` (wasmtime) and `dashboard` features. The effective services are logged at start.
+
+**Idle memory of a worker** (release build, macOS, scratch HOME, leader unreachable, no listening port). The target is **15 MB of physical footprint** (what Activity Monitor and `footprint` show: memory the process owns); RSS also counts shared library pages and allocator reserve, so it is reported but is not the target.
+
+| Build | Binary | RSS | Footprint |
+|---|---|---|---|
+| Full (default features) | 63.7 MB | 49.9 MB | 30.1 MB |
+| Slim, jemalloc: `--no-default-features --features jemalloc` | 43.7 MB | 47.2 MB | 27.9 MB |
+| Slim, jemalloc, `PLEXSPACES_WORKER_THREADS=2` `PLEXSPACES_MAX_BLOCKING_THREADS=4` (40 to 28 threads) | | 43.8 MB | 24.5 MB |
+| **Slim, system allocator: `--no-default-features`** | 43.1 MB | 31.5 MB | **12.9 MB** |
+| Slim, system allocator, 2 worker threads | | 31.7 MB | 12.7 MB |
+
+The allocator is the lever: jemalloc's arenas reserve about 15 MB that the system allocator does not. Thread counts change almost nothing once jemalloc is off. A worker therefore builds without `jemalloc`; the leader keeps it for throughput.
 
 ---
 

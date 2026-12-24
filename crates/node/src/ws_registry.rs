@@ -255,8 +255,17 @@ pub struct Route {
     pub sender: mpsc::Sender<Vec<u8>>,
     /// Tenant of the session, which a delivery is authorized against.
     pub tenant_id: String,
-    /// The node at the other end of the session.
+    /// What the answer of an ask is filed under: the session's own key ([`session_peer`]), so
+    /// the cancel when that session ends cannot touch a successor holding the same node id; the
+    /// leader's id on the upstream route.
     pub peer: String,
+    /// The session this route leads into; `None` on the upstream route.
+    pub session_id: Option<String>,
+}
+
+/// The key under which asks to a session are filed and cancelled: node id and session id.
+pub fn session_peer(node_id: &str, session_id: &str) -> String {
+    format!("{node_id}#{session_id}")
 }
 
 /// Default for `NodeConfig.max_thin_sessions_per_tenant` (0 selects it).
@@ -735,7 +744,8 @@ impl WsRegistry {
             .map(|s| Route {
                 sender: s.sender.clone(),
                 tenant_id: s.tenant_id.clone(),
-                peer: node_id.to_string(),
+                peer: session_peer(node_id, &s.session_id),
+                session_id: Some(s.session_id.clone()),
             });
         direct.or_else(|| {
             let upstream = self.upstream.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -743,8 +753,27 @@ impl WsRegistry {
                 sender: up.sender.clone(),
                 tenant_id: up.tenant_id.clone(),
                 peer: up.node_id.clone(),
+                session_id: None,
             })
         })
+    }
+
+    /// Whether `route` still leads into a live session: its session is still registered (and not
+    /// asked to end), or, for the upstream route, the upstream is still set. A caller that filed
+    /// an ask under `route.peer` checks this afterwards: the end of a session removes it before it
+    /// cancels its asks, so an ask that sees the route gone was either cancelled or must fail now.
+    pub fn still_routes(&self, route: &Route, node_id: &str) -> bool {
+        match &route.session_id {
+            Some(session_id) => self
+                .sessions
+                .get(node_id)
+                .is_some_and(|s| &s.session_id == session_id && !s.lifecycle.is_signalled()),
+            None => self
+                .upstream
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some(),
+        }
     }
 
     /// Return `true` if `node_id` has an active WS session.
@@ -941,6 +970,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_route_stops_routing_once_its_session_is_unregistered_and_never_for_its_successor() {
+        let registry = WsRegistry::new();
+        let (first, _rx1) = make_session("n", NodeRole::NodeRoleThin);
+        let first_sid = first.session_id.clone();
+        registry.register_or_replace(first, Duration::ZERO).await;
+        let route = registry.get_route("n").await.unwrap();
+        assert!(registry.still_routes(&route, "n"));
+
+        registry.unregister("n", &first_sid).await;
+        assert!(!registry.still_routes(&route, "n"), "an ask filed now must fail");
+
+        let (mut second, _rx2) = make_session("n", NodeRole::NodeRoleThin);
+        second.session_id = "second".to_string();
+        registry.register_or_replace(second, Duration::ZERO).await;
+        assert!(!registry.still_routes(&route, "n"), "the old route does not lead into the new session");
+        assert_ne!(registry.get_route("n").await.unwrap().peer, route.peer, "asks of the two sessions are filed apart");
+    }
+
+    #[tokio::test]
     async fn test_register_and_is_connected() {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-a", NodeRole::NodeRoleThin);
@@ -1053,7 +1101,10 @@ mod tests {
         let direct = registry.get_route("node-c").await.unwrap();
         let via_leader = registry.get_route("node-elsewhere").await.unwrap();
 
-        assert_eq!((direct.peer.as_str(), direct.tenant_id.as_str()), ("node-c", "tenant-1"));
+        assert_eq!(
+            (direct.peer.as_str(), direct.tenant_id.as_str()),
+            ("node-c#session-of-node-c", "tenant-1")
+        );
         assert_eq!(
             (via_leader.peer.as_str(), via_leader.tenant_id.as_str()),
             ("leader", "tenant-9"),

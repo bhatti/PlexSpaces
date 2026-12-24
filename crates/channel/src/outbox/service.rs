@@ -109,6 +109,10 @@ struct Inner {
     /// Held while a relay is started: recovering a predecessor's claims (`release_claims`) must
     /// not run beside another start of the same relay, which would take the live relay's claims.
     starting: tokio::sync::Mutex<()>,
+    /// Tasks of relays that were told to stop (retired or evicted) and may still be finishing a
+    /// batch. A start for the same key awaits its predecessor here, so `release_claims` never
+    /// takes back a message the old relay is delivering.
+    stopping: std::sync::Mutex<HashMap<RelayKey, JoinHandle<()>>>,
     last_expedite_ms: Mutex<HashMap<String, i64>>,
     stopped: AtomicBool,
     stop: watch::Sender<bool>,
@@ -178,6 +182,7 @@ impl OutboxRelayService {
             max_destinations,
             relays: Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
+            stopping: std::sync::Mutex::new(HashMap::new()),
             last_expedite_ms: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
             stop: watch::Sender::new(false),
@@ -287,6 +292,12 @@ impl Inner {
                 return None;
             }
         };
+        let predecessor = self.stopping.lock().expect("stopping map poisoned").remove(&key);
+        if let Some(task) = predecessor {
+            // It finishes the batch in hand first; its result is of no interest (a panic of the
+            // old relay is already logged by the runtime).
+            let _ = task.await;
+        }
         // Whatever a relay finds when it starts, its dead predecessor left: claims it never
         // settled, and messages it deferred with a retry delay (each its own, so the later
         // ones would be due first and overtake the head). Take the claims back and make
@@ -446,7 +457,7 @@ impl Inner {
             return false;
         };
         if let Some(entry) = relays.remove(&key) {
-            entry.relay.stop();
+            self.stop_entry(key, entry);
         }
         true
     }
@@ -468,10 +479,19 @@ impl Inner {
             entry.empty_ticks = if empty { entry.empty_ticks + 1 } else { 0 };
             if entry.empty_ticks >= RETIRE_AFTER_IDLE_TICKS {
                 if let Some(entry) = relays.remove(&key) {
-                    entry.relay.stop();
+                    self.stop_entry(key, entry);
                 }
             }
         }
+    }
+
+    /// Signals the relay of `entry` to stop and keeps its task, so a later start for `key` can
+    /// wait for it. Finished tasks of other keys are dropped here, which bounds the map.
+    fn stop_entry(&self, key: RelayKey, entry: Entry) {
+        entry.relay.stop();
+        let mut stopping = self.stopping.lock().expect("stopping map poisoned");
+        stopping.retain(|_, task| !task.is_finished());
+        stopping.insert(key, entry.task);
     }
 }
 
@@ -894,7 +914,7 @@ mod tests {
         );
         let channel = f
             .repository
-            .get_or_create(&ctx(), "outbox/node-b")
+            .get_or_create_with_claim(&ctx(), "outbox/node-b", f.service.inner.claim)
             .await
             .unwrap();
         channel.send(message("b1")).await.unwrap();
@@ -910,11 +930,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retired_relay_is_awaited_before_its_destination_starts_again() {
+        let mut f = fixture(8, 0).await;
+        f.service.enqueue(&ctx(), "node-b", message("m1")).await.unwrap();
+        next_attempt(&mut f).await;
+        sweeps_until(&f, || f.service.active_destinations() == 0).await;
+        let key = RelayKey {
+            tenant: ctx().tenant_id().to_string(),
+            namespace: ctx().namespace().to_string(),
+            destination: "node-b".to_string(),
+        };
+        assert!(
+            f.service.inner.stopping.lock().unwrap().contains_key(&key),
+            "the retired relay's task is kept for its successor"
+        );
+
+        let id = f.service.enqueue(&ctx(), "node-b", message("m2")).await.unwrap();
+        assert!(
+            !f.service.inner.stopping.lock().unwrap().contains_key(&key),
+            "the successor took over the predecessor's task"
+        );
+        assert_eq!(next_attempt(&mut f).await, ("node-b".to_string(), id));
+    }
+
+    #[tokio::test]
     async fn rows_found_in_the_database_are_delivered_without_any_enqueue() {
         let mut f = fixture(8, 0).await;
         let channel = f
             .repository
-            .get_or_create(&ctx(), "outbox/node-z")
+            .get_or_create_with_claim(&ctx(), "outbox/node-z", f.service.inner.claim)
             .await
             .unwrap();
         channel.send(message("left-over")).await.unwrap();

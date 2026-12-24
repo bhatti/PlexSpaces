@@ -42,14 +42,17 @@ const CONNECTED: &str = "plexspaces_ws_gateway_connected";
 const DIALS: &str = "plexspaces_ws_gateway_dials_total";
 /// Asks that were in flight when the session ended and failed at once.
 const ASKS_FAILED: &str = "plexspaces_ws_gateway_asks_failed_total";
-/// A token is replaced this long before it expires, so the session never lapses: the node dials
-/// again with whatever the token file holds then.
+/// Metrics report parts sent; label `outcome`: `sent` or `queue_full`.
 const METRICS_REPORTS: &str = "plexspaces_ws_gateway_metrics_reports_total";
+/// How often a worker pushes its metrics when `metrics_report_interval` is unset.
 const DEFAULT_METRICS_INTERVAL: Duration = Duration::from_secs(15);
 /// The most one part of a report may weigh: the leader refuses a frame over 256 KiB, and the
 /// proto bounds the text of a part at 200 KiB.
 const MAX_PART_BYTES: usize = 200 * 1024;
+/// Sessions redialled at once because of their token; label `reason`.
 const TOKEN_REDIALS: &str = "plexspaces_ws_gateway_token_redials_total";
+/// A token is replaced this long before it expires, so the session never lapses: the node dials
+/// again with whatever the token file holds then.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 const DEFAULT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(30);
@@ -170,8 +173,8 @@ pub(crate) async fn run_gateway(
     }
 }
 
-/// Connects and registers, reading the token afresh so a rotated one is used.
-/// The session and how long until its token should be replaced (`None`: it has no expiry).
+/// Connects and registers, reading the token afresh so a rotated one is used. Returns the
+/// session and how long until its token should be replaced (`None`: it has no expiry).
 async fn open(
     config: &GatewayConfig,
     deps: &GatewayDeps,
@@ -210,11 +213,16 @@ async fn open(
 /// How long until `token` is within [`TOKEN_REFRESH_MARGIN`] of its `exp`; `None` when it has no
 /// readable expiry or is that close already (redialling then would only fetch the same token).
 fn refresh_in(token: &str) -> Option<Duration> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    refresh_at(token, now)
+}
+
+/// [`refresh_in`] at the Unix time `now` (seconds), so the margin is testable without a clock.
+fn refresh_at(token: &str, now: u64) -> Option<Duration> {
     use base64::Engine as _;
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
     let exp = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?.get("exp")?.as_u64()?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let remaining = Duration::from_secs(exp.checked_sub(now)?);
     remaining.checked_sub(TOKEN_REFRESH_MARGIN).filter(|wait| !wait.is_zero())
 }
@@ -305,10 +313,10 @@ async fn serve(
     });
     let run = session.run(LEADER, &deps.pending_asks, |_| {});
     tokio::pin!(run);
-    // Not set: no expiry to get ahead of.
     let refresh = async {
         match refresh_in {
             Some(wait) => tokio::time::sleep(wait).await,
+            // No expiry to get ahead of.
             None => std::future::pending().await,
         }
     };
@@ -341,12 +349,12 @@ async fn serve(
 mod tests {
     use super::*;
 
+    /// The fixed Unix time (seconds) the margin tests run at.
+    const NOW: i64 = 1_800_000_000;
+
     fn token_expiring_in(secs: i64) -> String {
         use base64::Engine as _;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let now = NOW;
         let enc = |v: serde_json::Value| {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
         };
@@ -374,17 +382,25 @@ mod tests {
 
     #[test]
     fn refresh_is_scheduled_a_margin_before_expiry() {
-        let wait = refresh_in(&token_expiring_in(3600)).unwrap();
+        let wait = refresh_at(&token_expiring_in(3600), NOW as u64).unwrap();
         let expected = Duration::from_secs(3600) - TOKEN_REFRESH_MARGIN;
         assert!(wait <= expected && wait >= expected - Duration::from_secs(5), "{wait:?}");
     }
 
     #[test]
     fn no_refresh_when_expiry_is_inside_the_margin_past_or_unreadable() {
-        assert_eq!(refresh_in(&token_expiring_in(30)), None);
-        assert_eq!(refresh_in(&token_expiring_in(-30)), None);
-        assert_eq!(refresh_in("opaque-token"), None);
-        assert_eq!(refresh_in("a.!!!.c"), None);
+        assert_eq!(refresh_at(&token_expiring_in(30), NOW as u64), None);
+        assert_eq!(refresh_at(&token_expiring_in(-30), NOW as u64), None);
+        assert_eq!(refresh_at("opaque-token", NOW as u64), None);
+        assert_eq!(refresh_at("a.!!!.c", NOW as u64), None);
+    }
+
+    #[test]
+    fn a_token_just_past_the_margin_refreshes_within_a_second() {
+        // `exp` has whole-second precision, so 61 s left is 60.x s: refresh at once, not never.
+        let wait = refresh_at(&token_expiring_in(61), NOW as u64).expect("past the margin");
+        assert!(wait <= Duration::from_secs(1), "{wait:?}");
+        assert_eq!(refresh_at(&token_expiring_in(60), NOW as u64), None);
     }
 
     fn config(initial_ms: Option<i64>, max_secs: Option<i64>) -> GatewayConfig {

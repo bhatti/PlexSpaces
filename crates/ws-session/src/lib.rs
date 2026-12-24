@@ -33,4 +33,4 @@ pub use handshake::{connect, heartbeat_frame, Connected, SessionRequest, HEARTBE
 pub use pending_asks::WsPendingAsks;
 pub use route::route_frame;
 pub use tokio_tungstenite::tungstenite::Message;
-pub use writer::spawn_writer;
+pub use writer::{spawn_writer, Close, Outgoing, CLOSE_TIMEOUT};

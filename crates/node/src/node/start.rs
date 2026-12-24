@@ -56,6 +56,8 @@ pub(super) struct ListenerControl {
 
 /// What startup resolves before any service exists and later steps keep needing.
 struct StartupContext {
+    /// Which services this node starts (`runtime.services`).
+    services: super::services_profile::ResolvedServices,
     auth_disabled: bool,
     jwt_key_pair: Option<Arc<JwtKeyPair>>,
     addr: std::net::SocketAddr,
@@ -83,6 +85,15 @@ struct ServingParts {
     control: ListenerControl,
     /// Flushed after the node stopped serving.
     tracer: Option<Arc<super::grpc_tracing::GrpcTracer>>,
+}
+
+/// What `prepare_to_serve` readied.
+enum Prepared {
+    /// A listener is bound: serve until the shutdown.
+    Listening(ServingParts),
+    /// A node with no listener (`runtime.services`): its one session is up or being redialled, and
+    /// there is nothing to serve.
+    Worker,
 }
 
 impl Node {
@@ -133,8 +144,8 @@ impl Node {
             () = self.shutdown_begun() => None,
             prepared = self.prepare_to_serve() => Some(prepared),
         };
-        let serving = match prepared {
-            Some(Ok(serving)) => serving,
+        let prepared = match prepared {
+            Some(Ok(prepared)) => prepared,
             Some(Err(error)) => {
                 self.end_startup(&format!("startup failed: {error}"));
                 return Err(error);
@@ -148,21 +159,26 @@ impl Node {
             }
         };
         self.mark_ready();
-        Self::serve(
-            serving.listener,
-            serving.app,
-            serving.control,
-            self.clone().until_shut_down(),
-        )
-        .await;
-        if let Some(tracer) = serving.tracer {
-            tracer.shutdown().await;
+        match prepared {
+            Prepared::Listening(serving) => {
+                Self::serve(
+                    serving.listener,
+                    serving.app,
+                    serving.control,
+                    self.clone().until_shut_down(),
+                )
+                .await;
+                if let Some(tracer) = serving.tracer {
+                    tracer.shutdown().await;
+                }
+            }
+            Prepared::Worker => self.clone().until_shut_down().await,
         }
         Ok(())
     }
 
     /// Everything before the serve step: services, the bound listener, the router.
-    async fn prepare_to_serve(self: &Arc<Self>) -> Result<ServingParts, NodeError> {
+    async fn prepare_to_serve(self: &Arc<Self>) -> Result<Prepared, NodeError> {
         let startup = self.begin_startup().await?;
 
         self.ensure_actor_service_registered().await;
@@ -174,7 +190,11 @@ impl Node {
         let listener_stop = self.install_listener_stop().await;
 
         let health_reporter = self.create_health_reporter().await;
-        let reloader = self.inbound_tls().await?;
+        let reloader = if startup.services.listener {
+            self.inbound_tls().await?
+        } else {
+            None
+        };
         let control = ListenerControl {
             stop: listener_stop,
             in_flight: health_reporter.in_flight_requests(),
@@ -188,6 +208,13 @@ impl Node {
         // covers them all and registration never has to wake the evaluator.
         // `mark_startup_complete` (inside) already awaited a refresh of its own.
         self.start_health_evaluator(health_reporter.clone());
+        if !startup.services.listener {
+            // No port: the node's one link is the session it opens to its leader.
+            self.start_ws_transport(&shared.actor, startup.auth_disabled)
+                .await?;
+            tracing::info!(node_id = %self.id, "node started without a listener; reachable through its gateway session only");
+            return Ok(Prepared::Worker);
+        }
         let server = self
             .assemble_server(&startup, services, &shared, &control)
             .await?;
@@ -241,12 +268,12 @@ impl Node {
             Some(guard) => crate::failed_auth_limiter::limit_failed_auth(app, guard),
             None => app,
         };
-        Ok(ServingParts {
+        Ok(Prepared::Listening(ServingParts {
             listener: server.listener,
             app,
             control,
             tracer: server.tracer,
-        })
+        }))
     }
 
     /// The failed-auth limiter, keyed by the proxies of `SecurityConfig.trusted_proxies`.
@@ -292,10 +319,16 @@ impl Node {
         // The virtual actor manager and the actor factory exist after `prepare_startup`.
         self.start_idle_timeout_monitor();
 
+        let services = self.resolved_services().await?;
         let addr = self.parse_listen_addr()?;
 
-        // Optional; the node starts without blob storage if init fails
-        let blob_service = self.init_optional_blob_service().await;
+        // Optional; the node starts without blob storage if init fails, or when `runtime.services`
+        // turns it off
+        let blob_service = if services.blob {
+            self.init_optional_blob_service().await
+        } else {
+            None
+        };
         if let Some(service) = &blob_service {
             self.start_blob_reaper(service.clone());
         }
@@ -305,6 +338,7 @@ impl Node {
             Some(self.failed_auth_guard().await?)
         };
         Ok(StartupContext {
+            services,
             auth_disabled,
             jwt_key_pair,
             addr,
@@ -407,8 +441,10 @@ impl Node {
         token_repo: Option<Arc<dyn plexspaces_services::user_service::ApiTokenRepository>>,
         control: &ListenerControl,
     ) {
-        self.spawn_seed_node_connection(node_connectivity.clone());
-        self.start_swim_probing().await;
+        if startup.services.swim {
+            self.spawn_seed_node_connection(node_connectivity.clone());
+            self.start_swim_probing().await;
+        }
 
         let _blob_http_handle = self
             .start_blob_http_server(
@@ -427,7 +463,11 @@ impl Node {
     /// Prepares the node for startup: database drivers, start time, services, the application
     /// manager's node context, the release config, and the authentication setup.
     async fn prepare_startup(self: &Arc<Self>) -> Result<super::auth::AuthSnapshot, NodeError> {
-        super::config::validate_full_node_id(self.id.as_str())?;
+        // A thin worker's id is the thin id its leader gives the session, by construction
+        // (`NodeBuilder`); any other node must stay out of that namespace.
+        if self.gateway_config().await.is_none() {
+            super::config::validate_full_node_id(self.id.as_str())?;
+        }
         // Install sqlx::any default drivers before any database operations
         sqlx::any::install_default_drivers();
 

@@ -30,14 +30,25 @@
 //! `try_receive` *claims* each message for the channel's visibility timeout; a message not acked
 //! or nacked by then is redelivered, and a late settle fails. The relay delivers a claimed batch
 //! one message after another, so a batch whose deliveries add up to more than the timeout would
-//! deliver its tail twice. Two rules keep the batch inside its lease:
+//! deliver its tail twice. Three rules keep the batch inside its lease:
 //! - **Sizing**: after the first batch (a single message, to measure) the relay claims at most
 //!   as many messages as fit in half the timeout at the observed average delivery time, so a
 //!   slow receiver gets small batches instead of expiring claims.
+//! - **Batched acks**: delivered messages are acked with one `ack_many`, flushed at least every
+//!   quarter of the timeout, so the claims of delivered messages stay live until acked; a crash
+//!   in between redelivers only what was not yet flushed.
 //! - **Abandoning**: a batch that still outlives half the timeout (the receiver slowed down
 //!   mid-batch) stops delivering; the untouched messages are not nacked (a nack burns channel
 //!   retry budget and would fail on an expired claim anyway) but left to be redelivered when
 //!   their claims expire, and the estimate is corrected so the next batch is smaller.
+//!
+//! ## Order
+//! A destination sees its messages in send order, also across failures. A delivery that fails and
+//! is retried ends the batch: the messages behind it are requeued with the same delay and the
+//! relay holds (no claim) until that delay passes or [`OutboxRelay::release_hold`] says the
+//! destination is back. An enqueue does not end the hold, or a later message would overtake the
+//! failed one. One stuck message therefore holds up the ones behind it until it succeeds or is
+//! dead-lettered, and the requeue of an unattempted message counts against its retry budget.
 //!
 //! ## Idle waits
 //! When a read finds nothing (or fails) the relay waits for a wake-up ([`OutboxRelay::wake`]:
@@ -128,6 +139,8 @@ pub struct OutboxRelay {
     idle_ceiling: Duration,
     /// Rung when work may be available now: an enqueue or a destination that came back.
     wake: Notify,
+    /// Rung when a destination came back: ends the hold a failed delivery put the relay in.
+    release_hold: Notify,
     /// True while `run` is looping (informational; `stop_signal` is what ends it).
     running: AtomicBool,
     /// Latched by `stop()`: a stop requested before `run` starts still ends it at once, and a
@@ -191,6 +204,7 @@ impl OutboxRelay {
             lease_budget,
             idle_ceiling,
             wake: Notify::new(),
+            release_hold: Notify::new(),
             running: AtomicBool::new(false),
             stop_signal: watch::Sender::new(false),
             stats: Arc::new(RelayStats::default()),
@@ -219,6 +233,12 @@ impl OutboxRelay {
     /// that races the "channel empty" read is not lost.
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// End the hold after a failed delivery now: the destination is reachable again, so the
+    /// retry delay no longer applies. A call while no hold is on is kept for the next one.
+    pub fn release_hold(&self) {
+        self.release_hold.notify_one();
     }
 
     /// True while [`OutboxRelay::run`] is looping.
@@ -266,9 +286,13 @@ impl OutboxRelay {
                     let count = messages.len() as u64;
                     self.stats.pending.store(count, Ordering::Release);
                     self.metrics.pending.set(count as f64);
-                    self.deliver_batch(messages, &mut permits, &mut latency)
+                    let hold = self
+                        .deliver_batch(messages, &mut permits, &mut latency)
                         .await;
                     idle.reset();
+                    if let Some(delay) = hold {
+                        self.hold(delay, &mut stop).await;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "OutboxRelay channel receive error");
@@ -280,6 +304,28 @@ impl OutboxRelay {
 
         self.running.store(false, Ordering::Release);
         tracing::info!("OutboxRelay stopped");
+    }
+
+    /// Wait out the retry delay of a failed delivery before claiming again, or less if the relay
+    /// is stopped or the destination came back. An enqueue does not end it: a later message must
+    /// not overtake the one that failed.
+    ///
+    /// A release ends the hold early and makes everything due here, in the relay that owns the
+    /// order: the release may have come before the failed message's own retry delay was written
+    /// (it arrives while that delivery is in flight), and a head still deferred would let the
+    /// messages behind it, which are due, overtake it.
+    async fn hold(&self, delay: Duration, stop: &mut watch::Receiver<bool>) {
+        let released = tokio::select! {
+            () = sleep(delay) => false,
+            () = self.release_hold.notified() => true,
+            _ = stop.wait_for(|stopped| *stopped) => false,
+        };
+        if released {
+            match self.channel.expedite().await {
+                Ok(_) | Err(ChannelError::NotSupported(_)) => {}
+                Err(e) => tracing::warn!(error = %e, "OutboxRelay cannot make the held messages due"),
+            }
+        }
     }
 
     /// Sleep one relay interval, or less if the relay is stopped meanwhile. Used only while the
@@ -306,37 +352,103 @@ impl OutboxRelay {
 
     /// Deliver a claimed batch in order while it is inside its lease, then record how long a
     /// delivery took so the next claim is sized to it.
+    ///
+    /// A delivery that fails and is retried ends the batch: the messages behind it are requeued
+    /// with the same delay and the delay is returned, so the caller holds the relay until the
+    /// failed message is due again. That keeps the destination's order across a failure, at the
+    /// price that one stuck message holds up the ones behind it until it succeeds or is
+    /// dead-lettered.
     async fn deliver_batch(
         &self,
         messages: Vec<Message>,
         permits: &mut Vec<Permit<'_>>,
         latency: &mut DeliveryLatency,
-    ) {
+    ) -> Option<Duration> {
+        // A release for a destination that was healthy then is stale now: it must not cut the
+        // hold of a failure that has not happened yet.
+        let _ = tokio::time::timeout(Duration::ZERO, self.release_hold.notified()).await;
         let claimed_at = Instant::now();
         let total = messages.len();
         let mut delivered = 0usize;
-        for msg in messages {
+        // Delivered ids are acked together: one database write per batch instead of per message.
+        // They are flushed at least every half lease budget so a slow receiver cannot let the
+        // claims of already delivered messages expire; a crash before a flush redelivers them,
+        // like any other at-least-once failure window.
+        let mut to_ack = Vec::with_capacity(total);
+        let mut last_flush = claimed_at;
+        let mut hold = None;
+        let mut messages = messages.into_iter();
+        // Anything claimed but not tried goes back untouched (same place in the queue, no
+        // attempt counted), so the order survives and the retry budget is not spent.
+        while let Some(msg) = messages.next() {
+            if last_flush.elapsed() >= self.lease_budget / 2 {
+                self.ack_delivered(&mut to_ack).await;
+                last_flush = Instant::now();
+            }
             if claimed_at.elapsed() >= self.lease_budget {
                 // The claims of the rest are about to expire; see the module docs.
                 let abandoned = (total - delivered) as u64;
                 self.metrics.lease_abandoned.increment(abandoned);
                 tracing::warn!(
                     abandoned,
-                    "outbox batch outlived its lease; leaving the rest to be redelivered"
+                    "outbox batch outlived its lease; giving the rest back"
                 );
+                self.release(&msg.id, None).await;
+                for behind in messages.by_ref() {
+                    self.release(&behind.id, None).await;
+                }
                 break;
             }
             let permit = permits
                 .pop()
                 .expect("one permit was reserved per claimed message");
-            self.process_message(msg, permit).await;
+            match self.process_message(msg, permit).await {
+                Settled::Delivered(id) => to_ack.push(id),
+                Settled::DeadLettered => {}
+                Settled::Retry(delay) => {
+                    for behind in messages.by_ref() {
+                        self.release(&behind.id, Some(delay)).await;
+                    }
+                    self.metrics.holds.increment(1);
+                    hold = Some(delay);
+                    break;
+                }
+            }
             delivered += 1;
         }
+        self.ack_delivered(&mut to_ack).await;
         latency.observe(claimed_at.elapsed(), delivered);
+        hold
     }
 
-    /// Deliver one message under its permit, then ack, requeue with backoff, or dead-letter.
-    async fn process_message(&self, msg: Message, permit: Permit<'_>) {
+    /// Gives a claim back untouched, hidden for `delay` (the same delay as the failed message
+    /// ahead of it, so a restarted relay cannot claim it first).
+    async fn release(&self, msg_id: &str, delay: Option<Duration>) {
+        self.metrics.released.increment(1);
+        if let Err(e) = self.channel.release(msg_id, delay).await {
+            tracing::warn!(msg_id = %msg_id, error = %e, "release failed; the claim expires instead");
+        }
+    }
+
+    async fn requeue(&self, msg_id: &str, delay: Duration) {
+        if let Err(e) = self.channel.nack(msg_id, true, Some(delay)).await {
+            tracing::warn!(msg_id = %msg_id, error = %e, "nack/requeue failed");
+        }
+    }
+
+    async fn ack_delivered(&self, delivered: &mut Vec<String>) {
+        if delivered.is_empty() {
+            return;
+        }
+        if let Err(e) = self.channel.ack_many(delivered).await {
+            tracing::warn!(count = delivered.len(), error = %e, "ack failed after delivery");
+        }
+        delivered.clear();
+    }
+
+    /// Deliver one message under its permit, then requeue with backoff or dead-letter it on
+    /// failure.
+    async fn process_message(&self, msg: Message, permit: Permit<'_>) -> Settled {
         let msg_id = msg.id.clone();
 
         match self.delivery.deliver(&msg).await {
@@ -344,9 +456,7 @@ impl OutboxRelay {
                 self.metrics.delivered.increment(1);
                 self.limiter.on_success(permit);
                 self.stats.delivered.fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = self.channel.ack(&msg_id).await {
-                    tracing::warn!(msg_id = %msg_id, error = %e, "ack failed after delivery");
-                }
+                return Settled::Delivered(msg_id);
             }
             Err(err) => {
                 match &err {
@@ -375,9 +485,8 @@ impl OutboxRelay {
                         backoff_ms = backoff.as_millis() as u64,
                         "nack with send_at delay"
                     );
-                    if let Err(e) = self.channel.nack(&msg_id, true, Some(backoff)).await {
-                        tracing::warn!(msg_id = %msg_id, error = %e, "nack/requeue failed");
-                    }
+                    self.requeue(&msg_id, backoff).await;
+                    return Settled::Retry(backoff);
                 } else {
                     self.metrics.dead_lettered.increment(1);
                     self.stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -388,7 +497,18 @@ impl OutboxRelay {
                 }
             }
         }
+        Settled::DeadLettered
     }
+}
+
+/// How one delivery attempt ended.
+enum Settled {
+    /// Delivered; the batch acks this id.
+    Delivered(String),
+    /// Failed and requeued with this delay.
+    Retry(Duration),
+    /// Failed for good and dead-lettered.
+    DeadLettered,
 }
 
 /// Running estimate of how long one delivery takes, used to size claims to the lease.
@@ -440,6 +560,8 @@ mod tests {
         acked: Mutex<Vec<String>>,
         /// (message id, requeue, delay) in call order.
         nacked: Mutex<Vec<(String, bool, Option<Duration>)>>,
+        /// (message id, delay) of every release, in call order.
+        released: Mutex<Vec<(String, Option<Duration>)>>,
         /// Size of every non-empty claim, in order.
         claims: Mutex<Vec<usize>>,
     }
@@ -478,6 +600,7 @@ mod tests {
                 inner,
                 acked: Mutex::new(vec![]),
                 nacked: Mutex::new(vec![]),
+                released: Mutex::new(vec![]),
                 claims: Mutex::new(vec![]),
             })
         }
@@ -545,6 +668,13 @@ mod tests {
                 .unwrap()
                 .push((msg_id.to_string(), requeue, delay));
             self.inner.nack(msg_id, requeue, delay).await
+        }
+        async fn release(&self, msg_id: &str, delay: Option<Duration>) -> ChannelResult<()> {
+            self.released
+                .lock()
+                .unwrap()
+                .push((msg_id.to_string(), delay));
+            self.inner.release(msg_id, delay).await
         }
         async fn close(&self) -> ChannelResult<()> {
             self.inner.close().await
@@ -893,6 +1023,221 @@ mod tests {
         );
         assert!(channel.inner.dead_letters().is_empty());
         assert_eq!(relay.stats().dead_lettered.load(Ordering::SeqCst), 0);
+    }
+
+    /// Fails its first `failures` calls, then delivers; records the order of the deliveries that
+    /// succeed and stops the relay after `target` of them.
+    struct FailsThenDelivers {
+        /// Deliveries that succeed before the failures start (the relay's first claim is one
+        /// message, to measure; later claims are batches).
+        succeed_first: u64,
+        failures: u64,
+        target: usize,
+        calls: AtomicU64,
+        delivered: Mutex<Vec<String>>,
+        relay: Mutex<Option<std::sync::Weak<OutboxRelay>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MessageDelivery for FailsThenDelivers {
+        async fn deliver(&self, msg: &Message) -> Result<(), DeliveryError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call >= self.succeed_first && call < self.succeed_first + self.failures {
+                return Err(DeliveryError::Transient("unreachable".into()));
+            }
+            let mut delivered = self.delivered.lock().unwrap();
+            delivered.push(msg.id.clone());
+            if delivered.len() >= self.target {
+                if let Some(relay) = self.relay.lock().unwrap().as_ref().and_then(|r| r.upgrade()) {
+                    relay.stop();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_delivery_holds_back_the_messages_behind_it_so_order_survives_the_retry() {
+        let channel = RecordingChannel::new(&["m1", "m2", "m3"]).await;
+        let delivery = Arc::new(FailsThenDelivers {
+            succeed_first: 0,
+            failures: 1,
+            target: 3,
+            calls: AtomicU64::new(0),
+            delivered: Mutex::new(vec![]),
+            relay: Mutex::new(None),
+        });
+        let cfg = config(10, 10);
+        let limiter =
+            Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let relay = Arc::new(
+            OutboxRelay::new(&ctx(), &cfg, channel.clone(), limiter, delivery.clone()).unwrap(),
+        );
+        *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
+
+        run_to_target(&relay).await;
+
+        assert_eq!(*delivery.delivered.lock().unwrap(), ["m1", "m2", "m3"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_messages_behind_a_failed_one_are_released_untried_and_keep_their_attempt_count() {
+        let channel = RecordingChannel::new(&["m0", "m1", "m2", "m3"]).await;
+        let delivery = Arc::new(FailsThenDelivers {
+            succeed_first: 1,
+            failures: 1,
+            target: 4,
+            calls: AtomicU64::new(0),
+            delivered: Mutex::new(vec![]),
+            relay: Mutex::new(None),
+        });
+        let cfg = config(10, 10);
+        let limiter =
+            Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let relay = Arc::new(
+            OutboxRelay::new(&ctx(), &cfg, channel.clone(), limiter, delivery.clone()).unwrap(),
+        );
+        *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
+
+        run_to_target(&relay).await;
+
+        let nacked: Vec<String> = channel.nacked.lock().unwrap().iter().map(|n| n.0.clone()).collect();
+        assert_eq!(nacked, ["m1"], "only the failed message is nacked (counted)");
+        let released: Vec<String> = channel.released.lock().unwrap().iter().map(|r| r.0.clone()).collect();
+        assert_eq!(released, ["m2", "m3"], "the tail was claimed together once and given back");
+        assert!(channel.released.lock().unwrap().iter().all(|r| r.1.is_some()));
+        assert_eq!(channel.inner.dead_letters().len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_from_before_a_batch_does_not_cut_the_hold_of_its_failure() {
+        let channel = RecordingChannel::new(&["m1"]).await;
+        let delivery = Arc::new(FailsThenDelivers {
+            succeed_first: 0,
+            failures: 1,
+            target: 1,
+            calls: AtomicU64::new(0),
+            delivered: Mutex::new(vec![]),
+            relay: Mutex::new(None),
+        });
+        let cfg = config(10, 10);
+        let limiter =
+            Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let relay = Arc::new(
+            OutboxRelay::new(&ctx(), &cfg, channel.clone(), limiter, delivery.clone()).unwrap(),
+        );
+        *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
+        relay.release_hold(); // the destination was reachable earlier
+        let started = Instant::now();
+
+        run_to_target(&relay).await;
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the hold waited out the retry delay"
+        );
+    }
+
+    /// Delivers everything, failing every third call, and records what arrived per producer.
+    struct FlakyRecorder {
+        calls: AtomicU64,
+        target: usize,
+        /// "producer-sequence" ids in delivery order.
+        delivered: Mutex<Vec<String>>,
+        relay: Mutex<Option<std::sync::Weak<OutboxRelay>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MessageDelivery for FlakyRecorder {
+        async fn deliver(&self, msg: &Message) -> Result<(), DeliveryError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) % 3 == 2 {
+                return Err(DeliveryError::Transient("flaky".into()));
+            }
+            let mut delivered = self.delivered.lock().unwrap();
+            delivered.push(msg.id.clone());
+            if delivered.len() >= self.target {
+                if let Some(relay) = self.relay.lock().unwrap().as_ref().and_then(|r| r.upgrade()) {
+                    relay.stop();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Several producers enqueue to one destination at once while a third of the deliveries
+    /// fail: every message arrives, and each producer's own messages arrive in the order it
+    /// sent them (the order across producers is whatever the enqueues interleaved to).
+    #[tokio::test(start_paused = true, flavor = "current_thread")]
+    async fn concurrent_producers_keep_their_own_order_through_failing_deliveries() {
+        const PRODUCERS: usize = 6;
+        const PER_PRODUCER: usize = 40;
+        let channel = RecordingChannel::new(&[]).await;
+        let delivery = Arc::new(FlakyRecorder {
+            calls: AtomicU64::new(0),
+            target: PRODUCERS * PER_PRODUCER,
+            delivered: Mutex::new(vec![]),
+            relay: Mutex::new(None),
+        });
+        let cfg = config(10, 1000);
+        let limiter =
+            Arc::new(ConcurrencyLimiter::new(&ctx(), cfg.concurrency.as_ref().unwrap()).unwrap());
+        let relay = Arc::new(
+            OutboxRelay::new(&ctx(), &cfg, channel.clone(), limiter, delivery.clone()).unwrap(),
+        );
+        *delivery.relay.lock().unwrap() = Some(Arc::downgrade(&relay));
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|p| {
+                let channel = channel.clone();
+                tokio::spawn(async move {
+                    for i in 0..PER_PRODUCER {
+                        channel.send(test_message(&format!("{p}-{i:03}"))).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+
+        run_to_target(&relay).await;
+        for producer in producers {
+            producer.await.unwrap();
+        }
+
+        let delivered = delivery.delivered.lock().unwrap().clone();
+        assert_eq!(delivered.len(), PRODUCERS * PER_PRODUCER, "every message arrived once");
+        for p in 0..PRODUCERS {
+            let own: Vec<&String> = delivered.iter().filter(|id| id.starts_with(&format!("{p}-"))).collect();
+            let mut sorted = own.clone();
+            sorted.sort();
+            assert_eq!(own, sorted, "producer {p} arrived out of order");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_coming_back_ends_the_hold_before_the_retry_delay() {
+        let channel = RecordingChannel::new(&[]).await;
+        let (relay, _) = build(&config(10, 3), &channel, ScriptedDelivery::ok(1));
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let hour = Duration::from_secs(3600);
+        let started = Instant::now();
+
+        relay.release_hold();
+        relay.hold(hour, &mut stop).await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO, "returned without waiting");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_enqueue_does_not_end_the_hold() {
+        let channel = RecordingChannel::new(&[]).await;
+        let (relay, _) = build(&config(10, 3), &channel, ScriptedDelivery::ok(1));
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let hour = Duration::from_secs(3600);
+        let started = Instant::now();
+
+        relay.wake();
+        relay.hold(hour, &mut stop).await;
+
+        assert_eq!(started.elapsed(), hour, "a later message must not overtake the failed one");
     }
 
     #[tokio::test(start_paused = true)]

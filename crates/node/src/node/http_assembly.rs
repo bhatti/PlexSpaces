@@ -63,13 +63,19 @@ impl Node {
         &self,
         inputs: HttpGatewayInputs,
     ) -> Result<axum::Router, NodeError> {
-        let ws_registry = self.create_ws_registry();
-        let pending_asks = Arc::new(WsPendingAsks::new());
-        let ws_state = self
-            .create_ws_route_state(&inputs, ws_registry.clone(), pending_asks.clone())
-            .await;
-        self.register_ws_transport_clients(ws_registry, pending_asks, inputs.auth_disabled)
+        let (ws_registry, pending_asks) = self
+            .start_ws_transport(&inputs.actor_service, inputs.auth_disabled)
             .await?;
+        // The workers' pushed series join this node's own on `/metrics`.
+        let metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess> = Arc::new(
+            crate::ws_worker_metrics::WithWorkerMetrics::new(
+                inputs.metrics.clone(),
+                ws_registry.clone(),
+            ),
+        );
+        let ws_state = self
+            .create_ws_route_state(&inputs, ws_registry, pending_asks)
+            .await;
 
         let static_registry: crate::http_routes::StaticRegistry =
             Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
@@ -78,7 +84,7 @@ impl Node {
             inputs.actor_service.clone(),
             self.service_locator.clone(),
             inputs.node_service,
-            inputs.metrics,
+            metrics,
             &inputs.application,
             inputs.auth_disabled,
             inputs.jwt_key_pair.clone(),
@@ -99,6 +105,24 @@ impl Node {
             Self::with_gateway_auth(http_routes, gateway_state),
             crate::http_serve::REST_BODY_IDLE_TIMEOUT,
         ))
+    }
+
+    /// Starts what a node needs to send and receive over WebSocket sessions, with or without a
+    /// listener: the session registry, the ask correlation, the transport clients, and the
+    /// outbound session to the leader when `runtime.gateway` is set. Returns the registry and the
+    /// correlation the leader's route handlers share.
+    pub(super) async fn start_ws_transport(
+        &self,
+        actor_service: &Arc<ActorServiceImpl>,
+        auth_disabled: bool,
+    ) -> Result<(Arc<WsRegistry>, Arc<WsPendingAsks>), NodeError> {
+        let ws_registry = self.create_ws_registry();
+        let pending_asks = Arc::new(WsPendingAsks::new());
+        self.register_ws_transport_clients(ws_registry.clone(), pending_asks.clone(), auth_disabled)
+            .await?;
+        self.spawn_gateway_session(actor_service, ws_registry.clone(), pending_asks.clone())
+            .await?;
+        Ok((ws_registry, pending_asks))
     }
 
     /// Construct WS registry for WebSocket thin-client support, with a stale-session reaper
@@ -144,6 +168,52 @@ impl Node {
             served_hosts: self.served_hosts().await.into(),
             loopback_bind: super::auth::bind_is_loopback(&self.config.listen_addr),
         }
+    }
+
+    /// The `runtime.gateway` of the release: set on a thin worker, which dials out to its leader.
+    pub(super) async fn gateway_config(&self) -> Option<plexspaces_proto::node::v1::GatewayConfig> {
+        self.release_spec
+            .read()
+            .await
+            .as_ref()
+            .and_then(|spec| spec.runtime.as_ref())
+            .and_then(|runtime| runtime.gateway.clone())
+    }
+
+    /// Dials the leader when `runtime.gateway` is set (a thin node); see `ws_gateway`.
+    async fn spawn_gateway_session(
+        &self,
+        actor_service: &Arc<ActorServiceImpl>,
+        ws_registry: Arc<WsRegistry>,
+        pending_asks: Arc<WsPendingAsks>,
+    ) -> Result<(), NodeError> {
+        if let Some(gateway) = self.gateway_config().await {
+            // The leader names the session `thin:{tenant}:{id}`; a node under another id could
+            // never be addressed, so refuse it here instead of redialling forever.
+            let thin_prefix = plexspaces_common::thin_node_id(&gateway.tenant_id, "");
+            if !self.id.as_str().starts_with(&thin_prefix) {
+                return Err(NodeError::ConfigError(format!(
+                    "runtime.gateway needs the node id to start with {thin_prefix}; build the node with NodeBuilder so it derives it"
+                )));
+            }
+            ws_registry.expect_upstream();
+            self.start_gateway(
+                gateway,
+                crate::ws_gateway::GatewayDeps {
+                    node_id: self.id.as_str().to_string(),
+                    actor_service: actor_service.clone(),
+                    ws_registry,
+                    pending_asks,
+                    outbox: self.service_locator.get_outbox_service().await,
+                    metrics: self
+                        .service_locator
+                        .metrics_service()
+                        .await
+                        .map(|m| m as Arc<dyn plexspaces_actor::MetricsServiceAccess>),
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Register WS transport clients in ServiceLocator for outbound WS routing.

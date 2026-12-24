@@ -9,7 +9,7 @@ pub struct WsFrame {
     /// Required for ask operations; optional for tell/heartbeat/ping.
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(oneof="ws_frame::Payload", tags="10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 30")]
+    #[prost(oneof="ws_frame::Payload", tags="10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30")]
     pub payload: ::core::option::Option<ws_frame::Payload>,
 }
 /// Nested message and enum types in `WsFrame`.
@@ -55,11 +55,31 @@ pub mod ws_frame {
         /// Node metrics response (NodeMetrics: messages_routed, active_actors, etc.).
         #[prost(message, tag="27")]
         MetricsResponse(super::super::super::super::node::v1::NodeMetrics),
+        /// A thin worker's metrics, pushed to its leader (a worker listens on no `/metrics` port).
+        #[prost(message, tag="28")]
+        MetricsReport(super::WsMetricsReport),
         /// ── Control ───────────────────────────────────────────────────────────────
         /// Server-sent error (numeric code mirrors tonic::Code values).
         #[prost(message, tag="30")]
         Error(super::WsError),
     }
+}
+/// The sender's whole Prometheus text exposition at one instant, in order-preserving parts: a
+/// frame is limited to 256 KiB, an exposition is not. The leader joins the parts of one report
+/// (part 0 starts it, `last` ends it) and then replaces the sender's previous report with it, so
+/// a report that was cut off by a lost frame never replaces a whole one. The leader serves it on
+/// its `/metrics` with a `thin_node` label.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WsMetricsReport {
+    /// Prometheus text format 0.0.4; a part ends at a line end.
+    #[prost(string, tag="1")]
+    pub prometheus_text: ::prost::alloc::string::String,
+    /// 0 for the first part of a report, then 1, 2, ...
+    #[prost(uint32, tag="2")]
+    pub part: u32,
+    /// True on the final part of a report.
+    #[prost(bool, tag="3")]
+    pub last: bool,
 }
 /// Server acknowledgement for the WS handshake (node_register frame).
 /// No direct gRPC equivalent: RegisterNodesResponse is list-oriented;

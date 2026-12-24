@@ -44,7 +44,7 @@
 
 use crate::outbox::concurrency_limiter::ConcurrencyLimiter;
 use crate::outbox::outbox_relay::{MessageDelivery, OutboxRelay};
-use crate::{Channel, ChannelError, ChannelRepository};
+use crate::{Channel, ChannelError, ChannelRepository, ClaimOptions, DEFAULT_VISIBILITY_TIMEOUT};
 use async_trait::async_trait;
 use futures::StreamExt;
 use plexspaces_common::event_bus::EventBus;
@@ -100,10 +100,15 @@ struct Inner {
     delivery: DeliveryFactory,
     clock: Arc<dyn Clock>,
     relay_config: OutboxConfig,
+    /// Claim lease and delivery budget every outbox channel is opened with.
+    claim: ClaimOptions,
     poll_interval: Duration,
     idle_ceiling: Option<Duration>,
     max_destinations: usize,
     relays: Mutex<HashMap<RelayKey, Entry>>,
+    /// Held while a relay is started: recovering a predecessor's claims (`release_claims`) must
+    /// not run beside another start of the same relay, which would take the live relay's claims.
+    starting: tokio::sync::Mutex<()>,
     last_expedite_ms: Mutex<HashMap<String, i64>>,
     stopped: AtomicBool,
     stop: watch::Sender<bool>,
@@ -139,6 +144,16 @@ impl OutboxRelayService {
             0 => None,
             ms => Some(Duration::from_millis(ms)),
         };
+        let attempts = config
+            .retry_policy
+            .clone()
+            .unwrap_or_else(plexspaces_common::retry::default_outbox_retry_policy)
+            .max_attempts;
+        let claim = ClaimOptions {
+            lease: DEFAULT_VISIBILITY_TIMEOUT,
+            max_deliveries: attempts.max(1),
+            keep_dead_letters: true,
+        };
         let relay_config = OutboxConfig {
             concurrency: config.concurrency.clone(),
             retry_policy: config.retry_policy.clone(),
@@ -157,10 +172,12 @@ impl OutboxRelayService {
             delivery,
             clock,
             relay_config,
+            claim,
             poll_interval,
             idle_ceiling,
             max_destinations,
             relays: Mutex::new(HashMap::new()),
+            starting: tokio::sync::Mutex::new(()),
             last_expedite_ms: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
             stop: watch::Sender::new(false),
@@ -227,6 +244,19 @@ async fn resubscribe<E: plexspaces_common::event_bus::BusEvent>(
 }
 
 impl Inner {
+    /// The outbox channel of `destination`. Its delivery budget is the relay's retry policy, so
+    /// the channel never dead-letters a message the relay would still retry (the channel's own
+    /// default budget is three deliveries); the lease is the channel default.
+    async fn open_channel(
+        &self,
+        ctx: &RequestContext,
+        destination: &str,
+    ) -> Result<Arc<dyn Channel>, ChannelError> {
+        self.repository
+            .get_or_create_with_claim(ctx, &channel_name(destination), self.claim)
+            .await
+    }
+
     /// The relay for `key`, started if absent and below the cap. `None` at the cap: the sweep
     /// delivers that destination's messages once a slot frees up.
     async fn ensure_relay(
@@ -242,20 +272,34 @@ impl Inner {
         if let Some(entry) = self.relays.lock().expect("relay map poisoned").get(&key) {
             return Some(entry.relay.clone());
         }
+        let _starting = self.starting.lock().await;
+        // A concurrent start may have finished while this one waited for its turn.
+        if let Some(entry) = self.relays.lock().expect("relay map poisoned").get(&key) {
+            return Some(entry.relay.clone());
+        }
         if self.relays.lock().expect("relay map poisoned").len() >= self.max_destinations {
             return None;
         }
-        let channel = match self
-            .repository
-            .get_or_create(ctx, &channel_name(destination))
-            .await
-        {
+        let channel = match self.open_channel(ctx, destination).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, destination, "outbox: cannot open channel");
                 return None;
             }
         };
+        // Whatever a relay finds when it starts, its dead predecessor left: claims it never
+        // settled, and messages it deferred with a retry delay (each its own, so the later
+        // ones would be due first and overtake the head). Take the claims back and make
+        // everything due, so the first claim is the oldest message and send order holds.
+        match channel.release_claims().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(destination, released = n, "outbox: released the claims of a previous run"),
+            Err(e) => tracing::warn!(error = %e, destination, "outbox: cannot release old claims"),
+        }
+        match channel.expedite().await {
+            Ok(_) | Err(ChannelError::NotSupported(_)) => {}
+            Err(e) => tracing::warn!(error = %e, destination, "outbox: cannot expedite old messages"),
+        }
         let built = ConcurrencyLimiter::new(
             ctx,
             &self.relay_config.concurrency.clone().unwrap_or_default(),
@@ -326,23 +370,29 @@ impl Inner {
             }
             last.insert(node_id.to_string(), now);
         }
-        if let Err(e) = self.expedite(node_id).await {
+        if let Err(e) = self.expedite_matching(|key| key.destination == node_id).await {
             tracing::warn!(error = %e, node_id, "outbox: expedite failed");
         }
     }
 
-    async fn expedite(&self, node_id: &str) -> Result<u64, OutboxServiceError> {
+    /// Expedites the relays whose key passes `keep`: their deferred messages become due now and
+    /// the relay is released from its hold and woken.
+    async fn expedite_matching(
+        &self,
+        keep: impl Fn(&RelayKey) -> bool,
+    ) -> Result<u64, OutboxServiceError> {
         let targets: Vec<(Arc<dyn Channel>, Arc<OutboxRelay>)> = self
             .relays
             .lock()
             .expect("relay map poisoned")
             .iter()
-            .filter(|(key, _)| key.destination == node_id)
+            .filter(|(key, _)| keep(key))
             .map(|(_, e)| (e.channel.clone(), e.relay.clone()))
             .collect();
         let mut moved = 0;
         for (channel, relay) in targets {
             moved += channel.expedite().await.map_err(backend)?;
+            relay.release_hold();
             relay.wake();
         }
         metrics::counter!("plexspaces_outbox_expedited_total").increment(moved);
@@ -450,8 +500,7 @@ impl OutboxService for OutboxRelayService {
         }
         let channel = self
             .inner
-            .repository
-            .get_or_create(ctx, &channel_name(destination_node_id))
+            .open_channel(ctx, destination_node_id)
             .await
             .map_err(backend)?;
         let id = channel.send(message).await.map_err(backend)?;
@@ -475,7 +524,38 @@ impl OutboxService for OutboxRelayService {
     }
 
     async fn expedite(&self, destination_node_id: &str) -> Result<u64, OutboxServiceError> {
-        self.inner.expedite(destination_node_id).await
+        self.inner
+            .expedite_matching(|key| key.destination == destination_node_id)
+            .await
+    }
+
+    async fn expedite_all(&self) -> Result<u64, OutboxServiceError> {
+        self.inner.expedite_matching(|_| true).await
+    }
+
+    async fn backlog(
+        &self,
+        ctx: &RequestContext,
+        destination_node_id: &str,
+    ) -> Result<u64, OutboxServiceError> {
+        let key = RelayKey {
+            tenant: ctx.tenant_id().to_string(),
+            namespace: ctx.namespace().to_string(),
+            destination: destination_node_id.to_string(),
+        };
+        let relay = self
+            .inner
+            .relays
+            .lock()
+            .expect("relay map poisoned")
+            .get(&key)
+            .map(|e| e.channel.clone());
+        let Some(channel) = relay else {
+            return Ok(0);
+        };
+        let stats = channel.get_stats().await.map_err(backend)?;
+        // Stored rows include the ones a relay has claimed, so nothing is added for in flight.
+        Ok(stats.messages_pending)
     }
 
     async fn status(&self, ctx: &RequestContext) -> Result<OutboxStatus, OutboxServiceError> {
@@ -748,6 +828,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expedite_all_moves_the_deferred_messages_of_every_destination() {
+        let mut f = fixture(8, 2).await;
+        for destination in ["node-b", "node-c"] {
+            f.service
+                .enqueue(&ctx(), destination, message("m"))
+                .await
+                .unwrap();
+            next_attempt(&mut f).await;
+        }
+        let mut moved = 0;
+        for _ in 0..400 {
+            moved += f.service.expedite_all().await.unwrap();
+            if moved >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(moved, 2, "one deferred message per destination");
+    }
+
+    #[tokio::test]
     async fn the_destination_cap_bounds_relays_but_never_an_enqueue() {
         let mut f = fixture(1, 0).await;
         f.service
@@ -847,6 +948,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OutboxServiceError::Backend(_)));
+    }
+
+    #[tokio::test]
+    async fn backlog_counts_one_destination_in_the_callers_scope() {
+        // The first delivery fails, so the message stays stored (claimed or backed off).
+        let mut f = fixture(8, 1).await;
+        f.service
+            .enqueue(&ctx(), "node-b", message("m1"))
+            .await
+            .unwrap();
+        next_attempt(&mut f).await;
+        let other = RequestContext::new_without_auth("other".to_string(), "ns".to_string());
+
+        assert_eq!(f.service.backlog(&ctx(), "node-b").await.unwrap(), 1);
+        assert_eq!(f.service.backlog(&ctx(), "node-z").await.unwrap(), 0);
+        assert_eq!(f.service.backlog(&other, "node-b").await.unwrap(), 0);
     }
 
     #[tokio::test]

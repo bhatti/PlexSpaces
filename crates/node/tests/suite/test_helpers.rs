@@ -734,3 +734,34 @@ pub async fn wait_for_node_registered(node: &Arc<Node>) {
     }
     panic!("node {node_id} did not register within 30s");
 }
+
+/// Answers every ask with the bytes it received, so a test sees them unchanged.
+pub struct EchoActor;
+
+#[async_trait::async_trait]
+impl plexspaces_actor::Actor for EchoActor {
+    async fn handle_message(
+        &mut self,
+        ctx: &plexspaces_actor::ActorContext,
+        msg: plexspaces_actor::Message,
+    ) -> Result<(), plexspaces_actor::BehaviorError> {
+        let correlation_id = msg.correlation_id.clone();
+        let (receiver_id, sender_id) = (msg.receiver_id.clone(), msg.sender_id.clone());
+        let reply = plexspaces_actor::Message {
+            id: ulid::Ulid::new().to_string(),
+            payload: msg.payload,
+            correlation_id: correlation_id.clone(),
+            ..Default::default()
+        };
+        let own_id = plexspaces_actor::ActorId::from_canonical(&receiver_id)
+            .map_err(|e| plexspaces_actor::BehaviorError::ProcessingError(e.to_string()))?;
+        ctx.send_reply(Some(correlation_id.as_str()), &sender_id, own_id, reply)
+            .await
+            .map_err(|e| plexspaces_actor::BehaviorError::ProcessingError(e.to_string()))?;
+        Ok(())
+    }
+
+    fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
+        plexspaces_actor::BehaviorType::GenServer
+    }
+}

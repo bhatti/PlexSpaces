@@ -73,7 +73,8 @@ pub fn is_expired(msg: &Message) -> bool {
     let (Some(ttl), Some(timestamp)) = (get_ttl(msg), msg.timestamp.as_ref()) else {
         return false;
     };
-    let created = UNIX_EPOCH + Duration::from_secs(timestamp.seconds.max(0) as u64);
+    let created = UNIX_EPOCH
+        + Duration::new(timestamp.seconds.max(0) as u64, timestamp.nanos.clamp(0, 999_999_999) as u32);
     SystemTime::now()
         .duration_since(created)
         .is_ok_and(|elapsed| elapsed >= ttl)

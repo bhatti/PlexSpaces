@@ -1,0 +1,33 @@
+[package]
+name = "plexspaces-ws-session"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "WebSocket session protocol shared by the node and thin clients: handshake, heartbeat, ask correlation"
+
+[dependencies]
+plexspaces-common = { workspace = true }
+plexspaces-proto = { workspace = true, features = ["grpc"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+prost-types = { workspace = true }
+futures = { workspace = true }
+metrics = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tokio-tungstenite = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "net", "rt-multi-thread"] }
+
+[[bench]]
+name = "session"
+harness = false

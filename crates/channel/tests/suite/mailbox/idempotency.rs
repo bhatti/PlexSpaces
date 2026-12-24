@@ -266,3 +266,36 @@ async fn last_write_wins_messages_ignore_the_store() {
         .unwrap();
     assert_eq!(take(&mut rx, 1).await, ["v3"]);
 }
+
+#[tokio::test]
+async fn a_cancelled_blocked_enqueue_gives_its_key_back() {
+    let cfg = config(
+        OrderingStrategy::OrderingFifo,
+        BackpressureStrategy::BackpressureStrategyBlock,
+        1,
+    );
+    let (mailbox, mut rx) = Mailbox::new(
+        cfg,
+        "m-cancel".into(),
+        "t".into(),
+        "ns".into(),
+        Some(store(100, Duration::from_secs(60))),
+        None,
+    )
+    .await
+    .unwrap();
+    mailbox.enqueue(msg("first")).await.unwrap();
+    // The keyed enqueue claims its key, parks for room, and is dropped at the first yield.
+    tokio::select! {
+        biased;
+        _ = mailbox.enqueue(keyed("cancelled", "k")) => unreachable!("the queue is full"),
+        () = tokio::task::yield_now() => {}
+    }
+    // Lets the guard's release run on this single-threaded runtime.
+    tokio::task::yield_now().await;
+    assert_eq!(take(&mut rx, 1).await, ["first"]);
+
+    mailbox.enqueue(keyed("retry", "k")).await.unwrap();
+
+    assert_eq!(take(&mut rx, 1).await, ["retry"], "the retry is not a duplicate");
+}

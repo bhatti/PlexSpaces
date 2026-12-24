@@ -11,7 +11,7 @@ use plexspaces_common::release_config::{normalize_shutdown_config, MAX_SHUTDOWN_
 use plexspaces_proto::application::v1::{ApplicationServiceLinkRequirement, ApplicationSpec};
 use plexspaces_proto::channel::v1::ChannelProvider;
 use plexspaces_proto::node::v1::{
-    GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
+    GatewayConfig, ServiceProfile, ServicesConfig, GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
     GrpcRateLimitConfig, GrpcTracingConfig, HealthConfig, NodeConfig, OutboundTransport,
     ReleaseSpec, RuntimeConfig, SecurityConfig, ServiceLinkConfig, ShutdownConfig,
 };
@@ -192,6 +192,8 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
                 max_queues: quota.max_queues,
                 max_pending: quota.max_pending,
             }),
+        gateway: yaml.gateway.map(convert_gateway_config).transpose()?,
+        services: yaml.services.map(convert_services_config).transpose()?,
         channel_provider: parse_channel_provider("channel_provider", &yaml.channel_provider)?,
         mailbox_provider: parse_channel_provider("mailbox_provider", &yaml.mailbox_provider)?,
         framework_info: None,                          // Set at runtime
@@ -789,6 +791,41 @@ fn convert_redis_config(yaml: RedisBackendConfigYaml) -> Result<RedisBackendConf
     })
 }
 
+fn convert_gateway_config(yaml: GatewayYaml) -> Result<GatewayConfig, String> {
+    let delay = |name: &str, text: Option<String>| {
+        text.as_deref()
+            .map(parse_duration)
+            .transpose()
+            .map_err(|e| format!("gateway.{name}: {e}"))
+    };
+    Ok(GatewayConfig {
+        ws_url: yaml.ws_url,
+        jwt_token_file: yaml.jwt_token_file,
+        tenant_id: yaml.tenant_id,
+        reconnect_initial_delay: delay("reconnect_initial_delay", yaml.reconnect_initial_delay)?,
+        reconnect_max_delay: delay("reconnect_max_delay", yaml.reconnect_max_delay)?,
+        metrics_report_interval: delay("metrics_report_interval", yaml.metrics_report_interval)?,
+    })
+}
+
+fn convert_services_config(yaml: ServicesYaml) -> Result<ServicesConfig, String> {
+    let profile = match yaml.profile.as_deref() {
+        None | Some("full") => ServiceProfile::ServiceProfileFull,
+        Some("thin_worker") => ServiceProfile::ServiceProfileThinWorker,
+        Some(other) => {
+            return Err(format!(
+                "services.profile: '{other}' is not 'full' or 'thin_worker'"
+            ))
+        }
+    };
+    Ok(ServicesConfig {
+        profile: profile as i32,
+        listener: yaml.listener,
+        swim: yaml.swim,
+        blob: yaml.blob,
+    })
+}
+
 /// Parses `"500ms"`, `"5s"`, `"2m"` or `"1h"` into a proto duration.
 fn parse_duration(text: &str) -> Result<prost_types::Duration, String> {
     let parsed = plexspaces_common::parse_duration(text)?;
@@ -858,6 +895,8 @@ mod tests {
                 outbox: None,
                 tasks: vec![],
                 task_quota: None,
+                gateway: None,
+                services: None,
                 secrets: None,
                 channel_provider: None,
                 mailbox_provider: None,
@@ -1504,6 +1543,8 @@ mod tests {
                 outbox: None,
                 tasks: vec![],
                 task_quota: None,
+                gateway: None,
+                services: None,
                 secrets: None,
                 channel_provider: None,
                 mailbox_provider: None,
@@ -1877,6 +1918,40 @@ mod tests {
         assert_eq!(pool.checkout_timeout.as_ref().unwrap().seconds, 5);
         assert_eq!(runtime.pool_quota.unwrap().max_pools, 3);
         assert!(runtime_of("").unwrap().pools.is_empty());
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_the_services_profile_and_overrides() {
+        let services = runtime_of(
+            "  services:\n    profile: thin_worker\n    blob: false\n",
+        )
+        .unwrap()
+        .services
+        .unwrap();
+        assert_eq!(services.profile, ServiceProfile::ServiceProfileThinWorker as i32);
+        assert_eq!((services.listener, services.swim, services.blob), (None, None, Some(false)));
+        assert!(runtime_of("").unwrap().services.is_none());
+        let bad = runtime_of("  services:\n    profile: tiny\n");
+        assert!(bad.unwrap_err().contains("services.profile"));
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_the_gateway_of_a_thin_node() {
+        let runtime = runtime_of(
+            "  gateway:\n    ws_url: wss://leader:8001/ws\n    jwt_token_file: /run/token\n\
+             \x20   tenant_id: acme\n    reconnect_initial_delay: 500ms\n    reconnect_max_delay: 1m\n",
+        )
+        .unwrap();
+        let gateway = runtime.gateway.unwrap();
+        assert_eq!(
+            (gateway.ws_url.as_str(), gateway.jwt_token_file.as_str(), gateway.tenant_id.as_str()),
+            ("wss://leader:8001/ws", "/run/token", "acme")
+        );
+        assert_eq!(gateway.reconnect_initial_delay.unwrap().nanos, 500_000_000);
+        assert_eq!(gateway.reconnect_max_delay.unwrap().seconds, 60);
+        assert!(runtime_of("").unwrap().gateway.is_none());
+        let bad = runtime_of("  gateway:\n    ws_url: ws://l/ws\n    reconnect_max_delay: soon\n");
+        assert!(bad.unwrap_err().contains("gateway.reconnect_max_delay"));
     }
 
     #[test]

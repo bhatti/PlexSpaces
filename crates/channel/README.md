@@ -42,7 +42,7 @@ Other features: `channel-service` (`ChannelServiceImpl`, the `ChannelService` tr
 Every provider with `explicit_ack` behaves the same:
 
 - `receive` claims messages for the visibility timeout (default and limits in `channel.rs`).
-- `ack` deletes. `nack(requeue = true)` makes the message visible again with `delivery_count + 1`. `nack(requeue = false)` dead-letters it (if enabled) or drops it.
+- `ack` deletes. `nack(requeue = true)` makes the message visible again with `delivery_count + 1`. `nack(requeue = false)` dead-letters it (if enabled) or drops it. `release(id, delay)` gives a claim back untouched: same place in the queue, `delivery_count` unchanged (in-memory and SQL; other providers return `NotSupported`). The outbox relay uses it for messages it claimed but did not try, so order and retry budget survive a failed delivery. `release_claims()` gives back every claim of a channel at once (an attempt counted each; SQL only, `Ok(0)` elsewhere): the one consumer of a channel calls it when it starts, to recover what a consumer that died left leased.
 - A claim not settled in time is redelivered. A message past its retry budget is dead-lettered or dropped.
 - Delivery is **at-least-once**, so handlers must be idempotent (key side effects on the message id or `idempotency_key`).
 

@@ -28,6 +28,8 @@ package plexspaces.outbox.v1;
 
 import "buf/validate/validate.proto";
 import "google/api/field_behavior.proto";
+import "google/protobuf/duration.proto";
+import "plexspaces/prv/circuitbreaker/circuitbreaker.proto";
 import "plexspaces/v1/channel/channel.proto";
 import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
@@ -266,6 +268,31 @@ message OutboxStatus {
   uint32 active_destinations = 3;
   // Messages moved to the dead-letter state.
   uint64 dead_letter_count = 4;
+}
+
+// What a reliable send does with a message for a remote node it cannot reach.
+enum SpillMode {
+  SPILL_MODE_UNSPECIFIED = 0;
+  // Store the message in the outbox while the node's circuit is open or a backlog exists.
+  SPILL_MODE_WHEN_UNAVAILABLE = 1;
+  // Never store: an unreachable node is an error for the caller.
+  SPILL_MODE_NEVER = 2;
+}
+
+// Reliable-send policy for REMOTE targets. A local target is always delivered directly and a
+// full local mailbox is returned to the caller, never stored.
+message DeliveryPolicy {
+  // One circuit breaker per remote node id, built from this config. Unset uses the defaults
+  // (5 consecutive failures, 30 s before a probe).
+  plexspaces.circuitbreaker.prv.CircuitBreakerConfig circuit_breaker = 1;
+  // Unspecified means SPILL_MODE_WHEN_UNAVAILABLE.
+  SpillMode spill = 2;
+  // Refuse to store when the target node already has this many pending messages stored; 0 means no cap
+  // beyond the outbox's own. Counted per target node (the whole channel for `tell_reliable`).
+  uint32 max_spill_messages = 3;
+  // A stored message not delivered within this age is dropped as expired by the receiving actor
+  // (it becomes the message's ttl). Unset or zero = no age limit beyond the message's own ttl.
+  google.protobuf.Duration max_spill_age = 4 [(buf.validate.field).duration.lte.seconds = 86400];
 }
 
 // Error codes of the node outbox service.

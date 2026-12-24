@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"runtime"
 	"strings"
@@ -56,7 +57,7 @@ type WsThinClientOptions struct {
 	JwtToken string
 	// ULID preferred. Server assigns one if empty or collision detected.
 	NodeID string
-	// Sent as capabilities["tenant"] during registration.
+	// Sent as capabilities["tenant"] and as the x-tenant-id upgrade header (the tenant of the session when the node runs without authentication).
 	Tenant string
 	// Sent as capabilities["namespace"]; the default namespace of LocalActorID.
 	Namespace string
@@ -106,7 +107,12 @@ func NewWsThinClient(opts WsThinClientOptions) *WsThinClient {
 // Connect opens the WebSocket and completes the NodeRegistration handshake.
 // Returns the server-assigned node_id on success.
 func (c *WsThinClient) Connect(ctx context.Context) (string, error) {
-	conn, _, err := websocket.Dial(ctx, urlWithToken(c.opts.WsURL, c.opts.JwtToken), nil)
+	// The node reads the tenant of a session from this header when authentication is off.
+	var dial *websocket.DialOptions
+	if c.opts.Tenant != "" {
+		dial = &websocket.DialOptions{HTTPHeader: http.Header{"X-Tenant-Id": []string{c.opts.Tenant}}}
+	}
+	conn, _, err := websocket.Dial(ctx, urlWithToken(c.opts.WsURL, c.opts.JwtToken), dial)
 	if err != nil {
 		return "", fmt.Errorf("WebSocket connect failed: %w", err)
 	}

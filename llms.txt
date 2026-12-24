@@ -42,6 +42,7 @@ Start here (in order): concepts, actor system, then the recipe for what you want
 - [CLI](docs/cli.md): every `plexspaces` command and flag
 - [Installation](docs/installation.md): Docker, Kubernetes, bare metal, release config
 - [Quick start server](docs/quick-start-server.md): run a node fast
+- [Delivery performance](docs/performance.md): msgs/s, latency and CPU of tell, tell_reliable, mailbox and outbox configs vs a handwritten baseline
 - [WASM performance](docs/wasm-performance.md): measured numbers and caveats
 - [WIT design](docs/wit-design.md): the WIT interface files
 - [OpenAPI spec](docs/openapi.json): generated from the protos (`make proto-openapi`)

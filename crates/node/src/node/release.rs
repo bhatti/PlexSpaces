@@ -55,9 +55,7 @@ impl Node {
     /// Loads the release spec from `PLEXSPACES_RELEASE_CONFIG_PATH`, else `release.yaml` in the
     /// current directory. `start` calls it when no spec was set; errors when the file is missing
     /// or invalid.
-    pub(crate) async fn load_release_config(
-        &self,
-    ) -> Result<plexspaces_proto::node::v1::ReleaseSpec, NodeError> {
+    pub(crate) async fn load_release_config() -> Result<plexspaces_proto::node::v1::ReleaseSpec, NodeError> {
         use crate::config::loader::ConfigLoader;
         use plexspaces_common::config_manager::ENV_RELEASE_CONFIG_PATH;
         use std::env;
@@ -103,7 +101,7 @@ impl Node {
         if release_spec.is_none() {
             drop(release_spec);
             // Try to load from file or env variable
-            if let Ok(release_spec) = self.load_release_config().await {
+            if let Ok(release_spec) = Self::load_release_config().await {
                 self.set_release_spec(release_spec).await;
                 tracing::info!("Loaded release config from file or environment variable");
             } else if tracing::enabled!(tracing::Level::DEBUG) {

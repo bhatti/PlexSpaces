@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use plexspaces_channel::mailbox::{try_parse_exit, Mailbox, MailboxReceiver};
+use plexspaces_channel::mailbox::{is_expired, try_parse_exit, Mailbox, MailboxReceiver};
 use plexspaces_facet::FacetContainer;
 use plexspaces_proto::common::v1::Message;
 use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
@@ -313,7 +313,7 @@ impl MessageLoop {
     }
 
     /// See [`Self::handle_dequeued`].
-    async fn route_dequeued(&mut self, message: Message, cancel: &Notify) -> LoopControl {
+    async fn route_dequeued(&mut self, mut message: Message, cancel: &Notify) -> LoopControl {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(actor_id = %self.actor_id, message_id = %message.id, message_type = %message.message_type, "Dequeued message");
         }
@@ -326,7 +326,16 @@ impl MessageLoop {
             Box::pin(self.reply_to_ping(&message)).await;
             return LoopControl::Continue;
         }
-        self.process_and_settle(&message, cancel).await
+        if is_expired(&message) {
+            // A message that outlived its ttl (for example one stored for an unreachable node)
+            // is acked without running the handler: its work is stale.
+            ActorLabels::new(&self.context)
+                .counter("plexspaces_actor_messages_expired_total")
+                .increment(1);
+            self.settle(&message, None).await;
+            return LoopControl::Continue;
+        }
+        self.process_and_settle(&mut message, cancel).await
     }
 
     /// Answers a `__PING__` with `__PONG__` on the caller's correlation id; the behavior never
@@ -364,7 +373,7 @@ impl MessageLoop {
 
     /// Processes a message, settles it with the mailbox, and ends the loop if the failure shows
     /// the instance can no longer run or the stopper cancelled the handler.
-    async fn process_and_settle(&mut self, message: &Message, cancel: &Notify) -> LoopControl {
+    async fn process_and_settle(&mut self, message: &mut Message, cancel: &Notify) -> LoopControl {
         let in_flight = InFlight::begin(
             &self.mailbox,
             self.pending_asks.as_ref(),

@@ -12,6 +12,7 @@ members = [
     # "crates/core" - merged into plexspaces-actor (Phase 9)
     "crates/application",
     "crates/actor",
+    "crates/ws-session",
     "crates/node",
     # "crates/supervisor" - merged into plexspaces-actor
     "crates/grpc-middleware",
@@ -46,6 +47,7 @@ default-members = [
     # "crates/core" - merged into plexspaces-actor (Phase 9)
     "crates/application",
     "crates/actor",
+    "crates/ws-session",
     "crates/node",
     # "crates/supervisor" - merged into plexspaces-actor
     "crates/grpc-middleware",
@@ -268,6 +270,7 @@ metrics-exporter-prometheus = { version = "0.15", default-features = false }
 
 # Internal crates
 plexspaces-proto = { path = "crates/proto" }
+plexspaces-ws-session = { path = "crates/ws-session" }
 plexspaces-service-traits = { path = "crates/service-traits" }
 plexspaces-common = { path = "crates/common" }
 plexspaces-tuplespace = { path = "crates/tuplespace" }

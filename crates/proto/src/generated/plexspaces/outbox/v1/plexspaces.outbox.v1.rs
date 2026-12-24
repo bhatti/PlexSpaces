@@ -156,6 +156,26 @@ pub struct OutboxStatus {
     #[prost(uint64, tag="4")]
     pub dead_letter_count: u64,
 }
+/// Reliable-send policy for REMOTE targets. A local target is always delivered directly and a
+/// full local mailbox is returned to the caller, never stored.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeliveryPolicy {
+    /// One circuit breaker per remote node id, built from this config. Unset uses the defaults
+    /// (5 consecutive failures, 30 s before a probe).
+    #[prost(message, optional, tag="1")]
+    pub circuit_breaker: ::core::option::Option<super::super::circuitbreaker::prv::CircuitBreakerConfig>,
+    /// Unspecified means SPILL_MODE_WHEN_UNAVAILABLE.
+    #[prost(enumeration="SpillMode", tag="2")]
+    pub spill: i32,
+    /// Refuse to store when the target node already has this many pending messages stored; 0 means no cap
+    /// beyond the outbox's own. Counted per target node (the whole channel for `tell_reliable`).
+    #[prost(uint32, tag="3")]
+    pub max_spill_messages: u32,
+    /// A stored message not delivered within this age is dropped as expired by the receiving actor
+    /// (it becomes the message's ttl). Unset or zero = no age limit beyond the message's own ttl.
+    #[prost(message, optional, tag="4")]
+    pub max_spill_age: ::core::option::Option<::prost_types::Duration>,
+}
 /// Concurrency limiting strategy for the outbox relay.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -278,6 +298,38 @@ impl HashStrategy {
         match value {
             "HASH_STRATEGY_MODULO" => Some(Self::HashStrategyModulo),
             "HASH_STRATEGY_CONSISTENT" => Some(Self::HashStrategyConsistent),
+            _ => None,
+        }
+    }
+}
+/// What a reliable send does with a message for a remote node it cannot reach.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SpillMode {
+    SpillModeUnspecified = 0,
+    /// Store the message in the outbox while the node's circuit is open or a backlog exists.
+    SpillModeWhenUnavailable = 1,
+    /// Never store: an unreachable node is an error for the caller.
+    SpillModeNever = 2,
+}
+impl SpillMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::SpillModeUnspecified => "SPILL_MODE_UNSPECIFIED",
+            Self::SpillModeWhenUnavailable => "SPILL_MODE_WHEN_UNAVAILABLE",
+            Self::SpillModeNever => "SPILL_MODE_NEVER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SPILL_MODE_UNSPECIFIED" => Some(Self::SpillModeUnspecified),
+            "SPILL_MODE_WHEN_UNAVAILABLE" => Some(Self::SpillModeWhenUnavailable),
+            "SPILL_MODE_NEVER" => Some(Self::SpillModeNever),
             _ => None,
         }
     }

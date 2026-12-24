@@ -47,7 +47,7 @@ class WsThinClientOptions:
     node_id: Optional[str] = None
     """ULID preferred. Server assigns one if omitted or collision detected."""
     tenant: Optional[str] = None
-    """Sent as capabilities["tenant"] during registration."""
+    """Sent as capabilities["tenant"] and as the x-tenant-id upgrade header (the session tenant when the node runs without authentication)."""
     namespace: str = "default"
     """Sent as capabilities["namespace"]; the default namespace of local_actor_id."""
 
@@ -93,8 +93,12 @@ class WsThinClient:
         import websockets
 
         try:
+            # The node reads the tenant of a session from this header when authentication is off.
+            headers = {"x-tenant-id": self._opts.tenant} if self._opts.tenant else None
             socket = await websockets.connect(
-                url_with_token(self._opts.ws_url, self._opts.jwt_token), max_size=16 << 20
+                url_with_token(self._opts.ws_url, self._opts.jwt_token),
+                max_size=16 << 20,
+                additional_headers=headers,
             )
         except Exception as error:
             raise ConnectionError(f"WebSocket connect failed: {error}") from error

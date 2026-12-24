@@ -21,6 +21,9 @@ use plexspaces_proto::mailbox::v1::{MailboxConfig, OrderingStrategy};
 use plexspaces_proto::v1::common::BackpressureStrategy;
 
 const DEFAULT_CAPACITY: usize = 10_000;
+/// Wait of a `Block` send when the config sets none: long enough to ride out a burst, short
+/// enough that a stuck consumer surfaces as `MailboxFull` instead of a hung caller.
+const DEFAULT_BLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DEFAULT_RETRY_AFTER_MS: u64 = 100;
 const ENV_MAX_CAPACITY: &str = "PLEXSPACES_MAILBOX_MAX_CAPACITY";
 const ENV_CAPACITY: &str = "PLEXSPACES_MAILBOX_CAPACITY";
@@ -44,6 +47,7 @@ pub fn mailbox_config_default() -> MailboxConfig {
         max_capacity: 0,
         retry_after_ms: 0,
         idempotency: None,
+        block_timeout: None,
     }
 }
 
@@ -58,6 +62,8 @@ pub(crate) struct MailboxSettings {
     pub capacity: usize,
     /// Back-off hint returned in [`MailboxError::Full`].
     pub retry_after_ms: u64,
+    /// Longest a send waits for space under `Block` backpressure.
+    pub block_timeout: std::time::Duration,
     /// Channel backend; `InMemory` when the config leaves it unspecified. Replaced by the
     /// provider of an injected channel once the mailbox's backing is resolved.
     pub provider: ChannelProvider,
@@ -99,6 +105,12 @@ impl MailboxSettings {
             retry_after_ms: positive_env(env, ENV_RETRY_AFTER_MS)
                 .or((config.retry_after_ms > 0).then_some(config.retry_after_ms))
                 .unwrap_or(DEFAULT_RETRY_AFTER_MS),
+            block_timeout: config
+                .block_timeout
+                .as_ref()
+                .and_then(|d| std::time::Duration::try_from(d.clone()).ok())
+                .filter(|d| !d.is_zero())
+                .unwrap_or(DEFAULT_BLOCK_TIMEOUT),
             provider,
         })
     }

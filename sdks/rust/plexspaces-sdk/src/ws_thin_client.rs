@@ -29,25 +29,24 @@
 //!   the method is [`WsThinClient::ping_server`], not a ping of an arbitrary node.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
-use futures::{SinkExt, StreamExt};
-use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
-use plexspaces_proto::node::v1::{
-    NodeRegistration, NodeResourceHints, NodeRole, PingRequest, SendHeartbeatRequest,
+use anyhow::{anyhow, bail, Result};
+use plexspaces_ws_session::{
+    connect, heartbeat_frame, start, Request, RequestError, RequestHandler, SessionHandle, SessionRequest,
+    WsPendingAsks,
 };
+use plexspaces_proto::actor::v1::{AskReplyRequest, AskReplyResponse, SendMessageRequest};
+use plexspaces_proto::node::v1::PingRequest;
 use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
 
-/// How long registration may take before the connect fails.
-const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
-/// Interval of the keep-alive heartbeat.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+/// The node at the other end of the session: asks are filed under it.
+const PEER: &str = "server";
 /// Longest wait for a ping answer.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -60,7 +59,9 @@ pub struct WsThinClientOptions {
     pub jwt_token: Option<String>,
     /// ULID preferred. Server assigns one if omitted or collision detected.
     pub node_id: Option<String>,
-    /// Sent as `capabilities["tenant"]` during registration.
+    /// The tenant of the session. The server takes it from the token, or with authentication
+    /// off from the `x-tenant-id` upgrade header this client sends (empty: the node's no-auth
+    /// default tenant). Also sent as `capabilities["tenant"]` for information.
     pub tenant: String,
     /// Sent as `capabilities["namespace"]`; the default namespace of [`WsThinClient::local_actor_id`].
     pub namespace: String,
@@ -81,21 +82,38 @@ pub struct ThinNodePingResult {
     pub available_cores: u32,
 }
 
-type Handler = Box<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
+/// A message the server delivers to this thin node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    /// Canonical id of the actor the message is addressed to.
+    pub actor_id: String,
+    /// The message type the sender set.
+    pub message_type: String,
+    /// The payload bytes, as sent (JSON, protobuf, anything).
+    pub payload: Vec<u8>,
+    /// Whether the sender waits for an answer: the handler's reply goes back as the ask reply.
+    pub is_ask: bool,
+}
 
-/// Waiters of the requests in flight, by request id.
+/// What the handler returns: the reply bytes of an ask, or `None` for a tell. An `Err` answers
+/// an ask with that error.
+type HandlerResult = Result<Option<Vec<u8>>>;
+
+type Handler = Arc<
+    dyn Fn(Incoming) -> std::pin::Pin<Box<dyn std::future::Future<Output = HandlerResult> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Waiters of the pings in flight, by request id.
 #[derive(Default)]
 struct Pending {
-    asks: HashMap<String, oneshot::Sender<Result<serde_json::Value>>>,
     pings: HashMap<String, oneshot::Sender<Result<ThinNodePingResult>>>,
 }
 
 impl Pending {
     /// Fails every waiter: the session is gone.
     fn fail_all(&mut self, reason: &str) {
-        for (_, waiter) in self.asks.drain() {
-            let _ = waiter.send(Err(anyhow!("{reason}")));
-        }
         for (_, waiter) in self.pings.drain() {
             let _ = waiter.send(Err(anyhow!("{reason}")));
         }
@@ -105,7 +123,60 @@ impl Pending {
 /// State shared between the client handle and its reader task.
 struct Shared {
     pending: Mutex<Pending>,
+    /// The asks in flight; the same correlation the node uses (`plexspaces-ws-session`).
+    asks: WsPendingAsks,
+    /// Set when the session ended: a new request fails at once instead of waiting for its timeout.
+    closed: AtomicBool,
     handler: Mutex<Option<Handler>>,
+}
+
+impl Shared {
+    /// Ends the session's waiters: every ask and ping in flight fails with `reason`, new ones fail.
+    fn close(&self, reason: &str) {
+        self.closed.store(true, Ordering::Release);
+        self.asks.cancel_for_node(PEER, reason);
+        self.pending().fail_all(reason);
+    }
+
+    /// Resolves the waiter of a ping from its answer, or of its error frame. The session routes
+    /// everything else (tells, asks, ask answers) itself.
+    fn answer_ping(&self, frame: WsFrame) {
+        match frame.payload {
+            Some(ws_frame::Payload::NodePingResponse(response)) => {
+                let id = if response.request_id.is_empty() {
+                    frame.request_id
+                } else {
+                    response.request_id.clone()
+                };
+                let waiter = self.pending().pings.remove(&id);
+                if let Some(waiter) = waiter {
+                    let hints = response.resources.unwrap_or_default();
+                    let _ = waiter.send(Ok(ThinNodePingResult {
+                        node_id: response.node_id,
+                        cpu_percent: hints.cpu_percent,
+                        memory_available_mb: hints.memory_available_mb,
+                        available_cores: hints.available_cores,
+                    }));
+                }
+            }
+            Some(ws_frame::Payload::Error(error)) => {
+                let waiter = self.pending().pings.remove(&error.request_id);
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(Err(anyhow!("server error {}: {}", error.code, error.message)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The pending map; a poisoned lock still holds consistent data (no code panics inside it).
+    fn pending(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handler(&self) -> Option<Handler> {
+        self.handler.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
 }
 
 /// WebSocket thin-node client.
@@ -129,74 +200,43 @@ struct Shared {
 pub struct WsThinClient {
     node_id: String,
     namespace: String,
-    outgoing: mpsc::UnboundedSender<Message>,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    /// Ends the session gracefully on `disconnect`.
+    session: Option<SessionHandle>,
     shared: Arc<Shared>,
-    tasks: Vec<JoinHandle<()>>,
+    /// The session loop (reader, heartbeat, writer and handler teardown).
+    runner: Option<JoinHandle<()>>,
 }
 
 impl WsThinClient {
     /// Connect and complete the NodeRegistration handshake.
     /// Returns the client holding the server-assigned node id.
     pub async fn connect(opts: WsThinClientOptions) -> Result<Self> {
-        let url = url_with_token(&opts.ws_url, opts.jwt_token.as_deref());
-        let (socket, _) = tokio_tungstenite::connect_async(url)
-            .await
-            .context("WebSocket connect failed")?;
-        let (mut sink, mut stream) = socket.split();
-
-        let requested_id = opts
-            .node_id
-            .clone()
-            .unwrap_or_else(|| ulid::Ulid::new().to_string());
-        sink.send(Message::Binary(
-            registration_frame(&requested_id, &opts).encode_to_vec(),
-        ))
-        .await
-        .context("sending the registration failed")?;
-        let node_id = tokio::time::timeout(REGISTRATION_TIMEOUT, registration_ack(&mut stream))
-            .await
-            .map_err(|_| anyhow!("registration timed out"))??;
+        let connected = connect(&SessionRequest {
+            ws_url: &opts.ws_url,
+            jwt_token: opts.jwt_token.as_deref(),
+            node_id: opts.node_id.as_deref(),
+            tenant: &opts.tenant,
+            namespace: &opts.namespace,
+        })
+        .await?;
+        let node_id = connected.node_id.clone();
 
         let shared = Arc::new(Shared {
             pending: Mutex::new(Pending::default()),
+            asks: WsPendingAsks::new(),
+            closed: AtomicBool::new(false),
             handler: Mutex::new(None),
         });
-        let (outgoing, mut queued) = mpsc::unbounded_channel::<Message>();
-        let writer = tokio::spawn(async move {
-            while let Some(message) = queued.recv().await {
-                let closing = matches!(message, Message::Close(_));
-                if sink.send(message).await.is_err() || closing {
-                    break;
-                }
-            }
-            let _ = sink.close().await;
-        });
-        let reader = {
+        let (session, running) = start(connected, Arc::new(ClientHandler(shared.clone())));
+        let outgoing = session.sender().clone();
+        let runner = {
             let shared = shared.clone();
             tokio::spawn(async move {
-                while let Some(Ok(message)) = stream.next().await {
-                    if let Message::Binary(bytes) = message {
-                        dispatch(&shared, &bytes);
-                    }
-                }
-                shared
-                    .pending
-                    .lock()
-                    .expect("pending map")
-                    .fail_all("WebSocket closed");
-            })
-        };
-        let heartbeat = {
-            let (outgoing, node_id) = (outgoing.clone(), node_id.clone());
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
-                tick.tick().await; // the first tick is immediate; the session just registered
-                loop {
-                    tick.tick().await;
-                    if outgoing.send(heartbeat_frame(&node_id)).is_err() {
-                        break;
-                    }
-                }
+                running
+                    .run(PEER, &shared.asks, |frame| shared.answer_ping(frame))
+                    .await;
+                shared.close("WebSocket closed");
             })
         };
 
@@ -204,17 +244,30 @@ impl WsThinClient {
             node_id,
             namespace: opts.namespace,
             outgoing,
+            session: Some(session),
             shared,
-            tasks: vec![writer, reader, heartbeat],
+            runner: Some(runner),
         })
     }
 
-    /// Fire-and-forget tell to a canonical actor ID.
+    /// Fire-and-forget tell of a JSON payload to a canonical actor ID.
     pub async fn tell(
         &self,
         actor_id: &str,
         msg_type: &str,
         payload: serde_json::Value,
+    ) -> Result<()> {
+        self.tell_bytes(actor_id, msg_type, serde_json::to_vec(&payload)?)
+            .await
+    }
+
+    /// Fire-and-forget tell of raw payload bytes (for example a protobuf message) to a canonical
+    /// actor ID; the bytes go on the wire unchanged.
+    pub async fn tell_bytes(
+        &self,
+        actor_id: &str,
+        msg_type: &str,
+        payload: Vec<u8>,
     ) -> Result<()> {
         let frame = WsFrame {
             request_id: ulid::Ulid::new().to_string(),
@@ -222,15 +275,15 @@ impl WsThinClient {
                 namespace: namespace_of(actor_id)?.to_string(),
                 actor_type: actor_id.to_string(),
                 message_type: msg_type.to_string(),
-                payload: serde_json::to_vec(&payload)?,
+                payload,
                 ..Default::default()
             })),
         };
-        self.send(frame)
+        self.send(frame).await
     }
 
-    /// Request-reply ask. Returns the response payload as JSON; fails when the server answers
-    /// with an error, when the session ends, or when `timeout` passes.
+    /// Request-reply ask with a JSON payload. Returns the response payload as JSON; fails as
+    /// [`Self::ask_bytes`] does.
     pub async fn ask(
         &self,
         actor_id: &str,
@@ -238,6 +291,21 @@ impl WsThinClient {
         payload: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
+        let answer = self
+            .ask_bytes(actor_id, msg_type, serde_json::to_vec(&payload)?, timeout)
+            .await?;
+        Ok(json_of(&answer))
+    }
+
+    /// Request-reply ask with raw payload bytes. Returns the response payload bytes; fails when
+    /// the server answers with an error, when the session ends, or when `timeout` passes.
+    pub async fn ask_bytes(
+        &self,
+        actor_id: &str,
+        msg_type: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
         let request_id = ulid::Ulid::new().to_string();
         let frame = WsFrame {
             request_id: request_id.clone(),
@@ -248,7 +316,7 @@ impl WsThinClient {
                 // POST makes the server pass the payload bytes through unchanged.
                 http_method: "POST".to_string(),
                 message_type: msg_type.to_string(),
-                payload: serde_json::to_vec(&payload)?,
+                payload,
                 timeout: Some(plexspaces_proto::prost_types::Duration {
                     seconds: timeout.as_secs() as i64,
                     nanos: timeout.subsec_nanos() as i32,
@@ -256,45 +324,41 @@ impl WsThinClient {
                 ..Default::default()
             })),
         };
-        let (answer, answered) = oneshot::channel();
-        self.shared
-            .pending
-            .lock()
-            .expect("pending map")
-            .asks
-            .insert(request_id.clone(), answer);
-        if let Err(error) = self.send(frame) {
-            self.shared
-                .pending
-                .lock()
-                .expect("pending map")
-                .asks
-                .remove(&request_id);
+        let request_id = frame.request_id.clone();
+        // Register before the closed check: an ask registered after `close` cancelled the rest
+        // sees the flag, one registered before it is cancelled.
+        let answered = self.shared.asks.register(PEER.to_string(), request_id.clone());
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.shared.asks.remove(&request_id);
+            bail!("WebSocket closed");
+        }
+        if let Err(error) = self.send(frame).await {
+            self.shared.asks.remove(&request_id);
             return Err(error);
         }
         match tokio::time::timeout(timeout, answered).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(response)) if response.success => Ok(response.payload),
+            Ok(Ok(response)) if response.error_message.is_empty() => bail!("ask failed"),
+            Ok(Ok(response)) => bail!("{}", response.error_message),
             Ok(Err(_)) => bail!("WebSocket closed"),
             Err(_) => {
-                self.shared
-                    .pending
-                    .lock()
-                    .expect("pending map")
-                    .asks
-                    .remove(&request_id);
+                self.shared.asks.remove(&request_id);
                 bail!("ask timeout after {timeout:?} for {actor_id}")
             }
         }
     }
 
-    /// Register a handler for incoming tell frames addressed to this thin node. It receives the
-    /// target actor id, the message type and the JSON payload; it replaces an earlier handler.
-    /// It runs on the reader task, so it must not block.
-    pub fn on_message<F>(&self, handler: F)
+    /// Registers the handler of messages the server delivers to this node, replacing an earlier
+    /// one. Messages are handled one at a time, in arrival order; while the handler is busy the
+    /// queue fills and the reader waits. An ask is answered with the handler's `Some(bytes)`
+    /// (or its error); with no handler it is answered with an error and a tell is dropped.
+    pub fn on_message<F, Fut>(&self, handler: F)
     where
-        F: Fn(&str, &str, serde_json::Value) + Send + Sync + 'static,
+        F: Fn(Incoming) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Option<Vec<u8>>>> + Send + 'static,
     {
-        *self.shared.handler.lock().expect("handler") = Some(Box::new(handler));
+        *self.shared.handler.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(move |incoming| Box::pin(handler(incoming))));
     }
 
     /// The server-assigned node_id.
@@ -326,31 +390,20 @@ impl WsThinClient {
             })),
         };
         let (answer, answered) = oneshot::channel();
-        self.shared
-            .pending
-            .lock()
-            .expect("pending map")
-            .pings
-            .insert(request_id.clone(), answer);
-        if let Err(error) = self.send(frame) {
-            self.shared
-                .pending
-                .lock()
-                .expect("pending map")
-                .pings
-                .remove(&request_id);
+        self.shared.pending().pings.insert(request_id.clone(), answer);
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.shared.pending().pings.remove(&request_id);
+            bail!("WebSocket closed");
+        }
+        if let Err(error) = self.send(frame).await {
+            self.shared.pending().pings.remove(&request_id);
             return Err(error);
         }
         match tokio::time::timeout(PING_TIMEOUT, answered).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => bail!("WebSocket closed"),
             Err(_) => {
-                self.shared
-                    .pending
-                    .lock()
-                    .expect("pending map")
-                    .pings
-                    .remove(&request_id);
+                self.shared.pending().pings.remove(&request_id);
                 bail!("ping timeout")
             }
         }
@@ -359,58 +412,38 @@ impl WsThinClient {
     /// Send a heartbeat frame to keep the WS session alive.
     pub async fn heartbeat(&self) -> Result<()> {
         self.outgoing
-            .send(heartbeat_frame(&self.node_id))
+            .send(heartbeat_frame(&self.node_id).encode_to_vec())
+            .await
             .map_err(|_| anyhow!("WebSocket closed"))
     }
 
     /// Disconnect: sends a close frame, waits for the writer to flush it and ends the tasks.
+    /// Messages still queued for the handler are dropped unanswered.
     pub async fn disconnect(mut self) -> Result<()> {
-        let _ = self.outgoing.send(Message::Close(None));
-        let mut tasks = std::mem::take(&mut self.tasks);
-        let writer = tasks.remove(0);
-        let _ = writer.await;
-        for task in tasks {
-            task.abort();
+        if let Some(session) = self.session.take() {
+            session.stop();
         }
-        self.shared
-            .pending
-            .lock()
-            .expect("pending map")
-            .fail_all("disconnected");
+        if let Some(runner) = self.runner.take() {
+            let _ = runner.await;
+        }
+        self.shared.close("disconnected");
         Ok(())
     }
 
-    fn send(&self, frame: WsFrame) -> Result<()> {
+    async fn send(&self, frame: WsFrame) -> Result<()> {
         self.outgoing
-            .send(Message::Binary(frame.encode_to_vec()))
+            .send(frame.encode_to_vec())
+            .await
             .map_err(|_| anyhow!("WsThinClient: not connected"))
     }
 }
 
 impl Drop for WsThinClient {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        if let Some(runner) = &self.runner {
+            runner.abort();
         }
     }
-}
-
-/// The URL with the token as a query parameter, percent-encoded.
-fn url_with_token(url: &str, token: Option<&str>) -> String {
-    let Some(token) = token else {
-        return url.to_string();
-    };
-    let mut encoded = String::with_capacity(token.len());
-    for byte in token.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char)
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}token={encoded}")
 }
 
 /// The namespace of a canonical id `{name}//{type}::{namespace}@{node}`.
@@ -425,137 +458,44 @@ fn namespace_of(actor_id: &str) -> Result<&str> {
         })
 }
 
-fn registration_frame(node_id: &str, opts: &WsThinClientOptions) -> WsFrame {
-    let mut capabilities = HashMap::new();
-    if !opts.tenant.is_empty() {
-        capabilities.insert("tenant".to_string(), opts.tenant.clone());
-    }
-    if !opts.namespace.is_empty() {
-        capabilities.insert("namespace".to_string(), opts.namespace.clone());
-    }
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-    capabilities.insert("cpu_cores".to_string(), cores.to_string());
-    WsFrame {
-        request_id: ulid::Ulid::new().to_string(),
-        payload: Some(ws_frame::Payload::NodeRegister(NodeRegistration {
-            node_id: node_id.to_string(),
-            capabilities,
-            node_role: NodeRole::NodeRoleThin as i32,
-            resource_hints: Some(NodeResourceHints {
-                available_cores: cores,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })),
-    }
-}
+/// Runs the registered `on_message` handler for what the server sends.
+struct ClientHandler(Arc<Shared>);
 
-fn heartbeat_frame(node_id: &str) -> Message {
-    let request_id = ulid::Ulid::new().to_string();
-    Message::Binary(
-        WsFrame {
-            request_id: request_id.clone(),
-            payload: Some(ws_frame::Payload::Heartbeat(SendHeartbeatRequest {
-                request_id,
-                node_id: node_id.to_string(),
-                capacity: None,
-            })),
-        }
-        .encode_to_vec(),
-    )
-}
-
-/// Reads frames until the registration answer; returns the node id the session was given.
-async fn registration_ack<S>(stream: &mut S) -> Result<String>
-where
-    S: futures::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
-{
-    while let Some(message) = stream.next().await {
-        let Message::Binary(bytes) = message.context("WebSocket failed during registration")?
-        else {
-            continue;
+#[async_trait::async_trait]
+impl RequestHandler for ClientHandler {
+    async fn handle(&self, request: Request) -> Result<AskReplyResponse, RequestError> {
+        let (incoming, is_ask) = match request {
+            Request::Tell(tell) => (
+                Incoming {
+                    actor_id: tell.actor_type,
+                    message_type: tell.message_type,
+                    payload: tell.payload,
+                    is_ask: false,
+                },
+                false,
+            ),
+            Request::Ask(ask) => (
+                Incoming {
+                    actor_id: ask.actor_type,
+                    message_type: ask.message_type,
+                    payload: ask.payload,
+                    is_ask: true,
+                },
+                true,
+            ),
         };
-        match WsFrame::decode(bytes.as_slice())
-            .context("undecodable frame")?
-            .payload
-        {
-            Some(ws_frame::Payload::NodeRegisterAck(ack)) if ack.success => {
-                return Ok(ack.assigned_node_id)
-            }
-            Some(ws_frame::Payload::NodeRegisterAck(ack)) => {
-                bail!("registration failed: {}", ack.error_message)
-            }
-            Some(ws_frame::Payload::Error(error)) => {
-                bail!("registration refused: {} ({})", error.message, error.code)
-            }
-            _ => {}
-        }
-    }
-    bail!("WebSocket closed during registration")
-}
-
-/// Routes one received frame to its waiter or to the message handler; an undecodable or
-/// unknown frame is skipped (forward compatible).
-fn dispatch(shared: &Shared, bytes: &[u8]) {
-    let Ok(frame) = WsFrame::decode(bytes) else {
-        return;
-    };
-    match frame.payload {
-        Some(ws_frame::Payload::AskResponse(response)) => {
-            let id = if response.request_id.is_empty() {
-                &frame.request_id
-            } else {
-                &response.request_id
-            };
-            let waiter = shared.pending.lock().expect("pending map").asks.remove(id);
-            if let Some(waiter) = waiter {
-                let _ = waiter.send(if response.success {
-                    Ok(json_of(&response.payload))
-                } else if response.error_message.is_empty() {
-                    Err(anyhow!("ask failed"))
-                } else {
-                    Err(anyhow!("{}", response.error_message))
-                });
-            }
-        }
-        Some(ws_frame::Payload::NodePingResponse(response)) => {
-            let id = if response.request_id.is_empty() {
-                &frame.request_id
-            } else {
-                &response.request_id
-            };
-            let waiter = shared.pending.lock().expect("pending map").pings.remove(id);
-            if let Some(waiter) = waiter {
-                let hints = response.resources.unwrap_or_default();
-                let _ = waiter.send(Ok(ThinNodePingResult {
-                    node_id: response.node_id,
-                    cpu_percent: hints.cpu_percent,
-                    memory_available_mb: hints.memory_available_mb,
-                    available_cores: hints.available_cores,
-                }));
-            }
-        }
-        Some(ws_frame::Payload::Tell(incoming)) => {
-            if let Some(handler) = shared.handler.lock().expect("handler").as_ref() {
-                handler(
-                    &incoming.actor_type,
-                    &incoming.message_type,
-                    json_of(&incoming.payload),
-                );
-            }
-        }
-        Some(ws_frame::Payload::Error(error)) => {
-            let mut pending = shared.pending.lock().expect("pending map");
-            let reason = || anyhow!("server error {}: {}", error.code, error.message);
-            if let Some(waiter) = pending.asks.remove(&error.request_id) {
-                let _ = waiter.send(Err(reason()));
-            } else if let Some(waiter) = pending.pings.remove(&error.request_id) {
-                let _ = waiter.send(Err(reason()));
-            }
-        }
-        // Tell and heartbeat acknowledgements and frames this client does not use.
-        _ => {}
+        let handler = self
+            .0
+            .handler()
+            .ok_or_else(|| RequestError::from("no handler registered on this thin node".to_string()))?;
+        let reply = handler(incoming)
+            .await
+            .map_err(|error| RequestError::from(error.to_string()))?;
+        Ok(AskReplyResponse {
+            success: is_ask,
+            payload: reply.unwrap_or_default(),
+            ..Default::default()
+        })
     }
 }
 
@@ -572,6 +512,10 @@ fn json_of(payload: &[u8]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use futures::SinkExt;
+    use plexspaces_proto::node::v1::{NodeResourceHints, NodeRole};
     use plexspaces_proto::actor::v1::AskReplyResponse;
     use plexspaces_proto::node::v1::PingResponse;
     use plexspaces_proto::transport::ws::v1::{WsError, WsNodeRegisterAck};
@@ -651,10 +595,28 @@ mod tests {
                     }
                     _ => None,
                 };
+                let is_heartbeat = matches!(frame.payload, Some(ws_frame::Payload::Heartbeat(_)));
                 seen.send(frame).ok();
                 if let Some(answer) = answer {
                     socket
                         .send(Message::Binary(answer.encode_to_vec()))
+                        .await
+                        .unwrap();
+                }
+                // A heartbeat also makes the server ask the client, to test the reply path.
+                if is_heartbeat {
+                    let ask = WsFrame {
+                        request_id: "server-ask-1".into(),
+                        payload: Some(ws_frame::Payload::Ask(AskReplyRequest {
+                            request_id: "server-ask-1".into(),
+                            actor_type: "me//Client::chat@assigned-1".into(),
+                            message_type: "question".into(),
+                            payload: vec![0, 159, 255],
+                            ..Default::default()
+                        })),
+                    };
+                    socket
+                        .send(Message::Binary(ask.encode_to_vec()))
                         .await
                         .unwrap();
                 }
@@ -671,6 +633,35 @@ mod tests {
             tenant: "acme".into(),
             namespace: "chat".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn the_upgrade_names_the_tenant_in_the_tenant_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (tenant, seen) = oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tenant = Some(tenant);
+            let _socket = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 response| {
+                    let value = request.headers().get("x-tenant-id").map(|v| v.to_str().unwrap().to_string());
+                    if let Some(tenant) = tenant.take() {
+                        tenant.send(value).ok();
+                    }
+                    Ok(response)
+                },
+            )
+            .await;
+        });
+
+        // The server never answers the registration, so connect fails once the socket drops;
+        // the header was captured at the upgrade.
+        let _ = WsThinClient::connect(options(url)).await;
+
+        assert_eq!(seen.await.unwrap().as_deref(), Some("acme"));
     }
 
     #[tokio::test]
@@ -769,7 +760,7 @@ mod tests {
             .to_string();
 
         assert!(error.contains("ask timeout"), "{error}");
-        assert!(client.shared.pending.lock().unwrap().asks.is_empty());
+        assert!(client.shared.asks.len() == 0);
     }
 
     #[tokio::test]
@@ -796,24 +787,156 @@ mod tests {
         let (url, _seen) = server(OnAsk::Answer, true).await;
         let (delivered, mut received) = mpsc::unbounded_channel();
         let client = WsThinClient::connect(options(url)).await.unwrap();
-        client.on_message(move |actor, kind, payload| {
-            delivered
-                .send((actor.to_string(), kind.to_string(), payload))
-                .ok();
+        client.on_message(move |incoming| {
+            let delivered = delivered.clone();
+            async move {
+                delivered.send(incoming).ok();
+                Ok(None)
+            }
         });
 
         // The server pushes a tell for each heartbeat, so the handler is set before it.
         client.heartbeat().await.unwrap();
 
-        let (actor, kind, payload) = tokio::time::timeout(Duration::from_secs(30), received.recv())
+        let tell = tokio::time::timeout(Duration::from_secs(30), received.recv())
             .await
             .expect("the pushed tell must arrive")
             .unwrap();
         assert_eq!(
-            (actor.as_str(), kind.as_str()),
-            ("me//Client::chat@assigned-1", "notice")
+            tell,
+            Incoming {
+                actor_id: "me//Client::chat@assigned-1".into(),
+                message_type: "notice".into(),
+                payload: br#"{"n":1}"#.to_vec(),
+                is_ask: false,
+            }
         );
-        assert_eq!(payload, serde_json::json!({ "n": 1 }));
+    }
+
+    /// The answer to the ask the server pushes after a heartbeat (the tell comes first).
+    async fn the_pushed_ask_answer(seen: &mut mpsc::UnboundedReceiver<WsFrame>) -> (String, AskReplyResponse) {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(30), seen.recv())
+                .await
+                .expect("the ask must be answered")
+                .unwrap();
+            if let Some(ws_frame::Payload::AskResponse(answer)) = frame.payload {
+                return (frame.request_id, answer);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_the_server_pushes_is_answered_with_the_handler_bytes_after_the_earlier_tell() {
+        let (url, mut seen) = server(OnAsk::Answer, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+        let (handled, mut order) = mpsc::unbounded_channel();
+        client.on_message(move |incoming| {
+            let handled = handled.clone();
+            async move {
+                handled.send(incoming.message_type.clone()).ok();
+                Ok(incoming.is_ask.then_some(incoming.payload))
+            }
+        });
+
+        client.heartbeat().await.unwrap();
+
+        let (request_id, answer) = the_pushed_ask_answer(&mut seen).await;
+        assert_eq!(request_id, "server-ask-1");
+        assert!(answer.success);
+        assert_eq!(answer.payload, vec![0, 159, 255], "bytes must not be altered");
+        assert_eq!(order.recv().await.unwrap(), "notice");
+        assert_eq!(order.recv().await.unwrap(), "question");
+    }
+
+    #[tokio::test]
+    async fn a_handler_error_answers_the_ask_with_its_message() {
+        let (url, mut seen) = server(OnAsk::Answer, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+        client.on_message(|_| async { Err(anyhow!("bad question")) });
+
+        client.heartbeat().await.unwrap();
+
+        let (_, answer) = the_pushed_ask_answer(&mut seen).await;
+        assert!(!answer.success);
+        assert_eq!(answer.error_message, "bad question");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_answers_with_an_error_and_keeps_handling() {
+        let (url, mut seen) = server(OnAsk::Answer, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+        client.on_message(|incoming| async move {
+            assert!(!incoming.is_ask, "the handler panics on an ask");
+            Ok(None)
+        });
+
+        client.heartbeat().await.unwrap();
+        let (_, first) = the_pushed_ask_answer(&mut seen).await;
+        client.heartbeat().await.unwrap();
+        let (_, second) = the_pushed_ask_answer(&mut seen).await;
+
+        // The second ask is also answered: the loop survived the first panic.
+        assert!(!first.success && !second.success);
+        assert!(second.error_message.contains("panicked"));
+    }
+
+    #[tokio::test]
+    async fn an_ask_after_the_session_ended_fails_at_once() {
+        let (url, _seen) = server(OnAsk::Close, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+        // The server closes on the first ask; the failed ask also proves the session ended.
+        let _ = client
+            .ask_bytes("me//Client::chat@n1", "x", vec![], Duration::from_secs(30))
+            .await;
+
+        let error = client
+            .ask_bytes("me//Client::chat@n1", "x", vec![], Duration::from_secs(30))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("closed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_ask_without_a_handler_is_answered_with_an_error() {
+        let (url, mut seen) = server(OnAsk::Answer, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+
+        client.heartbeat().await.unwrap();
+
+        let (_, answer) = the_pushed_ask_answer(&mut seen).await;
+        assert!(!answer.success);
+        assert!(answer.error_message.contains("no handler"));
+    }
+
+    #[tokio::test]
+    async fn ask_bytes_returns_the_answer_bytes() {
+        let (url, _seen) = server(OnAsk::Answer, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+
+        let answer = client
+            .ask_bytes("me//Client::chat@n1", "ping", vec![1, 2, 3], Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        assert_eq!(answer, br#"{"echo":"pong"}"#.to_vec());
+    }
+
+    #[tokio::test]
+    async fn tell_bytes_sends_the_payload_unchanged() {
+        let (url, mut seen) = server(OnAsk::Answer, true).await;
+        let client = WsThinClient::connect(options(url)).await.unwrap();
+
+        client.tell_bytes("me//Client::chat@n1", "raw", vec![0, 159, 255]).await.unwrap();
+
+        let tell = loop {
+            let frame = seen.recv().await.unwrap();
+            if let Some(ws_frame::Payload::Tell(tell)) = frame.payload {
+                break tell;
+            }
+        };
+        assert_eq!(tell.payload, vec![0, 159, 255]);
     }
 
     #[tokio::test]
@@ -848,18 +971,6 @@ mod tests {
         assert_eq!(error, "WebSocket closed");
     }
 
-    #[test]
-    fn the_token_is_percent_encoded_into_the_query() {
-        assert_eq!(url_with_token("ws://h/ws", None), "ws://h/ws");
-        assert_eq!(
-            url_with_token("ws://h/ws", Some("a.b-c_d")),
-            "ws://h/ws?token=a.b-c_d"
-        );
-        assert_eq!(
-            url_with_token("ws://h/ws?x=1", Some("a b+")),
-            "ws://h/ws?x=1&token=a%20b%2B"
-        );
-    }
 
     #[test]
     fn the_namespace_comes_from_the_canonical_id() {

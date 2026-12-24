@@ -125,7 +125,7 @@ impl CircuitBreakerHealthChecker {
     /// Check if circuit is open (dependency unavailable)
     pub async fn is_circuit_open(&self) -> bool {
         let circuit = self.circuit.read().await;
-        !circuit.is_request_allowed().await
+        circuit.get_state().await == CircuitState::CircuitStateOpen
     }
 
     /// True when the circuit is open but the dependency is non-critical.
@@ -148,7 +148,7 @@ impl HealthChecker for CircuitBreakerHealthChecker {
         // Check if circuit allows the request
         let circuit_allowed = {
             let circuit = self.circuit.read().await;
-            circuit.is_request_allowed().await
+            circuit.admit().await.is_some()
         };
 
         if !circuit_allowed {

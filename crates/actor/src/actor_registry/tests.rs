@@ -50,8 +50,9 @@ fn test_message() -> Message {
 #[tokio::test]
 async fn tell_reliable_falls_back_to_outbox_when_actor_not_found() {
     let registry = test_registry().await;
+    registry.set_actor_service(std::sync::Arc::new(UnreachableNodes)).await;
     let ctx = test_ctx();
-    let actor_id = ActorId::new("nonexistent", "GenServer", "test-ns", "test-node").unwrap();
+    let actor_id = ActorId::new("nonexistent", "GenServer", "test-ns", "node-b").unwrap();
     let channel = InMemoryChannel::new(
         &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
         ChannelConfig {
@@ -78,8 +79,9 @@ async fn tell_reliable_falls_back_to_outbox_when_actor_not_found() {
 #[tokio::test]
 async fn tell_reliable_sets_receiver_id_on_fallback() {
     let registry = test_registry().await;
+    registry.set_actor_service(std::sync::Arc::new(UnreachableNodes)).await;
     let ctx = test_ctx();
-    let actor_id = ActorId::new("target-actor", "GenServer", "test-ns", "test-node").unwrap();
+    let actor_id = ActorId::new("target-actor", "GenServer", "test-ns", "node-b").unwrap();
     let channel = InMemoryChannel::new(
         &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
         ChannelConfig {
@@ -97,6 +99,29 @@ async fn tell_reliable_sets_receiver_id_on_fallback() {
     let received = channel.try_receive(1).await.unwrap();
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].receiver_id, actor_id.to_string());
+}
+
+/// A transport that cannot reach any node.
+struct UnreachableNodes;
+
+#[async_trait::async_trait]
+impl crate::ActorService for UnreachableNodes {
+    async fn send(
+        &self,
+        _: &RequestContext,
+        _: &str,
+        _: Message,
+    ) -> Result<String, crate::actor_context::ActorSendError> {
+        Err(crate::actor_context::ActorSendError::Unavailable("unreachable".into()))
+    }
+
+    async fn spawn_actor(
+        &self,
+        _: &RequestContext,
+        _: &plexspaces_proto::actor::v1::ActorSpawnSpec,
+    ) -> Result<crate::SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>> {
+        Err("spawn is not used by these tests".into())
+    }
 }
 
 /// Records enqueues as `(destination, receiver_id)`; fails every call when `fail` is set.
@@ -130,6 +155,20 @@ impl plexspaces_common::outbox_service::OutboxService for RecordingOutbox {
         Ok(0)
     }
 
+    async fn expedite_all(
+        &self,
+    ) -> Result<u64, plexspaces_common::outbox_service::OutboxServiceError> {
+        Ok(0)
+    }
+
+    async fn backlog(
+        &self,
+        _ctx: &RequestContext,
+        _destination: &str,
+    ) -> Result<u64, plexspaces_common::outbox_service::OutboxServiceError> {
+        Ok(0)
+    }
+
     async fn status(
         &self,
         _ctx: &RequestContext,
@@ -146,6 +185,7 @@ impl plexspaces_common::outbox_service::OutboxService for RecordingOutbox {
 #[tokio::test]
 async fn tell_reliable_via_service_enqueues_for_the_actors_node_on_failure() {
     let registry = test_registry().await;
+    registry.set_actor_service(std::sync::Arc::new(UnreachableNodes)).await;
     let actor_id = ActorId::new("ghost", "GenServer", "test-ns", "node-b").unwrap();
     let outbox = RecordingOutbox {
         enqueued: Default::default(),
@@ -168,6 +208,7 @@ async fn tell_reliable_via_service_enqueues_for_the_actors_node_on_failure() {
 #[tokio::test]
 async fn tell_reliable_via_service_fails_when_the_outbox_refuses() {
     let registry = test_registry().await;
+    registry.set_actor_service(std::sync::Arc::new(UnreachableNodes)).await;
     let actor_id = ActorId::new("ghost", "GenServer", "test-ns", "node-b").unwrap();
     let outbox = RecordingOutbox {
         enqueued: Default::default(),

@@ -362,7 +362,7 @@ More: [testing](testing.md).
 | Handler returns an error | Caller gets an error reply at once. The actor keeps running | Return a clear error value |
 | Handler panics or a WASM guest traps | The instance ends. The supervisor restarts it | Make handlers safe to repeat if durable |
 | Ask is not answered in time | Timeout error. Default 30 s, set `PLEXSPACES_ASK_TIMEOUT_MS` | Raise the timeout or fix the slow handler |
-| Mailbox is full | `MailboxFull` on `tell` | Slow down, or use `tell_reliable` to store in an outbox and retry |
+| Mailbox is full | `MailboxFull` on `tell` | Slow down: `tell_reliable` also returns `MailboxFull` for a local actor (it only stores for unreachable remote nodes) |
 | Caller is in another tenant | Refused | Use the right `RequestContext` |
 | Actor not found | Not-found error | Check name, namespace, tenant. Virtual actors need `name:actor_type` |
 

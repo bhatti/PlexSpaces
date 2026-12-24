@@ -15,8 +15,9 @@ Code: `crates/node/src/ws_registry.rs`, `http_routes/ws_routes.rs`, `ws_transpor
 4. [Frames](#frames)
 5. [Session lifecycle and limits](#session-lifecycle-and-limits)
 6. [WsRegistry (server side)](#wsregistry-server-side)
-7. [Client SDKs](#client-sdks)
-8. [Reference](#reference)
+7. [A node behind a firewall: the gateway](#a-node-behind-a-firewall-the-gateway)
+8. [Client SDKs](#client-sdks)
+9. [Reference](#reference)
 
 Related: [message routing](message-routing.md), [security](security.md#websocket-upgrade-ws), [SDK](sdk.md), [metrics](metrics.md), [architecture](architecture.md).
 
@@ -25,6 +26,8 @@ Related: [message routing](message-routing.md), [security](security.md#websocket
 ## How it fits
 
 A **thin node** is a WebSocket client that registers as a node with role `NODE_ROLE_THIN`. A **full node** speaks gRPC. Services use the transport traits `ActorTransportClient` and `NodeTransportClient` and do not care which is behind them.
+
+**Why it dials out.** A thin node is a worker behind a firewall or NAT. It accepts **no inbound connection and listens on no port**: it opens one outbound WebSocket to its leader (or a proxy/gateway in front of it), and everything rides that session in both directions. Its own sends to any actor (local, on another node, or on another thin node) go to the leader, which routes them as it does for any caller; the leader's tells and asks to the thin node come back over the same session, and replies are `AskResponse` frames. On the leader/worker pattern, the leader needs no route into the worker's network, and a worker that restarts or moves just reconnects. The leader and the thin node handle the actor frames with the same code (`ws_peer.rs`).
 
 ```mermaid
 flowchart TD
@@ -66,6 +69,7 @@ sequenceDiagram
 ```
 
 - The server registers the session in `WsRegistry` **before** sending the ack, so a client that got the ack is already visible there. Cluster-table registration runs in the background after the ack.
+- The session's **tenant** is the token's tenant. With authentication off it is the `x-tenant-id` upgrade header, or the `?tenant=` query parameter for a client that cannot set headers (the header wins). The Rust, Go and Python clients send their `tenant` option as the header; the TypeScript client, which runs in a browser as well as in Node, sends it as `?tenant=`. With neither, it is the constant `default`, like every other auth-off request. A `tenant` capability in the registration is ignored.
 - The node never uses your `node_id` as is. It assigns `thin:{tenant}:{node_id}` (a ULID if you sent none) and returns it as `assigned_node_id`. Use that id everywhere afterward.
 - An id must match `[A-Za-z0-9._-]`, be at most 128 bytes and not only dots. A bad id gets `success=false`, `error_message = "invalid node_id: ..."` and a close frame 1008.
 - An id that is already connected gets a `WsError` code 9 (already registered). Over a session cap gets code 8 (resource exhausted).
@@ -121,7 +125,7 @@ Notes:
 
 ## WsRegistry (server side)
 
-The server can also tell or ask a thin node over its session (this is how virtual actors reach it). Server code can find thin nodes through the service locator:
+The server can also tell or ask a thin node over its session. Server code can find thin nodes through the service locator:
 
 ```rust
 let ws = node.service_locator().get_ws_registry().await.expect("registered after start");
@@ -134,14 +138,60 @@ Other methods: `list_all_nodes`, `get_route`, `register_or_replace` (`crates/nod
 
 ---
 
+## A node behind a firewall: the gateway
+
+A full `Node` (actors, supervision, facets, outbox) becomes a thin worker by setting `runtime.gateway` in its release config. It then dials the leader and keeps that one session up; nothing else about the node changes.
+
+```yaml
+runtime:
+  gateway:
+    ws_url: wss://leader.example.com/ws   # required
+    tenant_id: acme                        # required: the tenant the worker runs in
+    jwt_token_file: /run/secrets/leader-jwt  # re-read on every (re)connect, so a rotated token is picked up
+    reconnect_initial_delay: 1s            # default; doubles to the cap with 50-100 % jitter
+    reconnect_max_delay: 30s               # default
+    metrics_report_interval: 15s           # default; 1s to 1h
+```
+
+- **Identity.** The worker's node id is `thin:{tenant_id}:{node_id}`, the name the leader gives the session, so the id it hosts actors under and the id the leader routes to are one. A worker with a gateway is not checked as a full-node id.
+- **Outbound routing.** While the session is up, the worker's `WsRegistry` has an *upstream* route: a tell or ask to any actor that is not local goes to the leader as a frame, and the answer comes back on the same session. While it is down, sends fail with `unavailable` and never fall back to gRPC, so `tell_reliable` stores them in the outbox.
+- **Inbound.** The leader's tells and asks run on the worker's actors through the same code as on the leader (`ws_peer.rs`), in the worker's tenant. The leader is trusted: the worker applies no per-request authorization to what the session carries.
+- **Reconnect.** A lost session is redialled with the same node id; asks in flight fail at once, after the upstream route is removed, so no ask can be filed behind the cancel. The wait doubles to the cap with jitter and starts over only after a session that stayed up at least as long as the cap, so a leader that accepts and then drops the session is not redialled in a tight loop. When the session is up again the worker releases every message the outbox stored for any destination (`OutboxService::expedite_all`) instead of letting each wait out its retry delay; they leave in send order ([message routing](message-routing.md#reliable-delivery-tell_reliable-and-the-outbox)).
+- **Liveness.** The leader acknowledges every heartbeat (25 s). A session that receives nothing for 75 s ends as `idle` and is redialled, instead of waiting minutes for the kernel to notice a half-open connection. A tell written to a session that is dead but not yet noticed is at most once: the send succeeded locally. Use an ask where the sender must know it arrived.
+- **Handlers.** Requests of the peer run one at a time, in order, on a task of their own. A handler is cut off at the ask's timeout, or after 30 s for a tell and an ask without a timeout, so one hung handler cannot block the session; it is dropped, not left running, when the session ends.
+- **Token.** The token file is read again on every dial. A leader that closes the session because the token expired or was revoked (close code 1008, reason naming the token) ends it as `token_ended`, and the worker dials again at once with the file's token, provided that session had stayed up as long as the reconnect cap; a session closed young for its token waits the ordinary backoff, so a stale file cannot cause a tight loop (`ws_gateway_token_redials_total{reason}`). The worker also ends its session 60 s before the token's own `exp` and dials again, so a rotated file is picked up before the leader cuts the session. A token with no readable `exp`, or one already within 60 s of it, is not refreshed early (it would only fetch the same token); a file that still holds the old token is refused at registration and the ordinary backoff applies.
+- **Stopping.** `Node::shutdown` closes the session with a close frame and stops the redialling.
+- **Worker metrics.** A worker with no listener has no `/metrics` port, so every `metrics_report_interval` it sends its whole Prometheus text over the session (`WsMetricsReport`, in parts of at most 200 KiB each, because a frame is limited to 256 KiB; a full session queue ends the report early and counts `queue_full`). The leader joins the parts of one report, replaces the session's previous report only when the last part arrives, refuses a report over 8 MiB, drops it when the session ends, and appends it to its own `/metrics` with a `thin_node="thin:{tenant}:{id}"` label, before the visibility filter, so a caller with authentication on sees only what its tenant and namespaces allow, as for any series.
+- **Metrics.** `ws_gateway_connected`, `ws_gateway_dials_total{outcome}`, `ws_gateway_asks_failed_total`, `ws_gateway_metrics_reports_total{outcome}`, `ws_session_ended_total{reason}`, `ws_inbox_rejected_total{reason}`, `ws_handler_failures_total{reason}` ([metrics](metrics.md#websocket)).
+- **Session code.** The handshake, the session loop (reader, heartbeat, liveness, writer, teardown), ask correlation, the bounded request queue and frame routing live in `crates/ws-session` and are shared by the node and the Rust client, which cannot link the node ([README](../crates/ws-session/README.md)).
+
+### No listening port: the `thin_worker` profile
+
+A node with a gateway can also stop listening. `runtime.services` chooses which services start; the default (`full`) is today's node.
+
+```yaml
+runtime:
+  services:
+    profile: thin_worker   # full (default) | thin_worker
+    # listener: false      # optional overrides of the profile: the gRPC/HTTP listener,
+    # swim: false          #   SWIM membership, the blob service
+  gateway: { ws_url: wss://leader.example.com/ws, tenant_id: acme }
+```
+
+`thin_worker` starts the actor runtime, outbox, journal and key-value, the object store (a worker may keep its configuration there) and the gateway session. It starts no gRPC/HTTP listener (and so no blob REST port and no inbound TLS), and no SWIM; the node is reachable only through its session. A node without a listener and without a gateway would be unreachable, so it fails to start. In code: `NodeBuilder::as_thin_worker(gateway)`. A worker binary also drops what it never uses: `cargo build --release -p plexspaces-cli --no-default-features --features jemalloc` leaves out the `wasm` (wasmtime) and `dashboard` features. Measured idle, on macOS, with the leader unreachable: full build 63.7 MB binary, 49.9 MB RSS, 30.1 MB footprint; that build 43.7 MB, 47.2 MB RSS, 27.9 MB footprint, and no listening port. Most of the RSS is the mapped binary and the runtime's thread stacks and heap, so a 15 MB worker needs a smaller node, not only fewer services. The effective services are logged at start.
+
+---
+
 ## Client SDKs
 
 | Language | File | Notes |
 |---|---|---|
 | TypeScript | `sdks/typescript/src/ws_thin_client.ts` | Reference client; zero dependencies; browser and Node.js |
-| Rust | `sdks/rust/plexspaces-sdk/src/ws_thin_client.rs` | `tokio-tungstenite`; `connect`, `tell`, `ask`, `on_message`, `ping_server`, `heartbeat`, `disconnect` |
+| Rust | `sdks/rust/plexspaces-sdk/src/ws_thin_client.rs` | `tokio-tungstenite`; `connect`, `tell`/`ask` (JSON), `tell_bytes`/`ask_bytes` (raw bytes), `on_message`, `ping_server`, `heartbeat`, `disconnect`; see below |
 | Go | `sdks/go/plexspaces/ws_thin_client.go` | Not built for TinyGo WASM |
 | Python | `sdks/python/plexspaces/ws_thin_client.py` | asyncio; install the extra `plexspaces[ws]` |
+
+**Rust handler and bytes.** `on_message` takes one async handler `Fn(Incoming) -> Result<Option<Vec<u8>>>` (`Incoming` is `{actor_id, message_type, payload, is_ask}`); messages run one at a time in arrival order. `Some(bytes)` answers an ask, an `Err`, a panic or running past the ask's timeout answers it with an error, a tell ignores the return. The queue holds 1024: when it is full an ask is answered with an overload error and a tell is dropped, so a handler may itself `ask` through the client. An ask to a full-node actor must be `POST` (the client sets it) for the bytes to pass through; `GET` reads query parameters. `tell`/`ask` are JSON wrappers over `tell_bytes`/`ask_bytes`.
 
 TypeScript quick start:
 
@@ -168,6 +218,6 @@ The client sends a heartbeat every 25 s. `pingNode(id)` returns the connected se
 
 ## Reference
 
-Metrics (names from `crates/node/src`): `plexspaces_ws_thin_nodes_active`, `plexspaces_ws_thin_node_registered_total`, `plexspaces_ws_thin_node_unregistered_total`, `plexspaces_ws_thin_node_registration_errors_total`, `plexspaces_ws_thin_node_unregistration_errors_total`, `plexspaces_ws_thin_node_registry_timeouts_total`, `plexspaces_ws_stale_sessions_reaped_total`, `plexspaces_ws_upgrades_refused_total{reason}`, `plexspaces_ws_sessions_closed_total{reason}` (`client`, `expired`, `revoked`, `stale`, `replaced`, `error`), `plexspaces_ws_revocation_recheck_errors_total`.
+Metrics: [metrics](metrics.md#websocket).
 
 Examples: [`ws_chat_room`](../examples/typescript/apps/ws_chat_room/) (browser tabs as thin nodes), [`mersenne_prime`](../examples/typescript/apps/mersenne_prime/) (browsers as compute workers).

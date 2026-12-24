@@ -85,26 +85,33 @@ The registry never opens connections itself. `ActorService` calls an `ActorTrans
 
 ## Reliable delivery: tell_reliable and the outbox
 
-`tell` can fail: mailbox full, actor not found, node unreachable. `tell_reliable` keeps the message instead of dropping it.
+`tell` can fail: mailbox full, actor not found, node unreachable. `tell_reliable` stores a message only when the target is a **remote node that cannot be reached**. A local actor is delivered directly: a full mailbox is returned as `MailboxFull` (backpressure the caller must see), never stored. A refusal by a reachable node (unknown actor, denied namespace) is returned too: retrying cannot change it.
 
 ```mermaid
-flowchart LR
-    T["tell_reliable"] --> D{"tell succeeds?"}
-    D -->|"yes"| Y["Ok(true)"]
-    D -->|"no"| O["Store in outbox"]
-    O --> N["Ok(false)"]
-    O --> R["Relay retries with backoff"]
-    R --> T2["tell again"]
+flowchart TD
+    T["tell_reliable"] --> L{"target on this node?"}
+    L -->|"yes"| LD["direct tell; every error goes to the caller"]
+    L -->|"no"| B{"backlog stored for this tenant, namespace and node?"}
+    B -->|"yes"| O["store behind the backlog"]
+    B -->|"no"| C{"send through the node's circuit"}
+    C -->|"delivered"| Y["Ok(true)"]
+    C -->|"circuit open or node unreachable"| O
+    C -->|"node refused"| E["Err to the caller"]
+    O --> N["Ok(false); relay retries with backoff"]
 ```
 
-Two flavors on `ActorRegistry`:
+**Circuit breaker.** One per remote node (`plexspaces_common::circuit_breaker`, config `DeliveryPolicy.circuit_breaker`; default 5 consecutive unreachable results, 30 s open). It guards every remote `tell`, including the outbox relay's, so an open circuit fails in microseconds with no connection attempt (otherwise each send to a dead peer waits up to the 5 s connect timeout), and the relay's first delivery after the open time is the half-open probe. Only an unreachable node counts against the circuit. While no node has failed the check is one atomic load; a node gets state only after its first failure and loses it on recovery (bounded at 4096 tracked nodes).
+
+**Order** (both variants). After a message of a tenant and namespace was stored for a node, later ones are stored behind it until that scope's outbox has nothing pending; a message sent after an earlier one was stored never overtakes it (concurrent sends have no defined order). If the outbox status cannot be read, the message is stored. The `Channel` variant reads its backlog from the channel's pending count. With `max_spill_age` set, a stored message carries that ttl (the shorter of it and the message's own) from the time it was stored, so the receiving actor acks and skips it (counted in `actor_messages_expired_total`) once it expired. The backlog is counted per target node (`OutboxService::backlog`), so a backlog for one node never slows sends to another. The relay keeps the order on delivery too: a failed delivery requeues the messages behind it and holds the destination until its retry delay passes or the node is reported reachable again, so a later message never overtakes a failed one (a report that the node is reachable again also makes the held messages due, so the failed one is never still waiting while the ones behind it are due). After a crash the order holds too: a relay that starts takes back the claims its dead predecessor left (`Channel::release_claims`, the lease would otherwise outlive the restart and expire per message) and makes every deferred message due, so the first claim is the oldest. The price is that one stuck message holds up its destination until it succeeds or is dead-lettered (`crates/channel/src/outbox/outbox_relay.rs`).
+
+**Policy** `runtime.outbox.delivery` (`DeliveryPolicy`): `circuit_breaker`, `spill` (`WHEN_UNAVAILABLE` default, or `NEVER` to return the error), `max_spill_messages` (refuse to store at this many pending for the target node, or in the whole channel for `tell_reliable`; 0 = no cap), `max_spill_age` (ttl of a stored message). A partial `circuit_breaker` is completed: no open timeout gets 30 s, probe slots are raised to `success_threshold`. Embedders: `ActorRegistry::with_delivery_policy`.
 
 | Method | Fallback store | Notes |
 |---|---|---|
 | `tell_reliable(ctx, id, msg, &dyn Channel)` | Any channel you pass | SDK: `plexspaces_sdk::tell_reliable(&ctx, &*locator, &actor_id, msg, &*channel)` |
-| `tell_reliable_via_service(ctx, id, msg, &dyn OutboxService)` | The node outbox, stored durably per target node | Only transient errors fall back; a permanent error is returned at once |
+| `tell_reliable_via_service(ctx, id, msg, &dyn OutboxService)` | The node outbox, durable per target node | Ordered as above |
 
-Both return `Ok(true)` if delivered directly and `Ok(false)` if stored; `Err` only if both paths fail. Delivery is **at least once**, so receivers must tolerate duplicates.
+Both return `Ok(true)` if delivered directly and `Ok(false)` if stored. Delivery is **at least once**: receivers must tolerate duplicates.
 
 The node outbox (`crates/node/src/node/outbox.rs`, enabled by `runtime.outbox` in the release config) relays through the normal `tell`, so relayed messages get the same routing and tenant checks. The relay pieces live in `crates/channel/src/outbox` (feature `outbox`): `OutboxRelay`, `PartitionedOutboxRelay` (hash-routed partitions), and an AIMD `ConcurrencyLimiter` that slows sending when targets push back.
 
@@ -146,8 +153,9 @@ Core calls: `send`, `receive`, `subscribe`, `publish`, `ack`, `nack`. Queue chan
 |---|---|
 | `plexspaces_actor_registry_tell_total{outcome}` | tells by result |
 | `plexspaces_actor_ref_ask_total{outcome}` | asks by result |
-| `plexspaces_actor_tell_reliable_total{outcome}` | `Direct`, `Outbox`, `Failed` |
+| `plexspaces_actor_tell_reliable_total{outcome}` | `direct`, `outbox`, `failed`, `rejected_local_full` |
 | `plexspaces_actor_ask_errors_total{reason}` | `dispatch`, `timeout`, `channel_closed` |
+| `plexspaces_actor_messages_expired_total` | messages skipped because their ttl ran out (see [metrics](metrics.md)) |
 | `plexspaces_actor_pending_asks_inflight` | gauge of open asks |
 | `plexspaces_actor_pending_asks_expired_total` | asks removed by the sweep |
 | `plexspaces_actor_messages_routed_total`, `plexspaces_actor_message_routing_duration_seconds` | routed messages and latency |

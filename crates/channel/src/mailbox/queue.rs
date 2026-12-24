@@ -55,6 +55,47 @@ pub(crate) enum Offered {
     ConsumerGone,
 }
 
+/// Admitted-but-unconsumed message count. Every decrement goes through [`Depth::release`], so a
+/// sender blocked under `Block` backpressure is woken by whichever path frees the slot (in-memory
+/// consume, durable pump, persistence finish, eviction).
+pub(crate) struct Depth {
+    count: AtomicUsize,
+    freed: Notify,
+    wake_senders: bool,
+}
+
+impl Depth {
+    fn new(strategy: &BackpressureStrategy) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            freed: Notify::new(),
+            wake_senders: *strategy == BackpressureStrategy::BackpressureStrategyBlock,
+        }
+    }
+
+    pub(crate) fn load(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add(&self, n: usize) {
+        self.count.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release(&self, n: usize) {
+        self.count.fetch_sub(n, Ordering::Relaxed);
+        if self.wake_senders && n > 0 {
+            // Keeps one permit when no sender waits yet, so a sender registering between its
+            // offer and its wait does not miss the release.
+            self.freed.notify_one();
+        }
+    }
+
+    /// Wakes every blocked sender so it re-offers and sees a closed or abandoned queue.
+    fn wake_all(&self) {
+        self.freed.notify_waiters();
+    }
+}
+
 struct State {
     items: OrderedQueue,
     closed: bool,
@@ -75,7 +116,7 @@ pub(crate) struct MessageQueue {
     available: Notify,
     /// Wakes shutdown waiters when staging and in-flight persistence are both empty.
     drained: Notify,
-    depth: Arc<AtomicUsize>,
+    depth: Arc<Depth>,
     capacity: usize,
     backpressure: BackpressureStrategy,
     retry_after_ms: u64,
@@ -94,7 +135,7 @@ impl MessageQueue {
             }),
             available: Notify::new(),
             drained: Notify::new(),
-            depth: Arc::new(AtomicUsize::new(0)),
+            depth: Arc::new(Depth::new(&settings.backpressure)),
             capacity: settings.capacity,
             backpressure: settings.backpressure.clone(),
             retry_after_ms: settings.retry_after_ms,
@@ -102,19 +143,27 @@ impl MessageQueue {
     }
 
     /// Shared depth counter (admitted, not yet consumed by the actor).
-    pub(crate) fn depth_counter(&self) -> Arc<AtomicUsize> {
+    pub(crate) fn depth_counter(&self) -> Arc<Depth> {
         Arc::clone(&self.depth)
     }
 
     /// Current depth.
     pub(crate) fn depth(&self) -> usize {
-        self.depth.load(Ordering::Relaxed)
+        self.depth.load()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         // The critical sections only touch plain collections; a poisoned lock holds a
         // consistent queue, so recover rather than cascade the panic.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn space(&self) -> &Notify {
+        &self.depth.freed
+    }
+
+    pub(crate) fn full_error(&self) -> MailboxError {
+        self.full(self.depth())
     }
 
     fn full(&self, depth: usize) -> MailboxError {
@@ -131,10 +180,13 @@ impl MessageQueue {
     /// An overwrite message first replaces the queued message sharing its idempotency key (or is
     /// discarded if the queued one is newer), and the capacity decision then sees the
     /// post-replacement depth. The whole sequence is one critical section.
-    pub(crate) fn offer(&self, message: ProtoMessage) -> Result<Offered, MailboxError> {
+    pub(crate) fn offer(
+        &self,
+        message: ProtoMessage,
+    ) -> Result<Result<Offered, Box<ProtoMessage>>, MailboxError> {
         let mut state = self.lock();
         if state.consumer_gone {
-            return Ok(Offered::ConsumerGone);
+            return Ok(Ok(Offered::ConsumerGone));
         }
         if state.intake_closed {
             return Err(MailboxError::Closed(Box::new(message)));
@@ -145,12 +197,12 @@ impl MessageQueue {
                 .items
                 .supersede(&message.idempotency_key, header_sequence(&message));
             superseded = result.removed;
-            self.depth.fetch_sub(superseded, Ordering::Relaxed);
+            self.depth.release(superseded);
             if result.incoming_is_stale {
-                return Ok(Offered::StaleOverwrite);
+                return Ok(Ok(Offered::StaleOverwrite));
             }
         }
-        let depth = self.depth.load(Ordering::Relaxed);
+        let depth = self.depth.load();
         let mut evicted = None;
         match verdict(&self.backpressure, depth, self.capacity) {
             Verdict::Admit => {}
@@ -161,19 +213,20 @@ impl MessageQueue {
                 evicted = Some(Box::new(
                     state.items.evict_oldest().ok_or_else(|| self.full(depth))?,
                 ));
-                self.depth.fetch_sub(1, Ordering::Relaxed);
+                self.depth.release(1);
             }
-            Verdict::DropIncoming => return Ok(Offered::DroppedIncoming),
+            Verdict::DropIncoming => return Ok(Ok(Offered::DroppedIncoming)),
             Verdict::Reject => return Err(self.full(depth)),
+            Verdict::Wait => return Ok(Err(Box::new(message))),
         }
         state.items.push(message);
-        self.depth.fetch_add(1, Ordering::Relaxed);
+        self.depth.add(1);
         drop(state);
         self.available.notify_one();
-        Ok(Offered::Accepted {
+        Ok(Ok(Offered::Accepted {
             evicted,
             superseded,
-        })
+        }))
     }
 
     /// Await the next message for the actor. `None` once the queue is closed and empty.
@@ -184,7 +237,7 @@ impl MessageQueue {
             {
                 let mut state = self.lock();
                 if let Some(message) = state.items.pop() {
-                    self.depth.fetch_sub(1, Ordering::Relaxed);
+                    self.depth.release(1);
                     return Some(message);
                 }
                 if state.closed {
@@ -219,7 +272,7 @@ impl MessageQueue {
     /// releasing its depth slot: it now lives in the backend (the pump counts it again when it
     /// places it on the actor's lane) or, if lost, nowhere.
     pub(crate) fn finish_persistence(&self) {
-        self.depth.fetch_sub(1, Ordering::Relaxed);
+        self.depth.release(1);
         let mut state = self.lock();
         state.persisting -= 1;
         if state.persisting == 0 && state.items.len() == 0 {
@@ -255,12 +308,16 @@ impl MessageQueue {
         state.consumer_gone = true;
         let discarded = state.items.len();
         while state.items.pop().is_some() {}
-        self.depth.fetch_sub(discarded, Ordering::Relaxed);
+        self.depth.release(discarded);
+        drop(state);
+        // Blocked senders re-offer at once and learn the consumer is gone.
+        self.depth.wake_all();
     }
 
     /// Refuse further data messages (with [`MailboxError::Closed`]); queued ones stay deliverable.
     pub(crate) fn close_intake(&self) {
         self.lock().intake_closed = true;
+        self.depth.wake_all();
     }
 
     /// Whether [`MessageQueue::close_intake`] ran.

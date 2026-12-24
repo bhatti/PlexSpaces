@@ -264,6 +264,10 @@ enum BackpressureStrategy {
 
   // Drop the incoming message (silently accept but discard)
   BACKPRESSURE_STRATEGY_DROP_NEWEST = 3;
+
+  // Wait for space, up to the mailbox's block_timeout, then fail like ERROR. The sender is
+  // slowed to the consumer's pace (Go-channel style) without an unbounded stall.
+  BACKPRESSURE_STRATEGY_BLOCK = 4;
 }
 
 // Quality of Service levels

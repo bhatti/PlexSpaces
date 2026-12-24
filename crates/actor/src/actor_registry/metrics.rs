@@ -80,6 +80,8 @@ pub(crate) enum TellReliableOutcome {
     Outbox,
     /// Neither path worked.
     Failed,
+    /// A local mailbox was full; the caller got the error and nothing was stored.
+    RejectedLocalFull,
 }
 
 /// Why a registry-level ask failed.
@@ -103,7 +105,7 @@ pub(crate) struct ScopeMetrics {
     local_tell_error: Counter,
     ask_ok: Counter,
     ask_error: Counter,
-    tell_reliable: [Counter; 3],
+    tell_reliable: [Counter; 4],
     ask_errors: [Counter; 3],
     deferred: Counter,
     message_types: Arc<MessageTypeLabels>,
@@ -161,6 +163,7 @@ impl ScopeMetrics {
                 tell_reliable("direct"),
                 tell_reliable("outbox"),
                 tell_reliable("failed"),
+                tell_reliable("rejected_local_full"),
             ],
             ask_errors: [
                 ask_error("dispatch"),

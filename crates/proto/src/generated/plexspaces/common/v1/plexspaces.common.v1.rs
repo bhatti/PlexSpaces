@@ -698,6 +698,9 @@ pub enum BackpressureStrategy {
     BackpressureStrategyDropOldest = 2,
     /// Drop the incoming message (silently accept but discard)
     BackpressureStrategyDropNewest = 3,
+    /// Wait for space, up to the mailbox's block_timeout, then fail like ERROR. The sender is
+    /// slowed to the consumer's pace (Go-channel style) without an unbounded stall.
+    BackpressureStrategyBlock = 4,
 }
 impl BackpressureStrategy {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -710,6 +713,7 @@ impl BackpressureStrategy {
             Self::BackpressureStrategyError => "BACKPRESSURE_STRATEGY_ERROR",
             Self::BackpressureStrategyDropOldest => "BACKPRESSURE_STRATEGY_DROP_OLDEST",
             Self::BackpressureStrategyDropNewest => "BACKPRESSURE_STRATEGY_DROP_NEWEST",
+            Self::BackpressureStrategyBlock => "BACKPRESSURE_STRATEGY_BLOCK",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -719,6 +723,7 @@ impl BackpressureStrategy {
             "BACKPRESSURE_STRATEGY_ERROR" => Some(Self::BackpressureStrategyError),
             "BACKPRESSURE_STRATEGY_DROP_OLDEST" => Some(Self::BackpressureStrategyDropOldest),
             "BACKPRESSURE_STRATEGY_DROP_NEWEST" => Some(Self::BackpressureStrategyDropNewest),
+            "BACKPRESSURE_STRATEGY_BLOCK" => Some(Self::BackpressureStrategyBlock),
             _ => None,
         }
     }

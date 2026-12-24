@@ -10,6 +10,7 @@ categories.workspace = true
 description = "Node management and Firecracker VM support"
 
 [dependencies]
+plexspaces-ws-session = { workspace = true }
 # Core types and dependencies
 plexspaces-journaling = { workspace = true }
 plexspaces-tuplespace = { workspace = true, features = ["sql-backend"] }

@@ -274,6 +274,29 @@ impl Node {
         ));
     }
 
+    /// Starts the outbound session of a thin worker (`runtime.gateway`), once. The session closes
+    /// with a close frame when the node stops it.
+    pub(super) fn start_gateway(
+        &self,
+        config: plexspaces_proto::node::v1::GatewayConfig,
+        deps: crate::ws_gateway::GatewayDeps,
+    ) {
+        let mut running = self
+            .gateway_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if running.is_none() {
+            *running = Some(StoppableTask::spawn(move |stop| {
+                crate::ws_gateway::run_gateway(config, deps, stop)
+            }));
+        }
+    }
+
+    /// Stops the session to the leader and with it the redialling.
+    pub(super) async fn stop_gateway(&self) {
+        stop_task(&self.gateway_session).await;
+    }
+
     /// Stops the blob reaper; a sweep in flight is abandoned and resumed by the next one.
     pub(super) async fn stop_blob_reaper(&self) {
         stop_task(&self.blob_reaper).await;
@@ -359,7 +382,7 @@ pub(super) struct StoppableTask {
 
 impl StoppableTask {
     /// Spawns the future built from the stop receiver; the future must return when it fires.
-    fn spawn<F, Fut>(build: F) -> Self
+    pub(super) fn spawn<F, Fut>(build: F) -> Self
     where
         F: FnOnce(tokio::sync::oneshot::Receiver<()>) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,

@@ -63,6 +63,10 @@ pub struct MailboxConfig {
     /// (the default). There is no node-level setting to inherit.
     #[prost(message, optional, tag="14")]
     pub idempotency: ::core::option::Option<super::super::common::v1::IdempotencyConfig>,
+    /// Longest a send waits for space under BACKPRESSURE_STRATEGY_BLOCK before failing with
+    /// MailboxFull. Unset or zero = 5 s. Ignored by the other strategies.
+    #[prost(message, optional, tag="15")]
+    pub block_timeout: ::core::option::Option<::prost_types::Duration>,
 }
 /// Error detail attached to RESOURCE_EXHAUSTED responses when a mailbox is full.
 /// Sent as a trailing metadata value (key: "mailbox-full-bin") serialized as proto bytes.

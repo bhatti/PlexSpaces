@@ -78,7 +78,7 @@ pub(crate) enum DataSource {
     Pumped {
         rx: mpsc::Receiver<ProtoMessage>,
         /// Depth counter shared with the queue; released as each message is delivered.
-        depth: Arc<AtomicUsize>,
+        depth: Arc<crate::mailbox::queue::Depth>,
     },
 }
 
@@ -98,7 +98,7 @@ impl DataLane {
             DataSource::Queue(queue) => queue.recv().await,
             DataSource::Pumped { rx, depth } => {
                 let message = rx.recv().await?;
-                depth.fetch_sub(1, Ordering::Relaxed);
+                depth.release(1);
                 Some(message)
             }
         }

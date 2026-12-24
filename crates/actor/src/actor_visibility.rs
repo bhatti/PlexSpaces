@@ -66,6 +66,10 @@ pub fn namespace_reachable_for_messaging(ctx: &RequestContext, target_namespace:
 /// foreign namespace through the recipient's reply. Checking the claim here, at the origin,
 /// closes that. A claim that does not parse names no namespace and cannot be replied to.
 pub fn claimed_sender_reachable_for_messaging(ctx: &RequestContext, sender_id: &str) -> bool {
+    // Most tells carry no sender; parsing "" would allocate an error on every send.
+    if sender_id.is_empty() {
+        return true;
+    }
     match crate::ActorId::from_canonical(sender_id) {
         Ok(sender) => namespace_reachable_for_messaging(ctx, sender.namespace()),
         Err(_) => true,

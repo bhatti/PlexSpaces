@@ -101,6 +101,8 @@ pub struct ActorRegistry {
     /// Routes messages to remote actors. Starts as `LocalOnlyActorService` and is replaced by
     /// `set_actor_service()` at node startup; never optional, so routing code needs no check.
     pub(super) actor_service: Arc<RwLock<Arc<dyn ActorService>>>,
+    /// Circuit breaker and spill flag per remote node (see `remote_delivery`).
+    pub(super) remote_delivery: super::remote_delivery::RemoteDelivery,
     /// Dialable HTTP base (`http://listen_addr`) for remote `NotifyActorDown` when the
     /// supervisor is on another node. Set via [`Self::set_local_listen_addr`] during node startup.
     pub(super) local_listen_addr: Arc<RwLock<String>>,
@@ -198,7 +200,15 @@ impl ActorRegistry {
                 crate::actor_monitor::LocalOnlyActorService,
             ) as Arc<dyn ActorService>)),
             local_listen_addr: Arc::new(RwLock::new(String::new())),
+            remote_delivery: Default::default(),
         }
+    }
+
+    /// Sets the reliable-send policy for remote targets; call before the first send.
+    #[must_use]
+    pub fn with_delivery_policy(mut self, policy: plexspaces_proto::outbox::v1::DeliveryPolicy) -> Self {
+        self.remote_delivery = super::remote_delivery::RemoteDelivery::new(policy);
+        self
     }
 
     /// Sets the per-tenant actor caps; call before the first spawn. A registry built without it

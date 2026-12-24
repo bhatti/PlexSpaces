@@ -63,4 +63,5 @@ pub mod wasm_durable_journal_tests;
 pub mod workflow_control_actor_tests;
 pub mod workflow_ref_test;
 pub mod workflow_task_dispatch_tests;
+pub mod thin_worker_tests;
 pub mod ws_integration_tests;

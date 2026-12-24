@@ -98,6 +98,18 @@ pub trait OutboxService: Send + Sync {
     /// is observed reachable again.
     async fn expedite(&self, destination_node_id: &str) -> Result<u64, OutboxServiceError>;
 
+    /// [`expedite`](Self::expedite) for every destination: the route to all of them just came
+    /// back, as when a worker's one session to its leader is re-established.
+    async fn expedite_all(&self) -> Result<u64, OutboxServiceError>;
+
+    /// Messages stored for `destination_node_id` in the caller's tenant and namespace that are
+    /// not delivered yet (including ones a relay has claimed); 0 for a destination with nothing stored.
+    async fn backlog(
+        &self,
+        ctx: &RequestContext,
+        destination_node_id: &str,
+    ) -> Result<u64, OutboxServiceError>;
+
     /// The relay's state in the caller's scope.
     async fn status(&self, ctx: &RequestContext) -> Result<OutboxStatus, OutboxServiceError>;
 

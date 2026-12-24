@@ -246,3 +246,23 @@ describe('ThinNodePingResult interface fields', () => {
     assert.equal(result.availableCores, 16);
   });
 });
+
+describe('WsThinClient upgrade URL', () => {
+  it('names the tenant in the query, since a WebSocket cannot set headers, next to the token', async () => {
+    const { WsThinClient } = await import(pathToFileURL(DIST + '/ws_thin_client.js').href);
+    const urls = [];
+    const original = globalThis.WebSocket;
+    globalThis.WebSocket = class {
+      constructor(url) {
+        urls.push(url);
+      }
+    };
+    try {
+      const client = new WsThinClient({ wsUrl: 'ws://leader:8091/ws', tenant: 'acme', jwtToken: 'a.b.c' });
+      client.connect().catch(() => {}); // never completes: only the URL it dialled matters
+    } finally {
+      globalThis.WebSocket = original;
+    }
+    assert.deepEqual(urls, ['ws://leader:8091/ws?token=a.b.c&tenant=acme']);
+  });
+});

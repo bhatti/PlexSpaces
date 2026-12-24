@@ -239,7 +239,7 @@ All backends pass one shared conformance suite (`crates/channel/src/conformance.
 - `Mailbox::new(...)` returns `(Mailbox, MailboxReceiver)`. The receiver is owned by the actor task alone, so dequeue needs no lock. `MailboxBuilder` is the fluent form.
 - **In-memory** mailbox: the actor pops the queue directly; delivery is at most once.
 - **Durable** mailbox (a persistent channel: SQLite, Postgres, Redis, Kafka, SQS): a staging queue feeds a writer task that persists with `Channel::send`; a pump claims messages and feeds the actor. The actor acks after the handler succeeds and nacks after a failure; a nacked message is requeued or dead-lettered when retries run out; an unacked message is redelivered after the visibility timeout. Delivery is at least once, so handlers must be idempotent. A backend that cannot persist, ack and redeliver is refused with `MailboxError::PersistenceUnavailable`.
-- **Backpressure** (`BackpressureStrategy`, `proto/plexspaces/v1/common/common.proto`): `ERROR` (default for bounded; sender gets `MailboxFull`), `DROP_OLDEST`, `DROP_NEWEST`. There is no blocking strategy because actors that wait on each other would deadlock.
+- **Backpressure** (`BackpressureStrategy`, `proto/plexspaces/v1/common/common.proto`): `ERROR` (default; the sender gets `MailboxFull` at once), `DROP_OLDEST`, `DROP_NEWEST`, and opt-in `BLOCK`: the sender awaits a dequeue (Go-channel style) up to `MailboxConfig.block_timeout` (default 5 s), then gets `MailboxFull`. `BLOCK` is opt-in because actors that block on each other deadlock (do not use it between actors that send to each other); the timeout bounds that, and `ERROR` stays the default so no caller stalls unnoticed. Every depth decrement wakes a waiter (in-memory consume, durable pump, persistence finish, eviction), and closing intake or dropping the receiver wakes them all. A waiting message keeps its idempotency claim until it is stored or times out, so a client retry meanwhile is reported as a duplicate. It applies to local mailboxes only: a remote send never waits for the peer's mailbox, it returns the error (a wait would hold a connection and a task per sender). `tell_reliable` never stores a message for a full local mailbox.
 - **Idempotency** is off by default and opt-in per actor with `ActorConfig.mailbox.idempotency.enabled`. When on, a message whose `idempotency_key` repeats is handled by `ConflictResolutionPolicy` (`proto/plexspaces/v1/common/idempotency.proto`): `KEEP_ORIGINAL` (default; drop the duplicate) or `OVERWRITE` (last write wins; if both carry a `sequence_number`, only a strictly higher one replaces).
 - **Graceful stop**: `Actor::stop()` calls `mailbox.graceful_shutdown(timeout)` for non-memory channels so in-flight messages finish.
 
@@ -254,7 +254,7 @@ For SQLite and PostgreSQL (`crates/channel/src/sql.rs`, table `channel_messages`
 | Type | File | Job |
 |---|---|---|
 | `ConcurrencyLimiter` | `concurrency_limiter.rs` | Lock-free AIMD limit: +1 on success, halve on rejection, between `min_limit` and `max_limit`; `FIXED` strategy disables adaptation. Permit is released on drop |
-| `OutboxRelay` | `outbox_relay.rs` | Drain loop: claim a batch sized by free permits, `tell`, then ack, or nack with backoff |
+| `OutboxRelay` | `outbox_relay.rs` | Drain loop: claim a batch sized by free permits, `tell` each, then ack the batch with one `ack_many` (a failed one is nacked with backoff) |
 | `PartitionedOutboxRelay`, `HashRouter` | `partitioned_relay.rs`, `hash_router.rs` | N independent relays; `FNV-1a(target) % N` keeps per-recipient order. Channels are in memory, so not durable |
 | Dispatch helpers | `dispatch_proto.rs` | Encode and decode `DispatchRequest` and `DispatchResponse`, validate `OutboxConfig` |
 | Metrics | `metrics.rs` | `plexspaces_outbox_relay_*` and `plexspaces_outbox_limiter_*` (labels `tenant_id`, `namespace`); see [metrics.md](metrics.md) |
@@ -294,13 +294,13 @@ sequenceDiagram
     participant D as Destination actor
     A->>R: tell_reliable_via_service
     R-->>A: delivered, or error for denied or unknown actor
-    R->>O: transient failure: enqueue
+    R->>O: remote node unreachable: enqueue (behind any backlog)
     O->>DB: store in outbox/destination-node
     O->>D: relay delivers via ActorRegistry::tell
     D-->>O: ok, or MailboxFull (AIMD backs off)
 ```
 
-- Only transient failures are queued (`ActorRegistryError::is_transient`: mailbox full, node unreachable, actor stopping). A denied namespace or unknown actor is returned to the caller.
+- `tell_reliable_via_service` stores only for a REMOTE node that is unreachable (open per-node circuit, or a transient failure). A local target is delivered directly: a full local mailbox is returned as `MailboxFull`. A denied namespace or unknown actor is returned to the caller. Once a message for a node is stored, later ones follow it until the scope has nothing pending; policy is `runtime.outbox.delivery` (`DeliveryPolicy`), see [message routing](message-routing.md#reliable-delivery-tell_reliable-and-the-outbox).
 - A supervisor starts relays from `OutboxPendingEvent` and from a periodic sweep (`ChannelRepository::pending_channels`), expedites deferred messages when `NodeReachableEvent` arrives (debounced to 1 per second), retires a relay after three empty sweeps, and caps live relays with `max_destinations`.
 - Delivery is at least once. A receiver that cannot tolerate repeats enables mailbox idempotency.
 - Idle waits use `AdaptiveIdle` (`crates/channel/src/wake.rs`): a wake or stop ends the wait at once; otherwise it doubles from 500 ms to a ceiling.
@@ -607,6 +607,7 @@ Browsers and edge devices connect outbound over WebSocket and join as `NodeRoleT
 - `WsRegistry` (`crates/node/src/ws_registry.rs`) holds one `WsSession` per node id (session id, user, tenant, sender, heartbeat). The server assigns the id `thin:{tenant}:{client id}`. `register_or_replace` returns `Registered`, `IdHeld` (WsError 9) or `DoesNotFitCaps` (WsError 8). A session being closed stays in the map but `get_route` skips it.
 - `ws_routes.rs` (`crates/node/src/http_routes/`): JWT and `Origin` checked at upgrade; first frame must be `NodeRegister` within 10 s; the session is registered before the ack is sent; a session ends at the token's `exp`.
 - `WsPendingAsks` stores the reply channel before the frame is sent (so a fast reply cannot be missed), resolves on `AskReplyResponse`, and cancels only that node's asks on disconnect.
+- Thin worker (a full `Node` as the thin side): `ws_gateway.rs` dials the leader and keeps the session (token re-read per dial, redial ahead of `exp`, capped jittered backoff); `ws_peer.rs` (`ActorFrameHandler`) runs the leader's tells and asks, the same code the leader uses for its thin clients; the session loop, ask correlation and request inbox are the crate `plexspaces-ws-session`. `runtime.services` (`node/services_profile.rs`) selects what starts; `thin_worker` starts no listener or SWIM. A tell sent while the session is down is stored in the outbox and released in order on reconnect (`OutboxService::expedite_all`; [message-routing](message-routing.md)). Setup: [websocket](websocket.md#a-node-behind-a-firewall-the-gateway).
 - Thin-id helpers live in `plexspaces_common::node_address` because services, node and application all need them.
 - TypeScript client: `sdks/typescript/src/ws_thin_client.ts`.
 

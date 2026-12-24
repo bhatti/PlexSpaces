@@ -177,3 +177,55 @@ async fn concurrent_drop_oldest_never_exceeds_capacity_and_accounts_for_every_me
     assert_eq!(stats.total_enqueued, TASKS * PER_TASK);
     assert_eq!(stats.total_dropped, TASKS * PER_TASK - CAPACITY as usize);
 }
+
+const BLOCK: BackpressureStrategy = BackpressureStrategy::BackpressureStrategyBlock;
+
+#[tokio::test]
+async fn block_policy_waits_for_space_and_keeps_every_message_in_order() {
+    let (mailbox, mut rx) = open(config(FIFO, BLOCK, 1)).await;
+    let mailbox = Arc::new(mailbox);
+    mailbox.enqueue(msg("first")).await.unwrap();
+    let sender = {
+        let mailbox = Arc::clone(&mailbox);
+        tokio::spawn(async move { mailbox.enqueue(msg("second")).await })
+    };
+    // Receiving frees the slot; the waiting sender is admitted without any retry by the caller.
+    assert_eq!(take(&mut rx, 1).await, ["first"]);
+    sender.await.unwrap().unwrap();
+    assert_eq!(take(&mut rx, 1).await, ["second"]);
+}
+
+#[tokio::test]
+async fn block_policy_fails_with_full_after_the_block_timeout() {
+    let mut cfg = config(FIFO, BLOCK, 1);
+    cfg.block_timeout = Some(prost_types::Duration { seconds: 1, nanos: 0 });
+    let (mailbox, _rx) = open(cfg).await;
+    mailbox.enqueue(msg("first")).await.unwrap();
+    tokio::time::pause();
+    let sender = {
+        let mailbox = Arc::new(mailbox);
+        tokio::spawn(async move { mailbox.enqueue(msg("second")).await })
+    };
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert!(matches!(
+        sender.await.unwrap(),
+        Err(MailboxError::Full { .. })
+    ));
+}
+
+#[tokio::test]
+async fn closing_intake_releases_a_blocked_sender() {
+    let (mailbox, _rx) = open(config(FIFO, BLOCK, 1)).await;
+    let mailbox = Arc::new(mailbox);
+    mailbox.enqueue(msg("first")).await.unwrap();
+    let sender = {
+        let mailbox = Arc::clone(&mailbox);
+        tokio::spawn(async move { mailbox.enqueue(msg("second")).await })
+    };
+    // Retry until the sender is parked: close_intake only wakes registered waiters.
+    while !sender.is_finished() {
+        mailbox.close_intake();
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(sender.await.unwrap(), Err(MailboxError::Closed(_))));
+}

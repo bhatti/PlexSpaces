@@ -151,6 +151,10 @@ message MailboxConfig {
   // Idempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup
   // (the default). There is no node-level setting to inherit.
   plexspaces.common.v1.IdempotencyConfig idempotency = 14 [(google.api.field_behavior) = OPTIONAL];
+
+  // Longest a send waits for space under BACKPRESSURE_STRATEGY_BLOCK before failing with
+  // MailboxFull. Unset or zero = 5 s. Ignored by the other strategies.
+  google.protobuf.Duration block_timeout = 15 [(google.api.field_behavior) = OPTIONAL];
 }
 
 // Ordering strategy for mailbox messages

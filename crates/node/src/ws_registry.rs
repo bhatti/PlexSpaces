@@ -183,6 +183,23 @@ impl Drop for SuccessorClaim<'_> {
     }
 }
 
+/// The most a worker's metrics report may weigh once its parts are joined; a leader holds one per
+/// worker, so the bound keeps a hostile or runaway worker from filling its memory.
+pub const MAX_WORKER_METRICS_BYTES: usize = 8 * 1024 * 1024;
+
+/// What became of one part of a worker's metrics report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsPart {
+    /// Kept; more parts follow.
+    Stored,
+    /// The last part: the report replaced the previous one.
+    Complete,
+    /// Not kept: out of sequence, or from a session that is gone.
+    Dropped,
+    /// Not kept: the report passed [`MAX_WORKER_METRICS_BYTES`].
+    TooLarge,
+}
+
 /// Registry of active WebSocket sessions, keyed by `node_id`.
 ///
 /// # Purpose
@@ -202,11 +219,44 @@ impl Drop for SuccessorClaim<'_> {
 /// - `update_heartbeat()` is called when a heartbeat frame arrives.
 pub struct WsRegistry {
     sessions: DashMap<String, WsSession>,
+    /// The latest metrics report of each worker session: node id → (session id, Prometheus text).
+    worker_metrics: DashMap<String, (String, String)>,
+    /// The report being received, part by part: node id → (session id, next part, text so far).
+    worker_metrics_partial: DashMap<String, (String, u32, String)>,
     limits: SessionLimits,
     admitted: std::sync::Mutex<Admitted>,
     /// Tells the event bus when a node connects or is lost. Set once at node start; a registry
     /// without one (most tests) publishes nothing.
     reachability: std::sync::OnceLock<ReachabilitySink>,
+    /// The session this node opened to its leader (a thin node); it carries every send for a node
+    /// without a session of its own, because the leader routes onward.
+    upstream: std::sync::RwLock<Option<Upstream>>,
+    /// Set on a thin worker: sends for other nodes belong on the upstream session, whether it is
+    /// up or not.
+    upstream_expected: std::sync::atomic::AtomicBool,
+}
+
+/// The outbound session to the leader.
+#[derive(Clone)]
+pub struct Upstream {
+    /// The leader's node id; asks sent through the session are filed under it.
+    pub node_id: String,
+    /// Tenant of the session.
+    pub tenant_id: String,
+    /// Frames for the session writer.
+    pub sender: mpsc::Sender<Vec<u8>>,
+}
+
+/// Where a send to a node goes: the session's sender, its tenant and the node whose session it
+/// is (`peer`, the key the answer of an ask is filed under).
+#[derive(Clone)]
+pub struct Route {
+    /// Frames for the session writer.
+    pub sender: mpsc::Sender<Vec<u8>>,
+    /// Tenant of the session, which a delivery is authorized against.
+    pub tenant_id: String,
+    /// The node at the other end of the session.
+    pub peer: String,
 }
 
 /// Default for `NodeConfig.max_thin_sessions_per_tenant` (0 selects it).
@@ -404,10 +454,37 @@ impl WsRegistry {
     pub fn with_limits(limits: SessionLimits) -> Self {
         Self {
             sessions: DashMap::new(),
+            worker_metrics: DashMap::new(),
+            worker_metrics_partial: DashMap::new(),
             limits,
             admitted: std::sync::Mutex::default(),
             reachability: std::sync::OnceLock::new(),
+            upstream: std::sync::RwLock::new(None),
+            upstream_expected: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Marks this registry as a thin worker's: it reaches other nodes only through the upstream
+    /// session, so a send while that session is down is unavailable, not a gRPC attempt.
+    pub fn expect_upstream(&self) {
+        self.upstream_expected
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether [`Self::expect_upstream`] was called.
+    pub fn upstream_expected(&self) -> bool {
+        self.upstream_expected
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Routes sends for nodes without a session through `upstream` until [`Self::clear_upstream`].
+    pub fn set_upstream(&self, upstream: Upstream) {
+        *self.upstream.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(upstream);
+    }
+
+    /// Ends the upstream route (the session to the leader is gone).
+    pub fn clear_upstream(&self) {
+        *self.upstream.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Publish node (un)reachability through `sink` from now on. Only the first call takes effect.
@@ -493,6 +570,10 @@ impl WsRegistry {
     /// The removal behind [`unregister`](Self::unregister), without an await point so a `Drop`
     /// can run it.
     fn release(&self, node_id: &str, session_id: &str) -> bool {
+        self.worker_metrics
+            .remove_if(node_id, |_, (session, _)| session == session_id);
+        self.worker_metrics_partial
+            .remove_if(node_id, |_, (session, _, _)| session == session_id);
         let removed = self
             .sessions
             .remove_if(node_id, |_, session| session.session_id == session_id);
@@ -516,6 +597,60 @@ impl WsRegistry {
             }
             None => false,
         }
+    }
+
+    /// Takes one part of a worker's metrics report. Part 0 starts a report, and the part marked
+    /// `last` completes it: only then does it replace the session's previous report, so a report
+    /// cut short never does. A part out of sequence, a report over [`MAX_WORKER_METRICS_BYTES`],
+    /// or a session that is not the registered one (it ended, or a newer one took the id) drops
+    /// what was gathered. Returns what became of the part.
+    pub fn record_worker_metrics(
+        &self,
+        node_id: &str,
+        session_id: &str,
+        part: u32,
+        last: bool,
+        text: String,
+    ) -> MetricsPart {
+        if !self
+            .sessions
+            .get(node_id)
+            .is_some_and(|s| s.session_id == session_id)
+        {
+            return MetricsPart::Dropped;
+        }
+        let mut buffer = if part == 0 {
+            String::new()
+        } else {
+            match self.worker_metrics_partial.remove(node_id) {
+                Some((_, (session, next, buffer))) if session == session_id && part == next => {
+                    buffer
+                }
+                _ => return MetricsPart::Dropped,
+            }
+        };
+        if buffer.len() + text.len() > MAX_WORKER_METRICS_BYTES {
+            self.worker_metrics_partial.remove(node_id);
+            return MetricsPart::TooLarge;
+        }
+        buffer.push_str(&text);
+        if last {
+            self.worker_metrics
+                .insert(node_id.to_string(), (session_id.to_string(), buffer));
+            MetricsPart::Complete
+        } else {
+            self.worker_metrics_partial
+                .insert(node_id.to_string(), (session_id.to_string(), part + 1, buffer));
+            MetricsPart::Stored
+        }
+    }
+
+    /// The latest report of every connected worker: `(node id, Prometheus text)`.
+    pub fn worker_metrics(&self) -> Vec<(String, String)> {
+        self.worker_metrics
+            .iter()
+            .map(|e| (e.key().clone(), e.value().1.clone()))
+            .collect()
     }
 
     /// Registers `session` unless its id is held (one atomic `entry`, so one concurrent upgrade
@@ -587,15 +722,29 @@ impl WsRegistry {
         }
     }
 
-    /// Return the outbound sender and the tenant of the session of `node_id`, read together
-    /// so a delivery is authorized against the session it is sent through. A session asked to
+    /// Return the route to `node_id`: its own session, else the upstream session to the leader.
+    /// Sender and tenant are read together so a delivery is authorized against the session it is
+    /// sent through. A session asked to
     /// end is not routable: it holds the id until its close finishes, and an ask sent to it
     /// would outlive the cancellation of the asks of that id.
-    pub async fn get_route(&self, node_id: &str) -> Option<(mpsc::Sender<Vec<u8>>, String)> {
-        self.sessions
+    pub async fn get_route(&self, node_id: &str) -> Option<Route> {
+        let direct = self
+            .sessions
             .get(node_id)
             .filter(|s| !s.lifecycle.is_signalled())
-            .map(|s| (s.sender.clone(), s.tenant_id.clone()))
+            .map(|s| Route {
+                sender: s.sender.clone(),
+                tenant_id: s.tenant_id.clone(),
+                peer: node_id.to_string(),
+            });
+        direct.or_else(|| {
+            let upstream = self.upstream.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            upstream.as_ref().map(|up| Route {
+                sender: up.sender.clone(),
+                tenant_id: up.tenant_id.clone(),
+                peer: up.node_id.clone(),
+            })
+        })
     }
 
     /// Return `true` if `node_id` has an active WS session.
@@ -748,6 +897,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_report_replaces_the_previous_one_only_when_its_last_part_arrives() {
+        let registry = WsRegistry::new();
+        let (session, _rx) = make_session("w", NodeRole::NodeRoleThin);
+        let sid = session.session_id.clone();
+        registry.register_or_replace(session, Duration::ZERO).await;
+
+        assert_eq!(registry.record_worker_metrics("w", &sid, 0, true, "old 1\n".into()), MetricsPart::Complete);
+        assert_eq!(registry.record_worker_metrics("w", &sid, 0, false, "new 1\n".into()), MetricsPart::Stored);
+        assert_eq!(registry.worker_metrics(), [("w".to_string(), "old 1\n".to_string())], "half a report changes nothing");
+        assert_eq!(registry.record_worker_metrics("w", &sid, 1, true, "new 2\n".into()), MetricsPart::Complete);
+        assert_eq!(registry.worker_metrics(), [("w".to_string(), "new 1\nnew 2\n".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_worker_report_part_out_of_sequence_or_from_a_gone_session_is_dropped() {
+        let registry = WsRegistry::new();
+        let (session, _rx) = make_session("w", NodeRole::NodeRoleThin);
+        let sid = session.session_id.clone();
+        registry.register_or_replace(session, Duration::ZERO).await;
+
+        assert_eq!(registry.record_worker_metrics("w", &sid, 1, true, "x 1\n".into()), MetricsPart::Dropped, "no part 0 first");
+        assert_eq!(registry.record_worker_metrics("w", &sid, 0, false, "a 1\n".into()), MetricsPart::Stored);
+        assert_eq!(registry.record_worker_metrics("w", &sid, 2, true, "c 1\n".into()), MetricsPart::Dropped, "part 1 was lost");
+        assert_eq!(registry.record_worker_metrics("w", "other-session", 0, true, "x 1\n".into()), MetricsPart::Dropped);
+        assert!(registry.worker_metrics().is_empty());
+
+        assert_eq!(registry.record_worker_metrics("w", &sid, 0, true, "a 1\n".into()), MetricsPart::Complete);
+        registry.unregister("w", &sid).await;
+        assert!(registry.worker_metrics().is_empty(), "a report does not outlive its session");
+    }
+
+    #[tokio::test]
+    async fn a_worker_report_over_the_cap_is_refused() {
+        let registry = WsRegistry::new();
+        let (session, _rx) = make_session("w", NodeRole::NodeRoleThin);
+        let sid = session.session_id.clone();
+        registry.register_or_replace(session, Duration::ZERO).await;
+        let big = "m 1\n".repeat(MAX_WORKER_METRICS_BYTES / 4);
+        assert_eq!(registry.record_worker_metrics("w", &sid, 0, false, big.clone()), MetricsPart::Stored);
+        assert_eq!(registry.record_worker_metrics("w", &sid, 1, true, big), MetricsPart::TooLarge);
+        assert!(registry.worker_metrics().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_register_and_is_connected() {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-a", NodeRole::NodeRoleThin);
@@ -839,10 +1032,36 @@ mod tests {
         );
         let route = registry.get_route("node-c").await;
         assert_eq!(
-            route.map(|(_, tenant)| tenant),
+            route.map(|route| route.tenant_id),
             Some("tenant-1".to_string())
         );
         assert!(registry.get_route("node-nonexistent").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_upstream_route_serves_nodes_without_a_session_and_a_session_wins() {
+        let registry = WsRegistry::new();
+        let (session, _rx) = make_session("node-c", NodeRole::NodeRoleThin);
+        registry.register_or_replace(session, Duration::ZERO).await;
+        let (tx, _upstream_rx) = mpsc::channel(1);
+        registry.set_upstream(Upstream {
+            node_id: "leader".into(),
+            tenant_id: "tenant-9".into(),
+            sender: tx,
+        });
+
+        let direct = registry.get_route("node-c").await.unwrap();
+        let via_leader = registry.get_route("node-elsewhere").await.unwrap();
+
+        assert_eq!((direct.peer.as_str(), direct.tenant_id.as_str()), ("node-c", "tenant-1"));
+        assert_eq!(
+            (via_leader.peer.as_str(), via_leader.tenant_id.as_str()),
+            ("leader", "tenant-9"),
+            "the ask is filed under the leader, whose session carries the answer"
+        );
+
+        registry.clear_upstream();
+        assert!(registry.get_route("node-elsewhere").await.is_none());
     }
 
     #[tokio::test]

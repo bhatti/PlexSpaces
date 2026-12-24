@@ -611,3 +611,29 @@ mod at_least_once {
         assert!(err.to_string().contains("cannot persist"), "{err}");
     }
 }
+
+#[tokio::test]
+async fn block_policy_wakes_a_waiting_sender_when_the_durable_pump_frees_a_slot() {
+    use plexspaces_channel::mailbox::BackpressureStrategy;
+    let path = std::env::temp_dir().join(format!("block-{}.db", ulid::Ulid::new()));
+    let mut cfg = file_backed(path.to_str().unwrap());
+    cfg.capacity = 1;
+    cfg.backpressure_strategy = BackpressureStrategy::BackpressureStrategyBlock as i32;
+    // Far above the assertion below: only a wake from the release can finish in time.
+    cfg.block_timeout = Some(prost_types::Duration { seconds: 60, nanos: 0 });
+    let (mailbox, mut rx) = open(cfg).await;
+    let mailbox = std::sync::Arc::new(mailbox);
+    mailbox.enqueue(msg("first")).await.unwrap();
+    let sender = {
+        let mailbox = std::sync::Arc::clone(&mailbox);
+        tokio::spawn(async move { mailbox.enqueue(msg("second")).await })
+    };
+    assert_eq!(take(&mut rx, 1).await, ["first"]);
+    tokio::time::timeout(Duration::from_secs(10), sender)
+        .await
+        .expect("a freed durable slot wakes the blocked sender")
+        .unwrap()
+        .unwrap();
+    assert_eq!(take(&mut rx, 1).await, ["second"]);
+    let _ = std::fs::remove_file(path);
+}

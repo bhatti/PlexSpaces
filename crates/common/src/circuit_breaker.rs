@@ -79,6 +79,8 @@ struct CircuitBreakerState {
 
     // Half-open tracking
     half_open_requests: u32,
+    /// Bumped on every state change; a probe slot is released only in the epoch that took it.
+    epoch: u64,
 }
 
 impl CircuitBreakerState {
@@ -98,6 +100,7 @@ impl CircuitBreakerState {
             last_opened: None,
             last_closed: None,
             half_open_requests: 0,
+            epoch: 0,
         }
     }
 
@@ -111,8 +114,9 @@ impl CircuitBreakerState {
                     if let Some(opened_at) = self.last_opened {
                         let timeout_duration = Duration::from_secs(timeout.seconds as u64);
                         if opened_at.elapsed() >= timeout_duration {
-                            // Transition to half-open
+                            // Transition to half-open; this request is the first probe.
                             self.transition_to_half_open();
+                            self.half_open_requests = 1;
                             return true;
                         }
                     }
@@ -133,9 +137,10 @@ impl CircuitBreakerState {
         }
     }
 
-    /// Frees one half-open probe slot taken by `is_request_allowed`.
-    fn release_probe(&mut self) {
-        if self.state == CircuitState::CircuitStateHalfOpen {
+    /// Frees one half-open probe slot taken in `epoch`; a no-op once the state has moved on, so
+    /// a stale probe cannot free the slot of a newer one.
+    fn release_probe(&mut self, epoch: u64) {
+        if self.state == CircuitState::CircuitStateHalfOpen && self.epoch == epoch {
             self.half_open_requests = self.half_open_requests.saturating_sub(1);
         }
     }
@@ -268,6 +273,7 @@ impl CircuitBreakerState {
 
     /// Transition to open state
     fn transition_to_open(&mut self) {
+        self.epoch += 1;
         self.state = CircuitState::CircuitStateOpen;
         self.state_since = Instant::now();
         self.last_opened = Some(Instant::now());
@@ -277,6 +283,7 @@ impl CircuitBreakerState {
 
     /// Transition to half-open state
     fn transition_to_half_open(&mut self) {
+        self.epoch += 1;
         self.state = CircuitState::CircuitStateHalfOpen;
         self.state_since = Instant::now();
         self.consecutive_successes = 0;
@@ -286,6 +293,7 @@ impl CircuitBreakerState {
 
     /// Transition to closed state
     fn transition_to_closed(&mut self) {
+        self.epoch += 1;
         self.state = CircuitState::CircuitStateClosed;
         self.state_since = Instant::now();
         self.last_closed = Some(Instant::now());
@@ -368,17 +376,17 @@ impl CircuitBreaker {
         }
     }
 
-    /// `false` when the circuit is open (fail fast). In half-open this takes a probe slot that
-    /// must be settled by `record_success`, `record_failure` or `release_probe`.
-    pub async fn is_request_allowed(&self) -> bool {
+    /// `None` when the circuit is open (fail fast). Otherwise the epoch of the admission: in
+    /// half-open it took a probe slot that must be settled by `record_success`,
+    /// `record_failure` or `release_probe(epoch)`.
+    pub async fn admit(&self) -> Option<u64> {
         let mut state = self.state.write().await;
-        let allowed = state.is_request_allowed();
-
-        if !allowed {
+        if state.is_request_allowed() {
+            Some(state.epoch)
+        } else {
             state.rejected_requests += 1;
+            None
         }
-
-        allowed
     }
 
     /// Counts a success; enough half-open successes close the circuit.
@@ -394,18 +402,19 @@ impl CircuitBreaker {
     /// Gives back the half-open probe slot taken by an allowed request that ended without a
     /// success or failure verdict (cancelled, or rejected before reaching the peer). Without
     /// it such requests would use up the probe slots and the breaker could never close again.
-    /// A no-op outside the half-open state.
+    /// A no-op unless the breaker is still half-open in the `epoch` that admitted the request,
+    /// so a stale probe cannot free the slot of a newer one.
     ///
     /// Synchronous so it can run from `Drop`; when the state lock is momentarily held elsewhere
     /// the release is handed to the runtime instead.
-    pub fn release_probe(&self) {
+    pub fn release_probe(&self, epoch: u64) {
         if let Ok(mut state) = self.state.try_write() {
-            state.release_probe();
+            state.release_probe(epoch);
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let shared = self.state.clone();
-            runtime.spawn(async move { shared.write().await.release_probe() });
+            runtime.spawn(async move { shared.write().await.release_probe(epoch) });
         }
     }
 
@@ -473,7 +482,7 @@ mod tests {
         assert_eq!(circuit.get_state().await, CircuitState::CircuitStateOpen);
 
         // Requests should be rejected
-        assert!(!circuit.is_request_allowed().await);
+        assert!(circuit.admit().await.is_none());
     }
 
     #[tokio::test]
@@ -551,27 +560,62 @@ mod tests {
         circuit.trip().await;
         circuit.state.write().await.transition_to_half_open();
 
+        let mut epoch = 0;
         for _ in 0..5 {
-            assert!(circuit.is_request_allowed().await);
+            epoch = circuit.admit().await.expect("probe slot");
         }
         assert!(
-            !circuit.is_request_allowed().await,
+            circuit.admit().await.is_none(),
             "all probe slots are taken"
         );
 
-        circuit.release_probe();
+        circuit.release_probe(epoch);
         assert!(
-            circuit.is_request_allowed().await,
+            circuit.admit().await.is_some(),
             "a released slot is reusable"
         );
     }
 
     #[tokio::test]
+    async fn a_stale_probe_cannot_free_a_newer_probes_slot() {
+        let circuit = CircuitBreaker::new(CircuitBreakerConfig {
+            max_half_open_requests: 1,
+            ..create_test_config()
+        });
+        circuit.trip().await;
+        circuit.state.write().await.transition_to_half_open();
+        let stale = circuit.admit().await.expect("first probe");
+        // The circuit re-opens and half-opens again; a new probe holds the only slot.
+        circuit.trip().await;
+        circuit.state.write().await.transition_to_half_open();
+        circuit.admit().await.expect("newer probe");
+
+        circuit.release_probe(stale);
+
+        assert!(circuit.admit().await.is_none(), "the newer probe keeps its slot");
+    }
+
+    #[tokio::test]
     async fn releasing_a_probe_outside_half_open_changes_nothing() {
         let circuit = CircuitBreaker::new(create_test_config());
-        circuit.release_probe();
+        circuit.release_probe(0);
         assert_eq!(circuit.get_state().await, CircuitState::CircuitStateClosed);
-        assert!(circuit.is_request_allowed().await);
+        assert!(circuit.admit().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_request_that_ends_the_open_period_is_the_only_probe() {
+        let circuit = CircuitBreaker::new(CircuitBreakerConfig {
+            max_half_open_requests: 1,
+            timeout: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+            ..create_test_config()
+        });
+        circuit.trip().await;
+        // The open period has passed (no clock control in this crate).
+        circuit.state.write().await.last_opened = Instant::now().checked_sub(Duration::from_secs(2));
+
+        assert!(circuit.admit().await.is_some(), "first request probes");
+        assert!(circuit.admit().await.is_none(), "no second probe at once");
     }
 
     #[tokio::test]

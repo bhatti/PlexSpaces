@@ -80,13 +80,15 @@ use plexspaces_services::user_service::{ApiTokenRepository, ApiTokenRepositoryEr
 
 use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt};
 
-use crate::http_gateway::{identity_of, scoped_grpc_request};
+use crate::http_gateway::identity_of;
 use crate::http_jwt::{JwtClaims, JwtKeyPair};
 use crate::ws_registry::{
     AdmissionRefusal, Registration, SessionEnd, SessionEntryGuard, SessionLifecycle, SessionPermit,
     WsRegistry, WsSession,
 };
+use crate::ws_peer::ActorFrameHandler;
 use crate::ws_transport_client::WsPendingAsks;
+use plexspaces_ws_session::send_error;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // State
@@ -355,6 +357,7 @@ async fn ws_upgrade_handler(
     State(state): State<WsRouteState>,
     claims: Option<Extension<JwtClaims>>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     // The session keeps the verified identity (tenant, user, admin flag, namespace grant) of the
@@ -374,6 +377,7 @@ async fn ws_upgrade_handler(
         state.auth_disabled,
         claims.map(|Extension(claims)| claims),
         &headers,
+        query.as_deref(),
     ) {
         Ok(tid) => tid,
         Err((status, msg)) => {
@@ -459,12 +463,15 @@ fn session_user_id(auth_disabled: bool, claims: Option<&JwtClaims>) -> Option<St
 ///
 /// With authentication on, the tenant of the claims the middleware verified; no claims means
 /// the middleware was bypassed, so the upgrade fails closed with 401. With authentication off,
-/// the `x-tenant-id` header (empty when absent); a header that is not a valid value is a 400,
-/// never an empty tenant.
+/// the `x-tenant-id` header, or [`NO_AUTH_TENANT_ID`] when it is absent or empty (the tenant of
+/// every other request of an auth-off node); a header that is not a valid value is a 400. A
+/// client that cannot set headers (a browser) names the tenant in the `?tenant=` query
+/// parameter instead; the header wins when both are present.
 fn upgrade_tenant_id(
     auth_disabled: bool,
     claims: Option<JwtClaims>,
     headers: &axum::http::HeaderMap,
+    query: Option<&str>,
 ) -> Result<String, (StatusCode, String)> {
     if !auth_disabled {
         return claims.map(|claims| claims.tenant_id).ok_or_else(|| {
@@ -474,33 +481,31 @@ fn upgrade_tenant_id(
             )
         });
     }
-    match headers.get(plexspaces_common::TENANT_HEADER) {
-        None => {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!("WS upgrade with auth disabled and no x-tenant-id header");
-            }
-            Ok(String::new())
-        }
-        Some(value) => {
-            let tenant = value.to_str().map(str::to_string).map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "x-tenant-id is not a valid header value".to_string(),
-                )
-            })?;
-            // An empty tenant stays allowed (the id then reads `thin::{client}`); the tenant is
-            // part of the node id, so it must obey the same rule as every other tenant name.
-            if !tenant.is_empty() {
-                plexspaces_common::validate_tenant_name(&tenant, false).map_err(|error| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        format!("x-tenant-id is not a valid tenant: {error}"),
-                    )
-                })?;
-            }
-            Ok(tenant)
-        }
+    let tenant = match headers.get(plexspaces_common::TENANT_HEADER) {
+        None => query
+            .into_iter()
+            .flat_map(|q| url::form_urlencoded::parse(q.as_bytes()))
+            .find(|(key, _)| key == "tenant")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default(),
+        Some(value) => value.to_str().map(str::to_string).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "x-tenant-id is not a valid header value".to_string(),
+            )
+        })?,
+    };
+    if tenant.is_empty() {
+        return Ok(plexspaces_common::NO_AUTH_TENANT_ID.to_string());
     }
+    // The tenant is part of the node id, so it must obey the same rule as every other tenant name.
+    plexspaces_common::validate_tenant_name(&tenant, false).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("x-tenant-id is not a valid tenant: {error}"),
+        )
+    })?;
+    Ok(tenant)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -584,13 +589,26 @@ async fn handle_ws_connection(
     let (close_tx, close_rx) = oneshot::channel();
     let mut writer_handle = spawn_writer(ws_sender, rx, close_rx);
 
+    // The peer's tells and asks run on their own task, never on the reader: a handler that asks
+    // through this same session needs the reader to read the answer.
+    let (inbox, inbox_task) = plexspaces_ws_session::spawn_inbox(
+        Arc::new(ActorFrameHandler {
+            actor_service: state.actor_service.clone(),
+            tenant_id: tenant_id.clone(),
+            identity: identity.clone(),
+            auth_enabled: !state.auth_disabled,
+        }),
+        tx.clone(),
+        plexspaces_ws_session::INBOX_CAPACITY,
+    );
+
     // ── Step 5: Reader loop — processes incoming frames until the session must end ──
     let frames_from = FrameSession {
         node_id: &node_id,
         session_id: &session_id,
         tenant_id: &tenant_id,
         tx: &tx,
-        identity: &identity,
+        inbox: &inbox,
     };
     let reason = read_frames(&mut ws_receiver, &frames_from, cutoff, &state).await;
 
@@ -599,6 +617,7 @@ async fn handle_ws_connection(
         deliver_close(close_tx, frame, &mut writer_handle).await;
     }
     close_session(&state, membership, &node_id, &session_id).await;
+    inbox_task.abort();
     writer_handle.abort();
     record_session_closed(&node_id, reason);
 }
@@ -899,7 +918,8 @@ struct FrameSession<'a> {
     session_id: &'a str,
     tenant_id: &'a str,
     tx: &'a mpsc::Sender<Vec<u8>>,
-    identity: &'a axum::http::HeaderMap,
+    /// Where this session's tells and asks are handled.
+    inbox: &'a plexspaces_ws_session::Inbox,
 }
 
 /// Decodes a binary frame and dispatches it; an undecodable one is answered with an error frame.
@@ -1063,8 +1083,7 @@ async fn close_session(
     // and a replacement only signal it), so no successor exists whose asks this could cancel.
     state
         .pending_asks
-        .cancel_for_node(node_id, "WS session closed")
-        .await;
+        .cancel_for_node(node_id, "WS session closed");
     if let Some(membership) = membership {
         membership.end().await;
     }
@@ -1245,22 +1264,38 @@ async fn send_ws_error(
 async fn dispatch_frame(frame: WsFrame, session: &FrameSession<'_>, state: &WsRouteState) {
     let request_id = frame.request_id.clone();
     let node_id = session.node_id;
+    // Tell, Ask, AskResponse and answers to our asks are the same on both ends (`ws_peer`).
+    let Some(frame) = plexspaces_ws_session::route_frame(frame, node_id, &state.pending_asks, session.inbox) else {
+        return;
+    };
     match frame.payload {
-        Some(ws_frame::Payload::Tell(req)) => {
-            handle_tell(request_id, req, session, state).await;
-        }
-        Some(ws_frame::Payload::Ask(req)) => {
-            handle_ask(request_id, req, session, state).await;
-        }
-        Some(ws_frame::Payload::AskResponse(resp)) => {
-            // Response from a remote node to an outbound ask
-            state.pending_asks.resolve(node_id, &request_id, resp).await;
-        }
         Some(ws_frame::Payload::Heartbeat(_hb)) => {
             handle_heartbeat(request_id, session, state).await;
         }
         Some(ws_frame::Payload::NodePing(req)) => {
             handle_node_ping(request_id, req.sequence_number, session, state).await;
+        }
+        Some(ws_frame::Payload::MetricsReport(report)) => {
+            let outcome = state.ws_registry.record_worker_metrics(
+                node_id,
+                session.session_id,
+                report.part,
+                report.last,
+                report.prometheus_text,
+            );
+            if outcome == crate::ws_registry::MetricsPart::TooLarge {
+                warn!(node_id, "WS metrics report over the size cap dropped");
+            }
+            metrics::counter!(
+                "plexspaces_ws_worker_metrics_parts_total",
+                "outcome" => match outcome {
+                    crate::ws_registry::MetricsPart::Stored => "stored",
+                    crate::ws_registry::MetricsPart::Complete => "complete",
+                    crate::ws_registry::MetricsPart::Dropped => "dropped",
+                    crate::ws_registry::MetricsPart::TooLarge => "too_large",
+                }
+            )
+            .increment(1);
         }
         Some(ws_frame::Payload::MetricsRequest(_)) => {
             if tracing::enabled!(tracing::Level::DEBUG) {
@@ -1270,7 +1305,11 @@ async fn dispatch_frame(frame: WsFrame, session: &FrameSession<'_>, state: &WsRo
         Some(ws_frame::Payload::NodeRegister(_)) => {
             warn!(node_id, "WS duplicate node_register frame ignored");
         }
-        None
+        // Handled by `dispatch_actor_frame` above; named so a new frame type fails to compile here.
+        Some(ws_frame::Payload::Tell(_))
+        | Some(ws_frame::Payload::Ask(_))
+        | Some(ws_frame::Payload::AskResponse(_))
+        | None
         | Some(ws_frame::Payload::Error(_))
         | Some(ws_frame::Payload::NodeRegisterAck(_))
         | Some(ws_frame::Payload::TellResponse(_))
@@ -1383,147 +1422,6 @@ async fn resource_hints(
     guard.hints = fresh.clone();
     guard.refreshed_at = Instant::now();
     fresh
-}
-
-/// Handle a tell frame — fire-and-forget actor message.
-async fn handle_tell(
-    request_id: String,
-    req: plexspaces_proto::actor::v1::SendMessageRequest,
-    session: &FrameSession<'_>,
-    state: &WsRouteState,
-) {
-    use plexspaces_proto::actor::v1::actor_service_server::ActorService as ActorServiceTrait;
-
-    let FrameSession {
-        tenant_id,
-        tx,
-        identity,
-        ..
-    } = *session;
-    let namespace = req.namespace.clone();
-    let actor_type = req.actor_type.clone();
-    // A scope that is not a valid header value fails the tell (it is never sent unscoped).
-    let result = match scoped_grpc_request(
-        req,
-        tenant_id,
-        Some(&namespace),
-        identity,
-        !state.auth_disabled,
-    ) {
-        Ok(grpc_req) => ActorServiceTrait::send_message(&*state.actor_service, grpc_req).await,
-        Err(status) => Err(status),
-    };
-
-    match result {
-        Ok(_) => {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!(
-                    "WS tell dispatched: actor_type={}, request_id={}",
-                    actor_type, request_id
-                );
-            }
-        }
-        Err(status) => {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!(
-                    "WS tell failed: actor_type={}, status={}",
-                    actor_type,
-                    status.message()
-                );
-            }
-            let _ = send_error(tx, &request_id, status.code() as u32, status.message()).await;
-        }
-    }
-}
-
-/// Handle an ask frame — request-reply actor message, send response back.
-async fn handle_ask(
-    request_id: String,
-    req: plexspaces_proto::actor::v1::AskReplyRequest,
-    session: &FrameSession<'_>,
-    state: &WsRouteState,
-) {
-    use plexspaces_proto::actor::v1::actor_service_server::ActorService as ActorServiceTrait;
-
-    let FrameSession {
-        tenant_id,
-        tx,
-        identity,
-        ..
-    } = *session;
-    let namespace = req.namespace.clone();
-    let actor_type = req.actor_type.clone();
-
-    // A scope that is not a valid header value fails the ask (it is never sent unscoped).
-    let result = match scoped_grpc_request(
-        req,
-        tenant_id,
-        Some(&namespace),
-        identity,
-        !state.auth_disabled,
-    ) {
-        Ok(grpc_req) => ActorServiceTrait::ask_reply(&*state.actor_service, grpc_req)
-            .await
-            .map(tonic::Response::into_inner),
-        Err(status) => Err(status),
-    };
-    if let Err(status) = &result {
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(
-                "WS ask failed: actor_type={}, status={}",
-                actor_type,
-                status.message()
-            );
-        }
-    }
-    // Awaiting send, unlike heartbeat acks and pongs: an ask reply must not be dropped.
-    let _ = tx
-        .send(ask_response_frame(request_id, result).encode_to_vec())
-        .await;
-}
-
-/// The frame answering an ask: the reply, or an unsuccessful reply carrying the status message.
-/// Either way it carries the WS-layer `request_id` (the gRPC layer may set its own).
-fn ask_response_frame(
-    request_id: String,
-    result: Result<plexspaces_proto::actor::v1::AskReplyResponse, tonic::Status>,
-) -> WsFrame {
-    let response = match result {
-        Ok(mut resp) => {
-            resp.request_id = request_id.clone();
-            resp
-        }
-        Err(status) => plexspaces_proto::actor::v1::AskReplyResponse {
-            request_id: request_id.clone(),
-            success: false,
-            error_message: status.message().to_string(),
-            ..Default::default()
-        },
-    };
-    WsFrame {
-        request_id,
-        payload: Some(ws_frame::Payload::AskResponse(response)),
-    }
-}
-
-/// Send an error frame to the client.
-/// `request_id` echoes the frame that triggered the error so clients can correlate
-/// it to an in-flight ask/tell on a multiplexed connection.
-async fn send_error(
-    tx: &mpsc::Sender<Vec<u8>>,
-    request_id: &str,
-    code: u32,
-    message: &str,
-) -> Result<(), ()> {
-    let frame = WsFrame {
-        request_id: request_id.to_string(),
-        payload: Some(ws_frame::Payload::Error(WsError {
-            request_id: request_id.to_string(),
-            code,
-            message: message.to_string(),
-        })),
-    };
-    tx.send(frame.encode_to_vec()).await.map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -2056,46 +1954,38 @@ mod tests {
     }
 
     #[test]
-    fn ask_response_frame_carries_the_ws_request_id_for_replies_and_failures() {
-        use plexspaces_proto::actor::v1::AskReplyResponse;
-
-        let reply = AskReplyResponse {
-            request_id: "grpc-id".into(),
-            success: true,
-            ..Default::default()
-        };
-        let failure = tonic::Status::not_found("no such actor");
-        for (result, success, error_message) in [
-            (Ok(reply), true, ""),
-            (Err(failure), false, "no such actor"),
-        ] {
-            let frame = ask_response_frame("ws-id".into(), result);
-            assert_eq!(frame.request_id, "ws-id");
-            let Some(ws_frame::Payload::AskResponse(resp)) = frame.payload else {
-                panic!("expected an ask response payload");
-            };
-            assert_eq!(resp.request_id, "ws-id");
-            assert_eq!(resp.success, success);
-            assert_eq!(resp.error_message, error_message);
-        }
-    }
-
-    #[test]
     fn upgrade_tenant_id_with_auth_disabled_uses_header() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-tenant-id", "my-tenant".parse().unwrap());
 
         assert_eq!(
-            upgrade_tenant_id(true, None, &headers).unwrap(),
+            upgrade_tenant_id(true, None, &headers, None).unwrap(),
             "my-tenant"
         );
     }
 
     #[test]
-    fn upgrade_tenant_id_with_auth_disabled_no_header_returns_empty() {
+    fn upgrade_tenant_id_with_auth_disabled_takes_the_query_tenant_and_the_header_wins() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(
+            upgrade_tenant_id(true, None, &headers, Some("token=x&tenant=acme")).unwrap(),
+            "acme"
+        );
+        headers.insert("x-tenant-id", "from-header".parse().unwrap());
+        assert_eq!(
+            upgrade_tenant_id(true, None, &headers, Some("tenant=acme")).unwrap(),
+            "from-header"
+        );
+    }
+
+    #[test]
+    fn upgrade_tenant_id_with_auth_disabled_no_header_is_the_no_auth_tenant() {
         let headers = axum::http::HeaderMap::new();
 
-        assert_eq!(upgrade_tenant_id(true, None, &headers).unwrap(), "");
+        assert_eq!(
+            upgrade_tenant_id(true, None, &headers, None).unwrap(),
+            plexspaces_common::NO_AUTH_TENANT_ID
+        );
     }
 
     #[test]
@@ -2106,7 +1996,7 @@ mod tests {
             axum::http::HeaderValue::from_bytes(b"caf\xe9").unwrap(),
         );
 
-        let (status, _) = upgrade_tenant_id(true, None, &headers).unwrap_err();
+        let (status, _) = upgrade_tenant_id(true, None, &headers, None).unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
@@ -2116,19 +2006,23 @@ mod tests {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert("x-tenant-id", bad.parse().unwrap());
 
-            let (status, _) = upgrade_tenant_id(true, None, &headers).unwrap_err();
+            let (status, _) = upgrade_tenant_id(true, None, &headers, None).unwrap_err();
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
         let mut headers = axum::http::HeaderMap::new();
+        // An empty header is no tenant at all.
         headers.insert("x-tenant-id", "".parse().unwrap());
-        assert_eq!(upgrade_tenant_id(true, None, &headers).unwrap(), "");
+        assert_eq!(
+            upgrade_tenant_id(true, None, &headers, None).unwrap(),
+            plexspaces_common::NO_AUTH_TENANT_ID
+        );
     }
 
     #[test]
     fn upgrade_tenant_id_with_auth_enabled_and_no_claims_is_unauthorized() {
         let headers = axum::http::HeaderMap::new();
 
-        let (status, _) = upgrade_tenant_id(false, None, &headers).unwrap_err();
+        let (status, _) = upgrade_tenant_id(false, None, &headers, None).unwrap_err();
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -2151,7 +2045,7 @@ mod tests {
         headers.insert("x-tenant-id", "victim".parse().unwrap());
 
         assert_eq!(
-            upgrade_tenant_id(false, Some(claims), &headers).unwrap(),
+            upgrade_tenant_id(false, Some(claims), &headers, None).unwrap(),
             "tenant-1"
         );
     }
@@ -2229,13 +2123,23 @@ mod tests {
         };
         let identity = identity_of(Some(claims));
 
-        let (tx, _) = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap();
+        let tx = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap().sender;
+        let (inbox, _handler) = plexspaces_ws_session::spawn_inbox(
+            Arc::new(ActorFrameHandler {
+                actor_service: state.actor_service.clone(),
+                tenant_id: claims.tenant_id.clone(),
+                identity,
+                auth_enabled: !state.auth_disabled,
+            }),
+            tx.clone(),
+            plexspaces_ws_session::INBOX_CAPACITY,
+        );
         let session = FrameSession {
             node_id: BRIDGE_NODE,
             session_id: "bridge-session",
             tenant_id: &claims.tenant_id,
             tx: &tx,
-            identity: &identity,
+            inbox: &inbox,
         };
 
         dispatch_frame(frame, &session, &state).await;
@@ -2738,14 +2642,23 @@ mod tests {
     #[tokio::test]
     async fn a_heartbeat_of_a_session_that_lost_its_id_is_not_acked() {
         let (state, mut answers) = bridge_state().await;
-        let (tx, _) = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap();
-        let identity = axum::http::HeaderMap::new();
+        let tx = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap().sender;
+        let (inbox, _handler) = plexspaces_ws_session::spawn_inbox(
+            Arc::new(ActorFrameHandler {
+                actor_service: state.actor_service.clone(),
+                tenant_id: "t1".to_string(),
+                identity: axum::http::HeaderMap::new(),
+                auth_enabled: !state.auth_disabled,
+            }),
+            tx.clone(),
+            plexspaces_ws_session::INBOX_CAPACITY,
+        );
         let stale = FrameSession {
             node_id: BRIDGE_NODE,
             session_id: "an-ended-session",
             tenant_id: "t1",
             tx: &tx,
-            identity: &identity,
+            inbox: &inbox,
         };
 
         handle_heartbeat("r-1".to_string(), &stale, &state).await;

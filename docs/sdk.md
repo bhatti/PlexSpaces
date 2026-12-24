@@ -310,7 +310,7 @@ let ctx = RequestContext::new_without_auth("acme".to_string(), "orders".to_strin
 
 ### Reliable tell (outbox)
 
-`tell_reliable(&ctx, &service_locator, &actor_id, message, &*outbox_channel)` tries a normal `tell` first. On any failure (mailbox full, actor not found, network error) it stores the message in the outbox channel for an `OutboxRelay` to retry. It returns `Ok(true)` when delivered directly, `Ok(false)` when stored, and an error only when both fail. Related exports: `OutboxRelay`, `PartitionedOutboxRelay`, `outbox_limiter`, `default_outbox_limiter`. Delivery is at-least-once, so receivers must tolerate duplicates ([durability](durability.md#delivery-semantics)).
+`tell_reliable(&ctx, &service_locator, &actor_id, message, &*outbox_channel)` delivers a local target directly only (a full mailbox returns `MailboxFull`, nothing is stored). For a remote target it tries a normal `tell` and, when the node is unreachable (circuit open or transient failure), stores the message in the outbox channel for an `OutboxRelay` to retry; permanent errors are returned ([policy and ordering](message-routing.md#reliable-delivery-tell_reliable-and-the-outbox)). It returns `Ok(true)` when delivered directly, `Ok(false)` when stored, and an error only when both fail. Related exports: `OutboxRelay`, `PartitionedOutboxRelay`, `outbox_limiter`, `default_outbox_limiter`. Delivery is at-least-once, so receivers must tolerate duplicates ([durability](durability.md#delivery-semantics)).
 
 ### Durable side effects (Rust ctx.run)
 

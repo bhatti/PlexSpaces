@@ -639,6 +639,13 @@ message RuntimeConfig {
 
   // Per-scope limits on background tasks; unset means every default of TaskQuotaConfig.
   TaskQuotaConfig task_quota = 28 [(google.api.field_behavior) = OPTIONAL];
+
+  // Connection of a thin node to its leader. Present = the node dials out after its services start.
+  GatewayConfig gateway = 29 [(google.api.field_behavior) = OPTIONAL];
+
+  // Which services the node starts. Unset = the FULL profile (everything this node did before the
+  // setting existed).
+  ServicesConfig services = 30 [(google.api.field_behavior) = OPTIONAL];
 }
 
 // Settings of the node outbox relay (`runtime.outbox`).
@@ -665,6 +672,10 @@ message OutboxRuntimeConfig {
   plexspaces.common.v1.RetryPolicy retry_policy = 7;
   // Channel provider holding the outbox rows. Empty = the node's shared database.
   string channel_provider = 8 [(buf.validate.field).string.max_len = 64];
+  // Reliable-send policy for remote targets (circuit breaker per node, spill mode and cap).
+  // Unset = default breaker (5 failures, 30 s) and spill when unavailable. Applies to the
+  // registry even when `enabled` is false: the breaker guards every remote send.
+  plexspaces.outbox.v1.DeliveryPolicy delivery = 9;
 }
 
 // One background task queue (`runtime.tasks`).
@@ -924,6 +935,85 @@ message StaticDirMount {
 
   // Local filesystem directory to serve (must exist at startup)
   string fs_path = 2;
+}
+
+// How a thin node reaches its leader.
+//
+// The node opens ONE outbound WebSocket and every send, reply and heartbeat rides it in both
+// directions, so the node can sit behind a firewall and accept no inbound connection
+// (docs/websocket.md). The leader routes the node's sends to any other node.
+message GatewayConfig {
+  // WebSocket URL of the leader, e.g. "wss://leader.example:8001/ws".
+  string ws_url = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (buf.validate.field).string = {min_len: 1, max_len: 2048, pattern: "^wss?://.+"}
+  ];
+
+  // File holding the JWT for the leader. It is read on every (re)connect, so a rotated or
+  // refreshed token (for example a mounted Kubernetes secret) is used without a restart.
+  // Empty: the leader runs without authentication.
+  string jwt_token_file = 2 [(buf.validate.field).string.max_len = 4096];
+
+  // Tenant of the node. The node's id becomes `thin:{tenant_id}:{node.id}`, the id the leader
+  // names the session by, so the leader's actors can address this node. It is also sent as the
+  // `x-tenant-id` upgrade header, which the leader reads only with authentication off; with it on
+  // the token names the tenant and the leader refuses a different one.
+  string tenant_id = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (buf.validate.field).string = {min_len: 1, max_len: 128}
+  ];
+
+  // First wait before reconnecting after the session is lost (default 1s). The wait doubles with
+  // random jitter up to `reconnect_max_delay`.
+  google.protobuf.Duration reconnect_initial_delay = 4 [
+    (buf.validate.field).duration = {gte: {nanos: 10000000}, lte: {seconds: 3600}}
+  ];
+
+  // Longest wait between reconnect attempts (default 30s).
+  google.protobuf.Duration reconnect_max_delay = 5 [
+    (buf.validate.field).duration = {gte: {nanos: 10000000}, lte: {seconds: 3600}}
+  ];
+
+  // How often the node sends its metrics (Prometheus text) to the leader over the session
+  // (default 15s). A node without a listener has no `/metrics` port; the leader serves these
+  // series on its own endpoint, labelled `thin_node`. Unset or the default: on; there is no off
+  // switch, a worker's series are its only way out.
+  google.protobuf.Duration metrics_report_interval = 6 [
+    (buf.validate.field).duration = {gte: {seconds: 1}, lte: {seconds: 3600}}
+  ];
+}
+
+// Which services a node starts: a profile, and per-service overrides of it.
+//
+// A thin worker (docs/websocket.md, "A node behind a firewall") keeps the actor runtime, the
+// outbox, the local stores and the object store, and drops what only serves inbound callers.
+message ServicesConfig {
+  // The starting point. Unset = FULL.
+  ServiceProfile profile = 1;
+
+  // The single listening port: the gRPC server, the HTTP/WebSocket routes, blob REST and the
+  // dashboard. Off, the node listens on no port at all and needs `gateway` to be reachable.
+  // Unset = the profile's choice.
+  optional bool listener = 2;
+
+  // Cluster membership probing (SWIM) and the connections to seed nodes. Unset = the profile's
+  // choice.
+  optional bool swim = 3;
+
+  // The object store service. A worker may need it, for example to fetch its configuration.
+  // Unset = the profile's choice.
+  optional bool blob = 4;
+}
+
+// A named set of services.
+enum ServiceProfile {
+  // Same as FULL.
+  SERVICE_PROFILE_UNSPECIFIED = 0;
+  // Every service: the listener, SWIM and the object store.
+  SERVICE_PROFILE_FULL = 1;
+  // A node that dials out to its leader and listens on nothing: no listener and no SWIM; the
+  // object store stays.
+  SERVICE_PROFILE_THIN_WORKER = 2;
 }
 
 // gRPC server configuration

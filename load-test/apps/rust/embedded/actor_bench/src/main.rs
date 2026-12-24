@@ -796,6 +796,8 @@ async fn outbox(port: u16, messages: usize) -> Value {
     Value::Object(result)
 }
 
+mod delivery;
+
 // ─── report ──────────────────────────────────────────────────────────────────
 
 fn us(v: &Value, key: &str) -> String {
@@ -894,6 +896,35 @@ fn print_report(report: &Value) {
             );
         }
     }
+    if let Some(scenarios) = report.get("delivery").and_then(Value::as_object) {
+        println!("\nDELIVERY  (per_sec is end to end; x = baseline per_sec / case per_sec; cpu shown for runs of 1 s or more)");
+        for (scenario, cases) in scenarios {
+            let Some(cases) = cases.as_array() else { continue };
+            let base = cases.first().and_then(|c| c["per_sec"].as_f64()).unwrap_or(0.0);
+            println!("  {scenario}");
+            for c in cases {
+                let per_sec = c["per_sec"].as_f64().unwrap_or(0.0);
+                let versus = if c["kind"] == "handwritten" && std::ptr::eq(c, &cases[0]) {
+                    "baseline".to_string()
+                } else {
+                    format!("{:.1}x", base / per_sec.max(f64::MIN_POSITIVE))
+                };
+                let cpu = c["wall_secs"].as_f64().filter(|w| *w >= 1.0).and_then(|_| c["cpu_us_per_message"].as_f64());
+                println!(
+                    "    {:<12} {:<22} {:<30} {:>11.0}/s {:>9}  cpu {:>8}  p50 {:>9} p99 {:>9}",
+                    c["kind"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""), c["config"].as_str().unwrap_or(""),
+                    per_sec, versus, cpu.map_or("-".into(), |v| format!("{v:.2}µs")),
+                    us(&c["send_latency"], "p50_us"), us(&c["send_latency"], "p99_us"),
+                );
+                if let Some(events) = c["events_per_sec"].as_f64() {
+                    println!("    {:<12} {:>86.0} events/s", "", events);
+                }
+                if let Some(n) = c["connection_attempts"].as_u64() {
+                    println!("    {:<12} connection attempts while open: {n}", "");
+                }
+            }
+        }
+    }
     println!();
 }
 
@@ -970,6 +1001,9 @@ async fn main() {
     }
     if wants("outbox") {
         report.insert("outbox".into(), outbox(options.port + 1, options.messages).await);
+    }
+    if wants("delivery") {
+        report.insert("delivery".into(), delivery::delivery(options.port + 2).await);
     }
 
     let report = Value::Object(report);

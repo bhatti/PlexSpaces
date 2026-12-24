@@ -30,6 +30,8 @@ use plexspaces_proto::common::v1::Message;
 use ulid::Ulid;
 
 use super::metrics::{AskFailure, TellReliableOutcome};
+use super::remote_delivery::SpillKey;
+use crate::actor_context::ActorSendError;
 use super::{ActorRegistry, ActorRegistryError};
 use crate::pending_asks::RegisterError;
 use crate::{ActorId, PendingAsks, RequestContext, RequestContextExt};
@@ -68,6 +70,30 @@ impl ActorRegistry {
     pub fn remote_hop_error(target: &ActorId, error: impl std::fmt::Display) -> ActorRegistryError {
         tracing::debug!(target = %target, error = %error, "remote hop failed");
         ActorRegistryError::RemoteNodeUnavailable
+    }
+
+    /// Control messages (`__` prefix) are reserved for the framework.
+    fn reject_control_message(message: &Message) -> Result<(), ActorRegistryError> {
+        if crate::actor_monitor::is_ctrl_message(&message.message_type) {
+            return Err(ActorRegistryError::InvalidOperation(
+                "control messages are reserved for the framework",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Namespace-grant checks of the target and of the claimed sender, before any hop.
+    fn authorize_send(
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: &Message,
+    ) -> Result<(), ActorRegistryError> {
+        Self::authorize_target_namespace(ctx, actor_id)?;
+        if !crate::actor_visibility::claimed_sender_reachable_for_messaging(ctx, &message.sender_id)
+        {
+            return Err(ActorRegistryError::NamespaceNotAllowed);
+        }
+        Ok(())
     }
 
     /// Refuses a send or link whose target namespace the sender's grant does not cover.
@@ -115,11 +141,7 @@ impl ActorRegistry {
         actor_id: &ActorId,
         message: Message,
     ) -> Result<(), ActorRegistryError> {
-        if crate::actor_monitor::is_ctrl_message(&message.message_type) {
-            return Err(ActorRegistryError::InvalidOperation(
-                "control messages are reserved for the framework",
-            ));
-        }
+        Self::reject_control_message(&message)?;
         self.tell_framework(ctx, actor_id, message).await
     }
 
@@ -131,19 +153,15 @@ impl ActorRegistry {
         actor_id: &ActorId,
         message: Message,
     ) -> Result<(), ActorRegistryError> {
-        Self::authorize_target_namespace(ctx, actor_id)?;
-        if !crate::actor_visibility::claimed_sender_reachable_for_messaging(ctx, &message.sender_id)
-        {
-            return Err(ActorRegistryError::NamespaceNotAllowed);
-        }
+        Self::authorize_send(ctx, actor_id, &message)?;
         let is_remote = self.is_remote(ctx, actor_id).await;
 
         let result = if is_remote {
-            let svc = self.actor_service.read().await.clone();
-            svc.send(ctx, actor_id.as_ref(), message)
-                .await
-                .map(|_| ())
-                .map_err(|e| Self::remote_hop_error(actor_id, e))
+            match self.remote_hop(ctx, actor_id, message).await {
+                Hop::Delivered => Ok(()),
+                // One fixed error for every failed hop: see `remote_hop`.
+                Hop::Unreachable | Hop::Rejected(_) => Err(ActorRegistryError::RemoteNodeUnavailable),
+            }
         } else {
             self.dispatch_local_message(ctx, actor_id, message).await
         };
@@ -153,12 +171,216 @@ impl ActorRegistry {
         result
     }
 
-    /// Store-and-forward tell: tries [`Self::tell`], and on any error (mailbox full, actor
-    /// missing, network down) enqueues the message to `outbox_channel` for an `OutboxRelay` to
-    /// retry later.
+    /// One remote hop, guarded by the node's circuit breaker: an open circuit fails at once
+    /// without a connection attempt. Only an unreachable node counts against the circuit; an
+    /// answer about the actor (even a refusal) means the node is up.
+    async fn remote_hop(&self, ctx: &RequestContext, actor_id: &ActorId, message: Message) -> Hop {
+        let Some(probe) = self.remote_delivery.admit(actor_id.node_id()).await else {
+            return Hop::Unreachable;
+        };
+        let svc = self.actor_service.read().await.clone();
+        match svc.send(ctx, actor_id.as_ref(), message).await {
+            Ok(_) => {
+                probe.reachable().await;
+                Hop::Delivered
+            }
+            Err(error) => {
+                let hop = match &error {
+                    ActorSendError::Unavailable(_) => Hop::Unreachable,
+                    ActorSendError::NotFound(_) => {
+                        Hop::Rejected(ActorRegistryError::ActorNotFound(actor_id.to_string()))
+                    }
+                    ActorSendError::Failed(_) => Hop::Rejected(ActorRegistryError::SendFailed(
+                        "the remote node refused the message".to_string(),
+                    )),
+                };
+                match hop {
+                    Hop::Unreachable => probe.unreachable().await,
+                    _ => probe.reachable().await,
+                }
+                tracing::debug!(target = %actor_id, %error, "remote hop failed");
+                hop
+            }
+        }
+    }
+
+    /// Reliable tell to a LOCAL actor: direct only. A full mailbox goes back to the caller, since
+    /// storing the message would hide the backpressure and reorder it behind later sends.
+    async fn tell_local_reliable(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+    ) -> Result<bool, ActorRegistryError> {
+        let metrics = self.scope_metrics(ctx, actor_id);
+        match self.tell(ctx, actor_id, message).await {
+            Ok(()) => {
+                metrics.record_tell_reliable(TellReliableOutcome::Direct);
+                Ok(true)
+            }
+            Err(e) => {
+                metrics.record_tell_reliable(match e {
+                    ActorRegistryError::MailboxFull { .. } => TellReliableOutcome::RejectedLocalFull,
+                    _ => TellReliableOutcome::Failed,
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// The one decision behind both reliable variants (they differ only in `store`).
+    ///
+    /// Local target: direct only. Remote target: direct while the node's circuit is closed and
+    /// its backlog (if any) is empty; stored when the node is unreachable; a refusal by the node
+    /// is returned, never stored, because a retry cannot change it.
+    async fn reliable_send(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+        store: SpillStore<'_>,
+    ) -> Result<bool, ActorRegistryError> {
+        Self::reject_control_message(&message)?;
+        if !self.is_remote(ctx, actor_id).await {
+            return self.tell_local_reliable(ctx, actor_id, message).await;
+        }
+        // Boxed: the remote path's state is large and the local path (the hot one) never runs it.
+        Box::pin(self.reliable_send_remote(ctx, actor_id, message, store)).await
+    }
+
+    /// The remote half of [`Self::reliable_send`].
+    async fn reliable_send_remote(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+        store: SpillStore<'_>,
+    ) -> Result<bool, ActorRegistryError> {
+        Self::authorize_send(ctx, actor_id, &message)?;
+        let metrics = self.scope_metrics(ctx, actor_id);
+        let key = SpillKey::new(ctx.tenant_id(), ctx.namespace(), actor_id.node_id());
+
+        if !self.queued_behind_backlog(ctx, actor_id, &key, &store).await {
+            // One copy: the hop consumes the message and a failed send must still be storable.
+            match self.remote_hop(ctx, actor_id, message.clone()).await {
+                Hop::Delivered => {
+                    metrics.record_tell(true);
+                    metrics.record_tell_reliable(TellReliableOutcome::Direct);
+                    return Ok(true);
+                }
+                Hop::Rejected(e) => {
+                    metrics.record_tell(false);
+                    metrics.record_tell_reliable(TellReliableOutcome::Failed);
+                    return Err(e);
+                }
+                Hop::Unreachable => metrics.record_tell(false),
+            }
+        }
+
+        let stored = self.spill(ctx, actor_id, message, &key, &store).await;
+        metrics.record_tell_reliable(match stored {
+            Ok(()) => TellReliableOutcome::Outbox,
+            Err(_) => TellReliableOutcome::Failed,
+        });
+        stored.map(|()| false)
+    }
+
+    /// True while `key` has stored messages that a new one must queue behind. Clears the flag
+    /// once the target node's stored messages are all delivered. An unreadable backlog counts as
+    /// one (storing keeps order; sending could overtake).
+    async fn queued_behind_backlog(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        key: &SpillKey,
+        store: &SpillStore<'_>,
+    ) -> bool {
+        if !self.remote_delivery.spill_active() {
+            return false;
+        }
+        let Some(epoch) = self.remote_delivery.spill_epoch(key) else {
+            return false;
+        };
+        match store.pending(ctx, actor_id).await {
+            Some(0) => {
+                self.remote_delivery.clear_spilled(key, epoch);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Stores a message for an unreachable node, within the policy's spill mode and cap.
+    async fn spill(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        mut message: Message,
+        key: &SpillKey,
+        store: &SpillStore<'_>,
+    ) -> Result<(), ActorRegistryError> {
+        if !self.remote_delivery.spill_allowed() {
+            return Err(ActorRegistryError::RemoteNodeUnavailable);
+        }
+        // A status error skips the cap: refusing to store would lose the message outright.
+        if let (Some(cap), Some(pending)) =
+            (self.remote_delivery.max_spill_messages(), store.pending(ctx, actor_id).await)
+        {
+            if pending >= cap {
+                return Err(ActorRegistryError::LimitReached(
+                    "the outbox holds the maximum of stored messages for unreachable nodes",
+                ));
+            }
+        }
+        if message.receiver_id.is_empty() {
+            message.receiver_id = actor_id.to_string();
+        }
+        self.limit_spill_age(&mut message);
+        store
+            .put(ctx, actor_id, message)
+            .await
+            .map_err(|e| {
+                ActorRegistryError::SendFailed(format!(
+                    "tell_reliable: node unreachable, outbox fallback also failed ({e})"
+                ))
+            })?;
+        self.remote_delivery.mark_spilled(key.clone());
+        Ok(())
+    }
+
+    /// Applies the policy's `max_spill_age` as the message's ttl, counted from now: the receiving
+    /// actor drops a message that waited longer. A ttl the message already carried keeps what
+    /// was left of it, because restamping the message would otherwise give it a fresh ttl.
+    fn limit_spill_age(&self, message: &mut Message) {
+        let Some(age) = self.remote_delivery.max_spill_age() else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let left = plexspaces_channel::mailbox::get_ttl(message).map(|own| {
+            let elapsed = message.timestamp.as_ref().map_or(Duration::ZERO, |stamp| {
+                let created = std::time::UNIX_EPOCH
+                    + Duration::new(stamp.seconds.max(0) as u64, stamp.nanos.clamp(0, 999_999_999) as u32);
+                now.duration_since(created).unwrap_or_default()
+            });
+            own.saturating_sub(elapsed)
+        });
+        let ttl = left.map_or(age, |left| left.min(age));
+        message.ttl = Some(prost_types::Duration {
+            seconds: ttl.as_secs() as i64,
+            nanos: ttl.subsec_nanos() as i32,
+        });
+        message.timestamp = Some(now.into());
+    }
+
+    /// Store-and-forward tell. A LOCAL target is delivered directly only: a full mailbox is
+    /// returned to the caller, never stored. A REMOTE target is sent directly while its node's
+    /// circuit is closed; when the node is unreachable the message is enqueued to
+    /// `outbox_channel` for an `OutboxRelay` to retry. A refusal by the node (unknown actor,
+    /// denied namespace) is returned, not stored. Stored and later direct messages stay in
+    /// order, as for [`tell_reliable_via_service`](Self::tell_reliable_via_service).
     ///
     /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in the outbox, and `Err`
-    /// only if both fail.
+    /// when neither works.
     ///
     /// # Examples
     /// ```rust,no_run
@@ -180,51 +402,21 @@ impl ActorRegistry {
         message: Message,
         outbox_channel: &dyn plexspaces_channel::Channel,
     ) -> Result<bool, ActorRegistryError> {
-        match self.tell(ctx, actor_id, message.clone()).await {
-            Ok(()) => {
-                self.scope_metrics(ctx, actor_id)
-                    .record_tell_reliable(TellReliableOutcome::Direct);
-                Ok(true)
-            }
-            Err(tell_err) => {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::debug!(
-                        actor_id = %actor_id,
-                        error = %tell_err,
-                        "tell_reliable: direct delivery failed, falling back to outbox"
-                    );
-                }
-
-                let mut outbox_msg = message;
-                if outbox_msg.receiver_id.is_empty() {
-                    outbox_msg.receiver_id = actor_id.to_string();
-                }
-
-                match outbox_channel.send(outbox_msg).await {
-                    Ok(_msg_id) => {
-                        self.scope_metrics(ctx, actor_id)
-                            .record_tell_reliable(TellReliableOutcome::Outbox);
-                        Ok(false)
-                    }
-                    Err(channel_err) => {
-                        self.scope_metrics(ctx, actor_id)
-                            .record_tell_reliable(TellReliableOutcome::Failed);
-                        Err(ActorRegistryError::SendFailed(format!(
-                            "tell_reliable: direct delivery failed ({}), outbox fallback also failed ({})",
-                            tell_err, channel_err
-                        )))
-                    }
-                }
-            }
-        }
+        self.reliable_send(ctx, actor_id, message, SpillStore::Channel(outbox_channel))
+            .await
     }
 
-    /// Like [`ActorRegistry::tell_reliable`], but the fallback is the node outbox: the message is
+    /// Like [`ActorRegistry::tell_reliable`], but the store is the node outbox: the message is
     /// stored durably under the actor's node and relayed with backoff, sooner when that node is
     /// seen reachable again. Delivery is at least once; see `OutboxService`.
     ///
-    /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in the outbox.
-    /// Returns `Err` only if both paths fail (including a disabled outbox).
+    /// Order: once a message of this tenant and namespace was stored for a node, later ones are
+    /// stored behind it until the scope's outbox has nothing pending (so a message sent after an
+    /// earlier one was stored never overtakes it; concurrent sends have no defined order).
+    ///
+    /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in the outbox. `Err` for a
+    /// refusal, a refused store (disabled outbox, spill cap, `SPILL_MODE_NEVER`) or an
+    /// unreachable node whose store failed.
     pub async fn tell_reliable_via_service(
         &self,
         ctx: &RequestContext,
@@ -232,43 +424,8 @@ impl ActorRegistry {
         message: Message,
         outbox: &dyn plexspaces_common::outbox_service::OutboxService,
     ) -> Result<bool, ActorRegistryError> {
-        match self.tell(ctx, actor_id, message.clone()).await {
-            Ok(()) => {
-                self.scope_metrics(ctx, actor_id)
-                    .record_tell_reliable(TellReliableOutcome::Direct);
-                Ok(true)
-            }
-            Err(tell_err) if !tell_err.is_transient() => {
-                self.scope_metrics(ctx, actor_id)
-                    .record_tell_reliable(TellReliableOutcome::Failed);
-                Err(tell_err)
-            }
-            Err(tell_err) => {
-                tracing::debug!(
-                    actor_id = %actor_id,
-                    error = %tell_err,
-                    "tell_reliable: direct delivery failed, falling back to the outbox service"
-                );
-                let mut outbox_msg = message;
-                if outbox_msg.receiver_id.is_empty() {
-                    outbox_msg.receiver_id = actor_id.to_string();
-                }
-                match outbox.enqueue(ctx, actor_id.node_id(), outbox_msg).await {
-                    Ok(_) => {
-                        self.scope_metrics(ctx, actor_id)
-                            .record_tell_reliable(TellReliableOutcome::Outbox);
-                        Ok(false)
-                    }
-                    Err(outbox_err) => {
-                        self.scope_metrics(ctx, actor_id)
-                            .record_tell_reliable(TellReliableOutcome::Failed);
-                        Err(ActorRegistryError::SendFailed(format!(
-                            "tell_reliable: direct delivery failed ({tell_err}), outbox fallback also failed ({outbox_err})"
-                        )))
-                    }
-                }
-            }
-        }
+        self.reliable_send(ctx, actor_id, message, SpillStore::Outbox(outbox))
+            .await
     }
 
     /// Whether `actor_id` must be reached through the actor service rather than a local
@@ -416,5 +573,50 @@ impl ActorRegistry {
     /// Starts the background sweep that expires stale `PendingAsks`. Call once at node startup.
     pub fn start_pending_asks_gc(registry: Arc<Self>) {
         PendingAsks::start_gc(&registry.pending_asks);
+    }
+}
+
+/// Outcome of one remote hop, typed so reliable send stores only for an unreachable node.
+enum Hop {
+    Delivered,
+    /// Circuit open, or the node or the route to it could not be reached.
+    Unreachable,
+    /// The node answered and refused; a retry cannot change that.
+    Rejected(ActorRegistryError),
+}
+
+/// Where a reliable send keeps a message for an unreachable node. The two variants share one
+/// decision (`reliable_send`) and differ only here.
+enum SpillStore<'a> {
+    /// Any channel the caller passes; its pending count is `ChannelStats::messages_pending`.
+    Channel(&'a dyn plexspaces_channel::Channel),
+    /// The node outbox: durable, relayed per node, and able to report its backlog.
+    Outbox(&'a dyn plexspaces_common::outbox_service::OutboxService),
+}
+
+impl SpillStore<'_> {
+    /// Messages stored for the target node (the outbox) or in the whole channel passed by the
+    /// caller (the `Channel` variant); `None` when unknown or not reported.
+    async fn pending(&self, ctx: &RequestContext, actor_id: &ActorId) -> Option<u64> {
+        match self {
+            Self::Channel(channel) => channel.get_stats().await.ok().map(|s| s.messages_pending),
+            Self::Outbox(outbox) => outbox.backlog(ctx, actor_id.node_id()).await.ok(),
+        }
+    }
+
+    async fn put(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        message: Message,
+    ) -> Result<(), String> {
+        match self {
+            Self::Channel(channel) => channel.send(message).await.map(|_| ()).map_err(|e| e.to_string()),
+            Self::Outbox(outbox) => outbox
+                .enqueue(ctx, actor_id.node_id(), message)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        }
     }
 }

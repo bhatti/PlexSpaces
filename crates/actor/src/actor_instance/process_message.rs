@@ -125,11 +125,12 @@ pub(super) fn report_after_method_error(
 impl MessageLoop {
     /// Processes one message through facets and behavior.
     ///
-    /// Borrows the message because the caller still needs it to settle it with the mailbox;
-    /// the handler gets one clone.
+    /// The caller still needs the message to settle it with the mailbox, which reads its id and
+    /// metadata only, so the payload is moved into the handler instead of copied (a batch is
+    /// the bulk of a message). The caller must not read the payload afterwards.
     pub(super) async fn process_message(
         &mut self,
-        message: &Message,
+        message: &mut Message,
     ) -> Result<(), MessageFailure> {
         let started = Instant::now();
         let slot = self.begin_message(message);
@@ -426,16 +427,25 @@ impl MessageLoop {
     /// the handler does.
     async fn dispatch_to_behavior(
         &mut self,
-        message: &Message,
+        message: &mut Message,
         replacement: Option<Vec<u8>>,
         facets_attached: bool,
         slot: MessageSlot,
         started: Instant,
     ) -> Result<(), MessageFailure> {
-        let mut delivered = message.clone();
-        if let Some(payload) = &replacement {
-            delivered.payload.clone_from(payload);
-        }
+        // After-hooks read the original payload, so a copy is kept only when facets are attached.
+        let delivered = if facets_attached {
+            let mut delivered = message.clone();
+            if let Some(payload) = &replacement {
+                delivered.payload.clone_from(payload);
+            }
+            delivered
+        } else {
+            let payload = std::mem::take(&mut message.payload);
+            let mut delivered = message.clone();
+            delivered.payload = payload; // no facet ran, so none replaced it
+            delivered
+        };
         let result = self.call_handler(message, delivered).await;
 
         if facets_attached {

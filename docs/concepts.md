@@ -184,7 +184,7 @@ One running PlexSpaces process. It hosts actors and serves gRPC, REST, WebSocket
 Deep pages: [Architecture](architecture.md), [Installation](installation.md), [CLI](cli.md).
 
 ### Cluster
-Several nodes that know about each other. Nodes find peers from seed addresses and check liveness with SWIM-style probes: each node pings the others, and repeated misses mark a node `DEAD`. A **thin node** (a browser or a firewalled host that hosts no actors; [details](#node-roles-servicelocator-and-release-config)) joins over WebSocket and is not probed. Messages to an actor on another node go over gRPC or WebSocket, with the tenant carried in the request metadata.
+Several nodes that know about each other. Nodes find peers from seed addresses and check liveness with SWIM-style probes: each node pings the others, and repeated misses mark a node `DEAD`. A **thin node** (a browser or a firewalled host with only an outbound link; [details](#node-roles-servicelocator-and-release-config)) joins over WebSocket and is not probed. Messages to an actor on another node go over gRPC or WebSocket, with the tenant carried in the request metadata.
 Deep pages: [Architecture](architecture.md#7-deployment-topologies), [WebSocket](websocket.md).
 
 ### WASM component and WIT
@@ -194,7 +194,7 @@ Deep pages: [Polyglot](polyglot.md), [WIT design](wit-design.md), [WASM deployme
 ---
 
 ### Node roles, ServiceLocator and release config
-A **full node** hosts actors and runs the cluster services. A **thin node** hosts no actors; it connects over WebSocket (browsers, firewalled hosts). The **ServiceLocator** is the per-node lookup object that hands actors their services (registry, channels, key-value); it is passed in, never global. The **release config** (`release.yaml`, loaded as `RuntimeConfig`) sets ports, storage backends and auth for one node. Names without a namespace use the `default` namespace.
+A **full node** hosts actors and runs the cluster services. A **thin node** differs only in transport: it keeps one outbound WebSocket to a full node (browsers, firewalled hosts, edge agents) instead of serving gRPC, and the full node routes tells and asks to it over that session ([details](websocket.md)). The **ServiceLocator** is the per-node lookup object that hands actors their services (registry, channels, key-value); it is passed in, never global. The **release config** (`release.yaml`, loaded as `RuntimeConfig`) sets ports, storage backends and auth for one node. Names without a namespace use the `default` namespace.
 
 ### Elastic pool, object registry and outbox
 An **elastic pool** grows and shrinks a set of worker actors with load. The **object registry** maps names (actors, groups) to the node that hosts them and tracks their health. The **outbox** stores messages that could not be delivered so they can be retried; messages that keep failing go to a **dead-letter queue (DLQ)**, and an **idempotency** key stops a retry from being applied twice.

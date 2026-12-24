@@ -1018,9 +1018,10 @@ pub fn default_outbox_limiter(
 
 /// Store-and-forward tell: delivers directly when possible, falls back to outbox.
 ///
-/// Tries `tell()` first (fast path). On any failure — mailbox full, actor not found,
-/// network error — enqueues the message to `outbox_channel` for asynchronous retry
-/// by an `OutboxRelay`.
+/// A local actor is delivered directly only (a full mailbox returns `MailboxFull`). For a
+/// remote actor it tries `tell()` and, when the node is unreachable (open circuit or transient
+/// failure), enqueues the message to `outbox_channel` for retry by an `OutboxRelay`.
+/// Permanent errors are returned. The policy is `runtime.outbox.delivery`.
 ///
 /// Returns `Ok(true)` if delivered directly, `Ok(false)` if stored in outbox.
 /// Returns `Err` only if both paths fail.
@@ -1066,7 +1067,7 @@ pub mod task_client;
 #[cfg(feature = "client")]
 pub mod ws_thin_client;
 #[cfg(feature = "client")]
-pub use ws_thin_client::{ThinNodePingResult, WsThinClient, WsThinClientOptions};
+pub use ws_thin_client::{Incoming, ThinNodePingResult, WsThinClient, WsThinClientOptions};
 #[cfg(feature = "client")]
 pub mod grpc_client;
 #[cfg(feature = "client")]

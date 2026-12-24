@@ -154,6 +154,12 @@ pub struct RuntimeConfigYaml {
     /// Per-scope limits on task queues; unset means the defaults
     #[serde(default)]
     pub task_quota: Option<TaskQuotaYaml>,
+    /// Leader this thin node dials out to; unset means the node is not a thin worker
+    #[serde(default)]
+    pub gateway: Option<GatewayYaml>,
+    /// Which services the node starts; unset means the FULL profile
+    #[serde(default)]
+    pub services: Option<ServicesYaml>,
     /// Where the SECRETS facet reads from and who may read what; unset means the node has none
     #[serde(default)]
     pub secrets: Option<SecretsYaml>,
@@ -241,6 +247,47 @@ pub struct TaskQueueYaml {
     /// Attempts per task, including the first; 0 or 1 means no retry
     #[serde(default)]
     pub max_attempts: u32,
+}
+
+/// `runtime.gateway`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayYaml {
+    /// `ws://` or `wss://` URL of the leader's `/ws`
+    pub ws_url: String,
+    /// File holding the leader JWT, read on every reconnect
+    #[serde(default)]
+    pub jwt_token_file: String,
+    /// Tenant of the session when the leader runs without authentication
+    #[serde(default)]
+    pub tenant_id: String,
+    /// First reconnect wait, e.g. `1s`
+    #[serde(default)]
+    pub reconnect_initial_delay: Option<String>,
+    /// Longest reconnect wait, e.g. `30s`
+    #[serde(default)]
+    pub reconnect_max_delay: Option<String>,
+    /// How often metrics go to the leader, e.g. `15s`
+    #[serde(default)]
+    pub metrics_report_interval: Option<String>,
+}
+
+/// `runtime.services`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServicesYaml {
+    /// `full` (default) or `thin_worker`
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// The single listening port; unset takes the profile's choice
+    #[serde(default)]
+    pub listener: Option<bool>,
+    /// Cluster membership probing and seed connections; unset takes the profile's choice
+    #[serde(default)]
+    pub swim: Option<bool>,
+    /// The object store service; unset takes the profile's choice
+    #[serde(default)]
+    pub blob: Option<bool>,
 }
 
 /// `runtime.task_quota`

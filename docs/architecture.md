@@ -221,7 +221,7 @@ flowchart LR
 
 ### Thin nodes over WebSocket
 
-A browser, edge device or firewalled host cannot accept inbound gRPC. It opens an outbound WebSocket to `/ws` (JWT checked at the upgrade), sends a `NodeRegister` frame within 10 s, and then sends `Tell`, `Ask` and `Heartbeat` frames. The node gives it the thin role, registers it in the cluster, does not probe it, and routes messages to it through the WebSocket. When it disconnects, it is unregistered. SDK client: `WsThinClient`. Protocol: [websocket](websocket.md).
+A browser, edge device or firewalled host cannot accept inbound gRPC. It opens an outbound WebSocket to `/ws` (JWT checked at the upgrade), sends a `NodeRegister` frame within 10 s, and then sends `Tell`, `Ask` and `Heartbeat` frames. The node gives it the thin role, registers it in the cluster, does not probe it, and routes messages to it through the WebSocket. When it disconnects, it is unregistered. SDK client: `WsThinClient`. A full `Node` can also be the thin side: with `runtime.gateway` (and `runtime.services.profile: thin_worker` to open no port at all) it hosts actors and keeps one outbound session to its leader, which carries every tell, ask and reply in both directions. Protocol and setup: [websocket](websocket.md#a-node-behind-a-firewall-the-gateway).
 
 ```mermaid
 flowchart LR

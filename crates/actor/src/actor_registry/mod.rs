@@ -38,12 +38,15 @@ mod metrics;
 mod quota;
 mod registration;
 mod registry;
+mod remote_delivery;
 mod resolve;
 mod termination;
 mod termination_watch;
 
 #[cfg(test)]
 mod namespace_grant_tests;
+#[cfg(test)]
+mod reliable_delivery_tests;
 #[cfg(test)]
 mod successor_tests;
 #[cfg(test)]

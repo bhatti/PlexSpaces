@@ -21,6 +21,8 @@ pub(crate) enum Verdict {
     DropIncoming,
     /// The queue is full: fail the enqueue with `MailboxError::Full`.
     Reject,
+    /// The queue is full: hand the message back so the sender can wait for space.
+    Wait,
 }
 
 /// Decide the fate of an incoming message at `depth` against `capacity`.
@@ -33,6 +35,7 @@ pub(crate) fn verdict(strategy: &BackpressureStrategy, depth: usize, capacity: u
     match strategy {
         BackpressureStrategy::BackpressureStrategyDropOldest => Verdict::EvictOldest,
         BackpressureStrategy::BackpressureStrategyDropNewest => Verdict::DropIncoming,
+        BackpressureStrategy::BackpressureStrategyBlock => Verdict::Wait,
         BackpressureStrategy::BackpressureStrategyError
         | BackpressureStrategy::BackpressureStrategyUnspecified => Verdict::Reject,
     }
@@ -42,11 +45,12 @@ pub(crate) fn verdict(strategy: &BackpressureStrategy, depth: usize, capacity: u
 mod tests {
     use super::*;
 
-    const ALL: [BackpressureStrategy; 4] = [
+    const ALL: [BackpressureStrategy; 5] = [
         BackpressureStrategy::BackpressureStrategyUnspecified,
         BackpressureStrategy::BackpressureStrategyError,
         BackpressureStrategy::BackpressureStrategyDropOldest,
         BackpressureStrategy::BackpressureStrategyDropNewest,
+        BackpressureStrategy::BackpressureStrategyBlock,
     ];
 
     #[test]

@@ -4454,6 +4454,7 @@ dependencies = [
  "plexspaces-tuplespace",
  "plexspaces-wasm-runtime",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "pretty_assertions",
  "prost",
  "prost-types",
@@ -4557,6 +4558,7 @@ dependencies = [
  "plexspaces-sdk-macros",
  "plexspaces-service-traits",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
  "prost-types",
  "serde",
@@ -4774,6 +4776,24 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "ulid",
+]
+
+[[package]]
+name = "plexspaces-ws-session"
+version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "criterion",
+ "futures",
+ "metrics",
+ "plexspaces-common",
+ "plexspaces-proto",
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
  "ulid",
 ]
 

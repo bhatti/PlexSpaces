@@ -259,6 +259,25 @@ pub trait Channel: Send + Sync {
     ///   In-memory channels configured for at-most-once delivery accept `ack` as a no-op.
     async fn ack(&self, message_id: &str) -> ChannelResult<()>;
 
+    /// Acknowledges many messages at once; for a database-backed channel one statement instead
+    /// of one per message, which is most of a relay's cost per delivery.
+    ///
+    /// Every id with a live claim is acked even when another has none. `ids` must be distinct.
+    ///
+    /// ## Errors
+    /// - [`ChannelError::MessageNotFound`]: at least one id had no live claim (see [`Channel::ack`])
+    ///
+    /// The default acks one by one and returns the first error after trying all.
+    async fn ack_many(&self, message_ids: &[String]) -> ChannelResult<()> {
+        let mut first = Ok(());
+        for id in message_ids {
+            if let Err(e) = self.ack(id).await {
+                first = first.and(Err(e));
+            }
+        }
+        first
+    }
+
     /// Negative acknowledge (requeue message for retry). `delay` defers redelivery by that long;
     /// ignored where `ChannelCapabilities::delayed_redelivery` is false.
     ///
@@ -272,6 +291,36 @@ pub trait Channel: Send + Sync {
         requeue: bool,
         delay: Option<Duration>,
     ) -> ChannelResult<()>;
+
+    /// Give a claim back untouched: the message returns to its place in the queue, visible after
+    /// `delay`, and its delivery count does not change (unlike [`Channel::nack`], which counts
+    /// an attempt). For a consumer that claimed a message it did not get to try, so its retry
+    /// budget is not spent on a delivery that never happened.
+    ///
+    /// ## Errors
+    /// - [`ChannelError::MessageNotFound`]: no live claim for `message_id`
+    /// - [`ChannelError::NotSupported`]: the backend has no claims to give back (the default)
+    async fn release(&self, _message_id: &str, _delay: Option<Duration>) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported(
+            "release is not supported by this channel".to_string(),
+        ))
+    }
+
+    /// Gives back every claim on the channel, counting an attempt for each, and returns how many.
+    ///
+    /// For the one consumer that owns a channel, when it starts: a claim it finds was taken by
+    /// its predecessor, which died before settling it, so waiting out the lease would only delay
+    /// the messages and let later ones overtake them (the lease expires per message). The
+    /// attempt is counted because the predecessor may have delivered the message before it died,
+    /// and a message that kills its consumer must still run out of attempts. A claim already out
+    /// of attempts is left to the expiry path (dead-letter or drop). Never call it while another
+    /// consumer is live: it would take that consumer's claims.
+    ///
+    /// The default returns 0: a channel whose claims do not outlive the process has none to give
+    /// back.
+    async fn release_claims(&self) -> ChannelResult<u64> {
+        Ok(0)
+    }
 
     /// Make every deferred, unclaimed message visible now and return how many were moved.
     ///
@@ -328,6 +377,8 @@ pub struct ChannelCapabilities {
     /// [`Channel::expedite`] can make deferred messages visible at once. Implies
     /// `delayed_redelivery`; the outbox relay requires it.
     pub expedite: bool,
+    /// [`Channel::release`] can give a claim back without counting an attempt.
+    pub release: bool,
     /// [`Channel::subscribe`] and [`Channel::publish`] are implemented.
     pub publish_subscribe: bool,
     /// Messages survive a restart of the process that sent them.
@@ -346,6 +397,7 @@ const NONE: ChannelCapabilities = ChannelCapabilities {
     dead_letter: false,
     delayed_redelivery: false,
     expedite: false,
+    release: false,
     publish_subscribe: false,
     durable: false,
 };
@@ -359,6 +411,7 @@ const IN_MEMORY: ChannelCapabilities = ChannelCapabilities {
     dead_letter: true,
     delayed_redelivery: true,
     expedite: true,
+    release: true,
     publish_subscribe: true,
     ..NONE
 };
@@ -378,6 +431,7 @@ const SQL: ChannelCapabilities = ChannelCapabilities {
     dead_letter: true,
     delayed_redelivery: true,
     expedite: true,
+    release: true,
     durable: true,
     ..NONE
 };

@@ -34,7 +34,7 @@ export interface ThinClientOptions {
   jwtToken?: string;
   /** ULID preferred. Server assigns a new one if omitted or collision detected. */
   nodeId?: string;
-  /** Placed in capabilities["tenant"] during registration. */
+  /** Placed in capabilities["tenant"] and sent as ?tenant= (the tenant of the session when the node runs without authentication). */
   tenant?: string;
   /** Placed in capabilities["namespace"] during registration. */
   namespace?: string;
@@ -94,6 +94,11 @@ export class WsThinClient {
         url = `${url}${sep}token=${encodeURIComponent(this.opts.jwtToken)}`;
       }
 
+      // A browser WebSocket cannot set the x-tenant-id header, so the tenant goes in the query;
+      // the node reads it when it runs without authentication.
+      if (this.opts.tenant) {
+        url = `${url}${url.includes('?') ? '&' : '?'}tenant=${encodeURIComponent(this.opts.tenant)}`;
+      }
       this.ws = new WebSocket(url);
       this.ws.binaryType = 'arraybuffer';
 

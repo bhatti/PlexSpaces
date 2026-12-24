@@ -537,6 +537,7 @@ impl Node {
         self.stop_idle_timeout_monitor().await;
         self.stop_stale_node_scan().await;
         self.stop_blob_reaper().await;
+        self.stop_gateway().await;
         self.stop_swim_probing().await;
         // New workflow executions are refused and the recovery scan stops; the runs themselves
         // are stopped and released first thing in the applications stage

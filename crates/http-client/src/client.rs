@@ -336,14 +336,17 @@ fn status_counts_as_link_failure(status: u16) -> bool {
 /// tenant using the link shares.
 struct BreakerPermit {
     breaker: Arc<CircuitBreaker>,
+    epoch: u64,
     settled: bool,
 }
 
 impl BreakerPermit {
     /// Asks the breaker for admission; `None` when it is open (or its probe slots are taken).
     async fn acquire(breaker: &Arc<CircuitBreaker>) -> Option<Self> {
-        breaker.is_request_allowed().await.then(|| Self {
+        let epoch = breaker.admit().await?;
+        Some(Self {
             breaker: breaker.clone(),
+            epoch,
             settled: false,
         })
     }
@@ -362,7 +365,7 @@ impl BreakerPermit {
 impl Drop for BreakerPermit {
     fn drop(&mut self) {
         if !self.settled {
-            self.breaker.release_probe();
+            self.breaker.release_probe(self.epoch);
         }
     }
 }

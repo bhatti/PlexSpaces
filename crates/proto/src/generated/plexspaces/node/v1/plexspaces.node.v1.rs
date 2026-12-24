@@ -604,6 +604,13 @@ pub struct RuntimeConfig {
     /// Per-scope limits on background tasks; unset means every default of TaskQuotaConfig.
     #[prost(message, optional, tag="28")]
     pub task_quota: ::core::option::Option<TaskQuotaConfig>,
+    /// Connection of a thin node to its leader. Present = the node dials out after its services start.
+    #[prost(message, optional, tag="29")]
+    pub gateway: ::core::option::Option<GatewayConfig>,
+    /// Which services the node starts. Unset = the FULL profile (everything this node did before the
+    /// setting existed).
+    #[prost(message, optional, tag="30")]
+    pub services: ::core::option::Option<ServicesConfig>,
 }
 /// Settings of the node outbox relay (`runtime.outbox`).
 ///
@@ -638,6 +645,11 @@ pub struct OutboxRuntimeConfig {
     /// Channel provider holding the outbox rows. Empty = the node's shared database.
     #[prost(string, tag="8")]
     pub channel_provider: ::prost::alloc::string::String,
+    /// Reliable-send policy for remote targets (circuit breaker per node, spill mode and cap).
+    /// Unset = default breaker (5 failures, 30 s) and spill when unavailable. Applies to the
+    /// registry even when `enabled` is false: the breaker guards every remote send.
+    #[prost(message, optional, tag="9")]
+    pub delivery: ::core::option::Option<super::super::outbox::v1::DeliveryPolicy>,
 }
 /// One background task queue (`runtime.tasks`).
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -853,6 +865,64 @@ pub struct StaticDirMount {
     #[prost(string, tag="2")]
     pub fs_path: ::prost::alloc::string::String,
 }
+/// How a thin node reaches its leader.
+///
+/// The node opens ONE outbound WebSocket and every send, reply and heartbeat rides it in both
+/// directions, so the node can sit behind a firewall and accept no inbound connection
+/// (docs/websocket.md). The leader routes the node's sends to any other node.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GatewayConfig {
+    /// WebSocket URL of the leader, e.g. "wss://leader.example:8001/ws".
+    #[prost(string, tag="1")]
+    pub ws_url: ::prost::alloc::string::String,
+    /// File holding the JWT for the leader. It is read on every (re)connect, so a rotated or
+    /// refreshed token (for example a mounted Kubernetes secret) is used without a restart.
+    /// Empty: the leader runs without authentication.
+    #[prost(string, tag="2")]
+    pub jwt_token_file: ::prost::alloc::string::String,
+    /// Tenant of the node. The node's id becomes `thin:{tenant_id}:{node.id}`, the id the leader
+    /// names the session by, so the leader's actors can address this node. It is also sent as the
+    /// `x-tenant-id` upgrade header, which the leader reads only with authentication off; with it on
+    /// the token names the tenant and the leader refuses a different one.
+    #[prost(string, tag="3")]
+    pub tenant_id: ::prost::alloc::string::String,
+    /// First wait before reconnecting after the session is lost (default 1s). The wait doubles with
+    /// random jitter up to `reconnect_max_delay`.
+    #[prost(message, optional, tag="4")]
+    pub reconnect_initial_delay: ::core::option::Option<::prost_types::Duration>,
+    /// Longest wait between reconnect attempts (default 30s).
+    #[prost(message, optional, tag="5")]
+    pub reconnect_max_delay: ::core::option::Option<::prost_types::Duration>,
+    /// How often the node sends its metrics (Prometheus text) to the leader over the session
+    /// (default 15s). A node without a listener has no `/metrics` port; the leader serves these
+    /// series on its own endpoint, labelled `thin_node`. Unset or the default: on; there is no off
+    /// switch, a worker's series are its only way out.
+    #[prost(message, optional, tag="6")]
+    pub metrics_report_interval: ::core::option::Option<::prost_types::Duration>,
+}
+/// Which services a node starts: a profile, and per-service overrides of it.
+///
+/// A thin worker (docs/websocket.md, "A node behind a firewall") keeps the actor runtime, the
+/// outbox, the local stores and the object store, and drops what only serves inbound callers.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ServicesConfig {
+    /// The starting point. Unset = FULL.
+    #[prost(enumeration="ServiceProfile", tag="1")]
+    pub profile: i32,
+    /// The single listening port: the gRPC server, the HTTP/WebSocket routes, blob REST and the
+    /// dashboard. Off, the node listens on no port at all and needs `gateway` to be reachable.
+    /// Unset = the profile's choice.
+    #[prost(bool, optional, tag="2")]
+    pub listener: ::core::option::Option<bool>,
+    /// Cluster membership probing (SWIM) and the connections to seed nodes. Unset = the profile's
+    /// choice.
+    #[prost(bool, optional, tag="3")]
+    pub swim: ::core::option::Option<bool>,
+    /// The object store service. A worker may need it, for example to fetch its configuration.
+    /// Unset = the profile's choice.
+    #[prost(bool, optional, tag="4")]
+    pub blob: ::core::option::Option<bool>,
+}
 /// gRPC server configuration
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GrpcConfig {
@@ -1065,6 +1135,40 @@ pub struct ShutdownConfig {
     /// NOT_SERVING (default 10). The wait ends as soon as none are in flight.
     #[prost(uint64, tag="3")]
     pub grpc_drain_timeout_seconds: u64,
+}
+/// A named set of services.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ServiceProfile {
+    /// Same as FULL.
+    ServiceProfileUnspecified = 0,
+    /// Every service: the listener, SWIM and the object store.
+    ServiceProfileFull = 1,
+    /// A node that dials out to its leader and listens on nothing: no listener and no SWIM; the
+    /// object store stays.
+    ServiceProfileThinWorker = 2,
+}
+impl ServiceProfile {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::ServiceProfileUnspecified => "SERVICE_PROFILE_UNSPECIFIED",
+            Self::ServiceProfileFull => "SERVICE_PROFILE_FULL",
+            Self::ServiceProfileThinWorker => "SERVICE_PROFILE_THIN_WORKER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SERVICE_PROFILE_UNSPECIFIED" => Some(Self::ServiceProfileUnspecified),
+            "SERVICE_PROFILE_FULL" => Some(Self::ServiceProfileFull),
+            "SERVICE_PROFILE_THIN_WORKER" => Some(Self::ServiceProfileThinWorker),
+            _ => None,
+        }
+    }
 }
 /// How a node uses gRPC message compression (tonic transport feature, negotiated per call
 /// through `grpc-encoding` / `grpc-accept-encoding`).

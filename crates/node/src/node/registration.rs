@@ -99,9 +99,16 @@ impl Node {
         let node_id_str = self.id.as_str().to_string();
         let cluster_name = self.cluster_name().await;
         let registration_ctx = self.system_context(cluster_name.as_deref()).await;
-        let grpc_address = match self.service_locator.get_node_config().await {
-            Some(config) => plexspaces_common::advertised_grpc_address(&config),
-            None => plexspaces_common::dialable_node_address(&self.config.listen_addr),
+        // A thin worker has no dialable address (it accepts no inbound connection): its row is a
+        // thin node's, like the leader's row of its session.
+        let thin_worker = self.gateway_config().await.is_some();
+        let grpc_address = if thin_worker {
+            plexspaces_common::thin_node_address(&node_id_str)
+        } else {
+            match self.service_locator.get_node_config().await {
+                Some(config) => plexspaces_common::advertised_grpc_address(&config),
+                None => plexspaces_common::dialable_node_address(&self.config.listen_addr),
+            }
         };
 
         let Some(node_registry) = self.service_locator.get_node_registry().await else {
@@ -122,6 +129,11 @@ impl Node {
                     node_address: grpc_address.clone(),
                     capabilities,
                     status: plexspaces_proto::node::v1::NodeStatus::NodeStatusReady as i32,
+                    node_role: if thin_worker {
+                        plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32
+                    } else {
+                        plexspaces_proto::node::v1::NodeRole::NodeRoleUnspecified as i32
+                    },
                     ..Default::default()
                 },
             )

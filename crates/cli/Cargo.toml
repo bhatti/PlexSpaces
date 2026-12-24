@@ -9,10 +9,11 @@ description = "CLI tool for PlexSpaces framework management"
 [dependencies]
 plexspaces-proto = { workspace = true }
 plexspaces-firecracker = { workspace = true, optional = true }
-plexspaces-node = { workspace = true }
+# Default features off here so the `wasm` and `dashboard` features below decide what the binary links.
+plexspaces-node = { path = "../node", default-features = false }
 plexspaces-grpc-middleware = { path = "../grpc-middleware" }
 plexspaces-common = { path = "../common" }
-plexspaces-services = { path = "../services" }
+plexspaces-services = { path = "../services", default-features = false, features = ["sqlite-backend"] }
 tonic = { workspace = true }
 # Exact encoded size of the deploy request (route choice in application.rs)
 prost = { workspace = true }
@@ -53,6 +54,10 @@ tokio = { workspace = true, features = ["net", "test-util"] }
 tikv-jemallocator = { version = "0.6", optional = true }
 
 [features]
-default = ["jemalloc"]
+default = ["jemalloc", "wasm", "dashboard"]
 jemalloc = ["dep:tikv-jemallocator"]
+# Hosting of guest (WASM) applications; off links no wasmtime (a thin worker does not need it).
+wasm = ["plexspaces-node/wasm", "plexspaces-services/wasm"]
+# The dashboard routes and UI; off for a node that listens on no port.
+dashboard = ["plexspaces-node/dashboard"]
 firecracker = ["plexspaces-node/firecracker", "dep:plexspaces-firecracker"]

@@ -91,3 +91,15 @@ fn ttl_without_timestamp_is_not_expired() {
     msg.timestamp = None;
     assert!(!is_expired(&msg));
 }
+
+#[test]
+fn expiry_counts_the_sub_second_part_of_the_timestamp() {
+    // Created 1.5 s ago with a 1.9 s ttl: not expired. Reading the timestamp in whole seconds
+    // would add up to a second to the age and expire it.
+    let created = std::time::SystemTime::now() - std::time::Duration::from_millis(1500);
+    let mut msg = new_message(b"x".to_vec());
+    msg.timestamp = Some(Timestamp::from(created));
+    msg.ttl = Some(prost_types::Duration { seconds: 1, nanos: 900_000_000 });
+
+    assert!(!is_expired(&msg));
+}

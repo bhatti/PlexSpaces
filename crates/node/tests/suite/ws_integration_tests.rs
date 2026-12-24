@@ -36,6 +36,7 @@
 //!   for the port to be listening before the WebSocket is upgraded.
 //! - All nodes run with auth disabled.
 
+use super::test_helpers::EchoActor;
 use plexspaces_test_utils::net::reserve_free_port;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_test_utils::wait::{wait_for, wait_until, HANG_GUARD};
@@ -93,6 +94,15 @@ fn decode_ws_message(msg: TungsteniteMessage) -> WsFrame {
     }
 }
 
+/// Context of the session a test opens with auth off and no tenant header: a context owns only
+/// the thin nodes of its own tenant, which is the no-auth default.
+fn session_ctx(namespace: &str) -> RequestContext {
+    RequestContext::new_without_auth(
+        plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
+        namespace.to_string(),
+    )
+}
+
 /// Open a WS connection and perform the node-register handshake.
 /// Returns `(write_half, read_half, assigned_node_id)`.
 async fn connect_and_register(
@@ -139,8 +149,8 @@ async fn connect_and_register(
     let assigned_node_id = match ack.payload {
         Some(ws_frame::Payload::NodeRegisterAck(a)) => {
             assert!(a.success, "NodeRegisterAck.success must be true");
-            // Auth is off and the upgrade names no tenant, so the tenant part is empty.
-            let prefix = "thin::";
+            // Auth is off and the upgrade names no tenant, so the tenant is the no-auth default.
+            let prefix = "thin:default:";
             assert!(
                 a.assigned_node_id.starts_with(prefix),
                 "assigned id '{}' must start with '{prefix}'",
@@ -183,7 +193,7 @@ async fn test_ws_registration_handshake() {
     let (_db, _node) = start_node_on_port("ws-reg-handshake", port).await;
 
     let (_write, _read, assigned_id) = connect_and_register(port, "thin-client-1").await;
-    assert_eq!(assigned_id, "thin::thin-client-1");
+    assert_eq!(assigned_id, "thin:default:thin-client-1");
 }
 
 /// If the client sends an empty node_id, the server assigns a ULID and returns it.
@@ -200,7 +210,7 @@ async fn test_ws_server_assigns_node_id_when_empty() {
     // The suggested name is a server-generated ULID (26 chars) behind the thin-node prefix.
     assert_eq!(
         assigned_id.len(),
-        "thin::".len() + 26,
+        "thin:default:".len() + 26,
         "Server-assigned ID must be the thin prefix plus a 26-char ULID"
     );
 }
@@ -240,8 +250,8 @@ async fn test_ws_registry_list_thin_nodes() {
 
     let thin = ws_reg.list_thin_nodes().await;
     assert!(
-        thin.contains(&"thin::thin-node-list-1".to_string()),
-        "thin::thin-node-list-1 must appear in list_thin_nodes(); got {:?}",
+        thin.contains(&"thin:default:thin-node-list-1".to_string()),
+        "thin:default:thin-node-list-1 must appear in list_thin_nodes(); got {:?}",
         thin
     );
 }
@@ -323,7 +333,7 @@ async fn test_ws_registry_is_connected() {
         .await
         .expect("WsRegistry");
 
-    assert!(ws_reg.is_connected("thin::thin-conn-check").await);
+    assert!(ws_reg.is_connected("thin:default:thin-conn-check").await);
     assert!(
         !ws_reg.is_connected("thin-conn-check").await,
         "the client's own spelling is not an id"
@@ -355,9 +365,9 @@ async fn test_ws_multiple_sessions() {
     assert_eq!(
         all,
         vec![
-            "thin::thin-multi-1",
-            "thin::thin-multi-2",
-            "thin::thin-multi-3"
+            "thin:default:thin-multi-1",
+            "thin:default:thin-multi-2",
+            "thin:default:thin-multi-3"
         ]
     );
 }
@@ -431,9 +441,7 @@ async fn test_ws_connect_registers_in_node_registry() {
         .get_node_registry()
         .await
         .expect("NodeRegistry must be available");
-    // tenant-source: the empty tenant of a session opened with auth off and no tenant header; a
-    // context owns only the thin nodes of its own tenant.
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    let ctx = session_ctx("");
 
     // Registration is synchronous on the server side, so the first check normally holds; the
     // wait covers scheduling only.
@@ -536,9 +544,7 @@ async fn test_ws_heartbeat_keeps_node_alive_in_registry() {
         .get_node_registry()
         .await
         .expect("NodeRegistry");
-    // tenant-source: the empty tenant of a session opened with auth off and no tenant header; a
-    // context owns only the thin nodes of its own tenant.
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    let ctx = session_ctx("");
     let reg = nr
         .lookup_node(&ctx, &node_id)
         .await
@@ -565,9 +571,7 @@ async fn test_ws_disconnect_unregisters_from_node_registry() {
         .get_node_registry()
         .await
         .expect("NodeRegistry");
-    // tenant-source: the empty tenant of a session opened with auth off and no tenant header; a
-    // context owns only the thin nodes of its own tenant.
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    let ctx = session_ctx("");
     let initial = nr
         .lookup_node(&ctx, &node_id)
         .await
@@ -651,7 +655,7 @@ async fn test_ws_registration_cannot_choose_address_cluster_or_id() {
     .await;
 
     assert_eq!(
-        assigned, "thin::evil",
+        assigned, "thin:default:evil",
         "auth off, no tenant header: the empty tenant"
     );
     let reg = wait_for(HANG_GUARD, || async {
@@ -659,7 +663,7 @@ async fn test_ws_registration_cannot_choose_address_cluster_or_id() {
     })
     .await
     .expect("the thin node is registered under its assigned id");
-    assert_eq!(reg.node_address, "ws://thin::evil");
+    assert_eq!(reg.node_address, "ws://thin:default:evil");
     assert!(
         !reg.capabilities.contains_key("cluster"),
         "{:?}",
@@ -831,8 +835,7 @@ async fn test_ws_reconnect_after_close_keeps_the_new_session_and_its_objects() {
 
     let (_write, _read, again) = connect_and_register(port, "reconnect-1").await;
     assert_eq!(again, node_id);
-    // tenant-source: the empty tenant of a session opened with auth off and no tenant header.
-    let ctx = RequestContext::new_without_auth(String::new(), "ns".to_string());
+    let ctx = session_ctx("ns");
     object_registry
         .register(
             &ctx,
@@ -959,5 +962,105 @@ async fn test_ws_ask_reply_round_trip() {
             assert!(!ar.success, "Expect success=false for non-existent actor");
         }
         other => panic!("Expected AskResponse, got {:?}", other),
+    }
+}
+
+/// Counts what it receives and wakes the test.
+struct SignalActor {
+    handled: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl plexspaces_actor::Actor for SignalActor {
+    async fn handle_message(
+        &mut self,
+        _ctx: &plexspaces_actor::ActorContext,
+        _msg: plexspaces_actor::Message,
+    ) -> Result<(), plexspaces_actor::BehaviorError> {
+        self.handled.notify_one();
+        Ok(())
+    }
+
+    fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
+        plexspaces_actor::BehaviorType::GenServer
+    }
+}
+
+/// A thin session reaches an actor of the full node by its canonical id: with auth
+/// off the session and the actor are both in the no-auth default tenant.
+#[tokio::test]
+async fn test_ws_tell_reaches_a_full_node_actor_by_canonical_id() {
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-tell-actor", port).await;
+    let handled = Arc::new(tokio::sync::Notify::new());
+    let ctx = session_ctx("test");
+    let actor = plexspaces_actor::ActorBuilder::new(Box::new(SignalActor { handled: handled.clone() }))
+        .with_name("ingest")
+        .with_namespace("test")
+        .spawn(&ctx, node.service_locator())
+        .await
+        .expect("spawn actor");
+    let (mut write, mut read, _) = connect_and_register(port, "thin-tell-1").await;
+
+    let tell = WsFrame {
+        request_id: "tell-1".to_string(),
+        payload: Some(ws_frame::Payload::Tell(plexspaces_proto::actor::v1::SendMessageRequest {
+            namespace: "test".to_string(),
+            actor_type: actor.id().to_string(),
+            payload: b"hello".to_vec(),
+            ..Default::default()
+        })),
+    };
+    write.send(encode_ws_frame(&tell)).await.expect("send tell");
+
+    // Either the actor handles the message or the server answers with an error frame.
+    tokio::select! {
+        () = handled.notified() => {}
+        frame = read.next() => panic!("the tell was refused: {:?}", frame.map(|m| m.map(decode_ws_message))),
+        () = tokio::time::sleep(HANG_GUARD) => panic!("the actor never received the tell"),
+    }
+}
+
+/// A thin session asks an actor of the full node and gets its binary answer back unchanged
+///: the payload is not UTF-8, so any JSON or text detour would corrupt it.
+#[tokio::test]
+async fn test_ws_ask_reaches_a_full_node_actor_and_returns_binary_bytes() {
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-ask-bytes", port).await;
+    let ctx = session_ctx("test");
+    let actor = plexspaces_actor::ActorBuilder::new(Box::new(EchoActor))
+        .with_name("echo")
+        .with_namespace("test")
+        .spawn(&ctx, node.service_locator())
+        .await
+        .expect("spawn actor");
+    let (mut write, mut read, _) = connect_and_register(port, "thin-ask-bytes").await;
+    let bytes = vec![0u8, 159, 255, 1, 2, 3];
+
+    let ask = WsFrame {
+        request_id: "ask-bytes-1".to_string(),
+        payload: Some(ws_frame::Payload::Ask(plexspaces_proto::actor::v1::AskReplyRequest {
+            request_id: "ask-bytes-1".to_string(),
+            namespace: "test".to_string(),
+            actor_type: actor.id().to_string(),
+            // POST makes the server pass the payload bytes through (GET reads query params).
+            http_method: "POST".to_string(),
+            payload: bytes.clone(),
+            ..Default::default()
+        })),
+    };
+    write.send(encode_ws_frame(&ask)).await.expect("send ask");
+
+    let answer = tokio::time::timeout(HANG_GUARD, read.next())
+        .await
+        .expect("the ask must be answered")
+        .expect("socket open")
+        .expect("recv");
+    match decode_ws_message(answer).payload {
+        Some(ws_frame::Payload::AskResponse(response)) => {
+            assert!(response.success, "ask failed: {}", response.error_message);
+            assert_eq!(response.payload, bytes);
+        }
+        other => panic!("expected AskResponse, got {other:?}"),
     }
 }

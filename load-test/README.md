@@ -575,6 +575,7 @@ load-test-data/<run-id>/
 | `ask` | Full round-trip latency and throughput for 1 and N askers. |
 | `idempotency` | Mailbox cost with deduplication off, on with unique keys, and on with duplicates (duplicates are dropped at enqueue). Idempotency is off by default and enabled per actor (`ActorConfig.mailbox.idempotency`). |
 | `outbox` | Direct `tell` against the DB-backed outbox on the same node: enqueue latency and enqueue-to-handled latency. |
+| `delivery` | Delivery matrix against a handwritten tokio-mpsc baseline: `tell`, `tell_reliable` on a local actor, payload sizes (64 B, 1 KiB, 16 KiB), mailbox capacity x ordering, the remote hop with a closed and an open circuit breaker, and outbox relay batch sizes. Opt-in; results and tuning in [docs/performance.md](../docs/performance.md). |
 | `process-group` | Join 500 actors to a ProcessGroup and publish 100 messages to all; every delivery is checked. Opt-in (own scenario). |
 | `elastic-pool` | Clients cycle checkout and checkin on a 10 to 200 worker pool; checkout latency under contention. Opt-in. |
 | `shard-group` | 500 shards, 20 rounds of scatter-gather, all-reduce (SUM) and barrier; every answer is checked. Opt-in. |

@@ -84,6 +84,8 @@ use std::time::{Duration, Instant};
 
 /// The only table the SQL channel uses.
 const TABLE: &str = "channel_messages";
+/// Ids per `ack_many` statement; below SQLite's and Postgres's bind-variable limits.
+const ACK_CHUNK: usize = 500;
 
 /// Bounds of the expiry sweep interval (a tenth of the visibility timeout): short enough that a
 /// one second timeout still redelivers promptly, long enough that a 12 hour timeout does not
@@ -103,8 +105,12 @@ struct Statements {
     dead_letter_expired: String,
     drop_expired: String,
     ack: String,
+    /// `ack` without its id condition; `ack_many` appends `AND id IN (...)`.
+    ack_many_prefix: String,
     peek_claim: String,
     requeue: String,
+    release: String,
+    release_claims: String,
     expedite: String,
     dead_letter: String,
     drop: String,
@@ -153,12 +159,27 @@ impl Statements {
                 "DELETE FROM {TABLE} WHERE {claimed} AND delivery_count >= ?"
             )),
             ack: sql(format!("DELETE FROM {TABLE} WHERE {held}")),
+            ack_many_prefix: format!(
+                "DELETE FROM {TABLE} WHERE {live} AND claim_token <> '' AND visible_at > ?"
+            ),
             peek_claim: sql(format!(
                 "SELECT CAST(delivery_count AS BIGINT), claim_token FROM {TABLE} WHERE {held}"
             )),
             requeue: sql(format!(
                 "UPDATE {TABLE} SET claim_token = '', delivery_count = delivery_count + 1, \
                  visible_at = ? WHERE {live} AND id = ? AND claim_token = ?"
+            )),
+            // Like requeue, but the attempt is not counted: the message was never tried.
+            release: sql(format!(
+                "UPDATE {TABLE} SET claim_token = '', visible_at = ? WHERE {live} AND id = ? \
+                 AND claim_token = ?"
+            )),
+            // Every claim, whatever its lease: the caller owns the channel and starts after the
+            // process that took them died. Rows out of attempts are left to the expiry path.
+            release_claims: sql(format!(
+                "UPDATE {TABLE} SET claim_token = '', visible_at = 0, \
+                 delivery_count = delivery_count + 1 WHERE {live} AND claim_token <> '' \
+                 AND delivery_count < ?"
             )),
             // Only unclaimed rows still deferred (`visible_at > now`): a claimed row's visible_at
             // is its lease expiry and must never be rewritten.
@@ -193,6 +214,7 @@ impl Statements {
 #[derive(Clone, Copy)]
 enum Settlement {
     Requeue,
+    Release,
     DeadLetter,
     Drop,
 }
@@ -511,6 +533,32 @@ impl SqlChannel {
         }
     }
 
+    /// Deletes the live claims of `message_ids` in statements of at most `ACK_CHUNK` ids.
+    async fn settle_ack_many(&self, message_ids: &[String]) -> ChannelResult<()> {
+        let now = self.clock.now_ms();
+        let mut missing = 0usize;
+        for chunk in message_ids.chunks(ACK_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = self.pool.sql(&format!(
+                "{} AND id IN ({marks})",
+                self.sql.ack_many_prefix
+            ));
+            let [tenant, namespace, name] = self.scope_args();
+            let mut args = vec![tenant, namespace, name, Arg::Int(now)];
+            args.extend(chunk.iter().map(|id| Arg::Str(id)));
+            let acked = execute(&self.pool, "Failed to ack messages", &sql, &args).await?;
+            missing += chunk.len().saturating_sub(acked as usize);
+        }
+        if missing == 0 {
+            Ok(())
+        } else {
+            Err(ChannelError::MessageNotFound(format!(
+                "{missing} of {} messages had no live claim",
+                message_ids.len()
+            )))
+        }
+    }
+
     /// `(deliveries so far, claim token)` of the live claim of `message_id`.
     async fn live_claim(&self, message_id: &str) -> ChannelResult<(u32, String)> {
         let args = self.held_args(message_id, self.clock.now_ms());
@@ -539,6 +587,17 @@ impl SqlChannel {
         let (sql, args): (&str, Vec<Arg<'_>>) = match settlement {
             Settlement::Requeue => (
                 &self.sql.requeue,
+                vec![
+                    Arg::Int(visible_at),
+                    tenant,
+                    namespace,
+                    name,
+                    Arg::Str(message_id),
+                    Arg::Str(token),
+                ],
+            ),
+            Settlement::Release => (
+                &self.sql.release,
                 vec![
                     Arg::Int(visible_at),
                     tenant,
@@ -668,6 +727,27 @@ impl Channel for SqlChannel {
         Ok(())
     }
 
+    async fn ack_many(&self, message_ids: &[String]) -> ChannelResult<()> {
+        let settled = self.settle_ack_many(message_ids).await;
+        match &settled {
+            Ok(()) => message_ids.iter().for_each(|id| self.telemetry.acked(id)),
+            Err(_) => self.telemetry.failed(ChannelOperation::Ack),
+        }
+        settled
+    }
+
+    async fn release(&self, message_id: &str, delay: Option<Duration>) -> ChannelResult<()> {
+        let (_, token) = self
+            .live_claim(message_id)
+            .await
+            .inspect_err(|_| self.telemetry.failed(ChannelOperation::Release))?;
+        self.settle_nack(message_id, &token, Settlement::Release, delay)
+            .await?;
+        self.telemetry
+            .record(ChannelOperation::Release, ChannelOutcome::Ok);
+        Ok(())
+    }
+
     async fn nack(
         &self,
         message_id: &str,
@@ -700,6 +780,17 @@ impl Channel for SqlChannel {
                 .nacked(message_id, ChannelOutcome::Dropped, delivered + 1);
         }
         Ok(())
+    }
+
+    async fn release_claims(&self) -> ChannelResult<u64> {
+        let [tenant, namespace, name] = self.scope_args();
+        execute(
+            &self.pool,
+            "Failed to release the claims of a dead consumer",
+            &self.sql.release_claims,
+            &[tenant, namespace, name, Arg::Int(self.max_retries.into())],
+        )
+        .await
     }
 
     async fn expedite(&self) -> ChannelResult<u64> {
@@ -1049,6 +1140,30 @@ mod tests {
         (channel, clock)
     }
 
+    /// A consumer that died holding claims leaves them leased; its successor takes them all back
+    /// at once, in send order, with the attempt counted.
+    #[tokio::test]
+    async fn release_claims_gives_back_a_dead_consumers_claims_in_order() {
+        let pool = memory_pool().await;
+        let name = "dead-consumer";
+        let config = config(ChannelProvider::ChannelProviderSqlite, name, &Options::default());
+        let dead = SqlChannel::from_pool(&scope(), pool.clone(), config.clone()).unwrap();
+        for payload in ["m1", "m2", "m3"] {
+            dead.send(message(payload, payload)).await.unwrap();
+        }
+        assert_eq!(dead.receive(3).await.unwrap().len(), 3, "all three are claimed");
+        drop(dead);
+
+        let successor = SqlChannel::from_pool(&scope(), pool, config).unwrap();
+        assert!(successor.try_receive(3).await.unwrap().is_empty(), "the leases hold");
+        assert_eq!(successor.release_claims().await.unwrap(), 3);
+        let again = successor.try_receive(3).await.unwrap();
+        let order: Vec<_> = again.iter().map(|m| m.delivery_count).collect();
+        assert_eq!(again.len(), 3);
+        assert_eq!(order, [1, 1, 1], "the dead consumer's attempt is counted");
+        assert_eq!(successor.release_claims().await.unwrap(), 3, "claimed again, given back again");
+    }
+
     #[tokio::test]
     async fn sqlite_conforms_to_the_channel_contract() {
         let fixture = SqlFixture::new(memory_pool().await, ChannelProvider::ChannelProviderSqlite);
@@ -1266,6 +1381,46 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ack_many_deletes_every_live_claim_across_chunks() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        let n = ACK_CHUNK * 2 + 7;
+        for i in 0..n {
+            channel.send(message(&format!("m{i}"), "x")).await.unwrap();
+        }
+        let ids: Vec<String> = channel
+            .receive(n as u32)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids.len(), n);
+
+        channel.ack_many(&ids).await.unwrap();
+
+        assert!(channel.try_receive(1).await.unwrap().is_empty());
+        assert!(matches!(
+            channel.ack(&ids[0]).await,
+            Err(ChannelError::MessageNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ack_many_acks_the_live_ids_and_reports_the_one_without_a_claim() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        channel.receive(1).await.unwrap();
+
+        let result = channel.ack_many(&["m1".to_string(), "ghost".to_string()]).await;
+
+        assert!(matches!(result, Err(ChannelError::MessageNotFound(_))), "{result:?}");
+        assert!(matches!(
+            channel.ack("m1").await,
+            Err(ChannelError::MessageNotFound(_))
+        ), "m1 was acked by the batch");
     }
 
     #[tokio::test]

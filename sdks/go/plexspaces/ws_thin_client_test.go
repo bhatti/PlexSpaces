@@ -268,3 +268,20 @@ func TestULIDIsTwentySixSortableCharacters(t *testing.T) {
 		t.Fatalf("ulid = %q", a)
 	}
 }
+
+func TestUpgradeCarriesTheTenantHeader(t *testing.T) {
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get("X-Tenant-Id")
+		conn, err := websocket.Accept(w, r, nil)
+		if err == nil {
+			conn.CloseNow()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := NewWsThinClient(WsThinClientOptions{WsURL: "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws", Tenant: "acme"})
+	_, _ = c.Connect(context.Background()) // the server hangs up; only the upgrade matters
+	if tenant := <-got; tenant != "acme" {
+		t.Fatalf("x-tenant-id = %q", tenant)
+	}
+}

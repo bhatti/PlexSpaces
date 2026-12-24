@@ -312,6 +312,26 @@ impl NodeBuilder {
         self
     }
 
+    /// Makes this a thin worker of the leader `gateway` names: the node dials out over one
+    /// WebSocket, listens on no port and takes the id `thin:{tenant}:{name}` the leader gives its
+    /// session (`docs/websocket.md`, "A node behind a firewall"). Sets `runtime.gateway` and the
+    /// `THIN_WORKER` services profile of the release spec; call it after
+    /// [`with_release_spec`](Self::with_release_spec), which replaces the spec.
+    pub fn as_thin_worker(mut self, gateway: plexspaces_proto::node::v1::GatewayConfig) -> Self {
+        use plexspaces_proto::node::v1::{ServiceProfile, ServicesConfig};
+        let runtime = self
+            .release_spec
+            .get_or_insert_with(ReleaseSpec::default)
+            .runtime
+            .get_or_insert_with(Default::default);
+        runtime.gateway = Some(gateway);
+        runtime.services = Some(ServicesConfig {
+            profile: ServiceProfile::ServiceProfileThinWorker as i32,
+            ..Default::default()
+        });
+        self
+    }
+
     /// Disable authentication for this node (useful for tests)
     ///
     /// When set, all gRPC requests are accepted without tenant/auth headers.
@@ -392,28 +412,37 @@ impl NodeBuilder {
     async fn build_node(self, discover_release: bool) -> Result<Node, NodeError> {
         let disable_auth = self.disable_auth;
         let skip_migrations = self.skip_migrations;
-        let node = Node::new_with_clock(self.node_id, self.config, self.clock);
-
-        // Set release_spec if provided explicitly.
-        // Test builds must remain independent from the caller's current working directory, so
-        // unit tests skip implicit release file discovery here. Production startup still supports
-        // auto-loading release config in `Node::start()`.
+        let (node_id, mut config) = (self.node_id, self.config);
+        let with_auth_choice = |spec| apply_builder_choices(spec, disable_auth, skip_migrations);
+        // The release spec is settled before the node exists, because a `runtime.gateway` in it
+        // fixes the node's id. Test builds must remain independent from the caller's current
+        // working directory, so they skip implicit release file discovery here; production
+        // startup also supports auto-loading in `Node::start()`.
         //
         // A builder that turned authentication off puts that into the spec's runtime config:
         // the security settings live there, and `Node::start()` registers the spec's runtime
-        // config again, which would otherwise replace them.
-        //
-        // `without_auto_migrate` is kept apart from the database setting so it holds whatever
-        // order the builder methods were called in.
-        let with_auth_choice = |spec| apply_builder_choices(spec, disable_auth, skip_migrations);
-        if let Some(release_spec) = self.release_spec {
-            node.set_release_spec(with_auth_choice(release_spec)).await;
-        } else if discover_release && !cfg!(test) {
-            if let Ok(release_spec) = node.load_release_config().await {
-                node.set_release_spec(with_auth_choice(release_spec)).await;
-            }
-        } else {
-            // Test builds intentionally do not auto-load release files during `build()`.
+        // config again, which would otherwise replace them. `without_auto_migrate` is kept apart
+        // from the database setting so it holds whatever order the builder methods were called in.
+        let release_spec = match self.release_spec {
+            Some(spec) => Some(with_auth_choice(spec)),
+            None if discover_release && !cfg!(test) => Node::load_release_config()
+                .await
+                .ok()
+                .map(with_auth_choice),
+            None => None,
+        };
+        // A node that dials out to a leader is addressed by the id the leader gives its session.
+        if let Some(gateway) = release_spec
+            .as_ref()
+            .and_then(|spec| spec.runtime.as_ref())
+            .and_then(|runtime| runtime.gateway.as_ref())
+        {
+            config.id = plexspaces_common::thin_node_id(&gateway.tenant_id, node_id.as_str());
+        }
+        let node_id = NodeId::new(config.id.clone());
+        let node = Node::new_with_clock(node_id, config, self.clock);
+        if let Some(spec) = release_spec {
+            node.set_release_spec(spec).await;
         }
 
         // Initialize all services immediately
@@ -552,6 +581,57 @@ mod tests {
     use super::*;
 
     use plexspaces_test_utils::test_db::TestDb;
+
+    #[tokio::test]
+    async fn a_node_with_a_gateway_takes_the_thin_id_the_leader_names_its_session_by() {
+        let test_db = TestDb::new();
+        let spec = ReleaseSpec {
+            runtime: Some(plexspaces_proto::node::v1::RuntimeConfig {
+                gateway: Some(plexspaces_proto::node::v1::GatewayConfig {
+                    ws_url: "ws://leader/ws".into(),
+                    tenant_id: "acme".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let node = NodeBuilder::new("worker-1")
+            .with_release_spec(spec)
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await;
+
+        assert_eq!(node.id().as_str(), "thin:acme:worker-1");
+        assert_eq!(node.config().id, "thin:acme:worker-1");
+    }
+
+    #[tokio::test]
+    async fn as_thin_worker_sets_the_gateway_the_profile_and_the_thin_id() {
+        let test_db = TestDb::new();
+        let node = NodeBuilder::new("worker-2")
+            .as_thin_worker(plexspaces_proto::node::v1::GatewayConfig {
+                ws_url: "ws://leader/ws".into(),
+                tenant_id: "acme".into(),
+                ..Default::default()
+            })
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await;
+
+        assert_eq!(node.id().as_str(), "thin:acme:worker-2");
+        let services = node
+            .service_locator()
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.services)
+            .expect("the services profile is registered with the runtime config");
+        assert_eq!(
+            services.profile,
+            plexspaces_proto::node::v1::ServiceProfile::ServiceProfileThinWorker as i32
+        );
+    }
 
     #[tokio::test]
     async fn test_node_builder_with_defaults() {

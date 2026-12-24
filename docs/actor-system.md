@@ -372,7 +372,7 @@ Rules (`crates/actor/src/virtual_actor_manager/`):
 
 ## 9. Messaging extras
 
-**Reliable tell** (`ActorRegistry::tell_reliable` or `tell_reliable_via_service`, not a method on `ActorRef`): tries a normal `tell`; on any failure (mailbox full, actor not found, network) it stores the message in an outbox channel for later retry. Returns `Ok(true)` if delivered directly and `Ok(false)` if stored. SDK: `plexspaces_sdk::tell_reliable(&ctx, &*locator, &actor_id, msg, &*channel)`.
+**Reliable tell** (`ActorRegistry::tell_reliable` or `tell_reliable_via_service`, not a method on `ActorRef`): delivers a local target directly only (a full mailbox is returned to the caller) and, for a remote node that cannot be reached (open circuit or transient failure), stores the message in an outbox for later retry, in order per node with the service variant ([details](message-routing.md#reliable-delivery-tell_reliable-and-the-outbox)). Returns `Ok(true)` if delivered directly and `Ok(false)` if stored. SDK: `plexspaces_sdk::tell_reliable(&ctx, &*locator, &actor_id, msg, &*channel)`.
 
 **Process groups** (like Erlang `pg`): named sets of actors in `crates/actor/src/process_groups/`. An actor joins with `join_group(&ctx, "name", &actor_id, topics)`. A publisher calls `recipients_for_publish(&ctx, "name", topic)` and sends to each member. Membership lives in the key-value store, so it is shared by nodes on the same store.
 

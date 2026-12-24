@@ -69,6 +69,34 @@ struct DurableState {
     owns_channel: bool,
 }
 
+/// Gives an idempotency claim back when the enqueue is dropped before it settled the claim
+/// itself, so a retry of a cancelled enqueue is not mistaken for a duplicate. The release runs
+/// on a spawned task (outside a runtime it is skipped), so a retry racing the drop can still
+/// see the key for a moment.
+struct ClaimGuard {
+    dedup: Arc<Deduplicator>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (dedup, key) = (self.dedup.clone(), std::mem::take(&mut self.key));
+            runtime.spawn(async move { dedup.abort(&key).await });
+        }
+    }
+}
+
+fn disarm(guard: &mut Option<ClaimGuard>) {
+    if let Some(guard) = guard {
+        guard.armed = false;
+    }
+}
+
 /// Outcome of the idempotency gate at enqueue.
 enum Gate {
     /// A duplicate: skip the message.
@@ -201,9 +229,21 @@ impl Mailbox {
                 "mailbox enqueue"
             );
         }
-        match self.queue.offer(message) {
+        // Waiting for room is an await point: a cancelled caller must not keep the claim.
+        let mut guard = claimed
+            .as_deref()
+            .zip(self.dedup.as_ref())
+            .map(|(key, dedup)| ClaimGuard { dedup: dedup.clone(), key: key.to_string(), armed: true });
+        let offered = self.offer_waiting(message).await;
+        // An accepted message keeps its claim; every other path releases it below, and the guard
+        // stays armed until that release finished so a cancel in between cannot leak the key.
+        if matches!(offered, Ok(Offered::Accepted { .. })) {
+            disarm(&mut guard);
+        }
+        match offered {
             Ok(offered) => {
                 self.release_unqueued(claimed.as_deref(), &offered).await;
+                disarm(&mut guard);
                 self.account(&offered);
                 Ok(())
             }
@@ -215,7 +255,27 @@ impl Mailbox {
                 self.metrics.enqueue(outcome);
                 // Released so the retry of a refused message is not mistaken for a duplicate.
                 self.release(claimed.as_deref()).await;
+                disarm(&mut guard);
                 Err(e)
+            }
+        }
+    }
+
+    /// Offers `message`; under `Block` backpressure a full queue makes the sender wait for a
+    /// dequeue, up to `block_timeout`, then fail with `Full` like the `Error` policy.
+    async fn offer_waiting(&self, mut message: ProtoMessage) -> Result<Offered, MailboxError> {
+        let deadline = tokio::time::Instant::now() + self.settings.block_timeout;
+        loop {
+            // Registered before the offer, so a dequeue between the two is not missed.
+            let mut space = std::pin::pin!(self.queue.space().notified());
+            space.as_mut().enable();
+            match self.queue.offer(message)? {
+                Ok(offered) => return Ok(offered),
+                // Full under `Block`: the queue handed the message back to retry.
+                Err(returned) => message = *returned,
+            }
+            if tokio::time::timeout_at(deadline, space).await.is_err() {
+                return Err(self.queue.full_error());
             }
         }
     }

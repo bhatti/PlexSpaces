@@ -119,7 +119,10 @@ pub mod ws_registry;
 pub use ws_registry::WsRegistry;
 
 // Transport clients that try WebSocket first and fall back to gRPC
+pub(crate) mod ws_gateway;
+pub(crate) mod ws_peer;
 pub mod ws_transport_client;
+pub mod ws_worker_metrics;
 pub use ws_transport_client::{WsActorTransportClient, WsNodeTransportClient, WsPendingAsks};
 
 pub use plexspaces_proto::node::v1::{NodeConfig, ReleaseSpec};

@@ -115,6 +115,24 @@ async fn the_loop_hands_a_message_to_the_behavior() {
 }
 
 #[tokio::test]
+async fn the_loop_skips_a_message_that_outlived_its_ttl() {
+    let (handled_tx, mut handled_rx) = mpsc::unbounded_channel();
+    let mut actor = new_actor("ttl-actor", Box::new(RecordingBehavior { handled: handled_tx })).await;
+    actor.start().await.unwrap();
+    let mut stale = create_test_message(b"stale".to_vec());
+    stale.ttl = Some(prost_types::Duration { seconds: 1, nanos: 0 });
+    stale.timestamp = Some(prost_types::Timestamp::from(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+    ));
+    actor.send(stale).await.unwrap();
+    actor.send(create_test_message(b"fresh".to_vec())).await.unwrap();
+
+    // Mailbox order is FIFO, so seeing "fresh" first means "stale" never reached the handler.
+    assert_eq!(next_event(&mut handled_rx).await.payload, b"fresh");
+    actor.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_loop_keeps_the_sender_of_a_message() {
     let (handled_tx, mut handled_rx) = mpsc::unbounded_channel();
     let mut actor = new_actor(

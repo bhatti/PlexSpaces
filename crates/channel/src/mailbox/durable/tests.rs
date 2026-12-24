@@ -5,6 +5,7 @@
 //! lane hand-off, and the idle delay. Delivery end to end is covered in `tests/suite/durable.rs`.
 
 use super::*;
+use std::sync::atomic::Ordering;
 use crate::mailbox::config::{mailbox_config_default, MailboxSettings};
 use crate::mailbox::in_memory_idempotency_store::InMemoryIdempotencyStore;
 use crate::{create_channel, ChannelError};
@@ -370,7 +371,7 @@ async fn a_closed_channel_fails_the_link_and_the_writer_discards_what_is_still_s
     let link = Arc::new(DurableLink::new());
     let metrics = Arc::new(metrics());
     for id in ["m1", "m2", "m3"] {
-        rig.pump.queue.offer(message(id, "")).unwrap();
+        rig.pump.queue.offer(message(id, "")).unwrap().expect("admitted");
     }
     rig.pump.queue.close();
 

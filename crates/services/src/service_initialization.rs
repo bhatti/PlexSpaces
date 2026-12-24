@@ -325,6 +325,7 @@ async fn init_actor_registry(
     node_id: &str,
     metrics_service: Arc<crate::metrics_service::MetricsServiceImpl>,
     actor_quota: Option<&plexspaces_proto::node::v1::ActorQuota>,
+    delivery_policy: Option<&plexspaces_proto::outbox::v1::DeliveryPolicy>,
 ) -> InitResult<Arc<ActorRegistry>> {
     let limits = actor_quota_limits(actor_quota)?;
     let actor_registry = Arc::new(
@@ -333,7 +334,8 @@ async fn init_actor_registry(
             stores.object_registry_trait.clone(),
             metrics_service,
         )
-        .with_actor_quota(limits),
+        .with_actor_quota(limits)
+        .with_delivery_policy(delivery_policy.cloned().unwrap_or_default()),
     );
     let virtual_actor_manager = Arc::new(VirtualActorManager::new(
         actor_registry.clone(),
@@ -844,6 +846,7 @@ pub(crate) async fn initialize_services_impl(
         &node_id,
         metrics_service.clone(),
         config.node.actor_quota.as_ref(),
+        config.runtime.outbox.as_ref().and_then(|o| o.delivery.as_ref()),
     )
     .await?;
     init_node_registry(&locator, &stores, &config.node).await;

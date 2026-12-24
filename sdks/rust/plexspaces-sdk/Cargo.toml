@@ -38,6 +38,7 @@ tracing = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 # Thin-node WebSocket client (ws_thin_client.rs); the version is the workspace's.
 tokio-tungstenite = { workspace = true, optional = true }
+plexspaces-ws-session = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 wit-bindgen = "0.36"
 
@@ -51,6 +52,7 @@ client = [
     "dep:anyhow",
     "dep:futures",
     "dep:plexspaces-common",
+    "dep:plexspaces-ws-session",
     "dep:tokio",
     "dep:tokio-tungstenite",
     "dep:tonic",

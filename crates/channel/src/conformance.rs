@@ -184,6 +184,12 @@ async fn run_ack_cases(fixture: &dyn Fixture, caps: ChannelCapabilities) {
     if caps.delayed_redelivery {
         nack_with_delay_hides_message(fixture).await;
     }
+    if caps.release {
+        release_gives_the_claim_back_without_counting_an_attempt(fixture).await;
+        release_with_delay_hides_the_message_and_keeps_its_place(fixture).await;
+    } else {
+        release_is_not_supported(fixture).await;
+    }
     if caps.expedite {
         expedite_moves_deferred_unclaimed_messages(fixture).await;
         expedite_leaves_claimed_messages_alone(fixture).await;
@@ -412,6 +418,65 @@ async fn nack_requeue_redelivers_with_a_higher_count(fixture: &dyn Fixture) {
         "a requeue counts as a delivery"
     );
     channel.ack(&second[0].id).await.expect("ack");
+}
+
+async fn release_gives_the_claim_back_without_counting_an_attempt(fixture: &dyn Fixture) {
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("release"), &Options::default())
+        .await;
+    channel.send(message("untried")).await.expect("send");
+    let first = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
+    channel.release(&first[0].id, None).await.expect("release");
+    let second = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive again");
+    assert_eq!(payloads(&second), ["untried"]);
+    assert_eq!(second[0].delivery_count, 0, "a release is not an attempt");
+    channel.ack(&second[0].id).await.expect("ack");
+    let again = channel.release(&second[0].id, None).await;
+    assert!(
+        matches!(again, Err(ChannelError::MessageNotFound(_))),
+        "an acked message has no claim to release: {again:?}"
+    );
+}
+
+/// A released message waits out its delay, and the ones sent after it do not overtake it once
+/// it is visible again.
+async fn release_with_delay_hides_the_message_and_keeps_its_place(fixture: &dyn Fixture) {
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("release-delay"), &Options::default())
+        .await;
+    channel.send(message("first")).await.expect("send");
+    let claimed = guarded("receive", channel.receive(1))
+        .await
+        .expect("receive");
+    channel.send(message("second")).await.expect("send");
+    channel
+        .release(&claimed[0].id, Some(Duration::from_secs(3600)))
+        .await
+        .expect("release");
+    assert_eq!(
+        payloads(&channel.try_receive(10).await.expect("try_receive")),
+        ["second"],
+        "the delayed message is hidden"
+    );
+    channel.expedite().await.expect("expedite");
+    let back = channel.try_receive(10).await.expect("try_receive");
+    assert_eq!(payloads(&back), ["first"]);
+    assert_eq!(back[0].delivery_count, 0);
+}
+
+async fn release_is_not_supported(fixture: &dyn Fixture) {
+    let channel = fixture
+        .open(&scope("t", "ns"), &unique("release-no"), &Options::default())
+        .await;
+    let result = channel.release("any", None).await;
+    assert!(
+        matches!(result, Err(ChannelError::NotSupported(_))),
+        "{result:?}"
+    );
 }
 
 async fn nack_with_delay_hides_message(fixture: &dyn Fixture) {

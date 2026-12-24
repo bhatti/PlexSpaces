@@ -56,7 +56,7 @@ flowchart LR
 ```
 
 - **Authentication** proves who the caller is. The auth layer verifies the credential, throws away any identity headers the client sent, and stamps new ones from the verified claims.
-- **Tenant** (customer boundary) comes only from the verified token. A client-sent `x-tenant-id` is never trusted when authentication is on.
+- **Tenant** (customer boundary) comes only from the verified token. A client-sent `x-tenant-id` is never trusted when authentication is on; with it off a WebSocket upgrade may name the tenant with that header.
 - **Namespace** (group inside a tenant) must be inside the token's `namespaces` claim.
 - **`RequestContext`** carries tenant, namespace, user and the allowed-namespace grant through every call. Every service and storage method takes one first, and every query filters on tenant and namespace.
 - **Policy per method.** Each gRPC method has one row saying who may call it (see [Method policy table](#method-policy-table)). Unlisted methods are denied.

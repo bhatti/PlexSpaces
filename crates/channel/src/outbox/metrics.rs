@@ -104,6 +104,10 @@ pub(crate) struct RelayMetrics {
     pub(crate) dead_lettered: Counter,
     /// Claimed messages left undelivered because the batch outlived its share of the lease.
     pub(crate) lease_abandoned: Counter,
+    /// Times the relay held its destination after a failed delivery to keep the order.
+    pub(crate) holds: Counter,
+    /// Claimed messages given back untouched (behind a failed delivery, or past the lease).
+    pub(crate) released: Counter,
 }
 
 impl RelayMetrics {
@@ -136,6 +140,14 @@ impl RelayMetrics {
             ),
             lease_abandoned: metrics::counter!(
                 "plexspaces_outbox_relay_lease_abandoned_total",
+                "tenant_id" => t.clone(), "namespace" => n.clone()
+            ),
+            holds: metrics::counter!(
+                "plexspaces_outbox_relay_holds_total",
+                "tenant_id" => t.clone(), "namespace" => n.clone()
+            ),
+            released: metrics::counter!(
+                "plexspaces_outbox_relay_released_total",
                 "tenant_id" => t, "namespace" => n
             ),
         }

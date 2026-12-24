@@ -140,6 +140,14 @@ impl QueueState {
         (Fate::Dropped, delivered + 1)
     }
 
+    /// Puts a claimed entry back in its queue position without counting an attempt.
+    fn restore(&mut self, entry: Entry, visible_at: Option<i64>) {
+        match visible_at {
+            Some(at) => self.delayed.insert((at, entry.seq), entry),
+            None => self.ready.insert(entry.seq, entry),
+        };
+    }
+
     fn forget_claim(&mut self, id: &str, key: ClaimKey) {
         if let Some(keys) = self.claims_by_id.get_mut(id) {
             keys.retain(|k| *k != key);
@@ -534,6 +542,26 @@ impl Channel for InMemoryChannel {
             .inspect_err(|_| self.telemetry.failed(ChannelOperation::Ack))?;
         self.release_capacity(1);
         self.telemetry.acked(message_id);
+        Ok(())
+    }
+
+    /// Puts the claim back at its original position; the delivery count is unchanged.
+    async fn release(&self, message_id: &str, delay: Option<Duration>) -> ChannelResult<()> {
+        if !self.claims {
+            return Ok(());
+        }
+        let entry = self
+            .take_live_claim(message_id)
+            .inspect_err(|_| self.telemetry.failed(ChannelOperation::Release))?;
+        let visible_at = delay.filter(|d| !d.is_zero()).map(|d| {
+            self.clock
+                .now_ms()
+                .saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        });
+        self.lock().restore(entry, visible_at);
+        self.available.notify_waiters();
+        self.telemetry
+            .record(ChannelOperation::Release, ChannelOutcome::Ok);
         Ok(())
     }
 

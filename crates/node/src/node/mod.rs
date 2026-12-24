@@ -37,6 +37,7 @@
 //! | `grpc_services`, `grpc_server`, `dashboard` | gRPC service creation and server assembly |
 //! | `http_assembly` | HTTP routes, WebSocket transport, auth middleware |
 //! | `in_flight_layer` | counts the requests the server handles, for the shutdown drain |
+//! | `services_profile` | `runtime.services` resolved into the flags `start` reads |
 //! | `scheduling`, `blob`, `app_deploy` | scheduler and task router, blob storage, applications |
 //! | `heartbeat`, `background`, `metrics` | heartbeat tick, periodic tasks, node metrics |
 //! | `monitoring` | actor monitors, links, lifecycle subscriptions |
@@ -67,6 +68,7 @@ mod registration;
 mod release;
 mod scheduling;
 mod shutdown;
+mod services_profile;
 mod shutdown_budget;
 mod start;
 mod tasks;

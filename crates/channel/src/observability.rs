@@ -64,10 +64,12 @@ pub enum ChannelOperation {
     Nack,
     /// A claim's visibility timeout expired without ack or nack.
     Expire,
+    /// `Channel::release`: a claim given back untouched.
+    Release,
 }
 
 /// Number of [`ChannelOperation`] variants (size of the counter table).
-const OPERATION_COUNT: usize = 7;
+const OPERATION_COUNT: usize = 8;
 /// Number of [`ChannelOutcome`] variants (size of the counter table).
 const OUTCOME_COUNT: usize = 6;
 
@@ -81,6 +83,7 @@ impl ChannelOperation {
         Self::Ack,
         Self::Nack,
         Self::Expire,
+        Self::Release,
     ];
 
     /// The operation whose label is `label`, for callers that report operations as text.
@@ -98,6 +101,7 @@ impl ChannelOperation {
             Self::Ack => "ack",
             Self::Nack => "nack",
             Self::Expire => "expire",
+            Self::Release => "release",
         }
     }
 }
@@ -394,7 +398,7 @@ mod tests {
     #[test]
     fn counter_table_covers_every_operation_and_outcome() {
         // The table index is `operation * OUTCOME_COUNT + outcome`: the last variants must fit.
-        assert_eq!(ChannelOperation::Expire as usize + 1, OPERATION_COUNT);
+        assert_eq!(ChannelOperation::Release as usize + 1, OPERATION_COUNT);
         assert_eq!(ChannelOutcome::Redelivered as usize + 1, OUTCOME_COUNT);
         for (index, operation) in ChannelOperation::ALL.into_iter().enumerate() {
             assert_eq!(operation as usize, index);

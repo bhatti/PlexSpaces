@@ -102,6 +102,8 @@ mod tests {
 
         let runtime_config = RuntimeConfig {
             grpc: None,
+            gateway: None,
+            services: None,
             health: None,
             security: Some(security_config),
             blob: None,
@@ -162,6 +164,8 @@ mod tests {
 
         let runtime_config = RuntimeConfig {
             grpc: None,
+            gateway: None,
+            services: None,
             health: None,
             security: Some(security_config),
             blob: None,

@@ -6,6 +6,11 @@ use crate::mailbox::config::mailbox_config_default;
 use plexspaces_proto::mailbox::v1::OrderingStrategy;
 use plexspaces_proto::v1::common::ConflictResolutionPolicy;
 
+/// `offer` outside `Block` backpressure never hands the message back.
+fn offered(q: &MessageQueue, m: ProtoMessage) -> Result<Offered, MailboxError> {
+    q.offer(m).map(|r| r.expect("only Block hands a message back"))
+}
+
 fn queue(
     capacity: u32,
     backpressure: BackpressureStrategy,
@@ -43,7 +48,7 @@ fn overwrite_msg(payload: &str, key: &str, seq: Option<i64>) -> ProtoMessage {
 /// Take the next message for the actor without waiting, updating depth like `recv` does.
 fn try_pop_consume(q: &MessageQueue) -> Option<ProtoMessage> {
     let message = q.lock().items.pop()?;
-    q.depth.fetch_sub(1, Ordering::Relaxed);
+    q.depth.release(1);
     Some(message)
 }
 
@@ -62,7 +67,7 @@ fn accepted_messages_are_counted_and_consumed_in_order() {
     let q = fifo(10, ERROR);
     for p in ["a", "b", "c"] {
         assert_eq!(
-            q.offer(msg(p)).unwrap(),
+            offered(&q, msg(p)).unwrap(),
             Offered::Accepted {
                 evicted: None,
                 superseded: 0
@@ -77,9 +82,9 @@ fn accepted_messages_are_counted_and_consumed_in_order() {
 #[test]
 fn error_policy_rejects_at_capacity_with_depth_capacity_and_retry_hint() {
     let q = fifo(2, ERROR);
-    q.offer(msg("a")).unwrap();
-    q.offer(msg("b")).unwrap();
-    match q.offer(msg("c")) {
+    offered(&q, msg("a")).unwrap();
+    offered(&q, msg("b")).unwrap();
+    match offered(&q, msg("c")) {
         Err(MailboxError::Full {
             depth,
             capacity,
@@ -95,9 +100,9 @@ fn error_policy_rejects_at_capacity_with_depth_capacity_and_retry_hint() {
 #[test]
 fn drop_newest_keeps_the_queued_messages_and_discards_the_incoming_one() {
     let q = fifo(2, DROP_NEWEST);
-    q.offer(msg("a")).unwrap();
-    q.offer(msg("b")).unwrap();
-    assert_eq!(q.offer(msg("c")).unwrap(), Offered::DroppedIncoming);
+    offered(&q, msg("a")).unwrap();
+    offered(&q, msg("b")).unwrap();
+    assert_eq!(offered(&q, msg("c")).unwrap(), Offered::DroppedIncoming);
     assert_eq!(q.depth(), 2);
     assert_eq!(drain(&q), ["a", "b"]);
 }
@@ -105,10 +110,10 @@ fn drop_newest_keeps_the_queued_messages_and_discards_the_incoming_one() {
 #[test]
 fn drop_oldest_evicts_the_oldest_queued_message_and_accepts_the_incoming_one() {
     let q = fifo(2, DROP_OLDEST);
-    q.offer(msg("a")).unwrap();
-    q.offer(msg("b")).unwrap();
+    offered(&q, msg("a")).unwrap();
+    offered(&q, msg("b")).unwrap();
     assert_eq!(
-        q.offer(msg("c")).unwrap(),
+        offered(&q, msg("c")).unwrap(),
         Offered::Accepted {
             evicted: Some(Box::new(msg("a"))),
             superseded: 0
@@ -122,7 +127,7 @@ fn drop_oldest_evicts_the_oldest_queued_message_and_accepts_the_incoming_one() {
 fn drop_oldest_keeps_depth_exact_across_many_overflows() {
     let q = fifo(3, DROP_OLDEST);
     for i in 0..20 {
-        q.offer(msg(&format!("m{i}"))).unwrap();
+        offered(&q, msg(&format!("m{i}"))).unwrap();
         assert!(q.depth() <= 3);
     }
     assert_eq!(drain(&q), ["m17", "m18", "m19"]);
@@ -138,17 +143,17 @@ fn drop_oldest_on_a_priority_queue_sacrifices_the_lowest_priority() {
     low.priority = 10;
     let mut mid = msg("mid");
     mid.priority = 25;
-    q.offer(high).unwrap();
-    q.offer(low).unwrap();
-    q.offer(mid).unwrap();
+    offered(&q, high).unwrap();
+    offered(&q, low).unwrap();
+    offered(&q, mid).unwrap();
     assert_eq!(drain(&q), ["high", "mid"]);
 }
 
 #[test]
 fn overwrite_replaces_the_queued_message_with_the_same_key() {
     let q = fifo(10, ERROR);
-    q.offer(overwrite_msg("v1", "hb", None)).unwrap();
-    let outcome = q.offer(overwrite_msg("v2", "hb", None)).unwrap();
+    offered(&q, overwrite_msg("v1", "hb", None)).unwrap();
+    let outcome = offered(&q, overwrite_msg("v2", "hb", None)).unwrap();
     assert_eq!(
         outcome,
         Offered::Accepted {
@@ -163,9 +168,9 @@ fn overwrite_replaces_the_queued_message_with_the_same_key() {
 #[test]
 fn overwrite_with_a_stale_sequence_is_discarded() {
     let q = fifo(10, ERROR);
-    q.offer(overwrite_msg("v10", "hb", Some(10))).unwrap();
+    offered(&q, overwrite_msg("v10", "hb", Some(10))).unwrap();
     assert_eq!(
-        q.offer(overwrite_msg("v3", "hb", Some(3))).unwrap(),
+        offered(&q, overwrite_msg("v3", "hb", Some(3))).unwrap(),
         Offered::StaleOverwrite
     );
     assert_eq!(drain(&q), ["v10"]);
@@ -174,25 +179,25 @@ fn overwrite_with_a_stale_sequence_is_discarded() {
 #[test]
 fn overwrite_with_a_newer_sequence_replaces() {
     let q = fifo(10, ERROR);
-    q.offer(overwrite_msg("v1", "hb", Some(1))).unwrap();
-    q.offer(overwrite_msg("v5", "hb", Some(5))).unwrap();
+    offered(&q, overwrite_msg("v1", "hb", Some(1))).unwrap();
+    offered(&q, overwrite_msg("v5", "hb", Some(5))).unwrap();
     assert_eq!(drain(&q), ["v5"]);
 }
 
 #[test]
 fn overwrite_into_a_full_queue_succeeds_because_it_frees_its_own_slot() {
     let q = fifo(1, ERROR);
-    q.offer(overwrite_msg("v1", "hb", None)).unwrap();
-    assert!(q.offer(overwrite_msg("v2", "hb", None)).is_ok());
+    offered(&q, overwrite_msg("v1", "hb", None)).unwrap();
+    assert!(offered(&q, overwrite_msg("v2", "hb", None)).is_ok());
     assert_eq!(drain(&q), ["v2"]);
 }
 
 #[test]
 fn overwrite_leaves_other_keys_alone() {
     let q = fifo(10, ERROR);
-    q.offer(overwrite_msg("a", "k1", None)).unwrap();
-    q.offer(overwrite_msg("b", "k2", None)).unwrap();
-    q.offer(overwrite_msg("a2", "k1", None)).unwrap();
+    offered(&q, overwrite_msg("a", "k1", None)).unwrap();
+    offered(&q, overwrite_msg("b", "k2", None)).unwrap();
+    offered(&q, overwrite_msg("a2", "k1", None)).unwrap();
     assert_eq!(drain(&q), ["b", "a2"]);
 }
 
@@ -208,7 +213,7 @@ fn concurrent_enqueuers_never_exceed_capacity_under_error_policy() {
                 let q = Arc::clone(&q);
                 scope.spawn(move || {
                     (0..PER_THREAD)
-                        .filter(|_| q.offer(msg("x")).is_ok())
+                        .filter(|_| offered(&q, msg("x")).is_ok())
                         .count()
                 })
             })
@@ -235,7 +240,7 @@ fn concurrent_enqueuers_keep_depth_at_capacity_under_drop_oldest() {
                 scope.spawn(move || {
                     (0..PER_THREAD)
                         .filter(|_| {
-                            let outcome = q.offer(msg("x")).unwrap();
+                            let outcome = offered(&q, msg("x")).unwrap();
                             assert!(q.depth() <= CAPACITY as usize);
                             matches!(
                                 outcome,
@@ -265,7 +270,7 @@ fn concurrent_enqueuers_and_a_consumer_conserve_every_message() {
             let q = Arc::clone(&q);
             scope.spawn(move || {
                 for _ in 0..PER_THREAD {
-                    q.offer(msg("x")).unwrap();
+                    offered(&q, msg("x")).unwrap();
                 }
             });
         }
@@ -277,11 +282,11 @@ fn concurrent_enqueuers_and_a_consumer_conserve_every_message() {
 #[test]
 fn abandoning_discards_queued_messages_and_quietly_refuses_new_ones() {
     let q = fifo(2, ERROR);
-    q.offer(msg("a")).unwrap();
+    offered(&q, msg("a")).unwrap();
     q.abandon();
     assert_eq!(q.depth(), 0);
     for _ in 0..5 {
-        assert_eq!(q.offer(msg("b")).unwrap(), Offered::ConsumerGone);
+        assert_eq!(offered(&q, msg("b")).unwrap(), Offered::ConsumerGone);
     }
     assert_eq!(q.depth(), 0);
 }
@@ -289,10 +294,10 @@ fn abandoning_discards_queued_messages_and_quietly_refuses_new_ones() {
 #[test]
 fn a_closed_intake_refuses_new_messages_but_keeps_the_queued_ones_deliverable() {
     let q = fifo(4, ERROR);
-    q.offer(msg("queued")).unwrap();
+    offered(&q, msg("queued")).unwrap();
     q.close_intake();
 
-    match q.offer(msg("late")) {
+    match offered(&q, msg("late")) {
         Err(MailboxError::Closed(returned)) => assert_eq!(returned.payload, b"late".as_slice()),
         other => panic!("expected Closed, got {other:?}"),
     }
@@ -312,7 +317,7 @@ async fn recv_waits_for_a_message_and_wakes_on_offer() {
         })
     };
     started_rx.await.unwrap();
-    q.offer(msg("late")).unwrap();
+    offered(&q, msg("late")).unwrap();
     let received = consumer.await.unwrap().unwrap();
     assert_eq!(received.payload, b"late");
     assert_eq!(q.depth(), 0);
@@ -321,7 +326,7 @@ async fn recv_waits_for_a_message_and_wakes_on_offer() {
 #[tokio::test]
 async fn recv_returns_none_once_closed_and_empty_but_delivers_pending_first() {
     let q = fifo(10, ERROR);
-    q.offer(msg("pending")).unwrap();
+    offered(&q, msg("pending")).unwrap();
     q.close();
     assert_eq!(q.recv().await.unwrap().payload, b"pending");
     assert!(q.recv().await.is_none());
@@ -330,7 +335,7 @@ async fn recv_returns_none_once_closed_and_empty_but_delivers_pending_first() {
 #[tokio::test]
 async fn persistence_handoff_tracks_in_flight_messages_until_finished() {
     let q = Arc::new(fifo(10, ERROR));
-    q.offer(msg("a")).unwrap();
+    offered(&q, msg("a")).unwrap();
     let taken = q.next_for_persistence().await.unwrap();
     assert_eq!(taken.payload, b"a");
     assert_eq!(
@@ -381,8 +386,8 @@ fn an_open_empty_queue_is_not_closed_and_drained() {
 #[tokio::test]
 async fn drain_waits_for_every_in_flight_message_not_just_an_empty_queue() {
     let q = Arc::new(fifo(10, ERROR));
-    q.offer(msg("a")).unwrap();
-    q.offer(msg("b")).unwrap();
+    offered(&q, msg("a")).unwrap();
+    offered(&q, msg("b")).unwrap();
     q.next_for_persistence().await.unwrap();
     q.next_for_persistence().await.unwrap();
 

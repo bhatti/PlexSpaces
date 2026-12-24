@@ -78,7 +78,6 @@ use crate::wake::{self, AdaptiveIdle};
 use crate::{Channel, ChannelError};
 use plexspaces_proto::common::v1::Message as ProtoMessage;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify};
@@ -296,7 +295,7 @@ struct Pump {
     channel: Arc<dyn Channel>,
     lane: mpsc::Sender<ProtoMessage>,
     /// Queue depth counter: incremented for each message placed on the lane.
-    depth: Arc<AtomicUsize>,
+    depth: Arc<crate::mailbox::queue::Depth>,
     link: Arc<DurableLink>,
     dedup: Option<Arc<Deduplicator>>,
     metrics: Arc<MailboxMetrics>,
@@ -371,9 +370,9 @@ impl Pump {
                 Delivery::Delivered
             };
             let id = message.id.clone();
-            self.depth.fetch_add(1, Ordering::Relaxed);
+            self.depth.add(1);
             if self.lane.send(message).await.is_err() {
-                self.depth.fetch_sub(1, Ordering::Relaxed);
+                self.depth.release(1);
                 self.link.finish(&id);
                 return None;
             }

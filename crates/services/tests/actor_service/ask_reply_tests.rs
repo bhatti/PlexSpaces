@@ -38,7 +38,7 @@ struct CounterActor {
 }
 
 fn canonical_actor_id(
-    name: impl Into<String>,
+    name: impl AsRef<str>,
     actor_type: &str,
     namespace: &str,
     node_id: &str,

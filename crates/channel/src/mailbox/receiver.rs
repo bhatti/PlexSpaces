@@ -92,6 +92,18 @@ impl DataLane {
         Self { source }
     }
 
+    /// The next data message if one is available right now.
+    fn try_recv(&mut self) -> Option<ProtoMessage> {
+        match &mut self.source {
+            DataSource::Queue(queue) => queue.try_recv(),
+            DataSource::Pumped { rx, depth } => {
+                let message = rx.try_recv().ok()?;
+                depth.release(1);
+                Some(message)
+            }
+        }
+    }
+
     /// `None` when the sending half is gone and nothing is left to deliver.
     async fn recv(&mut self) -> Option<ProtoMessage> {
         match &mut self.source {
@@ -131,6 +143,18 @@ impl MailboxReceiver {
             data,
             metrics,
         }
+    }
+
+    /// The next message if one is queued right now, with the same order as
+    /// [`dequeue`](Self::dequeue) (control before data). Never waits and never signals closure:
+    /// a busy actor takes its backlog through here without the cost of building the waiting
+    /// futures, and falls back to `dequeue` when this returns `None`.
+    pub fn try_dequeue(&mut self) -> Option<ProtoMessage> {
+        if let Some(message) = self.ctrl.try_recv() {
+            self.metrics.ctrl_dequeued(&message.message_type);
+            return Some(message);
+        }
+        self.data.try_recv()
     }
 
     /// Dequeue a message, waiting at most `timeout` (indefinitely when `None`).

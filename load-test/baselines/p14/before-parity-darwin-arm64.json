@@ -1,0 +1,392 @@
+{
+  "baseline_rss_mb": 13.703125,
+  "concurrency": 8,
+  "messages": 200000,
+  "parity": {
+    "backpressure": "BLOCK",
+    "count_allocs": false,
+    "cpu_secs_at_end": 10.72,
+    "operations": [
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 0.15000000000000013,
+        "latency": {
+          "count": 200000,
+          "max_us": 7.084,
+          "mean_us": 0.081255095,
+          "min_us": 0.0,
+          "p50_us": 0.042,
+          "p90_us": 0.083,
+          "p999_us": 3.375,
+          "p99_us": 1.166
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 9370278.404558303,
+        "senders": 1,
+        "variant": "tokio"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 2.15,
+        "latency": {
+          "count": 200000,
+          "max_us": 148.125,
+          "mean_us": 2.010220865,
+          "min_us": 0.708,
+          "p50_us": 0.875,
+          "p90_us": 1.125,
+          "p999_us": 41.333,
+          "p99_us": 35.875
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 490126.90326569206,
+        "senders": 1,
+        "variant": "actor"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 2.75,
+        "latency": {
+          "count": 200000,
+          "max_us": 87.083,
+          "mean_us": 2.349207995,
+          "min_us": 0.666,
+          "p50_us": 0.917,
+          "p90_us": 1.334,
+          "p999_us": 46.333,
+          "p99_us": 39.5
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 420011.77608017187,
+        "senders": 1,
+        "variant": "virtual"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 3.899999999999999,
+        "latency": {
+          "count": 200000,
+          "max_us": 165.459,
+          "mean_us": 2.40944658,
+          "min_us": 1.541,
+          "p50_us": 2.0,
+          "p90_us": 2.625,
+          "p999_us": 30.5,
+          "p99_us": 10.0
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 410573.3939716022,
+        "senders": 1,
+        "variant": "supervised"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 0.40000000000000036,
+        "latency": {
+          "count": 200000,
+          "max_us": 376.709,
+          "mean_us": 0.327507785,
+          "min_us": 0.0,
+          "p50_us": 0.042,
+          "p90_us": 0.125,
+          "p999_us": 52.584,
+          "p99_us": 1.417
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 21444078.56081069,
+        "senders": 8,
+        "variant": "tokio"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 4.15,
+        "latency": {
+          "count": 200000,
+          "max_us": 133.042,
+          "mean_us": 3.957830425,
+          "min_us": 0.792,
+          "p50_us": 2.041,
+          "p90_us": 2.625,
+          "p999_us": 78.5,
+          "p99_us": 69.334
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 1945921.2337981262,
+        "senders": 8,
+        "variant": "actor"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 6.000000000000001,
+        "latency": {
+          "count": 200000,
+          "max_us": 828.333,
+          "mean_us": 5.607520940000001,
+          "min_us": 0.791,
+          "p50_us": 2.0,
+          "p90_us": 2.875,
+          "p999_us": 130.625,
+          "p99_us": 103.333
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 1363389.639689385,
+        "senders": 8,
+        "variant": "virtual"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 9.15,
+        "latency": {
+          "count": 200000,
+          "max_us": 6419.458,
+          "mean_us": 7.236191415,
+          "min_us": 1.792,
+          "p50_us": 6.333,
+          "p90_us": 9.916,
+          "p999_us": 69.5,
+          "p99_us": 26.083
+        },
+        "op": "tell",
+        "operations": 200000,
+        "per_sec": 1087298.2702220748,
+        "senders": 8,
+        "variant": "supervised"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 0.3999999999999915,
+        "latency": {
+          "count": 50000,
+          "max_us": 10.0,
+          "mean_us": 0.17735556,
+          "min_us": 0.041,
+          "p50_us": 0.125,
+          "p90_us": 0.209,
+          "p999_us": 1.917,
+          "p99_us": 0.917
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 4969952.166198381,
+        "senders": 1,
+        "variant": "tokio"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 8.399999999999999,
+        "latency": {
+          "count": 50000,
+          "max_us": 64.042,
+          "mean_us": 7.09051494,
+          "min_us": 4.792,
+          "p50_us": 7.125,
+          "p90_us": 7.917,
+          "p999_us": 16.875,
+          "p99_us": 8.75
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 140482.897992707,
+        "senders": 1,
+        "variant": "actor"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 9.199999999999982,
+        "latency": {
+          "count": 50000,
+          "max_us": 64.792,
+          "mean_us": 7.6167830400000005,
+          "min_us": 5.167,
+          "p50_us": 7.625,
+          "p90_us": 8.709,
+          "p999_us": 20.75,
+          "p99_us": 11.458
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 130819.44855170274,
+        "senders": 1,
+        "variant": "virtual"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 8.599999999999994,
+        "latency": {
+          "count": 50000,
+          "max_us": 53.333,
+          "mean_us": 7.034590140000001,
+          "min_us": 4.833,
+          "p50_us": 7.042,
+          "p90_us": 7.875,
+          "p999_us": 15.75,
+          "p99_us": 8.667
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 141607.20639073322,
+        "senders": 1,
+        "variant": "supervised"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 0.6000000000000227,
+        "latency": {
+          "count": 50000,
+          "max_us": 137.917,
+          "mean_us": 0.65275882,
+          "min_us": 0.083,
+          "p50_us": 0.417,
+          "p90_us": 0.875,
+          "p999_us": 31.75,
+          "p99_us": 3.917
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 10774991.245319612,
+        "senders": 8,
+        "variant": "tokio"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 13.79999999999999,
+        "latency": {
+          "count": 50000,
+          "max_us": 712.417,
+          "mean_us": 14.76163746,
+          "min_us": 5.666,
+          "p50_us": 12.583,
+          "p90_us": 16.25,
+          "p999_us": 335.291,
+          "p99_us": 56.208
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 529514.0038927116,
+        "senders": 8,
+        "variant": "actor"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 15.0,
+        "latency": {
+          "count": 50000,
+          "max_us": 555.959,
+          "mean_us": 15.865194460000001,
+          "min_us": 6.208,
+          "p50_us": 13.709,
+          "p90_us": 17.292,
+          "p999_us": 348.459,
+          "p99_us": 52.208
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 493985.7238125818,
+        "senders": 8,
+        "variant": "virtual"
+      },
+      {
+        "allocs_per_op": 0.0,
+        "cpu_us_per_op": 14.000000000000021,
+        "latency": {
+          "count": 50000,
+          "max_us": 551.833,
+          "mean_us": 14.6696466,
+          "min_us": 5.708,
+          "p50_us": 12.625,
+          "p90_us": 16.084,
+          "p999_us": 322.292,
+          "p99_us": 53.667
+        },
+        "op": "ask",
+        "operations": 50000,
+        "per_sec": 534467.5904304732,
+        "senders": 8,
+        "variant": "supervised"
+      }
+    ],
+    "queue": 1024,
+    "spawn": [
+      {
+        "allocs_per_spawn": 0.0,
+        "bytes_per_actor": 2598.5024,
+        "count": 10000,
+        "cpu_us_per_spawn": 1.0000000000000009,
+        "per_sec": 1966568.3382497542,
+        "spawn_latency": {
+          "count": 10000,
+          "max_us": 55.375,
+          "mean_us": 0.4783779,
+          "min_us": 0.083,
+          "p50_us": 0.209,
+          "p90_us": 1.167,
+          "p999_us": 9.291,
+          "p99_us": 2.708
+        },
+        "variant": "tokio"
+      },
+      {
+        "allocs_per_spawn": 0.0,
+        "bytes_per_actor": 18799.0016,
+        "count": 10000,
+        "cpu_us_per_spawn": 31.0,
+        "per_sec": 42283.69304303565,
+        "spawn_latency": {
+          "count": 10000,
+          "max_us": 4076.958,
+          "mean_us": 23.6185531,
+          "min_us": 14.917,
+          "p50_us": 22.5,
+          "p90_us": 26.0,
+          "p999_us": 61.0,
+          "p99_us": 32.875
+        },
+        "variant": "actor"
+      },
+      {
+        "allocs_per_spawn": 0.0,
+        "bytes_per_actor": 23769.9072,
+        "count": 10000,
+        "cpu_us_per_spawn": 36.0,
+        "per_sec": 36459.5857960629,
+        "spawn_latency": {
+          "count": 10000,
+          "max_us": 4362.0,
+          "mean_us": 27.3959253,
+          "min_us": 19.417,
+          "p50_us": 25.25,
+          "p90_us": 31.458,
+          "p999_us": 84.583,
+          "p99_us": 47.75
+        },
+        "variant": "virtual"
+      },
+      {
+        "allocs_per_spawn": 0.0,
+        "bytes_per_actor": 46658.3552,
+        "count": 10000,
+        "cpu_us_per_spawn": 38.999999999999986,
+        "per_sec": 28391.477304385386,
+        "spawn_latency": {
+          "count": 10000,
+          "max_us": 7619.458,
+          "mean_us": 35.1924371,
+          "min_us": 25.375,
+          "p50_us": 33.209,
+          "p90_us": 37.583,
+          "p999_us": 91.542,
+          "p99_us": 49.083
+        },
+        "variant": "supervised"
+      }
+    ],
+    "worker_threads": "default"
+  }
+}

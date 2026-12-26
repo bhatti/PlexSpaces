@@ -78,8 +78,9 @@ fn parse_default_timeout(raw: Option<&str>) -> Duration {
 }
 
 struct PendingAskEntry {
-    /// Tenant of the asker; only a reply sent in this tenant resolves the entry.
-    tenant_id: String,
+    /// Tenant of the asker; only a reply sent in this tenant resolves the entry. Shared with the
+    /// tenant's counter key, so an ask does not copy it.
+    tenant_id: Arc<str>,
     tx: oneshot::Sender<Message>,
     expires_at: Instant,
 }
@@ -88,8 +89,10 @@ struct PendingAskEntry {
 /// sender half of a one-shot channel, the asker's tenant and a deadline.
 pub struct PendingAsks {
     entries: DashMap<String, PendingAskEntry>,
-    /// In-flight asks per tenant, to enforce [`MAX_PENDING_ASKS_PER_TENANT`].
-    per_tenant: DashMap<String, usize>,
+    /// In-flight asks per tenant, to enforce [`MAX_PENDING_ASKS_PER_TENANT`]. A tenant's counter
+    /// stays at zero until the sweep drops it, so the steady state of a tenant that asks one
+    /// request at a time finds its counter instead of creating it (and its key) per ask.
+    per_tenant: DashMap<Arc<str>, usize>,
     default_timeout: Duration,
 }
 
@@ -135,17 +138,9 @@ impl PendingAsks {
         // that finds the entry always finds its slot counted (the reverse order let a zero
         // timeout be swept before its count existed and left the counter one too high). The two
         // maps are never locked together.
-        let over_cap = {
-            let mut in_flight = self.per_tenant.entry(tenant_id.to_string()).or_insert(0);
-            let over = *in_flight >= MAX_PENDING_ASKS_PER_TENANT;
-            if !over {
-                *in_flight += 1;
-            }
-            over
-        };
-        if over_cap {
+        let Some(tenant) = self.take_slot(tenant_id) else {
             return Err(RegisterError::TooManyPending);
-        }
+        };
         let (tx, rx) = oneshot::channel();
         match self.entries.entry(correlation_id) {
             Entry::Occupied(_) => {
@@ -154,7 +149,7 @@ impl PendingAsks {
             }
             Entry::Vacant(slot) => {
                 slot.insert(PendingAskEntry {
-                    tenant_id: tenant_id.to_string(),
+                    tenant_id: tenant,
                     tx,
                     expires_at: Instant::now() + timeout,
                 });
@@ -163,13 +158,30 @@ impl PendingAsks {
         Ok(rx)
     }
 
-    /// Takes `count` asks of `tenant_id` out of the in-flight count.
+    /// Counts one more in-flight ask for `tenant_id` and returns the tenant's shared key, or
+    /// `None` at the cap.
+    fn take_slot(&self, tenant_id: &str) -> Option<Arc<str>> {
+        if let Some(mut in_flight) = self.per_tenant.get_mut(tenant_id) {
+            if *in_flight >= MAX_PENDING_ASKS_PER_TENANT {
+                return None;
+            }
+            *in_flight += 1;
+            return Some(Arc::clone(in_flight.key()));
+        }
+        let mut in_flight = self.per_tenant.entry(Arc::from(tenant_id)).or_insert(0);
+        if *in_flight >= MAX_PENDING_ASKS_PER_TENANT {
+            return None;
+        }
+        *in_flight += 1;
+        Some(Arc::clone(in_flight.key()))
+    }
+
+    /// Takes `count` asks of `tenant_id` out of the in-flight count. The counter is dropped by
+    /// the next sweep once it is zero (see [`Self::sweep_expired`]).
     fn release(&self, tenant_id: &str, count: usize) {
         if let Some(mut in_flight) = self.per_tenant.get_mut(tenant_id) {
             *in_flight = in_flight.saturating_sub(count);
         }
-        self.per_tenant
-            .remove_if(tenant_id, |_, in_flight| *in_flight == 0);
     }
 
     /// Delivers a reply, sent in tenant `tenant_id`, to the waiting ask.
@@ -180,7 +192,7 @@ impl PendingAsks {
     pub fn resolve(&self, correlation_id: &str, tenant_id: &str, reply: Message) -> bool {
         let Some((_, entry)) = self
             .entries
-            .remove_if(correlation_id, |_, entry| entry.tenant_id == tenant_id)
+            .remove_if(correlation_id, |_, entry| &*entry.tenant_id == tenant_id)
         else {
             return false;
         };
@@ -202,7 +214,7 @@ impl PendingAsks {
     pub fn cancel_for_tenant(&self, correlation_id: &str, tenant_id: &str) -> bool {
         let Some((_, entry)) = self
             .entries
-            .remove_if(correlation_id, |_, entry| entry.tenant_id == tenant_id)
+            .remove_if(correlation_id, |_, entry| &*entry.tenant_id == tenant_id)
         else {
             return false;
         };
@@ -210,13 +222,14 @@ impl PendingAsks {
         true
     }
 
-    /// Removes entries whose deadline has passed and returns how many; run by the GC task.
+    /// Removes entries whose deadline has passed and returns how many, and drops the counters
+    /// of tenants with nothing in flight; run by the GC task.
     pub fn sweep_expired(&self) -> usize {
         let now = Instant::now();
-        let mut expired: HashMap<String, usize> = HashMap::new();
+        let mut expired: HashMap<Arc<str>, usize> = HashMap::new();
         self.entries.retain(|_, entry| {
             if entry.expires_at <= now {
-                *expired.entry(entry.tenant_id.clone()).or_default() += 1;
+                *expired.entry(Arc::clone(&entry.tenant_id)).or_default() += 1;
                 false
             } else {
                 true
@@ -226,6 +239,9 @@ impl PendingAsks {
         for (tenant_id, expired) in expired {
             self.release(&tenant_id, expired);
         }
+        // An ask raises its tenant's counter before its entry exists and lowers it after the
+        // entry is gone, so a zero counter has no entry that could still need it.
+        self.per_tenant.retain(|_, in_flight| *in_flight > 0);
         count
     }
 

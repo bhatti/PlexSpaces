@@ -103,6 +103,11 @@ pub struct ActorContext {
     /// Shared by every clone of the context so installing it on the actor's context is seen
     /// by the handlers that receive clones.
     side_effect_recorder: Arc<StdRwLock<Option<Arc<dyn SideEffectRecorder>>>>,
+
+    /// The actor's own tenant and namespace as a request scope, built once from `tenant_id` and
+    /// `namespace` (which are fixed at construction) so a send made as the actor does not build
+    /// a new one: each carries a fresh request id and clock read.
+    scope: Arc<RequestContext>,
 }
 
 impl ActorContext {
@@ -115,6 +120,8 @@ impl ActorContext {
         service_locator: Arc<dyn ServiceLocator>,
         config: Option<Arc<plexspaces_proto::v1::actor::ActorConfig>>,
     ) -> Self {
+        // tenant-source: the actor's own tenant and namespace; a send made as the actor.
+        let scope = Arc::new(RequestContext::new_without_auth(tenant_id.clone(), namespace.clone()));
         Self {
             node_id,
             tenant_id,
@@ -125,7 +132,14 @@ impl ActorContext {
             trap_exit: false,
             self_ref: None,
             side_effect_recorder: Arc::new(StdRwLock::new(None)),
+            scope,
         }
+    }
+
+    /// The actor's own tenant and namespace as a request scope, for operations the actor starts
+    /// itself (a reply, a registration). Not a caller's scope: never use it to act for a caller.
+    pub(crate) fn scope(&self) -> &RequestContext {
+        &self.scope
     }
 
     /// Installs the recorder that backs [`ActorContext::run`]. The durability facet's recorder
@@ -295,12 +309,7 @@ impl ActorContext {
         if let Some(corr_id) = correlation_id {
             reply_message.correlation_id = corr_id.to_string();
         }
-        if reply_message.id.is_empty() {
-            use ulid::Ulid;
-            reply_message.id = format!("res-{}", Ulid::new());
-        } else if !reply_message.id.starts_with("res-") && !reply_message.id.starts_with("req-") {
-            reply_message.id = format!("res-{}", reply_message.id);
-        }
+        crate::actor_ref::mark_id(&mut reply_message.id, "res-");
 
         let registry = self
             .service_locator
@@ -310,15 +319,14 @@ impl ActorContext {
 
         let target = ActorId::from_canonical(sender_id)
             .map_err(|e| format!("Invalid sender_id '{}': {}", sender_id, e))?;
-        // tenant-source: the actor's own tenant and namespace; the reply is sent as the actor.
         // Unrestricted on purpose: a reply goes to the caller that already addressed us, and the
         // origin refuses a forged `sender_id` outside the sender's grant (see actor_visibility).
-        let ctx = RequestContext::new_without_auth(self.tenant_id.clone(), self.namespace.clone());
+        let ctx = self.scope();
 
         let sent = if framework {
-            registry.tell_framework(&ctx, &target, reply_message).await
+            registry.tell_framework(ctx, &target, reply_message).await
         } else {
-            registry.tell(&ctx, &target, reply_message).await
+            registry.tell(ctx, &target, reply_message).await
         };
         sent.map_err(|e| format!("ActorRegistry::tell() failed in send_reply: {}", e).into())
     }

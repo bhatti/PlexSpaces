@@ -42,10 +42,11 @@ const MAX_ACTIVATION_ROUNDS: usize = 8;
 enum LiveDelivery {
     /// The actor's mailbox took the message.
     Delivered,
-    /// The actor is draining for a graceful stop and handed the message back.
-    Refused(Message),
-    /// No actor is registered for the id; the message is handed back.
-    Absent(Message),
+    /// The actor is draining for a graceful stop and handed the message back to the caller's
+    /// slot.
+    Refused,
+    /// No actor is registered for the id; the caller's message is untouched.
+    Absent,
 }
 
 impl ActorRegistry {
@@ -74,21 +75,25 @@ impl ActorRegistry {
     /// check the caller against the tenant recorded in the metadata that governs the actor
     /// (instance metadata, else the type-level definition) before anything is queued or
     /// activated.
+    ///
+    /// The message is passed by `&mut` through the whole send chain: it is 400 bytes, and moving
+    /// it by value through every nested async fn copies it at each hop. Delivery takes it out of
+    /// the slot; a refused or undeliverable message is left in the slot.
     pub(super) async fn dispatch_local_message(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-        message: Message,
+        message: &mut Message,
     ) -> Result<(), ActorRegistryError> {
         if actor_id.is_temporary_sender() {
-            return self.resolve_pending_ask(ctx, actor_id, message);
+            return self.resolve_pending_ask(ctx, actor_id, std::mem::take(message));
         }
         // Idleness is stamped by the actor's own message loop when it handles a message, so a
         // delivery needs no bookkeeping here.
-        let (message, refused) = match self.deliver_to_live_actor(ctx, actor_id, message).await? {
+        let refused = match self.deliver_to_live_actor(ctx, actor_id, message).await? {
             LiveDelivery::Delivered => return Ok(()),
-            LiveDelivery::Refused(message) => (message, true),
-            LiveDelivery::Absent(message) => (message, false),
+            LiveDelivery::Refused => true,
+            LiveDelivery::Absent => false,
         };
 
         let manager = match self.virtual_manager_for(ctx, actor_id).await {
@@ -102,10 +107,11 @@ impl ActorRegistry {
             Err(error) => return Err(error),
         };
         if refused {
-            return self.defer_refused(ctx, actor_id, message, &manager);
+            return self.defer_refused(ctx, actor_id, std::mem::take(message), &manager);
         }
-        self.activate_and_deliver(ctx, actor_id, message, &manager)
-            .await
+        // Boxed: virtual activation is the rare path, and inline it would enlarge the future of
+        // every send and every reply.
+        Box::pin(self.activate_and_deliver(ctx, actor_id, message, &manager)).await
     }
 
     /// Hands a message that a draining incarnation refused to the next incarnation of the
@@ -139,17 +145,20 @@ impl ActorRegistry {
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-        message: Message,
+        message: &mut Message,
     ) -> Result<LiveDelivery, ActorRegistryError> {
         let Some(sender) = self.lookup_actor(ctx, actor_id).await else {
-            return Ok(LiveDelivery::Absent(message));
+            return Ok(LiveDelivery::Absent);
         };
-        let Err(error) = sender.tell(ctx, message).await else {
+        let Err(error) = sender.tell(ctx, std::mem::take(message)).await else {
             return Ok(LiveDelivery::Delivered);
         };
         match error.downcast::<ActorRefError>() {
             Ok(refusal) => match *refusal {
-                ActorRefError::ActorStopping(message) => Ok(LiveDelivery::Refused(*message)),
+                ActorRefError::ActorStopping(refused) => {
+                    *message = *refused;
+                    Ok(LiveDelivery::Refused)
+                }
                 other => Err(ActorRegistryError::from(other)),
             },
             Err(other) => Err(box_err_to_registry(other)),
@@ -233,16 +242,16 @@ impl ActorRegistry {
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-        mut message: Message,
+        message: &mut Message,
         manager: &Arc<VirtualActorManager>,
     ) -> Result<(), ActorRegistryError> {
         for _ in 0..MAX_ACTIVATION_ROUNDS {
             match self.deliver_to_live_actor(ctx, actor_id, message).await? {
                 LiveDelivery::Delivered => return Ok(()),
-                LiveDelivery::Refused(refused) => {
-                    return self.defer_refused(ctx, actor_id, refused, manager);
+                LiveDelivery::Refused => {
+                    return self.defer_refused(ctx, actor_id, std::mem::take(message), manager);
                 }
-                LiveDelivery::Absent(absent) => message = absent,
+                LiveDelivery::Absent => {}
             }
 
             match manager.try_acquire_activation(ctx, actor_id) {
@@ -256,15 +265,20 @@ impl ActorRegistry {
                     // acquire; its activation already left a live actor.
                     match self.deliver_to_live_actor(ctx, actor_id, message).await? {
                         LiveDelivery::Delivered => return Ok(()),
-                        LiveDelivery::Refused(refused) => {
-                            return self.defer_refused(ctx, actor_id, refused, manager);
+                        LiveDelivery::Refused => {
+                            return self.defer_refused(
+                                ctx,
+                                actor_id,
+                                std::mem::take(message),
+                                manager,
+                            );
                         }
-                        LiveDelivery::Absent(absent) => message = absent,
+                        LiveDelivery::Absent => {}
                     }
                     // The activation delivers the queued message to the new instance; the
                     // handle withdraws it if the activation fails or this future is dropped.
                     let _queued = manager
-                        .queue_message(ctx, actor_id, message)
+                        .queue_message(ctx, actor_id, std::mem::take(message))
                         .map_err(|e| ActorRegistryError::SendFailed(e.to_string()))?;
                     let actor_factory = self.require_actor_factory().await?;
                     actor_factory

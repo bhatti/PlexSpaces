@@ -61,6 +61,9 @@ const CANCELLED_REASON: &str = "handler cancelled because the actor is stopping"
 /// Consecutive messages after which the loop yields to the scheduler.
 const YIELD_EVERY: u32 = 32;
 
+/// The stopper's cancel signal, waited on by every handler run of the loop.
+type Cancelled<'a, 'b> = std::pin::Pin<&'a mut tokio::sync::futures::Notified<'b>>;
+
 /// What the loop does after handling one dequeued message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoopControl {
@@ -154,26 +157,24 @@ impl MessageLoop {
         // The receiver is gone only if `start` already gave up waiting.
         let _ = active_tx.send(());
 
+        // One waiter for the loop's whole life: a `notified()` per message registers and
+        // unregisters on the `Notify`'s lock for every message.
+        let cancelled = cancel.notified();
+        tokio::pin!(cancelled);
         let mut budget = YieldBudget::default();
         loop {
-            let control = tokio::select! {
-                // A shutdown signal wins over queued messages, but not over their processing:
-                // it starts the drain, which works the backlog off first.
-                biased;
-                signal = self.shutdown_rx.recv() => match signal {
-                    Some(signal) => self.drain(signal, &cancel).await,
-                    // Owner gone: run the stop teardown. Links hear `Error`, not a clean
-                    // shutdown, so a supervisor applies its restart rules.
-                    None => {
-                        // Intake closes first, as in a stop: later sends are handed back and
-                        // what is still queued is failed by `drop_undelivered`.
-                        self.mailbox.close_intake();
-                        let reason = ExitReason::Error("owner dropped".to_string());
-                        self.terminate_self(TerminateReason::OwnerDropped, reason).await;
-                        LoopControl::Exit
-                    }
+            // A backlog is taken without building the waiting futures; the order is the
+            // select's in `wait_for_work`: a shutdown signal, then control, then data.
+            let control = match self.shutdown_rx.try_recv() {
+                Ok(signal) => self.drain(signal, &mut cancelled).await,
+                Err(mpsc::error::TryRecvError::Empty) => match self.receiver.try_dequeue() {
+                    Some(mut message) => self.handle_dequeued(&mut message, &mut cancelled).await,
+                    None => self.wait_for_work(&mut cancelled).await,
                 },
-                Some(message) = self.receiver.dequeue() => self.handle_dequeued(message, &cancel).await,
+                // `wait_for_work` reports the dropped owner.
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.wait_for_work(&mut cancelled).await
+                }
             };
             if control == LoopControl::Exit {
                 // Counted here, while the receiver still holds the queue: dropping it discards
@@ -190,6 +191,32 @@ impl MessageLoop {
         }
     }
 
+    /// Waits for a shutdown signal, a control message or a data message, in that priority, and
+    /// handles it.
+    async fn wait_for_work(&mut self, cancelled: &mut Cancelled<'_, '_>) -> LoopControl {
+        tokio::select! {
+            // A shutdown signal wins over queued messages, but not over their processing:
+            // it starts the drain, which works the backlog off first.
+            biased;
+            signal = self.shutdown_rx.recv() => match signal {
+                Some(signal) => self.drain(signal, cancelled).await,
+                // Owner gone: run the stop teardown. Links hear `Error`, not a clean
+                // shutdown, so a supervisor applies its restart rules.
+                None => {
+                    // Intake closes first, as in a stop: later sends are handed back and
+                    // what is still queued is failed by `drop_undelivered`.
+                    self.mailbox.close_intake();
+                    let reason = ExitReason::Error("owner dropped".to_string());
+                    self.terminate_self(TerminateReason::OwnerDropped, reason).await;
+                    LoopControl::Exit
+                }
+            },
+            Some(mut message) = self.receiver.dequeue() => {
+                self.handle_dequeued(&mut message, cancelled).await
+            }
+        }
+    }
+
     /// Works off the messages already queued, then leaves the loop.
     ///
     /// The stopper closed the mailbox to new data messages before signalling, so the backlog can
@@ -197,7 +224,11 @@ impl MessageLoop {
     /// deadline (what is left is dropped, see [`Self::drop_undelivered`]), or when handling a message ends
     /// the actor (an EXIT signal or a poisoned instance). The deadline is checked before every
     /// dequeue, because a dequeue prefers a ready message over an elapsed timer.
-    async fn drain(&mut self, signal: ShutdownSignal, cancel: &Notify) -> LoopControl {
+    async fn drain(
+        &mut self,
+        signal: ShutdownSignal,
+        cancelled: &mut Cancelled<'_, '_>,
+    ) -> LoopControl {
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, queued = self.mailbox.size(), "Shutdown signal received; draining the mailbox");
         }
@@ -211,12 +242,12 @@ impl MessageLoop {
             }
             let next =
                 tokio::time::timeout_at(signal.drain_deadline, self.receiver.dequeue()).await;
-            let message = match next {
+            let mut message = match next {
                 Ok(Some(message)) => message,
                 // The mailbox closed, or the deadline passed while it was empty.
                 Ok(None) | Err(_) => return LoopControl::Exit,
             };
-            if self.handle_dequeued(message, cancel).await == LoopControl::Exit {
+            if self.handle_dequeued(&mut message, cancelled).await == LoopControl::Exit {
                 return LoopControl::Exit;
             }
             if budget.spend() {
@@ -296,11 +327,15 @@ impl MessageLoop {
 
     /// Routes one dequeued message: exit signals and pings are control traffic; everything else
     /// is processed and settled.
-    async fn handle_dequeued(&mut self, message: Message, cancel: &Notify) -> LoopControl {
+    async fn handle_dequeued(
+        &mut self,
+        message: &mut Message,
+        cancelled: &mut Cancelled<'_, '_>,
+    ) -> LoopControl {
         // Touched before and after the handler: a handler that runs longer than the idle
         // timeout must not make the actor look idle once it returns.
         self.touch_access();
-        let control = self.route_dequeued(message, cancel).await;
+        let control = self.route_dequeued(message, cancelled).await;
         self.touch_access();
         control
     }
@@ -313,7 +348,11 @@ impl MessageLoop {
     }
 
     /// See [`Self::handle_dequeued`].
-    async fn route_dequeued(&mut self, mut message: Message, cancel: &Notify) -> LoopControl {
+    async fn route_dequeued(
+        &mut self,
+        message: &mut Message,
+        cancelled: &mut Cancelled<'_, '_>,
+    ) -> LoopControl {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(actor_id = %self.actor_id, message_id = %message.id, message_type = %message.message_type, "Dequeued message");
         }
@@ -335,7 +374,7 @@ impl MessageLoop {
             self.settle(&message, None).await;
             return LoopControl::Continue;
         }
-        self.process_and_settle(&mut message, cancel).await
+        self.process_and_settle(message, cancelled).await
     }
 
     /// Answers a `__PING__` with `__PONG__` on the caller's correlation id; the behavior never
@@ -373,16 +412,20 @@ impl MessageLoop {
 
     /// Processes a message, settles it with the mailbox, and ends the loop if the failure shows
     /// the instance can no longer run or the stopper cancelled the handler.
-    async fn process_and_settle(&mut self, message: &mut Message, cancel: &Notify) -> LoopControl {
+    async fn process_and_settle(
+        &mut self,
+        message: &mut Message,
+        cancelled: &mut Cancelled<'_, '_>,
+    ) -> LoopControl {
         let in_flight = InFlight::begin(
             &self.mailbox,
             self.pending_asks.as_ref(),
-            &self.context.tenant_id,
+            &self.context,
             message,
         );
         let processed = tokio::select! {
             biased;
-            _ = cancel.notified() => None,
+            _ = &mut *cancelled => None,
             result = self.process_message(message) => Some(result),
         };
         let Some(result) = processed else {
@@ -492,14 +535,14 @@ impl MessageLoop {
 /// reach zero.
 pub(super) struct InFlight {
     mailbox: Option<Arc<Mailbox>>,
-    ask: Option<(Arc<PendingAsks>, String, String)>,
+    ask: Option<(Arc<PendingAsks>, String, Arc<ActorContext>)>,
 }
 
 impl InFlight {
     pub(super) fn begin(
         mailbox: &Arc<Mailbox>,
         pending_asks: Option<&Arc<PendingAsks>>,
-        tenant_id: &str,
+        context: &Arc<ActorContext>,
         message: &Message,
     ) -> Self {
         mailbox.begin_processing();
@@ -509,7 +552,7 @@ impl InFlight {
                 (
                     Arc::clone(asks),
                     message.correlation_id.clone(),
-                    tenant_id.to_string(),
+                    Arc::clone(context),
                 )
             });
         Self {
@@ -526,8 +569,8 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if let Some((asks, correlation_id, tenant_id)) = self.ask.take() {
-            asks.cancel_for_tenant(&correlation_id, &tenant_id);
+        if let Some((asks, correlation_id, context)) = self.ask.take() {
+            asks.cancel_for_tenant(&correlation_id, &context.tenant_id);
         }
         if let Some(mailbox) = self.mailbox.take() {
             mailbox.end_processing();

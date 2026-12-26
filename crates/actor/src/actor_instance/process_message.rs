@@ -125,14 +125,15 @@ pub(super) fn report_after_method_error(
 impl MessageLoop {
     /// Processes one message through facets and behavior.
     ///
-    /// The caller still needs the message to settle it with the mailbox, which reads its id and
-    /// metadata only, so the payload is moved into the handler instead of copied (a batch is
-    /// the bulk of a message). The caller must not read the payload afterwards.
+    /// The caller still needs the message to settle it with the mailbox, which reads its id,
+    /// idempotency key, delivery count and type only, so the payload and the sender, receiver
+    /// and correlation ids are moved into the handler instead of copied (a batch is the bulk of
+    /// a message). The caller must not read them afterwards.
     pub(super) async fn process_message(
         &mut self,
         message: &mut Message,
     ) -> Result<(), MessageFailure> {
-        let started = Instant::now();
+        let started = self.metrics.start_clock();
         let slot = self.begin_message(message);
 
         if crate::parallel::is_barrier_ask(message) {
@@ -198,7 +199,7 @@ impl MessageLoop {
         &mut self,
         message: &Message,
         slot: MessageSlot,
-        started: Instant,
+        started: Option<Instant>,
     ) -> Result<(), MessageFailure> {
         let ack = crate::parallel::barrier_ack(self.actor_id.as_str(), message);
         let result = self
@@ -212,7 +213,7 @@ impl MessageLoop {
             .await
             .map_err(|e| ActorError::BehaviorError(format!("barrier ack failed: {e}")));
         match &result {
-            Ok(()) => self.metrics.record_ok(slot, started.elapsed()),
+            Ok(()) => self.metrics.record_ok(slot, started),
             Err(_) => self.metrics.record_err(slot),
         }
         result.map_err(MessageFailure::recoverable)
@@ -298,14 +299,14 @@ impl MessageLoop {
         message: &Message,
         reply: Vec<u8>,
         slot: MessageSlot,
-        started: Instant,
+        started: Option<Instant>,
     ) -> Result<(), MessageFailure> {
         {
             let facets = self.facets.read().await;
             self.close_through_error_path(&facets, &message.message_type, SHORT_CIRCUITED_REASON)
                 .await;
         }
-        self.metrics.record_ok(slot, started.elapsed());
+        self.metrics.record_ok(slot, started);
         self.metrics.record_short_circuit(slot);
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, method = %message.message_type, "Message answered by a facet; handler skipped");
@@ -379,7 +380,7 @@ impl MessageLoop {
         payload: Vec<u8>,
     ) {
         let reply = Message {
-            id: format!("res-{}", ulid::Ulid::new()),
+            id: crate::actor_ref::prefixed_ulid("res-"),
             payload,
             message_type,
             sender_id: self.actor_id.to_string(),
@@ -431,9 +432,11 @@ impl MessageLoop {
         replacement: Option<Vec<u8>>,
         facets_attached: bool,
         slot: MessageSlot,
-        started: Instant,
+        started: Option<Instant>,
     ) -> Result<(), MessageFailure> {
-        // After-hooks read the original payload, so a copy is kept only when facets are attached.
+        // After-hooks read the original message, so it is copied when facets are attached. Without
+        // facets the handler takes the payload and the three routing ids; the loop keeps what it
+        // settles the message with (id, idempotency key, delivery count, type).
         let delivered = if facets_attached {
             let mut delivered = message.clone();
             if let Some(payload) = &replacement {
@@ -441,12 +444,16 @@ impl MessageLoop {
             }
             delivered
         } else {
-            let payload = std::mem::take(&mut message.payload);
-            let mut delivered = message.clone();
-            delivered.payload = payload; // no facet ran, so none replaced it
-            delivered
+            // The base expression is evaluated after the fields above, so it does not copy them.
+            Message {
+                payload: std::mem::take(&mut message.payload),
+                sender_id: std::mem::take(&mut message.sender_id),
+                receiver_id: std::mem::take(&mut message.receiver_id),
+                correlation_id: std::mem::take(&mut message.correlation_id),
+                ..message.clone()
+            }
         };
-        let result = self.call_handler(message, delivered).await;
+        let result = self.call_handler(delivered).await;
 
         if facets_attached {
             let payload = replacement.as_deref().unwrap_or(&message.payload);
@@ -461,30 +468,28 @@ impl MessageLoop {
 
     /// Step 4: hands `delivered` to the behavior. The behavior write lock is released on return,
     /// before any after-method hook runs.
-    async fn call_handler(
-        &self,
-        original: &Message,
-        delivered: Message,
-    ) -> Result<(), BehaviorError> {
+    async fn call_handler(&self, delivered: Message) -> Result<(), BehaviorError> {
         let mut behavior = self.behavior.write().await;
-        if tracing::enabled!(tracing::Level::DEBUG) {
+        let debug = tracing::enabled!(tracing::Level::DEBUG);
+        let logged = debug.then(|| (delivered.message_type.clone(), delivered.id.clone()));
+        if debug {
             let kind = behavior.behavior_kind();
             tracing::debug!(
                 actor_id = %self.actor_id,
                 behavior = behavior_kind_label(&kind),
-                method = %original.message_type,
-                message_id = %original.id,
-                sender_id = %original.sender_id,
-                correlation_id = %original.correlation_id,
+                method = %delivered.message_type,
+                message_id = %delivered.id,
+                sender_id = %delivered.sender_id,
+                correlation_id = %delivered.correlation_id,
                 "Calling handle_message"
             );
         }
         let result = behavior.handle_message(&self.context, delivered).await;
-        if tracing::enabled!(tracing::Level::DEBUG) {
+        if let Some((method, message_id)) = logged {
             tracing::debug!(
                 actor_id = %self.actor_id,
-                method = %original.message_type,
-                message_id = %original.id,
+                method = %method,
+                message_id = %message_id,
                 succeeded = result.is_ok(),
                 "handle_message completed"
             );
@@ -533,11 +538,11 @@ impl MessageLoop {
     fn record_outcome(
         &mut self,
         slot: MessageSlot,
-        started: Instant,
+        started: Option<Instant>,
         result: &Result<(), BehaviorError>,
     ) {
         match result {
-            Ok(()) => self.metrics.record_ok(slot, started.elapsed()),
+            Ok(()) => self.metrics.record_ok(slot, started),
             Err(error) => {
                 self.metrics.record_err(slot);
                 // Error path only: labelled by the error variant, never its payload text.

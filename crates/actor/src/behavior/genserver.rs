@@ -142,7 +142,7 @@ impl CallInfo {
     pub(super) fn error_reply(&self, error: &str) -> Message {
         let payload = serde_json::json!({ "error": error, "success": false });
         Message {
-            id: format!("res-{}", ulid::Ulid::new()),
+            id: crate::actor_ref::prefixed_ulid("res-"),
             payload: serde_json::to_vec(&payload).unwrap_or_default(),
             message_type: "error_reply".to_string(),
             receiver_id: self.sender_id.clone(),

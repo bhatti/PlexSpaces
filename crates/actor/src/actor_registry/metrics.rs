@@ -30,7 +30,6 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use metrics::{Counter, Histogram};
 
@@ -95,12 +94,17 @@ pub(crate) enum AskFailure {
     Timeout,
 }
 
+/// One delivery in this many has its routing latency measured.
+const ROUTING_SAMPLE_EVERY: u32 = 64;
+
 /// Handles of the routing series of one tenant and namespace.
 pub(crate) struct ScopeMetrics {
     tenant_id: String,
     namespace: String,
     routed: Counter,
     routing_duration: Histogram,
+    /// Deliveries seen, to sample the routing clock: see [`Self::start_routing_clock`].
+    routing_seen: std::sync::atomic::AtomicU32,
     local_tell_ok: Counter,
     local_tell_error: Counter,
     ask_ok: Counter,
@@ -151,6 +155,7 @@ impl ScopeMetrics {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
             routed: counter("plexspaces_actor_messages_routed_total"),
+            routing_seen: std::sync::atomic::AtomicU32::new(0),
             routing_duration: metrics::histogram!("plexspaces_actor_message_routing_duration_seconds",
                 "tenant_id" => tenant_id.to_string(),
                 "namespace" => namespace.to_string()
@@ -193,9 +198,21 @@ impl ScopeMetrics {
     }
 
     /// Counts one routed message and records how long its delivery took.
-    pub(crate) fn record_routed(&self, elapsed: Duration) {
+    pub(crate) fn record_routed(&self, started: Option<std::time::Instant>) {
         self.routed.increment(1);
-        self.routing_duration.record(elapsed.as_secs_f64());
+        if let Some(started) = started {
+            self.routing_duration.record(started.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Starts the routing clock for the first delivery of the scope and one in
+    /// [`ROUTING_SAMPLE_EVERY`] after it. The count stays exact; the clock reads and the
+    /// histogram write of every delivery cost more than the enqueue they time.
+    pub(crate) fn start_routing_clock(&self) -> Option<std::time::Instant> {
+        let seen = self
+            .routing_seen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (seen % ROUTING_SAMPLE_EVERY == 0).then(std::time::Instant::now)
     }
 
     /// Counts the outcome of one `ActorRef::ask`.
@@ -304,7 +321,7 @@ mod tests {
     fn routing_series_carry_exactly_tenant_namespace_and_a_closed_enum() {
         let series = series_label_keys(|| {
             let scope = ScopeMetrics::new("t1", "ns");
-            scope.record_routed(Duration::from_millis(1));
+            scope.record_routed(Some(std::time::Instant::now()));
             scope.record_ask(true);
             scope.record_tell(false);
             scope.record_tell_reliable(TellReliableOutcome::Outbox);
@@ -344,5 +361,17 @@ mod tests {
             series["plexspaces_actor_deferred_to_successor_total"],
             [keys(&["tenant_id", "namespace"])]
         );
+    }
+}
+
+#[cfg(test)]
+mod routing_clock_tests {
+    use super::*;
+
+    #[test]
+    fn the_routing_clock_runs_for_the_first_delivery_and_one_in_sixty_four_after() {
+        let scope = ScopeMetrics::new("t", "ns");
+        let sampled = (0..128).filter(|_| scope.start_routing_clock().is_some()).count();
+        assert_eq!(sampled, 2);
     }
 }

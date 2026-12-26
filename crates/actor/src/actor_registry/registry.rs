@@ -126,7 +126,7 @@ pub struct ActorRegistry {
 /// into, so a caller whose request namespace differs still resolves the same entry. Every
 /// per-actor map and teardown uses this key, so tenants that run actors with the same id
 /// never see or remove each other's state.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub(crate) struct ScopedActorKey {
     pub(crate) tenant_id: String,
     pub(crate) namespace: String,
@@ -146,6 +146,85 @@ impl ScopedActorKey {
             namespace: actor_id.namespace().to_string(),
             actor_id: actor_id.clone(),
         }
+    }
+}
+
+/// What a map keyed by [`ScopedActorKey`] hashes and compares, so a lookup can present its
+/// tenant and actor id by reference instead of building an owned key: the per-message lookup
+/// then allocates nothing. The owned key and [`BorrowedKey`] implement it, and `Hash`/`Eq` on
+/// the trait object (and on the owned key, which delegates to it) use the same three parts, so
+/// `HashMap::get(&borrowed as &dyn ScopedKeyView)` finds what the owned key inserted.
+pub(crate) trait ScopedKeyView {
+    fn tenant_id(&self) -> &str;
+    fn namespace(&self) -> &str;
+    fn actor_id(&self) -> &ActorId;
+}
+
+impl ScopedKeyView for ScopedActorKey {
+    fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+    fn namespace(&self) -> &str {
+        &self.namespace
+    }
+    fn actor_id(&self) -> &ActorId {
+        &self.actor_id
+    }
+}
+
+/// A lookup key made of references: the tenant and the actor id (the namespace is the id's).
+pub(crate) struct BorrowedKey<'a> {
+    pub(crate) tenant_id: &'a str,
+    pub(crate) actor_id: &'a ActorId,
+}
+
+impl ScopedKeyView for BorrowedKey<'_> {
+    fn tenant_id(&self) -> &str {
+        self.tenant_id
+    }
+    fn namespace(&self) -> &str {
+        self.actor_id.namespace()
+    }
+    fn actor_id(&self) -> &ActorId {
+        self.actor_id
+    }
+}
+
+impl std::hash::Hash for dyn ScopedKeyView + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tenant_id().hash(state);
+        self.namespace().hash(state);
+        self.actor_id().hash(state);
+    }
+}
+
+impl PartialEq for dyn ScopedKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.tenant_id() == other.tenant_id()
+            && self.namespace() == other.namespace()
+            && self.actor_id() == other.actor_id()
+    }
+}
+
+impl Eq for dyn ScopedKeyView + '_ {}
+
+impl std::hash::Hash for ScopedActorKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        <dyn ScopedKeyView as std::hash::Hash>::hash(self, state)
+    }
+}
+
+impl PartialEq for ScopedActorKey {
+    fn eq(&self, other: &Self) -> bool {
+        <dyn ScopedKeyView as PartialEq>::eq(self, other)
+    }
+}
+
+impl Eq for ScopedActorKey {}
+
+impl<'a> std::borrow::Borrow<dyn ScopedKeyView + 'a> for ScopedActorKey {
+    fn borrow(&self) -> &(dyn ScopedKeyView + 'a) {
+        self
     }
 }
 

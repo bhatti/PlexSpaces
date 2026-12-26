@@ -18,7 +18,6 @@
 
 //! Tests of metric labels, the per-message handle cache and the struct-size guards.
 
-use std::time::Duration;
 
 use plexspaces_facet::FacetError;
 
@@ -194,7 +193,7 @@ fn outcome_series_are_registered_on_first_use_under_the_bounded_label() {
     let second_overflow = hot.slot("made-up-2");
     hot.record_short_circuit(second_overflow);
     hot.record_err(overflow);
-    hot.record_ok(known, Duration::from_millis(3));
+    hot.record_ok(known, Some(std::time::Instant::now()));
 
     assert_eq!(hot.registered_outcomes(known), (true, false, true));
     assert_eq!(hot.registered_outcomes(overflow), (false, true, true));
@@ -233,7 +232,7 @@ fn actor_series_carry_exactly_the_documented_label_keys() {
         let slot = hot.slot("call");
         hot.count_received(slot);
         hot.count_ping();
-        hot.record_ok(slot, Duration::from_millis(1));
+        hot.record_ok(slot, Some(std::time::Instant::now()));
         hot.record_err(slot);
         hot.record_short_circuit(slot);
         hot.record_rejected(slot, "schema_validation", "invalid_argument");
@@ -334,4 +333,13 @@ fn after_method_errors_are_counted_with_bounded_labels() {
             .iter()
             .all(|(_, v)| !v.contains("journal down") && !v.contains("failing-after")));
     }
+}
+
+#[test]
+fn the_latency_clock_runs_for_the_first_message_and_one_in_sixty_four_after() {
+    let mut hot = ActorHotMetrics::new(labels(), Arc::default());
+    let sampled = (0..128).filter(|_| hot.start_clock().is_some()).count();
+    assert_eq!(sampled, 2);
+    let mut fresh = ActorHotMetrics::new(labels(), Arc::default());
+    assert!(fresh.start_clock().is_some(), "a single message is always measured");
 }

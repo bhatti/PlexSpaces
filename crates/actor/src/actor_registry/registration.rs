@@ -275,7 +275,7 @@ impl ActorRegistry {
         // has put its inventory entry first and its index entry after, and keeps both.
         let mut index = self.actor_type_index.write().await;
         let inventory = self.registered_actor_entries.read().await;
-        for key in forgotten.iter().filter(|key| !inventory.contains(key)) {
+        for key in forgotten.iter().filter(|key| !inventory.contains(*key)) {
             remove_from_type_index(&mut index, key, None);
         }
     }

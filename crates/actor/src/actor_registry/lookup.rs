@@ -21,7 +21,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::registry::ScopedActorKey;
+use super::registry::{BorrowedKey, ScopedActorKey, ScopedKeyView};
 use super::ActorRegistry;
 use crate::{ActorId, MessageSender, RequestContext, RequestContextExt};
 
@@ -35,8 +35,8 @@ impl ActorRegistry {
         ctx: &RequestContext,
         actor_id: &ActorId,
     ) -> Option<Arc<dyn MessageSender>> {
-        let key = ScopedActorKey::new(ctx, actor_id);
-        self.actors.read().await.get(&key).cloned()
+        let key = BorrowedKey { tenant_id: ctx.tenant_id(), actor_id };
+        self.actors.read().await.get(&key as &dyn ScopedKeyView).cloned()
     }
 
     /// Data messages queued in the mailbox of `actor_id` in the tenant of `ctx`. `None` when the

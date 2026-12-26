@@ -271,8 +271,8 @@ impl ActorRegistry {
         let monitoring_id = &monitor_link.monitoring_actor_id;
 
         let delivery_result = if monitoring_id.is_on_node(&self.local_node_id) {
-            let down_msg = create_down_message(actor_id, &monitor_link.monitor_ref, reason_str);
-            self.dispatch_local_message(&monitor_link.monitoring_context, monitoring_id, down_msg)
+            let mut down_msg = create_down_message(actor_id, &monitor_link.monitor_ref, reason_str);
+            self.dispatch_local_message(&monitor_link.monitoring_context, monitoring_id, &mut down_msg)
                 .await
         } else {
             // Cross-node: the peer-only call, answered once per monitor this node recorded.

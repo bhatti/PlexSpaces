@@ -25,9 +25,12 @@ use super::error::NodeError;
 use std::collections::HashMap;
 
 /// Refuses a full node id inside the thin-node namespace, which the registry reserves for
-/// WebSocket clients (`require_may_register`); failing at startup beats a registration refused
-/// later.
+/// WebSocket clients (`require_may_register`), and one containing `@`, which an actor id cannot
+/// carry (it ends the namespace); failing at startup beats a registration or spawn refused later.
 pub(super) fn validate_full_node_id(id: &str) -> Result<(), NodeError> {
+    if id.contains('@') {
+        return Err(NodeError::ConfigError(format!("node id '{id}' must not contain '@'")));
+    }
     if plexspaces_common::is_thin_node_id(id) {
         return Err(NodeError::ConfigError(format!(
             "node id '{id}' is in the thin-node namespace reserved for WebSocket clients"
@@ -97,6 +100,10 @@ mod tests {
     #[test]
     fn a_full_node_id_in_the_thin_namespace_is_refused_at_startup() {
         assert!(validate_full_node_id("node-1").is_ok());
+        assert!(
+            validate_full_node_id("node@host").is_err(),
+            "an `@` would end the namespace of every actor id of the node"
+        );
         assert!(
             validate_full_node_id("thinner").is_ok(),
             "only the prefix is reserved"

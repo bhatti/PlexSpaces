@@ -127,3 +127,39 @@ async fn many_producers_and_one_consumer_lose_nothing() {
     }
     assert_eq!(mailbox.size(), 0);
 }
+
+#[tokio::test]
+async fn try_dequeue_never_waits_and_returns_none_on_an_empty_mailbox() {
+    let (_mailbox, mut rx) = open_default().await;
+    assert!(rx.try_dequeue().is_none());
+}
+
+#[tokio::test]
+async fn try_dequeue_takes_control_before_data_and_data_in_order() {
+    let (mailbox, mut rx) = open_default().await;
+    mailbox.enqueue(typed("d1", "call")).await.unwrap();
+    mailbox.enqueue(typed("d2", "call")).await.unwrap();
+    mailbox.enqueue(typed("c", "__PING__")).await.unwrap();
+    let order: Vec<_> = std::iter::from_fn(|| rx.try_dequeue())
+        .map(|m| String::from_utf8(m.payload).unwrap())
+        .collect();
+    assert_eq!(order, ["c", "d1", "d2"]);
+    assert_eq!((mailbox.size(), mailbox.ctrl_size()), (0, 0));
+}
+
+#[tokio::test]
+async fn try_dequeue_frees_the_slot_a_blocked_sender_waits_for() {
+    let (mailbox, mut rx) = open(config(
+        OrderingStrategy::OrderingFifo,
+        BackpressureStrategy::BackpressureStrategyBlock,
+        1,
+    ))
+    .await;
+    mailbox.enqueue(msg("first")).await.unwrap();
+    let mut blocked = task::spawn(mailbox.enqueue(msg("second")));
+    assert_pending!(blocked.poll());
+    assert_eq!(rx.try_dequeue().unwrap().payload, b"first");
+    assert!(blocked.is_woken());
+    assert_ready!(blocked.poll()).unwrap();
+    assert_eq!(rx.try_dequeue().unwrap().payload, b"second");
+}

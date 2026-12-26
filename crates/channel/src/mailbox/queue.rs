@@ -248,6 +248,14 @@ impl MessageQueue {
         }
     }
 
+    /// The next message if one is queued right now; never waits. `None` means empty or closed:
+    /// [`MessageQueue::recv`] tells the two apart.
+    pub(crate) fn try_recv(&self) -> Option<ProtoMessage> {
+        let message = self.lock().items.pop()?;
+        self.depth.release(1);
+        Some(message)
+    }
+
     /// Await the next staged message for the durable writer. `None` once closed and drained.
     ///
     /// The message counts as in-flight (and keeps its depth slot) until

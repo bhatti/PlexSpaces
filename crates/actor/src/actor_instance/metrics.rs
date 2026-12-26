@@ -29,7 +29,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use metrics::{Counter, Histogram, SharedString};
 use plexspaces_facet::FacetError;
@@ -248,7 +247,14 @@ pub(super) struct ActorHotMetrics {
     /// Handler latency across message types: one histogram per actor scope keeps the quantile
     /// series count independent of the message-type cardinality.
     processing: Histogram,
+    /// Messages seen, to sample the latency clock: see [`Self::start_clock`].
+    seen: u32,
 }
+
+/// One message in this many has its handler latency measured. Counters stay exact; the clock
+/// reads and the histogram write of every message cost more than a trivial handler itself, and a
+/// 1-in-64 sample keeps the quantiles faithful for any steady load.
+const LATENCY_SAMPLE_EVERY: u32 = 64;
 
 impl ActorHotMetrics {
     /// Cache for the actor described by `labels`, whose scope admits message types through
@@ -264,7 +270,16 @@ impl ActorHotMetrics {
             other: None,
             ping,
             processing,
+            seen: 0,
         }
+    }
+
+    /// Starts the latency clock for the message about to be processed: the first message and
+    /// then one in [`LATENCY_SAMPLE_EVERY`]; `None` for the rest.
+    pub(super) fn start_clock(&mut self) -> Option<std::time::Instant> {
+        let sampled = self.seen % LATENCY_SAMPLE_EVERY == 0;
+        self.seen = self.seen.wrapping_add(1);
+        sampled.then(std::time::Instant::now)
     }
 
     /// Resolves `message_type` to its slot, registering the received series on first sight.
@@ -309,7 +324,7 @@ impl ActorHotMetrics {
     }
 
     /// Counts a message as processed successfully and records its latency.
-    pub(super) fn record_ok(&mut self, slot: MessageSlot, elapsed: Duration) {
+    pub(super) fn record_ok(&mut self, slot: MessageSlot, started: Option<std::time::Instant>) {
         let labels = &self.labels;
         let entry = &mut self.types[slot.0];
         let label = entry.label.as_str();
@@ -323,7 +338,9 @@ impl ActorHotMetrics {
                 )
             })
             .increment(1);
-        self.processing.record(elapsed.as_secs_f64());
+        if let Some(started) = started {
+            self.processing.record(started.elapsed().as_secs_f64());
+        }
     }
 
     /// Counts a message whose processing failed.

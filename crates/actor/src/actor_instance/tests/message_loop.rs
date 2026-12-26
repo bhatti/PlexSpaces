@@ -457,6 +457,17 @@ fn error_text_never_carries_the_span_cloning_panic_message() {
     assert!(text.contains("span cloning issue"));
 }
 
+/// The context of an actor running in `tenant`.
+fn actor_context_in(tenant: &str) -> Arc<crate::ActorContext> {
+    Arc::new(crate::ActorContext::new(
+        "node".to_string(),
+        tenant.to_string(),
+        "ns".to_string(),
+        Arc::new(crate::TestServiceLocatorStub::new()),
+        None,
+    ))
+}
+
 /// A message that carries the correlation id of a pending ask.
 fn ask_message(correlation_id: &str) -> Message {
     Message {
@@ -476,7 +487,7 @@ async fn dropping_an_in_flight_message_fails_its_ask_and_ends_its_count() {
         .register("c1".to_string(), "tenant", Duration::from_secs(60))
         .unwrap();
 
-    let in_flight = InFlight::begin(&mailbox, Some(&asks), "tenant", &ask_message("c1"));
+    let in_flight = InFlight::begin(&mailbox, Some(&asks), &actor_context_in("tenant"), &ask_message("c1"));
     assert_eq!(mailbox.in_flight(), 1);
     drop(in_flight);
 
@@ -501,7 +512,7 @@ async fn ending_an_in_flight_message_leaves_its_ask_to_the_reply() {
         .register("c1".to_string(), "tenant", Duration::from_secs(60))
         .unwrap();
 
-    InFlight::begin(&mailbox, Some(&asks), "tenant", &ask_message("c1")).end();
+    InFlight::begin(&mailbox, Some(&asks), &actor_context_in("tenant"), &ask_message("c1")).end();
 
     assert_eq!(mailbox.in_flight(), 0);
     assert!(matches!(
@@ -525,7 +536,7 @@ async fn dropping_an_in_flight_message_does_not_fail_another_tenants_ask() {
     drop(InFlight::begin(
         &mailbox,
         Some(&asks),
-        "attacker",
+        &actor_context_in("attacker"),
         &ask_message("c1"),
     ));
 
@@ -533,4 +544,11 @@ async fn dropping_an_in_flight_message_does_not_fail_another_tenants_ask() {
         victim.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
+}
+
+#[tokio::test]
+async fn the_actor_scope_is_its_tenant_and_namespace() {
+    let context = actor_context_in("tenant-a");
+    assert_eq!(context.scope().tenant_id, "tenant-a");
+    assert_eq!(context.scope().namespace, "ns");
 }

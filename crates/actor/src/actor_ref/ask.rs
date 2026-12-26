@@ -50,14 +50,13 @@ impl ActorRef {
         mut message: Message,
         timeout: Duration,
     ) -> Result<Message, ActorRefError> {
-        let message_type = message.message_type.clone();
         let start = std::time::Instant::now();
 
         let span = tracing::span!(
             tracing::Level::TRACE,
             "actor_ref.ask",
             actor_id = %self.id,
-            message_type = %message_type,
+            message_type = %message.message_type,
             timeout_secs = timeout.as_secs(),
             sender = ?message.sender_id,
             receiver = %message.receiver_id
@@ -92,7 +91,9 @@ impl ActorRef {
                 ))
             })?
         };
-        message.receiver_id = target.to_string();
+        if message.receiver_id.is_empty() {
+            message.receiver_id = target.to_string();
+        }
 
         if !message.sender_id.is_empty() && target == message.sender_id {
             tracing::error!(

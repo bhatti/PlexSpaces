@@ -217,6 +217,33 @@ impl Mailbox {
             return Ok(());
         }
         self.guard_not_shutting_down()?;
+        if self.dedup.is_some() {
+            // Boxed: claiming and releasing keys is the opt-in path, and inline it would size
+            // every enqueue (which an actor's `tell` boxes and copies per delivery) after it.
+            return Box::pin(self.enqueue_deduplicated(message)).await;
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                mailbox_id = %self.mailbox_id,
+                message_id = %message.id,
+                message_type = %message.message_type,
+                "mailbox enqueue"
+            );
+        }
+        // Offered first without registering for space: a queue with room, the usual case, never
+        // waits. Only a full `Block` queue enters the (boxed) wait, which registers before it
+        // offers again, so a dequeue in between is not missed.
+        let offered = match self.queue.offer(message) {
+            Ok(Ok(offered)) => Ok(offered),
+            Ok(Err(returned)) => Box::pin(self.offer_waiting(*returned)).await,
+            Err(e) => Err(e),
+        };
+        self.settle_offer(offered)
+    }
+
+    /// [`enqueue`](Self::enqueue) for a mailbox with an idempotency store: the message's key is
+    /// claimed first and released again on every path that does not queue it.
+    async fn enqueue_deduplicated(&self, message: ProtoMessage) -> Result<(), MailboxError> {
         let claimed = match self.claim_idempotency(&message).await {
             Gate::Duplicate => return Ok(()),
             Gate::Proceed(claimed) => claimed,
@@ -248,17 +275,34 @@ impl Mailbox {
                 Ok(())
             }
             Err(e) => {
-                let outcome = match e {
-                    MailboxError::Closed(_) => Outcome::RejectedClosed,
-                    _ => Outcome::RejectedFull,
-                };
-                self.metrics.enqueue(outcome);
+                self.record_rejection(&e);
                 // Released so the retry of a refused message is not mistaken for a duplicate.
                 self.release(claimed.as_deref()).await;
                 disarm(&mut guard);
                 Err(e)
             }
         }
+    }
+
+    /// Accounts the outcome of an offer made without an idempotency store.
+    fn settle_offer(&self, offered: Result<Offered, MailboxError>) -> Result<(), MailboxError> {
+        match offered {
+            Ok(offered) => {
+                self.account(&offered);
+                Ok(())
+            }
+            Err(e) => {
+                self.record_rejection(&e);
+                Err(e)
+            }
+        }
+    }
+
+    fn record_rejection(&self, error: &MailboxError) {
+        self.metrics.enqueue(match error {
+            MailboxError::Closed(_) => Outcome::RejectedClosed,
+            _ => Outcome::RejectedFull,
+        });
     }
 
     /// Offers `message`; under `Block` backpressure a full queue makes the sender wait for a
@@ -364,8 +408,14 @@ impl Mailbox {
     }
 
     /// Send a message (alias for [`Mailbox::enqueue`]).
-    pub async fn send(&self, message: ProtoMessage) -> Result<(), MailboxError> {
-        self.enqueue(message).await
+    ///
+    /// Not an `async fn`: returning the enqueue future itself saves a nested future that would
+    /// hold another copy of the 400-byte message.
+    pub fn send(
+        &self,
+        message: ProtoMessage,
+    ) -> impl std::future::Future<Output = Result<(), MailboxError>> + '_ {
+        self.enqueue(message)
     }
 
     /// Acknowledge that the actor finished processing `message` successfully.

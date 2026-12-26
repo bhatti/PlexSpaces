@@ -135,35 +135,51 @@ impl ActorRegistry {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn tell(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &ActorId,
+    pub fn tell<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        actor_id: &'a ActorId,
         message: Message,
-    ) -> Result<(), ActorRegistryError> {
-        Self::reject_control_message(&message)?;
-        self.tell_framework(ctx, actor_id, message).await
+    ) -> impl std::future::Future<Output = Result<(), ActorRegistryError>> + 'a {
+        self.send_checked(ctx, actor_id, message, false)
     }
 
     /// [`tell`](Self::tell) without the control-message check: the framework's own signals
     /// (link EXIT) travel this way.
-    pub async fn tell_framework(
+    pub fn tell_framework<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        actor_id: &'a ActorId,
+        message: Message,
+    ) -> impl std::future::Future<Output = Result<(), ActorRegistryError>> + 'a {
+        self.send_checked(ctx, actor_id, message, true)
+    }
+
+    /// The one send implementation. The public entry points return this future directly instead
+    /// of wrapping it in `async fn`s: each wrapper would hold its own copy of the 400-byte message.
+    async fn send_checked(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-        message: Message,
+        mut message: Message,
+        framework: bool,
     ) -> Result<(), ActorRegistryError> {
+        if !framework {
+            Self::reject_control_message(&message)?;
+        }
         Self::authorize_send(ctx, actor_id, &message)?;
         let is_remote = self.is_remote(ctx, actor_id).await;
 
         let result = if is_remote {
-            match self.remote_hop(ctx, actor_id, message).await {
+            // Boxed: a remote hop is not the local hot path, and inline it would enlarge the
+            // future of every local send and reply.
+            match Box::pin(self.remote_hop(ctx, actor_id, std::mem::take(&mut message))).await {
                 Hop::Delivered => Ok(()),
                 // One fixed error for every failed hop: see `remote_hop`.
                 Hop::Unreachable | Hop::Rejected(_) => Err(ActorRegistryError::RemoteNodeUnavailable),
             }
         } else {
-            self.dispatch_local_message(ctx, actor_id, message).await
+            self.dispatch_local_message(ctx, actor_id, &mut message).await
         };
 
         self.scope_metrics(ctx, actor_id)
@@ -213,7 +229,9 @@ impl ActorRegistry {
         message: Message,
     ) -> Result<bool, ActorRegistryError> {
         let metrics = self.scope_metrics(ctx, actor_id);
-        match self.tell(ctx, actor_id, message).await {
+        // `reliable_send` already refused control messages, so the unchecked entry point avoids
+        // refusing them a second time.
+        match self.tell_framework(ctx, actor_id, message).await {
             Ok(()) => {
                 metrics.record_tell_reliable(TellReliableOutcome::Direct);
                 Ok(true)
@@ -461,15 +479,14 @@ impl ActorRegistry {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn ask(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &ActorId,
+    pub fn ask<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        actor_id: &'a ActorId,
         message: Message,
         timeout: Duration,
-    ) -> Result<Message, ActorRegistryError> {
-        self.ask_with_sender(ctx, actor_id, message, timeout, Ulid::new().to_string())
-            .await
+    ) -> impl std::future::Future<Output = Result<Message, ActorRegistryError>> + 'a {
+        self.ask_checked(ctx, actor_id, message, timeout, Ulid::new().to_string(), false)
     }
 
     /// Ask with a caller-supplied correlation id, so one logical operation (shard-group
@@ -477,33 +494,46 @@ impl ActorRegistry {
     ///
     /// `message.sender_id` and `message.correlation_id` are set here; `message.receiver_id`
     /// defaults to `actor_id`.
-    pub async fn ask_with_sender(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &ActorId,
+    pub fn ask_with_sender<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        actor_id: &'a ActorId,
         message: Message,
         timeout: Duration,
         correlation_id: String,
-    ) -> Result<Message, ActorRegistryError> {
-        if crate::actor_monitor::is_ctrl_message(&message.message_type) {
-            return Err(ActorRegistryError::InvalidOperation(
-                "control messages are reserved for the framework",
-            ));
-        }
-        self.ask_framework(ctx, actor_id, message, timeout, correlation_id)
-            .await
+    ) -> impl std::future::Future<Output = Result<Message, ActorRegistryError>> + 'a {
+        self.ask_checked(ctx, actor_id, message, timeout, correlation_id, false)
     }
 
     /// [`ask_with_sender`](Self::ask_with_sender) without the control-message check: the
     /// framework's own probes (`__PING__`) travel this way.
-    pub async fn ask_framework(
+    pub fn ask_framework<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        actor_id: &'a ActorId,
+        message: Message,
+        timeout: Duration,
+        correlation_id: String,
+    ) -> impl std::future::Future<Output = Result<Message, ActorRegistryError>> + 'a {
+        self.ask_checked(ctx, actor_id, message, timeout, correlation_id, true)
+    }
+
+    /// The one ask implementation; see [`Self::send_checked`] for why the entry points are not
+    /// `async fn`s.
+    async fn ask_checked(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
         mut message: Message,
         timeout: Duration,
         correlation_id: String,
+        framework: bool,
     ) -> Result<Message, ActorRegistryError> {
+        if !framework && crate::actor_monitor::is_ctrl_message(&message.message_type) {
+            return Err(ActorRegistryError::InvalidOperation(
+                "control messages are reserved for the framework",
+            ));
+        }
         Self::authorize_target_namespace(ctx, actor_id)?;
         let temp_sender_id =
             ActorId::temporary_sender(&correlation_id, ctx.namespace(), &self.local_node_id)
@@ -533,7 +563,10 @@ impl ActorRegistry {
                     ActorRegistryError::InvalidOperation("correlation id already in flight")
                 }
             })?;
-        if let Err(err) = self.dispatch_local_message(ctx, actor_id, message).await {
+        if let Err(err) = self
+            .dispatch_local_message(ctx, actor_id, &mut message)
+            .await
+        {
             self.pending_asks.cancel(&correlation_id);
             self.scope_metrics(ctx, actor_id)
                 .record_ask_failure(AskFailure::Dispatch);

@@ -27,7 +27,7 @@ use plexspaces_channel::mailbox::MailboxError;
 use super::error::ActorRefError;
 use super::reference::{ActorRef, ActorRefInner};
 use super::request_id::ensure_request_id;
-use crate::{ActorId, ActorRegistry};
+use crate::ActorRegistry;
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -71,14 +71,16 @@ impl ActorRef {
         );
         // `instrument` enters the span on each poll; a held `enter()` guard would stay entered
         // across awaits and leak into whatever the executor polls next.
-        self.dispatch_tell(ctx, message).instrument(span).await
+        self.dispatch_tell(ctx, &mut message).instrument(span).await
     }
 
-    /// Routes the message by where the actor lives.
+    /// Routes the message by where the actor lives. The 400-byte message is passed by `&mut`
+    /// through these hops (a by-value hop copies it into every nested future) and moved out once,
+    /// at the call that consumes it.
     async fn dispatch_tell(
         &self,
         ctx: &crate::RequestContext,
-        message: Message,
+        message: &mut Message,
     ) -> Result<(), ActorRefError> {
         match &self.inner {
             ActorRefInner::Local {
@@ -86,9 +88,12 @@ impl ActorRef {
                 visibility,
                 ..
             } => self.tell_local(ctx, mailbox, visibility, message).await,
+            // The routed and remote paths are boxed: the registry's send chain is several times
+            // larger than the mailbox enqueue, and inline it would size every local tell (which
+            // `MessageSender` boxes and copies per delivery) after the rare path.
             ActorRefInner::Routed { visibility, .. } => {
                 let registry = self.routing_registry()?;
-                self.tell_routed(ctx, &registry, visibility, message).await
+                Box::pin(self.tell_routed(ctx, &registry, visibility, message)).await
             }
             ActorRefInner::Remote {
                 node_id,
@@ -96,8 +101,7 @@ impl ActorRef {
                 ..
             } => {
                 let registry = self.routing_registry()?;
-                self.tell_remote(ctx, node_id, &registry, visibility, message)
-                    .await
+                Box::pin(self.tell_remote(ctx, node_id, &registry, visibility, message)).await
             }
         }
     }
@@ -153,18 +157,21 @@ impl ActorRef {
         ctx: &crate::RequestContext,
         mailbox: &Mailbox,
         visibility: &ActorVisibility,
-        message: Message,
+        message: &mut Message,
     ) -> Result<(), ActorRefError> {
-        let start = std::time::Instant::now();
         self.enforce_visibility(ctx, visibility)?;
         // The routed path gets this check from `ActorRegistry::tell`.
         if !crate::actor_visibility::claimed_sender_reachable_for_messaging(ctx, &message.sender_id)
         {
             return Err(ActorRefError::NamespaceNotAllowed);
         }
-        let registry = self.local_registry();
+        let scope = self
+            .local_registry()
+            .map(|registry| registry.scope_metrics(ctx, &self.id));
+        let start = scope.as_ref().and_then(|scope| scope.start_routing_clock());
 
-        let result = mailbox.send(message).await.map_err(|e| match e {
+        let result = mailbox.send(std::mem::take(message)).await;
+        let result = result.map_err(|e| match e {
             MailboxError::Full {
                 depth,
                 capacity,
@@ -184,8 +191,8 @@ impl ActorRef {
                 ActorRefError::SendFailed(format!("Mailbox send failed: {}", other))
             }
         });
-        if let Some(registry) = registry {
-            self.record_routing(ctx, &registry, start, &result);
+        if let Some(scope) = scope {
+            self.record_routing(&scope, start, &result);
         }
         result
     }
@@ -200,7 +207,7 @@ impl ActorRef {
         node_id: &str,
         registry: &ActorRegistry,
         visibility: &ActorVisibility,
-        message: Message,
+        message: &mut Message,
     ) -> Result<(), ActorRefError> {
         let local_node_id = registry.local_node_id();
         if local_node_id == node_id {
@@ -219,19 +226,17 @@ impl ActorRef {
         ctx: &crate::RequestContext,
         registry: &ActorRegistry,
         visibility: &ActorVisibility,
-        message: Message,
+        message: &mut Message,
     ) -> Result<(), ActorRefError> {
-        let start = std::time::Instant::now();
+        let scope = registry.scope_metrics(ctx, &self.id);
+        let start = scope.start_routing_clock();
         self.enforce_visibility(ctx, visibility)?;
 
-        let target_id = ActorId::from_canonical(self.id.as_ref()).map_err(|e| {
-            ActorRefError::InvalidActorId(format!("Invalid actor ID '{}': {}", self.id, e))
-        })?;
         let result = registry
-            .tell(ctx, &target_id, message)
+            .tell(ctx, &self.id, std::mem::take(message))
             .await
             .map_err(|e| ActorRefError::SendFailed(e.to_string()));
-        self.record_routing(ctx, registry, start, &result);
+        self.record_routing(&scope, start, &result);
         result
     }
 
@@ -246,13 +251,11 @@ impl ActorRef {
     /// Records the routing metrics for one delivery attempt in the caller's scope.
     fn record_routing(
         &self,
-        ctx: &crate::RequestContext,
-        registry: &ActorRegistry,
-        start: std::time::Instant,
+        scope: &crate::actor_registry::ScopeMetrics,
+        start: Option<std::time::Instant>,
         result: &Result<(), ActorRefError>,
     ) {
-        let scope = registry.scope_metrics(ctx, &self.id);
-        scope.record_routed(start.elapsed());
+        scope.record_routed(start);
         if let Err(error) = result {
             scope.record_message_failed(error.reason());
             if matches!(error, ActorRefError::ActorStopping(_)) {

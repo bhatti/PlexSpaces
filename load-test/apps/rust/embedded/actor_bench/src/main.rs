@@ -10,6 +10,11 @@
 //   idempotency  mailbox enqueue/dequeue with deduplication off, on (unique keys) and on
 //                (every message a duplicate)
 //   outbox       tell latency vs outbox enqueue latency and enqueue-to-handled latency
+//   parity       actor vs a hand-written tokio actor (BLOCK queue): spawn, tell, ask for regular,
+//                virtual and supervised actors, allocations per operation with `--features count-allocs`
+//                (opt-in: not part of the default list)
+//   stages       (opt-in) the tell split into sender and receiver ns per message, repeated, to gate
+//                one change at a time
 //   process-group, elastic-pool, shard-group   group primitives (gRPC-only, so measured in-process;
 //                opt-in: not part of the default list)
 //
@@ -40,14 +45,62 @@ use tokio::sync::Notify;
 compile_error!("features `jemalloc` and `heap-profile` are exclusive: build with --no-default-features --features heap-profile");
 
 /// Process-wide allocator, the same as production (see the `jemalloc` feature in Cargo.toml).
-#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[cfg(all(feature = "jemalloc", not(feature = "count-allocs"), not(target_env = "msvc")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// The production allocator behind an allocation counter (`count-allocs`: one relaxed atomic add
+/// per allocation, so timing runs leave it off).
+#[cfg(all(feature = "jemalloc", feature = "count-allocs", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: counting::Counting<tikv_jemallocator::Jemalloc> = counting::Counting(tikv_jemallocator::Jemalloc);
+
+#[cfg(feature = "count-allocs")]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct Counting<A>(pub(crate) A);
+
+    // SAFETY: every call is forwarded unchanged to the wrapped allocator `A`.
+    unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            self.0.alloc(layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            self.0.alloc_zeroed(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            self.0.dealloc(ptr, layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            self.0.realloc(ptr, layout, new_size)
+        }
+    }
+}
+
+/// Allocations made by this process so far; 0 unless built with `count-allocs`.
+#[cfg(feature = "count-allocs")]
+fn allocations() -> u64 {
+    counting::ALLOCATIONS.load(Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "count-allocs"))]
+fn allocations() -> u64 {
+    0
+}
 
 /// Allocation-site profile (`dhat-heap.json`), written when the profiler drops at the end of main.
 #[cfg(feature = "heap-profile")]
 #[global_allocator]
 static GLOBAL: dhat::Alloc = dhat::Alloc;
+
+mod parity;
 
 const TENANT: &str = "bench";
 const NAMESPACE: &str = "bench";
@@ -142,6 +195,14 @@ impl Shared {
         self.target.store(self.handled.load(Ordering::SeqCst) + n, Ordering::SeqCst);
     }
 
+    /// Records one handled message and wakes the waiter once the expected count is reached.
+    fn count_handled(&self) {
+        let handled = self.handled.fetch_add(1, Ordering::SeqCst) + 1;
+        if handled >= self.target.load(Ordering::SeqCst) {
+            self.done.notify_one();
+        }
+    }
+
     async fn all_handled(&self) {
         let wait = async {
             while self.handled.load(Ordering::SeqCst) < self.target.load(Ordering::SeqCst) {
@@ -182,10 +243,7 @@ impl Actor for BenchActor {
                 .await
                 .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
         }
-        let handled = self.shared.handled.fetch_add(1, Ordering::SeqCst) + 1;
-        if handled >= self.shared.target.load(Ordering::SeqCst) {
-            self.shared.done.notify_one();
-        }
+        self.shared.count_handled();
         Ok(())
     }
 
@@ -214,6 +272,11 @@ struct Options {
     port: u16,
     /// Exit non-zero when the marginal bytes per actor at the largest level exceed this.
     assert_bytes_per_actor: Option<f64>,
+    /// Actors created per variant by the parity section.
+    spawn_count: usize,
+    /// Exit non-zero when the regular actor's single-asker ask allocates more than this (parity
+    /// section; needs `--features count-allocs`).
+    assert_allocs_per_ask: Option<f64>,
 }
 
 fn parse_args() -> Options {
@@ -226,6 +289,8 @@ fn parse_args() -> Options {
         out: None,
         port: 8095,
         assert_bytes_per_actor: None,
+        spawn_count: 10_000,
+        assert_allocs_per_ask: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -241,6 +306,10 @@ fn parse_args() -> Options {
             "--port" => o.port = value.parse().expect("--port N"),
             "--assert-bytes-per-actor" => {
                 o.assert_bytes_per_actor = Some(value.parse().expect("--assert-bytes-per-actor N"))
+            }
+            "--spawn-count" => o.spawn_count = value.parse().expect("--spawn-count N"),
+            "--assert-allocs-per-ask" => {
+                o.assert_allocs_per_ask = Some(value.parse().expect("--assert-allocs-per-ask N"))
             }
             other => panic!("unknown argument {other}"),
         }
@@ -1002,15 +1071,41 @@ async fn main() {
     if wants("outbox") {
         report.insert("outbox".into(), outbox(options.port + 1, options.messages).await);
     }
+    if wants("stages") {
+        parity::stages_only(options.port + 3).await;
+    }
+    if wants("parity") {
+        report.insert(
+            "parity".into(),
+            parity::parity(options.port + 3, options.messages, options.concurrency, options.spawn_count).await,
+        );
+    }
     if wants("delivery") {
         report.insert("delivery".into(), delivery::delivery(options.port + 2).await);
     }
 
     let report = Value::Object(report);
     print_report(&report);
+    if let Some(section) = report.get("parity") {
+        parity::print(section);
+    }
     if let Some(path) = options.out {
         std::fs::write(&path, serde_json::to_string_pretty(&report).expect("json")).expect("write --out");
         println!("JSON: {path}");
+    }
+    if let Some(limit) = options.assert_allocs_per_ask {
+        assert!(cfg!(feature = "count-allocs"), "--assert-allocs-per-ask needs --features count-allocs");
+        let measured = report["parity"]["operations"]
+            .as_array()
+            .and_then(|runs| {
+                runs.iter().find(|r| r["variant"] == "actor" && r["op"] == "ask" && r["senders"] == 1)
+            })
+            .and_then(|run| run["allocs_per_op"].as_f64())
+            .expect("--assert-allocs-per-ask needs the parity section");
+        if measured > limit {
+            eprintln!("FAIL: {measured:.1} allocations per ask exceed the limit of {limit:.1}");
+            std::process::exit(1);
+        }
     }
     if let Some(limit) = options.assert_bytes_per_actor {
         let measured = report["footprint"]["levels"]

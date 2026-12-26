@@ -70,8 +70,8 @@ pub fn claimed_sender_reachable_for_messaging(ctx: &RequestContext, sender_id: &
     if sender_id.is_empty() {
         return true;
     }
-    match crate::ActorId::from_canonical(sender_id) {
-        Ok(sender) => namespace_reachable_for_messaging(ctx, sender.namespace()),
+    match crate::ActorId::canonical_namespace(sender_id) {
+        Ok(namespace) => namespace_reachable_for_messaging(ctx, namespace),
         Err(_) => true,
     }
 }

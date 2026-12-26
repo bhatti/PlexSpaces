@@ -3787,7 +3787,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plexspaces-actor"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-application"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3880,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-channel"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-common"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-dashboard"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-db"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "plexspaces-common",
  "sqlx",
@@ -3965,7 +3965,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-elastic-pool"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "metrics",
@@ -3984,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-facet"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -4034,7 +4034,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-http-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "metrics",
@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-node"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4133,6 +4133,7 @@ dependencies = [
  "plexspaces-tuplespace",
  "plexspaces-wasm-runtime",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
  "prost-types",
  "rand 0.8.6",
@@ -4162,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-proto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4218,6 +4219,7 @@ dependencies = [
  "plexspaces-sdk-macros",
  "plexspaces-service-traits",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
  "prost-types",
  "serde",
@@ -4242,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-service-traits"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4260,7 +4262,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-services"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4316,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-tuplespace"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4388,6 +4390,23 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "ulid",
+]
+
+[[package]]
+name = "plexspaces-ws-session"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "metrics",
+ "plexspaces-common",
+ "plexspaces-proto",
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
  "ulid",
 ]
 

@@ -8,32 +8,32 @@ What delivering a message costs against handwritten Rust, for embedders that mus
 
 ## Results
 
-Point to point, one sender, one consumer (1 M messages, 200 k for 16 KiB):
+Point to point, one sender, one consumer (`tell` against the handwritten queue is in the [parity section](#overhead-against-a-tokio-task-and-channel-actor_bench---sections-parity)):
 
-| Payload | handwritten mpsc | `tell` | `tell_reliable` (local) |
-|---|---:|---:|---:|
-| 64 B | 4.12M/s | 651k/s (6.3x), 3.0 µs CPU | 458k/s (9.0x), 3.4 µs CPU |
-| 1 KiB | 3.82M/s | 675k/s (5.7x) | 457k/s (8.4x) |
-| 16 KiB | 2.02M/s | 525k/s (3.8x) | 420k/s (4.8x) |
+| Payload | handwritten mpsc | `tell_reliable` (local) |
+|---|---:|---:|
+| 64 B | 4.23M/s | 697k/s (6.1x), 2.4 µs CPU |
+| 1 KiB | 3.90M/s | 719k/s (5.4x) |
+| 16 KiB | 2.02M/s | 620k/s (3.3x) |
 
 Other shapes (64 B):
 
 | Scenario | handwritten | actor |
 |---|---:|---:|
-| Fan-out, 1 sender to 8 consumers | 2.77M/s | 646k/s (4.3x), 4.7 µs CPU |
-| Fan-in, 8 senders to 1 consumer | 3.70M/s | `ERROR` + retry 297k/s (12.5x), **23 µs CPU**; `BLOCK` 291k/s (12.7x), **12 µs CPU** |
-| Queue of 16 (always full), one sender | `try_send` + yield 3.90M/s; `send().await` 3.87M/s | `ERROR` + retry 587k/s, 3.0 µs CPU; `BLOCK` 472k/s, 2.4 µs CPU |
-| Mailbox capacity 1024 / priority / 65 536 | 4.04M/s | 638k / 620k / 594k per s: capacity and ordering do not matter |
-| Remote hop (in-process peer), calls/s | 7.57M/s direct service call | registry, circuit closed 1.66M/s; circuit open 1.66M/s, no connection attempt |
+| Fan-out, 1 sender to 8 consumers | 2.42M/s | 888k/s (2.7x), 4.2 µs CPU |
+| Fan-in, 8 senders to 1 consumer | 3.54M/s | `BLOCK` 374k/s (9.5x), **9.4 µs CPU** |
+| Queue of 16 (always full), one sender | `try_send` + yield 3.79M/s; `send().await` 3.81M/s | `BLOCK` 832k/s (4.6x), 1.3 µs CPU |
+| Mailbox capacity 1024 / priority / 65 536 | 4.24M/s | 791k / 769k / 700k per s: capacity and ordering do not matter |
+| Remote hop (in-process peer), calls/s | 7.30M/s direct service call | registry, circuit closed 2.56M/s; circuit open 2.39M/s, no connection attempt |
 
 Batching, 1 M events of 160 B packed k to a message:
 
 | k | handwritten events/s | `tell` events/s | `tell` vs handwritten |
 |---:|---:|---:|---:|
-| 1 | 4.0M | 0.64M | 6.2x |
-| 10 | 38M | 6.4M | 5.9x |
-| 100 | 197M | 45M | 4.4x |
-| 1000 | 667M | 219M | 3.0x |
+| 1 | 4.3M | 0.75M | 5.7x |
+| 10 | 39M | 7.7M | 5.0x |
+| 100 | 190M | 64M | 3.0x |
+| 1000 | 769M | 283M | 2.7x |
 
 Durable (20 k messages, 64 B):
 
@@ -57,13 +57,13 @@ The correlation map every ask takes twice (`WsPendingAsks`, 16 shards by request
 
 ## What the numbers say
 
-- **A fixed cost of about 1 µs latency and 2.5 µs CPU per message** sits on top of the handwritten queue: scope and visibility checks, per-actor task, metrics, request id. The ratio shrinks as payload grows because the copy dominates (3.0x at 160 KB).
-- **Batching is the biggest lever.** Cost is per message, not per byte: 100 events per message gives 70x the events/s of one per message, 1000 gives 340x.
+- **A fixed cost of about 1 µs latency and 2.4 µs CPU per message** sits on top of the handwritten queue: scope and visibility checks, per-actor task, metrics, request id. The ratio shrinks as payload grows because the copy dominates (3.0x at 160 KB).
+- **Batching is the biggest lever.** Cost is per message, not per byte: 100 events per message gives about 85x the events/s of one per message, 1000 gives about 380x.
 - **The outbox is storage-bound, not network- or relay-bound.** It runs at the speed of the handwritten SQLite loop, so the relay adds little; the 10 to 12k/s ceiling is the database (an insert and a claim per message, about 80 to 120 µs CPU). The relay acks a batch with one `Channel::ack_many` statement, which took it from 8.4k/s (147 µs CPU) to 10 to 12k/s (82 to 95 µs); the handwritten loop gains nothing from it because its producer's inserts dominate. The benchmark delivers to an actor on the same node, so a real remote hop adds network time on top, never less.
 - **`BLOCK` is the better edge policy.** With one sender `ERROR` is about 20 % faster at a tiny queue (it spins) and `BLOCK` uses less CPU (2.4 vs 3.0 µs); with eight senders `BLOCK` halves CPU (12 vs 23 µs per message) because blocked senders sleep where `ERROR` senders spin on retry, at the price of a longer p99 (parked senders wait their turn).
-- **`tell_reliable` on a local actor costs about 1.8 µs more than `tell`:** it takes the registry path (key build, map lookup) where an `ActorRef` goes straight to its mailbox. It never touches the outbox or breaker.
+- **`tell_reliable` on a local actor costs more than `tell`:** it takes the registry path (grant checks, map lookup, scope metrics) where an `ActorRef` goes straight to its mailbox. It never touches the outbox or breaker.
 - **The registry plus circuit breaker add about 0.5 µs to a remote hop** (0.6 µs against 0.13 µs for the bare call; the breaker itself is an atomic load while no node has failed). With the circuit open a send to a dead peer fails in under 1 µs; without it each send waits up to the 5 s connect timeout.
-- **Fan-in is the weakest shape (12x):** senders contend on the mailbox queue lock.
+- **Fan-in is the weakest shape (about 10x):** senders contend on the mailbox queue lock.
 
 ## Recommendations for applications
 
@@ -75,9 +75,63 @@ The correlation map every ask takes twice (`WsPendingAsks`, 16 shards by request
 6. **Keep mailbox idempotency off** unless duplicates are harmful.
 7. **Prefer one consumer per hot stream** over many senders on one mailbox; shard by key instead.
 
-## Remaining overhead (structural, not done)
+## Overhead against a tokio task and channel (`actor_bench --sections parity`)
 
-A std mutex shared by producer and consumer on the mailbox queue; clock reads per message (expensive on macOS); per-message request-id formatting; on the registry path seven string allocations per `ScopedActorKey` plus SipHash. Candidates: `Arc<str>` identity fields, a faster hasher for the actor map, `VecDeque` for FIFO mailboxes.
+Goal: millions of actors and connections at a cost close to hand-written tokio code, from one clean design. `parity` runs one handler behind a bounded queue (BLOCK) as four variants plus two baselines: a bare tokio task (`mpsc` + `oneshot`), `tokio+checks` (the same task plus what every delivery does by design: tenant and namespace comparison, a request id, received/ok counters, and for an ask a pending-ask table with a timeout), a regular actor, a virtual actor and a child of a one-for-one supervisor. `--sections stages` splits one tell into sender and receiver cost. Apple M-series, macOS, jemalloc, release build; compare runs from one machine only (the tokio baseline drifts about 20% between runs).
+
+### Results
+
+| | before | now |
+|---|---|---|
+| tell, 1 sender: rate (vs bare tokio, vs `tokio+checks`) | 0.65M/s (about 14x) | 0.87M/s (9.3x, 6x) |
+| tell, 8 senders | 1.83M/s (11x) | 2.87M/s (7.2x) |
+| ask, 1 asker: rate (vs bare tokio, vs `tokio+checks`) | 0.14-0.2M/s (about 29x) | 0.27M/s (18x, 7x) |
+| ask CPU, 1 asker | 7.2 µs | 5.0 µs |
+| allocations per ask | 80 | about 28 |
+| tell, sender / receiver per message | 470 / 1,160 ns | 314 / 672 ns |
+| bytes per spawned actor (regular / virtual / supervised) | 21 / 26 / 49 KB | 15 / 20 / 38 KB |
+| RSS per actor at 50k actors | 16.3-17.8 KB | 13.7 KB |
+
+The by-design work costs little: `tokio+checks` is 1.5x bare tokio on tell and 2.7x on ask. The rest of the gap is the framework's own per-message structure.
+
+### What was changed, and why it is one design
+
+- `ActorId` is one `Arc<str>` plus part offsets; an actor's request scope is built once; the registry looks up an actor without building a key; request and reply ids are one allocation; pending-ask tenant bookkeeping does not allocate per ask.
+- The 400-byte `Message` was copied into every nested `async fn` future that took it by value (the biggest single cause). It now moves by `&mut` through the loop, the `ActorRef` tell chain and the registry send chain and is moved once where it is consumed; `Mailbox::send` and the registry `tell`/`ask` entry points return the one implementation future instead of wrapping it.
+- A busy actor takes its backlog with a non-waiting dequeue (shutdown, then control, then data, the select's order) and builds the waiting futures only when the queue is empty; the loop keeps one waiter on the stopper's cancel signal.
+- Handler and routing latency histograms are sampled (the first message, then 1 in 64); every counter stays exact. Idempotency stays opt-in.
+
+### Benchmark-gated changes
+
+Each was kept only if the stage moved beyond the run-to-run noise (about 3%) and the code did not get more complex.
+
+| Change | Send ns | Receive ns | Kept |
+|---|---|---|---|
+| after sampled histograms and non-waiting dequeue | 425 | 728 | |
+| loop passes `&mut Message` | 430 | 685 | yes |
+| `ActorRef` tell chain passes `&mut Message` | 373 | 665 | yes |
+| `Mailbox::send` returns the enqueue future | 315 | 660 | yes |
+| registry `tell`/`ask` return the one implementation future | | | yes (ask, 1 worker: 3.8 to 3.0 µs) |
+| facet count via `try_read` (measured on the `&mut Message` loop build, before the later rows) | 433 | 680 | no, noise |
+| `ActorContext::send_reply` returns the delivery future | | | no, about 1% |
+| drop the per-ask `tokio::time::timeout` | | | no: 3.8 to 3.2 µs, but nothing sweeps expired pending asks, so it needs a sweeper and imprecise timeouts |
+| batch-drain receive loop | | | not built: the remaining receive cost is per message, which batching does not amortize |
+
+### Where the remaining time goes
+
+Per tell: sender about 310 ns (checks, request id, mailbox lock and wake), receiver about 670 ns, against about 130 ns for the whole bare tokio hop. The receiver is many 20-60 ns pieces: metrics slot lookup, facet and behavior locks, the boxed handler call, the copy handed to the handler, the in-flight guard, the ack. An ask adds the timer, the pending-ask table, the temporary reply address, the reply send through the grant check, about 28 allocations and two task wakes.
+
+### Recommendations for future work
+
+Ordered by expected value for the millions-of-actors goal. Each must pass the same gate: a benchmark gain and no added special path.
+
+1. **Smaller `Message` on the hot path.** Measured cause of the copy cost. Moving rarely used fields (`channel`, `reply_to`, `ttl`, `headers`, timestamp) behind one optional box in the proto shrinks every copy and queue slot (queued message 906 B today). Proto change plus SDK wire codecs.
+2. **Handler API by reference.** `Actor::handle_message(&mut self, ctx, msg: Message)` forces one copy and one boxed future per message. A by-reference or owned-behavior handler removes both (about 150-250 ns per message) but breaks every actor, SDK and example; needs its own design review.
+3. **Per-actor memory (millions of actors).** Per idle actor is 13.7 KB, of which the message-loop task future is about 6.7 KB: collapse the per-actor tasks and futures, box rarely used state, and size the loop future (`-Zprint-type-sizes`). Needs design approval (task structure).
+4. **Ask timeouts without a timer per ask.** One shared timer wheel or sweeper with a documented tolerance would save about 15% per ask; the semantic change (timeout precision) must be an explicit decision.
+5. **Reply path for temporary senders.** Resolve the pending ask without parsing the reply address twice and without the second registry lookup, keeping the tenant and grant checks; about 0.3-0.5 µs per ask.
+6. **Metrics slot lookup and facet lock per message** are each 3-5%; fold into the structures above rather than as separate fast paths.
+7. **WebSocket and connection scale.** Measure per-connection memory and message cost the same way (a bare tokio-tungstenite baseline and a `tokio+checks` baseline) before changing anything.
 
 ## Running every benchmark
 

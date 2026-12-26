@@ -369,7 +369,7 @@ pub fn is_barrier_ask(message: &Message) -> bool {
 /// barrier id and round.
 pub fn barrier_ack(actor_id: &str, request: &Message) -> Message {
     Message {
-        id: format!("res-{}", Ulid::new()),
+        id: crate::actor_ref::prefixed_ulid("res-"),
         sender_id: actor_id.to_string(),
         receiver_id: request.sender_id.clone(),
         message_type: "barrier_reply".to_string(),

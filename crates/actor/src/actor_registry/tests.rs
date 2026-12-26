@@ -474,3 +474,36 @@ async fn registering_an_actor_admits_its_scope_to_the_metrics_service() {
         ]
     );
 }
+
+#[test]
+fn a_borrowed_key_finds_the_entry_its_owned_key_inserted_and_only_in_its_tenant() {
+    use super::registry::{BorrowedKey, ScopedActorKey, ScopedKeyView};
+    let id = worker_id("w", "test-ns");
+    let mut map = std::collections::HashMap::new();
+    map.insert(ScopedActorKey::for_tenant("t1", &id), 1);
+
+    let hit = BorrowedKey { tenant_id: "t1", actor_id: &id };
+    let other_tenant = BorrowedKey { tenant_id: "t2", actor_id: &id };
+    let other_actor = worker_id("w2", "test-ns");
+    let other_id = BorrowedKey { tenant_id: "t1", actor_id: &other_actor };
+
+    assert_eq!(map.get(&hit as &dyn ScopedKeyView), Some(&1));
+    assert_eq!(map.get(&other_tenant as &dyn ScopedKeyView), None);
+    assert_eq!(map.get(&other_id as &dyn ScopedKeyView), None);
+}
+
+#[tokio::test]
+async fn the_framework_entry_points_accept_control_messages_that_callers_may_not_send() {
+    let registry = test_registry().await;
+    let mut message = test_message();
+    message.message_type = "__EXIT__".to_string();
+
+    // No such actor: the refusal for a caller is `InvalidOperation`, the framework's own send
+    // gets past that check and fails on the missing target instead.
+    let err = registry
+        .tell_framework(&test_ctx(), &worker_id("w", "test-ns"), message)
+        .await
+        .unwrap_err();
+
+    assert!(!matches!(err, ActorRegistryError::InvalidOperation(_)), "{err}");
+}

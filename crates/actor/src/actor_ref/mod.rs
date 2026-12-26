@@ -69,6 +69,7 @@ mod error;
 mod message_sender;
 mod reference;
 mod request_id;
+pub(crate) use request_id::{mark_id, prefixed_ulid};
 mod tell;
 
 #[cfg(test)]

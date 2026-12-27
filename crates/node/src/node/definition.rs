@@ -77,6 +77,8 @@ pub struct Node {
         Arc<RwLock<Option<Arc<plexspaces_actor::PlexSpacesHealthReporter>>>>,
     /// Loaded from the release config; when present, `start` takes `NodeConfig` from `release_spec.node`.
     pub(super) release_spec: Arc<RwLock<Option<plexspaces_proto::node::v1::ReleaseSpec>>>,
+    /// Services and routes the embedding application registered; `start` takes them once.
+    pub(super) embedder: Arc<std::sync::Mutex<crate::embedder::EmbedderExtensions>>,
     /// Deliberately not in the service locator: the node owns the application lifecycle directly.
     pub(super) application_manager: Arc<ApplicationManager>,
     /// The running idle-passivation loop, so `shutdown` can stop it before applications stop.
@@ -143,6 +145,7 @@ impl Node {
             _embedded_object_store: Arc::new(RwLock::new(None)), // Embedded object store process (if any)
             health_reporter: Arc::new(RwLock::new(None)), // Health reporter (created in start())
             release_spec: Arc::new(RwLock::new(None)), // ReleaseSpec (optional, loaded from config)
+            embedder: Arc::default(),
             application_manager: Arc::new(ApplicationManager::new()), // ApplicationManager (NOT in ServiceLocator)
             idle_passivation: Arc::new(std::sync::Mutex::new(None)),
             stale_scan: Arc::new(std::sync::Mutex::new(None)),

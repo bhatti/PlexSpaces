@@ -47,6 +47,7 @@ pub mod http_jwt;
 // Auth layer in front of every gRPC service
 mod failed_auth_limiter;
 pub mod grpc_auth;
+pub mod embedder;
 mod grpc_request_limit;
 mod grpc_stream_expiry;
 mod http_serve;

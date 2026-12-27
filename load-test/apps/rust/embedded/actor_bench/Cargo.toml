@@ -28,6 +28,7 @@ plexspaces-channel = { path = "../../../../../crates/channel" }
 plexspaces-proto   = { path = "../../../../../crates/proto" }
 plexspaces-common  = { path = "../../../../../crates/common" }
 plexspaces-service-traits = { path = "../../../../../crates/service-traits" }
+plexspaces-journaling = { path = "../../../../../crates/journaling" }
 async-trait = "0.1"
 tokio  = { version = "1", features = ["full"] }
 serde_json = "1.0"

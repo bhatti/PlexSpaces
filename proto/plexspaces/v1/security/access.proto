@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+// Access declaration of a gRPC method: who may call it. The node reads it from a service's
+// descriptors when the service is registered, so the rule sits beside the method it protects and
+// gRPC and HTTP enforce the same declaration. Guide: docs/security.md.
+
+syntax = "proto3";
+
+package plexspaces.security.v1;
+
+import "google/protobuf/descriptor.proto";
+
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/security/security;plexspaces_security_v1";
+option java_multiple_files = true;
+option java_package = "com.bhatti.plexspaces.security.v1";
+
+// Which end users may call a method.
+enum UserAccess {
+  // Unset: the node refuses to register a method that does not say.
+  USER_ACCESS_UNSPECIFIED = 0;
+  // Anyone, authenticated or not.
+  USER_ACCESS_PUBLIC = 1;
+  // Any authenticated user.
+  USER_ACCESS_MEMBER = 2;
+  // An authenticated user whose token carries the admin flag.
+  USER_ACCESS_TENANT_ADMIN = 3;
+}
+
+// The declaration itself.
+message MethodAccess {
+  // Level every caller must reach.
+  UserAccess user = 1;
+  // When not empty the caller must also hold at least one of these roles (token `roles`).
+  // Roles narrow `user`, they never widen it.
+  repeated string roles = 2;
+}
+
+extend google.protobuf.MethodOptions {
+  // 50100 is in the range protobuf reserves for private use.
+  MethodAccess access = 50100;
+}

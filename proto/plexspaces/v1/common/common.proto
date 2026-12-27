@@ -625,6 +625,12 @@ message RequestContext {
   // nothing (fail closed) unless the context is admin (all namespaces of its own tenant).
   // See RequestContextExt::authorize_namespace.
   repeated string allowed_namespaces = 12;
+
+  // Roles of the caller (the JWT `roles` claim, stamped by the auth layers as `x-user-roles`).
+  // Only meaningful when auth_enabled is true; empty otherwise. Methods that name roles in
+  // `plexspaces.security.v1.access` are checked against the verified claim by the auth layer; a
+  // handler reads this list for finer rules. Never forwarded to a peer node.
+  repeated string roles = 13;
 }
 
 // ===== Unified message envelope =====

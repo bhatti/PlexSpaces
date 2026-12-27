@@ -448,6 +448,16 @@ fn cors_layer(allowed_origins: &[String]) -> Result<Option<CorsLayer>, ServerBui
     ))
 }
 
+/// Serves `service` to browsers too: gRPC-Web requests are translated to native gRPC. The node
+/// wraps its own services with it and an embedder's service goes through the same wrapper.
+pub fn grpc_web<S>(service: S) -> <tonic_web::GrpcWebLayer as tower::Layer<S>>::Service
+where
+    tonic_web::GrpcWebLayer: tower::Layer<S>,
+{
+    use tower::Layer as _;
+    tonic_web::GrpcWebLayer::new().layer(service)
+}
+
 /// Builder for a single-port server that combines tonic gRPC services with
 /// axum HTTP REST bridge routes.
 ///

@@ -41,6 +41,7 @@
 
 use axum::http::StatusCode;
 
+use crate::grpc_auth::AccessPolicies;
 use crate::http_jwt::JwtClaims;
 
 /// An HTTP route whose gRPC counterpart has a non-`Member` policy row; its handler must call
@@ -202,6 +203,24 @@ pub(crate) fn authorize_caller(
     claims: Option<&JwtClaims>,
     grpc_method: &str,
 ) -> Result<(), (StatusCode, String)> {
+    authorize_in(
+        &AccessPolicies::default(),
+        auth_disabled,
+        key_configured,
+        claims,
+        grpc_method,
+    )
+}
+
+/// [`authorize_caller`] over a node's own policies, which include its embedder's methods: the
+/// one gate body for built-in and embedder routes.
+pub(crate) fn authorize_in(
+    policies: &AccessPolicies,
+    auth_disabled: bool,
+    key_configured: bool,
+    claims: Option<&JwtClaims>,
+    grpc_method: &str,
+) -> Result<(), (StatusCode, String)> {
     if auth_disabled {
         return Ok(());
     }
@@ -213,7 +232,7 @@ pub(crate) fn authorize_caller(
     }
     let claims =
         claims.ok_or_else(|| (StatusCode::UNAUTHORIZED, "Valid JWT required".to_string()))?;
-    let policy = crate::grpc_auth::policy_for(grpc_method).ok_or_else(|| {
+    let policy = policies.lookup(grpc_method).ok_or_else(|| {
         (
             StatusCode::FORBIDDEN,
             "this method is not available to your role".to_string(),
@@ -221,6 +240,49 @@ pub(crate) fn authorize_caller(
     })?;
     crate::grpc_auth::check_user_class(policy, claims)
         .map_err(|(_, message)| (StatusCode::FORBIDDEN, message))
+}
+
+/// Puts [`authorize_in`] in front of every route of `router`, which stands for `grpc_method`.
+/// Apply it inside the HTTP authentication middleware, which supplies the verified claims.
+pub(crate) fn gate_route(
+    router: axum::Router,
+    policies: AccessPolicies,
+    auth_disabled: bool,
+    key_configured: bool,
+    grpc_method: String,
+) -> axum::Router {
+    use axum::extract::{Request, State};
+    use axum::middleware::{from_fn_with_state, Next};
+    use axum::response::{IntoResponse as _, Response};
+    use std::sync::Arc;
+
+    struct Gate {
+        policies: AccessPolicies,
+        auth_disabled: bool,
+        key_configured: bool,
+        grpc_method: String,
+    }
+    async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
+        match authorize_in(
+            &gate.policies,
+            gate.auth_disabled,
+            gate.key_configured,
+            request.extensions().get::<JwtClaims>(),
+            &gate.grpc_method,
+        ) {
+            Ok(()) => next.run(request).await,
+            Err((status, message)) => (status, message).into_response(),
+        }
+    }
+    router.layer(from_fn_with_state(
+        Arc::new(Gate {
+            policies,
+            auth_disabled,
+            key_configured,
+            grpc_method,
+        }),
+        check,
+    ))
 }
 
 #[cfg(test)]
@@ -663,8 +725,11 @@ mod tests {
     /// Every gRPC server is mounted through `add_service!`, which sets the node-wide compression
     /// and the per-service message limit; a direct `grpc_service` call would take the transport
     /// default and skip the limit. The one direct call is the standard health service, which has
-    /// no request body worth bounding. Rejected: a typed builder wrapper, since the macro is the
-    /// single place that already names each generated server's size methods.
+    /// no request body worth bounding, and the embedder mount (`ServiceMount::service`), whose
+    /// services are not the node's: their request size is bounded by the policy row the auth
+    /// layer reads, and an embedder sets compression on its own generated server. Rejected: a
+    /// typed builder wrapper, since the macro is the single place that already names each
+    /// generated server's size methods.
     #[test]
     fn no_grpc_server_is_mounted_directly_except_the_standard_health() {
         use syn::visit::Visit;
@@ -680,7 +745,10 @@ mod tests {
         }
         assert_eq!(
             direct,
-            [("node/grpc_server.rs".to_string(), 1)],
+            [
+                ("embedder.rs".to_string(), 1),
+                ("node/grpc_server.rs".to_string(), 1)
+            ],
             "mount a gRPC server with add_service!, not grpc_service"
         );
     }

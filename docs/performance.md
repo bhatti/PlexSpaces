@@ -89,7 +89,7 @@ Goal: millions of actors and connections at a cost close to hand-written tokio c
 | ask CPU, 1 asker | 7.2 µs | 5.0 µs |
 | allocations per ask | 80 | about 28 |
 | tell, sender / receiver per message | 470 / 1,160 ns | 314 / 672 ns |
-| bytes per spawned actor (regular / virtual / supervised) | 21 / 26 / 49 KB | 15 / 20 / 38 KB |
+| bytes per spawned actor (regular / virtual / supervised) | 21 / 26 / 49 KB | 15.5 / 20.3 / 21.3 KB |
 | RSS per actor at 50k actors | 16.3-17.8 KB | 13.7 KB |
 
 The by-design work costs little: `tokio+checks` is 1.5x bare tokio on tell and 2.7x on ask. The rest of the gap is the framework's own per-message structure.
@@ -115,7 +115,32 @@ Each was kept only if the stage moved beyond the run-to-run noise (about 3%) and
 | facet count via `try_read` (measured on the `&mut Message` loop build, before the later rows) | 433 | 680 | no, noise |
 | `ActorContext::send_reply` returns the delivery future | | | no, about 1% |
 | drop the per-ask `tokio::time::timeout` | | | no: 3.8 to 3.2 µs, but nothing sweeps expired pending asks, so it needs a sweeper and imprecise timeouts |
+| supervisor exit task boxes `handle_child_exit` (a supervised child no longer holds the ~15 KB restart future while idle) | | | yes: supervised 37.9 to 21.3 KB per child, regular unchanged at 15.5 KB |
+| WebSocket session inbox boxes the request (`Delivery.request: Box<Request>`; slot 456 B to at most 64 B, guarded by a size test) | | | yes by construction (about 14 KB less first-block allocation per session); end-to-end s19 re-measure pending |
+| `Box::pin` the cold `drain` call in the message loop (shrinks the loop future's largest await state) | | | no: bytes per regular actor 15.53 to 15.53 KB (3 runs each), the idle wait state, not `drain`, sets the size |
+| tungstenite `read_buffer_size` (16 KiB, `ws_routes.rs`) | | | not changed: already a deliberate per-session bound (numbers in `docs/websocket.md`); lowering it needs a throughput measurement with real WebSocket load, which this round could not run |
 | batch-drain receive loop | | | not built: the remaining receive cost is per message, which batching does not amortize |
+
+### Footprint of an idle actor
+
+Measured with `-Zprint-type-sizes` on the actor crate (release): the message-loop task cell is about 5.0 KB of the 15.5 KB. Its future is the largest await state of `drive` (4,080 B: `wait_for_work` 2,904 B, which holds `drain` 2,464 B or `handle_dequeued` 1,592 B plus a 400 B message), plus the 336 B loop state kept twice. The remaining bytes are the mailbox queue and channels, `ActorContext`, the registry entry, facets, metrics slots and allocator overhead. The `CAP=16` rise to 24.2 KB in the earlier sweep was measured with a different harness and is not reproduced by this one (15.5 KB at the default); it is not attributed.
+
+The footprint is guarded: `actor_bench --sections parity --spawn-count 20000 --assert-spawn-bytes 24000` fails when a regular, virtual or supervised actor costs more than 24 KB (about 12% over today's worst, the virtual actor at 20.3 KB). Use 20,000 actors: with a few thousand the one-time costs inflate the per-actor figure (18 KB at 2,000).
+
+Levers left, each a larger design change rather than a local fix: a loop future that does not carry the handling states (a split of `wait_for_work` that avoids moving the 400 B message twice), smaller `Message`, shared per-type state across actors.
+
+### Passivated virtual actors (`--sections passivation`)
+
+500 virtual actors of a registered type with a 1 s idle timeout; each is asked warm, a passivation pass stops them all, and each is asked again through the registry (the ask reactivates the actor).
+
+| ask through the registry | p50 | p99 |
+|---|---|---|
+| first ever (activates) | 131 µs | 245 µs |
+| warm | 11.8 µs | 15.8 µs |
+| first after passivation (reactivates) | 145 µs | 231 µs |
+| second after reactivation | 11.8 µs | 21.8 µs |
+
+Reactivation costs about 130 µs once and the actor is then back on the warm path. A warm ask to a virtual actor through the registry (11.8 µs) is slower than an `ActorRef` ask to a regular actor (about 3.7 µs): the activation check and the registry route are on the path; this is the first thing to look at when virtual-actor ask latency matters.
 
 ### Where the remaining time goes
 

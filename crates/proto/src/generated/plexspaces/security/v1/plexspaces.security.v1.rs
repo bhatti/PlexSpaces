@@ -311,6 +311,54 @@ impl InboundTlsMode {
         }
     }
 }
+/// The declaration itself.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MethodAccess {
+    /// Level every caller must reach.
+    #[prost(enumeration="UserAccess", tag="1")]
+    pub user: i32,
+    /// When not empty the caller must also hold at least one of these roles (token `roles`).
+    /// Roles narrow `user`, they never widen it.
+    #[prost(string, repeated, tag="2")]
+    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// Which end users may call a method.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum UserAccess {
+    /// Unset: the node refuses to register a method that does not say.
+    UserAccessUnspecified = 0,
+    /// Anyone, authenticated or not.
+    UserAccessPublic = 1,
+    /// Any authenticated user.
+    UserAccessMember = 2,
+    /// An authenticated user whose token carries the admin flag.
+    UserAccessTenantAdmin = 3,
+}
+impl UserAccess {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::UserAccessUnspecified => "USER_ACCESS_UNSPECIFIED",
+            Self::UserAccessPublic => "USER_ACCESS_PUBLIC",
+            Self::UserAccessMember => "USER_ACCESS_MEMBER",
+            Self::UserAccessTenantAdmin => "USER_ACCESS_TENANT_ADMIN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "USER_ACCESS_UNSPECIFIED" => Some(Self::UserAccessUnspecified),
+            "USER_ACCESS_PUBLIC" => Some(Self::UserAccessPublic),
+            "USER_ACCESS_MEMBER" => Some(Self::UserAccessMember),
+            "USER_ACCESS_TENANT_ADMIN" => Some(Self::UserAccessTenantAdmin),
+            _ => None,
+        }
+    }
+}
 /// User record for OAuth/OIDC authentication flow.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct User {

@@ -13,6 +13,9 @@
 //   parity       actor vs a hand-written tokio actor (BLOCK queue): spawn, tell, ask for regular,
 //                virtual and supervised actors, allocations per operation with `--features count-allocs`
 //                (opt-in: not part of the default list)
+//                `--assert-spawn-bytes N` fails when a framework variant costs more than N bytes per
+//                spawned actor (use `--spawn-count 20000`: small counts inflate the figure)
+//   passivation  (opt-in) first ask after passivation vs warm ask for virtual actors
 //   stages       (opt-in) the tell split into sender and receiver ns per message, repeated, to gate
 //                one change at a time
 //   process-group, elastic-pool, shard-group   group primitives (gRPC-only, so measured in-process;
@@ -101,6 +104,7 @@ fn allocations() -> u64 {
 static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 mod parity;
+mod passivation;
 
 const TENANT: &str = "bench";
 const NAMESPACE: &str = "bench";
@@ -277,6 +281,9 @@ struct Options {
     /// Exit non-zero when the regular actor's single-asker ask allocates more than this (parity
     /// section; needs `--features count-allocs`).
     assert_allocs_per_ask: Option<f64>,
+    /// Exit non-zero when any framework actor variant (regular, virtual, supervised) costs more
+    /// bytes per spawned actor than this (parity section).
+    assert_spawn_bytes: Option<f64>,
 }
 
 fn parse_args() -> Options {
@@ -289,6 +296,7 @@ fn parse_args() -> Options {
         out: None,
         port: 8095,
         assert_bytes_per_actor: None,
+        assert_spawn_bytes: None,
         spawn_count: 10_000,
         assert_allocs_per_ask: None,
     };
@@ -304,6 +312,9 @@ fn parse_args() -> Options {
             "--max-rss-mb" => o.max_rss_mb = value.parse().expect("--max-rss-mb N"),
             "--out" => o.out = Some(value),
             "--port" => o.port = value.parse().expect("--port N"),
+            "--assert-spawn-bytes" => {
+                o.assert_spawn_bytes = Some(value.parse().expect("--assert-spawn-bytes N"))
+            }
             "--assert-bytes-per-actor" => {
                 o.assert_bytes_per_actor = Some(value.parse().expect("--assert-bytes-per-actor N"))
             }
@@ -1080,6 +1091,9 @@ async fn main() {
             parity::parity(options.port + 3, options.messages, options.concurrency, options.spawn_count).await,
         );
     }
+    if wants("passivation") {
+        report.insert("passivation".into(), passivation::passivation(options.port + 4).await);
+    }
     if wants("delivery") {
         report.insert("delivery".into(), delivery::delivery(options.port + 2).await);
     }
@@ -1088,6 +1102,9 @@ async fn main() {
     print_report(&report);
     if let Some(section) = report.get("parity") {
         parity::print(section);
+    }
+    if let Some(section) = report.get("passivation") {
+        passivation::print(section);
     }
     if let Some(path) = options.out {
         std::fs::write(&path, serde_json::to_string_pretty(&report).expect("json")).expect("write --out");
@@ -1105,6 +1122,18 @@ async fn main() {
         if measured > limit {
             eprintln!("FAIL: {measured:.1} allocations per ask exceed the limit of {limit:.1}");
             std::process::exit(1);
+        }
+    }
+    if let Some(limit) = options.assert_spawn_bytes {
+        let spawns = report["parity"]["spawn"]
+            .as_array()
+            .expect("--assert-spawn-bytes needs the parity section");
+        for run in spawns.iter().filter(|r| r["variant"] != "tokio" && r["variant"] != "tokio+checks") {
+            let measured = run["bytes_per_actor"].as_f64().expect("bytes_per_actor");
+            if measured > limit {
+                eprintln!("FAIL: a {} actor costs {measured:.0} bytes, over the limit of {limit:.0}", run["variant"]);
+                std::process::exit(1);
+            }
         }
     }
     if let Some(limit) = options.assert_bytes_per_actor {

@@ -80,13 +80,7 @@ pub fn validate_roles(roles: &[String]) -> Result<(), TokenRequestError> {
     if roles.len() > MAX_TOKEN_ROLES {
         return Err(TokenRequestError::TooManyRoles);
     }
-    let valid = |role: &String| {
-        (1..=MAX_ROLE_BYTES).contains(&role.len())
-            && role
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    if roles.iter().all(valid) {
+    if roles.iter().all(|role| plexspaces_common::is_valid_role(role)) {
         Ok(())
     } else {
         Err(TokenRequestError::InvalidRole)

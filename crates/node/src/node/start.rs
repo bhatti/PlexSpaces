@@ -370,13 +370,14 @@ impl Node {
         let (builder, user_wiring) = self
             .register_user_service(builder, &compression, jwt_key_pair)
             .await?;
+        let (builder, policies, embedder_routes) = self.mount_embedder_services(builder)?;
         self.wire_dashboard_tenants(shared, &user_wiring).await;
 
         let token_repo = user_wiring
             .auth_route_state
             .as_ref()
             .map(|s| s.token_repo.clone());
-        let grpc_auth = self.grpc_auth_state(startup, token_repo.clone());
+        let grpc_auth = self.grpc_auth_state(startup, token_repo.clone(), policies);
 
         let node_connectivity = shared.node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>;
         self.start_peer_and_blob_access(startup, &node_connectivity, token_repo.clone(), control)
@@ -394,6 +395,8 @@ impl Node {
                 token_repo,
                 tracing_control: shared.tracing_control.clone(),
                 dashboard_http: shared.dashboard_http.clone(),
+                policies: grpc_auth.policies.clone(),
+                embedder_routes,
             })
             .await?;
 
@@ -423,8 +426,10 @@ impl Node {
         &self,
         startup: &StartupContext,
         token_repo: Option<Arc<dyn plexspaces_services::user_service::ApiTokenRepository>>,
+        policies: crate::grpc_auth::AccessPolicies,
     ) -> crate::grpc_auth::GrpcAuthState {
         crate::grpc_auth::GrpcAuthState {
+            policies,
             auth_disabled: startup.auth_disabled,
             jwt_key_pair: startup.jwt_key_pair.clone(),
             token_repo,

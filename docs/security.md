@@ -10,7 +10,7 @@ Code: `crates/node/src/grpc_auth.rs` (gRPC policy), `crates/node/src/http_gatewa
 2. [The model in one page](#the-model-in-one-page)
 3. [Authentication](#authentication): [JWT claims](#jwt-claims-http-and-grpc), [Key Management](#key-management), [API tokens](#api-tokens), [OIDC](#oidcoauth-login), [Node-to-Node Authentication](#node-to-node-authentication)
 4. [Tenant and namespace isolation](#tenant-and-namespace-isolation)
-5. [gRPC and HTTP enforcement](#grpc-and-http-enforcement)
+5. [gRPC and HTTP enforcement](#grpc-and-http-enforcement), [Embedder services and roles](#embedder-services-and-roles)
 6. [Limits and abuse protection](#limits-and-abuse-protection)
 7. [WASM and deployed code](#wasm-and-deployed-code)
 8. [Other surfaces](#other-surfaces)
@@ -276,7 +276,7 @@ One layer wraps every gRPC and gRPC-Web service. It caps the request size (5 MiB
 
 | User access | Meaning |
 |---|---|
-| `Public` | No credentials (only `grpc.health.v1.Health/Check`) |
+| `Public` | No credentials (the built-in table has only `grpc.health.v1.Health/Check`; an embedder may declare more, without roles) |
 | `Member` | Any authenticated user; the service scopes data to the tenant |
 | `TenantAdmin` | A token with `is_admin`; acts in its own tenant only |
 | `SystemOnly` | No user token. There is no platform-operator role yet, so these are unavailable remotely with authentication on |
@@ -296,6 +296,26 @@ The token comes from `Authorization: Bearer` or the `plexspaces_token` cookie; o
 #### HTTP status of a failed gRPC call
 
 One function, `plexspaces_grpc_middleware::http_status::http_status_of_code`, maps gRPC codes to HTTP: `InvalidArgument`, `FailedPrecondition`, `OutOfRange` to 400; `Unauthenticated` 401; `PermissionDenied` 403; `NotFound` 404; `AlreadyExists`, `Aborted` 409; `ResourceExhausted` 429; `Cancelled` 499; `Unknown`, `Internal`, `DataLoss` 500; `Unimplemented` 501; `Unavailable` 503; `DeadlineExceeded` 504. gRPC-Web changes the HTTP status only for `Unauthenticated` and `PermissionDenied`; other rejections stay 200 with a `grpc-status` header.
+
+### Embedder services and roles
+
+An application that embeds the node adds its own gRPC services and HTTP routes with `NodeBuilder::with_grpc_service(descriptor_set, mount)` and `NodeBuilder::with_http_route(grpc_method, router)` (`crates/node/src/embedder.rs`). The node's policy table is never edited: each method declares who may call it in its proto, with the `plexspaces.security.v1.access` option (`proto/plexspaces/v1/security/access.proto`).
+
+```proto
+rpc Restart(RestartRequest) returns (RestartReply) {
+  option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, roles: ["operator"] };
+}
+```
+
+- `user` is `PUBLIC`, `MEMBER` or `TENANT_ADMIN` (the same levels as the built-in table). `roles`, when present, are an any-of check against the token's `roles`; they narrow `user` and never widen it, so a `TENANT_ADMIN` method with `roles` needs both the admin flag and one role.
+- Roles come only from the verified token: the JWT `roles` claim (API tokens and OIDC logins mint JWTs, so they carry the minting user's roles). The auth layer strips any client `x-user-roles`, checks the declaration against the verified claims, and stamps the valid roles (`[A-Za-z0-9._-]`, 1-64 bytes, `is_valid_role`) so they ride in `RequestContext.roles` (`ctx.has_role(..)`; empty without authentication, never forwarded to a peer node). Declared roles use the same charset.
+- Registration reads the declarations from the descriptor set (`prost-reflect`: prost drops extension fields). A method without a declaration (or with an unknown or `UNSPECIFIED` level, an empty role, or roles on a `PUBLIC` method), a path that collides with a built-in method, or a service missing from the descriptors fails `Node::start` with a `ConfigError`, so a service never goes live unclassified. Embedder methods are user-facing: peer-node calls (`NodeAccess`) are always refused.
+- The gRPC auth layer, the request size limit, the per-tenant rate limit and tracing treat embedder methods exactly like built-in ones (they read the node's `AccessPolicies`).
+- An HTTP route names the gRPC method whose declaration it stands for. It is mounted inside the HTTP authentication middleware (always authenticated, so `start` refuses a route that names a `PUBLIC` method, or a method the embedder did not declare) and gated by the same `authorize_in` function the built-in routes use, so gRPC and HTTP cannot drift: no token is 401, a token without the role is 403.
+- The mount closure receives a `ServiceMount` that can add gRPC services only, so an embedder cannot serve routes around the gate. Route paths must not overlap the node's own or each other (axum panics at start), and a fallback on the router is not supported.
+- Compression and gRPC-Web: wrap the generated server with `plexspaces_grpc_middleware::grpc_web` (the node's own wrapper) and set `accept_compressed`/`send_compressed` on it yourself; those methods exist only on each generated server type, which is why the node's own services use the `add_service!` macro.
+
+Acceptance test: `crates/node/tests/suite/embedder_auth_tests.rs` (an `operator` role over gRPC and HTTP, and a node refusing to start when a method declares nothing).
 
 ### WebSocket upgrade (`/ws`)
 

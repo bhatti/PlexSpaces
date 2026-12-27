@@ -50,11 +50,11 @@ pub fn route_frame(
         }
         Some(ws_frame::Payload::Tell(tell)) => inbox.offer(Delivery {
             request_id: frame.request_id,
-            request: Request::Tell(tell),
+            request: Box::new(Request::Tell(tell)),
         }),
         Some(ws_frame::Payload::Ask(ask)) => inbox.offer(Delivery {
             request_id: response_id(&ask.request_id, &frame.request_id).to_string(),
-            request: Request::Ask(ask),
+            request: Box::new(Request::Ask(ask)),
         }),
         _ => return Some(frame),
     }

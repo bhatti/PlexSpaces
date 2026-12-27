@@ -124,10 +124,14 @@ impl NodeAccess {
 }
 
 /// Who may call one method.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Access for end users.
     pub user: UserAccess,
+    /// When not empty a user must also hold one of these roles; they narrow `user`, never widen
+    /// it. Empty for every built-in method (the node authorizes those by `user` alone); set from
+    /// an embedder service's `plexspaces.security.v1.access` declaration.
+    pub roles: Arc<[String]>,
     /// Access for peer nodes.
     pub node: NodeAccess,
     /// Largest request body the layer lets through; more is refused before the service decodes it.
@@ -181,6 +185,7 @@ fn add(table: &mut HashMap<String, Policy>, service: &str, rows: &[Row]) {
             format!("/{service}/{method}"),
             Policy {
                 user: *user,
+                roles: Arc::default(),
                 node: *node,
                 max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             },
@@ -598,14 +603,8 @@ fn table() -> &'static HashMap<String, Policy> {
 }
 
 /// The policy of `path` (`/package.Service/Method`), or `None` for a method that is not listed.
-pub fn policy_for(path: &str) -> Option<Policy> {
-    table().get(path).copied()
-}
-
-/// Whether `path` needs no credential (the liveness check): the layers that act on a verified
-/// caller, such as the per-tenant rate limit, have no caller to act on.
-pub(crate) fn is_public(path: &str) -> bool {
-    policy_for(path).is_some_and(|policy| policy.user == UserAccess::Public)
+pub fn policy_for(path: &str) -> Option<&'static Policy> {
+    table().get(path)
 }
 
 /// Every classified method path.
@@ -613,30 +612,157 @@ pub fn classified_paths() -> impl Iterator<Item = &'static str> {
     table().keys().map(String::as_str)
 }
 
-/// Fails when a registered gRPC service has no entry in the policy table, so a new service
-/// cannot ship unclassified.
+/// The policies one node enforces: the built-in table plus the methods its embedder registered.
 ///
-/// # Errors
-/// The names of the services without any classified method.
-pub fn ensure_services_classified(service_names: &[&str]) -> Result<(), Vec<String>> {
-    let missing: Vec<String> = service_names
-        .iter()
-        .filter(|name| {
-            let prefix = format!("/{name}/");
-            !table().keys().any(|path| path.starts_with(&prefix))
+/// A path is looked up in the built-in table first; embedder rows never replace a built-in
+/// (registration refuses a collision). gRPC and the HTTP routes read the same rows.
+#[derive(Clone, Debug, Default)]
+pub struct AccessPolicies {
+    embedder: Arc<HashMap<String, Policy>>,
+}
+
+impl AccessPolicies {
+    /// The policy of `path` (`/package.Service/Method`), or `None` for an unclassified method.
+    pub fn lookup(&self, path: &str) -> Option<&Policy> {
+        table().get(path).or_else(|| self.embedder.get(path))
+    }
+
+    /// Whether the embedder (not the built-in table) declared `path`.
+    pub(crate) fn declared_by_embedder(&self, path: &str) -> bool {
+        self.embedder.contains_key(path)
+    }
+
+    /// Every classified path of this node, built-in and embedder.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        table().keys().chain(self.embedder.keys()).map(String::as_str)
+    }
+
+    /// Whether `path` needs no credential (the liveness check): the layers that act on a verified
+    /// caller, such as the per-tenant rate limit, have no caller to act on.
+    pub(crate) fn is_public(&self, path: &str) -> bool {
+        self.lookup(path)
+            .is_some_and(|policy| policy.user == UserAccess::Public)
+    }
+
+    /// Fails when a registered gRPC service has no classified method, so a service cannot ship
+    /// unclassified.
+    ///
+    /// # Errors
+    /// The names of the services without any classified method.
+    pub fn ensure_services_classified(&self, service_names: &[&str]) -> Result<(), Vec<String>> {
+        let missing: Vec<String> = service_names
+            .iter()
+            .filter(|name| {
+                let prefix = format!("/{name}/");
+                !self.paths().any(|path| path.starts_with(&prefix))
+            })
+            .map(|name| name.to_string())
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing)
+        }
+    }
+
+    /// Reads the `plexspaces.security.v1.access` declaration of every method of `services` from
+    /// the encoded `FileDescriptorSet`s `descriptor_sets`, and returns the node's policies with
+    /// them added.
+    ///
+    /// Embedder methods are user-facing: node-to-node access is always `None`. Every method of a
+    /// service must declare its access, so a forgotten method fails registration instead of
+    /// being open or closed by accident.
+    ///
+    /// # Errors
+    /// A descriptor set that does not decode, a service that is not in them, a method without a
+    /// declaration (or with `UNSPECIFIED` access), or a path that collides with a built-in or
+    /// earlier embedder method.
+    pub fn with_embedder_services(
+        self,
+        descriptor_sets: &[Vec<u8>],
+        services: &[&str],
+    ) -> Result<Self, String> {
+        use prost_reflect::{DescriptorPool, Value};
+        let mut pool = DescriptorPool::new();
+        // The option's own definition travels with the node, so an embedder's set need not
+        // include it.
+        pool.decode_file_descriptor_set(plexspaces_proto::FILE_DESCRIPTOR_SET)
+            .map_err(|e| format!("node descriptors: {e}"))?;
+        for set in descriptor_sets {
+            pool.decode_file_descriptor_set(set.as_slice())
+                .map_err(|e| format!("embedder descriptors: {e}"))?;
+        }
+        let extension = pool
+            .get_extension_by_name("plexspaces.security.v1.access")
+            .ok_or("the node descriptors lack plexspaces.security.v1.access")?;
+        let mut rows = (*self.embedder).clone();
+        for name in services {
+            let service = pool
+                .get_service_by_name(name)
+                .ok_or_else(|| format!("service {name} is not in the descriptor sets"))?;
+            for method in service.methods() {
+                let path = format!("/{name}/{}", method.name());
+                if table().contains_key(&path) {
+                    return Err(format!("{path} is already classified"));
+                }
+                let options = method.options();
+                if !options.has_extension(&extension) {
+                    return Err(format!("{path} does not declare plexspaces.security.v1.access"));
+                }
+                let access = options.get_extension(&extension);
+                let Value::Message(access) = access.as_ref() else {
+                    return Err(format!("{path} does not declare plexspaces.security.v1.access"));
+                };
+                let level = access
+                    .get_field_by_name("user")
+                    .and_then(|v| v.as_enum_number())
+                    .unwrap_or(0);
+                let user = match level {
+                    1 => UserAccess::Public,
+                    2 => UserAccess::Member,
+                    3 => UserAccess::TenantAdmin,
+                    _ => return Err(format!("{path} declares no user access")),
+                };
+                let mut roles = Vec::new();
+                for role in access
+                    .get_field_by_name("roles")
+                    .and_then(|v| v.as_list().map(<[Value]>::to_vec))
+                    .unwrap_or_default()
+                {
+                    match role.as_str() {
+                        Some(role) if plexspaces_common::is_valid_role(role) => {
+                            roles.push(role.to_string())
+                        }
+                        _ => return Err(format!("{path} declares an invalid role")),
+                    }
+                }
+                // `admit` lets a public method through before any role check, so roles on one
+                // would silently not apply.
+                if user == UserAccess::Public && !roles.is_empty() {
+                    return Err(format!("{path} is public and cannot also require roles"));
+                }
+                let policy = Policy {
+                    user,
+                    roles: roles.into(),
+                    node: NodeAccess::None,
+                    max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+                };
+                if rows.insert(path.clone(), policy).is_some() {
+                    return Err(format!("{path} is already classified"));
+                }
+            }
+        }
+        Ok(Self {
+            embedder: Arc::new(rows),
         })
-        .map(|name| name.to_string())
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(missing)
     }
 }
 
 /// What the gRPC auth layer needs to validate a caller.
 #[derive(Clone)]
 pub struct GrpcAuthState {
+    /// Policies of every method this node serves.
+    pub policies: AccessPolicies,
     /// Authentication is off: the layer passes everything through.
     pub auth_disabled: bool,
     /// Key that verifies user and node tokens.
@@ -790,7 +916,7 @@ async fn grpc_auth_middleware(
     req.extensions_mut()
         .insert(AuthLayerApplied::new(!state.auth_disabled));
     let path = req.uri().path().to_string();
-    let mut req = limit_request_body(req, &path);
+    let mut req = limit_request_body(req, &path, &state.policies);
     if state.auth_disabled {
         AuthDecision::report(req.extensions(), false);
         return next.run(req).await;
@@ -843,10 +969,11 @@ async fn grpc_auth_middleware(
 /// read with RESOURCE_EXHAUSTED, which tonic hands back as the call's status. Applied before the
 /// caller is admitted, so an unauthenticated caller makes the node buffer at most one message of
 /// the method's size at a time. gRPC-Web, a single message, is capped as a whole body.
-fn limit_request_body(req: Request, path: &str) -> Request {
+fn limit_request_body(req: Request, path: &str, policies: &AccessPolicies) -> Request {
     use crate::grpc_request_limit::{limit_each_message, limit_whole_body, web_text_limit};
-    let limit =
-        policy_for(path).map_or(DEFAULT_MAX_REQUEST_BYTES, |policy| policy.max_request_bytes);
+    let limit = policies
+        .lookup(path)
+        .map_or(DEFAULT_MAX_REQUEST_BYTES, |policy| policy.max_request_bytes);
     let (parts, body) = req.into_parts();
     let body = match GrpcKind::of_headers(&parts.headers) {
         Some(GrpcKind::Grpc) => limit_each_message(body, limit),
@@ -869,7 +996,7 @@ async fn admit(
     path: &str,
     headers: &mut HeaderMap,
 ) -> Result<Option<Authenticated>, Denied> {
-    let Some(policy) = policy_for(path) else {
+    let Some(policy) = state.policies.lookup(path) else {
         return Err((
             Rejection::MethodUnlisted,
             "method is not classified".to_string(),
@@ -891,7 +1018,7 @@ async fn admit(
 async fn authenticate(
     state: &GrpcAuthState,
     path: &str,
-    policy: Policy,
+    policy: &Policy,
     headers: &mut HeaderMap,
 ) -> Result<Authenticated, Denied> {
     let token = single_bearer_token(headers)?;
@@ -934,7 +1061,7 @@ fn single_bearer_token(headers: &HeaderMap) -> Result<String, Denied> {
 fn authenticate_node_token(
     state: &GrpcAuthState,
     path: &str,
-    policy: Policy,
+    policy: &Policy,
     token: &str,
     headers: &mut HeaderMap,
 ) -> Result<Authenticated, Denied> {
@@ -962,7 +1089,7 @@ fn authenticate_node_token(
 async fn authenticate_user(
     state: &GrpcAuthState,
     path: &str,
-    policy: Policy,
+    policy: &Policy,
     headers: &mut HeaderMap,
 ) -> Result<Authenticated, Denied> {
     let claims = authenticate_claims(
@@ -999,16 +1126,23 @@ async fn authenticate_user(
 }
 
 /// Whether the method's user policy admits this caller (members always, admins-only methods
-/// need `is_admin`). Also called by the HTTP deploy routes, so a method that is admin-only over
-/// gRPC is admin-only over HTTP from the same table row.
-pub(crate) fn check_user_class(policy: Policy, claims: &JwtClaims) -> Result<(), Denied> {
-    match policy.user {
-        UserAccess::Member => Ok(()),
-        UserAccess::TenantAdmin if claims.is_admin => Ok(()),
-        _ => Err((
+/// need `is_admin`, and a method that names roles needs one of them). Also called by the HTTP
+/// routes, so a method that is admin-only over gRPC is admin-only over HTTP from the same row.
+pub(crate) fn check_user_class(policy: &Policy, claims: &JwtClaims) -> Result<(), Denied> {
+    let class_admits = match policy.user {
+        UserAccess::Member => true,
+        UserAccess::TenantAdmin => claims.is_admin,
+        UserAccess::Public | UserAccess::SystemOnly => false,
+    };
+    let roles_admit =
+        policy.roles.is_empty() || claims.roles.iter().any(|role| policy.roles.contains(role));
+    if class_admits && roles_admit {
+        Ok(())
+    } else {
+        Err((
             Rejection::UserClassDenied,
             "this method is not available to your role".to_string(),
-        )),
+        ))
     }
 }
 
@@ -1069,7 +1203,7 @@ fn validate_user_id_header(headers: &HeaderMap) -> Result<(), Denied> {
 /// Applies the trust rules for a verified node token to `headers` and returns the call kind.
 fn accept_node_call(
     path: &str,
-    policy: Policy,
+    policy: &Policy,
     claims: &JwtClaims,
     headers: &mut HeaderMap,
 ) -> Result<NodeCallKind, Denied> {
@@ -1232,7 +1366,7 @@ mod tests {
             assert!(MODULE_SERVICES.contains(&service), "{path}");
         }
         for service in MODULE_SERVICES {
-            assert!(ensure_services_classified(&[service]).is_ok(), "{service}");
+            assert!(AccessPolicies::default().ensure_services_classified(&[service]).is_ok(), "{service}");
         }
     }
 
@@ -1279,7 +1413,7 @@ mod tests {
             .header("content-type", content_type)
             .body(body)
             .unwrap();
-        limit_request_body(request, path).into_body()
+        limit_request_body(request, path, &AccessPolicies::default()).into_body()
     }
 
     use crate::grpc_request_limit::test_support::read_body;
@@ -1335,7 +1469,7 @@ mod tests {
                 .header("content-type", content_type)
                 .body(broken)
                 .unwrap();
-            let read = read_body(limit_request_body(request, path).into_body()).await;
+            let read = read_body(limit_request_body(request, path, &AccessPolicies::default()).into_body()).await;
             assert_eq!(read.unwrap_err().code(), Code::Cancelled, "{content_type}");
         }
     }
@@ -1373,6 +1507,7 @@ mod tests {
         let app = guard_grpc_routes(
             tonic::service::Routes::new(health).into_axum_router(),
             GrpcAuthState {
+                policies: AccessPolicies::default(),
                 auth_disabled: false,
                 jwt_key_pair: Some(key.clone()),
                 token_repo: None,
@@ -1482,6 +1617,7 @@ mod tests {
         guard_grpc_routes(
             Router::new().fallback(echo),
             GrpcAuthState {
+                policies: AccessPolicies::default(),
                 auth_disabled,
                 jwt_key_pair: Some(key.clone()),
                 token_repo: None,
@@ -2106,7 +2242,7 @@ mod tests {
             services.insert(service.to_string());
         }
         let services: Vec<&str> = services.iter().map(String::as_str).collect();
-        assert!(ensure_services_classified(&services).is_ok());
+        assert!(AccessPolicies::default().ensure_services_classified(&services).is_ok());
     }
 
     /// Whether the layer lets each caller through:
@@ -2503,9 +2639,10 @@ mod tests {
             let policy = policy_for(&format!("/{SERVICE}/{rpc}"))
                 .unwrap_or_else(|| panic!("{rpc} has no policy row"));
             assert_eq!(
-                policy,
+                *policy,
                 Policy {
                     user: UserAccess::SystemOnly,
+                    roles: Arc::default(),
                     node: NodeAccess::None,
                     max_request_bytes: DEFAULT_MAX_REQUEST_BYTES
                 },
@@ -2649,9 +2786,9 @@ mod tests {
 
     #[test]
     fn a_service_without_any_policy_is_reported() {
-        assert!(ensure_services_classified(&["plexspaces.actor.v1.ActorService"]).is_ok());
+        assert!(AccessPolicies::default().ensure_services_classified(&["plexspaces.actor.v1.ActorService"]).is_ok());
         assert_eq!(
-            ensure_services_classified(&["plexspaces.new.v1.NewService"]).unwrap_err(),
+            AccessPolicies::default().ensure_services_classified(&["plexspaces.new.v1.NewService"]).unwrap_err(),
             vec!["plexspaces.new.v1.NewService".to_string()]
         );
     }
@@ -2692,6 +2829,7 @@ mod tests {
         let app = guard_grpc_routes(
             Router::new().fallback(endless_stream),
             GrpcAuthState {
+                policies: AccessPolicies::default(),
                 auth_disabled: false,
                 jwt_key_pair: Some(key.clone()),
                 token_repo: None,
@@ -2722,6 +2860,7 @@ mod tests {
         let app = guard_grpc_routes(
             Router::new().fallback(endless_stream),
             GrpcAuthState {
+                policies: AccessPolicies::default(),
                 auth_disabled: false,
                 jwt_key_pair: Some(key.clone()),
                 token_repo: None,
@@ -2764,6 +2903,7 @@ mod tests {
         let app = guard_grpc_routes(
             Router::new().fallback(echo),
             GrpcAuthState {
+                policies: AccessPolicies::default(),
                 auth_disabled: false,
                 jwt_key_pair: Some(key.clone()),
                 token_repo: None,
@@ -2852,6 +2992,7 @@ mod tests {
         guard_grpc_routes(
             Router::new().fallback(echo),
             GrpcAuthState {
+                policies: AccessPolicies::default(),
                 auth_disabled: false,
                 jwt_key_pair: Some(key.clone()),
                 token_repo,
@@ -3475,5 +3616,71 @@ mod tests {
         assert_eq!(reply.grpc_status, None);
         assert!(!reply.seen.contains_key("x-allowed-namespaces"));
         assert!(!reply.seen.contains_key("x-tenant-id"));
+    }
+
+    fn policy_with(user: UserAccess, roles: &[&str]) -> Policy {
+        Policy {
+            user,
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            node: NodeAccess::None,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+        }
+    }
+
+    fn claims_holding(roles: &[&str], is_admin: bool) -> JwtClaims {
+        JwtClaims {
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            is_admin,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_method_that_names_roles_admits_only_callers_holding_one() {
+        let policy = policy_with(UserAccess::Member, &["operator", "auditor"]);
+        assert!(check_user_class(&policy, &claims_holding(&["auditor"], false)).is_ok());
+        assert!(check_user_class(&policy, &claims_holding(&["viewer"], false)).is_err());
+        assert!(check_user_class(&policy, &claims_holding(&[], false)).is_err());
+    }
+
+    #[test]
+    fn roles_narrow_the_user_class_and_never_widen_it() {
+        let policy = policy_with(UserAccess::TenantAdmin, &["operator"]);
+        assert!(check_user_class(&policy, &claims_holding(&["operator"], false)).is_err());
+        assert!(check_user_class(&policy, &claims_holding(&[], true)).is_err());
+        assert!(check_user_class(&policy, &claims_holding(&["operator"], true)).is_ok());
+    }
+
+    #[test]
+    fn a_method_without_roles_is_decided_by_its_user_class_alone() {
+        let member = policy_with(UserAccess::Member, &[]);
+        assert!(check_user_class(&member, &claims_holding(&[], false)).is_ok());
+        let system = policy_with(UserAccess::SystemOnly, &[]);
+        assert!(check_user_class(&system, &claims_holding(&["operator"], true)).is_err());
+    }
+
+    #[test]
+    fn an_embedder_service_cannot_take_over_a_built_in_method() {
+        let error = AccessPolicies::default()
+            .with_embedder_services(&[], &["plexspaces.actor.v1.ActorService"])
+            .unwrap_err();
+        assert!(error.contains("already classified"), "{error}");
+    }
+
+    #[test]
+    fn a_service_missing_from_the_descriptors_is_refused() {
+        let error = AccessPolicies::default()
+            .with_embedder_services(&[], &["no.such.v1.Service"])
+            .unwrap_err();
+        assert!(error.contains("is not in the descriptor sets"), "{error}");
+    }
+
+    #[test]
+    fn an_unregistered_service_has_no_policy_until_its_methods_are_declared() {
+        let policies = AccessPolicies::default();
+        assert!(policies.lookup("/test.embedder.v1.Operations/Restart").is_none());
+        assert!(policies
+            .ensure_services_classified(&["test.embedder.v1.Operations"])
+            .is_err());
     }
 }

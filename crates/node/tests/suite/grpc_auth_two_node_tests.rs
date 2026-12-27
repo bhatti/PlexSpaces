@@ -64,6 +64,7 @@ async fn serve_node2(node2: &Arc<plexspaces_node::Node>, key: &Arc<JwtKeyPair>) 
         std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     );
     let state = GrpcAuthState {
+        policies: plexspaces_node::grpc_auth::AccessPolicies::default(),
         auth_disabled: false,
         jwt_key_pair: Some(key.clone()),
         token_repo: None,

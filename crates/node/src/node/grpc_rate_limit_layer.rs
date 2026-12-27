@@ -45,6 +45,7 @@ use axum::extract::{Request, State};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
+use crate::grpc_auth::AccessPolicies;
 use plexspaces_actor::{AuthLayerApplied, AuthenticatedNodeCall};
 use plexspaces_common::{Clock, TENANT_HEADER};
 use plexspaces_proto::node::v1::GrpcRateLimitConfig;
@@ -135,12 +136,16 @@ impl TenantRateLimiter {
 
 /// Wraps every route of `routes` in the limiter. Apply it BEFORE the authentication layer so it
 /// runs after it and sees the verified identity.
-pub(super) fn limit_tenant_calls(routes: Router, limiter: Arc<TenantRateLimiter>) -> Router {
-    routes.layer(from_fn_with_state(limiter, limit))
+pub(super) fn limit_tenant_calls(
+    routes: Router,
+    limiter: Arc<TenantRateLimiter>,
+    policies: AccessPolicies,
+) -> Router {
+    routes.layer(from_fn_with_state((limiter, policies), limit))
 }
 
 async fn limit(
-    State(limiter): State<Arc<TenantRateLimiter>>,
+    State((limiter, policies)): State<(Arc<TenantRateLimiter>, AccessPolicies)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -148,7 +153,7 @@ async fn limit(
         .extensions()
         .get::<AuthenticatedNodeCall>()
         .is_some()
-        || crate::grpc_auth::is_public(request.uri().path())
+        || policies.is_public(request.uri().path())
     {
         return next.run(request).await;
     }
@@ -207,7 +212,7 @@ mod tests {
         let routes = Router::new()
             .route(METHOD, post(|| async { "ok" }))
             .route(PUBLIC_METHOD, post(|| async { "ok" }));
-        let limited = limit_tenant_calls(routes, limiter);
+        let limited = limit_tenant_calls(routes, limiter, crate::grpc_auth::AccessPolicies::default());
         limited.layer(axum::middleware::from_fn(
             move |mut req: Request, next: Next| async move {
                 req.extensions_mut()

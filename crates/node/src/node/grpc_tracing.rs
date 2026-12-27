@@ -50,6 +50,7 @@ use axum::http::HeaderMap;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
+use crate::grpc_auth::AccessPolicies;
 use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry::trace::{FutureExt, SpanKind, Status, TraceContextExt, Tracer};
 use opentelemetry::{global, Context, KeyValue};
@@ -210,14 +211,22 @@ impl TraceSlot {
 
 /// Wraps every route of `routes` so authenticated calls get a server span. Apply it BEFORE the
 /// authentication layer so it runs after it.
-pub(super) fn trace_authenticated_calls(routes: Router, tracer: Arc<GrpcTracer>) -> Router {
-    routes.layer(from_fn_with_state(tracer, trace))
+pub(super) fn trace_authenticated_calls(
+    routes: Router,
+    tracer: Arc<GrpcTracer>,
+    policies: AccessPolicies,
+) -> Router {
+    routes.layer(from_fn_with_state((tracer, policies), trace))
 }
 
-async fn trace(State(tracer): State<Arc<GrpcTracer>>, request: Request, next: Next) -> Response {
+async fn trace(
+    State((tracer, policies)): State<(Arc<GrpcTracer>, AccessPolicies)>,
+    request: Request,
+    next: Next,
+) -> Response {
     let slot = request.extensions().get::<Arc<TraceSlot>>().cloned();
     // A public call has no caller to trust a `traceparent` from.
-    let Some(slot) = slot.filter(|_| !crate::grpc_auth::is_public(request.uri().path())) else {
+    let Some(slot) = slot.filter(|_| !policies.is_public(request.uri().path())) else {
         return next.run(request).await;
     };
     let span = tracer.begin(request.headers(), &slot.service, &slot.method);

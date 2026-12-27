@@ -962,7 +962,7 @@ mod tests {
                     post(|| async { web_response("application/grpc-web-text", "0") }),
                 );
             let tracer = std::sync::Arc::new(GrpcTracer::for_tests(provider));
-            let mut router = trace_authenticated_calls(routes, tracer);
+            let mut router = trace_authenticated_calls(routes, tracer, crate::grpc_auth::AccessPolicies::default());
             if refuse {
                 router = router.layer(axum::middleware::from_fn(
                     |_: Request, _: axum::middleware::Next| async {

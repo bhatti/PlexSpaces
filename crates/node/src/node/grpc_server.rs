@@ -28,10 +28,9 @@ use super::error::NodeError;
 use super::grpc_services::{GrpcServices, PlatformServices, WorkloadServices};
 use crate::http_routes::AuthRouteState;
 use plexspaces_actor::GrpcCompression;
-use plexspaces_grpc_middleware::{GrpcHttpServerBuilder, JwtKeyPair};
+use plexspaces_grpc_middleware::{grpc_web, GrpcHttpServerBuilder, JwtKeyPair};
 use plexspaces_proto::{ActorServiceServer, ProcessGroupServiceServer, TupleSpaceServiceServer};
 use std::sync::Arc;
-use tower::Layer as _;
 
 /// The message size limit a generated server is registered with: module-sized for the
 /// single-purpose module services, 5 MiB for every other (`grpc_auth::service_decode_limit`).
@@ -60,14 +59,6 @@ macro_rules! add_service {
             $compression
         )))
     }};
-}
-
-/// Serves `service` to browsers too: gRPC-Web requests are translated to native gRPC.
-fn grpc_web<S>(service: S) -> <tonic_web::GrpcWebLayer as tower::Layer<S>>::Service
-where
-    tonic_web::GrpcWebLayer: tower::Layer<S>,
-{
-    tonic_web::GrpcWebLayer::new().layer(service)
 }
 
 /// What the user-service registration produces for the HTTP side of the node.
@@ -418,6 +409,63 @@ impl Node {
         }
     }
 
+    /// Hands the node what its embedding application registered (see `crate::embedder`).
+    pub(crate) fn set_embedder_extensions(&self, extensions: crate::embedder::EmbedderExtensions) {
+        *self
+            .embedder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = extensions;
+    }
+
+    /// Mounts the embedder's gRPC services on `builder` and returns the node's access policies,
+    /// which now include the methods those services declare, with the embedder's HTTP routes.
+    ///
+    /// ## Errors
+    /// [`NodeError::ConfigError`] when a mounted service does not declare access on every
+    /// method, collides with an existing method, or an HTTP route names an unclassified method.
+    pub(super) fn mount_embedder_services(
+        &self,
+        mut builder: GrpcHttpServerBuilder,
+    ) -> Result<
+        (
+            GrpcHttpServerBuilder,
+            crate::grpc_auth::AccessPolicies,
+            Vec<(String, axum::Router)>,
+        ),
+        NodeError,
+    > {
+        let extensions = std::mem::take(
+            &mut *self
+                .embedder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let before = builder.service_names().len();
+        for mount in extensions.mounts {
+            builder = mount(crate::embedder::ServiceMount { builder }).builder;
+        }
+        let mounted: Vec<&str> = builder.service_names()[before..].to_vec();
+        let policies = crate::grpc_auth::AccessPolicies::default()
+            .with_embedder_services(&extensions.descriptor_sets, &mounted)
+            .map_err(|e| NodeError::ConfigError(format!("embedder gRPC services: {e}")))?;
+        for (method, _) in &extensions.http_routes {
+            if !policies.declared_by_embedder(method) {
+                return Err(NodeError::ConfigError(format!(
+                    "embedder HTTP route names {method}, which no service added with \
+                     with_grpc_service declares"
+                )));
+            }
+            // An HTTP route is always authenticated and a public method admits no caller there.
+            if policies.lookup(method).is_some_and(|p| p.user == crate::grpc_auth::UserAccess::Public) {
+                return Err(NodeError::ConfigError(format!(
+                    "embedder HTTP route names the public method {method}; a route needs a \
+                     method that requires a user"
+                )));
+            }
+        }
+        Ok((builder, policies, extensions.http_routes))
+    }
+
     /// Seals the server: every registered gRPC service must have an access policy, all gRPC
     /// routes are wrapped in the authentication guard, and the HTTP routes are mounted.
     ///
@@ -432,10 +480,13 @@ impl Node {
         rate_limit: Option<Arc<super::grpc_rate_limit_layer::TenantRateLimiter>>,
         tracer: Option<Arc<super::grpc_tracing::GrpcTracer>>,
     ) -> Result<(tokio::net::TcpListener, axum::Router), NodeError> {
-        crate::grpc_auth::ensure_services_classified(builder.service_names()).map_err(
+        grpc_auth
+            .policies
+            .ensure_services_classified(builder.service_names())
+            .map_err(
             |missing| {
                 NodeError::ConfigError(format!(
-                    "gRPC services without an access policy (add them to grpc_auth): {}",
+                    "gRPC services without an access policy (built-in: add to grpc_auth; embedder: declare plexspaces.security.v1.access on each method): {}",
                     missing.join(", ")
                 ))
             },
@@ -446,13 +497,19 @@ impl Node {
                 // Both go on first so the auth layer wraps them: they then see the verified
                 // caller (the tenant to limit, the callers whose trace context is trusted).
                 let routes = match rate_limit {
-                    Some(limiter) => {
-                        super::grpc_rate_limit_layer::limit_tenant_calls(routes, limiter)
-                    }
+                    Some(limiter) => super::grpc_rate_limit_layer::limit_tenant_calls(
+                        routes,
+                        limiter,
+                        grpc_auth.policies.clone(),
+                    ),
                     None => routes,
                 };
                 let routes = match tracer {
-                    Some(tracer) => super::grpc_tracing::trace_authenticated_calls(routes, tracer),
+                    Some(tracer) => super::grpc_tracing::trace_authenticated_calls(
+                        routes,
+                        tracer,
+                        grpc_auth.policies.clone(),
+                    ),
                     None => routes,
                 };
                 crate::grpc_auth::guard_grpc_routes(routes, grpc_auth)
@@ -653,6 +710,7 @@ mod tests {
         let builder =
             GrpcHttpServerBuilder::new("127.0.0.1:0".parse().unwrap()).grpc_service(health);
         let state = crate::grpc_auth::GrpcAuthState {
+            policies: crate::grpc_auth::AccessPolicies::default(),
             auth_disabled: false,
             jwt_key_pair: Some(key.clone()),
             token_repo: None,

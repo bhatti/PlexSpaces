@@ -17,6 +17,7 @@ pub mod config_loader_tests;
 pub mod distributed_supervision;
 pub mod distributed_tuplespace_test;
 pub mod facet_exit_down_tests;
+pub mod embedder_auth_tests;
 pub mod facet_helpers_tests;
 pub mod facet_locks_tests;
 pub mod facet_process_group_tests;

@@ -21,7 +21,9 @@
 
 use crate::service_locator_trait::ServiceLocator as ServiceLocatorTrait;
 use crate::{RequestContext, RequestContextExt};
-use plexspaces_common::{ADMIN_HEADER, NAMESPACE_HEADER, TENANT_HEADER, USER_ID_HEADER};
+use plexspaces_common::{
+    ADMIN_HEADER, NAMESPACE_HEADER, ROLES_HEADER, TENANT_HEADER, USER_ID_HEADER,
+};
 use std::sync::Arc;
 
 pub use crate::namespace_authorization::{
@@ -247,12 +249,23 @@ pub fn request_context_from_grpc_metadata(
         Vec::new()
     };
 
+    // Same trust rule as the grant: only the auth layer stamps the header, and it is not read
+    // without authentication.
+    let roles = if auth_enabled {
+        non_empty_header(metadata, ROLES_HEADER)
+            .map(|value| plexspaces_common::parse_roles_header(&value))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let skeleton = RequestContext {
         tenant_id: tenant_id.unwrap_or_default(),
         namespace,
         user_id: user_id.unwrap_or_default(),
         admin,
         allowed_namespaces,
+        roles,
         ..Default::default()
     };
     let ctx = RequestContext::from_auth(skeleton, auth_enabled, None)?;
@@ -560,6 +573,26 @@ mod tests {
         let ctx = request_context_from_grpc_metadata(&md, &HashMap::new(), false).unwrap();
         assert!(ctx.allowed_namespaces.is_empty());
         assert!(ctx.authorize_namespace("any").is_ok());
+    }
+
+    #[test]
+    fn the_roles_of_the_verified_caller_ride_in_the_context() {
+        let md = metadata(&[("x-tenant-id", "t1"), (ROLES_HEADER, "ops,a.b")]);
+        let ctx = request_context_from_grpc_metadata(&md, &HashMap::new(), true).unwrap();
+        assert_eq!(ctx.roles, ["ops", "a.b"]);
+        assert!(ctx.has_role("ops") && !ctx.has_role("admin"));
+    }
+
+    #[test]
+    fn a_role_header_is_not_read_without_authentication_and_never_forwarded() {
+        let md = metadata(&[("x-tenant-id", "t1"), (ROLES_HEADER, "ops")]);
+        let ctx = request_context_from_grpc_metadata(&md, &HashMap::new(), false).unwrap();
+        assert!(ctx.roles.is_empty() && !ctx.has_role("ops"));
+        let mut authed = request_context_from_grpc_metadata(&md, &HashMap::new(), true).unwrap();
+        authed.roles = vec!["ops".to_string()];
+        let mut out = tonic::metadata::MetadataMap::new();
+        apply_request_context_to_grpc_metadata(&authed, &mut out);
+        assert!(out.get(ROLES_HEADER).is_none());
     }
 
     #[test]

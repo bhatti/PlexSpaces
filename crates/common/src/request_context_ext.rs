@@ -148,6 +148,10 @@ pub trait RequestContextExt: Sized {
     /// Returns `true` when the admin flag is set.
     fn is_admin(&self) -> bool;
 
+    /// Returns `true` when the verified caller holds `role` (always `false` without
+    /// authentication, where no role is vouched for).
+    fn has_role(&self, role: &str) -> bool;
+
     /// Returns `true` when the internal flag is set.
     fn is_internal(&self) -> bool;
 
@@ -338,6 +342,7 @@ impl RequestContextExt for RequestContext {
         .with_user_id(skeleton.user_id)
         .with_headers(skeleton.headers);
         ctx.allowed_namespaces = skeleton.allowed_namespaces;
+        ctx.roles = skeleton.roles;
         if !ctx.namespace.is_empty() {
             ctx.authorize_namespace(&ctx.namespace)?;
         }
@@ -376,6 +381,10 @@ impl RequestContextExt for RequestContext {
 
     fn is_admin(&self) -> bool {
         self.admin
+    }
+
+    fn has_role(&self, role: &str) -> bool {
+        self.auth_enabled && self.roles.iter().any(|held| held == role)
     }
 
     fn is_internal(&self) -> bool {
@@ -544,6 +553,7 @@ fn make_context(tenant_id: String, namespace: String, auth_enabled: bool) -> Req
         internal: false,
         auth_enabled,
         allowed_namespaces: Vec::new(),
+        roles: Vec::new(),
     }
 }
 
@@ -656,6 +666,7 @@ mod tests {
             internal: false,
             auth_enabled: false,
             allowed_namespaces: Vec::new(),
+            roles: Vec::new(),
         };
 
         assert_eq!(ctx.tenant_id(), "tenant-123");

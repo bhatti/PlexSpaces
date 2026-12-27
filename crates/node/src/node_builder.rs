@@ -47,6 +47,7 @@ pub struct NodeBuilder {
     disable_auth: bool,
     skip_migrations: bool,
     clock: std::sync::Arc<dyn plexspaces_common::Clock>,
+    embedder: crate::embedder::EmbedderExtensions,
 }
 
 impl NodeBuilder {
@@ -62,6 +63,7 @@ impl NodeBuilder {
             disable_auth: false,
             skip_migrations: false,
             clock: std::sync::Arc::new(plexspaces_common::SystemClock),
+            embedder: crate::embedder::EmbedderExtensions::default(),
         }
     }
 
@@ -348,6 +350,51 @@ impl NodeBuilder {
         self
     }
 
+    /// Serves an application's gRPC service on the node's port, behind the node's authentication.
+    ///
+    /// `descriptor_set` is the encoded `FileDescriptorSet` of the service's protos. Every method
+    /// declares who may call it with the `plexspaces.security.v1.access` option (user level and
+    /// optional roles); `start` fails when a method does not, so a service never goes live
+    /// unclassified. `mount` adds the service, normally
+    /// `|mount| mount.service(grpc_web(MyServiceServer::new(service)))`.
+    ///
+    /// # Examples
+    /// ```rust,ignore
+    /// let node = NodeBuilder::new("node-1")
+    ///     .with_grpc_service(MY_DESCRIPTOR_SET.to_vec(), |mount| {
+    ///         mount.service(grpc_web(MyServiceServer::new(MyService)))
+    ///     })
+    ///     .build()
+    ///     .await;
+    /// ```
+    pub fn with_grpc_service(
+        mut self,
+        descriptor_set: Vec<u8>,
+        mount: impl FnOnce(crate::embedder::ServiceMount) -> crate::embedder::ServiceMount
+            + Send
+            + 'static,
+    ) -> Self {
+        self.embedder.descriptor_sets.push(descriptor_set);
+        self.embedder.mounts.push(Box::new(mount));
+        self
+    }
+
+    /// Serves `routes` (an axum router) on the node's port. They stand for the gRPC method
+    /// `grpc_method` (`/package.Service/Method`, declared by a service added with
+    /// [`with_grpc_service`](Self::with_grpc_service)): a caller needs a verified token and the
+    /// access that method declares, the same rule the gRPC call has. `start` fails when no
+    /// service added with `with_grpc_service` declares the method, or it is public. Route paths
+    /// must not overlap the node's own or each other (axum panics on a conflict at start), and a
+    /// fallback of `routes` is not supported.
+    pub fn with_http_route(
+        mut self,
+        grpc_method: impl Into<String>,
+        routes: axum::Router,
+    ) -> Self {
+        self.embedder.http_routes.push((grpc_method.into(), routes));
+        self
+    }
+
     /// Build the node with the configured options
     ///
     /// ## Defaults
@@ -441,6 +488,7 @@ impl NodeBuilder {
         }
         let node_id = NodeId::new(config.id.clone());
         let node = Node::new_with_clock(node_id, config, self.clock);
+        node.set_embedder_extensions(self.embedder);
         if let Some(spec) = release_spec {
             node.set_release_spec(spec).await;
         }

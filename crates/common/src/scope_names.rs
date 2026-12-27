@@ -260,6 +260,40 @@ pub const GROUPS_HEADER: &str = "x-user-groups";
 /// too; the actor crate re-exports it.
 pub const ALLOWED_NAMESPACES_HEADER: &str = "x-allowed-namespaces";
 
+/// Longest role, in bytes.
+pub const MAX_ROLE_BYTES: usize = 64;
+
+/// Whether `role` is a name the node accepts: 1 to [`MAX_ROLE_BYTES`] of ASCII letters, digits,
+/// `.`, `_` and `-`. The charset has no comma, so a role list can ride in the comma-joined
+/// `x-user-roles` header; tokens are minted with it and an embedder's declared roles must match.
+pub fn is_valid_role(role: &str) -> bool {
+    (1..=MAX_ROLE_BYTES).contains(&role.len())
+        && role
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The value of the trusted `x-user-roles` header for `roles`: the valid names, comma-joined.
+/// Invalid entries (such as `a,admin`, which would smuggle a second role) are dropped: a claim is
+/// validated when it is issued, and this is the last line of defence for one that was not.
+pub fn roles_header_value(roles: &[String]) -> String {
+    roles
+        .iter()
+        .filter(|role| is_valid_role(role))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The roles a trusted `x-user-roles` value stands for (the inverse of [`roles_header_value`]).
+pub fn parse_roles_header(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter(|role| is_valid_role(role))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The value of the trusted `x-allowed-namespaces` header for a caller holding `held` (or
 /// everything when `admin`): exactly [`NAMESPACE_WILDCARD`] for an admin or a holder of the
 /// wildcard, else the entries joined by commas (the entry charset has no comma), empty for none.
@@ -295,6 +329,16 @@ pub fn parse_allowed_namespaces_header(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_header_carries_only_valid_roles_and_round_trips() {
+        let roles = |names: &[&str]| names.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(roles_header_value(&roles(&["ops", "a.b_c-d"])), "ops,a.b_c-d");
+        assert_eq!(roles_header_value(&roles(&["a,admin", "", "has space", "ok"])), "ok");
+        assert_eq!(parse_roles_header("ops,a.b_c-d"), roles(&["ops", "a.b_c-d"]));
+        assert!(parse_roles_header("").is_empty());
+        assert!(!is_valid_role(&"x".repeat(MAX_ROLE_BYTES + 1)));
+    }
 
     #[test]
     fn normalized_lists_are_sorted_deduplicated_and_subsumed_by_the_wildcard() {

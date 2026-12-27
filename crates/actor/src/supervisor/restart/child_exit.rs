@@ -59,9 +59,9 @@ impl Supervisor {
             if exit.requested {
                 return;
             }
-            supervisor
-                .handle_child_exit(&child_id, instance, exit.reason)
-                .await;
+            // Boxed: the restart future is ~15 KB and would otherwise sit inside this task's
+            // state for the whole life of every idle child; boxed, it is allocated only on an exit.
+            Box::pin(supervisor.handle_child_exit(&child_id, instance, exit.reason)).await;
         });
     }
 

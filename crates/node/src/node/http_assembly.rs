@@ -50,6 +50,10 @@ pub(super) struct HttpGatewayInputs {
     pub(super) tracing_control: Arc<TracingControlServiceImpl>,
     pub(super) dashboard_http:
         Option<Arc<plexspaces_services::dashboard_service::DashboardServiceImpl>>,
+    /// Policies of every method, the embedder's included.
+    pub(super) policies: crate::grpc_auth::AccessPolicies,
+    /// The embedder's routes, each with the gRPC method whose declared access it stands for.
+    pub(super) embedder_routes: Vec<(String, axum::Router)>,
 }
 
 impl Node {
@@ -92,6 +96,21 @@ impl Node {
             ws_state,
             static_registry,
             Some(inputs.tracing_control),
+        );
+        // Merged before the authentication middleware goes around everything, so an embedder
+        // route is authenticated like a built-in one and then gated by its method's declaration.
+        let key_configured = inputs.jwt_key_pair.is_some();
+        let http_routes = inputs.embedder_routes.into_iter().fold(
+            http_routes,
+            |routes, (grpc_method, router)| {
+                routes.merge(crate::http_routes::policy_gate::gate_route(
+                    router,
+                    inputs.policies.clone(),
+                    inputs.auth_disabled,
+                    key_configured,
+                    grpc_method,
+                ))
+            },
         );
         let gateway_state: crate::http_gateway::HttpGatewayState = (
             inputs.actor_service,

@@ -26,7 +26,7 @@ use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use plexspaces_common::RequestContextExt;
 
 use plexspaces_common::{
-    allowed_namespaces_header_value, namespace_grant_covers, ADMIN_HEADER, GROUPS_HEADER,
+    allowed_namespaces_header_value, is_valid_role, namespace_grant_covers, roles_header_value, ADMIN_HEADER, GROUPS_HEADER,
     NAMESPACE_HEADER, ROLES_HEADER, TENANT_HEADER, USER_ID_HEADER,
 };
 
@@ -178,7 +178,7 @@ impl JwtClaimsExt for JwtClaims {
         stamp(TENANT_HEADER, &self.tenant_id);
         stamp(USER_ID_HEADER, &self.sub);
         stamp(ADMIN_HEADER, if self.is_admin { "true" } else { "false" });
-        stamp(ROLES_HEADER, &self.roles.join(","));
+        stamp(ROLES_HEADER, &roles_header_value(&self.roles));
         stamp(GROUPS_HEADER, &self.groups.join(","));
         stamp(
             plexspaces_actor::ALLOWED_NAMESPACES_HEADER,
@@ -203,6 +203,10 @@ impl JwtClaimsExt for JwtClaims {
 
         let mut ctx = ctx.with_user_id(self.sub.clone()).with_admin(self.is_admin);
         ctx.allowed_namespaces = self.namespaces.clone();
+        // Like the grant, a role is vouched for only with authentication on.
+        if auth_enabled {
+            ctx.roles = self.roles.iter().filter(|r| is_valid_role(r)).cloned().collect();
+        }
         ctx
     }
 
@@ -1182,5 +1186,17 @@ mod tests {
         assert_eq!(validated.tenant_id, "test-tenant");
         assert!(validated.is_admin);
         assert_eq!(validated.roles, vec!["admin", "developer"]);
+    }
+
+    #[test]
+    fn verified_claims_put_their_valid_roles_in_the_request_context() {
+        let claims = claims_with("t1", &["ops", "a,admin", ""]);
+        let ctx = claims.to_request_context_default(true);
+        assert_eq!(ctx.roles, ["ops"]);
+        assert!(ctx.has_role("ops"));
+        assert!(claims.to_request_context_default(false).roles.is_empty());
+        let mut headers = axum::http::HeaderMap::new();
+        claims.stamp_identity_headers(&mut headers);
+        assert_eq!(headers["x-user-roles"], "ops");
     }
 }

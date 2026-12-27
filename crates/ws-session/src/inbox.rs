@@ -47,8 +47,9 @@ pub enum Request {
 pub struct Delivery {
     /// The `WsFrame` request id.
     pub request_id: String,
-    /// The request.
-    pub request: Request,
+    /// The request. Boxed so a queue slot is small: the channel allocates a block of slots up
+    /// front, which for inline requests was ~14 KB for every idle session.
+    pub request: Box<Request>,
 }
 
 /// Why a request failed: the message answers an ask; a tell's failure goes back as an error
@@ -118,7 +119,7 @@ impl Inbox {
     /// dropped (it is fire and forget).
     pub fn offer(&self, delivery: Delivery) {
         let request_id = delivery.request_id.clone();
-        let is_ask = matches!(delivery.request, Request::Ask(_));
+        let is_ask = matches!(*delivery.request, Request::Ask(_));
         let refusal = match self.queue.try_send(delivery) {
             Ok(()) => return,
             Err(mpsc::error::TrySendError::Full(_)) => "this node is overloaded",
@@ -141,7 +142,7 @@ async fn run(
     out: mpsc::Sender<Vec<u8>>,
 ) {
     while let Some(Delivery { request_id, request }) = deliveries.recv().await {
-        let (is_ask, limit) = match &request {
+        let (is_ask, limit) = match &*request {
             Request::Tell(_) => (false, DEFAULT_HANDLER_DEADLINE),
             Request::Ask(ask) => (
                 true,
@@ -152,7 +153,7 @@ async fn run(
         };
         // Run in this task, not a spawned one: when the session ends and this task is aborted a
         // running handler is dropped with it instead of living on detached.
-        let guarded = std::panic::AssertUnwindSafe(handler.handle(request)).catch_unwind();
+        let guarded = std::panic::AssertUnwindSafe(handler.handle(*request)).catch_unwind();
         let result = match tokio::time::timeout(limit, guarded).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
@@ -226,7 +227,7 @@ mod tests {
     fn ask(id: &str, kind: &str, timeout: Option<Duration>) -> Delivery {
         Delivery {
             request_id: id.into(),
-            request: Request::Ask(AskReplyRequest {
+            request: Box::new(Request::Ask(AskReplyRequest {
                 message_type: kind.into(),
                 payload: vec![0, 159, 255],
                 timeout: timeout.map(|t| prost_types::Duration {
@@ -234,8 +235,14 @@ mod tests {
                     nanos: t.subsec_nanos() as i32,
                 }),
                 ..Default::default()
-            }),
+            })),
         }
+    }
+
+    #[test]
+    fn a_queue_slot_stays_small() {
+        // The channel allocates 32 slots per block up front; an inline request made it 456 B each.
+        assert!(std::mem::size_of::<Delivery>() <= 64);
     }
 
     #[tokio::test]
@@ -287,7 +294,7 @@ mod tests {
         inbox.offer(ask("a1", "echo", None));
         inbox.offer(Delivery {
             request_id: "t".into(),
-            request: Request::Tell(SendMessageRequest::default()),
+            request: Box::new(Request::Tell(SendMessageRequest::default())),
         });
         inbox.offer(ask("a2", "echo", None));
 
@@ -311,7 +318,7 @@ mod tests {
 
         inbox.offer(Delivery {
             request_id: "t1".into(),
-            request: Request::Tell(SendMessageRequest::default()),
+            request: Box::new(Request::Tell(SendMessageRequest::default())),
         });
 
         let frame = WsFrame::decode(sent.recv().await.unwrap().as_slice()).unwrap();

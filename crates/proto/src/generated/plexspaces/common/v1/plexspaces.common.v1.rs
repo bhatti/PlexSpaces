@@ -495,6 +495,12 @@ pub struct RequestContext {
     /// See RequestContextExt::authorize_namespace.
     #[prost(string, repeated, tag="12")]
     pub allowed_namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Roles of the caller (the JWT `roles` claim, stamped by the auth layers as `x-user-roles`).
+    /// Only meaningful when auth_enabled is true; empty otherwise. Methods that name roles in
+    /// `plexspaces.security.v1.access` are checked against the verified claim by the auth layer; a
+    /// handler reads this list for finer rules. Never forwarded to a peer node.
+    #[prost(string, repeated, tag="13")]
+    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 // ===== Unified message envelope =====
 // One message format for actor-to-actor messages, channel/queue messages, process-group

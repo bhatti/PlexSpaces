@@ -52,7 +52,7 @@ pub mod service_locator_auth;
 
 pub use cert_gen::{CertGenError, CertificateGenerator, CertificatePaths};
 pub use http_server::{
-    warn_if_key_is_shared, GrpcHttpServerBuilder, ServerBuildError, TlsServerConfig,
+    grpc_web, warn_if_key_is_shared, GrpcHttpServerBuilder, ServerBuildError, TlsServerConfig,
 };
 pub use jwt::{
     cap_requested_namespaces, sign_jwt_with_keypair, validate_bearer_token_with_keypair,

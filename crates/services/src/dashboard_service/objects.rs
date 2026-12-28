@@ -600,14 +600,7 @@ impl DashboardServiceImpl {
         let (metadata, extensions, req) = request.into_parts();
         let local_id = self.local_node_id_string().await;
         let caller = self.dashboard_caller(&metadata, &extensions).await?;
-        // Decision: the service-link view is for tenant administrators, local or forwarded
-        // (docs/services.md, "Object listing decisions").
-        if !caller.is_admin() {
-            return Err(Status::permission_denied(
-                "service links are visible to tenant administrators",
-            ));
-        }
-
+        // Tenant-admin only: declared on the rpc in dashboard.proto and enforced by the auth layer.
         if Self::is_local_node_id(&local_id, &req.node_id) {
             // Decision: the live catalog is the only source (docs/services.md, "Object listing
             // decisions").

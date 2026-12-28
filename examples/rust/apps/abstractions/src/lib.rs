@@ -1078,7 +1078,8 @@ mod tests {
     async fn facets_cover_virtual_actor_timer_reminder_and_durability() {
         let service_locator: Arc<dyn ServiceLocator> =
             plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
-                .await;
+                .await
+                .expect("service locator");
         let storage = Arc::new(
             SqliteJournalStorage::new(":memory:")
                 .await
@@ -1109,7 +1110,8 @@ mod tests {
     async fn non_durable_virtual_actor_facets_do_not_include_durability() {
         let service_locator: Arc<dyn ServiceLocator> =
             plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
-                .await;
+                .await
+                .expect("service locator");
         let storage = Arc::new(
             SqliteJournalStorage::new(":memory:")
                 .await

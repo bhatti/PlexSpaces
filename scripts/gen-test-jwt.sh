@@ -12,6 +12,9 @@
 #   PLEXSPACES_TEST_TENANT          - tenant_id claim (default: "test-tenant")
 #   PLEXSPACES_TEST_USER            - sub claim (default: "test-user")
 #   PLEXSPACES_TEST_ADMIN           - is_admin claim (default: "true")
+#   PLEXSPACES_TEST_ROLES           - roles claim, comma-separated (default: "admin,developer" for an
+#                                     admin token, "developer" otherwise; add a role an actor's
+#                                     rbac facet or an embedder method requires)
 #   PLEXSPACES_TEST_NAMESPACES      - namespaces claim, comma-separated names or "*" for all
 #                                     (default: "*"); a token without namespaces reaches none
 #                                     unless it is an admin of its tenant
@@ -73,7 +76,7 @@ else
   exit 1
 fi
 
-TOKEN=$(KEY_FILE="$KEY_SOURCE" TENANT="$TENANT" USER="$USER" ADMIN="$ADMIN" NAMESPACES="$NAMESPACES" python3 - <<'PY'
+TOKEN=$(KEY_FILE="$KEY_SOURCE" TENANT="$TENANT" USER="$USER" ADMIN="$ADMIN" ROLES="${PLEXSPACES_TEST_ROLES:-}" NAMESPACES="$NAMESPACES" python3 - <<'PY'
 import base64, json, os, time
 
 def b64url(data):
@@ -94,6 +97,8 @@ key_file = os.environ["KEY_FILE"]
 tenant = os.environ["TENANT"]
 user = os.environ["USER"]
 admin = os.environ.get("ADMIN", "true").lower() == "true"
+# `admin` role marks an admin token (same rule as server-minted tokens); a non-admin token must not carry it.
+roles = [r for r in (os.environ.get("ROLES") or ("admin,developer" if admin else "developer")).split(",") if r]
 namespaces = [n for n in os.environ.get("NAMESPACES", "*").split(",") if n]
 
 with open(key_file, "rb") as f:
@@ -105,7 +110,7 @@ payload = b64url(json.dumps({
     "sub": user,
     "tenant_id": tenant,
     "is_admin": admin,
-    "roles": ["admin", "developer"],
+    "roles": roles,
     "groups": [],
     "namespaces": namespaces,
     "iat": now,

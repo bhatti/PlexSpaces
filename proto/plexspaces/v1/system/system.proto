@@ -34,6 +34,7 @@ import "plexspaces/prv/circuitbreaker/circuitbreaker.proto";
 import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/metrics/metrics.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/system/system;plexspaces_system_v1";
 option java_multiple_files = true;
@@ -824,6 +825,7 @@ service SystemService {
 
   // Get system information
   rpc GetSystemInfo(GetSystemInfoRequest) returns (GetSystemInfoResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/system/info"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get System Info"
@@ -834,6 +836,7 @@ service SystemService {
 
   // Health check (custom detailed health, use grpc.health.v1.Health for K8s probes)
   rpc GetHealth(GetHealthRequest) returns (GetHealthResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/system/health"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Health Check"
@@ -845,6 +848,7 @@ service SystemService {
   // Get detailed health including dependency checks (critical and non-critical), to see why a
   // node is not ready. HTTP: GET /api/v1/system/health/detailed
   rpc GetDetailedHealth(GetDetailedHealthRequest) returns (GetDetailedHealthResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/system/health/detailed"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Detailed Health"
@@ -856,6 +860,7 @@ service SystemService {
   // Liveness probe: 200 if the node is alive, 503 if not. Cheap (ping and shutdown status only);
   // does not check dependencies. HTTP: GET /health/live
   rpc LivenessProbe(LivenessProbeRequest) returns (LivenessProbeResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/health/live"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Liveness Probe"
@@ -867,6 +872,7 @@ service SystemService {
   // Readiness probe: 200 if ready, 503 if not. Fails on unhealthy critical dependencies;
   // non-critical ones do not block it. HTTP: GET /health/ready
   rpc ReadinessProbe(ReadinessProbeRequest) returns (ReadinessProbeResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/health/ready"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Readiness Probe"
@@ -878,6 +884,7 @@ service SystemService {
   // Startup probe: 200 once initialization and critical startup dependencies are done, 503
   // while still starting. HTTP: GET /health/startup
   rpc StartupProbe(StartupProbeRequest) returns (StartupProbeResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/health/startup"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Startup Probe"
@@ -889,6 +896,7 @@ service SystemService {
   // Get node readiness: the breakdown behind SERVING/NOT_SERVING, for debugging. A PlexSpaces
   // RPC; Kubernetes probes use the standard grpc.health.v1.Health service.
   rpc GetNodeReadiness(GetNodeReadinessRequest) returns (GetNodeReadinessResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/system/readiness"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Node Readiness"
@@ -900,6 +908,7 @@ service SystemService {
   // Mark startup complete (NOT_SERVING -> SERVING). The node does this itself after
   // initialization; call it only for manual testing or external orchestration.
   rpc MarkStartupComplete(MarkStartupCompleteRequest) returns (MarkStartupCompleteResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/system/health/startup-complete"
       body: "*"
@@ -914,6 +923,7 @@ service SystemService {
   // Begin shutdown: set health to NOT_SERVING and drain in-flight requests, then return when the
   // node is ready for final shutdown. For manual shutdown testing and drain checks.
   rpc BeginShutdown(BeginShutdownRequest) returns (BeginShutdownResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/system/health/shutdown"
       body: "*"
@@ -927,6 +937,7 @@ service SystemService {
 
   // Get metrics
   rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/system/metrics"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Metrics"
@@ -937,6 +948,7 @@ service SystemService {
 
   // Get configuration
   rpc GetConfig(GetConfigRequest) returns (GetConfigResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/system/config"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Config"
@@ -947,6 +959,7 @@ service SystemService {
 
   // Set configuration
   rpc SetConfig(SetConfigRequest) returns (SetConfigResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       put: "/api/v1/system/config"
       body: "*"
@@ -960,6 +973,7 @@ service SystemService {
 
   // Get logs
   rpc GetLogs(GetLogsRequest) returns (GetLogsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/system/logs"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Logs"
@@ -970,6 +984,7 @@ service SystemService {
 
   // Create backup
   rpc CreateBackup(CreateBackupRequest) returns (CreateBackupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/system/backups"
       body: "*"
@@ -983,6 +998,7 @@ service SystemService {
 
   // List backups
   rpc ListBackups(ListBackupsRequest) returns (ListBackupsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/system/backups"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List Backups"
@@ -993,6 +1009,7 @@ service SystemService {
 
   // Restore backup
   rpc RestoreBackup(RestoreBackupRequest) returns (RestoreBackupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/system/backups/{backup_id}/restore"
       body: "*"
@@ -1010,6 +1027,7 @@ service SystemService {
   // (`accepted`); it does not wait for the sequence. A second call while the sequence runs
   // is also accepted and starts nothing. SystemOnly.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/system/shutdown"
       body: "*"
@@ -1023,6 +1041,7 @@ service SystemService {
 
   // Get shutdown status: phase and progress of an ongoing or completed shutdown.
   rpc GetShutdownStatus(GetShutdownStatusRequest) returns (GetShutdownStatusResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/system/shutdown/status"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Shutdown Status"

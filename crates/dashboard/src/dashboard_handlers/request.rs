@@ -222,7 +222,6 @@ pub(super) mod tests {
         headers.insert("x-admin", "true".parse().unwrap());
         headers.insert("x-user-id", "user-a".parse().unwrap());
         headers.insert("x-allowed-namespaces", "ns-a,ns-b".parse().unwrap());
-        // Roles are not an authorization input of the dashboard service: not forwarded.
         headers.insert("x-user-roles", "admin,developer".parse().unwrap());
         // Never stamped by the auth layer, so a client could forge it: must not be forwarded.
         headers.insert("x-user-role", "admin".parse().unwrap());
@@ -267,7 +266,7 @@ pub(super) mod tests {
             "ns-a,ns-b"
         );
         assert!(request.metadata().get("x-user-role").is_none());
-        assert!(request.metadata().get("x-user-roles").is_none());
+        assert_eq!(request.metadata().get("x-user-roles").unwrap(), "admin,developer");
     }
 
     #[test]

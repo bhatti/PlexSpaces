@@ -260,6 +260,7 @@ impl ApiTokenRepository for SqlApiTokenRepository {
             return Ok(());
         }
 
+        // Data-dependent (the stored owner), so not an rpc annotation.
         if !ctx.is_admin() && ctx.user_id() != Some(owner.as_str()) {
             return Err(ApiTokenRepositoryError::PermissionDenied(
                 "Only the token owner or an admin may revoke this token".into(),

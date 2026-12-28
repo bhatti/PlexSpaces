@@ -29,6 +29,7 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "plexspaces/v1/common/common.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/keyvalue/keyvalue;plexspaces_keyvalue_v1";
 option java_multiple_files = true;
@@ -46,11 +47,13 @@ option java_package = "com.bhatti.plexspaces.keyvalue.v1";
 service KeyValueService {
   // Get value by key
   rpc Get(GetRequest) returns (GetResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/keyvalue/{key=**}"};
   }
 
   // Put key-value pair
   rpc Put(PutRequest) returns (PutResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       put: "/api/v1/keyvalue/{key=**}"
       body: "*"
@@ -59,21 +62,25 @@ service KeyValueService {
 
   // Delete key
   rpc Delete(DeleteRequest) returns (DeleteResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/keyvalue/{key=**}"};
   }
 
   // Check if key exists
   rpc Exists(ExistsRequest) returns (ExistsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/keyvalue:exists"};
   }
 
   // List all keys with prefix
   rpc List(ListRequest) returns (ListResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {get: "/api/v1/keyvalue"};
   }
 
   // Get multiple keys at once
   rpc MultiGet(MultiGetRequest) returns (MultiGetResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/keyvalue:multiGet"
       body: "*"
@@ -82,6 +89,7 @@ service KeyValueService {
 
   // Put multiple key-value pairs
   rpc MultiPut(MultiPutRequest) returns (MultiPutResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/keyvalue:multiPut"
       body: "*"
@@ -90,6 +98,7 @@ service KeyValueService {
 
   // Put with time-to-live
   rpc PutWithTtl(PutWithTtlRequest) returns (PutWithTtlResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/keyvalue:putWithTtl"
       body: "*"
@@ -98,11 +107,13 @@ service KeyValueService {
 
   // Get TTL remaining for key
   rpc GetTtl(GetTtlRequest) returns (GetTtlResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/keyvalue:ttl"};
   }
 
   // Compare-and-swap
   rpc Cas(CasRequest) returns (CasResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/keyvalue:cas"
       body: "*"
@@ -111,6 +122,7 @@ service KeyValueService {
 
   // Atomic increment
   rpc Increment(IncrementRequest) returns (IncrementResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/keyvalue:increment"
       body: "*"
@@ -119,6 +131,7 @@ service KeyValueService {
 
   // Atomic decrement
   rpc Decrement(DecrementRequest) returns (DecrementResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/keyvalue:decrement"
       body: "*"

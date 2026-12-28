@@ -724,6 +724,8 @@ pub mod node_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Unregister a node
+*/
         pub async fn unregister_node(
             &mut self,
             request: impl tonic::IntoRequest<super::UnregisterNodeRequest>,
@@ -1064,6 +1066,8 @@ pub mod node_service_server {
             tonic::Response<super::RegisterNodesResponse>,
             tonic::Status,
         >;
+        /** Unregister a node
+*/
         async fn unregister_node(
             &self,
             request: tonic::Request<super::UnregisterNodeRequest>,

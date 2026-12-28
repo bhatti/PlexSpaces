@@ -261,8 +261,9 @@ impl ActorInstance {
 
         // The registry indexes by the declared actor type of the canonical identity; the runtime
         // behavior kind (GenServer, Workflow, ...) is a separate attribute.
+        // A reactivated virtual actor re-attaches its facets, so it re-declares its roles too.
         let registered = registry
-            .register_actor(
+            .register_actor_requiring(
                 &ctx,
                 ActorRegistrationParams {
                     actor_id: ActorId::clone(&self.id),
@@ -272,12 +273,21 @@ impl ActorInstance {
                     instance: Some(Arc::new(self.runtime_handle())),
                     behavior_kind: Some(behavior_kind),
                 },
+                self.required_roles().await,
             )
             .await;
         if registered.is_err() {
             self.runtime_handle().shutdown().await;
         }
         registered
+    }
+
+    /// The roles of the `rbac` facet, when the actor has one.
+    async fn required_roles(&self) -> Option<Arc<[String]>> {
+        let facet = self.facets.read().await.get_facet(plexspaces_facet::RBAC_FACET_TYPE)?;
+        let facet = facet.read().await;
+        let rbac = facet.as_any().downcast_ref::<plexspaces_facet::RbacFacet>()?;
+        Some(Arc::clone(rbac.roles()))
     }
 
     /// Locks the behavior stack, tolerating poisoning (the stack holds no invariant a panic

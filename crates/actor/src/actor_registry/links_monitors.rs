@@ -356,6 +356,8 @@ impl ActorRegistry {
         supervisor_id: &ActorId,
     ) -> Result<String, ActorRegistryError> {
         Self::authorize_operand_namespaces(ctx, &[actor_id, supervisor_id])?;
+        self.authorize_control(ctx, actor_id).await?;
+        self.authorize_control(ctx, supervisor_id).await?;
         if actor_id.is_on_node(&self.local_node_id) {
             self.validate_link_monitor_operand_scope(ctx, &[actor_id, supervisor_id])
                 .await?;
@@ -483,6 +485,8 @@ impl ActorRegistry {
         monitor_ref: &str,
     ) -> Result<(), ActorRegistryError> {
         Self::authorize_operand_namespaces(ctx, &[actor_id, supervisor_id])?;
+        self.authorize_control(ctx, actor_id).await?;
+        self.authorize_control(ctx, supervisor_id).await?;
         if actor_id.is_on_node(&self.local_node_id) {
             self.validate_link_monitor_operand_scope(ctx, &[actor_id, supervisor_id])
                 .await?;
@@ -512,6 +516,8 @@ impl ActorRegistry {
         actor2_id: &ActorId,
     ) -> Result<(), ActorRegistryError> {
         Self::authorize_operand_namespaces(ctx, &[actor1_id, actor2_id])?;
+        self.authorize_control(ctx, actor1_id).await?;
+        self.authorize_control(ctx, actor2_id).await?;
         if actor1_id == actor2_id {
             return Err(LinkError::SelfLink.into());
         }
@@ -605,6 +611,8 @@ impl ActorRegistry {
         actor2_id: &ActorId,
     ) -> Result<(), ActorRegistryError> {
         Self::authorize_operand_namespaces(ctx, &[actor1_id, actor2_id])?;
+        self.authorize_control(ctx, actor1_id).await?;
+        self.authorize_control(ctx, actor2_id).await?;
         self.validate_link_monitor_operand_scope(ctx, &[actor1_id, actor2_id])
             .await?;
         let _pair = self.begin_pair_operation(ctx, actor1_id, actor2_id)?;

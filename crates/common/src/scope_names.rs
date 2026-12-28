@@ -273,6 +273,12 @@ pub fn is_valid_role(role: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Whether `held` contains at least one of `required`: the one role-match rule shared by method
+/// policies and actor `rbac` facets, so the two cannot drift.
+pub fn holds_any_role(held: &[String], required: &[String]) -> bool {
+    required.iter().any(|role| held.contains(role))
+}
+
 /// The value of the trusted `x-user-roles` header for `roles`: the valid names, comma-joined.
 /// Invalid entries (such as `a,admin`, which would smuggle a second role) are dropped: a claim is
 /// validated when it is issued, and this is the last line of defence for one that was not.
@@ -328,6 +334,14 @@ pub fn parse_allowed_namespaces_header(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn holds_any_role_needs_one_match() {
+        let held = vec!["a".to_string(), "b".to_string()];
+        assert!(super::holds_any_role(&held, &["x".into(), "b".into()]));
+        assert!(!super::holds_any_role(&held, &["x".into()]));
+        assert!(!super::holds_any_role(&held, &[]));
+    }
+
     use super::*;
 
     #[test]

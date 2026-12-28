@@ -396,6 +396,14 @@ impl ActorServiceImpl {
             Status::invalid_argument(format!("Invalid actor_id '{}': {}", req.actor_id, e))
         })?;
 
+        // Fail closed: without the registry the role requirement cannot be checked.
+        self.service_locator
+            .actor_registry()
+            .await
+            .ok_or_else(|| Status::internal("ActorRegistry not available"))?
+            .authorize_control(&routing_ctx, &actor_id)
+            .await
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
         let factory = self
             .service_locator
             .get_actor_factory()

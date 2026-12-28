@@ -54,7 +54,9 @@ flowchart LR
 
 ## Facets and spawn
 
-`#[gen_server_actor(facets = [...])]` only declares names. `spawn` attaches `timer` and `virtual_actor`; `spawn_with_storage` also attaches `durability` and `reminder`; any other name is silently ignored, so build other facets yourself and use `spawn_with_facets`.
+`#[gen_server_actor(facets = [...])]` only declares names. `spawn` attaches `timer`, `virtual_actor` and `rbac`; `spawn_with_storage` also attaches `durability` and `reminder`; any other name is silently ignored, so build other facets yourself and use `spawn_with_facets`.
+
+`roles = ["operator"]` (next to or instead of `facets`) says that only a verified user holding one of the roles may message the actor: it is sugar for the `rbac` facet, enforced by the node ([security](../../../docs/security.md#actor-roles-the-rbac-facet)). WASM guests in Python, Go and TypeScript declare the facet in `app-config.toml` instead.
 
 ## Features
 

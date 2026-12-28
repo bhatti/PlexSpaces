@@ -10491,7 +10491,7 @@
         "ACTOR_STATE_TERMINATED"
       ],
       "default": "ACTOR_STATE_UNSPECIFIED",
-      "description": "Actor lifecycle states.\n\nDefines the state machine for actor lifecycle management and supervision.\n\n## State Transitions\n```\nCREATING -\u003e ACTIVATING -\u003e ACTIVE -\u003e DEACTIVATING -\u003e INACTIVE\n                       \\-\u003e MIGRATING -\u003e ACTIVE (on new node)\n                       \\-\u003e FAILED -\u003e (supervisor restarts)\n                       \\-\u003e TERMINATED (permanent stop)\n```\n\n## Design Notes\n- UNSPECIFIED should never occur in valid states (indicates error)\n- ACTIVATING/DEACTIVATING enable graceful lifecycle management\n- MIGRATING supports actor mobility between nodes\n- FAILED triggers supervisor restart policies\n- FAILED state includes error message for debugging (see Actor message for error details)\n\n - ACTOR_STATE_CREATING: Actor is created but not yet started (replaces \"Initializing\")\n - ACTOR_STATE_ACTIVE: Actor is running and processing messages\n - ACTOR_STATE_INACTIVE: Actor is suspended/not processing (replaces \"Suspended\")\n - ACTOR_STATE_ACTIVATING: Actor is activating (loading state, running on_activate)\n - ACTOR_STATE_DEACTIVATING: Actor is deactivating (saving state, running on_deactivate)\n - ACTOR_STATE_STOPPING: Actor is stopping (shutdown in progress)\n - ACTOR_STATE_MIGRATING: Actor is migrating to another node\n - ACTOR_STATE_FAILED: Actor has crashed (error message in Actor.error_message field)\n - ACTOR_STATE_TERMINATED: Actor has permanently stopped (replaces \"Stopped\")"
+      "description": "Actor lifecycle states.\n\nDefines the state machine for actor lifecycle management and supervision.\n\n## State Transitions\n```\nCREATING -\u003e ACTIVATING -\u003e ACTIVE -\u003e DEACTIVATING -\u003e INACTIVE\n                       +-\u003e MIGRATING -\u003e ACTIVE (on new node)\n                       +-\u003e FAILED -\u003e (supervisor restarts)\n                       +-\u003e TERMINATED (permanent stop)\n```\n\n## Design Notes\n- UNSPECIFIED should never occur in valid states (indicates error)\n- ACTIVATING/DEACTIVATING enable graceful lifecycle management\n- MIGRATING supports actor mobility between nodes\n- FAILED triggers supervisor restart policies\n- FAILED state includes error message for debugging (see Actor message for error details)\n\n - ACTOR_STATE_CREATING: Actor is created but not yet started (replaces \"Initializing\")\n - ACTOR_STATE_ACTIVE: Actor is running and processing messages\n - ACTOR_STATE_INACTIVE: Actor is suspended/not processing (replaces \"Suspended\")\n - ACTOR_STATE_ACTIVATING: Actor is activating (loading state, running on_activate)\n - ACTOR_STATE_DEACTIVATING: Actor is deactivating (saving state, running on_deactivate)\n - ACTOR_STATE_STOPPING: Actor is stopping (shutdown in progress)\n - ACTOR_STATE_MIGRATING: Actor is migrating to another node\n - ACTOR_STATE_FAILED: Actor has crashed (error message in Actor.error_message field)\n - ACTOR_STATE_TERMINATED: Actor has permanently stopped (replaces \"Stopped\")"
     },
     "ActorTerminated": {
       "type": "object",
@@ -11094,10 +11094,11 @@
         "BACKPRESSURE_STRATEGY_UNSPECIFIED",
         "BACKPRESSURE_STRATEGY_ERROR",
         "BACKPRESSURE_STRATEGY_DROP_OLDEST",
-        "BACKPRESSURE_STRATEGY_DROP_NEWEST"
+        "BACKPRESSURE_STRATEGY_DROP_NEWEST",
+        "BACKPRESSURE_STRATEGY_BLOCK"
       ],
       "default": "BACKPRESSURE_STRATEGY_UNSPECIFIED",
-      "description": "Backpressure strategy when a bounded buffer (mailbox, channel) is full.\nCanonical definition — used by both mailbox and channel configurations.\n\n - BACKPRESSURE_STRATEGY_ERROR: Return error immediately to the sender\n - BACKPRESSURE_STRATEGY_DROP_OLDEST: Drop the oldest message in the buffer to make room\n - BACKPRESSURE_STRATEGY_DROP_NEWEST: Drop the incoming message (silently accept but discard)"
+      "description": "Backpressure strategy when a bounded buffer (mailbox, channel) is full.\nCanonical definition — used by both mailbox and channel configurations.\n\n - BACKPRESSURE_STRATEGY_ERROR: Return error immediately to the sender\n - BACKPRESSURE_STRATEGY_DROP_OLDEST: Drop the oldest message in the buffer to make room\n - BACKPRESSURE_STRATEGY_DROP_NEWEST: Drop the incoming message (silently accept but discard)\n - BACKPRESSURE_STRATEGY_BLOCK: Wait for space, up to the mailbox's block_timeout, then fail like ERROR. The sender is\nslowed to the consumer's pace (Go-channel style) without an unbounded stall."
     },
     "BackupInfo": {
       "type": "object",
@@ -12860,6 +12861,29 @@
       "default": "DELIVERY_GUARANTEE_AT_MOST_ONCE",
       "description": "Channel delivery semantics.\n\nQueue contract of every provider that supports acknowledgement (SQLite, PostgreSQL, Redis,\nSQS, Kafka, and in-memory channels configured for AT_LEAST_ONCE):\n  - receive/try_receive CLAIM each returned message for `ChannelConfig.visibility_timeout`.\n    A claimed message is invisible to other consumers, so any number of competing consumers\n    may read one channel and each message goes to one of them at a time.\n  - ack deletes the message.\n  - nack(requeue = true) makes it visible again immediately (or after the given delay on\n    providers that support it) and increments delivery_count.\n  - nack(requeue = false), or a nack/expiry when delivery_count has reached the retry budget\n    (retry_policy.max_attempts, default 3), dead-letters the message when dlq_enabled and\n    drops it otherwise.\n  - A claim that is neither acked nor nacked expires after the visibility timeout; the\n    message becomes visible again with delivery_count + 1 (same retry-budget rule).\n  - ack/nack of a message with no live claim (unknown, already settled, or expired) fails\n    with CHANNEL_ERROR_MESSAGE_NOT_FOUND.\n  - Ordering inside a channel is best-effort FIFO; redelivered messages return to their\n    original position where the provider allows it.\nRedelivery means consumers must be idempotent.\n\n - DELIVERY_GUARANTEE_AT_MOST_ONCE: At-most-once: Fire and forget, may lose messages. The in-memory provider hands the message\nover without a claim (receive consumes it; ack/nack are no-ops).\n - DELIVERY_GUARANTEE_AT_LEAST_ONCE: At-least-once: Claim with visibility timeout, redelivery until acknowledged, may duplicate.\nAll durable queue providers always behave this way regardless of this setting.\n - DELIVERY_GUARANTEE_EXACTLY_ONCE: Exactly-once: Deduplication, no retries needed (Kafka only)"
     },
+    "DeliveryPolicy": {
+      "type": "object",
+      "properties": {
+        "circuitBreaker": {
+          "$ref": "#/definitions/prv.CircuitBreakerConfig",
+          "description": "One circuit breaker per remote node id, built from this config. Unset uses the defaults\n(5 consecutive failures, 30 s before a probe)."
+        },
+        "spill": {
+          "$ref": "#/definitions/SpillMode",
+          "description": "Unspecified means SPILL_MODE_WHEN_UNAVAILABLE."
+        },
+        "maxSpillMessages": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Refuse to store when the target node already has this many pending messages stored; 0 means no cap\nbeyond the outbox's own. Counted per target node (the whole channel for `tell_reliable`)."
+        },
+        "maxSpillAge": {
+          "type": "string",
+          "description": "A stored message not delivered within this age is dropped as expired by the receiving actor\n(it becomes the message's ttl). Unset or zero = no age limit beyond the message's own ttl."
+        }
+      },
+      "description": "Reliable-send policy for REMOTE targets. A local target is always delivered directly and a\nfull local mailbox is returned to the caller, never stored."
+    },
     "DemonitorActorRequest": {
       "type": "object",
       "properties": {
@@ -13541,6 +13565,40 @@
       },
       "description": "## Purpose\nRuntime information about the PlexSpaces framework version and build.\nAuto-populated at build time from Cargo.toml.",
       "title": "Framework information"
+    },
+    "GatewayConfig": {
+      "type": "object",
+      "properties": {
+        "wsUrl": {
+          "type": "string",
+          "description": "WebSocket URL of the leader, e.g. \"wss://leader.example:8001/ws\"."
+        },
+        "jwtTokenFile": {
+          "type": "string",
+          "description": "File holding the JWT for the leader. It is read on every (re)connect, so a rotated or\nrefreshed token (for example a mounted Kubernetes secret) is used without a restart.\nEmpty: the leader runs without authentication."
+        },
+        "tenantId": {
+          "type": "string",
+          "description": "Tenant of the node. The node's id becomes `thin:{tenant_id}:{node.id}`, the id the leader\nnames the session by, so the leader's actors can address this node. It is also sent as the\n`x-tenant-id` upgrade header, which the leader reads only with authentication off; with it on\nthe token names the tenant and the leader refuses a different one."
+        },
+        "reconnectInitialDelay": {
+          "type": "string",
+          "description": "First wait before reconnecting after the session is lost (default 1s). The wait doubles with\nrandom jitter up to `reconnect_max_delay`."
+        },
+        "reconnectMaxDelay": {
+          "type": "string",
+          "description": "Longest wait between reconnect attempts (default 30s)."
+        },
+        "metricsReportInterval": {
+          "type": "string",
+          "description": "How often the node sends its metrics (Prometheus text) to the leader over the session\n(default 15s). A node without a listener has no `/metrics` port; the leader serves these\nseries on its own endpoint, labelled `thin_node`. Unset or the default: on; there is no off\nswitch, a worker's series are its only way out."
+        }
+      },
+      "description": "How a thin node reaches its leader.\n\nThe node opens ONE outbound WebSocket and every send, reply and heartbeat rides it in both\ndirections, so the node can sit behind a firewall and accept no inbound connection\n(docs/websocket.md). The leader routes the node's sends to any other node.",
+      "required": [
+        "wsUrl",
+        "tenantId"
+      ]
     },
     "GeneratePresignedUrlBody": {
       "type": "object",
@@ -15665,6 +15723,10 @@
         "idempotency": {
           "$ref": "#/definitions/IdempotencyConfig",
           "description": "Idempotency store configuration for this mailbox.\nIdempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup\n(the default). There is no node-level setting to inherit."
+        },
+        "blockTimeout": {
+          "type": "string",
+          "description": "Longest a send waits for space under BACKPRESSURE_STRATEGY_BLOCK before failing with\nMailboxFull. Unset or zero = 5 s. Ignored by the other strategies."
         }
       },
       "description": "Configuration for actor mailboxes. Controls capacity, ordering, backpressure, and idempotency.",
@@ -17366,6 +17428,10 @@
         "channelProvider": {
           "type": "string",
           "description": "Channel provider holding the outbox rows. Empty = the node's shared database."
+        },
+        "delivery": {
+          "$ref": "#/definitions/DeliveryPolicy",
+          "description": "Reliable-send policy for remote targets (circuit breaker per node, spill mode and cap).\nUnset = default breaker (5 failures, 30 s) and spill when unavailable. Applies to the\nregistry even when `enabled` is false: the breaker guards every remote send."
         }
       },
       "description": "Settings of the node outbox relay (`runtime.outbox`).\n\n## Design Decisions\nOne outbox channel per destination node. A wake (enqueue or reachability event) starts work at\nonce; `poll_interval_ms` is the safety-net sweep, so a lost wake costs latency, never messages."
@@ -19085,6 +19151,14 @@
         "taskQuota": {
           "$ref": "#/definitions/TaskQuotaConfig",
           "description": "Per-scope limits on background tasks; unset means every default of TaskQuotaConfig."
+        },
+        "gateway": {
+          "$ref": "#/definitions/GatewayConfig",
+          "description": "Connection of a thin node to its leader. Present = the node dials out after its services start."
+        },
+        "services": {
+          "$ref": "#/definitions/ServicesConfig",
+          "description": "Which services the node starts. Unset = the FULL profile (everything this node did before the\nsetting existed)."
         }
       },
       "description": "Defines runtime services (gRPC, health monitoring, security, blob storage,\nand unified storage backends).",
@@ -19829,6 +19903,38 @@
         "baseUrl"
       ]
     },
+    "ServiceProfile": {
+      "type": "string",
+      "enum": [
+        "SERVICE_PROFILE_UNSPECIFIED",
+        "SERVICE_PROFILE_FULL",
+        "SERVICE_PROFILE_THIN_WORKER"
+      ],
+      "default": "SERVICE_PROFILE_UNSPECIFIED",
+      "description": "A named set of services.\n\n - SERVICE_PROFILE_UNSPECIFIED: Same as FULL.\n - SERVICE_PROFILE_FULL: Every service: the listener, SWIM and the object store.\n - SERVICE_PROFILE_THIN_WORKER: A node that dials out to its leader and listens on nothing: no listener and no SWIM; the\nobject store stays."
+    },
+    "ServicesConfig": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "$ref": "#/definitions/ServiceProfile",
+          "description": "The starting point. Unset = FULL."
+        },
+        "listener": {
+          "type": "boolean",
+          "description": "The single listening port: the gRPC server, the HTTP/WebSocket routes, blob REST and the\ndashboard. Off, the node listens on no port at all and needs `gateway` to be reachable.\nUnset = the profile's choice."
+        },
+        "swim": {
+          "type": "boolean",
+          "description": "Cluster membership probing (SWIM) and the connections to seed nodes. Unset = the profile's\nchoice."
+        },
+        "blob": {
+          "type": "boolean",
+          "description": "The object store service. A worker may need it, for example to fetch its configuration.\nUnset = the profile's choice."
+        }
+      },
+      "description": "Which services a node starts: a profile, and per-service overrides of it.\n\nA thin worker (docs/websocket.md, \"A node behind a firewall\") keeps the actor runtime, the\noutbox, the local stores and the object store, and drops what only serves inbound callers."
+    },
     "ServingStatus": {
       "type": "string",
       "enum": [
@@ -20423,6 +20529,16 @@
           }
         }
       }
+    },
+    "SpillMode": {
+      "type": "string",
+      "enum": [
+        "SPILL_MODE_UNSPECIFIED",
+        "SPILL_MODE_WHEN_UNAVAILABLE",
+        "SPILL_MODE_NEVER"
+      ],
+      "default": "SPILL_MODE_UNSPECIFIED",
+      "description": "What a reliable send does with a message for a remote node it cannot reach.\n\n - SPILL_MODE_WHEN_UNAVAILABLE: Store the message in the outbox while the node's circuit is open or a backlog exists.\n - SPILL_MODE_NEVER: Never store: an unreachable node is an error for the caller."
     },
     "SqliteBackendConfig": {
       "type": "object",

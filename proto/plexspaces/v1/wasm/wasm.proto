@@ -32,6 +32,7 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/wasm/wasm;plexspaces_wasm_v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -308,6 +309,7 @@ message WasmError {
 service WasmRuntimeService {
   // Compile and cache a module on the receiving node. Re-deploying identical bytes is a no-op.
   rpc DeployModule(DeployWasmModuleRequest) returns (DeployWasmModuleResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN, max_request_bytes: 135266304 };
     option (google.api.http) = {
       post: "/api/v1/wasm/modules"
       body: "*"

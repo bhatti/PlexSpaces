@@ -121,7 +121,7 @@ impl Node {
             inputs.token_repo,
         );
         Ok(crate::http_serve::limit_body_idle(
-            Self::with_gateway_auth(http_routes, gateway_state),
+            Self::with_gateway_auth(http_routes, gateway_state, inputs.policies),
             crate::http_serve::REST_BODY_IDLE_TIMEOUT,
         ))
     }
@@ -287,10 +287,17 @@ impl Node {
     fn with_gateway_auth(
         http_routes: axum::Router,
         gateway_state: crate::http_gateway::HttpGatewayState,
+        policies: crate::grpc_auth::AccessPolicies,
     ) -> axum::Router {
         use plexspaces_dashboard::create_dashboard_router;
         crate::http_gateway::log_public_routes();
-        let merged = http_routes.merge(create_dashboard_router().with_state(gateway_state.clone()));
+        let dashboard = crate::http_routes::policy_gate::gate_dashboard(
+            create_dashboard_router().with_state(gateway_state.clone()),
+            policies,
+            gateway_state.1,
+            gateway_state.2.is_some(),
+        );
+        let merged = http_routes.merge(dashboard);
         merged.layer(axum::middleware::from_fn_with_state(
             gateway_state,
             crate::http_gateway::http_auth_middleware,
@@ -302,6 +309,7 @@ impl Node {
     fn with_gateway_auth(
         http_routes: axum::Router,
         gateway_state: crate::http_gateway::HttpGatewayState,
+        _policies: crate::grpc_auth::AccessPolicies,
     ) -> axum::Router {
         crate::http_gateway::log_public_routes();
         http_routes.layer(axum::middleware::from_fn_with_state(
@@ -396,7 +404,11 @@ mod tests {
             Some(Arc::new(TracingControlServiceImpl::new())),
         );
         let probe = axum::Router::new().route(PROBE_PATH, axum::routing::get(echo_identity));
-        Node::with_gateway_auth(routes.merge(probe), state)
+        Node::with_gateway_auth(
+            routes.merge(probe),
+            state,
+            crate::grpc_auth::AccessPolicies::default(),
+        )
     }
 
     async fn answer(router: &axum::Router, req: axum::extract::Request) -> (StatusCode, String) {

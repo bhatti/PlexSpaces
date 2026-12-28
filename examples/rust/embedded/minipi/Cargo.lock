@@ -3564,7 +3564,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plexspaces-actor"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-application"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-channel"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3682,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-common"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3707,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-dashboard"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-db"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "plexspaces-common",
  "sqlx",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-elastic-pool"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "metrics",
@@ -3761,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-facet"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "futures",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-http-client"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "metrics",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-node"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3910,7 +3910,9 @@ dependencies = [
  "plexspaces-tuplespace",
  "plexspaces-wasm-runtime",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
+ "prost-reflect",
  "prost-types",
  "rand 0.8.8",
  "regex",
@@ -3939,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-proto"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3995,6 +3997,7 @@ dependencies = [
  "plexspaces-sdk-macros",
  "plexspaces-service-traits",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
  "prost-types",
  "serde",
@@ -4019,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-service-traits"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4037,7 +4040,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-services"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4049,7 +4052,6 @@ dependencies = [
  "futures",
  "hex",
  "jsonwebtoken",
- "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "object_store",
@@ -4094,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-tuplespace"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4166,6 +4168,23 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "ulid",
+]
+
+[[package]]
+name = "plexspaces-ws-session"
+version = "0.2.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "metrics",
+ "plexspaces-common",
+ "plexspaces-proto",
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
  "ulid",
 ]
 
@@ -4278,6 +4297,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-reflect"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
+dependencies = [
+ "prost",
+ "prost-types",
 ]
 
 [[package]]

@@ -48,6 +48,22 @@ class OutboundTransport(betterproto.Enum):
     CHANNEL = 3
 
 
+class ServiceProfile(betterproto.Enum):
+    """A named set of services."""
+
+    UNSPECIFIED = 0
+    """Same as FULL."""
+
+    FULL = 1
+    """Every service: the listener, SWIM and the object store."""
+
+    THIN_WORKER = 2
+    """
+    A node that dials out to its leader and listens on nothing: no listener and no SWIM; the
+     object store stays.
+    """
+
+
 class GrpcCompressionMode(betterproto.Enum):
     """
     How a node uses gRPC message compression (tonic transport feature, negotiated per call
@@ -958,6 +974,17 @@ class RuntimeConfig(betterproto.Message):
     Per-scope limits on background tasks; unset means every default of TaskQuotaConfig.
     """
 
+    gateway: "GatewayConfig" = betterproto.message_field(29)
+    """
+    Connection of a thin node to its leader. Present = the node dials out after its services start.
+    """
+
+    services: "ServicesConfig" = betterproto.message_field(30)
+    """
+    Which services the node starts. Unset = the FULL profile (everything this node did before the
+     setting existed).
+    """
+
 
 @dataclass(eq=False, repr=False)
 class OutboxRuntimeConfig(betterproto.Message):
@@ -999,6 +1026,13 @@ class OutboxRuntimeConfig(betterproto.Message):
     channel_provider: str = betterproto.string_field(8)
     """
     Channel provider holding the outbox rows. Empty = the node's shared database.
+    """
+
+    delivery: "__outbox_v1__.DeliveryPolicy" = betterproto.message_field(9)
+    """
+    Reliable-send policy for remote targets (circuit breaker per node, spill mode and cap).
+     Unset = default breaker (5 failures, 30 s) and spill when unavailable. Applies to the
+     registry even when `enabled` is false: the breaker guards every remote send.
     """
 
 
@@ -1262,6 +1296,84 @@ class StaticDirMount(betterproto.Message):
 
     fs_path: str = betterproto.string_field(2)
     """Local filesystem directory to serve (must exist at startup)"""
+
+
+@dataclass(eq=False, repr=False)
+class GatewayConfig(betterproto.Message):
+    """
+    How a thin node reaches its leader.
+
+     The node opens ONE outbound WebSocket and every send, reply and heartbeat rides it in both
+     directions, so the node can sit behind a firewall and accept no inbound connection
+     (docs/websocket.md). The leader routes the node's sends to any other node.
+    """
+
+    ws_url: str = betterproto.string_field(1)
+    """WebSocket URL of the leader, e.g. "wss://leader.example:8001/ws"."""
+
+    jwt_token_file: str = betterproto.string_field(2)
+    """
+    File holding the JWT for the leader. It is read on every (re)connect, so a rotated or
+     refreshed token (for example a mounted Kubernetes secret) is used without a restart.
+     Empty: the leader runs without authentication.
+    """
+
+    tenant_id: str = betterproto.string_field(3)
+    """
+    Tenant of the node. The node's id becomes `thin:{tenant_id}:{node.id}`, the id the leader
+     names the session by, so the leader's actors can address this node. It is also sent as the
+     `x-tenant-id` upgrade header, which the leader reads only with authentication off; with it on
+     the token names the tenant and the leader refuses a different one.
+    """
+
+    reconnect_initial_delay: timedelta = betterproto.message_field(4)
+    """
+    First wait before reconnecting after the session is lost (default 1s). The wait doubles with
+     random jitter up to `reconnect_max_delay`.
+    """
+
+    reconnect_max_delay: timedelta = betterproto.message_field(5)
+    """Longest wait between reconnect attempts (default 30s)."""
+
+    metrics_report_interval: timedelta = betterproto.message_field(6)
+    """
+    How often the node sends its metrics (Prometheus text) to the leader over the session
+     (default 15s). A node without a listener has no `/metrics` port; the leader serves these
+     series on its own endpoint, labelled `thin_node`. Unset or the default: on; there is no off
+     switch, a worker's series are its only way out.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class ServicesConfig(betterproto.Message):
+    """
+    Which services a node starts: a profile, and per-service overrides of it.
+
+     A thin worker (docs/websocket.md, "A node behind a firewall") keeps the actor runtime, the
+     outbox, the local stores and the object store, and drops what only serves inbound callers.
+    """
+
+    profile: "ServiceProfile" = betterproto.enum_field(1)
+    """The starting point. Unset = FULL."""
+
+    listener: Optional[bool] = betterproto.bool_field(2, optional=True)
+    """
+    The single listening port: the gRPC server, the HTTP/WebSocket routes, blob REST and the
+     dashboard. Off, the node listens on no port at all and needs `gateway` to be reachable.
+     Unset = the profile's choice.
+    """
+
+    swim: Optional[bool] = betterproto.bool_field(3, optional=True)
+    """
+    Cluster membership probing (SWIM) and the connections to seed nodes. Unset = the profile's
+     choice.
+    """
+
+    blob: Optional[bool] = betterproto.bool_field(4, optional=True)
+    """
+    The object store service. A worker may need it, for example to fetch its configuration.
+     Unset = the profile's choice.
+    """
 
 
 @dataclass(eq=False, repr=False)

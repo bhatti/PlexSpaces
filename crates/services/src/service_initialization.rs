@@ -542,6 +542,10 @@ fn register_journaling_facet_factories(
 ) {
     registry.register("virtual_actor".into(), Arc::new(VirtualActorFacetFactory));
     registry.register(
+        plexspaces_facet::RBAC_FACET_TYPE.into(),
+        Arc::new(plexspaces_facet::RbacFacetFactory),
+    );
+    registry.register(
         "durability".into(),
         Arc::new(DurabilityFacetFactory::new(stores.journal_storage.clone())),
     );

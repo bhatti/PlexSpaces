@@ -44,6 +44,7 @@ import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/tuplespace/tuplespace_storage.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/tuplespace;plexspaces_tuplespace_v1";
 option java_multiple_files = true;
@@ -524,6 +525,7 @@ service TupleSpaceService {
 
   // Write tuples
   rpc Write(WriteRequest) returns (WriteResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/tuples"
       body: "*"
@@ -537,6 +539,7 @@ service TupleSpaceService {
 
   // Read tuples (blocking and non-blocking)
   rpc Read(ReadRequest) returns (ReadResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/read"
       body: "*"
@@ -550,6 +553,7 @@ service TupleSpaceService {
 
   // Take tuples (read and remove)
   rpc Take(ReadRequest) returns (ReadResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/take"
       body: "*"
@@ -563,6 +567,7 @@ service TupleSpaceService {
 
   // Count matching tuples
   rpc Count(CountRequest) returns (CountResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/count"
       body: "*"
@@ -576,6 +581,7 @@ service TupleSpaceService {
 
   // Check if tuples exist
   rpc Exists(ExistsRequest) returns (ExistsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/exists"
       body: "*"
@@ -591,6 +597,7 @@ service TupleSpaceService {
 
   // Subscribe to tuple events
   rpc Subscribe(SubscribeRequest) returns (SubscribeResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/subscriptions"
       body: "*"
@@ -604,6 +611,7 @@ service TupleSpaceService {
 
   // Unsubscribe from tuple events
   rpc Unsubscribe(UnsubscribeRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/tuplespace/subscriptions/{subscription_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Unsubscribe from Events"
@@ -614,6 +622,7 @@ service TupleSpaceService {
 
   // Begin transaction
   rpc BeginTransaction(BeginTransactionRequest) returns (BeginTransactionResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/transactions"
       body: "*"
@@ -627,6 +636,7 @@ service TupleSpaceService {
 
   // Commit transaction
   rpc CommitTransaction(CommitTransactionRequest) returns (CommitTransactionResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/transactions/{transaction_id}/commit"
       body: "*"
@@ -640,6 +650,7 @@ service TupleSpaceService {
 
   // Abort transaction
   rpc AbortTransaction(AbortTransactionRequest) returns (AbortTransactionResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/transactions/{transaction_id}/abort"
       body: "*"
@@ -653,6 +664,7 @@ service TupleSpaceService {
 
   // Clear tuplespace
   rpc Clear(plexspaces.common.v1.Empty) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {delete: "/api/v1/tuplespace/tuples"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Clear TupleSpace"
@@ -663,6 +675,7 @@ service TupleSpaceService {
 
   // Renew tuple lease
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/tuplespace/tuples/{tuple_id}/renew-lease"
       body: "*"
@@ -676,6 +689,7 @@ service TupleSpaceService {
 
   // Get storage statistics for monitoring and capacity planning.
   rpc GetStats(plexspaces.common.v1.Empty) returns (GetStatsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/tuplespace/stats"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Storage Statistics"

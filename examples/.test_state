@@ -1,4 +1,4 @@
-LAST_KEY=typescript/apps/ws_chat_room
+LAST_KEY=typescript/apps/streaming_pipeline
 LAST_LANG=typescript
-LAST_EXAMPLE=apps/ws_chat_room
-LAST_STATUS=PASSED
+LAST_EXAMPLE=apps/streaming_pipeline
+LAST_STATUS=FAILED

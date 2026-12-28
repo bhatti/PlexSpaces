@@ -54,6 +54,7 @@ import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/mailbox/mailbox.proto";
 import "plexspaces/v1/supervision/supervision.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/actors/actor_runtime;plexspaces_actor_v1";
 option java_multiple_files = true;
@@ -1824,6 +1825,7 @@ service ActorService {
   // rate-limits per caller. `actor_id` is optional: if empty the server generates a ULID. Returns a
   // canonical actor reference that works for tell/ask from any node.
   rpc SpawnActor(SpawnActorRequest) returns (SpawnActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       post: "/api/v1/actors/spawn"
       body: "*"
@@ -1836,6 +1838,7 @@ service ActorService {
   }
 
   rpc SpawnActors(SpawnActorsRequest) returns (SpawnActorsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/actors/spawn-batch"
       body: "*"
@@ -1849,6 +1852,7 @@ service ActorService {
 
   // Get an actor by ID
   rpc GetActor(GetActorRequest) returns (GetActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/actors/{actor_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Actor"
@@ -1859,6 +1863,7 @@ service ActorService {
 
   // List actors with filtering
   rpc ListActors(ListActorsRequest) returns (ListActorsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/actors"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List Actors"
@@ -1869,6 +1874,7 @@ service ActorService {
 
   // Send message to an actor using tell semantics
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       post: "/api/v1/actors/{namespace}/{actor_type}"
       body: "*"
@@ -1887,6 +1893,7 @@ service ActorService {
   // Stream messages for high-throughput scenarios (Erlang-inspired)
   // Use this for bulk message passing or event streaming
   rpc StreamMessages(stream StreamMessageRequest) returns (stream StreamMessageResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Stream Messages"
       description: "Bidirectional streaming for high-throughput message passing"
@@ -1896,6 +1903,7 @@ service ActorService {
 
   // Delete an actor
   rpc DeleteActor(DeleteActorRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {delete: "/api/v1/actors/{actor_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Delete Actor"
@@ -1913,6 +1921,7 @@ service ActorService {
   // (through tell/SendMessage if the supervisor is remote). Returns `monitor_ref` for
   // DemonitorActor. See MonitorActorRequest for `supervisor_callback`.
   rpc MonitorActor(MonitorActorRequest) returns (MonitorActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Monitor Actor"
       description: "Establish monitoring link to actor (Erlang-style)"
@@ -1925,6 +1934,7 @@ service ActorService {
   // Deletes the monitor entry on the node hosting `actor_id`. Used when the supervisor
   // calls demonitor on a **remote** monitored actor; local demonitor uses the registry directly.
   rpc DemonitorActor(DemonitorActorRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Demonitor Actor"
       description: "Cancel a monitor on the node hosting the monitored actor"
@@ -1935,6 +1945,7 @@ service ActorService {
   // Link two actors (Erlang link/1): if either dies abnormally the other dies too. Links are
   // two-way and ignore "normal" shutdowns.
   rpc LinkActor(LinkActorRequest) returns (LinkActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       post: "/api/v1/actors/{actor_id}/links"
       body: "*"
@@ -1951,6 +1962,7 @@ service ActorService {
   // Removes the bidirectional link between two actors. After unlinking,
   // actors can die independently without cascading failures.
   rpc UnlinkActor(UnlinkActorRequest) returns (UnlinkActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {delete: "/api/v1/actors/{actor_id}/links/{linked_actor_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Unlink Actor"
@@ -1964,6 +1976,7 @@ service ActorService {
   // The receiver records only its local half and never calls back, so the originator can hold
   // the pair for the whole call. Node-to-node only (system scope), never reachable by tenants.
   rpc PeerLinkActor(LinkActorRequest) returns (LinkActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_DELEGATED };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Peer Link Actor"
       description: "Internal: record the local half of a link set up by a peer node"
@@ -1973,6 +1986,7 @@ service ActorService {
 
   // Internal: the remote half of an unlink a peer node performed (see PeerLinkActor).
   rpc PeerUnlinkActor(UnlinkActorRequest) returns (UnlinkActorResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_DELEGATED };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Peer Unlink Actor"
       description: "Internal: remove the local half of a link removed by a peer node"
@@ -1984,6 +1998,7 @@ service ActorService {
   // `ActorRegistry::tell`. The main monitor path is the `__DOWN__` mailbox message; user code does
   // not call this. `reason` is "normal" or an error message.
   rpc NotifyActorDown(ActorDownNotification) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_DELEGATED };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Notify Actor Down"
       description: "Internal: Notify supervisor that monitored actor terminated"
@@ -1994,6 +2009,7 @@ service ActorService {
   // Check whether a virtual actor exists without activating it. Returns `exists` (virtual or
   // active), `is_active` (in memory now) and `is_virtual` (has the VirtualActorFacet).
   rpc CheckActorExists(CheckActorExistsRequest) returns (CheckActorExistsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/actors/{actor_id}/exists"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Check Actor Exists"
@@ -2006,6 +2022,7 @@ service ActorService {
   // in one call instead of many CheckActorExists calls. Used by the stale-monitor GC and health
   // checks; NOT_FOUND means the actor was deregistered.
   rpc GetActorStates(GetActorStatesRequest) returns (GetActorStatesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       post: "/api/v1/actors/states"
       body: "*"
@@ -2025,6 +2042,7 @@ service ActorService {
   // claims; with it off, local test clients may supply it out of band.
   // Path: `/api/v1/actors/{namespace}/{actor_type}`.
   rpc AskReply(AskReplyRequest) returns (AskReplyResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       get: "/api/v1/actors/{namespace}/{actor_type}"
       additional_bindings: {get: "/api/v1/actors/{namespace}/{actor_type}/ask"}
@@ -2048,6 +2066,7 @@ service ActorService {
   // ACTOR GROUPS (data-parallel sharding). See docs/ACTOR_GROUPS_DESIGN.md.
   // ============================================================================
   rpc CreateShardGroup(CreateShardGroupRequest) returns (CreateShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups"
       body: "*"
@@ -2059,6 +2078,7 @@ service ActorService {
     };
   }
   rpc DeleteShardGroup(DeleteShardGroupRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/shard-groups/{group_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Delete Shard Group"
@@ -2067,6 +2087,7 @@ service ActorService {
     };
   }
   rpc GetShardGroup(GetShardGroupRequest) returns (GetShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/shard-groups/{group_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Shard Group"
@@ -2075,6 +2096,7 @@ service ActorService {
     };
   }
   rpc ListShardGroups(ListShardGroupsRequest) returns (ListShardGroupsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/shard-groups"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List Shard Groups"
@@ -2083,6 +2105,7 @@ service ActorService {
     };
   }
   rpc ScaleShardGroup(ScaleShardGroupRequest) returns (ScaleShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:scale"
       body: "*"
@@ -2094,6 +2117,7 @@ service ActorService {
     };
   }
   rpc SendToShard(SendToShardRequest) returns (SendToShardResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:send"
       body: "*"
@@ -2105,6 +2129,7 @@ service ActorService {
     };
   }
   rpc BroadcastShardGroup(BroadcastShardGroupRequest) returns (BroadcastShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:broadcast"
       body: "*"
@@ -2116,6 +2141,7 @@ service ActorService {
     };
   }
   rpc ReduceShardGroup(ReduceShardGroupRequest) returns (ReduceShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:reduce"
       body: "*"
@@ -2127,6 +2153,7 @@ service ActorService {
     };
   }
   rpc AllReduceShardGroup(AllReduceShardGroupRequest) returns (AllReduceShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:allReduce"
       body: "*"
@@ -2138,6 +2165,7 @@ service ActorService {
     };
   }
   rpc BarrierShardGroup(BarrierShardGroupRequest) returns (BarrierShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:barrier"
       body: "*"
@@ -2149,6 +2177,7 @@ service ActorService {
     };
   }
   rpc ScatterGather(ScatterGatherRequest) returns (ScatterGatherResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:scatterGather"
       body: "*"
@@ -2161,6 +2190,7 @@ service ActorService {
   }
   // Bulk update: send update messages to multiple shards (DPA UpdateFunction)
   rpc BulkUpdateShardGroup(BulkUpdateShardGroupRequest) returns (BulkUpdateShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:bulkUpdate"
       body: "*"
@@ -2173,6 +2203,7 @@ service ActorService {
   }
   // Map: apply function to all shards in parallel (DPA Map operator)
   rpc MapShardGroup(MapShardGroupRequest) returns (MapShardGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/shard-groups/{group_id}:map"
       body: "*"

@@ -135,6 +135,9 @@ const (
 	BackpressureStrategy_BACKPRESSURE_STRATEGY_DROP_OLDEST BackpressureStrategy = 2
 	// Drop the incoming message (silently accept but discard)
 	BackpressureStrategy_BACKPRESSURE_STRATEGY_DROP_NEWEST BackpressureStrategy = 3
+	// Wait for space, up to the mailbox's block_timeout, then fail like ERROR. The sender is
+	// slowed to the consumer's pace (Go-channel style) without an unbounded stall.
+	BackpressureStrategy_BACKPRESSURE_STRATEGY_BLOCK BackpressureStrategy = 4
 )
 
 // Enum value maps for BackpressureStrategy.
@@ -144,12 +147,14 @@ var (
 		1: "BACKPRESSURE_STRATEGY_ERROR",
 		2: "BACKPRESSURE_STRATEGY_DROP_OLDEST",
 		3: "BACKPRESSURE_STRATEGY_DROP_NEWEST",
+		4: "BACKPRESSURE_STRATEGY_BLOCK",
 	}
 	BackpressureStrategy_value = map[string]int32{
 		"BACKPRESSURE_STRATEGY_UNSPECIFIED": 0,
 		"BACKPRESSURE_STRATEGY_ERROR":       1,
 		"BACKPRESSURE_STRATEGY_DROP_OLDEST": 2,
 		"BACKPRESSURE_STRATEGY_DROP_NEWEST": 3,
+		"BACKPRESSURE_STRATEGY_BLOCK":       4,
 	}
 )
 
@@ -1547,8 +1552,13 @@ type RequestContext struct {
 	// nothing (fail closed) unless the context is admin (all namespaces of its own tenant).
 	// See RequestContextExt::authorize_namespace.
 	AllowedNamespaces []string `protobuf:"bytes,12,rep,name=allowed_namespaces,json=allowedNamespaces,proto3" json:"allowed_namespaces,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Roles of the caller (the JWT `roles` claim, stamped by the auth layers as `x-user-roles`).
+	// Only meaningful when auth_enabled is true; empty otherwise. Methods that name roles in
+	// `plexspaces.security.v1.access` are checked against the verified claim by the auth layer; a
+	// handler reads this list for finer rules. Never forwarded to a peer node.
+	Roles         []string `protobuf:"bytes,13,rep,name=roles,proto3" json:"roles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RequestContext) Reset() {
@@ -1661,6 +1671,13 @@ func (x *RequestContext) GetAuthEnabled() bool {
 func (x *RequestContext) GetAllowedNamespaces() []string {
 	if x != nil {
 		return x.AllowedNamespaces
+	}
+	return nil
+}
+
+func (x *RequestContext) GetRoles() []string {
+	if x != nil {
+		return x.Roles
 	}
 	return nil
 }
@@ -2217,7 +2234,7 @@ const file_plexspaces_v1_common_common_proto_rawDesc = "" +
 	"disk_bytes\x18\x03 \x01(\x04R\tdiskBytes\x12\x1b\n" +
 	"\tgpu_count\x18\x04 \x01(\rR\bgpuCount\x12\"\n" +
 	"\bgpu_type\x18\x05 \x01(\tB\a\xbaH\x04r\x02\x18@R\agpuType:P\x92AM\n" +
-	"K*\x16Resource Specification21CPU, memory, disk, and GPU resource specification\"\x90\x06\n" +
+	"K*\x16Resource Specification21CPU, memory, disk, and GPU resource specification\"\xa6\x06\n" +
 	"\x0eRequestContext\x12)\n" +
 	"\ttenant_id\x18\x01 \x01(\tB\f\xe0A\x02\xbaH\x06r\x04\x10\x01\x18@R\btenantId\x12%\n" +
 	"\tnamespace\x18\x02 \x01(\tB\a\xbaH\x04r\x02\x18 R\tnamespace\x12!\n" +
@@ -2232,7 +2249,8 @@ const file_plexspaces_v1_common_common_proto_rawDesc = "" +
 	"\binternal\x18\t \x01(\bR\binternal\x12!\n" +
 	"\fauth_enabled\x18\n" +
 	" \x01(\bR\vauthEnabled\x12-\n" +
-	"\x12allowed_namespaces\x18\f \x03(\tR\x11allowedNamespaces\x1a;\n" +
+	"\x12allowed_namespaces\x18\f \x03(\tR\x11allowedNamespaces\x12\x14\n" +
+	"\x05roles\x18\r \x03(\tR\x05roles\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
@@ -2287,12 +2305,13 @@ const file_plexspaces_v1_common_common_proto_rawDesc = "" +
 	"\x1fACTIVATION_STRATEGY_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18ACTIVATION_STRATEGY_LAZY\x10\x01\x12\x1d\n" +
 	"\x19ACTIVATION_STRATEGY_EAGER\x10\x02\x12\x1f\n" +
-	"\x1bACTIVATION_STRATEGY_PREWARM\x10\x03*\xac\x01\n" +
+	"\x1bACTIVATION_STRATEGY_PREWARM\x10\x03*\xcd\x01\n" +
 	"\x14BackpressureStrategy\x12%\n" +
 	"!BACKPRESSURE_STRATEGY_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bBACKPRESSURE_STRATEGY_ERROR\x10\x01\x12%\n" +
 	"!BACKPRESSURE_STRATEGY_DROP_OLDEST\x10\x02\x12%\n" +
-	"!BACKPRESSURE_STRATEGY_DROP_NEWEST\x10\x03*n\n" +
+	"!BACKPRESSURE_STRATEGY_DROP_NEWEST\x10\x03\x12\x1f\n" +
+	"\x1bBACKPRESSURE_STRATEGY_BLOCK\x10\x04*n\n" +
 	"\bQoSLevel\x12\x19\n" +
 	"\x15QOS_LEVEL_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eQOS_LEVEL_NONE\x10\x01\x12\x19\n" +

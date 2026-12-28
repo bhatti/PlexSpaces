@@ -118,6 +118,7 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        ///
         pub async fn spawn_actors(
             &mut self,
             request: impl tonic::IntoRequest<super::SpawnActorsRequest>,
@@ -144,6 +145,8 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Get an actor by ID
+*/
         pub async fn get_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::GetActorRequest>,
@@ -168,6 +171,8 @@ pub mod actor_service_client {
                 .insert(GrpcMethod::new("plexspaces.actor.v1.ActorService", "GetActor"));
             self.inner.unary(req, path, codec).await
         }
+        /** List actors with filtering
+*/
         pub async fn list_actors(
             &mut self,
             request: impl tonic::IntoRequest<super::ListActorsRequest>,
@@ -194,6 +199,8 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Send message to an actor using tell semantics
+*/
         pub async fn send_message(
             &mut self,
             request: impl tonic::IntoRequest<super::SendMessageRequest>,
@@ -220,6 +227,9 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Stream messages for high-throughput scenarios (Erlang-inspired)
+ Use this for bulk message passing or event streaming
+*/
         pub async fn stream_messages(
             &mut self,
             request: impl tonic::IntoStreamingRequest<
@@ -248,6 +258,8 @@ pub mod actor_service_client {
                 );
             self.inner.streaming(req, path, codec).await
         }
+        /** Delete an actor
+*/
         pub async fn delete_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::DeleteActorRequest>,
@@ -274,6 +286,12 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Monitor an actor from anywhere in the cluster.
+
+ The node hosting `actor_id` delivers `__DOWN__` to `supervisor_id`'s mailbox when it terminates
+ (through tell/SendMessage if the supervisor is remote). Returns `monitor_ref` for
+ DemonitorActor. See MonitorActorRequest for `supervisor_callback`.
+*/
         pub async fn monitor_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::MonitorActorRequest>,
@@ -300,6 +318,11 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Remove a monitor (Erlang demonitor/1 equivalent, location-transparent)
+
+ Deletes the monitor entry on the node hosting `actor_id`. Used when the supervisor
+ calls demonitor on a **remote** monitored actor; local demonitor uses the registry directly.
+*/
         pub async fn demonitor_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::DemonitorActorRequest>,
@@ -326,6 +349,9 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Link two actors (Erlang link/1): if either dies abnormally the other dies too. Links are
+ two-way and ignore "normal" shutdowns.
+*/
         pub async fn link_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::LinkActorRequest>,
@@ -352,6 +378,11 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Unlink two actors (Erlang unlink/1 equivalent)
+
+ Removes the bidirectional link between two actors. After unlinking,
+ actors can die independently without cascading failures.
+*/
         pub async fn unlink_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::UnlinkActorRequest>,
@@ -378,6 +409,11 @@ pub mod actor_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Internal: the remote half of a link a peer node set up.
+
+ The receiver records only its local half and never calls back, so the originator can hold
+ the pair for the whole call. Node-to-node only (system scope), never reachable by tenants.
+*/
         pub async fn peer_link_actor(
             &mut self,
             request: impl tonic::IntoRequest<super::LinkActorRequest>,
@@ -928,6 +964,7 @@ pub mod actor_service_server {
             tonic::Response<super::SpawnActorResponse>,
             tonic::Status,
         >;
+        ///
         async fn spawn_actors(
             &self,
             request: tonic::Request<super::SpawnActorsRequest>,
@@ -935,6 +972,8 @@ pub mod actor_service_server {
             tonic::Response<super::SpawnActorsResponse>,
             tonic::Status,
         >;
+        /** Get an actor by ID
+*/
         async fn get_actor(
             &self,
             request: tonic::Request<super::GetActorRequest>,
@@ -942,6 +981,8 @@ pub mod actor_service_server {
             tonic::Response<super::GetActorResponse>,
             tonic::Status,
         >;
+        /** List actors with filtering
+*/
         async fn list_actors(
             &self,
             request: tonic::Request<super::ListActorsRequest>,
@@ -949,6 +990,8 @@ pub mod actor_service_server {
             tonic::Response<super::ListActorsResponse>,
             tonic::Status,
         >;
+        /** Send message to an actor using tell semantics
+*/
         async fn send_message(
             &self,
             request: tonic::Request<super::SendMessageRequest>,
@@ -962,6 +1005,9 @@ pub mod actor_service_server {
             >
             + std::marker::Send
             + 'static;
+        /** Stream messages for high-throughput scenarios (Erlang-inspired)
+ Use this for bulk message passing or event streaming
+*/
         async fn stream_messages(
             &self,
             request: tonic::Request<tonic::Streaming<super::StreamMessageRequest>>,
@@ -969,6 +1015,8 @@ pub mod actor_service_server {
             tonic::Response<Self::StreamMessagesStream>,
             tonic::Status,
         >;
+        /** Delete an actor
+*/
         async fn delete_actor(
             &self,
             request: tonic::Request<super::DeleteActorRequest>,
@@ -976,6 +1024,12 @@ pub mod actor_service_server {
             tonic::Response<super::super::super::common::v1::Empty>,
             tonic::Status,
         >;
+        /** Monitor an actor from anywhere in the cluster.
+
+ The node hosting `actor_id` delivers `__DOWN__` to `supervisor_id`'s mailbox when it terminates
+ (through tell/SendMessage if the supervisor is remote). Returns `monitor_ref` for
+ DemonitorActor. See MonitorActorRequest for `supervisor_callback`.
+*/
         async fn monitor_actor(
             &self,
             request: tonic::Request<super::MonitorActorRequest>,
@@ -983,6 +1037,11 @@ pub mod actor_service_server {
             tonic::Response<super::MonitorActorResponse>,
             tonic::Status,
         >;
+        /** Remove a monitor (Erlang demonitor/1 equivalent, location-transparent)
+
+ Deletes the monitor entry on the node hosting `actor_id`. Used when the supervisor
+ calls demonitor on a **remote** monitored actor; local demonitor uses the registry directly.
+*/
         async fn demonitor_actor(
             &self,
             request: tonic::Request<super::DemonitorActorRequest>,
@@ -990,6 +1049,9 @@ pub mod actor_service_server {
             tonic::Response<super::super::super::common::v1::Empty>,
             tonic::Status,
         >;
+        /** Link two actors (Erlang link/1): if either dies abnormally the other dies too. Links are
+ two-way and ignore "normal" shutdowns.
+*/
         async fn link_actor(
             &self,
             request: tonic::Request<super::LinkActorRequest>,
@@ -997,6 +1059,11 @@ pub mod actor_service_server {
             tonic::Response<super::LinkActorResponse>,
             tonic::Status,
         >;
+        /** Unlink two actors (Erlang unlink/1 equivalent)
+
+ Removes the bidirectional link between two actors. After unlinking,
+ actors can die independently without cascading failures.
+*/
         async fn unlink_actor(
             &self,
             request: tonic::Request<super::UnlinkActorRequest>,
@@ -1004,6 +1071,11 @@ pub mod actor_service_server {
             tonic::Response<super::UnlinkActorResponse>,
             tonic::Status,
         >;
+        /** Internal: the remote half of a link a peer node set up.
+
+ The receiver records only its local half and never calls back, so the originator can hold
+ the pair for the whole call. Node-to-node only (system scope), never reachable by tenants.
+*/
         async fn peer_link_actor(
             &self,
             request: tonic::Request<super::LinkActorRequest>,

@@ -33,6 +33,7 @@ import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/node/node.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/metrics/metrics;plexspaces_metrics_v1";
 option java_multiple_files = true;
@@ -53,6 +54,7 @@ service MetricsService {
 
   // Export metrics in Prometheus text format
   rpc ExportPrometheus(ExportPrometheusRequest) returns (ExportPrometheusResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/metrics"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Export Prometheus Metrics"
@@ -63,6 +65,7 @@ service MetricsService {
 
   // Get current metric values (structured)
   rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_INTERNAL_OR_DELEGATED };
     option (google.api.http) = {get: "/api/v1/metrics"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Metrics"
@@ -73,6 +76,7 @@ service MetricsService {
 
   // List all registered metric definitions
   rpc ListMetricDefinitions(ListMetricDefinitionsRequest) returns (ListMetricDefinitionsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/metrics/definitions"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List Metric Definitions"
@@ -83,6 +87,7 @@ service MetricsService {
 
   // Record metric (for testing/manual recording)
   rpc RecordMetric(RecordMetricRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/metrics/record"
       body: "*"
@@ -96,6 +101,7 @@ service MetricsService {
 
   // R.E.D. metrics: message routing (rate, errors, duration) with namespace dimension
   rpc RecordMessageRouting(RecordMessageRoutingRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Record Message Routing Metrics"
       description: "Records message routing counters and latency histogram"
@@ -105,6 +111,7 @@ service MetricsService {
 
   // R.E.D. metrics: actor activation
   rpc RecordActorActivation(RecordActorActivationRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Record Actor Activation Metrics"
       description: "Records actor activation counters and duration"
@@ -114,6 +121,7 @@ service MetricsService {
 
   // R.E.D. metrics: channel operations
   rpc RecordChannelMetrics(RecordChannelMetricsRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Record Channel Metrics"
       description: "Records channel operation counters and latency"

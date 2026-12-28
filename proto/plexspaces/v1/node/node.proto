@@ -32,6 +32,7 @@ import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/node/release.proto";
 import "plexspaces/v1/security/security.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -419,6 +420,7 @@ message DiscoverNodesResponse {
 service NodeService {
   // Get release specification for a node
   rpc GetReleaseSpec(GetReleaseSpecRequest) returns (GetReleaseSpecResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/nodes/{node_id}/release-spec"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get release specification for node"
@@ -428,6 +430,7 @@ service NodeService {
 
   // Register one or more nodes (replaces connect_to)
   rpc RegisterNodes(RegisterNodesRequest) returns (RegisterNodesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/nodes:register"
       body: "*"
@@ -440,6 +443,7 @@ service NodeService {
 
   // Unregister a node
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {delete: "/api/v1/nodes/{node_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Unregister a node"
@@ -449,6 +453,7 @@ service NodeService {
 
   // List connected nodes (paginated)
   rpc ListConnectedNodes(ListConnectedNodesRequest) returns (ListConnectedNodesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/nodes"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List connected nodes"
@@ -458,6 +463,7 @@ service NodeService {
 
   // Stream connected nodes (for large clusters)
   rpc StreamConnectedNodes(StreamConnectedNodesRequest) returns (stream NodeRegistration) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/nodes:stream"
       body: "*"
@@ -466,6 +472,7 @@ service NodeService {
 
   // Get node metrics
   rpc GetMetrics(GetMetricsRequest) returns (NodeMetrics) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_INTERNAL };
     option (google.api.http) = {get: "/api/v1/nodes/{node_id}/metrics"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get node metrics"
@@ -475,6 +482,7 @@ service NodeService {
 
   // Calculate node capacity
   rpc CalculateCapacity(CalculateCapacityRequest) returns (NodeCapacity) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/nodes/{node_id}/capacity"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Calculate node capacity"
@@ -484,6 +492,7 @@ service NodeService {
 
   // List applications deployed on a node
   rpc ListNodeApplications(ListNodeApplicationsRequest) returns (ListNodeApplicationsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/nodes/{node_id}/applications"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List applications on node"
@@ -493,6 +502,7 @@ service NodeService {
 
   // Get node health status
   rpc GetHealth(GetHealthRequest) returns (GetHealthResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/nodes/{node_id}/health"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get node health"
@@ -502,6 +512,7 @@ service NodeService {
 
   // Send heartbeat (used by nodes to report liveness)
   rpc SendHeartbeat(SendHeartbeatRequest) returns (SendHeartbeatResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_INTERNAL };
     option (google.api.http) = {
       post: "/api/v1/nodes/{node_id}:heartbeat"
       body: "*"
@@ -514,6 +525,7 @@ service NodeService {
   // Direct ping - Primary failure detection
   // Used to check if a node is alive. Fast, low-overhead.
   rpc Ping(PingRequest) returns (PingResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_INTERNAL };
     option (google.api.http) = {
       post: "/api/v1/nodes:ping"
       body: "*"
@@ -528,6 +540,7 @@ service NodeService {
   // If direct ping fails, ask intermediary nodes to ping the suspect.
   // This reduces false positives from asymmetric network partitions.
   rpc PingReq(PingReqRequest) returns (PingReqResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY, node: NODE_ACCESS_INTERNAL };
     option (google.api.http) = {
       post: "/api/v1/nodes:ping-req"
       body: "*"
@@ -546,6 +559,7 @@ service NodeService {
   // Idempotent: an already-connected node succeeds. Partial success is normal: the response
   // maps node_id to address for the nodes that connected and lists the rest as failed.
   rpc ConnectNodes(ConnectNodesRequest) returns (ConnectNodesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/nodes:connect"
       body: "*"
@@ -579,6 +593,7 @@ service NodeService {
   // Idempotent: an unknown node succeeds. The remote node is not told; it notices through
   // SWIM timeouts. Partial success is normal.
   rpc DisconnectNodes(DisconnectNodesRequest) returns (DisconnectNodesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/nodes:disconnect"
       body: "*"

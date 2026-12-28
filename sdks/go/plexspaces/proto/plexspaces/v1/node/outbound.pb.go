@@ -16,6 +16,7 @@ import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	circuitbreaker "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/prv/circuitbreaker"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -685,7 +686,7 @@ var File_plexspaces_v1_node_outbound_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_node_outbound_proto_rawDesc = "" +
 	"\n" +
-	"!plexspaces/v1/node/outbound.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a2plexspaces/prv/circuitbreaker/circuitbreaker.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x87\x05\n" +
+	"!plexspaces/v1/node/outbound.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a2plexspaces/prv/circuitbreaker/circuitbreaker.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\x1a#plexspaces/v1/security/access.proto\"\x87\x05\n" +
 	"\x15ClientTransportPolicy\x12n\n" +
 	"\x0fconnect_timeout\x18\x01 \x01(\v2\x19.google.protobuf.DurationB*\x92A$2\"TCP/TLS connect handshake timeout.\xe0A\x01R\x0econnectTimeout\x12y\n" +
 	"\x0frequest_timeout\x18\x02 \x01(\v2\x19.google.protobuf.DurationB5\x92A/2-Per-request deadline including body transfer.\xe0A\x01R\x0erequestTimeout\x12<\n" +
@@ -750,12 +751,12 @@ const file_plexspaces_v1_node_outbound_proto_rawDesc = "" +
 	"\x1eOUTBOUND_TRANSPORT_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17OUTBOUND_TRANSPORT_HTTP\x10\x01\x12\x1b\n" +
 	"\x17OUTBOUND_TRANSPORT_GRPC\x10\x02\x12\x1e\n" +
-	"\x1aOUTBOUND_TRANSPORT_CHANNEL\x10\x032\xb0\x04\n" +
-	"\x12ServiceLinkService\x12\x85\x01\n" +
-	"\x0eAddServiceLink\x12).plexspaces.node.v1.AddServiceLinkRequest\x1a*.plexspaces.node.v1.AddServiceLinkResponse\"\x1c\x82\xd3\xe4\x93\x02\x16:\x01*\"\x11/v1/service-links\x12{\n" +
-	"\x11RemoveServiceLink\x12,.plexspaces.node.v1.RemoveServiceLinkRequest\x1a\x16.google.protobuf.Empty\" \x82\xd3\xe4\x93\x02\x1a*\x18/v1/service-links/{name}\x12\x89\x01\n" +
-	"\x0eGetServiceLink\x12).plexspaces.node.v1.GetServiceLinkRequest\x1a*.plexspaces.node.v1.GetServiceLinkResponse\" \x82\xd3\xe4\x93\x02\x1a\x12\x18/v1/service-links/{name}\x12\x88\x01\n" +
-	"\x10ListServiceLinks\x12+.plexspaces.node.v1.ListServiceLinksRequest\x1a,.plexspaces.node.v1.ListServiceLinksResponse\"\x19\x82\xd3\xe4\x93\x02\x13\x12\x11/v1/service-linksB\xe2\x01\n" +
+	"\x1aOUTBOUND_TRANSPORT_CHANNEL\x10\x032\xcb\x04\n" +
+	"\x12ServiceLinkService\x12\x8b\x01\n" +
+	"\x0eAddServiceLink\x12).plexspaces.node.v1.AddServiceLinkRequest\x1a*.plexspaces.node.v1.AddServiceLinkResponse\"\"\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x16:\x01*\"\x11/v1/service-links\x12\x81\x01\n" +
+	"\x11RemoveServiceLink\x12,.plexspaces.node.v1.RemoveServiceLinkRequest\x1a\x16.google.protobuf.Empty\"&\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x1a*\x18/v1/service-links/{name}\x12\x8f\x01\n" +
+	"\x0eGetServiceLink\x12).plexspaces.node.v1.GetServiceLinkRequest\x1a*.plexspaces.node.v1.GetServiceLinkResponse\"&\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02\x1a\x12\x18/v1/service-links/{name}\x12\x90\x01\n" +
+	"\x10ListServiceLinks\x12+.plexspaces.node.v1.ListServiceLinksRequest\x1a,.plexspaces.node.v1.ListServiceLinksResponse\"!\xa2\xbb\x18\x04\b\x03\x18\x02\x82\xd3\xe4\x93\x02\x13\x12\x11/v1/service-linksB\xe2\x01\n" +
 	"\x16com.plexspaces.node.v1B\rOutboundProtoP\x01ZOgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/node;nodev1\xa2\x02\x03PNX\xaa\x02\x12Plexspaces.Node.V1\xca\x02\x12Plexspaces\\Node\\V1\xe2\x02\x1ePlexspaces\\Node\\V1\\GPBMetadata\xea\x02\x14Plexspaces::Node::V1b\x06proto3"
 
 var (

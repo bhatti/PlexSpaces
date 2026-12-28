@@ -96,9 +96,6 @@ pub mod process_group_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /** Create a named group. The name must be unique within the tenant and namespace; creating an
- existing group is an error. Groups must exist before actors can join, and may be empty.
-*/
         pub async fn create_group(
             &mut self,
             request: impl tonic::IntoRequest<super::CreateGroupRequest>,
@@ -408,9 +405,6 @@ pub mod process_group_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with ProcessGroupServiceServer.
     #[async_trait]
     pub trait ProcessGroupService: std::marker::Send + std::marker::Sync + 'static {
-        /** Create a named group. The name must be unique within the tenant and namespace; creating an
- existing group is an error. Groups must exist before actors can join, and may be empty.
-*/
         async fn create_group(
             &self,
             request: tonic::Request<super::CreateGroupRequest>,

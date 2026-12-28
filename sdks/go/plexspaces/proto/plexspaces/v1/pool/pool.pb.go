@@ -31,6 +31,7 @@ package poolv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
@@ -2265,7 +2266,7 @@ var File_plexspaces_v1_pool_pool_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_pool_pool_proto_rawDesc = "" +
 	"\n" +
-	"\x1dplexspaces/v1/pool/pool.proto\x12\x12plexspaces.pool.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xdd\x05\n" +
+	"\x1dplexspaces/v1/pool/pool.proto\x12\x12plexspaces.pool.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#plexspaces/v1/security/access.proto\"\xdd\x05\n" +
 	"\n" +
 	"PoolConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
@@ -2466,21 +2467,20 @@ const file_plexspaces_v1_pool_pool_proto_rawDesc = "" +
 	"\x1aPOOL_ACTOR_STATE_AVAILABLE\x10\x00\x12\x19\n" +
 	"\x15POOL_ACTOR_STATE_BUSY\x10\x01\x12\x19\n" +
 	"\x15POOL_ACTOR_STATE_IDLE\x10\x02\x12\x1b\n" +
-	"\x17POOL_ACTOR_STATE_FAILED\x10\x032\xc5\n" +
+	"\x17POOL_ACTOR_STATE_FAILED\x10\x032\x83\v\n" +
+	"\vPoolService\x12{\n" +
 	"\n" +
-	"\vPoolService\x12u\n" +
+	"CreatePool\x12%.plexspaces.pool.v1.CreatePoolRequest\x1a&.plexspaces.pool.v1.CreatePoolResponse\"\x1e\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02\x12:\x01*\"\r/api/v1/pools\x12\x8a\x01\n" +
+	"\bCheckout\x12#.plexspaces.pool.v1.CheckoutRequest\x1a$.plexspaces.pool.v1.CheckoutResponse\"3\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02':\x01*\"\"/api/v1/pools/{pool_name}:checkout\x12\x86\x01\n" +
+	"\aCheckin\x12\".plexspaces.pool.v1.CheckinRequest\x1a#.plexspaces.pool.v1.CheckinResponse\"2\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02&:\x01*\"!/api/v1/pools/{pool_name}:checkin\x12\x84\x01\n" +
+	"\bGetStats\x12#.plexspaces.pool.v1.GetStatsRequest\x1a$.plexspaces.pool.v1.GetStatsResponse\"-\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02!\x12\x1f/api/v1/pools/{pool_name}/stats\x12~\n" +
+	"\x05Scale\x12 .plexspaces.pool.v1.ScaleRequest\x1a!.plexspaces.pool.v1.ScaleResponse\"0\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/api/v1/pools/{pool_name}:scale\x12\x9a\x01\n" +
+	"\fPauseScaling\x12'.plexspaces.pool.v1.PauseScalingRequest\x1a(.plexspaces.pool.v1.PauseScalingResponse\"7\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02+:\x01*\"&/api/v1/pools/{pool_name}:pauseScaling\x12\x9e\x01\n" +
+	"\rResumeScaling\x12(.plexspaces.pool.v1.ResumeScalingRequest\x1a).plexspaces.pool.v1.ResumeScalingResponse\"8\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02,:\x01*\"'/api/v1/pools/{pool_name}:resumeScaling\x12~\n" +
+	"\x05Drain\x12 .plexspaces.pool.v1.DrainRequest\x1a!.plexspaces.pool.v1.DrainResponse\"0\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/api/v1/pools/{pool_name}:drain\x12\x84\x01\n" +
 	"\n" +
-	"CreatePool\x12%.plexspaces.pool.v1.CreatePoolRequest\x1a&.plexspaces.pool.v1.CreatePoolResponse\"\x18\x82\xd3\xe4\x93\x02\x12:\x01*\"\r/api/v1/pools\x12\x84\x01\n" +
-	"\bCheckout\x12#.plexspaces.pool.v1.CheckoutRequest\x1a$.plexspaces.pool.v1.CheckoutResponse\"-\x82\xd3\xe4\x93\x02':\x01*\"\"/api/v1/pools/{pool_name}:checkout\x12\x80\x01\n" +
-	"\aCheckin\x12\".plexspaces.pool.v1.CheckinRequest\x1a#.plexspaces.pool.v1.CheckinResponse\",\x82\xd3\xe4\x93\x02&:\x01*\"!/api/v1/pools/{pool_name}:checkin\x12~\n" +
-	"\bGetStats\x12#.plexspaces.pool.v1.GetStatsRequest\x1a$.plexspaces.pool.v1.GetStatsResponse\"'\x82\xd3\xe4\x93\x02!\x12\x1f/api/v1/pools/{pool_name}/stats\x12x\n" +
-	"\x05Scale\x12 .plexspaces.pool.v1.ScaleRequest\x1a!.plexspaces.pool.v1.ScaleResponse\"*\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/api/v1/pools/{pool_name}:scale\x12\x94\x01\n" +
-	"\fPauseScaling\x12'.plexspaces.pool.v1.PauseScalingRequest\x1a(.plexspaces.pool.v1.PauseScalingResponse\"1\x82\xd3\xe4\x93\x02+:\x01*\"&/api/v1/pools/{pool_name}:pauseScaling\x12\x98\x01\n" +
-	"\rResumeScaling\x12(.plexspaces.pool.v1.ResumeScalingRequest\x1a).plexspaces.pool.v1.ResumeScalingResponse\"2\x82\xd3\xe4\x93\x02,:\x01*\"'/api/v1/pools/{pool_name}:resumeScaling\x12x\n" +
-	"\x05Drain\x12 .plexspaces.pool.v1.DrainRequest\x1a!.plexspaces.pool.v1.DrainResponse\"*\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/api/v1/pools/{pool_name}:drain\x12~\n" +
-	"\n" +
-	"DeletePool\x12%.plexspaces.pool.v1.DeletePoolRequest\x1a&.plexspaces.pool.v1.DeletePoolResponse\"!\x82\xd3\xe4\x93\x02\x1b*\x19/api/v1/pools/{pool_name}\x12\x8e\x01\n" +
-	"\rStreamMetrics\x12(.plexspaces.pool.v1.StreamMetricsRequest\x1a\x1f.plexspaces.pool.v1.PoolMetrics\"0\x82\xd3\xe4\x93\x02*\x12(/api/v1/pools/{pool_name}/metrics/stream0\x01B\xde\x01\n" +
+	"DeletePool\x12%.plexspaces.pool.v1.DeletePoolRequest\x1a&.plexspaces.pool.v1.DeletePoolResponse\"'\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02\x1b*\x19/api/v1/pools/{pool_name}\x12\x94\x01\n" +
+	"\rStreamMetrics\x12(.plexspaces.pool.v1.StreamMetricsRequest\x1a\x1f.plexspaces.pool.v1.PoolMetrics\"6\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02*\x12(/api/v1/pools/{pool_name}/metrics/stream0\x01B\xde\x01\n" +
 	"\x16com.plexspaces.pool.v1B\tPoolProtoP\x01ZOgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/pool;poolv1\xa2\x02\x03PPX\xaa\x02\x12Plexspaces.Pool.V1\xca\x02\x12Plexspaces\\Pool\\V1\xe2\x02\x1ePlexspaces\\Pool\\V1\\GPBMetadata\xea\x02\x14Plexspaces::Pool::V1b\x06proto3"
 
 var (

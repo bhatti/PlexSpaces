@@ -94,6 +94,7 @@ Use the SDK name in `#[gen_server_actor(facets = ["..."])]` or in `app-config.to
 | `http_client` | Outbound HTTP with allow-list and limits | `crates/facet/src/capabilities/http_client.rs` |
 | `secrets` | Secret lookup (values are masked in logs) | `crates/facet/src/capabilities/secrets.rs` |
 | `event_emitter` | Publishes `ActorEvent` to the event bus | `crates/facet/src/event_emitter.rs` |
+| `rbac` | Declares the roles of which a user must hold one to message the actor; the registry enforces it ([security](security.md#actor-roles-the-rbac-facet)) | `crates/facet/src/rbac_facet.rs` |
 
 The `timer` and `reminder` names are not in `crates/actor/src/facet_factories/`; they are created by their own code in `crates/journaling`. Capability facets give an actor its own handle to a node service. They share a tenant scope: an empty tenant or namespace is refused.
 

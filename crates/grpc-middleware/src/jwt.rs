@@ -219,14 +219,16 @@ impl JwtClaimsExt for JwtClaims {
     }
 }
 
-/// Identity headers an HTTP-to-gRPC bridge forwards: the tenant, the user, the admin flag and the
-/// namespace grant, a subset of [`IDENTITY_HEADERS`] (a test keeps it one). Roles and groups are
-/// not authorization inputs of the services; the node-caller marker and the call kind are set by
-/// the node, never copied from a request.
-const FORWARDED_IDENTITY_HEADERS: [&str; 4] = [
+/// Identity headers an HTTP-to-gRPC bridge forwards: the tenant, the user, the admin flag, the
+/// roles (an actor that requires a role is checked on the bridged call) and the namespace grant,
+/// a subset of [`IDENTITY_HEADERS`] (a test keeps it one). Groups are not authorization inputs
+/// of the services; the node-caller marker and the call kind are set by the node, never copied
+/// from a request.
+const FORWARDED_IDENTITY_HEADERS: [&str; 5] = [
     TENANT_HEADER,
     USER_ID_HEADER,
     ADMIN_HEADER,
+    ROLES_HEADER,
     plexspaces_actor::ALLOWED_NAMESPACES_HEADER,
 ];
 
@@ -586,8 +588,8 @@ mod tests {
         assert_eq!(to.get("x-admin").unwrap(), "false");
         assert_eq!(to.get("x-allowed-namespaces").unwrap(), "a");
         assert_eq!(to.get("x-namespace").unwrap(), "a");
+        assert_eq!(to.get("x-user-roles").unwrap(), "role");
         for dropped in [
-            "x-user-roles",
             "x-user-groups",
             "x-node-caller",
             "authorization",

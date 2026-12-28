@@ -16,6 +16,7 @@ import "google/protobuf/empty.proto";
 import "plexspaces/prv/circuitbreaker/circuitbreaker.proto";
 import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 
@@ -242,6 +243,7 @@ message ListServiceLinksResponse {
 service ServiceLinkService {
   // Add or replace a named service link.
   rpc AddServiceLink(AddServiceLinkRequest) returns (AddServiceLinkResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/v1/service-links"
       body: "*"
@@ -250,16 +252,19 @@ service ServiceLinkService {
 
   // Remove a service link by name.
   rpc RemoveServiceLink(RemoveServiceLinkRequest) returns (google.protobuf.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {delete: "/v1/service-links/{name}"};
   }
 
   // Get a single service link by name.
   rpc GetServiceLink(GetServiceLinkRequest) returns (GetServiceLinkResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {get: "/v1/service-links/{name}"};
   }
 
   // List all registered service links.
   rpc ListServiceLinks(ListServiceLinksRequest) returns (ListServiceLinksResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {get: "/v1/service-links"};
   }
 }

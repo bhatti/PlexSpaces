@@ -44,29 +44,89 @@ use syn::{parse_macro_input, Attribute, ImplItem, ItemImpl, ItemStruct};
 // Helper: Parse facets from attribute like `facets = ["durability", "timer"]`
 // ============================================================================
 
-fn parse_facets(attr: TokenStream) -> Vec<String> {
-    let mut facets = Vec::new();
-    if attr.is_empty() {
-        return facets;
+/// The string items of `key = ["a", "b"]` in an attribute, empty when `key` is absent. Each key
+/// is looked up on its own, so `states = [..], facets = [..]` and `facets = [..], roles = [..]`
+/// read the right list.
+fn list_attr(attr: &TokenStream, key: &str) -> Vec<String> {
+    let text = attr.to_string();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(key) {
+        let at = from + found;
+        from = at + key.len();
+        let word_start = text[..at]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+        let rest = text[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        if !word_start || !rest.starts_with('[') {
+            continue;
+        }
+        let Some(end) = rest.find(']') else {
+            return Vec::new();
+        };
+        return rest[1..end]
+            .split(',')
+            .map(|item| item.trim().trim_matches('"').trim_matches('\''))
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect();
     }
+    Vec::new()
+}
 
-    // Parse as Meta
-    let attr_str = attr.to_string();
-    if attr_str.contains("facets") {
-        // Extract facets = [...]
-        if let Some(start) = attr_str.find('[') {
-            if let Some(end) = attr_str.find(']') {
-                let facets_str = &attr_str[start + 1..end];
-                for facet in facets_str.split(',') {
-                    let facet = facet.trim().trim_matches('"').trim_matches('\'');
-                    if !facet.is_empty() {
-                        facets.push(facet.to_string());
-                    }
-                }
-            }
+fn parse_facets(attr: TokenStream) -> Vec<String> {
+    list_attr(&attr, "facets")
+}
+
+/// The roles of `roles = ["operator"]`: a verified user must hold one to message the actor.
+///
+/// Parsed with `syn`, and refused when malformed (not a list of string literals, empty), so a
+/// typo cannot leave an actor unguarded without a compile error.
+fn parse_roles(attr: &TokenStream) -> syn::Result<Vec<String>> {
+    use syn::punctuated::Punctuated;
+    use syn::{Expr, ExprLit, Lit, MetaNameValue, Token};
+
+    let pairs = match syn::parse::Parser::parse(
+        Punctuated::<MetaNameValue, Token![,]>::parse_terminated,
+        attr.clone(),
+    ) {
+        Ok(pairs) => pairs,
+        // Not `key = value` pairs: no `roles` key to read.
+        Err(_) => return Ok(Vec::new()),
+    };
+    let Some(pair) = pairs.iter().find(|pair| pair.path.is_ident("roles")) else {
+        return Ok(Vec::new());
+    };
+    let invalid = || syn::Error::new_spanned(&pair.value, "`roles` must be a non-empty list of role names, e.g. roles = [\"operator\"]");
+    let Expr::Array(array) = &pair.value else {
+        return Err(invalid());
+    };
+    let mut roles = Vec::new();
+    for element in &array.elems {
+        match element {
+            Expr::Lit(ExprLit { lit: Lit::Str(role), .. }) => roles.push(role.value()),
+            _ => return Err(invalid()),
         }
     }
-    facets
+    if roles.is_empty() {
+        return Err(invalid());
+    }
+    Ok(roles)
+}
+
+/// The `Actor::required_roles` override of an actor with `roles`, or nothing.
+fn gen_required_roles(roles: &[String]) -> TokenStream2 {
+    if roles.is_empty() {
+        return quote! {};
+    }
+    quote! {
+        fn required_roles(&self) -> &'static [&'static str] {
+            &[#(#roles),*]
+        }
+    }
 }
 
 fn parse_name_attr(attr: TokenStream) -> Option<String> {
@@ -132,32 +192,16 @@ fn attr_contains_mode(attr: &TokenStream, needle: &str) -> bool {
 // ============================================================================
 
 fn gen_facets_const(name: &syn::Ident, facets: &[String]) -> TokenStream2 {
-    if facets.is_empty() {
-        quote! {
-            impl #name {
-                /// Facets declared for this actor (empty if none)
-                pub const FACETS: &'static [&'static str] = &[];
-            }
-
-            impl plexspaces_sdk::DeclaredFacets for #name {
-                fn declared_facets() -> &'static [&'static str] {
-                    &[]
-                }
-            }
+    let facet_strs: Vec<_> = facets.iter().map(|f| quote! { #f }).collect();
+    quote! {
+        impl #name {
+            /// Facets declared for this actor (empty if none)
+            pub const FACETS: &'static [&'static str] = &[#(#facet_strs),*];
         }
-    } else {
-        let facet_strs: Vec<_> = facets.iter().map(|f| quote! { #f }).collect();
-        let facet_strs2: Vec<_> = facets.iter().map(|f| quote! { #f }).collect();
-        quote! {
-            impl #name {
-                /// Facets declared for this actor
-                pub const FACETS: &'static [&'static str] = &[#(#facet_strs),*];
-            }
 
-            impl plexspaces_sdk::DeclaredFacets for #name {
-                fn declared_facets() -> &'static [&'static str] {
-                    &[#(#facet_strs2),*]
-                }
+        impl plexspaces_sdk::DeclaredFacets for #name {
+            fn declared_facets() -> &'static [&'static str] {
+                &[#(#facet_strs),*]
             }
         }
     }
@@ -193,8 +237,16 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
     let name = &input.ident;
     let facets = parse_facets(attr.clone());
-    let _custom_name = parse_name_attr(attr).unwrap_or_else(|| name.to_string());
+    let _custom_name = parse_name_attr(attr.clone()).unwrap_or_else(|| name.to_string());
 
+    if !matches!(parse_roles(&attr), Ok(roles) if roles.is_empty()) {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "`roles` needs an annotation that generates the Actor impl (gen_server_actor, event_actor, fsm_actor, workflow_actor); with #[actor] override `Actor::required_roles` yourself",
+        )
+        .to_compile_error()
+        .into();
+    }
     let facets_impl = gen_facets_const(name, &facets);
 
     let expanded = quote! {
@@ -253,6 +305,10 @@ pub fn gen_server_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let custom_name = parse_name_attr(attr.clone());
     let is_wasm = attr_contains_mode(&attr, "wasm");
 
+    let roles = match parse_roles(&attr) {
+        Ok(roles) => gen_required_roles(&roles),
+        Err(error) => return error.to_compile_error().into(),
+    };
     let facets_impl = gen_facets_const(name, &facets);
 
     if is_wasm {
@@ -279,6 +335,7 @@ pub fn gen_server_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         #[plexspaces_sdk::async_trait]
         impl plexspaces_actor::Actor for #name {
+            #roles
             fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
                 #behavior_type_expr
             }
@@ -333,8 +390,12 @@ pub fn event_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
     let name = &input.ident;
     let facets = parse_facets(attr.clone());
-    let custom_name = parse_name_attr(attr);
+    let custom_name = parse_name_attr(attr.clone());
 
+    let roles = match parse_roles(&attr) {
+        Ok(roles) => gen_required_roles(&roles),
+        Err(error) => return error.to_compile_error().into(),
+    };
     let facets_impl = gen_facets_const(name, &facets);
 
     // If custom name is provided, use Custom(name) behavior type
@@ -351,6 +412,7 @@ pub fn event_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         #[plexspaces_sdk::async_trait]
         impl plexspaces_actor::Actor for #name {
+            #roles
             fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
                 #behavior_type_expr
             }
@@ -421,6 +483,10 @@ pub fn fsm_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let fsm_states = parse_string_list_attr(attr.clone(), "states");
     let fsm_initial = parse_string_attr(attr.clone(), "initial");
 
+    let roles = match parse_roles(&attr) {
+        Ok(roles) => gen_required_roles(&roles),
+        Err(error) => return error.to_compile_error().into(),
+    };
     let facets_impl = gen_facets_const(name, &facets);
 
     // If custom name is provided, use Custom(name) behavior type
@@ -464,6 +530,7 @@ pub fn fsm_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         #[plexspaces_sdk::async_trait]
         impl plexspaces_actor::Actor for #name {
+            #roles
             fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
                 #behavior_type_expr
             }
@@ -526,8 +593,12 @@ pub fn workflow_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
     let name = &input.ident;
     let facets = parse_facets(attr.clone());
-    let custom_name = parse_name_attr(attr);
+    let custom_name = parse_name_attr(attr.clone());
 
+    let roles = match parse_roles(&attr) {
+        Ok(roles) => gen_required_roles(&roles),
+        Err(error) => return error.to_compile_error().into(),
+    };
     let facets_impl = gen_facets_const(name, &facets);
 
     // If custom name is provided, use Custom(name) behavior type
@@ -544,6 +615,7 @@ pub fn workflow_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         #[plexspaces_sdk::async_trait]
         impl plexspaces_actor::Actor for #name {
+            #roles
             fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
                 #behavior_type_expr
             }

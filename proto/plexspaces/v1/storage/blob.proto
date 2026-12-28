@@ -38,6 +38,7 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/storage;plexspaces_storage_v1";
 option java_multiple_files = true;
@@ -507,6 +508,7 @@ enum BlobErrorCode {
 service BlobService {
   // Upload a blob (HTTP: POST /api/v1/blobs)
   rpc UploadBlob(UploadBlobRequest) returns (UploadBlobResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/blobs"
       body: "*"
@@ -520,6 +522,7 @@ service BlobService {
 
   // Download a blob (HTTP: GET /api/v1/blobs/{blob_id}/download)
   rpc DownloadBlob(DownloadBlobRequest) returns (stream DownloadBlobResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/blobs/{blob_id}/download"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Download a blob"
@@ -530,6 +533,7 @@ service BlobService {
 
   // Get blob metadata (HTTP: GET /api/v1/blobs/{blob_id})
   rpc GetBlobMetadata(GetBlobMetadataRequest) returns (GetBlobMetadataResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/blobs/{blob_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get blob metadata"
@@ -540,6 +544,7 @@ service BlobService {
 
   // List blobs (HTTP: GET /api/v1/blobs)
   rpc ListBlobs(ListBlobsRequest) returns (ListBlobsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {get: "/api/v1/blobs"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List blobs"
@@ -550,6 +555,7 @@ service BlobService {
 
   // Delete a blob (HTTP: DELETE /api/v1/blobs/{blob_id})
   rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/blobs/{blob_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Delete a blob"
@@ -560,6 +566,7 @@ service BlobService {
 
   // Generate presigned URL (HTTP: POST /api/v1/blobs/{blob_id}/presigned-url)
   rpc GeneratePresignedUrl(GeneratePresignedUrlRequest) returns (GeneratePresignedUrlResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_DELEGATED };
     option (google.api.http) = {
       post: "/api/v1/blobs/{blob_id}/presigned-url"
       body: "*"

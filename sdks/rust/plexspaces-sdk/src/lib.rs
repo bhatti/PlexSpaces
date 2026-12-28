@@ -627,6 +627,16 @@ where
 {
     let namespace_str = namespace.as_ref().to_string();
 
+    // Every spawn helper ends here, so an actor that declares roles is guarded whichever helper
+    // (and whichever explicit facets) spawned it.
+    let mut facets = facets;
+    let roles = behavior.required_roles();
+    if !roles.is_empty() && !facets.iter().any(|f| f.facet_type() == plexspaces_facet::RBAC_FACET_TYPE) {
+        facets.push(Box::new(plexspaces_facet::RbacFacet::new(
+            serde_json::json!({ "roles": roles }),
+        )?));
+    }
+
     // A virtual_actor facet also registers the actor type so the runtime can re-create it after deactivation
     // (any actor id matching the type pattern activates on demand).
     // Uses centralized helper for consistent behavior across SDK, WASM, and app-config.toml
@@ -779,7 +789,7 @@ fn actor_type_from_behavior(behavior_type: &plexspaces_actor::BehaviorType) -> S
 /// This is a convenience function to create common facets by name,
 /// useful when facets are declared via `#[gen_server_actor(facets = ["timer", "durability"])]`.
 ///
-/// Attached by name: `"timer"` (needs an `ActorService` in the locator) and `"virtual_actor"`.
+/// Attached by name: `"timer"` (needs an `ActorService` in the locator), and `"virtual_actor"`.
 /// `"logging"` and `"durability"` are accepted but attach nothing here (durability needs a
 /// journal: use [`create_facets_with_storage`] or `spawn_with_storage`), and any other name is
 /// silently ignored, so a typo in `facets = [...]` does not fail.

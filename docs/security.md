@@ -267,12 +267,12 @@ One layer wraps every gRPC and gRPC-Web service. It caps the request size (5 MiB
 |---|---|---|
 | End user | One `Authorization: Bearer` JWT (no cookie on gRPC) | Tenant, user, admin, roles stamped from claims |
 | Peer, `internal` | Node token + call kind `internal` | System scope, only where the policy allows |
-| Peer, `delegated` | Node token + call kind `delegated` | The tenant, namespace and user it states; never admin |
+| Peer, `delegated` | Node token + call kind `delegated` | The tenant, namespace, user and roles it states; never admin |
 | Anyone else | none, invalid, expired, foreign key, duplicate, oversized | `UNAUTHENTICATED` (`UNAVAILABLE` if the node has no key) |
 
 #### Method policy table
 
-`grpc_auth::policy_for` maps each `/package.Service/Method` to who may call it:
+Every rpc declares who may call it in its proto, with the `plexspaces.security.v1.access` option (`proto/plexspaces/v1/security/access.proto`): `user`, optional `roles`, `node` and `max_request_bytes`. The node reads these once from the descriptors it embeds; there is no second table in Rust, and the admin APIs (`DeployApplication`, `UndeployApplication`, `DeployModule`) are `USER_ACCESS_TENANT_ADMIN` in their protos, enforced by the one middleware rather than in handlers. `grpc_auth::policy_for` maps each `/package.Service/Method` to the result. The standard `grpc.health.v1.Health` rows are the only ones declared in Rust, because that proto is not ours. A built-in rpc without a declaration is unclassified: it is denied, and `Node::start` refuses a mounted service that has one. `max_request_bytes` (0 = 5 MiB) caps one request; tonic applies the largest of a service's methods to the whole service, so a service with a module-sized method hosts only such methods (tested). The module limit is in the proto, so a node built without `wasm` also decodes it on `DeployApplication` (admin only, after authentication). Built-in only: `SYSTEM_ONLY`, node access and `max_request_bytes` are refused in an embedder's declaration.
 
 | User access | Meaning |
 |---|---|
@@ -299,7 +299,7 @@ One function, `plexspaces_grpc_middleware::http_status::http_status_of_code`, ma
 
 ### Embedder services and roles
 
-An application that embeds the node adds its own gRPC services and HTTP routes with `NodeBuilder::with_grpc_service(descriptor_set, mount)` and `NodeBuilder::with_http_route(grpc_method, router)` (`crates/node/src/embedder.rs`). The node's policy table is never edited: each method declares who may call it in its proto, with the `plexspaces.security.v1.access` option (`proto/plexspaces/v1/security/access.proto`).
+An application that embeds the node adds its own gRPC services and HTTP routes with `NodeBuilder::with_grpc_service(descriptor_set, mount)` and `NodeBuilder::with_http_route(grpc_method, router)` (`crates/node/src/embedder.rs`). The node's own declarations are never edited: each method declares who may call it in its proto, with the `plexspaces.security.v1.access` option (`proto/plexspaces/v1/security/access.proto`).
 
 ```proto
 rpc Restart(RestartRequest) returns (RestartReply) {
@@ -308,7 +308,7 @@ rpc Restart(RestartRequest) returns (RestartReply) {
 ```
 
 - `user` is `PUBLIC`, `MEMBER` or `TENANT_ADMIN` (the same levels as the built-in table). `roles`, when present, are an any-of check against the token's `roles`; they narrow `user` and never widen it, so a `TENANT_ADMIN` method with `roles` needs both the admin flag and one role.
-- Roles come only from the verified token: the JWT `roles` claim (API tokens and OIDC logins mint JWTs, so they carry the minting user's roles). The auth layer strips any client `x-user-roles`, checks the declaration against the verified claims, and stamps the valid roles (`[A-Za-z0-9._-]`, 1-64 bytes, `is_valid_role`) so they ride in `RequestContext.roles` (`ctx.has_role(..)`; empty without authentication, never forwarded to a peer node). Declared roles use the same charset.
+- Roles come only from the verified token: the JWT `roles` claim (API tokens and OIDC logins mint JWTs, so they carry the minting user's roles). The auth layer strips any client `x-user-roles`, checks the declaration against the verified claims, and stamps the valid roles (`[A-Za-z0-9._-]`, 1-64 bytes, `is_valid_role`) so they ride in `RequestContext.roles` (`ctx.has_role(..)`; empty without authentication; a delegated node call forwards them, see [Actor roles](#actor-roles-the-rbac-facet)). Declared roles use the same charset.
 - Registration reads the declarations from the descriptor set (`prost-reflect`: prost drops extension fields). A method without a declaration (or with an unknown or `UNSPECIFIED` level, an empty role, or roles on a `PUBLIC` method), a path that collides with a built-in method, or a service missing from the descriptors fails `Node::start` with a `ConfigError`, so a service never goes live unclassified. Embedder methods are user-facing: peer-node calls (`NodeAccess`) are always refused.
 - The gRPC auth layer, the request size limit, the per-tenant rate limit and tracing treat embedder methods exactly like built-in ones (they read the node's `AccessPolicies`).
 - An HTTP route names the gRPC method whose declaration it stands for. It is mounted inside the HTTP authentication middleware (always authenticated, so `start` refuses a route that names a `PUBLIC` method, or a method the embedder did not declare) and gated by the same `authorize_in` function the built-in routes use, so gRPC and HTTP cannot drift: no token is 401, a token without the role is 403.
@@ -316,6 +316,24 @@ rpc Restart(RestartRequest) returns (RestartReply) {
 - Compression and gRPC-Web: wrap the generated server with `plexspaces_grpc_middleware::grpc_web` (the node's own wrapper) and set `accept_compressed`/`send_compressed` on it yourself; those methods exist only on each generated server type, which is why the node's own services use the `add_service!` macro.
 
 Acceptance test: `crates/node/tests/suite/embedder_auth_tests.rs` (an `operator` role over gRPC and HTTP, and a node refusing to start when a method declares nothing).
+
+### Actor roles (the `rbac` facet)
+
+An actor says who may message it with the `rbac` facet, the actor-level counterpart of a method's `roles` annotation. The config is `{"roles": ["operator"]}`; a caller needs one of them.
+
+| Where | How |
+|---|---|
+| Rust SDK | `#[gen_server_actor(roles = ["operator"])]` (also `#[event_actor]`, `#[fsm_actor]`, `#[workflow_actor]`; `#[actor]` does not generate the `Actor` impl, so it refuses `roles` and you override `Actor::required_roles`). Every spawn helper attaches the `rbac` facet from `Actor::required_roles`. A malformed `roles` is a compile error |
+| WASM guests (Python, Go, TypeScript) | declare the facet in `app-config.toml`: `facets = [{ type = "rbac", config = { roles = ["operator"] } }]`. The guest decorators do not take `roles`: they only record metadata, and the node reads the facet from app-config |
+| Spawn spec / any client | a facet `{type: "rbac", config: {roles: "[\"operator\"]"}}` |
+
+- **Enforcement is in the registry**: `ActorRegistry::dispatch_local_message`, which every local tell and ask (gRPC `SendMessage`, HTTP `/api/v1/actors`, WebSocket; the HTTP and WebSocket bridges forward the verified roles) passes, and `authorize_control` for the control calls (stop, link, unlink, monitor, demonitor): stopping or observing an actor you may not message would be a way around the requirement. A refusal is `PERMISSION_DENIED` / HTTP 403 with fixed text that does not name the roles. Read-only lookups (`GetActor`, `ListActors`, `GetActorStates`) follow the method policy (`MEMBER`, tenant-scoped) and are not role-gated. A held in-process `ActorRef` (what an embedding application gets from `spawn`) writes to the mailbox directly and is not checked: it is trusted code, not a user call.
+- **Who is checked**: a verified user call: authentication on with a user id, not internal, not the system scope. Deployed guest code, a peer node's actor-to-actor hop (a tenant and no user) and framework signals have no user id and are not checked. Actor-to-actor sends, framework signals and the system scope are not: actors trust each other inside a tenant, and tenant, namespace and visibility checks still apply to them. As on a method annotation, the admin flag is not a role.
+- **Virtual actors**: the role requirement is read from the actor's stored metadata before a passivated actor is activated, so a refused caller never wakes it; the live actor re-declares it on activation.
+- **Other nodes**: a delegated node call forwards the user's valid roles (`x-user-roles`, rewritten by the receiving auth layer to valid names only), like the tenant and user id the origin node vouches for, so the hosting node enforces the same requirement. The same trust applies as for those: a node token can already mint any user token.
+- **Not covered**: a handler-level requirement (`roles` on one `#[handler]`) is a follow-on; a guest actor whose facet comes from app-config is covered by the node tests of the facet and the loader, not by a WASM `test.sh` run.
+
+Tests: `crates/actor/src/actor_registry/role_tests.rs` (registry), `crates/actor/tests/suite/actor_factory_impl_tests/built_actor.rs` (regular and passivated virtual actor), `sdks/rust/plexspaces-sdk/tests/rbac_tests.rs` (the annotation through a node).
 
 ### WebSocket upgrade (`/ws`)
 

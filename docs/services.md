@@ -194,7 +194,7 @@ Rules:
 ## Cross-cutting rules
 
 - **Tenant scope.** Services build a `RequestContext` from the verified token and scope every read and write to its tenant and namespace. See [security](security.md#tenant-and-namespace-isolation).
-- **Who may call.** `crates/node/src/grpc_auth.rs` holds one policy row per gRPC method: `Member` (any authenticated user), `TenantAdmin`, or `SystemOnly` (no user token; node-internal). Peer nodes use a node token with a call kind (`internal` or `delegated`).
+- **Who may call.** Each rpc declares `plexspaces.security.v1.access` in its proto (read by `crates/node/src/grpc_auth.rs`): `Member` (any authenticated user), `TenantAdmin`, or `SystemOnly` (no user token; node-internal). Peer nodes use a node token with a call kind (`internal` or `delegated`).
 - **Paging.** List calls take `page_size` and `page_token`; an unset size is 100 and the maximum is `MAX_PAGE_SIZE` (1000, `plexspaces_common`).
 - **Errors** reach callers as fixed text; storage detail goes to the node log only.
 - **Dashboard peer calls** to other nodes run under a 5 s deadline with a per-peer circuit breaker (`crates/services/src/dashboard_service/peer_health.rs`).

@@ -70,6 +70,13 @@ pub struct BehaviorContext {
 /// ```
 #[async_trait]
 pub trait Actor: Send + Sync {
+    /// Roles of which a verified user must hold one to message this actor; empty means anyone
+    /// of the tenant may. The spawn helpers attach the `rbac` facet from it, so the node
+    /// enforces it (docs/security.md, "Actor roles"). The SDK macros' `roles = [..]` overrides it.
+    fn required_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Runs once before the message loop starts; an error leaves the actor `Failed`.
     async fn init(&mut self, _ctx: &ActorContext) -> Result<(), ActorError> {
         Ok(())

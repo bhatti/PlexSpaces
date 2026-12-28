@@ -57,6 +57,22 @@ impl ActorRegistry {
         ctx: &RequestContext,
         p: ActorRegistrationParams,
     ) -> Result<(), ActorRegistryError> {
+        self.register_actor_requiring(ctx, p, None).await
+    }
+
+    /// [`Self::register_actor`] for an actor whose `rbac` facet requires `roles` of its callers
+    /// (`None`: no requirement, which also lifts one an earlier registration of the id set).
+    ///
+    /// Decision: the roles are stored together with the sender under the `actors` write lock, so
+    /// no delivery sees the actor without its requirement, and the compare-and-remove of a
+    /// replaced instance (`remove_actor`) can neither drop the replacement's roles nor leave
+    /// the old ones behind.
+    pub async fn register_actor_requiring(
+        &self,
+        ctx: &RequestContext,
+        p: ActorRegistrationParams,
+        roles: Option<Arc<[String]>>,
+    ) -> Result<(), ActorRegistryError> {
         let ActorRegistrationParams {
             actor_id,
             sender,
@@ -73,7 +89,7 @@ impl ActorRegistry {
         )
         .await;
         let was_new = self
-            .insert_live_sender(ctx, &actor_id, sender, instance.is_none())
+            .insert_live_sender(ctx, &actor_id, sender, instance.is_none(), roles)
             .await?;
         self.admit_metric_scope(ctx, &actor_id);
 
@@ -117,6 +133,32 @@ impl ActorRegistry {
         }
     }
 
+    /// Sets (or lifts, with `None`) the roles of which a user must hold one to message the actor.
+    /// Called under the `actors` write lock, which orders it against `remove_actor`.
+    async fn set_roles(&self, key: &ScopedActorKey, roles: Option<Arc<[String]>>) {
+        match roles {
+            Some(roles) => {
+                self.any_actor_roles
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.actor_roles
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key.clone(), roles);
+            }
+            None => self.forget_roles(key).await,
+        }
+    }
+
+    /// Drops the role requirement of an actor that left the inventory.
+    async fn forget_roles(&self, key: &ScopedActorKey) {
+        if self.any_actor_roles.load(std::sync::atomic::Ordering::Acquire) {
+            self.actor_roles
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+        }
+    }
+
     /// Inserts the live sender under the caller's scope and returns whether the actor was new.
     ///
     /// A re-registration without a fresh state handle keeps the previous sender's handle so
@@ -128,6 +170,7 @@ impl ActorRegistry {
         actor_id: &ActorId,
         sender: Arc<dyn MessageSender>,
         inherit_state_handle: bool,
+        roles: Option<Arc<[String]>>,
     ) -> Result<bool, ActorRegistryError> {
         let scoped_key = ScopedActorKey::new(ctx, actor_id);
         let mut actors = self.actors.write().await;
@@ -151,6 +194,7 @@ impl ActorRegistry {
         // before the sender is stored, so every registration path is covered and a refusal leaves
         // no sender behind. Lock order: actors, then inventory.
         self.admit_inventory_entry(&scoped_key).await?;
+        self.set_roles(&scoped_key, roles).await;
         let was_new = actors.insert(scoped_key, sender).is_none();
         Ok(was_new)
     }
@@ -266,6 +310,7 @@ impl ActorRegistry {
                 let key = ScopedActorKey::for_tenant(tenant_id, actor_id);
                 if !actors.contains_key(&key) && inventory.remove(&key) {
                     self.actor_quota.note_removed(tenant_id);
+                    self.forget_roles(&key).await;
                     forgotten.push(key);
                 }
             }
@@ -332,6 +377,7 @@ impl ActorRegistry {
                 if inventory.remove(&key) {
                     self.actor_quota.note_removed(&key.tenant_id);
                 }
+                self.forget_roles(&key).await;
             }
             removed
         };

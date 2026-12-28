@@ -61,6 +61,10 @@ pub mod capabilities;
 pub mod event_emitter;
 pub use event_emitter::{EventEmitterFacet, EVENT_EMITTER_FACET_DEFAULT_PRIORITY};
 
+// Role requirement of an actor
+pub mod rbac_facet;
+pub use rbac_facet::{RbacFacet, RbacFacetFactory, RBAC_FACET_TYPE};
+
 // Virtual actor lifecycle facet trait
 pub mod virtual_actor_lifecycle_facet;
 pub use virtual_actor_lifecycle_facet::{VirtualActorLifecycleFacet, VirtualActorLifecycleState};

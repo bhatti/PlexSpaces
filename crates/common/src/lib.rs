@@ -93,7 +93,7 @@ pub use request_context_ext::{
 };
 pub use retry::{compute_backoff, default_retry_policy, should_retry};
 pub use scope_names::{
-    allowed_namespaces_header_value, is_valid_role, parse_roles_header, roles_header_value, MAX_ROLE_BYTES, namespace_grant_covers, namespaces_grant_lists,
+    allowed_namespaces_header_value, holds_any_role, is_valid_role, parse_roles_header, roles_header_value, MAX_ROLE_BYTES, namespace_grant_covers, namespaces_grant_lists,
     normalize_namespace_entries, parse_allowed_namespaces_header, validate_application_id,
     validate_explicit_namespaces, validate_namespace_entries, validate_namespace_name,
     validate_node_client_id, validate_tenant_name, NamespaceListError, ScopeNameError,

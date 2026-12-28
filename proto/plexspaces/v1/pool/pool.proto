@@ -29,6 +29,7 @@ import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/pool/pool;plexspaces_pool_v1";
 
@@ -228,6 +229,7 @@ message ActorHandle {
 service PoolService {
   // Create a new pool
   rpc CreatePool(CreatePoolRequest) returns (CreatePoolResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {
       post: "/api/v1/pools"
       body: "*"
@@ -236,6 +238,7 @@ service PoolService {
 
   // Checkout an actor from pool
   rpc Checkout(CheckoutRequest) returns (CheckoutResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:checkout"
       body: "*"
@@ -244,6 +247,7 @@ service PoolService {
 
   // Checkin an actor to pool
   rpc Checkin(CheckinRequest) returns (CheckinResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:checkin"
       body: "*"
@@ -252,11 +256,13 @@ service PoolService {
 
   // Get pool statistics
   rpc GetStats(GetStatsRequest) returns (GetStatsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/pools/{pool_name}/stats"};
   }
 
   // Scale pool manually
   rpc Scale(ScaleRequest) returns (ScaleResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:scale"
       body: "*"
@@ -265,6 +271,7 @@ service PoolService {
 
   // Pause auto-scaling
   rpc PauseScaling(PauseScalingRequest) returns (PauseScalingResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:pauseScaling"
       body: "*"
@@ -273,6 +280,7 @@ service PoolService {
 
   // Resume auto-scaling
   rpc ResumeScaling(ResumeScalingRequest) returns (ResumeScalingResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:resumeScaling"
       body: "*"
@@ -283,6 +291,7 @@ service PoolService {
   // times out fails with DEADLINE_EXCEEDED (the pool keeps refusing checkouts); `drained` is
   // true on success.
   rpc Drain(DrainRequest) returns (DrainResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:drain"
       body: "*"
@@ -291,11 +300,13 @@ service PoolService {
 
   // Delete pool
   rpc DeletePool(DeletePoolRequest) returns (DeletePoolResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {delete: "/api/v1/pools/{pool_name}"};
   }
 
   // Stream pool metrics (for monitoring)
   rpc StreamMetrics(StreamMetricsRequest) returns (stream PoolMetrics) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/pools/{pool_name}/metrics/stream"};
   }
 }

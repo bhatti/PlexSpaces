@@ -94,6 +94,13 @@ pub struct ActorRegistry {
     /// Actor configurations for resource-aware scheduling, keyed by actor scope.
     pub(super) actor_configs:
         Arc<RwLock<HashMap<ScopedActorKey, plexspaces_proto::v1::actor::ActorConfig>>>,
+    /// Roles of which a user must hold one to message the actor (`rbac` facet). Kept while the
+    /// actor stays in the inventory, so a passivated virtual actor is protected before it is
+    /// activated.
+    pub(super) actor_roles: std::sync::RwLock<HashMap<ScopedActorKey, Arc<[String]>>>,
+    /// Whether any actor ever declared roles: lets every delivery on a node without `rbac`
+    /// actors skip the map and its lock.
+    pub(super) any_actor_roles: std::sync::atomic::AtomicBool,
     /// Every known actor, including ones with no live sender (passivated virtual actors).
     pub(super) registered_actor_entries: Arc<RwLock<HashSet<ScopedActorKey>>>,
     /// Per-tenant cap on the inventory above (see `quota`).
@@ -262,6 +269,8 @@ impl ActorRegistry {
             actor_monitor: Arc::new(crate::actor_monitor::ActorMonitor::new()),
             lifecycle_subscribers: Default::default(),
             actor_configs: Arc::new(RwLock::new(HashMap::new())),
+            actor_roles: Default::default(),
+            any_actor_roles: std::sync::atomic::AtomicBool::new(false),
             registered_actor_entries: Arc::new(RwLock::new(HashSet::new())),
             actor_quota: Default::default(),
             watchers: Default::default(),

@@ -32,12 +32,14 @@ package outboxv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	circuitbreaker "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/prv/circuitbreaker"
 	channel "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/channel"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -256,6 +258,58 @@ func (HashStrategy) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_outbox_outbox_proto_rawDescGZIP(), []int{3}
 }
 
+// What a reliable send does with a message for a remote node it cannot reach.
+type SpillMode int32
+
+const (
+	SpillMode_SPILL_MODE_UNSPECIFIED SpillMode = 0
+	// Store the message in the outbox while the node's circuit is open or a backlog exists.
+	SpillMode_SPILL_MODE_WHEN_UNAVAILABLE SpillMode = 1
+	// Never store: an unreachable node is an error for the caller.
+	SpillMode_SPILL_MODE_NEVER SpillMode = 2
+)
+
+// Enum value maps for SpillMode.
+var (
+	SpillMode_name = map[int32]string{
+		0: "SPILL_MODE_UNSPECIFIED",
+		1: "SPILL_MODE_WHEN_UNAVAILABLE",
+		2: "SPILL_MODE_NEVER",
+	}
+	SpillMode_value = map[string]int32{
+		"SPILL_MODE_UNSPECIFIED":      0,
+		"SPILL_MODE_WHEN_UNAVAILABLE": 1,
+		"SPILL_MODE_NEVER":            2,
+	}
+)
+
+func (x SpillMode) Enum() *SpillMode {
+	p := new(SpillMode)
+	*p = x
+	return p
+}
+
+func (x SpillMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SpillMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_plexspaces_v1_outbox_outbox_proto_enumTypes[4].Descriptor()
+}
+
+func (SpillMode) Type() protoreflect.EnumType {
+	return &file_plexspaces_v1_outbox_outbox_proto_enumTypes[4]
+}
+
+func (x SpillMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SpillMode.Descriptor instead.
+func (SpillMode) EnumDescriptor() ([]byte, []int) {
+	return file_plexspaces_v1_outbox_outbox_proto_rawDescGZIP(), []int{4}
+}
+
 // Error codes of the node outbox service.
 type OutboxServiceErrorCode int32
 
@@ -302,11 +356,11 @@ func (x OutboxServiceErrorCode) String() string {
 }
 
 func (OutboxServiceErrorCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_plexspaces_v1_outbox_outbox_proto_enumTypes[4].Descriptor()
+	return file_plexspaces_v1_outbox_outbox_proto_enumTypes[5].Descriptor()
 }
 
 func (OutboxServiceErrorCode) Type() protoreflect.EnumType {
-	return &file_plexspaces_v1_outbox_outbox_proto_enumTypes[4]
+	return &file_plexspaces_v1_outbox_outbox_proto_enumTypes[5]
 }
 
 func (x OutboxServiceErrorCode) Number() protoreflect.EnumNumber {
@@ -315,7 +369,7 @@ func (x OutboxServiceErrorCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OutboxServiceErrorCode.Descriptor instead.
 func (OutboxServiceErrorCode) EnumDescriptor() ([]byte, []int) {
-	return file_plexspaces_v1_outbox_outbox_proto_rawDescGZIP(), []int{4}
+	return file_plexspaces_v1_outbox_outbox_proto_rawDescGZIP(), []int{5}
 }
 
 // Configuration for the outbox relay's concurrency limiter.
@@ -1021,11 +1075,88 @@ func (x *OutboxStatus) GetDeadLetterCount() uint64 {
 	return 0
 }
 
+// Reliable-send policy for REMOTE targets. A local target is always delivered directly and a
+// full local mailbox is returned to the caller, never stored.
+type DeliveryPolicy struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// One circuit breaker per remote node id, built from this config. Unset uses the defaults
+	// (5 consecutive failures, 30 s before a probe).
+	CircuitBreaker *circuitbreaker.CircuitBreakerConfig `protobuf:"bytes,1,opt,name=circuit_breaker,json=circuitBreaker,proto3" json:"circuit_breaker,omitempty"`
+	// Unspecified means SPILL_MODE_WHEN_UNAVAILABLE.
+	Spill SpillMode `protobuf:"varint,2,opt,name=spill,proto3,enum=plexspaces.outbox.v1.SpillMode" json:"spill,omitempty"`
+	// Refuse to store when the target node already has this many pending messages stored; 0 means no cap
+	// beyond the outbox's own. Counted per target node (the whole channel for `tell_reliable`).
+	MaxSpillMessages uint32 `protobuf:"varint,3,opt,name=max_spill_messages,json=maxSpillMessages,proto3" json:"max_spill_messages,omitempty"`
+	// A stored message not delivered within this age is dropped as expired by the receiving actor
+	// (it becomes the message's ttl). Unset or zero = no age limit beyond the message's own ttl.
+	MaxSpillAge   *durationpb.Duration `protobuf:"bytes,4,opt,name=max_spill_age,json=maxSpillAge,proto3" json:"max_spill_age,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeliveryPolicy) Reset() {
+	*x = DeliveryPolicy{}
+	mi := &file_plexspaces_v1_outbox_outbox_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeliveryPolicy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeliveryPolicy) ProtoMessage() {}
+
+func (x *DeliveryPolicy) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_outbox_outbox_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeliveryPolicy.ProtoReflect.Descriptor instead.
+func (*DeliveryPolicy) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_outbox_outbox_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *DeliveryPolicy) GetCircuitBreaker() *circuitbreaker.CircuitBreakerConfig {
+	if x != nil {
+		return x.CircuitBreaker
+	}
+	return nil
+}
+
+func (x *DeliveryPolicy) GetSpill() SpillMode {
+	if x != nil {
+		return x.Spill
+	}
+	return SpillMode_SPILL_MODE_UNSPECIFIED
+}
+
+func (x *DeliveryPolicy) GetMaxSpillMessages() uint32 {
+	if x != nil {
+		return x.MaxSpillMessages
+	}
+	return 0
+}
+
+func (x *DeliveryPolicy) GetMaxSpillAge() *durationpb.Duration {
+	if x != nil {
+		return x.MaxSpillAge
+	}
+	return nil
+}
+
 var File_plexspaces_v1_outbox_outbox_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_outbox_outbox_proto_rawDesc = "" +
 	"\n" +
-	"!plexspaces/v1/outbox/outbox.proto\x12\x14plexspaces.outbox.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xaf\x02\n" +
+	"!plexspaces/v1/outbox/outbox.proto\x12\x14plexspaces.outbox.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a2plexspaces/prv/circuitbreaker/circuitbreaker.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xaf\x02\n" +
 	"\x11ConcurrencyConfig\x12.\n" +
 	"\rinitial_limit\x18\x01 \x01(\rB\t\xbaH\x06*\x04\x18\xa0\x8d\x06R\finitialLimit\x12&\n" +
 	"\tmin_limit\x18\x02 \x01(\rB\t\xbaH\x06*\x04\x18\xa0\x8d\x06R\bminLimit\x12&\n" +
@@ -1091,7 +1222,12 @@ const file_plexspaces_v1_outbox_outbox_proto_rawDesc = "" +
 	"\x0fin_flight_count\x18\x02 \x01(\x04R\rinFlightCount\x12/\n" +
 	"\x13active_destinations\x18\x03 \x01(\rR\x12activeDestinations\x12*\n" +
 	"\x11dead_letter_count\x18\x04 \x01(\x04R\x0fdeadLetterCount:>\x92A;\n" +
-	"9*\rOutbox Status2(Per-scope view of the node outbox relay.*T\n" +
+	"9*\rOutbox Status2(Per-scope view of the node outbox relay.\"\xa0\x02\n" +
+	"\x0eDeliveryPolicy\x12\\\n" +
+	"\x0fcircuit_breaker\x18\x01 \x01(\v23.plexspaces.circuitbreaker.prv.CircuitBreakerConfigR\x0ecircuitBreaker\x125\n" +
+	"\x05spill\x18\x02 \x01(\x0e2\x1f.plexspaces.outbox.v1.SpillModeR\x05spill\x12,\n" +
+	"\x12max_spill_messages\x18\x03 \x01(\rR\x10maxSpillMessages\x12K\n" +
+	"\rmax_spill_age\x18\x04 \x01(\v2\x19.google.protobuf.DurationB\f\xbaH\t\xaa\x01\x06\"\x04\b\x80\xa3\x05R\vmaxSpillAge*T\n" +
 	"\x13ConcurrencyStrategy\x12\x1d\n" +
 	"\x19CONCURRENCY_STRATEGY_AIMD\x10\x00\x12\x1e\n" +
 	"\x1aCONCURRENCY_STRATEGY_FIXED\x10\x01*\xbf\x01\n" +
@@ -1106,7 +1242,11 @@ const file_plexspaces_v1_outbox_outbox_proto_rawDesc = "" +
 	"\x1cDELIVERY_ERROR_KIND_CAPACITY\x10\x01*F\n" +
 	"\fHashStrategy\x12\x18\n" +
 	"\x14HASH_STRATEGY_MODULO\x10\x00\x12\x1c\n" +
-	"\x18HASH_STRATEGY_CONSISTENT\x10\x01*\xa3\x02\n" +
+	"\x18HASH_STRATEGY_CONSISTENT\x10\x01*^\n" +
+	"\tSpillMode\x12\x1a\n" +
+	"\x16SPILL_MODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bSPILL_MODE_WHEN_UNAVAILABLE\x10\x01\x12\x14\n" +
+	"\x10SPILL_MODE_NEVER\x10\x02*\xa3\x02\n" +
 	"\x16OutboxServiceErrorCode\x12)\n" +
 	"%OUTBOX_SERVICE_ERROR_CODE_UNSPECIFIED\x10\x00\x12&\n" +
 	"\"OUTBOX_SERVICE_ERROR_CODE_DISABLED\x10\x01\x121\n" +
@@ -1128,41 +1268,48 @@ func file_plexspaces_v1_outbox_outbox_proto_rawDescGZIP() []byte {
 	return file_plexspaces_v1_outbox_outbox_proto_rawDescData
 }
 
-var file_plexspaces_v1_outbox_outbox_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_plexspaces_v1_outbox_outbox_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_plexspaces_v1_outbox_outbox_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_plexspaces_v1_outbox_outbox_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_plexspaces_v1_outbox_outbox_proto_goTypes = []any{
-	(ConcurrencyStrategy)(0),            // 0: plexspaces.outbox.v1.ConcurrencyStrategy
-	(OutboxEntryStatus)(0),              // 1: plexspaces.outbox.v1.OutboxEntryStatus
-	(DeliveryErrorKind)(0),              // 2: plexspaces.outbox.v1.DeliveryErrorKind
-	(HashStrategy)(0),                   // 3: plexspaces.outbox.v1.HashStrategy
-	(OutboxServiceErrorCode)(0),         // 4: plexspaces.outbox.v1.OutboxServiceErrorCode
-	(*ConcurrencyConfig)(nil),           // 5: plexspaces.outbox.v1.ConcurrencyConfig
-	(*DispatchRequest)(nil),             // 6: plexspaces.outbox.v1.DispatchRequest
-	(*DispatchResponse)(nil),            // 7: plexspaces.outbox.v1.DispatchResponse
-	(*OutboxScope)(nil),                 // 8: plexspaces.outbox.v1.OutboxScope
-	(*OutboxConfig)(nil),                // 9: plexspaces.outbox.v1.OutboxConfig
-	(*PartitionedOutboxConfig)(nil),     // 10: plexspaces.outbox.v1.PartitionedOutboxConfig
-	(*PartitionedDispatcherStatus)(nil), // 11: plexspaces.outbox.v1.PartitionedDispatcherStatus
-	(*DispatcherStatus)(nil),            // 12: plexspaces.outbox.v1.DispatcherStatus
-	(*OutboxStatus)(nil),                // 13: plexspaces.outbox.v1.OutboxStatus
-	nil,                                 // 14: plexspaces.outbox.v1.DispatchRequest.HeadersEntry
-	(*common.RetryPolicy)(nil),          // 15: plexspaces.common.v1.RetryPolicy
-	(*channel.ChannelConfig)(nil),       // 16: plexspaces.channel.v1.ChannelConfig
+	(ConcurrencyStrategy)(0),                    // 0: plexspaces.outbox.v1.ConcurrencyStrategy
+	(OutboxEntryStatus)(0),                      // 1: plexspaces.outbox.v1.OutboxEntryStatus
+	(DeliveryErrorKind)(0),                      // 2: plexspaces.outbox.v1.DeliveryErrorKind
+	(HashStrategy)(0),                           // 3: plexspaces.outbox.v1.HashStrategy
+	(SpillMode)(0),                              // 4: plexspaces.outbox.v1.SpillMode
+	(OutboxServiceErrorCode)(0),                 // 5: plexspaces.outbox.v1.OutboxServiceErrorCode
+	(*ConcurrencyConfig)(nil),                   // 6: plexspaces.outbox.v1.ConcurrencyConfig
+	(*DispatchRequest)(nil),                     // 7: plexspaces.outbox.v1.DispatchRequest
+	(*DispatchResponse)(nil),                    // 8: plexspaces.outbox.v1.DispatchResponse
+	(*OutboxScope)(nil),                         // 9: plexspaces.outbox.v1.OutboxScope
+	(*OutboxConfig)(nil),                        // 10: plexspaces.outbox.v1.OutboxConfig
+	(*PartitionedOutboxConfig)(nil),             // 11: plexspaces.outbox.v1.PartitionedOutboxConfig
+	(*PartitionedDispatcherStatus)(nil),         // 12: plexspaces.outbox.v1.PartitionedDispatcherStatus
+	(*DispatcherStatus)(nil),                    // 13: plexspaces.outbox.v1.DispatcherStatus
+	(*OutboxStatus)(nil),                        // 14: plexspaces.outbox.v1.OutboxStatus
+	(*DeliveryPolicy)(nil),                      // 15: plexspaces.outbox.v1.DeliveryPolicy
+	nil,                                         // 16: plexspaces.outbox.v1.DispatchRequest.HeadersEntry
+	(*common.RetryPolicy)(nil),                  // 17: plexspaces.common.v1.RetryPolicy
+	(*channel.ChannelConfig)(nil),               // 18: plexspaces.channel.v1.ChannelConfig
+	(*circuitbreaker.CircuitBreakerConfig)(nil), // 19: plexspaces.circuitbreaker.prv.CircuitBreakerConfig
+	(*durationpb.Duration)(nil),                 // 20: google.protobuf.Duration
 }
 var file_plexspaces_v1_outbox_outbox_proto_depIdxs = []int32{
 	0,  // 0: plexspaces.outbox.v1.ConcurrencyConfig.strategy:type_name -> plexspaces.outbox.v1.ConcurrencyStrategy
-	14, // 1: plexspaces.outbox.v1.DispatchRequest.headers:type_name -> plexspaces.outbox.v1.DispatchRequest.HeadersEntry
-	5,  // 2: plexspaces.outbox.v1.OutboxConfig.concurrency:type_name -> plexspaces.outbox.v1.ConcurrencyConfig
-	15, // 3: plexspaces.outbox.v1.OutboxConfig.retry_policy:type_name -> plexspaces.common.v1.RetryPolicy
-	16, // 4: plexspaces.outbox.v1.OutboxConfig.storage_channel:type_name -> plexspaces.channel.v1.ChannelConfig
-	9,  // 5: plexspaces.outbox.v1.PartitionedOutboxConfig.per_partition:type_name -> plexspaces.outbox.v1.OutboxConfig
+	16, // 1: plexspaces.outbox.v1.DispatchRequest.headers:type_name -> plexspaces.outbox.v1.DispatchRequest.HeadersEntry
+	6,  // 2: plexspaces.outbox.v1.OutboxConfig.concurrency:type_name -> plexspaces.outbox.v1.ConcurrencyConfig
+	17, // 3: plexspaces.outbox.v1.OutboxConfig.retry_policy:type_name -> plexspaces.common.v1.RetryPolicy
+	18, // 4: plexspaces.outbox.v1.OutboxConfig.storage_channel:type_name -> plexspaces.channel.v1.ChannelConfig
+	10, // 5: plexspaces.outbox.v1.PartitionedOutboxConfig.per_partition:type_name -> plexspaces.outbox.v1.OutboxConfig
 	3,  // 6: plexspaces.outbox.v1.PartitionedOutboxConfig.hash_strategy:type_name -> plexspaces.outbox.v1.HashStrategy
-	12, // 7: plexspaces.outbox.v1.PartitionedDispatcherStatus.partition_statuses:type_name -> plexspaces.outbox.v1.DispatcherStatus
-	8,  // [8:8] is the sub-list for method output_type
-	8,  // [8:8] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	13, // 7: plexspaces.outbox.v1.PartitionedDispatcherStatus.partition_statuses:type_name -> plexspaces.outbox.v1.DispatcherStatus
+	19, // 8: plexspaces.outbox.v1.DeliveryPolicy.circuit_breaker:type_name -> plexspaces.circuitbreaker.prv.CircuitBreakerConfig
+	4,  // 9: plexspaces.outbox.v1.DeliveryPolicy.spill:type_name -> plexspaces.outbox.v1.SpillMode
+	20, // 10: plexspaces.outbox.v1.DeliveryPolicy.max_spill_age:type_name -> google.protobuf.Duration
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_outbox_outbox_proto_init() }
@@ -1175,8 +1322,8 @@ func file_plexspaces_v1_outbox_outbox_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_outbox_outbox_proto_rawDesc), len(file_plexspaces_v1_outbox_outbox_proto_rawDesc)),
-			NumEnums:      5,
-			NumMessages:   10,
+			NumEnums:      6,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

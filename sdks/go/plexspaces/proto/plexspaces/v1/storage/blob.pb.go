@@ -38,6 +38,7 @@ package storagev1
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -1248,7 +1249,7 @@ var File_plexspaces_v1_storage_blob_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_storage_blob_proto_rawDesc = "" +
 	"\n" +
-	" plexspaces/v1/storage/blob.proto\x12\x15plexspaces.storage.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xf0\a\n" +
+	" plexspaces/v1/storage/blob.proto\x12\x15plexspaces.storage.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\x1a#plexspaces/v1/security/access.proto\"\xf0\a\n" +
 	"\fBlobMetadata\x12&\n" +
 	"\ablob_id\x18\x01 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x06blobId\x12G\n" +
 	"\ttenant_id\x18\x02 \x01(\tB*\xe0A\x02\xbaH$r\"\x10\x01\x18@2\x1c^[a-z0-9][a-z0-9-]*[a-z0-9]$R\btenantId\x12%\n" +
@@ -1390,24 +1391,24 @@ const file_plexspaces_v1_storage_blob_proto_rawDesc = "" +
 	"\x1cBLOB_ERROR_PAYLOAD_TOO_LARGE\x10\x03\x12\x1e\n" +
 	"\x1aBLOB_ERROR_UNAUTHENTICATED\x10\x04\x12 \n" +
 	"\x1cBLOB_ERROR_PERMISSION_DENIED\x10\x05\x12\x17\n" +
-	"\x13BLOB_ERROR_INTERNAL\x10\x062\xa3\n" +
+	"\x13BLOB_ERROR_INTERNAL\x10\x062\xcb\n" +
 	"\n" +
-	"\vBlobService\x12\xc4\x01\n" +
+	"\vBlobService\x12\xca\x01\n" +
 	"\n" +
-	"UploadBlob\x12(.plexspaces.storage.v1.UploadBlobRequest\x1a).plexspaces.storage.v1.UploadBlobResponse\"a\x92AF\n" +
-	"\fBlob Storage\x12\rUpload a blob\x1a'Uploads a blob and returns its metadata\x82\xd3\xe4\x93\x02\x12:\x01*\"\r/api/v1/blobs\x12\xd9\x01\n" +
-	"\fDownloadBlob\x12*.plexspaces.storage.v1.DownloadBlobRequest\x1a+.plexspaces.storage.v1.DownloadBlobResponse\"n\x92AC\n" +
-	"\fBlob Storage\x12\x0fDownload a blob\x1a\"Downloads a blob by ID (streaming)\x82\xd3\xe4\x93\x02\"\x12 /api/v1/blobs/{blob_id}/download0\x01\x12\xda\x01\n" +
-	"\x0fGetBlobMetadata\x12-.plexspaces.storage.v1.GetBlobMetadataRequest\x1a..plexspaces.storage.v1.GetBlobMetadataResponse\"h\x92AF\n" +
-	"\fBlob Storage\x12\x11Get blob metadata\x1a#Retrieves metadata for a blob by ID\x82\xd3\xe4\x93\x02\x19\x12\x17/api/v1/blobs/{blob_id}\x12\xbd\x01\n" +
-	"\tListBlobs\x12'.plexspaces.storage.v1.ListBlobsRequest\x1a(.plexspaces.storage.v1.ListBlobsResponse\"]\x92AE\n" +
+	"UploadBlob\x12(.plexspaces.storage.v1.UploadBlobRequest\x1a).plexspaces.storage.v1.UploadBlobResponse\"g\x92AF\n" +
+	"\fBlob Storage\x12\rUpload a blob\x1a'Uploads a blob and returns its metadata\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x12:\x01*\"\r/api/v1/blobs\x12\xdf\x01\n" +
+	"\fDownloadBlob\x12*.plexspaces.storage.v1.DownloadBlobRequest\x1a+.plexspaces.storage.v1.DownloadBlobResponse\"t\x92AC\n" +
+	"\fBlob Storage\x12\x0fDownload a blob\x1a\"Downloads a blob by ID (streaming)\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\"\x12 /api/v1/blobs/{blob_id}/download0\x01\x12\xe0\x01\n" +
+	"\x0fGetBlobMetadata\x12-.plexspaces.storage.v1.GetBlobMetadataRequest\x1a..plexspaces.storage.v1.GetBlobMetadataResponse\"n\x92AF\n" +
+	"\fBlob Storage\x12\x11Get blob metadata\x1a#Retrieves metadata for a blob by ID\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x19\x12\x17/api/v1/blobs/{blob_id}\x12\xc5\x01\n" +
+	"\tListBlobs\x12'.plexspaces.storage.v1.ListBlobsRequest\x1a(.plexspaces.storage.v1.ListBlobsResponse\"e\x92AE\n" +
 	"\fBlob Storage\x12\n" +
-	"List blobs\x1a)Lists blobs with filtering and pagination\x82\xd3\xe4\x93\x02\x0f\x12\r/api/v1/blobs\x12\xc3\x01\n" +
+	"List blobs\x1a)Lists blobs with filtering and pagination\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02\x0f\x12\r/api/v1/blobs\x12\xc9\x01\n" +
 	"\n" +
-	"DeleteBlob\x12(.plexspaces.storage.v1.DeleteBlobRequest\x1a).plexspaces.storage.v1.DeleteBlobResponse\"`\x92A>\n" +
-	"\fBlob Storage\x12\rDelete a blob\x1a\x1fDeletes a blob and its metadata\x82\xd3\xe4\x93\x02\x19*\x17/api/v1/blobs/{blob_id}\x12\x8d\x02\n" +
-	"\x14GeneratePresignedUrl\x122.plexspaces.storage.v1.GeneratePresignedUrlRequest\x1a3.plexspaces.storage.v1.GeneratePresignedUrlResponse\"\x8b\x01\x92AX\n" +
-	"\fBlob Storage\x12\x16Generate presigned URL\x1a0Generates a presigned URL for direct blob access\x82\xd3\xe4\x93\x02*:\x01*\"%/api/v1/blobs/{blob_id}/presigned-urlB\xfb\x02\x92A\x84\x01\x12[\n" +
+	"DeleteBlob\x12(.plexspaces.storage.v1.DeleteBlobRequest\x1a).plexspaces.storage.v1.DeleteBlobResponse\"f\x92A>\n" +
+	"\fBlob Storage\x12\rDelete a blob\x1a\x1fDeletes a blob and its metadata\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x19*\x17/api/v1/blobs/{blob_id}\x12\x95\x02\n" +
+	"\x14GeneratePresignedUrl\x122.plexspaces.storage.v1.GeneratePresignedUrlRequest\x1a3.plexspaces.storage.v1.GeneratePresignedUrlResponse\"\x93\x01\x92AX\n" +
+	"\fBlob Storage\x12\x16Generate presigned URL\x1a0Generates a presigned URL for direct blob access\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02*:\x01*\"%/api/v1/blobs/{blob_id}/presigned-urlB\xfb\x02\x92A\x84\x01\x12[\n" +
 	"\x1fPlexSpaces Blob Storage Service\x123S3-compatible blob storage with metadata management2\x031.0*\x01\x022\x10application/json:\x10application/json\n" +
 	"\x19com.plexspaces.storage.v1B\tBlobProtoP\x01ZUgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/storage;storagev1\xa2\x02\x03PSX\xaa\x02\x15Plexspaces.Storage.V1\xca\x02\x15Plexspaces\\Storage\\V1\xe2\x02!Plexspaces\\Storage\\V1\\GPBMetadata\xea\x02\x17Plexspaces::Storage::V1b\x06proto3"
 

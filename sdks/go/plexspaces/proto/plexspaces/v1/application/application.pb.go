@@ -34,6 +34,7 @@ package applicationv1
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	supervision "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/supervision"
 	wasm "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/wasm"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
@@ -1820,7 +1821,7 @@ var File_plexspaces_v1_application_application_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"\n" +
-	"+plexspaces/v1/application/application.proto\x12\x19plexspaces.application.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a+plexspaces/v1/supervision/supervision.proto\x1a\x1dplexspaces/v1/wasm/wasm.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xe7\n" +
+	"+plexspaces/v1/application/application.proto\x12\x19plexspaces.application.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a+plexspaces/v1/supervision/supervision.proto\x1a\x1dplexspaces/v1/wasm/wasm.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\x1a#plexspaces/v1/security/access.proto\"\xe7\n" +
 	"\n" +
 	"\x0fApplicationSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
@@ -2017,13 +2018,13 @@ const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"\x17APPLICATION_ERROR_OTHER\x10\t\x12(\n" +
 	"$APPLICATION_ERROR_ALREADY_REGISTERED\x10\n" +
 	"\x12#\n" +
-	"\x1fAPPLICATION_ERROR_INVALID_STATE\x10\v2\xbc\x01\n" +
-	"\x18ApplicationDeployService\x12\x9f\x01\n" +
-	"\x11DeployApplication\x123.plexspaces.application.v1.DeployApplicationRequest\x1a4.plexspaces.application.v1.DeployApplicationResponse\"\x1f\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/applications2\xa6\x04\n" +
-	"\x12ApplicationService\x12\xb3\x01\n" +
-	"\x13UndeployApplication\x125.plexspaces.application.v1.UndeployApplicationRequest\x1a6.plexspaces.application.v1.UndeployApplicationResponse\"-\x82\xd3\xe4\x93\x02'*%/api/v1/applications/{application_id}\x12\x99\x01\n" +
-	"\x10ListApplications\x122.plexspaces.application.v1.ListApplicationsRequest\x1a3.plexspaces.application.v1.ListApplicationsResponse\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/applications\x12\xbd\x01\n" +
-	"\x14GetApplicationStatus\x126.plexspaces.application.v1.GetApplicationStatusRequest\x1a7.plexspaces.application.v1.GetApplicationStatusResponse\"4\x82\xd3\xe4\x93\x02.\x12,/api/v1/applications/{application_id}/statusB\x96\x02\n" +
+	"\x1fAPPLICATION_ERROR_INVALID_STATE\x10\v2\xc7\x01\n" +
+	"\x18ApplicationDeployService\x12\xaa\x01\n" +
+	"\x11DeployApplication\x123.plexspaces.application.v1.DeployApplicationRequest\x1a4.plexspaces.application.v1.DeployApplicationResponse\"*\xa2\xbb\x18\a\b\x03 \x80\x80\xc0@\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/applications2\xba\x04\n" +
+	"\x12ApplicationService\x12\xb9\x01\n" +
+	"\x13UndeployApplication\x125.plexspaces.application.v1.UndeployApplicationRequest\x1a6.plexspaces.application.v1.UndeployApplicationResponse\"3\xa2\xbb\x18\x02\b\x03\x82\xd3\xe4\x93\x02'*%/api/v1/applications/{application_id}\x12\x9f\x01\n" +
+	"\x10ListApplications\x122.plexspaces.application.v1.ListApplicationsRequest\x1a3.plexspaces.application.v1.ListApplicationsResponse\"\"\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/applications\x12\xc5\x01\n" +
+	"\x14GetApplicationStatus\x126.plexspaces.application.v1.GetApplicationStatusRequest\x1a7.plexspaces.application.v1.GetApplicationStatusResponse\"<\xa2\xbb\x18\x04\b\x02\x18\x03\x82\xd3\xe4\x93\x02.\x12,/api/v1/applications/{application_id}/statusB\x96\x02\n" +
 	"\x1dcom.plexspaces.application.v1B\x10ApplicationProtoP\x01Z]github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/application;applicationv1\xa2\x02\x03PAX\xaa\x02\x19Plexspaces.Application.V1\xca\x02\x19Plexspaces\\Application\\V1\xe2\x02%Plexspaces\\Application\\V1\\GPBMetadata\xea\x02\x1bPlexspaces::Application::V1b\x06proto3"
 
 var (

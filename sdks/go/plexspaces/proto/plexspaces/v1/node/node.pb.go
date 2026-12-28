@@ -4264,7 +4264,7 @@ var File_plexspaces_v1_node_node_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_node_node_proto_rawDesc = "" +
 	"\n" +
-	"\x1dplexspaces/v1/node/node.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a(plexspaces/v1/actors/actor_runtime.proto\x1a!plexspaces/v1/common/common.proto\x1a plexspaces/v1/node/release.proto\x1a%plexspaces/v1/security/security.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xa8\x06\n" +
+	"\x1dplexspaces/v1/node/node.proto\x12\x12plexspaces.node.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a(plexspaces/v1/actors/actor_runtime.proto\x1a!plexspaces/v1/common/common.proto\x1a plexspaces/v1/node/release.proto\x1a%plexspaces/v1/security/security.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\x1a#plexspaces/v1/security/access.proto\"\xa8\x06\n" +
 	"\x04Node\x12\x13\n" +
 	"\x02id\x18\x01 \x01(\tB\x03\xe0A\x02R\x02id\x12!\n" +
 	"\fnode_address\x18\x02 \x01(\tR\vnodeAddress\x12>\n" +
@@ -4686,22 +4686,22 @@ const file_plexspaces_v1_node_node_proto_rawDesc = "" +
 	"\x12MEMBER_STATE_ALIVE\x10\x01\x12\x18\n" +
 	"\x14MEMBER_STATE_SUSPECT\x10\x02\x12\x15\n" +
 	"\x11MEMBER_STATE_DEAD\x10\x03\x12\x15\n" +
-	"\x11MEMBER_STATE_LEFT\x10\x042\xd5\x1d\n" +
-	"\vNodeService\x12\xf8\x01\n" +
-	"\x0eGetReleaseSpec\x12).plexspaces.node.v1.GetReleaseSpecRequest\x1a*.plexspaces.node.v1.GetReleaseSpecResponse\"\x8e\x01\x92A_\x12\"Get release specification for node\x1a9Returns the release specification configured for the node\x82\xd3\xe4\x93\x02&\x12$/api/v1/nodes/{node_id}/release-spec\x12\xc6\x01\n" +
-	"\rRegisterNodes\x12(.plexspaces.node.v1.RegisterNodesRequest\x1a).plexspaces.node.v1.RegisterNodesResponse\"`\x92A<\x12\x0eRegister nodes\x1a*Registers one or more nodes in the cluster\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/api/v1/nodes:register\x12\xbf\x01\n" +
-	"\x0eUnregisterNode\x12).plexspaces.node.v1.UnregisterNodeRequest\x1a*.plexspaces.node.v1.UnregisterNodeResponse\"V\x92A4\x12\x11Unregister a node\x1a\x1fRemoves a node from the cluster\x82\xd3\xe4\x93\x02\x19*\x17/api/v1/nodes/{node_id}\x12\xd4\x01\n" +
-	"\x12ListConnectedNodes\x12-.plexspaces.node.v1.ListConnectedNodesRequest\x1a..plexspaces.node.v1.ListConnectedNodesResponse\"_\x92AG\x12\x14List connected nodes\x1a/Returns list of connected nodes with pagination\x82\xd3\xe4\x93\x02\x0f\x12\r/api/v1/nodes\x12\x90\x01\n" +
-	"\x14StreamConnectedNodes\x12/.plexspaces.node.v1.StreamConnectedNodesRequest\x1a$.plexspaces.node.v1.NodeRegistration\"\x1f\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/nodes:stream0\x01\x12\xcb\x01\n" +
+	"\x11MEMBER_STATE_LEFT\x10\x042\xb2\x1e\n" +
+	"\vNodeService\x12\xfe\x01\n" +
+	"\x0eGetReleaseSpec\x12).plexspaces.node.v1.GetReleaseSpecRequest\x1a*.plexspaces.node.v1.GetReleaseSpecResponse\"\x94\x01\x92A_\x12\"Get release specification for node\x1a9Returns the release specification configured for the node\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02&\x12$/api/v1/nodes/{node_id}/release-spec\x12\xcc\x01\n" +
+	"\rRegisterNodes\x12(.plexspaces.node.v1.RegisterNodesRequest\x1a).plexspaces.node.v1.RegisterNodesResponse\"f\x92A<\x12\x0eRegister nodes\x1a*Registers one or more nodes in the cluster\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/api/v1/nodes:register\x12\xc5\x01\n" +
+	"\x0eUnregisterNode\x12).plexspaces.node.v1.UnregisterNodeRequest\x1a*.plexspaces.node.v1.UnregisterNodeResponse\"\\\x92A4\x12\x11Unregister a node\x1a\x1fRemoves a node from the cluster\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x19*\x17/api/v1/nodes/{node_id}\x12\xda\x01\n" +
+	"\x12ListConnectedNodes\x12-.plexspaces.node.v1.ListConnectedNodesRequest\x1a..plexspaces.node.v1.ListConnectedNodesResponse\"e\x92AG\x12\x14List connected nodes\x1a/Returns list of connected nodes with pagination\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x0f\x12\r/api/v1/nodes\x12\x96\x01\n" +
+	"\x14StreamConnectedNodes\x12/.plexspaces.node.v1.StreamConnectedNodesRequest\x1a$.plexspaces.node.v1.NodeRegistration\"%\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/nodes:stream0\x01\x12\xd3\x01\n" +
 	"\n" +
-	"GetMetrics\x12%.plexspaces.node.v1.GetMetricsRequest\x1a\x1f.plexspaces.node.v1.NodeMetrics\"u\x92AK\x12\x10Get node metrics\x1a7Returns CPU, memory, and operational metrics for a node\x82\xd3\xe4\x93\x02!\x12\x1f/api/v1/nodes/{node_id}/metrics\x12\xdc\x01\n" +
-	"\x11CalculateCapacity\x12,.plexspaces.node.v1.CalculateCapacityRequest\x1a .plexspaces.node.v1.NodeCapacity\"w\x92AL\x12\x17Calculate node capacity\x1a1Returns total, allocated, and available resources\x82\xd3\xe4\x93\x02\"\x12 /api/v1/nodes/{node_id}/capacity\x12\xf8\x01\n" +
-	"\x14ListNodeApplications\x12/.plexspaces.node.v1.ListNodeApplicationsRequest\x1a0.plexspaces.node.v1.ListNodeApplicationsResponse\"}\x92AN\x12\x19List applications on node\x1a1Returns list of applications deployed on the node\x82\xd3\xe4\x93\x02&\x12$/api/v1/nodes/{node_id}/applications\x12\xb8\x01\n" +
-	"\tGetHealth\x12$.plexspaces.node.v1.GetHealthRequest\x1a%.plexspaces.node.v1.GetHealthResponse\"^\x92A5\x12\x0fGet node health\x1a\"Returns health status for the node\x82\xd3\xe4\x93\x02 \x12\x1e/api/v1/nodes/{node_id}/health\x12\x92\x01\n" +
-	"\rSendHeartbeat\x12(.plexspaces.node.v1.SendHeartbeatRequest\x1a).plexspaces.node.v1.SendHeartbeatResponse\",\x82\xd3\xe4\x93\x02&:\x01*\"!/api/v1/nodes/{node_id}:heartbeat\x12\xa9\x01\n" +
-	"\x04Ping\x12\x1f.plexspaces.node.v1.PingRequest\x1a .plexspaces.node.v1.PingResponse\"^\x92A>\x12\vPing a node\x1a/SWIM protocol direct ping for failure detection\x82\xd3\xe4\x93\x02\x17:\x01*\"\x12/api/v1/nodes:ping\x12\xc9\x01\n" +
-	"\aPingReq\x12\".plexspaces.node.v1.PingReqRequest\x1a#.plexspaces.node.v1.PingReqResponse\"u\x92AQ\x12\x15Indirect ping request\x1a8SWIM protocol indirect ping for robust failure detection\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/api/v1/nodes:ping-req\x12\xc5\x05\n" +
-	"\fConnectNodes\x12'.plexspaces.node.v1.ConnectNodesRequest\x1a(.plexspaces.node.v1.ConnectNodesResponse\"\xe1\x04\x92A\xbd\x04\n" +
+	"GetMetrics\x12%.plexspaces.node.v1.GetMetricsRequest\x1a\x1f.plexspaces.node.v1.NodeMetrics\"}\x92AK\x12\x10Get node metrics\x1a7Returns CPU, memory, and operational metrics for a node\xa2\xbb\x18\x04\b\x04\x18\x01\x82\xd3\xe4\x93\x02!\x12\x1f/api/v1/nodes/{node_id}/metrics\x12\xe2\x01\n" +
+	"\x11CalculateCapacity\x12,.plexspaces.node.v1.CalculateCapacityRequest\x1a .plexspaces.node.v1.NodeCapacity\"}\x92AL\x12\x17Calculate node capacity\x1a1Returns total, allocated, and available resources\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\"\x12 /api/v1/nodes/{node_id}/capacity\x12\xff\x01\n" +
+	"\x14ListNodeApplications\x12/.plexspaces.node.v1.ListNodeApplicationsRequest\x1a0.plexspaces.node.v1.ListNodeApplicationsResponse\"\x83\x01\x92AN\x12\x19List applications on node\x1a1Returns list of applications deployed on the node\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02&\x12$/api/v1/nodes/{node_id}/applications\x12\xbe\x01\n" +
+	"\tGetHealth\x12$.plexspaces.node.v1.GetHealthRequest\x1a%.plexspaces.node.v1.GetHealthResponse\"d\x92A5\x12\x0fGet node health\x1a\"Returns health status for the node\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02 \x12\x1e/api/v1/nodes/{node_id}/health\x12\x9a\x01\n" +
+	"\rSendHeartbeat\x12(.plexspaces.node.v1.SendHeartbeatRequest\x1a).plexspaces.node.v1.SendHeartbeatResponse\"4\xa2\xbb\x18\x04\b\x04\x18\x01\x82\xd3\xe4\x93\x02&:\x01*\"!/api/v1/nodes/{node_id}:heartbeat\x12\xb1\x01\n" +
+	"\x04Ping\x12\x1f.plexspaces.node.v1.PingRequest\x1a .plexspaces.node.v1.PingResponse\"f\x92A>\x12\vPing a node\x1a/SWIM protocol direct ping for failure detection\xa2\xbb\x18\x04\b\x04\x18\x01\x82\xd3\xe4\x93\x02\x17:\x01*\"\x12/api/v1/nodes:ping\x12\xd1\x01\n" +
+	"\aPingReq\x12\".plexspaces.node.v1.PingReqRequest\x1a#.plexspaces.node.v1.PingReqResponse\"}\x92AQ\x12\x15Indirect ping request\x1a8SWIM protocol indirect ping for robust failure detection\xa2\xbb\x18\x04\b\x04\x18\x01\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/api/v1/nodes:ping-req\x12\xcb\x05\n" +
+	"\fConnectNodes\x12'.plexspaces.node.v1.ConnectNodesRequest\x1a(.plexspaces.node.v1.ConnectNodesResponse\"\xe7\x04\x92A\xbd\x04\n" +
 	"\x11Node Connectivity\x12\x17Connect to remote nodes\x1a\xa4\x02Erlang-style node connection (net_adm:ping). Establishes connections to remote nodes by address, pings each to verify connectivity and retrieve node_id, then registers in SWIM membership for ongoing failure detection. Supports partial success - some connections may succeed while others fail.Jf\n" +
 	"\x03200\x12_\n" +
 	"/Connection results with success/failure details\x12,\n" +
@@ -4709,14 +4709,14 @@ const file_plexspaces_v1_node_node_proto_rawDesc = "" +
 	"\x03400\x12;\n" +
 	"9Invalid request - no addresses provided or invalid formatJ<\n" +
 	"\x03408\x125\n" +
-	"3Request timeout - all connection attempts timed out\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/api/v1/nodes:connect\x12\x9d\x05\n" +
-	"\x0fDisconnectNodes\x12*.plexspaces.node.v1.DisconnectNodesRequest\x1a+.plexspaces.node.v1.DisconnectNodesResponse\"\xb0\x04\x92A\x89\x04\n" +
+	"3Request timeout - all connection attempts timed out\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/api/v1/nodes:connect\x12\xa3\x05\n" +
+	"\x0fDisconnectNodes\x12*.plexspaces.node.v1.DisconnectNodesRequest\x1a+.plexspaces.node.v1.DisconnectNodesResponse\"\xb6\x04\x92A\x89\x04\n" +
 	"\x11Node Connectivity\x12\x15Disconnect from nodes\x1a\xbd\x02Erlang-style node disconnection (erlang:disconnect_node). Removes nodes from SWIM membership - they will no longer be probed or receive gossip. Idempotent: disconnecting from unknown node succeeds. By default, does NOT notify remote node (they detect via SWIM timeout). Set notify_remote=true for graceful disconnect.Jl\n" +
 	"\x03200\x12e\n" +
 	"2Disconnection results with success/failure details\x12/\n" +
 	"-\x1a+.plexspaces.node.v1.DisconnectNodesResponseJ/\n" +
 	"\x03400\x12(\n" +
-	"&Invalid request - no node_ids provided\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/nodes:disconnectB\xe7\x02\x92A\x85\x01\x12\\\n" +
+	"&Invalid request - no node_ids provided\xa2\xbb\x18\x02\b\x04\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/nodes:disconnectB\xe7\x02\x92A\x85\x01\x12\\\n" +
 	"\x12PlexSpace Node API\x12AInternal API for node management (process/kubernetes/firecracker)2\x031.0*\x01\x022\x10application/json:\x10application/json\n" +
 	"\x16com.plexspaces.node.v1B\tNodeProtoP\x01ZOgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/node;nodev1\xa2\x02\x03PNX\xaa\x02\x12Plexspaces.Node.V1\xca\x02\x12Plexspaces\\Node\\V1\xe2\x02\x1ePlexspaces\\Node\\V1\\GPBMetadata\xea\x02\x14Plexspaces::Node::V1b\x06proto3"
 

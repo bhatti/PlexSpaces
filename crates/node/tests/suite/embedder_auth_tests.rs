@@ -37,6 +37,10 @@ mod descriptors {
         user: i32,
         #[prost(string, repeated, tag = "2")]
         roles: Vec<String>,
+        #[prost(int32, tag = "3")]
+        node: i32,
+        #[prost(uint32, tag = "4")]
+        max_request_bytes: u32,
     }
     #[derive(Clone, PartialEq, Message)]
     struct MethodOptions {
@@ -87,6 +91,16 @@ mod descriptors {
 
     /// `user`: 1 public, 2 member, 3 tenant admin, 0 unspecified.
     pub(super) fn set(user: Option<i32>, roles: &[&str]) -> Vec<u8> {
+        set_with(user, roles, 0, 0)
+    }
+
+    /// As `set`, also declaring the node access and request limit only the node's own protos may.
+    pub(super) fn set_with(
+        user: Option<i32>,
+        roles: &[&str],
+        node: i32,
+        max_request_bytes: u32,
+    ) -> Vec<u8> {
         Set {
             file: vec![File {
                 name: "test/embedder.proto".into(),
@@ -102,6 +116,8 @@ mod descriptors {
                             access: Some(Access {
                                 user,
                                 roles: roles.iter().map(|r| r.to_string()).collect(),
+                                node,
+                                max_request_bytes,
                             }),
                         }),
                     }],
@@ -293,6 +309,19 @@ async fn a_declaration_that_cannot_be_enforced_stops_the_node_from_starting() {
         .contains("cannot also require roles"));
     assert!(start_error(Some(2), &[""], RESTART).await.contains("invalid role"));
     assert!(start_error(Some(2), &["a,admin"], RESTART).await.contains("invalid role"));
+}
+
+#[tokio::test]
+#[serial]
+async fn an_embedder_cannot_declare_what_only_the_node_s_own_protos_may() {
+    for (user, node, limit) in [(4, 0, 0), (2, 1, 0), (2, 2, 0), (2, 3, 0), (2, 0, 1 << 30)] {
+        let setup = embedded(descriptors::set_with(Some(user), &[], node, limit), RESTART).await;
+        match start_node_until_listening(setup.node.clone()).await {
+            Err(NodeError::ConfigError(_)) => {}
+            Err(other) => panic!("expected a ConfigError, got {other}"),
+            Ok(_) => panic!("({user}, {node}, {limit}) must be refused"),
+        }
+    }
 }
 
 #[tokio::test]

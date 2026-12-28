@@ -364,7 +364,7 @@ fn bearer_token(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
 /// [`NodeCallKind::Delegated`] for everything else. The peer takes identity from these headers
 /// only because the call is authenticated by the node token that the connection manager's
 /// channel adds; the end user's own token is deliberately not forwarded (it may have expired
-/// and a node must not hand it on). The admin flag is sent only for a tenant's own admin: a
+/// and a node must not hand it on). The user's roles are forwarded (see below). The admin flag is sent only for a tenant's own admin: a
 /// delegated call is never admin (the receiver ignores any admin flag on it), and the system
 /// scope is conveyed by the `Internal` kind alone.
 pub fn apply_request_context_to_grpc_metadata(
@@ -392,6 +392,14 @@ pub fn apply_request_context_to_grpc_metadata(
     if let Some(uid) = ctx.user_id() {
         if let Ok(v) = MetadataValue::try_from(uid) {
             md.insert(USER_ID_HEADER, v);
+        }
+    }
+    // Roles, like the user id, are vouched for by this node: the peer that hosts an actor
+    // requiring a role must see the caller's roles. Empty without authentication.
+    let roles = plexspaces_common::roles_header_value(&ctx.roles);
+    if !roles.is_empty() {
+        if let Ok(v) = MetadataValue::try_from(roles) {
+            md.insert(ROLES_HEADER, v);
         }
     }
 }
@@ -584,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn a_role_header_is_not_read_without_authentication_and_never_forwarded() {
+    fn a_role_header_is_not_read_without_authentication_and_is_forwarded_on_a_delegated_hop() {
         let md = metadata(&[("x-tenant-id", "t1"), (ROLES_HEADER, "ops")]);
         let ctx = request_context_from_grpc_metadata(&md, &HashMap::new(), false).unwrap();
         assert!(ctx.roles.is_empty() && !ctx.has_role("ops"));
@@ -592,7 +600,10 @@ mod tests {
         authed.roles = vec!["ops".to_string()];
         let mut out = tonic::metadata::MetadataMap::new();
         apply_request_context_to_grpc_metadata(&authed, &mut out);
-        assert!(out.get(ROLES_HEADER).is_none());
+        assert_eq!(out.get(ROLES_HEADER).unwrap(), "ops");
+        let mut system = tonic::metadata::MetadataMap::new();
+        apply_request_context_to_grpc_metadata(&RequestContext::system_admin(), &mut system);
+        assert!(system.get(ROLES_HEADER).is_none());
     }
 
     #[test]

@@ -50,6 +50,7 @@ dashboard = ["plexspaces-node?/dashboard"]
 # Talks to a running node over gRPC or WebSocket and links no node, services or WASM runtime.
 client = [
     "dep:anyhow",
+    "dep:async-trait",
     "dep:futures",
     "dep:plexspaces-common",
     "dep:plexspaces-ws-session",
@@ -63,7 +64,6 @@ client = [
 # Everything in `client`, plus the embedded node, actors, facets and spawn helpers.
 native = [
     "client",
-    "dep:async-trait",
     "dep:plexspaces-actor",
     "dep:plexspaces-service-traits",
     "dep:plexspaces-facet",

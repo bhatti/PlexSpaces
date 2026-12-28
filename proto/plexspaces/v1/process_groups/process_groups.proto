@@ -45,6 +45,7 @@ import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/actors/actor_runtime.proto";
 import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/process_groups/process_groups;plexspaces_processgroups_v1";
 option java_multiple_files = true;
@@ -454,6 +455,7 @@ service ProcessGroupService {
   // Create a named group. The name must be unique within the tenant and namespace; creating an
   // existing group is an error. Groups must exist before actors can join, and may be empty.
   rpc CreateGroup(CreateGroupRequest) returns (CreateGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/process-groups"
       body: "*"
@@ -478,6 +480,7 @@ service ProcessGroupService {
   // read as the group `channel` and the verb `general`. Routes where the name is not the last
   // segment (`.../members`) accept a literal `:`.
   rpc DeleteGroup(DeleteGroupRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/process-groups/{group_name}"};
   }
 
@@ -485,6 +488,7 @@ service ProcessGroupService {
   // and the actor must leave as many times to be removed. `topics` filters what it receives (empty
   // = all). Error if the group does not exist.
   rpc JoinGroup(JoinGroupRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/process-groups/{group_name}/members"
       body: "*"
@@ -494,6 +498,7 @@ service ProcessGroupService {
   // Remove an actor from a group: decrements `join_count` and removes the actor at 0. Error if the
   // actor is not in the group.
   rpc LeaveGroup(LeaveGroupRequest) returns (plexspaces.common.v1.Empty) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/process-groups/{group_name}/members/{actor_id}"};
   }
 
@@ -501,6 +506,7 @@ service ProcessGroupService {
   //
   // Returns all actor IDs in the group across all nodes in the cluster.
   rpc GetMembers(GetMembersRequest) returns (GetMembersResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/process-groups/{group_name}/members"};
   }
 
@@ -509,6 +515,7 @@ service ProcessGroupService {
   // Returns only actor IDs hosted on the local node. Faster than GetMembers for
   // local-only operations (no network round-trips).
   rpc GetLocalMembers(GetLocalMembersRequest) returns (GetLocalMembersResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/process-groups/{group_name}/local-members"};
   }
 
@@ -522,6 +529,7 @@ service ProcessGroupService {
   // - namespace: Optional (filter by namespace)
   // - name_pattern: Optional (glob pattern, e.g., "config-*")
   rpc ListGroups(ListGroupsRequest) returns (ListGroupsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/process-groups"};
   }
 
@@ -543,6 +551,7 @@ service ProcessGroupService {
   // percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
   // where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
   rpc PublishToGroup(PublishToGroupRequest) returns (PublishToGroupResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/process-groups/{group_name}:publish"
       body: "*"

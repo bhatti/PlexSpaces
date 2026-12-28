@@ -2454,6 +2454,21 @@ config = { key1 = "value1", key2 = "value2" }
         assert_eq!(facet.config.get("key2"), Some(&"value2".to_string()));
     }
 
+    // A guest declares the roles that may message it in app-config.toml, as the `rbac` facet; the
+    // TOML list survives the proto string map and the facet accepts it.
+    #[test]
+    fn an_rbac_facet_in_app_config_carries_its_roles_to_the_facet() {
+        let parsed: toml::Value = toml::from_str(
+            "type = \"rbac\"\nconfig = { roles = [\"operator\", \"auditor\"] }\n",
+        )
+        .unwrap();
+        let facet = parse_facet_from_toml(&parsed).unwrap();
+        let config =
+            plexspaces_facet::extract_facet_config(std::slice::from_ref(&facet), "rbac").unwrap();
+        let rbac = plexspaces_facet::RbacFacet::new(config).unwrap();
+        assert_eq!(&**rbac.roles(), ["operator", "auditor"]);
+    }
+
     const CHILD: &str = "[[supervisor.children]]\nname = \"w\"\nactor_type = \"t\"\n";
 
     fn error_of(toml: &str) -> String {

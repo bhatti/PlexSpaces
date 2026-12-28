@@ -2609,7 +2609,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
 dependencies = [
  "io-lifetimes 3.0.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3737,7 +3737,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plexspaces-actor"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-application"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-channel"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-common"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3881,7 +3881,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-dashboard"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-db"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "plexspaces-common",
  "sqlx",
@@ -3916,7 +3916,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-elastic-pool"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "metrics",
@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-facet"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "futures",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-http-client"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "metrics",
@@ -4045,7 +4045,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-node"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4084,7 +4084,9 @@ dependencies = [
  "plexspaces-tuplespace",
  "plexspaces-wasm-runtime",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
+ "prost-reflect",
  "prost-types",
  "rand 0.8.6",
  "regex",
@@ -4113,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-proto"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4169,6 +4171,7 @@ dependencies = [
  "plexspaces-sdk-macros",
  "plexspaces-service-traits",
  "plexspaces-workflow",
+ "plexspaces-ws-session",
  "prost",
  "prost-types",
  "serde",
@@ -4193,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-service-traits"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4211,7 +4214,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-services"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4223,7 +4226,6 @@ dependencies = [
  "futures",
  "hex",
  "jsonwebtoken",
- "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "object_store",
@@ -4268,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "plexspaces-tuplespace"
-version = "0.2.2"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4340,6 +4342,23 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "ulid",
+]
+
+[[package]]
+name = "plexspaces-ws-session"
+version = "0.2.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "metrics",
+ "plexspaces-common",
+ "plexspaces-proto",
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
  "ulid",
 ]
 
@@ -4448,10 +4467,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "prost-reflect"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
+dependencies = [
+ "prost",
+ "prost-types",
 ]
 
 [[package]]

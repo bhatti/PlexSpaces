@@ -20,9 +20,9 @@ pub struct ExitReasonDetails {
 /// ## State Transitions
 /// ```
 /// CREATING -> ACTIVATING -> ACTIVE -> DEACTIVATING -> INACTIVE
-///                         \-> MIGRATING -> ACTIVE (on new node)
-///                         \-> FAILED -> (supervisor restarts)
-///                         \-> TERMINATED (permanent stop)
+///                         +-> MIGRATING -> ACTIVE (on new node)
+///                         +-> FAILED -> (supervisor restarts)
+///                         +-> TERMINATED (permanent stop)
 /// ```
 ///
 /// ## Design Notes

@@ -317,3 +317,121 @@ async fn test_spawn_built_actor_virtual_facet_not_found() {
     // This should work fine since it's a regular actor
     assert!(result.is_ok(), "Regular actor should spawn successfully");
 }
+
+/// A verified user of the test tenant holding `roles`.
+fn user_with_roles(roles: &[&str]) -> RequestContext {
+    let mut ctx = RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    ctx.auth_enabled = true;
+    ctx.user_id = "u1".to_string();
+    ctx.allowed_namespaces = vec!["default".to_string()];
+    ctx.roles = roles.iter().map(|r| r.to_string()).collect();
+    ctx
+}
+
+async fn actor_requiring_operator(name: &str, lazy_virtual: bool) -> plexspaces_actor::ActorInstance {
+    let actor = ActorBuilder::new(Box::new(TestBehavior::new()))
+        .with_name(name)
+        .with_namespace("default".to_string())
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
+        .await
+        .unwrap();
+    if lazy_virtual {
+        actor
+            .attach_facet(Box::new(
+                VirtualActorFacet::new(
+                    serde_json::json!({"idle_timeout": "5m", "activation_strategy": "lazy"}),
+                    100,
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+    actor
+        .attach_facet(Box::new(
+            plexspaces_facet::RbacFacet::new(serde_json::json!({"roles": ["operator"]})).unwrap(),
+        ))
+        .await
+        .unwrap();
+    actor
+}
+
+#[tokio::test]
+async fn a_regular_actor_with_an_rbac_facet_is_reachable_only_by_a_user_holding_its_role() {
+    let service_locator = create_test_service_locator().await;
+    let registry = service_locator.actor_registry().await.unwrap();
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
+    let actor = actor_requiring_operator("guarded", false).await;
+    let spawner =
+        RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let actor_ref = factory
+        .spawn_built_actor_impl(&spawner, Arc::new(actor), "test".to_string(), Default::default(), vec![])
+        .await
+        .unwrap();
+    let id = actor_ref.id().clone();
+    let message = || Message {
+        receiver_id: id.to_string(),
+        payload: vec![1],
+        ..Default::default()
+    };
+
+    let denied = registry.tell(&user_with_roles(&["viewer"]), &id, message()).await;
+    assert!(
+        matches!(denied, Err(plexspaces_actor::ActorRegistryError::VisibilityDenied(_))),
+        "{denied:?}"
+    );
+    registry
+        .tell(&user_with_roles(&["operator"]), &id, message())
+        .await
+        .expect("a holder of the role may message the actor");
+    registry
+        .tell(&spawner, &id, message())
+        .await
+        .expect("the actor's own scope is not a user call");
+}
+
+#[tokio::test]
+async fn a_passivated_virtual_actor_with_an_rbac_facet_is_not_activated_for_a_caller_without_the_role() {
+    let service_locator = create_test_service_locator().await;
+    let registry = service_locator.actor_registry().await.unwrap();
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
+    let actor = actor_requiring_operator("guarded-lazy", true).await;
+    let spawner =
+        RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let actor_ref = factory
+        .spawn_built_actor_impl(&spawner, Arc::new(actor), "test".to_string(), Default::default(), vec![])
+        .await
+        .unwrap();
+    let id = actor_ref.id().clone();
+    let message = || Message {
+        receiver_id: id.to_string(),
+        payload: vec![1],
+        ..Default::default()
+    };
+
+    let denied = registry.tell(&user_with_roles(&[]), &id, message()).await;
+    assert!(
+        matches!(denied, Err(plexspaces_actor::ActorRegistryError::VisibilityDenied(_))),
+        "{denied:?}"
+    );
+    assert!(
+        registry.get_actor_instance(&spawner, &id).await.is_none(),
+        "a refused caller must not activate the actor"
+    );
+
+    registry
+        .tell(&user_with_roles(&["operator"]), &id, message())
+        .await
+        .expect("a holder of the role activates and reaches the actor");
+    assert!(registry.get_actor_instance(&spawner, &id).await.is_some());
+
+    // Now live: the same requirement applies on the live path (re-declared on activation).
+    let denied = registry.tell(&user_with_roles(&[]), &id, message()).await;
+    assert!(
+        matches!(denied, Err(plexspaces_actor::ActorRegistryError::VisibilityDenied(_))),
+        "{denied:?}"
+    );
+}

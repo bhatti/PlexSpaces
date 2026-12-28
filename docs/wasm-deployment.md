@@ -188,7 +188,7 @@ facets = [
 | | `shutdown_timeout_seconds` | integer | Unset means the supervisor maximum (40 s) |
 | | `behavior_kind` | string | OTP-style label (`GenServer`, `GenEvent`, `Workflow`); metadata only, never a replacement for `actor_type` |
 | | `args` | table | Passed to the actor; non-string values use their TOML text |
-| | `facets` | array of tables | `type` (required), `priority` (default 50), `config` (values become strings) |
+| | `facets` | array of tables | `type` (required), `priority` (default 50), `config` (values become strings). `{ type = "rbac", config = { roles = ["operator"] } }` limits who may message the actor to verified users holding one of the roles ([security](security.md#actor-roles-the-rbac-facet)) |
 | `[[required_service_links]]` | `link_name`, `policy_template` | string | Link name (required) and optional policy |
 
 `enabled`, `auto_start`, `type` and `metadata` belong to the release YAML, not this file, and are rejected here. An API deploy starts the application immediately. Facet types and what they do: [actor-system](actor-system.md#7-facets). Cross-namespace grants and the denied-send message: [security](security.md).

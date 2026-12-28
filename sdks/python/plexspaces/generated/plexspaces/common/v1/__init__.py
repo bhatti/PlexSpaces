@@ -96,6 +96,12 @@ class BackpressureStrategy(betterproto.Enum):
     DROP_NEWEST = 3
     """Drop the incoming message (silently accept but discard)"""
 
+    BLOCK = 4
+    """
+    Wait for space, up to the mailbox's block_timeout, then fail like ERROR. The sender is
+     slowed to the consumer's pace (Go-channel style) without an unbounded stall.
+    """
+
 
 class QoSLevel(betterproto.Enum):
     """Quality of Service levels"""
@@ -651,6 +657,14 @@ class RequestContext(betterproto.Message):
      system scope, every namespace is reachable. With authentication an empty list reaches
      nothing (fail closed) unless the context is admin (all namespaces of its own tenant).
      See RequestContextExt::authorize_namespace.
+    """
+
+    roles: List[str] = betterproto.string_field(13)
+    """
+    Roles of the caller (the JWT `roles` claim, stamped by the auth layers as `x-user-roles`).
+     Only meaningful when auth_enabled is true; empty otherwise. Methods that name roles in
+     `plexspaces.security.v1.access` are checked against the verified claim by the auth layer; a
+     handler reads this list for finer rules. Never forwarded to a peer node.
     """
 
 

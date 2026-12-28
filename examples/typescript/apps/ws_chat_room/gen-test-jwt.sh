@@ -75,6 +75,7 @@ TOKEN=$(
   TENANT="$TENANT" \
   NAMESPACE="$NAMESPACE" \
   ADMIN="$ADMIN" \
+  ROLES="${PLEXSPACES_TEST_ROLES:-}" \
   python3 - <<'PY'
 import base64, json, os, time
 
@@ -91,6 +92,8 @@ username  = os.environ["USERNAME"]
 tenant    = os.environ["TENANT"]
 namespace = os.environ["NAMESPACE"]
 admin     = os.environ.get("ADMIN", "true").lower() == "true"
+# `admin` role marks an admin token (same rule as server-minted tokens); a non-admin token must not carry it.
+roles = [r for r in (os.environ.get("ROLES") or ("admin,developer" if admin else "developer")).split(",") if r]
 
 with open(key_file, "rb") as f:
     private_key = serialization.load_pem_private_key(f.read(), password=None, backend=default_backend())

@@ -379,7 +379,10 @@ type MailboxConfig struct {
 	// Idempotency store configuration for this mailbox.
 	// Idempotency store for this mailbox. Unset, or `enabled = false`, means no store and no dedup
 	// (the default). There is no node-level setting to inherit.
-	Idempotency   *common.IdempotencyConfig `protobuf:"bytes,14,opt,name=idempotency,proto3" json:"idempotency,omitempty"`
+	Idempotency *common.IdempotencyConfig `protobuf:"bytes,14,opt,name=idempotency,proto3" json:"idempotency,omitempty"`
+	// Longest a send waits for space under BACKPRESSURE_STRATEGY_BLOCK before failing with
+	// MailboxFull. Unset or zero = 5 s. Ignored by the other strategies.
+	BlockTimeout  *durationpb.Duration `protobuf:"bytes,15,opt,name=block_timeout,json=blockTimeout,proto3" json:"block_timeout,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -508,6 +511,13 @@ func (x *MailboxConfig) GetMetadata() map[string]string {
 func (x *MailboxConfig) GetIdempotency() *common.IdempotencyConfig {
 	if x != nil {
 		return x.Idempotency
+	}
+	return nil
+}
+
+func (x *MailboxConfig) GetBlockTimeout() *durationpb.Duration {
+	if x != nil {
+		return x.BlockTimeout
 	}
 	return nil
 }
@@ -1048,7 +1058,7 @@ var File_plexspaces_v1_mailbox_mailbox_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_mailbox_mailbox_proto_rawDesc = "" +
 	"\n" +
-	"#plexspaces/v1/mailbox/mailbox.proto\x12\x15plexspaces.mailbox.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a&plexspaces/v1/common/idempotency.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xac\t\n" +
+	"#plexspaces/v1/mailbox/mailbox.proto\x12\x15plexspaces.mailbox.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a&plexspaces/v1/common/idempotency.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xf1\t\n" +
 	"\rMailboxConfig\x12J\n" +
 	"\fmailbox_type\x18\x01 \x01(\x0e2\".plexspaces.mailbox.v1.MailboxTypeB\x03\xe0A\x01R\vmailboxType\x12)\n" +
 	"\bcapacity\x18\x02 \x01(\rB\r\xe0A\x01\xbaH\a*\x05\x18\x80\xad\xe2\x04R\bcapacity\x120\n" +
@@ -1064,7 +1074,8 @@ const file_plexspaces_v1_mailbox_mailbox_proto_rawDesc = "" +
 	"\x10channel_provider\x18\v \x01(\x0e2&.plexspaces.channel.v1.ChannelProviderB\x03\xe0A\x01R\x0fchannelProvider\x12P\n" +
 	"\x0echannel_config\x18\f \x01(\v2$.plexspaces.channel.v1.ChannelConfigB\x03\xe0A\x01R\rchannelConfig\x12N\n" +
 	"\bmetadata\x18\r \x03(\v22.plexspaces.mailbox.v1.MailboxConfig.MetadataEntryR\bmetadata\x12N\n" +
-	"\vidempotency\x18\x0e \x01(\v2'.plexspaces.common.v1.IdempotencyConfigB\x03\xe0A\x01R\vidempotency\x1a;\n" +
+	"\vidempotency\x18\x0e \x01(\v2'.plexspaces.common.v1.IdempotencyConfigB\x03\xe0A\x01R\vidempotency\x12C\n" +
+	"\rblock_timeout\x18\x0f \x01(\v2\x19.google.protobuf.DurationB\x03\xe0A\x01R\fblockTimeout\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:t\x92Aq\n" +
@@ -1195,18 +1206,19 @@ var file_plexspaces_v1_mailbox_mailbox_proto_depIdxs = []int32{
 	17, // 6: plexspaces.mailbox.v1.MailboxConfig.channel_config:type_name -> plexspaces.channel.v1.ChannelConfig
 	13, // 7: plexspaces.mailbox.v1.MailboxConfig.metadata:type_name -> plexspaces.mailbox.v1.MailboxConfig.MetadataEntry
 	18, // 8: plexspaces.mailbox.v1.MailboxConfig.idempotency:type_name -> plexspaces.common.v1.IdempotencyConfig
-	15, // 9: plexspaces.mailbox.v1.MailboxStats.avg_wait_time:type_name -> google.protobuf.Duration
-	19, // 10: plexspaces.mailbox.v1.MailboxStats.oldest_message_at:type_name -> google.protobuf.Timestamp
-	19, // 11: plexspaces.mailbox.v1.MailboxStats.updated_at:type_name -> google.protobuf.Timestamp
-	4,  // 12: plexspaces.mailbox.v1.UpdateMailboxConfigRequest.config:type_name -> plexspaces.mailbox.v1.MailboxConfig
-	12, // 13: plexspaces.mailbox.v1.ListMailboxesResponse.mailboxes:type_name -> plexspaces.mailbox.v1.MailboxInfo
-	4,  // 14: plexspaces.mailbox.v1.MailboxInfo.config:type_name -> plexspaces.mailbox.v1.MailboxConfig
-	6,  // 15: plexspaces.mailbox.v1.MailboxInfo.stats:type_name -> plexspaces.mailbox.v1.MailboxStats
-	16, // [16:16] is the sub-list for method output_type
-	16, // [16:16] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	15, // 9: plexspaces.mailbox.v1.MailboxConfig.block_timeout:type_name -> google.protobuf.Duration
+	15, // 10: plexspaces.mailbox.v1.MailboxStats.avg_wait_time:type_name -> google.protobuf.Duration
+	19, // 11: plexspaces.mailbox.v1.MailboxStats.oldest_message_at:type_name -> google.protobuf.Timestamp
+	19, // 12: plexspaces.mailbox.v1.MailboxStats.updated_at:type_name -> google.protobuf.Timestamp
+	4,  // 13: plexspaces.mailbox.v1.UpdateMailboxConfigRequest.config:type_name -> plexspaces.mailbox.v1.MailboxConfig
+	12, // 14: plexspaces.mailbox.v1.ListMailboxesResponse.mailboxes:type_name -> plexspaces.mailbox.v1.MailboxInfo
+	4,  // 15: plexspaces.mailbox.v1.MailboxInfo.config:type_name -> plexspaces.mailbox.v1.MailboxConfig
+	6,  // 16: plexspaces.mailbox.v1.MailboxInfo.stats:type_name -> plexspaces.mailbox.v1.MailboxStats
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_mailbox_mailbox_proto_init() }

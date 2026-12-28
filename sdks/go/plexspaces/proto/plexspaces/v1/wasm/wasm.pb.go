@@ -33,6 +33,7 @@ package wasmv1
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -874,7 +875,7 @@ var File_plexspaces_v1_wasm_wasm_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"\n" +
-	"\x1dplexspaces/v1/wasm/wasm.proto\x12\x12plexspaces.wasm.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xec\x03\n" +
+	"\x1dplexspaces/v1/wasm/wasm.proto\x12\x12plexspaces.wasm.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\x1a#plexspaces/v1/security/access.proto\"\xec\x03\n" +
 	"\x10HttpFetchRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x98\x01\n" +
@@ -966,10 +967,10 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"#WASM_ERROR_CODE_SERIALIZATION_ERROR\x10\n" +
 	"\x12\"\n" +
 	"\x1eWASM_ERROR_CODE_WASMTIME_ERROR\x10\v\x12!\n" +
-	"\x1dWASM_ERROR_CODE_GUEST_TRAPPED\x10\f2\x9c\x02\n" +
-	"\x12WasmRuntimeService\x12\x85\x02\n" +
-	"\fDeployModule\x12+.plexspaces.wasm.v1.DeployWasmModuleRequest\x1a,.plexspaces.wasm.v1.DeployWasmModuleResponse\"\x99\x01\x92Aw\n" +
-	"\x12WasmRuntimeService\x12\x1bDeploy a WebAssembly module\x1aDRegisters a WebAssembly module and optionally pre-warms node caches.\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/wasm/modulesB\xb1\x03\x92A\xcf\x01\x12h\n" +
+	"\x1dWASM_ERROR_CODE_GUEST_TRAPPED\x10\f2\xa7\x02\n" +
+	"\x12WasmRuntimeService\x12\x90\x02\n" +
+	"\fDeployModule\x12+.plexspaces.wasm.v1.DeployWasmModuleRequest\x1a,.plexspaces.wasm.v1.DeployWasmModuleResponse\"\xa4\x01\x92Aw\n" +
+	"\x12WasmRuntimeService\x12\x1bDeploy a WebAssembly module\x1aDRegisters a WebAssembly module and optionally pre-warms node caches.\xa2\xbb\x18\a\b\x03 \x80\x80\xc0@\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/wasm/modulesB\xb1\x03\x92A\xcf\x01\x12h\n" +
 	"\x1bPlexSpaces WASM Runtime API\x12EDeployment and lifecycle APIs for the PlexSpaces WebAssembly runtime.2\x02v1jc\n" +
 	"\x12WasmRuntimeService\x12MModule deployment, actor instantiation, and migration for WebAssembly actors.\n" +
 	"\x16com.plexspaces.wasm.v1B\tWasmProtoP\x01ZOgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/wasm;wasmv1\xa2\x02\x03PWX\xaa\x02\x12Plexspaces.Wasm.V1\xca\x02\x12Plexspaces\\Wasm\\V1\xe2\x02\x1ePlexspaces\\Wasm\\V1\\GPBMetadata\xea\x02\x14Plexspaces::Wasm::V1b\x06proto3"

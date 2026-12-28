@@ -41,6 +41,7 @@ import "plexspaces/v1/system/system.proto";
 import "plexspaces/v1/tuplespace/tuplespace.proto";
 import "plexspaces/v1/workflow/workflow.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/dashboard/dashboard;plexspaces_dashboard_v1";
 option java_multiple_files = true;
@@ -62,6 +63,7 @@ service DashboardService {
 
   // Get dashboard summary (aggregated metrics)
   rpc GetSummary(GetSummaryRequest) returns (GetSummaryResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/summary"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Dashboard Summary"
@@ -72,6 +74,7 @@ service DashboardService {
 
   // Get nodes list (for home page table)
   rpc GetNodes(GetNodesRequest) returns (GetNodesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/nodes"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Nodes List"
@@ -82,6 +85,7 @@ service DashboardService {
 
   // Get node dashboard data (for node detail page)
   rpc GetNodeDashboard(GetNodeDashboardRequest) returns (GetNodeDashboardResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/node/{node_id}"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Node Dashboard"
@@ -92,6 +96,7 @@ service DashboardService {
 
   // Get applications list (for node page)
   rpc GetApplications(GetApplicationsRequest) returns (GetApplicationsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/applications"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Applications List"
@@ -102,6 +107,7 @@ service DashboardService {
 
   // Get actors list (for node page)
   rpc GetActors(GetActorsRequest) returns (GetActorsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/actors"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Actors List"
@@ -112,6 +118,7 @@ service DashboardService {
 
   // Get workflows list (for home and node pages)
   rpc GetWorkflows(GetWorkflowsRequest) returns (GetWorkflowsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/workflows"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Workflows List"
@@ -122,6 +129,7 @@ service DashboardService {
 
   // Get dependency health status (for monitoring external dependencies)
   rpc GetDependencyHealth(GetDependencyHealthRequest) returns (GetDependencyHealthResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/dependencies"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Dependency Health"
@@ -132,6 +140,7 @@ service DashboardService {
 
   // Unified Prometheus-backed metrics for dashboard clients (node / namespace / filtered series).
   rpc GetDashboardMetrics(GetDashboardMetricsRequest) returns (GetDashboardMetricsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/metrics"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Dashboard Metrics"
@@ -142,6 +151,7 @@ service DashboardService {
 
   // Get object registry entries (actors, tuplespaces, services, VMs, etc.)
   rpc GetObjects(GetObjectsRequest) returns (GetObjectsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/objects"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Object Registry"
@@ -152,6 +162,7 @@ service DashboardService {
 
   // Get key/value store entries
   rpc GetKeyValues(GetKeyValuesRequest) returns (GetKeyValuesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/keyvalue"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Key/Value Entries"
@@ -162,6 +173,7 @@ service DashboardService {
 
   // Get tuplespace stats and sample tuples
   rpc GetTupleSpaces(GetTupleSpacesRequest) returns (GetTupleSpacesResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/tuplespace"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get TupleSpace Stats"
@@ -172,6 +184,7 @@ service DashboardService {
 
   // Get blob storage entries
   rpc GetBlobs(GetBlobsRequest) returns (GetBlobsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/blobs"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Blob Storage Entries"
@@ -182,6 +195,7 @@ service DashboardService {
 
   // Generate presigned download URL for a blob
   rpc GetBlobPresignedUrl(GetBlobPresignedUrlRequest) returns (GetBlobPresignedUrlResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/dashboard/blob/{blob_id}/presigned-url"
       body: "*"
@@ -195,6 +209,7 @@ service DashboardService {
 
   // Get service links configured on a node
   rpc GetServiceLinks(GetServiceLinksRequest) returns (GetServiceLinksResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {get: "/api/v1/dashboard/service-links"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Service Links"
@@ -205,6 +220,7 @@ service DashboardService {
 
   // Get metrics table with filtering (structured view of all metrics)
   rpc GetMetricsTable(GetMetricsTableRequest) returns (GetMetricsTableResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/dashboard/metrics-table"};
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get Metrics Table"

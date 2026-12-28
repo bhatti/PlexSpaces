@@ -196,6 +196,12 @@ class MailboxConfig(betterproto.Message):
      (the default). There is no node-level setting to inherit.
     """
 
+    block_timeout: timedelta = betterproto.message_field(15)
+    """
+    Longest a send waits for space under BACKPRESSURE_STRATEGY_BLOCK before failing with
+     MailboxFull. Unset or zero = 5 s. Ignored by the other strategies.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class MailboxFullDetail(betterproto.Message):

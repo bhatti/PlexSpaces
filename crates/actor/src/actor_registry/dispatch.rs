@@ -27,6 +27,7 @@ use std::sync::Arc;
 use plexspaces_proto::common::v1::Message;
 
 use super::error::box_err_to_registry;
+use super::registry::{BorrowedKey, ScopedKeyView};
 use super::{ActorRegistry, ActorRegistryError};
 use crate::virtual_actor_manager::{ActivationAttempt, ACTIVATION_WAIT_TIMEOUT};
 use crate::{
@@ -88,6 +89,7 @@ impl ActorRegistry {
         if actor_id.is_temporary_sender() {
             return self.resolve_pending_ask(ctx, actor_id, std::mem::take(message));
         }
+        self.authorize_roles(ctx, actor_id).await?;
         // Idleness is stamped by the actor's own message loop when it handles a message, so a
         // delivery needs no bookkeeping here.
         let refused = match self.deliver_to_live_actor(ctx, actor_id, message).await? {
@@ -106,12 +108,87 @@ impl ActorRegistry {
             }
             Err(error) => return Err(error),
         };
+        self.authorize_virtual_roles(ctx, actor_id, &manager).await?;
         if refused {
             return self.defer_refused(ctx, actor_id, std::mem::take(message), &manager);
         }
         // Boxed: virtual activation is the rare path, and inline it would enlarge the future of
         // every send and every reply.
         Box::pin(self.activate_and_deliver(ctx, actor_id, message, &manager)).await
+    }
+
+    /// Refuses a verified user who holds none of the roles the actor's `rbac` facet requires.
+    ///
+    /// Decision: enforced here, the one place every local tell and ask passes. Only a user
+    /// caller is subject: framework, system and actor-to-actor sends carry no verified user
+    /// (`auth_enabled` is off or the context is internal), and actors trust each other inside a
+    /// tenant. As on a method annotation, the admin flag does not stand in for a role.
+    async fn authorize_roles(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+    ) -> Result<(), ActorRegistryError> {
+        if !self
+            .any_actor_roles
+            .load(std::sync::atomic::Ordering::Acquire)
+            || !is_user_call(ctx)
+        {
+            return Ok(());
+        }
+        let key = BorrowedKey { tenant_id: ctx.tenant_id(), actor_id };
+        // A short synchronous lock, never held across an await: no scheduler hop per message.
+        let guard = self.actor_roles.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(&key as &dyn ScopedKeyView) {
+            Some(required) => roles_admit(ctx, required),
+            None => Ok(()),
+        }
+    }
+
+    /// The role check for a control call (stop, link, monitor) on `actor_id`: stopping or
+    /// observing an actor a user may not message would be a way around its requirement. Local
+    /// actors only; a remote one is checked by its own node from the roles the hop forwards.
+    pub async fn authorize_control(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+    ) -> Result<(), ActorRegistryError> {
+        if !actor_id.is_on_node(&self.local_node_id) {
+            return Ok(());
+        }
+        self.authorize_roles(ctx, actor_id).await?;
+        if let Some(manager) = self.virtual_manager() {
+            if manager.is_virtual(ctx, actor_id).await {
+                self.authorize_virtual_roles(ctx, actor_id, &manager).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same check for a virtual actor that is not live, from the `rbac` facet recorded in
+    /// its metadata, so a passivated actor (or one not yet created from its type) is guarded
+    /// before it is activated.
+    async fn authorize_virtual_roles(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+        manager: &VirtualActorManager,
+    ) -> Result<(), ActorRegistryError> {
+        if !is_user_call(ctx) {
+            return Ok(());
+        }
+        let Some(metadata) = manager.resolve_metadata(ctx, actor_id).await else {
+            return Ok(());
+        };
+        let Some(config) =
+            plexspaces_facet::extract_facet_config(&metadata.spec.facets, plexspaces_facet::RBAC_FACET_TYPE)
+        else {
+            return Ok(());
+        };
+        // A stored config that no longer parses must not open the actor: refuse.
+        match plexspaces_facet::RbacFacet::new(config) {
+            Ok(rbac) => roles_admit(ctx, rbac.roles()),
+            Err(_) => Err(role_denied()),
+        }
     }
 
     /// Hands a message that a draining incarnation refused to the next incarnation of the
@@ -292,6 +369,28 @@ impl ActorRegistry {
         Err(ActorRegistryError::SendFailed(format!(
             "virtual actor '{actor_id}' is not live after {MAX_ACTIVATION_ROUNDS} activation rounds"
         )))
+    }
+}
+
+/// Whether `ctx` is a verified user's call: the only kind an actor's role requirement applies to.
+///
+/// A user id is what tells a user from the other callers that run with authentication on and
+/// carry no roles: deployed guest code, a peer node's actor-to-actor hop, framework signals.
+fn is_user_call(ctx: &RequestContext) -> bool {
+    ctx.auth_enabled && ctx.user_id().is_some() && !ctx.is_internal() && !ctx.is_system_admin()
+}
+
+/// Fixed text: the required roles are not told to a caller that lacks them.
+fn role_denied() -> ActorRegistryError {
+    ActorRegistryError::VisibilityDenied("this actor is not available to your role".into())
+}
+
+/// Admits a caller holding at least one of `required`.
+fn roles_admit(ctx: &RequestContext, required: &[String]) -> Result<(), ActorRegistryError> {
+    if ctx.auth_enabled && plexspaces_common::holds_any_role(&ctx.roles, required) {
+        Ok(())
+    } else {
+        Err(role_denied())
     }
 }
 

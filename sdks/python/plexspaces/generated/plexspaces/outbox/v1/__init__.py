@@ -4,6 +4,7 @@
 # This file has been @generated
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import (
     Dict,
     List,
@@ -12,6 +13,7 @@ from typing import (
 import betterproto
 
 from ...channel import v1 as __channel_v1__
+from ...circuitbreaker import prv as __circuitbreaker_prv__
 from ...common import v1 as __common_v1__
 
 
@@ -62,6 +64,21 @@ class HashStrategy(betterproto.Enum):
 
     CONSISTENT = 1
     """Consistent hashing (reserved for future dynamic partition resize)."""
+
+
+class SpillMode(betterproto.Enum):
+    """
+    What a reliable send does with a message for a remote node it cannot reach.
+    """
+
+    UNSPECIFIED = 0
+    WHEN_UNAVAILABLE = 1
+    """
+    Store the message in the outbox while the node's circuit is open or a backlog exists.
+    """
+
+    NEVER = 2
+    """Never store: an unreachable node is an error for the caller."""
 
 
 class OutboxServiceErrorCode(betterproto.Enum):
@@ -249,3 +266,34 @@ class OutboxStatus(betterproto.Message):
 
     dead_letter_count: int = betterproto.uint64_field(4)
     """Messages moved to the dead-letter state."""
+
+
+@dataclass(eq=False, repr=False)
+class DeliveryPolicy(betterproto.Message):
+    """
+    Reliable-send policy for REMOTE targets. A local target is always delivered directly and a
+     full local mailbox is returned to the caller, never stored.
+    """
+
+    circuit_breaker: "__circuitbreaker_prv__.CircuitBreakerConfig" = (
+        betterproto.message_field(1)
+    )
+    """
+    One circuit breaker per remote node id, built from this config. Unset uses the defaults
+     (5 consecutive failures, 30 s before a probe).
+    """
+
+    spill: "SpillMode" = betterproto.enum_field(2)
+    """Unspecified means SPILL_MODE_WHEN_UNAVAILABLE."""
+
+    max_spill_messages: int = betterproto.uint32_field(3)
+    """
+    Refuse to store when the target node already has this many pending messages stored; 0 means no cap
+     beyond the outbox's own. Counted per target node (the whole channel for `tell_reliable`).
+    """
+
+    max_spill_age: timedelta = betterproto.message_field(4)
+    """
+    A stored message not delivered within this age is dropped as expired by the receiving actor
+     (it becomes the message's ttl). Unset or zero = no age limit beyond the message's own ttl.
+    """

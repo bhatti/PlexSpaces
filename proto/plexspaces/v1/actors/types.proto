@@ -26,9 +26,9 @@ option java_package = "com.bhatti.plexspaces.actor.v1";
 // ## State Transitions
 // ```
 // CREATING -> ACTIVATING -> ACTIVE -> DEACTIVATING -> INACTIVE
-//                        \-> MIGRATING -> ACTIVE (on new node)
-//                        \-> FAILED -> (supervisor restarts)
-//                        \-> TERMINATED (permanent stop)
+//                        +-> MIGRATING -> ACTIVE (on new node)
+//                        +-> FAILED -> (supervisor restarts)
+//                        +-> TERMINATED (permanent stop)
 // ```
 //
 // ## Design Notes

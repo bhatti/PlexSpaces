@@ -32,6 +32,7 @@ import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common/common.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/firecracker/firecracker;plexspaces_firecracker_v1";
 
@@ -39,6 +40,7 @@ option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/firecrack
 service FirecrackerVmService {
   // Create new microVM with specified configuration
   rpc CreateVm(CreateVmRequest) returns (CreateVmResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms"
       body: "*"
@@ -47,6 +49,7 @@ service FirecrackerVmService {
 
   // Boot existing VM (start kernel execution)
   rpc BootVm(BootVmRequest) returns (BootVmResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms/{vm_id}:boot"
       body: "*"
@@ -55,6 +58,7 @@ service FirecrackerVmService {
 
   // Pause VM execution (can be resumed)
   rpc PauseVm(PauseVmRequest) returns (PauseVmResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms/{vm_id}:pause"
       body: "*"
@@ -63,6 +67,7 @@ service FirecrackerVmService {
 
   // Resume paused VM
   rpc ResumeVm(ResumeVmRequest) returns (ResumeVmResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms/{vm_id}:resume"
       body: "*"
@@ -71,6 +76,7 @@ service FirecrackerVmService {
 
   // Stop VM and release resources
   rpc StopVm(StopVmRequest) returns (StopVmResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms/{vm_id}:stop"
       body: "*"
@@ -79,17 +85,20 @@ service FirecrackerVmService {
 
   // Get VM state and metadata
   rpc GetVmState(GetVmStateRequest) returns (GetVmStateResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/firecracker/vms/{vm_id}"};
   }
 
   // List all VMs on this node
   rpc ListVms(ListVmsRequest) returns (ListVmsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/firecracker/vms"};
   }
 
   // Intended: run a whole application (framework runtime, WASM modules, config) in a VM, one VM per
   // application or tenant. Today the runtime boots the VM but does not install the application.
   rpc DeployApplication(DeployApplicationRequest) returns (DeployApplicationResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/firecracker/vms/{vm_id}/applications"
       body: "*"
@@ -98,6 +107,7 @@ service FirecrackerVmService {
 
   // Remove the application from the VM, stopping its actors.
   rpc UndeployApplication(UndeployApplicationRequest) returns (UndeployApplicationResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {delete: "/api/v1/firecracker/vms/{vm_id}/applications/{application_id}"};
   }
 }

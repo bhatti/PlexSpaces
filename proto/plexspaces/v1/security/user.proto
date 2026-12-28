@@ -33,6 +33,7 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/security/security;plexspaces_security_v1";
 option java_multiple_files = true;
@@ -458,6 +459,7 @@ message ListApiTokensResponse {
 service UserService {
   // Get existing user by email or create a new one (OIDC callback flow)
   rpc GetOrCreateByEmail(GetOrCreateByEmailRequest) returns (GetOrCreateByEmailResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/auth/users/get-or-create"
       body: "*"
@@ -466,6 +468,7 @@ service UserService {
 
   // Update user (admin status, profile fields)
   rpc UpdateUser(UpdateUserRequest) returns (UpdateUserResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       patch: "/api/v1/auth/users/{user_id}"
       body: "*"
@@ -476,6 +479,7 @@ service UserService {
   // grant namespaces it does not hold. Reducing the namespaces revokes the user's API tokens
   // that are no longer covered.
   rpc SetUserGrants(SetUserGrantsRequest) returns (SetUserGrantsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {
       put: "/api/v1/auth/users/{user_id}/grants"
       body: "*"
@@ -484,16 +488,19 @@ service UserService {
 
   // List users. Admins see all tenants; non-admins see only their own tenant.
   rpc ListUsers(ListUsersRequest) returns (ListUsersResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {get: "/api/v1/auth/users"};
   }
 
   // List tenants. Admins see all; non-admins see only their own tenant.
   rpc ListTenants(ListTenantsRequest) returns (ListTenantsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {get: "/api/v1/auth/tenants"};
   }
 
   // Create a long-lived API token for programmatic access.
   rpc CreateApiToken(CreateApiTokenRequest) returns (CreateApiTokenResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {
       post: "/api/v1/auth/tokens"
       body: "*"
@@ -502,11 +509,13 @@ service UserService {
 
   // Revoke an API token. Owner or admin only.
   rpc DeleteApiToken(DeleteApiTokenRequest) returns (DeleteApiTokenResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {delete: "/api/v1/auth/tokens/{token_id}"};
   }
 
   // List the caller's API tokens.
   rpc ListApiTokens(ListApiTokensRequest) returns (ListApiTokensResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/auth/tokens"};
   }
 }

@@ -81,6 +81,7 @@ type WsFrame struct {
 	//	*WsFrame_HeartbeatAck
 	//	*WsFrame_MetricsRequest
 	//	*WsFrame_MetricsResponse
+	//	*WsFrame_MetricsReport
 	//	*WsFrame_Error
 	Payload       isWsFrame_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
@@ -239,6 +240,15 @@ func (x *WsFrame) GetMetricsResponse() *node.NodeMetrics {
 	return nil
 }
 
+func (x *WsFrame) GetMetricsReport() *WsMetricsReport {
+	if x != nil {
+		if x, ok := x.Payload.(*WsFrame_MetricsReport); ok {
+			return x.MetricsReport
+		}
+	}
+	return nil
+}
+
 func (x *WsFrame) GetError() *WsError {
 	if x != nil {
 		if x, ok := x.Payload.(*WsFrame_Error); ok {
@@ -315,6 +325,11 @@ type WsFrame_MetricsResponse struct {
 	MetricsResponse *node.NodeMetrics `protobuf:"bytes,27,opt,name=metrics_response,json=metricsResponse,proto3,oneof"`
 }
 
+type WsFrame_MetricsReport struct {
+	// A thin worker's metrics, pushed to its leader (a worker listens on no `/metrics` port).
+	MetricsReport *WsMetricsReport `protobuf:"bytes,28,opt,name=metrics_report,json=metricsReport,proto3,oneof"`
+}
+
 type WsFrame_Error struct {
 	// ── Control ───────────────────────────────────────────────────────────────
 	// Server-sent error (numeric code mirrors tonic::Code values).
@@ -345,7 +360,77 @@ func (*WsFrame_MetricsRequest) isWsFrame_Payload() {}
 
 func (*WsFrame_MetricsResponse) isWsFrame_Payload() {}
 
+func (*WsFrame_MetricsReport) isWsFrame_Payload() {}
+
 func (*WsFrame_Error) isWsFrame_Payload() {}
+
+// The sender's whole Prometheus text exposition at one instant, in order-preserving parts: a
+// frame is limited to 256 KiB, an exposition is not. The leader joins the parts of one report
+// (part 0 starts it, `last` ends it) and then replaces the sender's previous report with it, so
+// a report that was cut off by a lost frame never replaces a whole one. The leader serves it on
+// its `/metrics` with a `thin_node` label.
+type WsMetricsReport struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Prometheus text format 0.0.4; a part ends at a line end.
+	PrometheusText string `protobuf:"bytes,1,opt,name=prometheus_text,json=prometheusText,proto3" json:"prometheus_text,omitempty"`
+	// 0 for the first part of a report, then 1, 2, ...
+	Part uint32 `protobuf:"varint,2,opt,name=part,proto3" json:"part,omitempty"`
+	// True on the final part of a report.
+	Last          bool `protobuf:"varint,3,opt,name=last,proto3" json:"last,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WsMetricsReport) Reset() {
+	*x = WsMetricsReport{}
+	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WsMetricsReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WsMetricsReport) ProtoMessage() {}
+
+func (x *WsMetricsReport) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WsMetricsReport.ProtoReflect.Descriptor instead.
+func (*WsMetricsReport) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_transport_websocket_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *WsMetricsReport) GetPrometheusText() string {
+	if x != nil {
+		return x.PrometheusText
+	}
+	return ""
+}
+
+func (x *WsMetricsReport) GetPart() uint32 {
+	if x != nil {
+		return x.Part
+	}
+	return 0
+}
+
+func (x *WsMetricsReport) GetLast() bool {
+	if x != nil {
+		return x.Last
+	}
+	return false
+}
 
 // Server acknowledgement for the WS handshake (node_register frame).
 // No direct gRPC equivalent: RegisterNodesResponse is list-oriented;
@@ -362,7 +447,7 @@ type WsNodeRegisterAck struct {
 
 func (x *WsNodeRegisterAck) Reset() {
 	*x = WsNodeRegisterAck{}
-	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[1]
+	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -374,7 +459,7 @@ func (x *WsNodeRegisterAck) String() string {
 func (*WsNodeRegisterAck) ProtoMessage() {}
 
 func (x *WsNodeRegisterAck) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[1]
+	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -387,7 +472,7 @@ func (x *WsNodeRegisterAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WsNodeRegisterAck.ProtoReflect.Descriptor instead.
 func (*WsNodeRegisterAck) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_transport_websocket_proto_rawDescGZIP(), []int{1}
+	return file_plexspaces_v1_transport_websocket_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *WsNodeRegisterAck) GetSuccess() bool {
@@ -430,7 +515,7 @@ type WsError struct {
 
 func (x *WsError) Reset() {
 	*x = WsError{}
-	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[2]
+	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -442,7 +527,7 @@ func (x *WsError) String() string {
 func (*WsError) ProtoMessage() {}
 
 func (x *WsError) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[2]
+	mi := &file_plexspaces_v1_transport_websocket_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -455,7 +540,7 @@ func (x *WsError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WsError.ProtoReflect.Descriptor instead.
 func (*WsError) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_transport_websocket_proto_rawDescGZIP(), []int{2}
+	return file_plexspaces_v1_transport_websocket_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *WsError) GetRequestId() string {
@@ -483,7 +568,7 @@ var File_plexspaces_v1_transport_websocket_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_transport_websocket_proto_rawDesc = "" +
 	"\n" +
-	"'plexspaces/v1/transport/websocket.proto\x12\x1aplexspaces.transport.ws.v1\x1a\x1bbuf/validate/validate.proto\x1a(plexspaces/v1/actors/actor_runtime.proto\x1a\x1dplexspaces/v1/node/node.proto\"\x87\b\n" +
+	"'plexspaces/v1/transport/websocket.proto\x12\x1aplexspaces.transport.ws.v1\x1a\x1bbuf/validate/validate.proto\x1a(plexspaces/v1/actors/actor_runtime.proto\x1a\x1dplexspaces/v1/node/node.proto\"\xdd\b\n" +
 	"\aWsFrame\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12=\n" +
@@ -499,9 +584,14 @@ const file_plexspaces_v1_transport_websocket_proto_rawDesc = "" +
 	"\theartbeat\x18\x18 \x01(\v2(.plexspaces.node.v1.SendHeartbeatRequestH\x00R\theartbeat\x12P\n" +
 	"\rheartbeat_ack\x18\x19 \x01(\v2).plexspaces.node.v1.SendHeartbeatResponseH\x00R\fheartbeatAck\x12P\n" +
 	"\x0fmetrics_request\x18\x1a \x01(\v2%.plexspaces.node.v1.GetMetricsRequestH\x00R\x0emetricsRequest\x12L\n" +
-	"\x10metrics_response\x18\x1b \x01(\v2\x1f.plexspaces.node.v1.NodeMetricsH\x00R\x0fmetricsResponse\x12;\n" +
+	"\x10metrics_response\x18\x1b \x01(\v2\x1f.plexspaces.node.v1.NodeMetricsH\x00R\x0fmetricsResponse\x12T\n" +
+	"\x0emetrics_report\x18\x1c \x01(\v2+.plexspaces.transport.ws.v1.WsMetricsReportH\x00R\rmetricsReport\x12;\n" +
 	"\x05error\x18\x1e \x01(\v2#.plexspaces.transport.ws.v1.WsErrorH\x00R\x05errorB\t\n" +
-	"\apayload\"\x90\x01\n" +
+	"\apayload\"m\n" +
+	"\x0fWsMetricsReport\x122\n" +
+	"\x0fprometheus_text\x18\x01 \x01(\tB\t\xbaH\x06r\x04(\x80\xc0\fR\x0eprometheusText\x12\x12\n" +
+	"\x04part\x18\x02 \x01(\rR\x04part\x12\x12\n" +
+	"\x04last\x18\x03 \x01(\bR\x04last\"\x90\x01\n" +
 	"\x11WsNodeRegisterAck\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x122\n" +
 	"\x10assigned_node_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x0eassignedNodeId\x12-\n" +
@@ -525,42 +615,44 @@ func file_plexspaces_v1_transport_websocket_proto_rawDescGZIP() []byte {
 	return file_plexspaces_v1_transport_websocket_proto_rawDescData
 }
 
-var file_plexspaces_v1_transport_websocket_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_plexspaces_v1_transport_websocket_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_plexspaces_v1_transport_websocket_proto_goTypes = []any{
 	(*WsFrame)(nil),                    // 0: plexspaces.transport.ws.v1.WsFrame
-	(*WsNodeRegisterAck)(nil),          // 1: plexspaces.transport.ws.v1.WsNodeRegisterAck
-	(*WsError)(nil),                    // 2: plexspaces.transport.ws.v1.WsError
-	(*actors.SendMessageRequest)(nil),  // 3: plexspaces.actor.v1.SendMessageRequest
-	(*actors.SendMessageResponse)(nil), // 4: plexspaces.actor.v1.SendMessageResponse
-	(*actors.AskReplyRequest)(nil),     // 5: plexspaces.actor.v1.AskReplyRequest
-	(*actors.AskReplyResponse)(nil),    // 6: plexspaces.actor.v1.AskReplyResponse
-	(*node.NodeRegistration)(nil),      // 7: plexspaces.node.v1.NodeRegistration
-	(*node.PingRequest)(nil),           // 8: plexspaces.node.v1.PingRequest
-	(*node.PingResponse)(nil),          // 9: plexspaces.node.v1.PingResponse
-	(*node.SendHeartbeatRequest)(nil),  // 10: plexspaces.node.v1.SendHeartbeatRequest
-	(*node.SendHeartbeatResponse)(nil), // 11: plexspaces.node.v1.SendHeartbeatResponse
-	(*node.GetMetricsRequest)(nil),     // 12: plexspaces.node.v1.GetMetricsRequest
-	(*node.NodeMetrics)(nil),           // 13: plexspaces.node.v1.NodeMetrics
+	(*WsMetricsReport)(nil),            // 1: plexspaces.transport.ws.v1.WsMetricsReport
+	(*WsNodeRegisterAck)(nil),          // 2: plexspaces.transport.ws.v1.WsNodeRegisterAck
+	(*WsError)(nil),                    // 3: plexspaces.transport.ws.v1.WsError
+	(*actors.SendMessageRequest)(nil),  // 4: plexspaces.actor.v1.SendMessageRequest
+	(*actors.SendMessageResponse)(nil), // 5: plexspaces.actor.v1.SendMessageResponse
+	(*actors.AskReplyRequest)(nil),     // 6: plexspaces.actor.v1.AskReplyRequest
+	(*actors.AskReplyResponse)(nil),    // 7: plexspaces.actor.v1.AskReplyResponse
+	(*node.NodeRegistration)(nil),      // 8: plexspaces.node.v1.NodeRegistration
+	(*node.PingRequest)(nil),           // 9: plexspaces.node.v1.PingRequest
+	(*node.PingResponse)(nil),          // 10: plexspaces.node.v1.PingResponse
+	(*node.SendHeartbeatRequest)(nil),  // 11: plexspaces.node.v1.SendHeartbeatRequest
+	(*node.SendHeartbeatResponse)(nil), // 12: plexspaces.node.v1.SendHeartbeatResponse
+	(*node.GetMetricsRequest)(nil),     // 13: plexspaces.node.v1.GetMetricsRequest
+	(*node.NodeMetrics)(nil),           // 14: plexspaces.node.v1.NodeMetrics
 }
 var file_plexspaces_v1_transport_websocket_proto_depIdxs = []int32{
-	3,  // 0: plexspaces.transport.ws.v1.WsFrame.tell:type_name -> plexspaces.actor.v1.SendMessageRequest
-	4,  // 1: plexspaces.transport.ws.v1.WsFrame.tell_response:type_name -> plexspaces.actor.v1.SendMessageResponse
-	5,  // 2: plexspaces.transport.ws.v1.WsFrame.ask:type_name -> plexspaces.actor.v1.AskReplyRequest
-	6,  // 3: plexspaces.transport.ws.v1.WsFrame.ask_response:type_name -> plexspaces.actor.v1.AskReplyResponse
-	7,  // 4: plexspaces.transport.ws.v1.WsFrame.node_register:type_name -> plexspaces.node.v1.NodeRegistration
-	1,  // 5: plexspaces.transport.ws.v1.WsFrame.node_register_ack:type_name -> plexspaces.transport.ws.v1.WsNodeRegisterAck
-	8,  // 6: plexspaces.transport.ws.v1.WsFrame.node_ping:type_name -> plexspaces.node.v1.PingRequest
-	9,  // 7: plexspaces.transport.ws.v1.WsFrame.node_ping_response:type_name -> plexspaces.node.v1.PingResponse
-	10, // 8: plexspaces.transport.ws.v1.WsFrame.heartbeat:type_name -> plexspaces.node.v1.SendHeartbeatRequest
-	11, // 9: plexspaces.transport.ws.v1.WsFrame.heartbeat_ack:type_name -> plexspaces.node.v1.SendHeartbeatResponse
-	12, // 10: plexspaces.transport.ws.v1.WsFrame.metrics_request:type_name -> plexspaces.node.v1.GetMetricsRequest
-	13, // 11: plexspaces.transport.ws.v1.WsFrame.metrics_response:type_name -> plexspaces.node.v1.NodeMetrics
-	2,  // 12: plexspaces.transport.ws.v1.WsFrame.error:type_name -> plexspaces.transport.ws.v1.WsError
-	13, // [13:13] is the sub-list for method output_type
-	13, // [13:13] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	4,  // 0: plexspaces.transport.ws.v1.WsFrame.tell:type_name -> plexspaces.actor.v1.SendMessageRequest
+	5,  // 1: plexspaces.transport.ws.v1.WsFrame.tell_response:type_name -> plexspaces.actor.v1.SendMessageResponse
+	6,  // 2: plexspaces.transport.ws.v1.WsFrame.ask:type_name -> plexspaces.actor.v1.AskReplyRequest
+	7,  // 3: plexspaces.transport.ws.v1.WsFrame.ask_response:type_name -> plexspaces.actor.v1.AskReplyResponse
+	8,  // 4: plexspaces.transport.ws.v1.WsFrame.node_register:type_name -> plexspaces.node.v1.NodeRegistration
+	2,  // 5: plexspaces.transport.ws.v1.WsFrame.node_register_ack:type_name -> plexspaces.transport.ws.v1.WsNodeRegisterAck
+	9,  // 6: plexspaces.transport.ws.v1.WsFrame.node_ping:type_name -> plexspaces.node.v1.PingRequest
+	10, // 7: plexspaces.transport.ws.v1.WsFrame.node_ping_response:type_name -> plexspaces.node.v1.PingResponse
+	11, // 8: plexspaces.transport.ws.v1.WsFrame.heartbeat:type_name -> plexspaces.node.v1.SendHeartbeatRequest
+	12, // 9: plexspaces.transport.ws.v1.WsFrame.heartbeat_ack:type_name -> plexspaces.node.v1.SendHeartbeatResponse
+	13, // 10: plexspaces.transport.ws.v1.WsFrame.metrics_request:type_name -> plexspaces.node.v1.GetMetricsRequest
+	14, // 11: plexspaces.transport.ws.v1.WsFrame.metrics_response:type_name -> plexspaces.node.v1.NodeMetrics
+	1,  // 12: plexspaces.transport.ws.v1.WsFrame.metrics_report:type_name -> plexspaces.transport.ws.v1.WsMetricsReport
+	3,  // 13: plexspaces.transport.ws.v1.WsFrame.error:type_name -> plexspaces.transport.ws.v1.WsError
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_transport_websocket_proto_init() }
@@ -581,6 +673,7 @@ func file_plexspaces_v1_transport_websocket_proto_init() {
 		(*WsFrame_HeartbeatAck)(nil),
 		(*WsFrame_MetricsRequest)(nil),
 		(*WsFrame_MetricsResponse)(nil),
+		(*WsFrame_MetricsReport)(nil),
 		(*WsFrame_Error)(nil),
 	}
 	type x struct{}
@@ -589,7 +682,7 @@ func file_plexspaces_v1_transport_websocket_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_transport_websocket_proto_rawDesc), len(file_plexspaces_v1_transport_websocket_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

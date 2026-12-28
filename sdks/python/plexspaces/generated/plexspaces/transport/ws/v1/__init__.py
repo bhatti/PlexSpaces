@@ -96,11 +96,36 @@ class WsFrame(betterproto.Message):
     Node metrics response (NodeMetrics: messages_routed, active_actors, etc.).
     """
 
+    metrics_report: "WsMetricsReport" = betterproto.message_field(28, group="payload")
+    """
+    A thin worker's metrics, pushed to its leader (a worker listens on no `/metrics` port).
+    """
+
     error: "WsError" = betterproto.message_field(30, group="payload")
     """
     ── Control ───────────────────────────────────────────────────────────────
      Server-sent error (numeric code mirrors tonic::Code values).
     """
+
+
+@dataclass(eq=False, repr=False)
+class WsMetricsReport(betterproto.Message):
+    """
+    The sender's whole Prometheus text exposition at one instant, in order-preserving parts: a
+     frame is limited to 256 KiB, an exposition is not. The leader joins the parts of one report
+     (part 0 starts it, `last` ends it) and then replaces the sender's previous report with it, so
+     a report that was cut off by a lost frame never replaces a whole one. The leader serves it on
+     its `/metrics` with a `thin_node` label.
+    """
+
+    prometheus_text: str = betterproto.string_field(1)
+    """Prometheus text format 0.0.4; a part ends at a line end."""
+
+    part: int = betterproto.uint32_field(2)
+    """0 for the first part of a report, then 1, 2, ..."""
+
+    last: bool = betterproto.bool_field(3)
+    """True on the final part of a report."""
 
 
 @dataclass(eq=False, repr=False)

@@ -75,17 +75,6 @@ fn token_namespaces(
         .map_err(|e| Status::permission_denied(e.to_string()))
 }
 
-/// The roles of the verified caller, from the comma-joined header the auth layer stamped.
-fn caller_roles(header: Option<&str>) -> Vec<String> {
-    header
-        .map(|h| {
-            h.split(',')
-                .filter(|r| !r.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 /// Most roles, and most groups, one user may hold.
 const MAX_LABELS: usize = 64;
@@ -268,6 +257,8 @@ impl UserService for UserServiceImpl {
             .filter(|user| ctx.is_system_admin() || user.tenant_id == ctx.tenant_id())
             .ok_or_else(|| Status::not_found("user not found"))?;
 
+        // Stays in the handler, not the proto: who may update depends on the target row (owner or
+        // admin), which an annotation on the rpc cannot express.
         let caller_is_owner = ctx.user_id().map_or(false, |uid| uid == target.user_id);
         if !ctx.is_admin() && !caller_is_owner {
             return Err(Status::permission_denied(
@@ -318,11 +309,7 @@ impl UserService for UserServiceImpl {
         if req.user_id.is_empty() {
             return Err(Status::invalid_argument("user_id is required"));
         }
-        if !ctx.is_admin() {
-            return Err(Status::permission_denied(
-                "Only an admin may change a user's grants",
-            ));
-        }
+        // Tenant-admin only: declared on the rpc in user.proto and enforced by the auth layer.
         // A user of another tenant is reported as absent so ids of other tenants are not probed.
         let target = self
             .user_repo
@@ -448,12 +435,6 @@ impl UserService for UserServiceImpl {
             .caller_context(request.metadata(), request.extensions())
             .await?;
         let user_id = caller_user_id(&ctx)?;
-        let request_metadata_roles = request
-            .metadata()
-            .get(plexspaces_common::ROLES_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-
         let req = request.into_inner();
 
         // The ttl is whole seconds; the nanos of the proto duration are not part of a token's
@@ -465,7 +446,7 @@ impl UserService for UserServiceImpl {
         let namespaces = token_namespaces(&ctx, &req)?;
         let roles = grant_token_roles(
             &req.roles,
-            &caller_roles(request_metadata_roles.as_deref()),
+            &ctx.roles,
             ctx.is_admin(),
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;

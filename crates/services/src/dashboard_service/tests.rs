@@ -1800,29 +1800,6 @@ async fn the_system_scope_reaches_a_peer_as_an_internal_call() {
 }
 
 #[tokio::test]
-async fn service_links_are_for_tenant_administrators_only() {
-    use plexspaces_proto::dashboard::v1::GetServiceLinksRequest;
-    let service = bare_dashboard();
-    for caller in &CALLERS {
-        let result = service
-            .get_service_links(request(
-                caller,
-                Case::Empty,
-                GetServiceLinksRequest::default(),
-            ))
-            .await;
-
-        if caller.name == "tenant admin" {
-            // No service-link service on this node: nothing to list, but not refused.
-            assert!(result.unwrap().into_inner().service_links.is_empty());
-        } else {
-            let status = result.unwrap_err();
-            assert_eq!(status.code(), Code::PermissionDenied, "{}", caller.name);
-        }
-    }
-}
-
-#[tokio::test]
 async fn application_totals_count_the_rows_the_caller_lists_without_reading_live_status() {
     use super::applications::unpaged_applications_request;
     let service = dashboard_with_applications().await;

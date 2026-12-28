@@ -50,6 +50,7 @@ import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	mailbox "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/mailbox"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/security"
 	supervision "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/supervision"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
@@ -7832,7 +7833,7 @@ var File_plexspaces_v1_actors_actor_runtime_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\n" +
-	"(plexspaces/v1/actors/actor_runtime.proto\x12\x13plexspaces.actor.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a plexspaces/v1/actors/types.proto\x1a!plexspaces/v1/common/common.proto\x1a#plexspaces/v1/mailbox/mailbox.proto\x1a+plexspaces/v1/supervision/supervision.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x90\x06\n" +
+	"(plexspaces/v1/actors/actor_runtime.proto\x12\x13plexspaces.actor.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a plexspaces/v1/actors/types.proto\x1a!plexspaces/v1/common/common.proto\x1a#plexspaces/v1/mailbox/mailbox.proto\x1a+plexspaces/v1/supervision/supervision.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\x1a#plexspaces/v1/security/access.proto\"\x90\x06\n" +
 	"\x05Actor\x12(\n" +
 	"\bactor_id\x18\x01 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\aactorId\x12F\n" +
 	"\n" +
@@ -8652,71 +8653,71 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\x1bACTOR_HEALTH_STATUS_HEALTHY\x10\x01\x12 \n" +
 	"\x1cACTOR_HEALTH_STATUS_DEGRADED\x10\x02\x12\x1d\n" +
 	"\x19ACTOR_HEALTH_STATUS_STUCK\x10\x03\x12\x1e\n" +
-	"\x1aACTOR_HEALTH_STATUS_FAILED\x10\x042\xcd7\n" +
-	"\fActorService\x12\xa1\x02\n" +
+	"\x1aACTOR_HEALTH_STATUS_FAILED\x10\x042\x9d9\n" +
+	"\fActorService\x12\xa9\x02\n" +
 	"\n" +
-	"SpawnActor\x12&.plexspaces.actor.v1.SpawnActorRequest\x1a'.plexspaces.actor.v1.SpawnActorResponse\"\xc1\x01\x92A\x9e\x01\n" +
-	"\x06Actors\x12\vSpawn Actor\x1a\x86\x01Spawn actor on the node receiving this request (target node implicit from endpoint). gRPC is already remote, so 'remote' is redundant.\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/actors/spawn\x12\x94\x02\n" +
-	"\vSpawnActors\x12'.plexspaces.actor.v1.SpawnActorsRequest\x1a(.plexspaces.actor.v1.SpawnActorsResponse\"\xb1\x01\x92A\x88\x01\n" +
-	"\x06Actors\x12\fSpawn Actors\x1apSpawn multiple actors on the node receiving this request using the same canonical spawn semantics as SpawnActor.\x82\xd3\xe4\x93\x02\x1f:\x01*\"\x1a/api/v1/actors/spawn-batch\x12\xad\x01\n" +
-	"\bGetActor\x12$.plexspaces.actor.v1.GetActorRequest\x1a%.plexspaces.actor.v1.GetActorResponse\"T\x92A0\n" +
-	"\x06Actors\x12\tGet Actor\x1a\x1bRetrieve an actor by its ID\x82\xd3\xe4\x93\x02\x1b\x12\x19/api/v1/actors/{actor_id}\x12\xb2\x01\n" +
+	"SpawnActor\x12&.plexspaces.actor.v1.SpawnActorRequest\x1a'.plexspaces.actor.v1.SpawnActorResponse\"\xc9\x01\x92A\x9e\x01\n" +
+	"\x06Actors\x12\vSpawn Actor\x1a\x86\x01Spawn actor on the node receiving this request (target node implicit from endpoint). gRPC is already remote, so 'remote' is redundant.\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/actors/spawn\x12\x9a\x02\n" +
+	"\vSpawnActors\x12'.plexspaces.actor.v1.SpawnActorsRequest\x1a(.plexspaces.actor.v1.SpawnActorsResponse\"\xb7\x01\x92A\x88\x01\n" +
+	"\x06Actors\x12\fSpawn Actors\x1apSpawn multiple actors on the node receiving this request using the same canonical spawn semantics as SpawnActor.\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x1f:\x01*\"\x1a/api/v1/actors/spawn-batch\x12\xb3\x01\n" +
+	"\bGetActor\x12$.plexspaces.actor.v1.GetActorRequest\x1a%.plexspaces.actor.v1.GetActorResponse\"Z\x92A0\n" +
+	"\x06Actors\x12\tGet Actor\x1a\x1bRetrieve an actor by its ID\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x1b\x12\x19/api/v1/actors/{actor_id}\x12\xb8\x01\n" +
 	"\n" +
-	"ListActors\x12&.plexspaces.actor.v1.ListActorsRequest\x1a'.plexspaces.actor.v1.ListActorsResponse\"S\x92A:\n" +
-	"\x06Actors\x12\vList Actors\x1a#List actors with optional filtering\x82\xd3\xe4\x93\x02\x10\x12\x0e/api/v1/actors\x12\x8d\x02\n" +
-	"\vSendMessage\x12'.plexspaces.actor.v1.SendMessageRequest\x1a(.plexspaces.actor.v1.SendMessageResponse\"\xaa\x01\x92AG\n" +
-	"\bMessages\x12\fSend Message\x1a-Send a tell message to an actor or actor type\x82\xd3\xe4\x93\x02Z:\x01*Z,:\x01*\x1a'/api/v1/actors/{namespace}/{actor_type}\"'/api/v1/actors/{namespace}/{actor_type}\x12\xc8\x01\n" +
-	"\x0eStreamMessages\x12).plexspaces.actor.v1.StreamMessageRequest\x1a*.plexspaces.actor.v1.StreamMessageResponse\"[\x92AX\n" +
-	"\bMessages\x12\x0fStream Messages\x1a;Bidirectional streaming for high-throughput message passing(\x010\x01\x12\xa9\x01\n" +
-	"\vDeleteActor\x12'.plexspaces.actor.v1.DeleteActorRequest\x1a\x1b.plexspaces.common.v1.Empty\"T\x92A0\n" +
-	"\x06Actors\x12\fDelete Actor\x1a\x18Delete an actor instance\x82\xd3\xe4\x93\x02\x1b*\x19/api/v1/actors/{actor_id}\x12\xb7\x01\n" +
-	"\fMonitorActor\x12(.plexspaces.actor.v1.MonitorActorRequest\x1a).plexspaces.actor.v1.MonitorActorResponse\"R\x92AO\n" +
-	"\vSupervision\x12\rMonitor Actor\x1a1Establish monitoring link to actor (Erlang-style)\x12\xb6\x01\n" +
-	"\x0eDemonitorActor\x12*.plexspaces.actor.v1.DemonitorActorRequest\x1a\x1b.plexspaces.common.v1.Empty\"[\x92AX\n" +
-	"\vSupervision\x12\x0fDemonitor Actor\x1a8Cancel a monitor on the node hosting the monitored actor\x12\xe1\x01\n" +
-	"\tLinkActor\x12%.plexspaces.actor.v1.LinkActorRequest\x1a&.plexspaces.actor.v1.LinkActorResponse\"\x84\x01\x92AW\n" +
+	"ListActors\x12&.plexspaces.actor.v1.ListActorsRequest\x1a'.plexspaces.actor.v1.ListActorsResponse\"Y\x92A:\n" +
+	"\x06Actors\x12\vList Actors\x1a#List actors with optional filtering\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x10\x12\x0e/api/v1/actors\x12\x95\x02\n" +
+	"\vSendMessage\x12'.plexspaces.actor.v1.SendMessageRequest\x1a(.plexspaces.actor.v1.SendMessageResponse\"\xb2\x01\x92AG\n" +
+	"\bMessages\x12\fSend Message\x1a-Send a tell message to an actor or actor type\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02Z:\x01*Z,:\x01*\x1a'/api/v1/actors/{namespace}/{actor_type}\"'/api/v1/actors/{namespace}/{actor_type}\x12\xce\x01\n" +
+	"\x0eStreamMessages\x12).plexspaces.actor.v1.StreamMessageRequest\x1a*.plexspaces.actor.v1.StreamMessageResponse\"a\x92AX\n" +
+	"\bMessages\x12\x0fStream Messages\x1a;Bidirectional streaming for high-throughput message passing\xa2\xbb\x18\x02\b\x02(\x010\x01\x12\xb1\x01\n" +
+	"\vDeleteActor\x12'.plexspaces.actor.v1.DeleteActorRequest\x1a\x1b.plexspaces.common.v1.Empty\"\\\x92A0\n" +
+	"\x06Actors\x12\fDelete Actor\x1a\x18Delete an actor instance\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02\x1b*\x19/api/v1/actors/{actor_id}\x12\xbf\x01\n" +
+	"\fMonitorActor\x12(.plexspaces.actor.v1.MonitorActorRequest\x1a).plexspaces.actor.v1.MonitorActorResponse\"Z\x92AO\n" +
+	"\vSupervision\x12\rMonitor Actor\x1a1Establish monitoring link to actor (Erlang-style)\xa2\xbb\x18\x04\b\x02\x18\x02\x12\xbe\x01\n" +
+	"\x0eDemonitorActor\x12*.plexspaces.actor.v1.DemonitorActorRequest\x1a\x1b.plexspaces.common.v1.Empty\"c\x92AX\n" +
+	"\vSupervision\x12\x0fDemonitor Actor\x1a8Cancel a monitor on the node hosting the monitored actor\xa2\xbb\x18\x04\b\x02\x18\x02\x12\xe9\x01\n" +
+	"\tLinkActor\x12%.plexspaces.actor.v1.LinkActorRequest\x1a&.plexspaces.actor.v1.LinkActorResponse\"\x8c\x01\x92AW\n" +
 	"\vSupervision\x12\n" +
-	"Link Actor\x1a<Create bidirectional link between two actors (Erlang link/1)\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/api/v1/actors/{actor_id}/links\x12\xfa\x01\n" +
-	"\vUnlinkActor\x12'.plexspaces.actor.v1.UnlinkActorRequest\x1a(.plexspaces.actor.v1.UnlinkActorResponse\"\x97\x01\x92A[\n" +
-	"\vSupervision\x12\fUnlink Actor\x1a>Remove bidirectional link between two actors (Erlang unlink/1)\x82\xd3\xe4\x93\x023*1/api/v1/actors/{actor_id}/links/{linked_actor_id}\x12\xc2\x01\n" +
-	"\rPeerLinkActor\x12%.plexspaces.actor.v1.LinkActorRequest\x1a&.plexspaces.actor.v1.LinkActorResponse\"b\x92A_\n" +
-	"\vSupervision\x12\x0fPeer Link Actor\x1a?Internal: record the local half of a link set up by a peer node\x12\xcb\x01\n" +
-	"\x0fPeerUnlinkActor\x12'.plexspaces.actor.v1.UnlinkActorRequest\x1a(.plexspaces.actor.v1.UnlinkActorResponse\"e\x92Ab\n" +
-	"\vSupervision\x12\x11Peer Unlink Actor\x1a@Internal: remove the local half of a link removed by a peer node\x12\xbc\x01\n" +
-	"\x0fNotifyActorDown\x12*.plexspaces.actor.v1.ActorDownNotification\x1a\x1b.plexspaces.common.v1.Empty\"`\x92A]\n" +
-	"\vSupervision\x12\x11Notify Actor Down\x1a;Internal: Notify supervisor that monitored actor terminated\x12\xf3\x01\n" +
-	"\x10CheckActorExists\x12,.plexspaces.actor.v1.CheckActorExistsRequest\x1a-.plexspaces.actor.v1.CheckActorExistsResponse\"\x81\x01\x92AV\n" +
-	"\x0eVirtual Actors\x12\x12Check Actor Exists\x1a0Check if virtual actor exists without activating\x82\xd3\xe4\x93\x02\"\x12 /api/v1/actors/{actor_id}/exists\x12\xd8\x01\n" +
-	"\x0eGetActorStates\x12*.plexspaces.actor.v1.GetActorStatesRequest\x1a+.plexspaces.actor.v1.GetActorStatesResponse\"m\x92AJ\n" +
-	"\x06Actors\x12\x10Get Actor States\x1a.Batch check actor states for monitoring and GC\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/api/v1/actors/states\x12\xe5\x02\n" +
-	"\bAskReply\x12$.plexspaces.actor.v1.AskReplyRequest\x1a%.plexspaces.actor.v1.AskReplyResponse\"\x8b\x02\x92AE\n" +
-	"\x06Actors\x12\tAsk Reply\x1a0Ask an actor via HTTP GET/POST/PUT ask endpoints\x82\xd3\xe4\x93\x02\xbc\x01Z-\x12+/api/v1/actors/{namespace}/{actor_type}/askZ0:\x01*\"+/api/v1/actors/{namespace}/{actor_type}/askZ0:\x01*\x1a+/api/v1/actors/{namespace}/{actor_type}/ask\x12'/api/v1/actors/{namespace}/{actor_type}\x12\xdf\x01\n" +
-	"\x10CreateShardGroup\x12,.plexspaces.actor.v1.CreateShardGroupRequest\x1a-.plexspaces.actor.v1.CreateShardGroupResponse\"n\x92AL\n" +
-	"\vShardGroups\x12\x12Create Shard Group\x1a)Create a shard group and spawn its shards\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/shard-groups\x12\xe5\x01\n" +
-	"\x10DeleteShardGroup\x12,.plexspaces.actor.v1.DeleteShardGroupRequest\x1a\x1b.plexspaces.common.v1.Empty\"\x85\x01\x92A[\n" +
-	"\vShardGroups\x12\x12Delete Shard Group\x1a8Delete a shard group and optionally force shard shutdown\x82\xd3\xe4\x93\x02!*\x1f/api/v1/shard-groups/{group_id}\x12\xdf\x01\n" +
-	"\rGetShardGroup\x12).plexspaces.actor.v1.GetShardGroupRequest\x1a*.plexspaces.actor.v1.GetShardGroupResponse\"w\x92AM\n" +
-	"\vShardGroups\x12\x0fGet Shard Group\x1a-Get shard group metadata and shard membership\x82\xd3\xe4\x93\x02!\x12\x1f/api/v1/shard-groups/{group_id}\x12\xeb\x01\n" +
-	"\x0fListShardGroups\x12+.plexspaces.actor.v1.ListShardGroupsRequest\x1a,.plexspaces.actor.v1.ListShardGroupsResponse\"}\x92A^\n" +
-	"\vShardGroups\x12\x11List Shard Groups\x1a<List shard groups with optional actor-type and state filters\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/shard-groups\x12\xeb\x01\n" +
-	"\x0fScaleShardGroup\x12+.plexspaces.actor.v1.ScaleShardGroupRequest\x1a,.plexspaces.actor.v1.ScaleShardGroupResponse\"}\x92AJ\n" +
-	"\vShardGroups\x12\x11Scale Shard Group\x1a(Scale a shard group to a new shard count\x82\xd3\xe4\x93\x02*:\x01*\"%/api/v1/shard-groups/{group_id}:scale\x12\x82\x02\n" +
-	"\vSendToShard\x12'.plexspaces.actor.v1.SendToShardRequest\x1a(.plexspaces.actor.v1.SendToShardResponse\"\x9f\x01\x92Am\n" +
-	"\vShardGroups\x12\rSend To Shard\x1aORoute a message to a shard selected by partition key or load balancing strategy\x82\xd3\xe4\x93\x02):\x01*\"$/api/v1/shard-groups/{group_id}:send\x12\x87\x02\n" +
-	"\x13BroadcastShardGroup\x12/.plexspaces.actor.v1.BroadcastShardGroupRequest\x1a0.plexspaces.actor.v1.BroadcastShardGroupResponse\"\x8c\x01\x92AU\n" +
-	"\vShardGroups\x12\x15Broadcast Shard Group\x1a/Broadcast a message to every shard in the group\x82\xd3\xe4\x93\x02.:\x01*\")/api/v1/shard-groups/{group_id}:broadcast\x12\x82\x02\n" +
-	"\x10ReduceShardGroup\x12,.plexspaces.actor.v1.ReduceShardGroupRequest\x1a-.plexspaces.actor.v1.ReduceShardGroupResponse\"\x90\x01\x92A\\\n" +
-	"\vShardGroups\x12\x12Reduce Shard Group\x1a9Run a shard-group reduction and return the reduced result\x82\xd3\xe4\x93\x02+:\x01*\"&/api/v1/shard-groups/{group_id}:reduce\x12\x81\x02\n" +
-	"\x13AllReduceShardGroup\x12/.plexspaces.actor.v1.AllReduceShardGroupRequest\x1a0.plexspaces.actor.v1.AllReduceShardGroupResponse\"\x86\x01\x92AO\n" +
-	"\vShardGroups\x12\x16All Reduce Shard Group\x1a(Run an all-reduce across the shard group\x82\xd3\xe4\x93\x02.:\x01*\")/api/v1/shard-groups/{group_id}:allReduce\x12\xf2\x01\n" +
-	"\x11BarrierShardGroup\x12-.plexspaces.actor.v1.BarrierShardGroupRequest\x1a..plexspaces.actor.v1.BarrierShardGroupResponse\"~\x92AI\n" +
-	"\vShardGroups\x12\x13Barrier Shard Group\x1a%Synchronize shards in a barrier round\x82\xd3\xe4\x93\x02,:\x01*\"'/api/v1/shard-groups/{group_id}:barrier\x12\xf9\x01\n" +
-	"\rScatterGather\x12).plexspaces.actor.v1.ScatterGatherRequest\x1a*.plexspaces.actor.v1.ScatterGatherResponse\"\x90\x01\x92AU\n" +
-	"\vShardGroups\x12\x0eScatter Gather\x1a6Send a query to all shards and aggregate the responses\x82\xd3\xe4\x93\x022:\x01*\"-/api/v1/shard-groups/{group_id}:scatterGather\x12\x95\x02\n" +
-	"\x14BulkUpdateShardGroup\x120.plexspaces.actor.v1.BulkUpdateShardGroupRequest\x1a1.plexspaces.actor.v1.BulkUpdateShardGroupResponse\"\x97\x01\x92A_\n" +
-	"\vShardGroups\x12\x17Bulk Update Shard Group\x1a7Apply multiple partitioned updates across a shard group\x82\xd3\xe4\x93\x02/:\x01*\"*/api/v1/shard-groups/{group_id}:bulkUpdate\x12\xe3\x01\n" +
-	"\rMapShardGroup\x12).plexspaces.actor.v1.MapShardGroupRequest\x1a*.plexspaces.actor.v1.MapShardGroupResponse\"{\x92AJ\n" +
-	"\vShardGroups\x12\x0fMap Shard Group\x1a*Apply a function to all shards in parallel\x82\xd3\xe4\x93\x02(:\x01*\"#/api/v1/shard-groups/{group_id}:map\x1a(\x92A%\x12#Service for managing durable actors2\xee\x03\n" +
+	"Link Actor\x1a<Create bidirectional link between two actors (Erlang link/1)\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/api/v1/actors/{actor_id}/links\x12\x82\x02\n" +
+	"\vUnlinkActor\x12'.plexspaces.actor.v1.UnlinkActorRequest\x1a(.plexspaces.actor.v1.UnlinkActorResponse\"\x9f\x01\x92A[\n" +
+	"\vSupervision\x12\fUnlink Actor\x1a>Remove bidirectional link between two actors (Erlang unlink/1)\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x023*1/api/v1/actors/{actor_id}/links/{linked_actor_id}\x12\xca\x01\n" +
+	"\rPeerLinkActor\x12%.plexspaces.actor.v1.LinkActorRequest\x1a&.plexspaces.actor.v1.LinkActorResponse\"j\x92A_\n" +
+	"\vSupervision\x12\x0fPeer Link Actor\x1a?Internal: record the local half of a link set up by a peer node\xa2\xbb\x18\x04\b\x04\x18\x02\x12\xd3\x01\n" +
+	"\x0fPeerUnlinkActor\x12'.plexspaces.actor.v1.UnlinkActorRequest\x1a(.plexspaces.actor.v1.UnlinkActorResponse\"m\x92Ab\n" +
+	"\vSupervision\x12\x11Peer Unlink Actor\x1a@Internal: remove the local half of a link removed by a peer node\xa2\xbb\x18\x04\b\x04\x18\x02\x12\xc4\x01\n" +
+	"\x0fNotifyActorDown\x12*.plexspaces.actor.v1.ActorDownNotification\x1a\x1b.plexspaces.common.v1.Empty\"h\x92A]\n" +
+	"\vSupervision\x12\x11Notify Actor Down\x1a;Internal: Notify supervisor that monitored actor terminated\xa2\xbb\x18\x04\b\x04\x18\x02\x12\xf9\x01\n" +
+	"\x10CheckActorExists\x12,.plexspaces.actor.v1.CheckActorExistsRequest\x1a-.plexspaces.actor.v1.CheckActorExistsResponse\"\x87\x01\x92AV\n" +
+	"\x0eVirtual Actors\x12\x12Check Actor Exists\x1a0Check if virtual actor exists without activating\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\"\x12 /api/v1/actors/{actor_id}/exists\x12\xe0\x01\n" +
+	"\x0eGetActorStates\x12*.plexspaces.actor.v1.GetActorStatesRequest\x1a+.plexspaces.actor.v1.GetActorStatesResponse\"u\x92AJ\n" +
+	"\x06Actors\x12\x10Get Actor States\x1a.Batch check actor states for monitoring and GC\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/api/v1/actors/states\x12\xed\x02\n" +
+	"\bAskReply\x12$.plexspaces.actor.v1.AskReplyRequest\x1a%.plexspaces.actor.v1.AskReplyResponse\"\x93\x02\x92AE\n" +
+	"\x06Actors\x12\tAsk Reply\x1a0Ask an actor via HTTP GET/POST/PUT ask endpoints\xa2\xbb\x18\x04\b\x02\x18\x02\x82\xd3\xe4\x93\x02\xbc\x01Z-\x12+/api/v1/actors/{namespace}/{actor_type}/askZ0:\x01*\"+/api/v1/actors/{namespace}/{actor_type}/askZ0:\x01*\x1a+/api/v1/actors/{namespace}/{actor_type}/ask\x12'/api/v1/actors/{namespace}/{actor_type}\x12\xe5\x01\n" +
+	"\x10CreateShardGroup\x12,.plexspaces.actor.v1.CreateShardGroupRequest\x1a-.plexspaces.actor.v1.CreateShardGroupResponse\"t\x92AL\n" +
+	"\vShardGroups\x12\x12Create Shard Group\x1a)Create a shard group and spawn its shards\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/shard-groups\x12\xeb\x01\n" +
+	"\x10DeleteShardGroup\x12,.plexspaces.actor.v1.DeleteShardGroupRequest\x1a\x1b.plexspaces.common.v1.Empty\"\x8b\x01\x92A[\n" +
+	"\vShardGroups\x12\x12Delete Shard Group\x1a8Delete a shard group and optionally force shard shutdown\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02!*\x1f/api/v1/shard-groups/{group_id}\x12\xe5\x01\n" +
+	"\rGetShardGroup\x12).plexspaces.actor.v1.GetShardGroupRequest\x1a*.plexspaces.actor.v1.GetShardGroupResponse\"}\x92AM\n" +
+	"\vShardGroups\x12\x0fGet Shard Group\x1a-Get shard group metadata and shard membership\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02!\x12\x1f/api/v1/shard-groups/{group_id}\x12\xf2\x01\n" +
+	"\x0fListShardGroups\x12+.plexspaces.actor.v1.ListShardGroupsRequest\x1a,.plexspaces.actor.v1.ListShardGroupsResponse\"\x83\x01\x92A^\n" +
+	"\vShardGroups\x12\x11List Shard Groups\x1a<List shard groups with optional actor-type and state filters\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/shard-groups\x12\xf2\x01\n" +
+	"\x0fScaleShardGroup\x12+.plexspaces.actor.v1.ScaleShardGroupRequest\x1a,.plexspaces.actor.v1.ScaleShardGroupResponse\"\x83\x01\x92AJ\n" +
+	"\vShardGroups\x12\x11Scale Shard Group\x1a(Scale a shard group to a new shard count\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02*:\x01*\"%/api/v1/shard-groups/{group_id}:scale\x12\x88\x02\n" +
+	"\vSendToShard\x12'.plexspaces.actor.v1.SendToShardRequest\x1a(.plexspaces.actor.v1.SendToShardResponse\"\xa5\x01\x92Am\n" +
+	"\vShardGroups\x12\rSend To Shard\x1aORoute a message to a shard selected by partition key or load balancing strategy\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02):\x01*\"$/api/v1/shard-groups/{group_id}:send\x12\x8d\x02\n" +
+	"\x13BroadcastShardGroup\x12/.plexspaces.actor.v1.BroadcastShardGroupRequest\x1a0.plexspaces.actor.v1.BroadcastShardGroupResponse\"\x92\x01\x92AU\n" +
+	"\vShardGroups\x12\x15Broadcast Shard Group\x1a/Broadcast a message to every shard in the group\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02.:\x01*\")/api/v1/shard-groups/{group_id}:broadcast\x12\x88\x02\n" +
+	"\x10ReduceShardGroup\x12,.plexspaces.actor.v1.ReduceShardGroupRequest\x1a-.plexspaces.actor.v1.ReduceShardGroupResponse\"\x96\x01\x92A\\\n" +
+	"\vShardGroups\x12\x12Reduce Shard Group\x1a9Run a shard-group reduction and return the reduced result\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02+:\x01*\"&/api/v1/shard-groups/{group_id}:reduce\x12\x87\x02\n" +
+	"\x13AllReduceShardGroup\x12/.plexspaces.actor.v1.AllReduceShardGroupRequest\x1a0.plexspaces.actor.v1.AllReduceShardGroupResponse\"\x8c\x01\x92AO\n" +
+	"\vShardGroups\x12\x16All Reduce Shard Group\x1a(Run an all-reduce across the shard group\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02.:\x01*\")/api/v1/shard-groups/{group_id}:allReduce\x12\xf9\x01\n" +
+	"\x11BarrierShardGroup\x12-.plexspaces.actor.v1.BarrierShardGroupRequest\x1a..plexspaces.actor.v1.BarrierShardGroupResponse\"\x84\x01\x92AI\n" +
+	"\vShardGroups\x12\x13Barrier Shard Group\x1a%Synchronize shards in a barrier round\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02,:\x01*\"'/api/v1/shard-groups/{group_id}:barrier\x12\xff\x01\n" +
+	"\rScatterGather\x12).plexspaces.actor.v1.ScatterGatherRequest\x1a*.plexspaces.actor.v1.ScatterGatherResponse\"\x96\x01\x92AU\n" +
+	"\vShardGroups\x12\x0eScatter Gather\x1a6Send a query to all shards and aggregate the responses\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x022:\x01*\"-/api/v1/shard-groups/{group_id}:scatterGather\x12\x9b\x02\n" +
+	"\x14BulkUpdateShardGroup\x120.plexspaces.actor.v1.BulkUpdateShardGroupRequest\x1a1.plexspaces.actor.v1.BulkUpdateShardGroupResponse\"\x9d\x01\x92A_\n" +
+	"\vShardGroups\x12\x17Bulk Update Shard Group\x1a7Apply multiple partitioned updates across a shard group\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02/:\x01*\"*/api/v1/shard-groups/{group_id}:bulkUpdate\x12\xea\x01\n" +
+	"\rMapShardGroup\x12).plexspaces.actor.v1.MapShardGroupRequest\x1a*.plexspaces.actor.v1.MapShardGroupResponse\"\x81\x01\x92AJ\n" +
+	"\vShardGroups\x12\x0fMap Shard Group\x1a*Apply a function to all shards in parallel\xa2\xbb\x18\x02\b\x02\x82\xd3\xe4\x93\x02(:\x01*\"#/api/v1/shard-groups/{group_id}:map\x1a(\x92A%\x12#Service for managing durable actors2\xee\x03\n" +
 	"\x15LifecycleEventChannel\x12\xd8\x01\n" +
 	"\x18SubscribeLifecycleEvents\x12).plexspaces.actor.v1.LifecycleEventFilter\x1a(.plexspaces.actor.v1.ActorLifecycleEvent\"e\x92Ab\n" +
 	"\rObservability\x12\x1dSubscribe to Lifecycle Events\x1a2Stream of actor lifecycle events for observability0\x01\x12\xc1\x01\n" +

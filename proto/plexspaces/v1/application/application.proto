@@ -36,6 +36,7 @@ import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/supervision/supervision.proto";
 import "plexspaces/v1/wasm/wasm.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/application/application;plexspaces_application_v1";
 
@@ -359,6 +360,7 @@ service ApplicationDeployService {
   // Deploy a whole application (like a Lambda deploy): load the WASM module if given, parse the config,
   // build and start the supervisor tree, and register it with the ApplicationManager.
   rpc DeployApplication(DeployApplicationRequest) returns (DeployApplicationResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN, max_request_bytes: 135266304 };
     option (google.api.http) = {
       post: "/api/v1/applications"
       body: "*"
@@ -371,16 +373,19 @@ service ApplicationDeployService {
 service ApplicationService {
   // Stop an application gracefully: drain mailboxes, stop the supervision tree, unregister it.
   rpc UndeployApplication(UndeployApplicationRequest) returns (UndeployApplicationResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_TENANT_ADMIN };
     option (google.api.http) = {delete: "/api/v1/applications/{application_id}"};
   }
 
   // List the caller's tenant's applications on this node.
   rpc ListApplications(ListApplicationsRequest) returns (ListApplicationsResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER };
     option (google.api.http) = {get: "/api/v1/applications"};
   }
 
   // Status of one application.
   rpc GetApplicationStatus(GetApplicationStatusRequest) returns (GetApplicationStatusResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_MEMBER, node: NODE_ACCESS_INTERNAL_OR_DELEGATED };
     option (google.api.http) = {get: "/api/v1/applications/{application_id}/status"};
   }
 }

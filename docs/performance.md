@@ -158,6 +158,10 @@ Ordered by expected value for the millions-of-actors goal. Each must pass the sa
 6. **Metrics slot lookup and facet lock per message** are each 3-5%; fold into the structures above rather than as separate fast paths.
 7. **WebSocket and connection scale.** Measure per-connection memory and message cost the same way (a bare tokio-tungstenite baseline and a `tokio+checks` baseline) before changing anything.
 
+### Actor role check on delivery (rbac facet)
+
+The check sits at the top of `dispatch_local_message`: one atomic load, then the map and its lock only on a node that ever registered an `rbac` actor and only for a verified user call. Gate: `actor_bench --sections parity`, released binaries before and after, three alternating runs each. Tell and ask for `actor` and `virtual` at x1 and x8 differ by at most 3% in either direction between the two binaries (for example tell x1 actor 843k, 841k, 856k/s before against 846k, 868k, 853k/s after; ask x1 actor 268k, 249k, 254k/s before against 247k, 255k, 243k/s after), which is inside the run-to-run noise, so nothing was kept or reverted. The cost for an actor that does declare roles (a read lock and one hash lookup per user call) was not measured.
+
 ## Running every benchmark
 
 Numbers depend on the machine; compare only runs from one machine, one at a time, with nothing else busy. Use a release profile for `actor_bench` and the load tests; criterion builds its own optimized profile. Run one cargo job at a time (`CARGO_BUILD_JOBS=3`) and never in parallel with a build.

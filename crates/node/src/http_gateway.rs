@@ -2127,16 +2127,18 @@ mod tests {
         fn the_verified_identity_is_forwarded_and_the_explicit_tenant_wins() {
             let mut claims = super::super::test_support::claims("tenant-a", false);
             claims.namespaces = vec!["ns".to_string()];
+            claims.roles = vec!["operator".to_string()];
             let mut identity = claims.identity_headers();
             // Whatever else the request carried is not forwarded.
-            identity.insert("x-user-roles", "admin".parse().unwrap());
+            identity.insert("x-user-groups", "ops".parse().unwrap());
             let request = scoped_grpc_request((), "tenant-b", Some("ns"), &identity, true).unwrap();
             let md = request.metadata();
             assert_eq!(md.get("x-tenant-id").unwrap(), "tenant-b");
             assert_eq!(md.get("x-user-id").unwrap(), "user-1");
             assert_eq!(md.get("x-admin").unwrap(), "false");
             assert_eq!(md.get("x-allowed-namespaces").unwrap(), "ns");
-            assert!(md.get("x-user-roles").is_none());
+            assert_eq!(md.get("x-user-roles").unwrap(), "operator");
+            assert!(md.get("x-user-groups").is_none());
         }
 
         #[test]

@@ -36,8 +36,8 @@
 //! - **Fail closed.** No verified claims with authentication on is 401; a method missing from
 //!   the table is 403.
 //!
-//! The dashboard routes live in the dashboard crate and stand for `DashboardService`, whose
-//! rows are all `Member`; they are not in this table.
+//! The dashboard routes live in the dashboard crate and stand for `DashboardService`; the ones
+//! whose row is stricter than `Member` are in [`DASHBOARD_GATES`].
 
 use axum::http::StatusCode;
 
@@ -242,14 +242,38 @@ pub(crate) fn authorize_in(
         .map_err(|(_, message)| (StatusCode::FORBIDDEN, message))
 }
 
-/// Puts [`authorize_in`] in front of every route of `router`, which stands for `grpc_method`.
-/// Apply it inside the HTTP authentication middleware, which supplies the verified claims.
-pub(crate) fn gate_route(
+/// A dashboard HTTP route whose rpc is stricter than `Member`: the dashboard handlers call the
+/// service in process, so the auth layer never sees the rpc and this table gives the route the
+/// rpc's declared policy.
+pub(crate) struct DashboardGate {
+    /// The path the dashboard router registers.
+    pub(crate) path: &'static str,
+    /// The rpc whose `plexspaces.security.v1.access` row decides who may call.
+    pub(crate) grpc_method: &'static str,
+}
+
+/// The gated dashboard routes; a test keeps it equal to the non-`Member` `DashboardService` rows.
+pub(crate) const DASHBOARD_GATES: [DashboardGate; 1] = [DashboardGate {
+    path: "/api/v1/dashboard/service-links",
+    grpc_method: "/plexspaces.dashboard.v1.DashboardService/GetServiceLinks",
+}];
+
+/// What a [`gate`] protects.
+enum Scope {
+    /// Every route of the router stands for one rpc.
+    Router(String),
+    /// Only the listed paths are gated; the rest pass.
+    Paths(&'static [DashboardGate]),
+}
+
+/// Puts [`authorize_in`] in front of the routes of `router` named by `scope`. Apply it inside the
+/// HTTP authentication middleware, which supplies the verified claims.
+fn gate(
     router: axum::Router,
     policies: AccessPolicies,
     auth_disabled: bool,
     key_configured: bool,
-    grpc_method: String,
+    scope: Scope,
 ) -> axum::Router {
     use axum::extract::{Request, State};
     use axum::middleware::{from_fn_with_state, Next};
@@ -260,15 +284,24 @@ pub(crate) fn gate_route(
         policies: AccessPolicies,
         auth_disabled: bool,
         key_configured: bool,
-        grpc_method: String,
+        scope: Scope,
     }
     async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
+        let grpc_method = match &gate.scope {
+            Scope::Router(method) => method.as_str(),
+            Scope::Paths(routes) => {
+                match routes.iter().find(|r| r.path == request.uri().path()) {
+                    Some(route) => route.grpc_method,
+                    None => return next.run(request).await,
+                }
+            }
+        };
         match authorize_in(
             &gate.policies,
             gate.auth_disabled,
             gate.key_configured,
             request.extensions().get::<JwtClaims>(),
-            &gate.grpc_method,
+            grpc_method,
         ) {
             Ok(()) => next.run(request).await,
             Err((status, message)) => (status, message).into_response(),
@@ -279,10 +312,44 @@ pub(crate) fn gate_route(
             policies,
             auth_disabled,
             key_configured,
-            grpc_method,
+            scope,
         }),
         check,
     ))
+}
+
+/// [`gate`] over every route of `router`, which stands for `grpc_method`.
+pub(crate) fn gate_route(
+    router: axum::Router,
+    policies: AccessPolicies,
+    auth_disabled: bool,
+    key_configured: bool,
+    grpc_method: String,
+) -> axum::Router {
+    gate(
+        router,
+        policies,
+        auth_disabled,
+        key_configured,
+        Scope::Router(grpc_method),
+    )
+}
+
+/// [`gate`] over the [`DASHBOARD_GATES`] paths of the dashboard router.
+#[cfg(feature = "dashboard")]
+pub(crate) fn gate_dashboard(
+    router: axum::Router,
+    policies: AccessPolicies,
+    auth_disabled: bool,
+    key_configured: bool,
+) -> axum::Router {
+    gate(
+        router,
+        policies,
+        auth_disabled,
+        key_configured,
+        Scope::Paths(&DASHBOARD_GATES),
+    )
 }
 
 #[cfg(test)]
@@ -926,5 +993,64 @@ mod tests {
             unknown.is_empty(),
             "routes registered without a table row: {unknown:?}"
         );
+    }
+
+    // The dashboard handlers run in process, so only this table gives their routes the rpc's
+    // policy: it must list every `DashboardService` rpc stricter than `Member`.
+    #[test]
+    fn the_dashboard_gates_cover_every_dashboard_rpc_stricter_than_member() {
+        let stricter: std::collections::BTreeSet<String> = crate::grpc_auth::classified_paths()
+            .filter(|p| p.starts_with("/plexspaces.dashboard.v1.DashboardService/"))
+            .filter(|p| policy_for(p).unwrap().user != UserAccess::Member)
+            .map(str::to_string)
+            .collect();
+        let gated: std::collections::BTreeSet<String> = DASHBOARD_GATES
+            .iter()
+            .map(|g| g.grpc_method.to_string())
+            .collect();
+        assert_eq!(gated, stricter);
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[test]
+    fn every_dashboard_gate_names_a_registered_dashboard_route() {
+        for gate in &DASHBOARD_GATES {
+            assert!(
+                plexspaces_dashboard::DASHBOARD_HTTP_ROUTES
+                    .iter()
+                    .any(|route| route.path == gate.path),
+                "{}",
+                gate.path
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gated_dashboard_path_refuses_a_member_and_other_paths_pass() {
+        use tower::ServiceExt as _;
+        let router = axum::Router::new()
+            .route("/api/v1/dashboard/service-links", axum::routing::get(|| async { "ok" }))
+            .route("/api/v1/dashboard/summary", axum::routing::get(|| async { "ok" }));
+        let gated = gate(
+            router,
+            AccessPolicies::default(),
+            false,
+            true,
+            Scope::Paths(&DASHBOARD_GATES),
+        );
+        let status = |path: &'static str, admin: bool| {
+            let gated = gated.clone();
+            async move {
+                let mut request = axum::http::Request::builder()
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(claims(admin));
+                gated.oneshot(request).await.unwrap().status()
+            }
+        };
+        assert_eq!(status("/api/v1/dashboard/service-links", false).await, StatusCode::FORBIDDEN);
+        assert_eq!(status("/api/v1/dashboard/service-links", true).await, StatusCode::OK);
+        assert_eq!(status("/api/v1/dashboard/summary", false).await, StatusCode::OK);
     }
 }

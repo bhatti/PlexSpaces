@@ -486,7 +486,7 @@ impl Node {
             .map_err(
             |missing| {
                 NodeError::ConfigError(format!(
-                    "gRPC services without an access policy (built-in: add to grpc_auth; embedder: declare plexspaces.security.v1.access on each method): {}",
+                    "gRPC services without an access policy (declare `plexspaces.security.v1.access` on every rpc): {}",
                     missing.join(", ")
                 ))
             },
@@ -636,7 +636,11 @@ mod tests {
             ApplicationDeployServiceImpl, ApplicationServiceImpl,
         };
 
-        let module = crate::grpc_auth::MODULE_MAX_REQUEST_BYTES;
+        let module = crate::grpc_auth::policy_for(
+            "/plexspaces.application.v1.ApplicationDeployService/DeployApplication",
+        )
+        .expect("deploy is classified")
+        .max_request_bytes;
         assert_eq!(
             limit_of_type::<ApplicationDeployServiceServer<ApplicationDeployServiceImpl>>(),
             module

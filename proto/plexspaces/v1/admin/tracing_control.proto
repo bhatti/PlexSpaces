@@ -23,6 +23,7 @@ package plexspaces.admin.v1;
 import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
+import "plexspaces/v1/security/access.proto";
 
 option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/admin;plexspaces_admin_v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -99,6 +100,7 @@ message GetTracingStatusResponse {
 service TracingControlService {
   // Enable tracing for the specified target.
   rpc EnableTracing(EnableTracingRequest) returns (EnableTracingResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/admin/tracing/enable"
       body: "*"
@@ -107,6 +109,7 @@ service TracingControlService {
 
   // Disable tracing for the specified target.
   rpc DisableTracing(DisableTracingRequest) returns (DisableTracingResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {
       post: "/api/v1/admin/tracing/disable"
       body: "*"
@@ -115,6 +118,7 @@ service TracingControlService {
 
   // Get current tracing status for all configured targets.
   rpc GetTracingStatus(GetTracingStatusRequest) returns (GetTracingStatusResponse) {
+    option (plexspaces.security.v1.access) = { user: USER_ACCESS_SYSTEM_ONLY };
     option (google.api.http) = {get: "/api/v1/admin/tracing/status"};
   }
 }

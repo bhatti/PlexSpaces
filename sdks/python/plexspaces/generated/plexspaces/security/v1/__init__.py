@@ -659,6 +659,12 @@ class ListUsersRequest(betterproto.Message):
     Admin-only: filter to a specific tenant. Empty = caller's own tenant for non-admins.
     """
 
+    email_filter: str = betterproto.string_field(4)
+    """
+    Exact (case-sensitive) email match, served by the unique (tenant, email) index; lets a
+     caller resolve one account without paging through the tenant.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class ListUsersResponse(betterproto.Message):
@@ -739,6 +745,11 @@ class DeleteApiTokenResponse(betterproto.Message):
 class ListApiTokensRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     page: "__common_v1__.PageRequest" = betterproto.message_field(2)
+    user_id: str = betterproto.string_field(3)
+    """
+    List another user's tokens (tenant admin only, within the admin's tenant). Empty = the
+     caller's own tokens.
+    """
 
 
 @dataclass(eq=False, repr=False)

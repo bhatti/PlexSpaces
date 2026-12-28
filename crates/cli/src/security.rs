@@ -467,7 +467,7 @@ mod tests {
 /// A named key file must already exist. `JwtKeyPair::from_config` would generate a missing
 /// file, which on a mistyped path silently yields tokens signed with a key no node trusts, so
 /// the existence check happens here instead of changing the node's first-start behaviour.
-fn load_signing_key(
+pub fn load_signing_key(
     private_key_file: Option<String>,
 ) -> Result<plexspaces_grpc_middleware::JwtKeyPair> {
     let (pem, file) = plexspaces_common::resolve_jwt_key_source(

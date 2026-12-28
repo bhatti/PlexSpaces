@@ -1371,6 +1371,13 @@
             "in": "query",
             "required": false,
             "type": "string"
+          },
+          {
+            "name": "userId",
+            "description": "List another user's tokens (tenant admin only, within the admin's tenant). Empty = the\ncaller's own tokens.",
+            "in": "query",
+            "required": false,
+            "type": "string"
           }
         ],
         "tags": [
@@ -1511,6 +1518,13 @@
           {
             "name": "tenantIdFilter",
             "description": "Admin-only: filter to a specific tenant. Empty = caller's own tenant for non-admins.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "emailFilter",
+            "description": "Exact (case-sensitive) email match, served by the unique (tenant, email) index; lets a\ncaller resolve one account without paging through the tenant.",
             "in": "query",
             "required": false,
             "type": "string"
@@ -11543,6 +11557,20 @@
       },
       "title": "BootVm response"
     },
+    "BootstrapAdmin": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Email of the admin; the unique account key within the tenant."
+        },
+        "tenantId": {
+          "type": "string",
+          "description": "Tenant the admin belongs to; the release loader applies the tenant-name rules."
+        }
+      },
+      "description": "The admin user a node ensures at start (see SecurityConfig.bootstrap_admin).\n\nAn existing user with this email in this tenant is made an admin; the node never demotes or\ndeletes a user, so removing this setting later leaves the account as it is."
+    },
     "BroadcastShardGroupBody": {
       "type": "object",
       "properties": {
@@ -19585,6 +19613,10 @@
             "type": "string"
           },
           "description": "Addresses (\"host:port\") an application deployed through the API may list in its\nApplicationSpec.seed_nodes (default: none). A deploy names addresses the node dials, so a\ntenant deployer may name only addresses the operator vetted here (plus none of its own\nchoosing); any other address is PERMISSION_DENIED. A system administrator, the operator path\nand a node without authentication are not restricted. Matching is exact on the text, after\nthe release loader checks each entry is \"host:port\". Decision: docs/security.md\n\"Application seed nodes\"."
+        },
+        "bootstrapAdmin": {
+          "$ref": "#/definitions/BootstrapAdmin",
+          "description": "Admin user the node creates at start when it is missing (default: none).\n\nThe way to get a first admin and API token on a node without an identity provider: the\noperator then mints tokens for this user with `plexspaces token create`. Safe to repeat and\nto set on several nodes sharing one database. Ignored (with a warning) when disable_auth.\nDecision: docs/security.md \"First admin without an identity provider\"."
         }
       },
       "description": "Security configuration of a node (each node may carry its own secrets and keys).\n\nNode-to-node: mTLS with X.509 certificates. Public APIs: signed JWTs, no static API keys.\nKeep secrets in environment variables or a secret manager, give certificates as file paths,\nand rotate them. Authentication is on by default and can be turned off for local testing."

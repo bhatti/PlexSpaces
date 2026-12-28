@@ -36,10 +36,12 @@ pub trait UserRepository: Send + Sync + 'static {
     /// Look up a user by their primary key (user_id).
     async fn find_by_id(&self, user_id: &str) -> Result<Option<User>, UserRepositoryError>;
 
-    /// Paginated user listing. Pass `tenant_filter = None` to return all tenants (admin only).
+    /// Paginated user listing. Pass `tenant_filter = None` to return all tenants (admin only);
+    /// `email_filter` is an exact match.
     async fn list_users(
         &self,
         tenant_filter: Option<&str>,
+        email_filter: Option<&str>,
         offset: i32,
         limit: i32,
     ) -> Result<(Vec<User>, i32), UserRepositoryError>;
@@ -209,45 +211,32 @@ impl UserRepository for SqlUserRepository {
     async fn list_users(
         &self,
         tenant_filter: Option<&str>,
+        email_filter: Option<&str>,
         offset: i32,
         limit: i32,
     ) -> Result<(Vec<User>, i32), UserRepositoryError> {
-        let (total, rows) = if let Some(tid) = tenant_filter {
-            let total: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE tenant_id = ?")
-                .bind(tid)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
-
-            let rows = sqlx::query(
-                "SELECT * FROM users WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            )
-            .bind(tid)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
+        // One statement for every filter combination: a NULL bind disables its condition.
+        let db_error = |e: sqlx::Error| UserRepositoryError::Database(e.to_string());
+        let total: i32 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE (?1 IS NULL OR tenant_id = ?1) AND (?2 IS NULL OR email = ?2)",
+        )
+            .bind(tenant_filter)
+            .bind(email_filter)
+            .fetch_one(&self.pool)
             .await
-            .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
-
-            (total, rows)
-        } else {
-            let total: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
-
-            let rows = sqlx::query("SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?")
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
-
-            (total, rows)
-        };
-
-        let users = rows.iter().map(Self::user_from_row).collect();
-        Ok((users, total))
+            .map_err(db_error)?;
+        let rows = sqlx::query(
+            "SELECT * FROM users WHERE (?1 IS NULL OR tenant_id = ?1) AND (?2 IS NULL OR email = ?2) \
+             ORDER BY created_at DESC LIMIT ?3 OFFSET ?4",
+        )
+        .bind(tenant_filter)
+        .bind(email_filter)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok((rows.iter().map(Self::user_from_row).collect(), total))
     }
 
     async fn find_by_id(&self, user_id: &str) -> Result<Option<User>, UserRepositoryError> {

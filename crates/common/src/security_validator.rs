@@ -21,7 +21,7 @@
 //! auto-generated for development only. Key material comes from env vars or key files, never
 //! from inline defaults.
 
-use plexspaces_proto::node::v1::SecurityConfig;
+use plexspaces_proto::node::v1::{BootstrapAdmin, SecurityConfig};
 use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig};
 use std::fs;
 use std::path::Path;
@@ -50,6 +50,10 @@ pub enum SecurityValidationError {
     /// An `application_seed_node_allowlist` entry is not a `host:port` address.
     #[error("SecurityConfig.application_seed_node_allowlist: '{0}' is not a host:port address")]
     InvalidSeedNodeAllowlistEntry(String),
+
+    /// `bootstrap_admin` names an invalid email or tenant.
+    #[error("SecurityConfig.bootstrap_admin: {0}")]
+    InvalidBootstrapAdmin(String),
 
     /// An HS256 shared secret was supplied, which is not supported.
     #[error("HS256 is not supported: PLEXSPACES_JWT_SECRET must be unset. Use an ES256 key via PLEXSPACES_JWT_PRIVATE_KEY_FILE")]
@@ -80,6 +84,30 @@ pub enum SecurityValidationError {
     AutoGenerationFailed(String),
 }
 
+/// Checks the admin a node creates at start: a tenant name valid with authentication on, and an
+/// email of the form `local@domain` without whitespace or control characters (the node never
+/// sends mail; the email is the account key, so only its shape matters).
+///
+/// # Errors
+/// [`SecurityValidationError::InvalidBootstrapAdmin`] naming the field.
+pub fn validate_bootstrap_admin(admin: &BootstrapAdmin) -> Result<(), SecurityValidationError> {
+    crate::validate_tenant_name(&admin.tenant_id, true)
+        .map_err(|e| SecurityValidationError::InvalidBootstrapAdmin(format!("tenant_id: {e}")))?;
+    let well_formed = admin.email.len() <= 254
+        && !admin.email.contains(|c: char| c.is_whitespace() || c.is_control())
+        && admin
+            .email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'));
+    if well_formed {
+        Ok(())
+    } else {
+        Err(SecurityValidationError::InvalidBootstrapAdmin(
+            "email must look like name@domain".to_string(),
+        ))
+    }
+}
+
 /// Fails startup when authentication is on but required keys or certificates are missing.
 ///
 /// Rules:
@@ -105,6 +133,10 @@ pub async fn validate_security_config(
                 entry.clone(),
             ));
         }
+    }
+
+    if let Some(admin) = &config.bootstrap_admin {
+        validate_bootstrap_admin(admin)?;
     }
 
     // Check if auth is disabled via env variable (for testing)
@@ -772,6 +804,29 @@ mod tests {
         };
 
         assert!(validate_security_config(&config).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_bootstrap_admin_must_name_a_valid_tenant_and_email_even_with_auth_off() {
+        let admin = |email: &str, tenant: &str| BootstrapAdmin {
+            email: email.into(),
+            tenant_id: tenant.into(),
+        };
+        for (bad, why) in [
+            (admin("ops", "acme"), "email"),
+            (admin("ops@example.com", ""), "tenant_id"),
+            (admin("ops@example.com", "default"), "tenant_id"),
+        ] {
+            let config = SecurityConfig {
+                disable_auth: true,
+                bootstrap_admin: Some(bad),
+                ..Default::default()
+            };
+            let err = validate_security_config(&config).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{why}: {err}");
+        }
+        assert!(validate_bootstrap_admin(&admin("ops@example.com", "acme")).is_ok());
     }
 
     #[tokio::test]

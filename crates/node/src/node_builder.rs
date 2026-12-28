@@ -245,6 +245,27 @@ impl NodeBuilder {
         self
     }
 
+    /// Have the node create this admin user at start when it is missing, so an embedder with
+    /// no identity provider can mint its first API token (`plexspaces token create`). Same as
+    /// `security.bootstrap_admin` in the release config; ignored when authentication is off.
+    pub fn with_bootstrap_admin(
+        mut self,
+        email: impl Into<String>,
+        tenant_id: impl Into<String>,
+    ) -> Self {
+        let mut release_spec = self.release_spec.take().unwrap_or_default();
+        let runtime = release_spec.runtime.get_or_insert_with(Default::default);
+        runtime
+            .security
+            .get_or_insert_with(Default::default)
+            .bootstrap_admin = Some(plexspaces_proto::node::v1::BootstrapAdmin {
+            email: email.into(),
+            tenant_id: tenant_id.into(),
+        });
+        self.release_spec = Some(release_spec);
+        self
+    }
+
     /// Configure node to use Redis backends (common production setup)
     ///
     /// Sets metadata indicating that Redis should be used for channel and TupleSpace.
@@ -627,6 +648,16 @@ fn normalize_shared_db_connection_string(connection_string: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_bootstrap_admin_sets_the_release_security_setting() {
+        let spec = NodeBuilder::new("n")
+            .with_bootstrap_admin("ops@example.com", "acme")
+            .release_spec
+            .unwrap();
+        let admin = spec.runtime.unwrap().security.unwrap().bootstrap_admin.unwrap();
+        assert_eq!((admin.email.as_str(), admin.tenant_id.as_str()), ("ops@example.com", "acme"));
+    }
 
     use plexspaces_test_utils::test_db::TestDb;
 

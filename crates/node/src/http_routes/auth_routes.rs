@@ -270,6 +270,8 @@ struct ListUsersParams {
     offset: Option<i32>,
     limit: Option<i32>,
     tenant_id: Option<String>,
+    /// Exact email match.
+    email: Option<String>,
 }
 
 async fn list_users(
@@ -290,7 +292,12 @@ async fn list_users(
 
     let (users, total) = state
         .user_repo
-        .list_users(tenant_filter.as_deref(), offset, limit)
+        .list_users(
+            tenant_filter.as_deref(),
+            params.email.as_deref().filter(|email| !email.is_empty()),
+            offset,
+            limit,
+        )
         .await
         .map_err(|e| internal_error("auth storage", &e))?;
 
@@ -422,6 +429,8 @@ async fn oidc_callback(
 struct ListTokensParams {
     offset: Option<i32>,
     limit: Option<i32>,
+    /// Another user of the caller's tenant (admin only).
+    user_id: Option<String>,
 }
 
 async fn list_api_tokens(
@@ -433,9 +442,22 @@ async fn list_api_tokens(
     let offset = params.offset.unwrap_or(0).max(0);
     let limit = page_limit(params.limit)?;
 
+    let owner = token_request::token_list_owner(
+        state.user_repo.as_ref(),
+        &caller_context(&claims),
+        &claims.sub,
+        params.user_id.as_deref().unwrap_or_default(),
+    )
+    .await
+    .map_err(|e| match e {
+        token_request::TokenOwnerError::AdminOnly => http_error(StatusCode::FORBIDDEN, e.to_string()),
+        token_request::TokenOwnerError::NotFound => http_error(StatusCode::NOT_FOUND, e.to_string()),
+        token_request::TokenOwnerError::Storage(_) => internal_error("auth storage", &e),
+    })?;
+
     let (tokens, total) = state
         .token_repo
-        .list_for_user(&claims.sub, offset, limit)
+        .list_for_user(&owner, offset, limit)
         .await
         .map_err(|e| internal_error("auth storage", &e))?;
 
@@ -662,6 +684,15 @@ async fn mint_api_token(
         .create(&record)
         .await
         .map_err(|e| internal_error("auth storage", &e))?;
+
+    // Who minted what, never the token: key-file minting arrives as one shared subject.
+    tracing::info!(
+        minted_by = %claims.sub,
+        owner = %token.user_id,
+        token_id = %token.token_id,
+        roles = ?token.roles,
+        "API token created"
+    );
 
     let jwt = jwt_key_pair
         .sign_api_token(&record, ttl_secs as u64)

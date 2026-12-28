@@ -8,7 +8,7 @@ Code: `crates/node/src/grpc_auth.rs` (gRPC policy), `crates/node/src/http_gatewa
 
 1. [Hardening checklist](#hardening-checklist)
 2. [The model in one page](#the-model-in-one-page)
-3. [Authentication](#authentication): [JWT claims](#jwt-claims-http-and-grpc), [Key Management](#key-management), [API tokens](#api-tokens), [OIDC](#oidcoauth-login), [Node-to-Node Authentication](#node-to-node-authentication)
+3. [Authentication](#authentication): [JWT claims](#jwt-claims-http-and-grpc), [Key Management](#key-management), [API tokens](#api-tokens), [First admin without an identity provider](#first-admin-without-an-identity-provider), [OIDC](#oidcoauth-login), [Node-to-Node Authentication](#node-to-node-authentication)
 4. [Tenant and namespace isolation](#tenant-and-namespace-isolation)
 5. [gRPC and HTTP enforcement](#grpc-and-http-enforcement), [Embedder services and roles](#embedder-services-and-roles)
 6. [Limits and abuse protection](#limits-and-abuse-protection)
@@ -137,13 +137,51 @@ curl -X POST http://localhost:PORT/api/v1/auth/tokens \
   -d '{"name":"ci","scopes":["read","write"],"namespaces":["staging"],"ttl_seconds":7776000}'
 ```
 
-- Create, list (your own) and revoke: `POST/GET /api/v1/auth/tokens`, `DELETE /api/v1/auth/tokens/{token_id}`; also the dashboard page `/dashboard/tokens`.
+- Create, list and revoke: `plexspaces token create|list|revoke` ([CLI](cli.md#token-create-list-revoke)) or the routes below.  `POST/GET /api/v1/auth/tokens` (GET lists your own; an admin adds `?user_id=` for a user of its tenant), `DELETE /api/v1/auth/tokens/{token_id}`; also the dashboard page `/dashboard/tokens`.
 - `ttl_seconds`: default 90 days, allowed 1 second to 365 days, else `400`. Empty `scopes` means `read` and `write`.
 - **Minter cap.** A token can never exceed its minter: each requested namespace must be in the minter's own set (`"*"` needs a minter with `"*"` or admin). An over-grant is refused (`403` / `PermissionDenied`), never narrowed. A token minted for another user is also capped by that user's grants. Omitted `namespaces` means none.
 - `is_admin` and namespaces are snapshotted at creation. Demoting a user does not change existing tokens: revoke and recreate.
 - **Revocation fails closed.** Every request with a `jti` checks the revocation list; a lookup error answers `503` / `UNAVAILABLE`, never accept.
 - Changing a user's grants (`UserService.SetUserGrants`, tenant admin, gRPC only) revokes that user's API tokens that exceed the new grants. Already-issued session JWTs keep their namespaces until they expire (one hour).
 - The first user in a tenant becomes its admin.
+
+### First admin without an identity provider
+
+**Problem.** An API token belongs to a user. Only the OIDC login creates users, so a node with authentication on and no OIDC has no user and cannot mint a token you can list and revoke.
+
+**Solution.** Name an admin in the release config. The node creates it at start. Then mint tokens with the key file.
+
+1. Configure the admin (or call `NodeBuilder::with_bootstrap_admin(email, tenant_id)`):
+
+```yaml
+runtime:
+  security:
+    bootstrap_admin:
+      email: ops@example.com
+      tenant_id: acme
+```
+
+2. Start the node. Before it serves a request it creates this user as an admin, or makes an existing user an admin. Nothing else about an existing user changes.
+3. Mint the first token (the key file is the only credential):
+
+```bash
+export PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem
+TOKEN=$(plexspaces token create --node https://node:8000 --tenant-id acme \
+  --user ops@example.com --name bootstrap --roles admin --namespaces '*' --ttl 30d)
+```
+
+4. Use that admin token to mint narrower ones for CI (`--roles operator`, with a role your embedder methods declare, see [Embedder services and roles](#embedder-services-and-roles)). List with `plexspaces token list`, end one with `plexspaces token revoke TOKEN_ID`; a revoked token is refused at once (`16` over gRPC, `401` over HTTP). The CLI is in [cli.md](cli.md#token-create-list-revoke).
+
+Rules to know:
+- The email must match exactly (case-sensitive), as in OIDC login.
+- It is safe to repeat and to set on several nodes that share one database: one account results.
+- A bad email or tenant, or a database error, stops the node from starting. The setting is ignored, with a warning, when authentication is off.
+- The node never demotes or deletes a user. Removing the setting leaves the account as it is.
+- The command signs a five-minute admin JWT, looks the user up by email and calls `POST /api/v1/auth/tokens`, so every rule under [API tokens](#api-tokens) applies.
+- The token is printed once, on stdout.
+- **Trust.** The key file is the root of trust: whoever holds it can already sign any JWT. The command refuses to send its JWT in plaintext to a remote host (use `https://` with `PLEXSPACES_TLS_CA`).
+- **Audit.** The node logs `API token created` with the minting subject, owner, token id and roles, never the token. A key-file mint shows the subject `plexspaces-cli`.
+- Revoke the bootstrap token once other admins exist. To rotate the key, see [Key Management](#key-management).
 
 ### OIDC/OAuth login
 
@@ -319,21 +357,23 @@ Acceptance test: `crates/node/tests/suite/embedder_auth_tests.rs` (an `operator`
 
 ### Actor roles (the `rbac` facet)
 
-An actor says who may message it with the `rbac` facet, the actor-level counterpart of a method's `roles` annotation. The config is `{"roles": ["operator"]}`; a caller needs one of them.
+An actor can say "only callers with role X may message me". Declare it with the `rbac` facet; config `{"roles": ["operator"]}`; a caller needs any one of the roles. It is the actor-level twin of the `roles` option on a method.
 
 | Where | How |
 |---|---|
-| Rust SDK | `#[gen_server_actor(roles = ["operator"])]` (also `#[event_actor]`, `#[fsm_actor]`, `#[workflow_actor]`; `#[actor]` does not generate the `Actor` impl, so it refuses `roles` and you override `Actor::required_roles`). Every spawn helper attaches the `rbac` facet from `Actor::required_roles`. A malformed `roles` is a compile error |
-| WASM guests (Python, Go, TypeScript) | declare the facet in `app-config.toml`: `facets = [{ type = "rbac", config = { roles = ["operator"] } }]`. The guest decorators do not take `roles`: they only record metadata, and the node reads the facet from app-config |
-| Spawn spec / any client | a facet `{type: "rbac", config: {roles: "[\"operator\"]"}}` |
+| Rust SDK | `#[gen_server_actor(roles = ["operator"])]` (also `#[event_actor]`, `#[fsm_actor]`, `#[workflow_actor]`). A malformed `roles` is a compile error. `#[actor]` does not write the `Actor` impl, so it refuses `roles`; override `Actor::required_roles` instead. Every spawn helper attaches the facet. |
+| WASM guests (Python, Go, TypeScript) | In `app-config.toml`: `facets = [{ type = "rbac", config = { roles = ["operator"] } }]`. The guest decorators take no `roles`. |
+| Spawn spec / any client | Facet `{type: "rbac", config: {roles: "[\"operator\"]"}}` |
 
-- **Enforcement is in the registry**: `ActorRegistry::dispatch_local_message`, which every local tell and ask (gRPC `SendMessage`, HTTP `/api/v1/actors`, WebSocket; the HTTP and WebSocket bridges forward the verified roles) passes, and `authorize_control` for the control calls (stop, link, unlink, monitor, demonitor): stopping or observing an actor you may not message would be a way around the requirement. A refusal is `PERMISSION_DENIED` / HTTP 403 with fixed text that does not name the roles. Read-only lookups (`GetActor`, `ListActors`, `GetActorStates`) follow the method policy (`MEMBER`, tenant-scoped) and are not role-gated. A held in-process `ActorRef` (what an embedding application gets from `spawn`) writes to the mailbox directly and is not checked: it is trusted code, not a user call.
-- **Who is checked**: a verified user call: authentication on with a user id, not internal, not the system scope. Deployed guest code, a peer node's actor-to-actor hop (a tenant and no user) and framework signals have no user id and are not checked. Actor-to-actor sends, framework signals and the system scope are not: actors trust each other inside a tenant, and tenant, namespace and visibility checks still apply to them. As on a method annotation, the admin flag is not a role.
-- **Virtual actors**: the role requirement is read from the actor's stored metadata before a passivated actor is activated, so a refused caller never wakes it; the live actor re-declares it on activation.
-- **Other nodes**: a delegated node call forwards the user's valid roles (`x-user-roles`, rewritten by the receiving auth layer to valid names only), like the tenant and user id the origin node vouches for, so the hosting node enforces the same requirement. The same trust applies as for those: a node token can already mint any user token.
-- **Not covered**: a handler-level requirement (`roles` on one `#[handler]`) is a follow-on; a guest actor whose facet comes from app-config is covered by the node tests of the facet and the loader, not by a WASM `test.sh` run.
+What is checked:
+- **Where.** The registry checks every local tell and ask (`ActorRegistry::dispatch_local_message`: gRPC `SendMessage`, HTTP `/api/v1/actors`, WebSocket). It also checks stop, link, unlink, monitor and demonitor (`authorize_control`), because those would otherwise bypass the rule. A refusal is `PERMISSION_DENIED` / HTTP 403 with fixed text that does not name the roles.
+- **Who.** A verified user call: authentication on, a user id, not internal, not the system scope. The admin flag does not skip the check. Not checked: actor-to-actor sends, framework signals, deployed guest code and a peer node's hop (they carry a tenant but no user). Tenant, namespace and visibility checks still apply to them.
+- **Virtual actors.** The requirement is read from stored metadata before a passivated actor wakes, so a refused caller never activates it.
+- **Other nodes.** A delegated node call forwards the user's valid roles (`x-user-roles`; the receiving auth layer keeps only valid names), so the hosting node enforces the same rule. A node token can already mint any user token, so this adds no new trust.
+- **Not covered.** Per-handler roles (`roles` on one `#[handler]`); read-only lookups (`GetActor`, `ListActors`, `GetActorStates`) follow the method policy (`MEMBER`, tenant-scoped); an in-process `ActorRef` held by embedding code writes to the mailbox directly (trusted code, not a user call).
+- **Not tested end to end.** A guest whose facet comes from app-config is covered by the facet and loader tests, not by a WASM `test.sh` run.
 
-Tests: `crates/actor/src/actor_registry/role_tests.rs` (registry), `crates/actor/tests/suite/actor_factory_impl_tests/built_actor.rs` (regular and passivated virtual actor), `sdks/rust/plexspaces-sdk/tests/rbac_tests.rs` (the annotation through a node).
+Tests: `crates/actor/src/actor_registry/role_tests.rs`, `crates/actor/tests/suite/actor_factory_impl_tests/built_actor.rs`, `sdks/rust/plexspaces-sdk/tests/rbac_tests.rs`.
 
 ### WebSocket upgrade (`/ws`)
 
@@ -452,6 +492,7 @@ Under `runtime.security` (`SecurityConfig`, parsed by `crates/node/src/config/ya
 | `allow_insecure_node_transport` | Send node tokens over plaintext to configured seed nodes only |
 | `trusted_proxies` | IPs/CIDRs whose `X-Forwarded-For` is trusted |
 | `application_seed_node_allowlist` | `host:port` addresses API deploys may name as `seed_nodes` |
+| `bootstrap_admin.email`, `bootstrap_admin.tenant_id` | Admin user created at start ([First admin](#first-admin-without-an-identity-provider)) |
 | `jwt.enable_jwt`, `jwt.private_key_file`, `jwt.private_key_pem`, `jwt.auto_generate_key` | ES256 key (see [Key Management](#key-management)) |
 | `mtls.enable_mtls`, `mtls.ca_certificate`, `mtls.client_certificate`, `mtls.client_private_key` | Outbound node-to-node TLS |
 | `mtls.auto_generate_certs`, `mtls.cert_dir` | Development certificates |

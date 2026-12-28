@@ -36,7 +36,7 @@ Start here (in order): concepts, actor system, then the recipe for what you want
 - [Architecture](docs/architecture.md): layers, crate dependencies, request flows, topologies
 - [Detailed design](docs/detailed-design.md): per-component reference (facets, TupleSpace, channels, workflows, scheduler, WASM runtime)
 - [Services](docs/services.md): gRPC services, REST routes, proto-to-crate table
-- [Security](docs/security.md): auth, tenancy, TLS, hardening checklist
+- [Security](docs/security.md): auth, tenancy, TLS, hardening checklist; method access in proto, actor roles (`rbac` facet), first admin and API tokens without OIDC
 - [Metrics](docs/metrics.md): Prometheus metrics
 - [WebSocket](docs/websocket.md): WebSocket transport and thin nodes
 - [CLI](docs/cli.md): every `plexspaces` command and flag

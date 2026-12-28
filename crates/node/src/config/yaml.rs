@@ -523,6 +523,17 @@ pub struct SecurityConfigYaml {
     /// `host:port` addresses an API-deployed application may list in its `seed_nodes`.
     #[serde(default)]
     pub application_seed_node_allowlist: Vec<String>,
+    /// Admin user created at start when missing (no identity provider needed).
+    #[serde(default)]
+    pub bootstrap_admin: Option<BootstrapAdminYaml>,
+}
+
+/// `runtime.security.bootstrap_admin`: both keys are required.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapAdminYaml {
+    pub email: String,
+    pub tenant_id: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

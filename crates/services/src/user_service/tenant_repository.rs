@@ -139,35 +139,31 @@ impl TenantRepository for SqlTenantRepository {
     ) -> Result<(Tenant, bool), TenantRepositoryError> {
         plexspaces_common::validate_tenant_name(slug, self.auth_enabled)
             .map_err(|e| TenantRepositoryError::InvalidName(e.to_string()))?;
-        let existing = sqlx::query("SELECT * FROM tenants WHERE slug = ?")
-            .bind(slug)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
-
-        if let Some(row) = existing {
-            return Ok((Self::tenant_from_row(&row), false));
+        let db_error = |e: sqlx::Error| TenantRepositoryError::Database(e.to_string());
+        // The unique slug index decides a race between two creators (two logins, or nodes
+        // starting together): the loser inserts nothing and reads the winner's row.
+        let inserted = sqlx::query(
+            "INSERT INTO tenants (tenant_id, slug, display_name) VALUES (?, ?, ?) \
+             ON CONFLICT(slug) DO NOTHING",
+        )
+        .bind(Ulid::new().to_string())
+        .bind(slug)
+        .bind(display_name)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?
+        .rows_affected()
+            == 1;
+        if inserted {
+            // Invalidate cached count so next list_tenants picks up the new row.
+            self.cached_total.store(-1, Ordering::Relaxed);
         }
-
-        let tenant_id = Ulid::new().to_string();
-        sqlx::query("INSERT INTO tenants (tenant_id, slug, display_name) VALUES (?, ?, ?)")
-            .bind(&tenant_id)
+        let row = sqlx::query("SELECT * FROM tenants WHERE slug = ?")
             .bind(slug)
-            .bind(display_name)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
-
-        // Invalidate cached count so next list_tenants picks up the new row.
-        self.cached_total.store(-1, Ordering::Relaxed);
-
-        let row = sqlx::query("SELECT * FROM tenants WHERE tenant_id = ?")
-            .bind(&tenant_id)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| TenantRepositoryError::Database(e.to_string()))?;
-
-        Ok((Self::tenant_from_row(&row), true))
+            .map_err(db_error)?;
+        Ok((Self::tenant_from_row(&row), inserted))
     }
 
     async fn get_tenant(&self, tenant_id: &str) -> Result<Option<Tenant>, TenantRepositoryError> {

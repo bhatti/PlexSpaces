@@ -23,7 +23,7 @@ eval "$(PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem ./scripts/gen-test-j
 AUTH_HEADER="Authorization: Bearer $PLEXSPACES_TEST_TOKEN"
 ```
 
-The tenant comes from the token. Use `${AUTH_HEADER:+-H "$AUTH_HEADER"}` in curl so the header is skipped when empty.
+The tenant comes from the token. `gen-test-jwt.sh` makes an admin token (roles `admin,developer`); `PLEXSPACES_TEST_ADMIN=false` drops `admin`, and `PLEXSPACES_TEST_ROLES=operator` sets the roles (needed to call an actor or method that requires a role). Use `${AUTH_HEADER:+-H "$AUTH_HEADER"}` in curl so the header is skipped when empty.
 
 ## 2. Package and deploy
 

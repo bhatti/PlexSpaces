@@ -110,7 +110,7 @@ for _node in "${NODE_LIST[@]}"; do
     APP_ZIP="$(mktemp).zip"; zip -j "$APP_ZIP" "$WASM_FILE" "$TEMP_CONFIG" >/dev/null
     deploy_output=$(curl -s -w "\n%{http_code}" -X POST "http://${_h}:${_p}/api/v1/applications/deploy" \
       ${AUTH_HEADER:+-H "$AUTH_HEADER"} \
-      -F "application_id=$APP_ID" -F "name=$APP_NAME" -F "version=1.0.0" -F "app_file=@$APP_ZIP" 2>&1)
+      -F "application_id=$APP_ID" -F "name=$APP_NAME" -F "version=1.0.0" -F "app_file=@$APP_ZIP" 2>&1) || true
     http_code=$(echo "$deploy_output" | tail -n1); response=$(echo "$deploy_output" | sed '$d')
     if [ "$http_code" = "200" ] && echo "$response" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then _dep=1; break; fi
     sleep 3
@@ -126,7 +126,7 @@ for _attempt in 1 2 3; do
     -F "application_id=$APP_ID" \
     -F "name=$APP_NAME" \
     -F "version=1.0.0" \
-    -F "app_file=@$APP_ZIP" 2>&1)
+    -F "app_file=@$APP_ZIP" 2>&1) || true
   http_code=$(echo "$deploy_output" | tail -n1)
   response=$(echo "$deploy_output" | sed '$d')
   if [ "$http_code" = "200" ] && echo "$response" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then

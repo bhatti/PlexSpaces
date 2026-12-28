@@ -1611,6 +1611,34 @@ class SecurityConfig(betterproto.Message):
      "Application seed nodes".
     """
 
+    bootstrap_admin: "BootstrapAdmin" = betterproto.message_field(10)
+    """
+    Admin user the node creates at start when it is missing (default: none).
+    
+     The way to get a first admin and API token on a node without an identity provider: the
+     operator then mints tokens for this user with `plexspaces token create`. Safe to repeat and
+     to set on several nodes sharing one database. Ignored (with a warning) when disable_auth.
+     Decision: docs/security.md "First admin without an identity provider".
+    """
+
+
+@dataclass(eq=False, repr=False)
+class BootstrapAdmin(betterproto.Message):
+    """
+    The admin user a node ensures at start (see SecurityConfig.bootstrap_admin).
+
+     An existing user with this email in this tenant is made an admin; the node never demotes or
+     deletes a user, so removing this setting later leaves the account as it is.
+    """
+
+    email: str = betterproto.string_field(1)
+    """Email of the admin; the unique account key within the tenant."""
+
+    tenant_id: str = betterproto.string_field(2)
+    """
+    Tenant the admin belongs to; the release loader applies the tenant-name rules.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class ShutdownConfig(betterproto.Message):

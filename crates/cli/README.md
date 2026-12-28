@@ -21,6 +21,7 @@ flowchart LR
 | `invoke` | Fire-and-forget message to an actor | yes |
 | `status`, `node connect/disconnect/list` | Node health and links between nodes | yes |
 | `generate-mtls`, `generate-release-config`, `jwt-create` | Local certificates, config file, signed token | no |
+| `token create/list/revoke` | API tokens of a user, signed for with the node key file ([first admin](../../docs/security.md#first-admin-without-an-identity-provider)) | yes |
 | `vm start/stop/list/status` | Firecracker VMs, only with `--features firecracker` | no |
 
 ```bash
@@ -61,6 +62,7 @@ plexspaces list --node localhost:8000 --json
 | `src/node.rs` | `start`: signals, readiness, bounded shutdown, exit code |
 | `src/application.rs` | `deploy`, `undeploy`, `list`, route choice |
 | `src/node_channel.rs` | Token and TLS rules shared by every node call |
+| `src/token.rs` | `token create/list/revoke` over the node's token routes |
 | `src/security.rs` | `generate-*` and `jwt-create` (also exported as the `plexspaces_cli` lib) |
 | `src/firecracker.rs` | `vm` commands (feature `firecracker`) |
 

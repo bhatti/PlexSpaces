@@ -11,7 +11,7 @@ use plexspaces_common::release_config::{normalize_shutdown_config, MAX_SHUTDOWN_
 use plexspaces_proto::application::v1::{ApplicationServiceLinkRequirement, ApplicationSpec};
 use plexspaces_proto::channel::v1::ChannelProvider;
 use plexspaces_proto::node::v1::{
-    GatewayConfig, ServiceProfile, ServicesConfig, GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
+    BootstrapAdmin, GatewayConfig, ServiceProfile, ServicesConfig, GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
     GrpcRateLimitConfig, GrpcTracingConfig, HealthConfig, NodeConfig, OutboundTransport,
     ReleaseSpec, RuntimeConfig, SecurityConfig, ServiceLinkConfig, ShutdownConfig,
 };
@@ -497,6 +497,10 @@ fn convert_security_config(yaml: SecurityConfigYaml) -> Result<SecurityConfig, S
         allow_unauthenticated_public_bind: yaml.allow_unauthenticated_public_bind,
         trusted_proxies: yaml.trusted_proxies,
         application_seed_node_allowlist: yaml.application_seed_node_allowlist,
+        bootstrap_admin: yaml.bootstrap_admin.map(|admin| BootstrapAdmin {
+            email: admin.email,
+            tenant_id: admin.tenant_id,
+        }),
     })
 }
 
@@ -1122,6 +1126,20 @@ mod tests {
             .is_empty());
         let some = security_of("    application_seed_node_allowlist: ['localhost:8091']\n");
         assert_eq!(some.application_seed_node_allowlist, vec!["localhost:8091"]);
+    }
+
+    #[test]
+    fn security_yaml_maps_the_bootstrap_admin_and_refuses_unknown_keys() {
+        assert!(security_of("    disable_auth: true\n").bootstrap_admin.is_none());
+        let admin = security_of("    bootstrap_admin:\n      email: ops@example.com\n      tenant_id: acme\n")
+            .bootstrap_admin
+            .unwrap();
+        assert_eq!((admin.email.as_str(), admin.tenant_id.as_str()), ("ops@example.com", "acme"));
+        let typo = "    bootstrap_admin:\n      email: ops@example.com\n      tenant: acme\n";
+        let yaml = format!(
+            "name: s\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime:\n  security:\n{typo}"
+        );
+        assert!(serde_yaml::from_str::<ReleaseYaml>(&yaml).is_err());
     }
 
     /// Converts a `runtime.security` block (indented by 4 spaces) to its proto.

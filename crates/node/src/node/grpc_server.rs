@@ -297,21 +297,61 @@ impl Node {
             oidc_enabled: false,
         };
         match open_user_pool(&shared_db.connection_string, shared_db.auto_migrate).await {
-            Ok(pool) if user_schema_usable(&pool, auth_enabled).await? => Ok(self
-                .register_user_service_on_pool(
-                    builder,
-                    compression,
-                    jwt_key_pair,
-                    pool,
-                    auth_enabled,
-                )
-                .await),
+            Ok(pool) if user_schema_usable(&pool, auth_enabled).await? => {
+                self.ensure_bootstrap_admin(&pool, auth_enabled).await?;
+                Ok(self
+                    .register_user_service_on_pool(
+                        builder,
+                        compression,
+                        jwt_key_pair,
+                        pool,
+                        auth_enabled,
+                    )
+                    .await)
+            }
             Ok(_) => Ok((builder, skipped)),
             Err(e) => {
                 user_pool_failure(auth_enabled, &e)?;
                 Ok((builder, skipped))
             }
         }
+    }
+
+    /// Creates the configured bootstrap admin before any request is served. A configured admin
+    /// that cannot be created is an error: the operator would otherwise find out only when no
+    /// token can be minted.
+    async fn ensure_bootstrap_admin(
+        &self,
+        pool: &sqlx::SqlitePool,
+        auth_enabled: bool,
+    ) -> Result<(), NodeError> {
+        use plexspaces_services::user_service::{
+            ensure_bootstrap_admin, SqlTenantRepository, SqlUserRepository,
+        };
+        let spec = self
+            .release_spec
+            .read()
+            .await
+            .as_ref()
+            .and_then(|release| release.runtime.as_ref())
+            .and_then(|runtime| runtime.security.as_ref())
+            .and_then(|security| security.bootstrap_admin.clone());
+        let Some(spec) = spec else {
+            return Ok(());
+        };
+        if !auth_enabled {
+            tracing::warn!("security.bootstrap_admin ignored: authentication is disabled");
+            return Ok(());
+        }
+        let user = ensure_bootstrap_admin(
+            &SqlUserRepository::new(pool.clone()),
+            &SqlTenantRepository::new(pool.clone(), auth_enabled),
+            &spec,
+        )
+        .await
+        .map_err(|e| NodeError::ConfigError(e.to_string()))?;
+        tracing::info!(user_id = %user.user_id, tenant_id = %user.tenant_id, "Bootstrap admin ensured");
+        Ok(())
     }
 
     async fn register_user_service_on_pool(

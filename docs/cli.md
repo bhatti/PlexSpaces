@@ -14,9 +14,10 @@ This page matches the clap definitions in `crates/cli/src/main.rs`; `plexspaces 
 6. [invoke and status](#invoke-and-status)
 7. [node connect, disconnect, list](#node-connect-disconnect-list)
 8. [generate-release-config, generate-mtls, jwt-create](#generate-release-config-generate-mtls-jwt-create)
-9. [Firecracker VM management](#firecracker-vm-management)
-10. [Environment variables](#environment-variables)
-11. [Recipes](#recipes)
+9. [token create, list, revoke](#token-create-list-revoke)
+10. [Firecracker VM management](#firecracker-vm-management)
+11. [Environment variables](#environment-variables)
+12. [Recipes](#recipes)
 
 Related: [Quick start server](quick-start-server.md), [Installation](installation.md), [WASM deployment](wasm-deployment.md), [Security](security.md).
 
@@ -45,6 +46,7 @@ The `vm` commands exist only when the CLI is built with `--features firecracker`
 | `generate-release-config` | Write a default release YAML | No |
 | `generate-mtls` | Write a CA and a server certificate | No |
 | `jwt-create` | Sign a login token with the node's ES256 key | No |
+| `token create` / `list` / `revoke` | Mint, list and revoke a user's API tokens | Yes |
 | `vm start` / `stop` / `list` / `status` | Firecracker VM lifecycle (feature `firecracker`) | No |
 
 There is no command to stop a node. Stop the `plexspaces start` process.
@@ -198,6 +200,28 @@ Prints a signed ES256 token on stdout (info goes to stderr, so `$(...)` captures
 | `--private-key-file` | `$PLEXSPACES_JWT_PRIVATE_KEY_FILE` | ES256 PEM. Inline `PLEXSPACES_JWT_PRIVATE_KEY` also works. |
 
 The key must be the one the node verifies with. The file must already exist; `jwt-create` never creates one. See [Security: key management](security.md#key-management).
+
+---
+
+## token create, list, revoke
+
+API tokens are long-lived and revocable, unlike `jwt-create` tokens. The commands sign a five-minute admin JWT with the node's key file and call the node's token routes, so the node's own rules apply (see [Security: API tokens](security.md#api-tokens)). The user must exist; a node without an identity provider creates its first admin from `security.bootstrap_admin` ([First admin](security.md#first-admin-without-an-identity-provider)).
+
+```bash
+export PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem
+plexspaces token create --node localhost:8000 --tenant-id acme --user ops@example.com \
+  --name ci --roles operator --namespaces staging --ttl 30d      # token on stdout, once
+plexspaces token list   --node localhost:8000 --tenant-id acme --user ops@example.com
+plexspaces token revoke --node localhost:8000 --tenant-id acme TOKEN_ID
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--node` | `localhost:8000` | `host:port` or URL; `https://` needs `PLEXSPACES_TLS_CA`; a remote plaintext node is refused unless `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN=true`. |
+| `--tenant-id` | required | Tenant of the token owner. |
+| `--user` | required for `create`, `list` | Email of the token owner. |
+| `--name`, `--roles`, `--namespaces`, `--ttl` | | `create` only. `--ttl` is `30d`, `12h`, `90m` or `600s`; the node limits it to 1 second to 365 days. `admin` in `--roles` needs an admin user. |
+| `--private-key-file` | `$PLEXSPACES_JWT_PRIVATE_KEY_FILE` | The key the node verifies with. |
 
 ---
 

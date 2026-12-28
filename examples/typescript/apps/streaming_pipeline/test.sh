@@ -167,7 +167,7 @@ for node in "${NODE_LIST[@]}"; do
       -F "application_id=$APP_ID" \
       -F "name=$APP_NAME" \
       -F "version=1.0.0" \
-      -F "app_file=@$APP_ZIP" 2>&1)
+      -F "app_file=@$APP_ZIP" 2>&1) || true
     http_code=$(echo "$deploy_output" | tail -n1)
     response=$(echo "$deploy_output" | sed '$d')
     if [ "$http_code" = "200" ] && echo "$response" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then
@@ -192,7 +192,7 @@ rm -f "$APP_ZIP"
     -F "application_id=$APP_ID" \
     -F "name=$APP_NAME" \
     -F "version=1.0.0" \
-    -F "app_file=@$APP_ZIP" 2>&1)
+    -F "app_file=@$APP_ZIP" 2>&1) || true
   http_code=$(echo "$deploy_output" | tail -n1)
   response=$(echo "$deploy_output" | sed '$d')
   if [ "$http_code" = "200" ] && echo "$response" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'; then

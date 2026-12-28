@@ -224,7 +224,7 @@ plexspaces undeploy --app-id calculator-test   # clean up
 
 The path is `/api/v1/actors/{application_id}/{name}:{actor_type}/ask`. Here the actor is named `calculator` and the type segment is `default`, as this example's `test.sh` uses. For your own app use the child's `actor_type`, for example `c1:Counter`. `POST .../ask` waits for a reply; `POST` without `/ask` is fire-and-forget. All routes are in [Services: REST gateway](services.md#rest-gateway-and-openapi).
 
-With authentication on, add `-H "Authorization: Bearer $TOKEN"`. Make a token with `plexspaces jwt-create --tenant-id my-tenant --namespaces '*'` ([CLI](cli.md#generate-release-config-generate-mtls-jwt-create), [Security](security.md)).
+With authentication on, add `-H "Authorization: Bearer $TOKEN"`. Make a token with `plexspaces jwt-create --tenant-id my-tenant --namespaces '*'` ([CLI](cli.md#generate-release-config-generate-mtls-jwt-create), [Security](security.md)). For a long-lived, revocable token use `plexspaces token create` ([first admin](security.md#first-admin-without-an-identity-provider)).
 
 ## 7. Next steps
 

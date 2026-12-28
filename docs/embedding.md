@@ -40,6 +40,7 @@ Working example: [`embed_with_own_api`](../examples/rust/embedded/embed_with_own
 
 - **Failures are values.** `try_build()` returns `NodeError`; a bad database, failed migration, invalid security config or a foreign metrics recorder is a `ServiceInitError` with a proto code (`ServiceInitErrorCode`), not a process exit or panic. `build()` is for tests and examples that want a panic.
 - **No ambient configuration.** `try_build()` never reads `release.yaml` from the working directory and never derives a database path from `$HOME`. It needs `with_embedded_db(..)` or `with_in_memory_backends()`.
+- **No identity provider?** Call `.with_bootstrap_admin(email, tenant_id)` so the node creates its first admin at start, then mint tokens with `plexspaces token create` ([security](security.md#first-admin-without-an-identity-provider)).
 - **No listener.** `try_build()` builds the services and runs no gRPC or HTTP server. Use `try_build_started()` or `Node::start` to serve.
 - **Its own database.** Keep PlexSpaces' tables out of yours. On PostgreSQL you may share one database with `.with_embedded_db_schema("plexspaces")`: tables and the `_sqlx_migrations` record live in that schema. A schema on SQLite is refused.
 - **Migrations.** They run at build time. To run them in your deploy step instead, call `plexspaces_node::run_migrations(url)` (or `run_migrations_in_schema(url, schema)`) and build with `.without_auto_migrate()`.

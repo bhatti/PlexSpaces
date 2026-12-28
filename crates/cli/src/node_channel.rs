@@ -219,6 +219,19 @@ pub fn http_client(node_addr: &str) -> Result<NodeHttp> {
     http_client_with(node_addr, &ConnectSettings::from_env())
 }
 
+/// Like [`http_client`] but sending `token` (a JWT the CLI signed itself) instead of
+/// `PLEXSPACES_TOKEN`; the plaintext and TLS rules are the same, so it is never sent in the clear
+/// to a remote host.
+pub fn http_client_for_token(node_addr: &str, token: &str) -> Result<NodeHttp> {
+    http_client_with(
+        node_addr,
+        &ConnectSettings {
+            token: Some(token.to_string()),
+            ..ConnectSettings::from_env()
+        },
+    )
+}
+
 pub(crate) fn http_client_with(node_addr: &str, settings: &ConnectSettings) -> Result<NodeHttp> {
     let addr = NodeAddr::parse(node_addr)?;
     let mut builder = reqwest::Client::builder()

@@ -87,6 +87,49 @@ pub fn validate_roles(roles: &[String]) -> Result<(), TokenRequestError> {
     }
 }
 
+/// Why the tokens of another user may not be listed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TokenOwnerError {
+    /// A non-admin named a user other than itself.
+    #[error("only an admin may list the tokens of another user")]
+    AdminOnly,
+    /// No such user in the caller's tenant (a user of another tenant is reported the same way
+    /// so ids cannot be probed).
+    #[error("user not found")]
+    NotFound,
+    /// The user store failed.
+    #[error("auth storage failure: {0}")]
+    Storage(String),
+}
+
+/// The user whose tokens a list request reads: the caller, or, for an admin, a user of the
+/// admin's own tenant (any tenant for the system scope). Shared by the HTTP and gRPC doors so
+/// the rule cannot drift.
+///
+/// # Errors
+/// [`TokenOwnerError`].
+pub async fn token_list_owner(
+    users: &dyn super::UserRepository,
+    caller: &plexspaces_common::RequestContext,
+    caller_id: &str,
+    requested: &str,
+) -> Result<String, TokenOwnerError> {
+    use plexspaces_common::RequestContextExt;
+    if requested.is_empty() || requested == caller_id {
+        return Ok(caller_id.to_string());
+    }
+    if !caller.is_admin() {
+        return Err(TokenOwnerError::AdminOnly);
+    }
+    let user = users
+        .find_by_id(requested)
+        .await
+        .map_err(|e| TokenOwnerError::Storage(e.to_string()))?
+        .filter(|user| caller.is_system_admin() || user.tenant_id == caller.tenant_id())
+        .ok_or(TokenOwnerError::NotFound)?;
+    Ok(user.user_id)
+}
+
 /// The role that makes a token an admin token (JWT `is_admin`).
 pub const ADMIN_ROLE: &str = "admin";
 

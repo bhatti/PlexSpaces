@@ -3790,6 +3790,9 @@
           const sep = url.includes("?") ? "&" : "?";
           url = `${url}${sep}token=${encodeURIComponent(this.opts.jwtToken)}`;
         }
+        if (this.opts.tenant) {
+          url = `${url}${url.includes("?") ? "&" : "?"}tenant=${encodeURIComponent(this.opts.tenant)}`;
+        }
         this.ws = new WebSocket(url);
         this.ws.binaryType = "arraybuffer";
         this.ws.onopen = () => {

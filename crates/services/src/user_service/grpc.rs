@@ -373,7 +373,12 @@ impl UserService for UserServiceImpl {
 
         let (users, total) = self
             .user_repo
-            .list_users(tenant_filter.as_deref(), offset, limit)
+            .list_users(
+                tenant_filter.as_deref(),
+                Some(req.email_filter.as_str()).filter(|email| !email.is_empty()),
+                offset,
+                limit,
+            )
             .await
             .map_err(internal_status)?;
 
@@ -523,9 +528,22 @@ impl UserService for UserServiceImpl {
         let req = request.into_inner();
         let (offset, limit) = page_bounds(req.page)?;
 
+        let owner = super::token_request::token_list_owner(
+            self.user_repo.as_ref(),
+            &ctx,
+            &user_id,
+            &req.user_id,
+        )
+        .await
+        .map_err(|e| match e {
+            super::token_request::TokenOwnerError::AdminOnly => Status::permission_denied(e.to_string()),
+            super::token_request::TokenOwnerError::NotFound => Status::not_found(e.to_string()),
+            super::token_request::TokenOwnerError::Storage(_) => internal_status(e),
+        })?;
+
         let (tokens, total) = self
             .token_repo
-            .list_for_user(&user_id, offset, limit)
+            .list_for_user(&owner, offset, limit)
             .await
             .map_err(internal_status)?;
 

@@ -13,6 +13,7 @@
 //! - `oidc`: the OIDC login flow.
 
 pub mod api_token_repository;
+mod bootstrap;
 mod grpc;
 pub mod oidc;
 mod repository;
@@ -28,7 +29,8 @@ mod tests;
 pub use api_token_repository::{
     ApiTokenRepository, ApiTokenRepositoryError, SqlApiTokenRepository,
 };
-pub use repository::{SqlUserRepository, UserRepository};
+pub use bootstrap::{ensure_bootstrap_admin, BootstrapError, BOOTSTRAP_PROVIDER};
+pub use repository::{SqlUserRepository, UserRepository, UserRepositoryError};
 pub use revocation_cache::{
     RevocationCachingTokenRepository, DEFAULT_REVOCATION_CACHE_CAPACITY,
     DEFAULT_REVOCATION_CACHE_TTL,

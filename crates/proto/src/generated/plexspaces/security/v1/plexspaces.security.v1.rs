@@ -639,6 +639,10 @@ pub struct ListUsersRequest {
     /// Admin-only: filter to a specific tenant. Empty = caller's own tenant for non-admins.
     #[prost(string, tag="3")]
     pub tenant_id_filter: ::prost::alloc::string::String,
+    /// Exact (case-sensitive) email match, served by the unique (tenant, email) index; lets a
+    /// caller resolve one account without paging through the tenant.
+    #[prost(string, tag="4")]
+    pub email_filter: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListUsersResponse {
@@ -719,6 +723,10 @@ pub struct ListApiTokensRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag="2")]
     pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
+    /// List another user's tokens (tenant admin only, within the admin's tenant). Empty = the
+    /// caller's own tokens.
+    #[prost(string, tag="3")]
+    pub user_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListApiTokensResponse {

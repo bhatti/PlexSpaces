@@ -208,7 +208,7 @@ Steps a good `test.sh` follows:
 
 1. Build the WASM module into the shared `target/`.
 2. Check that a node answers on the port (`HTTP_PORT`, passed as the first argument or environment variable).
-3. Get a token with `scripts/gen-test-jwt.sh` (`eval $(...)` sets `PLEXSPACES_TEST_TOKEN`; the tenant, user, admin flag and namespaces come from `PLEXSPACES_TEST_*` variables). Do not hide failures with `|| true`.
+3. Get a token with `scripts/gen-test-jwt.sh` (`eval $(...)` sets `PLEXSPACES_TEST_TOKEN`; the tenant, user, admin flag, roles and namespaces come from `PLEXSPACES_TEST_*` variables; a non-admin token has no `admin` role). Do not hide failures with `|| true`.
 4. Undeploy any earlier copy, deploy, and retry the deploy a few times.
 5. Ask actors at `http://localhost:$HTTP_PORT/api/v1/actors/<app-id>/<name>:<ActorType>/ask`, and hard-fail (`exit 1`) on any error response or wrong value.
 6. Poll for state with a bounded wait on the response, not a fixed sleep.

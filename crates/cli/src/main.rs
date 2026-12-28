@@ -32,6 +32,7 @@ mod application;
 mod firecracker;
 mod node;
 mod node_channel;
+mod token;
 
 use plexspaces_cli::security;
 
@@ -123,6 +124,10 @@ enum Commands {
         #[arg(short, long, default_value = "localhost:8000")]
         node: String,
     },
+
+    /// API tokens of a node (create, list, revoke), signed for with the node's key file
+    #[command(subcommand)]
+    Token(token::TokenCommand),
 
     /// Node connectivity: connect, disconnect, list connected nodes
     #[command(subcommand)]
@@ -224,6 +229,7 @@ async fn async_main() -> Result<()> {
         #[cfg(feature = "firecracker")]
         Commands::Vm(cmd) => firecracker::handle_vm_command(cmd).await,
         Commands::Status { node } => node::status(&node).await,
+        Commands::Token(cmd) => token::handle(cmd).await,
         Commands::Node(cmd) => node::handle_node_command(cmd).await,
         Commands::Start {
             node_id,

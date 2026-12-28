@@ -91,7 +91,7 @@ plexspaces list --node localhost:8000
 curl -H "Authorization: Bearer $PLEXSPACES_TOKEN" http://localhost:8000/api/v1/nodes
 ```
 
-A token without `--namespaces` reaches no namespace. Tokens last 24 hours (`--exp-hours`). Browser login with OIDC and revocable API tokens are in [Security](security.md).
+A token without `--namespaces` reaches no namespace. Tokens last 24 hours (`--exp-hours`). For a long-lived token you can list and revoke (no OIDC needed), see [First admin without an identity provider](security.md#first-admin-without-an-identity-provider).
 
 ## Flags and variables
 

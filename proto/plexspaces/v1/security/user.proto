@@ -359,6 +359,10 @@ message ListUsersRequest {
 
   // Admin-only: filter to a specific tenant. Empty = caller's own tenant for non-admins.
   string tenant_id_filter = 3;
+
+  // Exact (case-sensitive) email match, served by the unique (tenant, email) index; lets a
+  // caller resolve one account without paging through the tenant.
+  string email_filter = 4 [(buf.validate.field).string.max_len = 254];
 }
 
 message ListUsersResponse {
@@ -447,6 +451,10 @@ message DeleteApiTokenResponse {
 message ListApiTokensRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   plexspaces.common.v1.PageRequest page = 2;
+
+  // List another user's tokens (tenant admin only, within the admin's tenant). Empty = the
+  // caller's own tokens.
+  string user_id = 3 [(buf.validate.field).string.max_len = 128];
 }
 
 message ListApiTokensResponse {

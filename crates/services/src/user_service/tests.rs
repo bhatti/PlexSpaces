@@ -10,7 +10,7 @@ use plexspaces_common::request_context_ext::RequestContextExt;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::security::v1::{
     user_service_server::UserService, CreateApiTokenRequest, DeleteApiTokenRequest,
-    GetOrCreateByEmailRequest, ListTenantsRequest, ListUsersRequest, SetUserGrantsRequest,
+    GetOrCreateByEmailRequest, ListApiTokensRequest, ListTenantsRequest, ListUsersRequest, SetUserGrantsRequest,
     SetUserGrantsResponse, UpdateUserRequest, User,
 };
 use sqlx::sqlite::SqlitePoolOptions;
@@ -21,7 +21,7 @@ use super::grpc::user_error_status;
 use super::repository::UserRepositoryError;
 use super::{
     resolve_tenant_filter, SqlApiTokenRepository, SqlTenantRepository, SqlUserRepository,
-    TenantRepository, TenantScopeViolation, UserRepository, UserServiceImpl,
+    ApiTokenRepository, TenantRepository, TenantScopeViolation, UserRepository, UserServiceImpl,
 };
 
 /// Two tenants with a user each, over the real migrations; authentication is enabled.
@@ -963,4 +963,84 @@ fn a_negative_page_offset_or_limit_is_invalid_argument() {
         let status = super::service::page_bounds(Some(page)).unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
+}
+
+/// A token row for `user` in `tenant`; returns its id.
+async fn token_for(f: &Fixture, user: &User, tenant: &str) -> String {
+    let record = plexspaces_proto::security::v1::ApiToken {
+        token_id: ulid::Ulid::new().to_string(),
+        user_id: user.user_id.clone(),
+        tenant_id: tenant.to_string(),
+        name: "t".into(),
+        ..Default::default()
+    };
+    SqlApiTokenRepository::new(f.pool.clone())
+        .create(&record)
+        .await
+        .unwrap()
+        .token_id
+}
+
+async fn listed(
+    f: &Fixture,
+    tenant: &str,
+    caller: &str,
+    admin: bool,
+    user_id: &str,
+) -> Result<Vec<String>, tonic::Status> {
+    f.service
+        .list_api_tokens(request(
+            ListApiTokensRequest {
+                user_id: user_id.to_string(),
+                ..Default::default()
+            },
+            tenant,
+            caller,
+            admin,
+        ))
+        .await
+        .map(|response| {
+            response
+                .into_inner()
+                .tokens
+                .into_iter()
+                .map(|t| t.token_id)
+                .collect()
+        })
+}
+
+#[tokio::test]
+async fn an_admin_lists_the_tokens_of_a_user_of_its_own_tenant_only() {
+    let f = fixture().await;
+    let mine = token_for(&f, &f.user_a, &f.tenant_a).await;
+    let theirs = token_for(&f, &f.user_b, &f.tenant_b).await;
+    let admin = "admin-a";
+
+    assert_eq!(
+        listed(&f, &f.tenant_a, admin, true, &f.user_a.user_id).await.unwrap(),
+        vec![mine]
+    );
+    // Another tenant's user is reported as absent, so ids cannot be probed.
+    let err = listed(&f, &f.tenant_a, admin, true, &f.user_b.user_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+    assert!(listed(&f, &f.tenant_b, &f.user_b.user_id, false, "")
+        .await
+        .unwrap()
+        .contains(&theirs));
+}
+
+#[tokio::test]
+async fn a_non_admin_lists_only_its_own_tokens() {
+    let f = fixture().await;
+    let own = token_for(&f, &f.user_a, &f.tenant_a).await;
+    let caller = f.user_a.user_id.clone();
+    assert_eq!(listed(&f, &f.tenant_a, &caller, false, "").await.unwrap(), vec![own.clone()]);
+    // Naming itself is the same as naming nobody.
+    assert_eq!(listed(&f, &f.tenant_a, &caller, false, &caller).await.unwrap(), vec![own]);
+    let err = listed(&f, &f.tenant_a, &caller, false, &f.user_b.user_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }

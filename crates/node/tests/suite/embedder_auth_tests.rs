@@ -165,6 +165,15 @@ struct Embedded {
 
 /// A node with authentication on and the embedder's service and route registered (not started).
 async fn embedded(descriptor_set: Vec<u8>, http_method: &str) -> Embedded {
+    embedded_with(descriptor_set, http_method, None).await
+}
+
+/// [`embedded`] with the admin the node creates at start (`security.bootstrap_admin`).
+async fn embedded_with(
+    descriptor_set: Vec<u8>,
+    http_method: &str,
+    bootstrap_admin: Option<plexspaces_proto::node::v1::BootstrapAdmin>,
+) -> Embedded {
     let db = TestDb::new();
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("jwt-es256.pem");
@@ -192,6 +201,7 @@ async fn embedded(descriptor_set: Vec<u8>, http_method: &str) -> Embedded {
                 ..Default::default()
             }),
             allow_insecure_node_transport: true,
+            bootstrap_admin,
             ..Default::default()
         },
     )
@@ -334,4 +344,145 @@ async fn an_http_route_must_name_a_method_the_embedder_declares_and_that_needs_a
         .await
         .contains("which no service added"));
     assert!(start_error(Some(1), &[], RESTART).await.contains("public method"));
+}
+
+/// With authentication on and no identity provider, the configured admin gets a first API
+/// token through the node's normal token route, that token mints an `operator` token, and
+/// revoking it closes both doors.
+#[tokio::test]
+#[serial]
+async fn a_bootstrap_admin_mints_a_revocable_operator_token_without_an_identity_provider() {
+    let setup = embedded_with(
+        descriptors::set(Some(2), &["operator"]),
+        RESTART,
+        Some(plexspaces_proto::node::v1::BootstrapAdmin {
+            email: "ops@example.com".into(),
+            tenant_id: "acme".into(),
+        }),
+    )
+    .await;
+    let _running = start_node_until_listening(setup.node.clone())
+        .await
+        .expect("a node with a bootstrap admin starts");
+    let base = format!("http://127.0.0.1:{}", setup.port);
+    let h2 = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+
+    // What `plexspaces token create` does: a short admin JWT from the key file, no user row needed.
+    let now = chrono::Utc::now().timestamp();
+    let cli = sign_jwt_with_keypair(
+        &setup.key,
+        &JwtClaims {
+            sub: "plexspaces-cli".into(),
+            exp: now + 300,
+            iat: now,
+            iss: "plexspaces".into(),
+            tenant_id: "acme".into(),
+            is_admin: true,
+            roles: vec!["admin".into()],
+            namespaces: vec!["*".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let found: serde_json::Value = h2
+        .get(format!("{base}/api/v1/auth/users?email=ops%40example.com"))
+        .bearer_auth(&cli)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found["users"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["users"][0]["admin"], true);
+    let admin_id = found["users"][0]["user_id"].as_str().unwrap().to_string();
+
+    let mint = |bearer: String, body: serde_json::Value| {
+        let h2 = h2.clone();
+        let url = format!("{base}/api/v1/auth/tokens");
+        async move {
+            let response = h2.post(url).bearer_auth(bearer).json(&body).send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    let (status, admin) = mint(
+        cli.clone(),
+        serde_json::json!({"name": "bootstrap", "user_id": admin_id, "roles": ["admin"], "namespaces": ["*"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{admin}");
+    let admin_token = admin["token"].as_str().unwrap().to_string();
+
+    let (status, operator) = mint(
+        admin_token.clone(),
+        serde_json::json!({"name": "ci", "roles": ["operator"], "namespaces": ["*"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{operator}");
+    let operator_token = operator["token"].as_str().unwrap().to_string();
+    let operator_id = operator["token_id"].as_str().unwrap().to_string();
+    let (status, viewer) = mint(
+        admin_token.clone(),
+        serde_json::json!({"name": "viewer", "roles": ["viewer"], "namespaces": ["*"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{viewer}");
+    let viewer_token = viewer["token"].as_str().unwrap().to_string();
+
+    let grpc = |bearer: String| {
+        let request = h2
+            .post(format!("{base}{RESTART}"))
+            .header("content-type", "application/grpc")
+            .bearer_auth(bearer);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        }
+    };
+    let http = |bearer: String| {
+        let request = h2.post(format!("{base}/embedder/restart")).bearer_auth(bearer);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(grpc(operator_token.clone()).await.as_deref(), Some("0"));
+    assert_eq!(http(operator_token.clone()).await, 200);
+    assert_eq!(grpc(viewer_token.clone()).await.as_deref(), Some("7"));
+    assert_eq!(http(viewer_token).await, 403);
+
+    // The admin sees the operator token in its own tenant listing (what `token list --user` does).
+    let listed: serde_json::Value = h2
+        .get(format!("{base}/api/v1/auth/tokens?user_id={admin_id}"))
+        .bearer_auth(&cli)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = listed["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["token_id"].as_str())
+        .collect();
+    assert!(ids.contains(&operator_id.as_str()), "{listed}");
+
+    let revoked = h2
+        .delete(format!("{base}/api/v1/auth/tokens/{operator_id}"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status().as_u16(), 200);
+    assert_eq!(grpc(operator_token.clone()).await.as_deref(), Some("16"));
+    assert_eq!(http(operator_token).await, 401);
 }

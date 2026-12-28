@@ -7,6 +7,7 @@ Read this before writing code. Each line is a rule the framework or its owner en
 - [ ] Every runtime call gets a tenant context: `RequestContext::new_without_auth("my-tenant".into(), "my-ns".into())` (import `RequestContext` and `RequestContextExt` from `plexspaces_sdk`).
 - [ ] Never use `RequestContext::system_admin()` in actor or app code. It is the system scope with no tenant, only for node start-up code. Use `RequestContext::new_without_auth(tenant, namespace)`.
 - [ ] Make ids with `ulid::Ulid::new().to_string()`, never UUID. Build actor ids with `ActorId::new(...)` or `ActorId::from_canonical(...)`, never `format!`.
+- [ ] Say who may call what in the definition, not in handler code: a gRPC method declares `option (plexspaces.security.v1.access)` in its proto; an actor that only some roles may message uses `roles = [..]` (Rust) or the `rbac` facet in `app-config.toml` ([security](../security.md#actor-roles-the-rbac-facet)).
 - [ ] `ActorRef::tell(&ctx, msg)` and `ask(&ctx, msg, timeout)` take the context first.
 
 ## How to write code

@@ -73,6 +73,7 @@ mod tests {
             allow_unauthenticated_public_bind: false,
             trusted_proxies: vec![],
             application_seed_node_allowlist: vec![],
+            bootstrap_admin: None,
         };
 
         assert!(security_config.service_identity.is_some());
@@ -98,6 +99,7 @@ mod tests {
             allow_unauthenticated_public_bind: false,
             trusted_proxies: vec![],
             application_seed_node_allowlist: vec![],
+            bootstrap_admin: None,
         };
 
         let runtime_config = RuntimeConfig {
@@ -160,6 +162,7 @@ mod tests {
             allow_unauthenticated_public_bind: false,
             trusted_proxies: vec![],
             application_seed_node_allowlist: vec![],
+            bootstrap_admin: None,
         };
 
         let runtime_config = RuntimeConfig {

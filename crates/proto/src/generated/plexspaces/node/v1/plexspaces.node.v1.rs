@@ -1109,6 +1109,27 @@ pub struct SecurityConfig {
     /// "Application seed nodes".
     #[prost(string, repeated, tag="9")]
     pub application_seed_node_allowlist: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Admin user the node creates at start when it is missing (default: none).
+    ///
+    /// The way to get a first admin and API token on a node without an identity provider: the
+    /// operator then mints tokens for this user with `plexspaces token create`. Safe to repeat and
+    /// to set on several nodes sharing one database. Ignored (with a warning) when disable_auth.
+    /// Decision: docs/security.md "First admin without an identity provider".
+    #[prost(message, optional, tag="10")]
+    pub bootstrap_admin: ::core::option::Option<BootstrapAdmin>,
+}
+/// The admin user a node ensures at start (see SecurityConfig.bootstrap_admin).
+///
+/// An existing user with this email in this tenant is made an admin; the node never demotes or
+/// deletes a user, so removing this setting later leaves the account as it is.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BootstrapAdmin {
+    /// Email of the admin; the unique account key within the tenant.
+    #[prost(string, tag="1")]
+    pub email: ::prost::alloc::string::String,
+    /// Tenant the admin belongs to; the release loader applies the tenant-name rules.
+    #[prost(string, tag="2")]
+    pub tenant_id: ::prost::alloc::string::String,
 }
 /// Shutdown configuration (node-level)
 ///

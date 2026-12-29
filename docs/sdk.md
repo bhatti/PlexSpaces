@@ -482,7 +482,7 @@ The actor's own durable event log and memoized side effects (WIT `host-durabilit
 | `host.durability.is_replaying()` | `host.Durability().IsReplaying()` | `host.durability.isReplaying()` | `is_replaying` |
 | `host.durability.run_side_effect(name, fn)` | `host.Durability().RunSideEffect(name, fn)` | `host.durability.runSideEffect(name, fn)` | `run_side_effect` |
 
-`run_side_effect` runs `fn` once; after a crash the journaled result (or failure) is returned and `fn` is not run again. It is built on `side_effect_lookup`, `side_effect_record` and `side_effect_record_failure`. Error prefixes: `not-configured`, `invalid-argument`, `limit-exceeded`, `conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`. Example: [durable_journal](../examples/go/apps/durable_journal/README.md).
+`run_side_effect` runs `fn` once; after a crash the journaled result (or failure) is returned and `fn` is not run again. It is built on `side_effect_lookup`, `side_effect_record` and `side_effect_record_failure`. `mark_changed` keeps a message in a `journal: "on_change"` journal. Error prefixes: `not-configured`, `invalid-argument`, `limit-exceeded`, `conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`. Example: [durable_journal](../examples/go/apps/durable_journal/README.md).
 
 ---
 

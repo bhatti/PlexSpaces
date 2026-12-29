@@ -220,7 +220,7 @@ shutdown: { global_timeout_seconds: 30, grace_period_seconds: 25, grpc_drain_tim
 
 | Section | Keys | Notes |
 |---|---|---|
-| `node` | `id`, `listen_addr`, `cluster_seed_nodes`, `blob_http_port`, `max_thin_sessions_per_tenant`, `max_thin_sessions`, `actor_quota`, `supervision_limits`, `scheduling_limits` | `0` or absent means the default. Actor quota default is 100,000 per tenant. |
+| `node` | `id`, `listen_addr`, `cluster_seed_nodes`, `blob_http_port`, `max_thin_sessions_per_tenant`, `max_thin_sessions`, `actor_quota`, `supervision_limits`, `scheduling_limits` | `0` or absent means the default. Actor quota default is 1,000,000 per tenant. |
 | `runtime.db` | `connection_string`, `pool_size`, `auto_migrate`, `migration_paths` | Default `sqlite://${base_dir}/db/plexspaces.db?mode=rwc`. |
 | `runtime.base_dir`, `wasm_apps_directory` | | Defaults `~/plexspaces` and `${base_dir}/apps`. |
 | `runtime.*_provider` | `locks_provider`, `keyvalue_provider`, `tuplespace_provider`, `workflow_provider`, `channel_provider`, `mailbox_provider` | See [backends](#databases-and-backends). |

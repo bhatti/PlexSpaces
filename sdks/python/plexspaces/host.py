@@ -379,6 +379,7 @@ class _MockHost:
         self._channel_sub_counter: int = 0
         self._journal: List[ActorEvent] = []
         self._effects: Dict[str, Any] = {}
+        self._changes = 0
         self._replaying = False
         # When set, every host-durability call fails with this host error text.
         self._durability_error: Optional[str] = None
@@ -899,6 +900,10 @@ class _MockHost:
     def side_effect_record_failure(self, name: str, message: str) -> None:
         self._durability_check()
         self._effects[name] = (False, message)
+
+    def mark_changed(self) -> None:
+        self._durability_check()
+        self._changes += 1
 
     # ========================================================================
     # host-tasks mock: records only; a test moves a task on through ``_tasks``
@@ -2043,6 +2048,10 @@ class DurabilityClient:
     def side_effect_record_failure(self, name: str, message: str) -> None:
         """Journal that the effect failed; a replay reports the same failure."""
         _get_host_durability().side_effect_record_failure(name, message)
+
+    def mark_changed(self) -> None:
+        """Mark the message being handled as one that changed state (kept by ``journal: on_change``)."""
+        _get_host_durability().mark_changed()
 
     def run_side_effect(self, name: str, effect: Callable[[], bytes]) -> bytes:
         """Run ``effect`` once across replays: a journaled outcome (or failure) wins."""

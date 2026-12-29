@@ -207,6 +207,9 @@ pub struct DurabilityConfig {
     /// Truncate journal entries covered by a new checkpoint
     #[prost(bool, tag="8")]
     pub auto_truncate: bool,
+    /// Which messages are journaled (unspecified = ALL)
+    #[prost(enumeration="JournalMode", tag="9")]
+    pub journal_mode: i32,
 }
 /// / When and how to snapshot actor state. Bounds replay time and lets old journal entries
 /// / be truncated. Fewer retained checkpoints save space; keep at least 2 so a corrupt latest
@@ -608,6 +611,40 @@ impl CompressionType {
             "COMPRESSION_TYPE_NONE" => Some(Self::CompressionTypeNone),
             "COMPRESSION_TYPE_ZSTD" => Some(Self::CompressionTypeZstd),
             "COMPRESSION_TYPE_SNAPPY" => Some(Self::CompressionTypeSnappy),
+            _ => None,
+        }
+    }
+}
+/// / Which messages the durability facet journals. ALL journals every message, so replay re-runs
+/// / each one. ON_CHANGE journals a message only when its handler ran a side-effect step or called
+/// / `mark_changed`, so a message that changes nothing (a heartbeat) costs no journal write; a
+/// / handler that changes state without saying so loses that change on recovery until the next
+/// / checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum JournalMode {
+    JournalModeUnspecified = 0,
+    JournalModeAll = 1,
+    JournalModeOnChange = 2,
+}
+impl JournalMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::JournalModeUnspecified => "JOURNAL_MODE_UNSPECIFIED",
+            Self::JournalModeAll => "JOURNAL_MODE_ALL",
+            Self::JournalModeOnChange => "JOURNAL_MODE_ON_CHANGE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "JOURNAL_MODE_UNSPECIFIED" => Some(Self::JournalModeUnspecified),
+            "JOURNAL_MODE_ALL" => Some(Self::JournalModeAll),
+            "JOURNAL_MODE_ON_CHANGE" => Some(Self::JournalModeOnChange),
             _ => None,
         }
     }

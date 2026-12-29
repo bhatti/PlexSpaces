@@ -207,7 +207,7 @@ pub(super) fn fresh_registration_spec(
         role: existing_spec.map(|s| s.role.clone()).unwrap_or_default(),
         namespace: info.scope.namespace().to_string(),
         tenant_id: info.scope.tenant_id().to_string(),
-        visibility: existing_spec.map(|s| s.visibility).unwrap_or_default(),
+        visibility: existing_spec.map_or(info.visibility.clone() as i32, |s| s.visibility),
         behavior_kind: behavior_kind.unwrap_or_default(),
         args: existing_spec.map(|s| s.args.clone()).unwrap_or_default(),
         facets,

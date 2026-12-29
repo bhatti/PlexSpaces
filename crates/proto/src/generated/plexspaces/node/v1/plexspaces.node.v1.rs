@@ -437,14 +437,14 @@ pub struct SwimConfig {
 }
 /// Default virtual-actor lifecycle values, used when neither the actor nor the request sets them
 /// (VirtualActorFacet, actor factory, SDK, WASM app registration). Defaults when unset:
-/// idle_timeout 5m, max_pool_per_actor_type 100, activation_strategy LAZY.
+/// idle_timeout 5m, max_pool_per_actor_type 10000, activation_strategy LAZY.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DefaultVirtualActorConfig {
     /// Idle timeout before deactivation (default: 5m)
     /// When not set, code uses 300 seconds. Valid range: 1s to 24h.
     #[prost(message, optional, tag="1")]
     pub idle_timeout: ::core::option::Option<::prost_types::Duration>,
-    /// Max instances per actor type (LRU eviction when exceeded). Default: 100
+    /// Max instances per actor type (LRU eviction when exceeded). Default: 10000
     #[prost(uint32, tag="2")]
     pub max_pool_per_actor_type: u32,
     /// Activation strategy (from common.proto; default: LAZY when UNSPECIFIED)
@@ -527,7 +527,7 @@ pub struct RuntimeConfig {
     pub save_wasm_apps: bool,
     /// Default virtual actor config (idle_timeout, pool size, activation_strategy)
     ///
-    /// When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 100,
+    /// When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 10000,
     /// activation_strategy LAZY. Used when creating VirtualActorFacet or registering
     /// virtual actor types (WASM, SDK, gRPC fallback).
     #[prost(message, optional, tag="13")]

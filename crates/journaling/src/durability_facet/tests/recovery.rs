@@ -26,20 +26,20 @@ use std::sync::Mutex;
 
 /// Replay handler that records the message types it is asked to replay and fails on the ones
 /// listed in `failing`.
-struct RecordingHandler {
+pub(super) struct RecordingHandler {
     replayed: Mutex<Vec<String>>,
     failing: Vec<&'static str>,
 }
 
 impl RecordingHandler {
-    fn new(failing: &[&'static str]) -> Arc<Self> {
+    pub(super) fn new(failing: &[&'static str]) -> Arc<Self> {
         Arc::new(Self {
             replayed: Mutex::new(Vec::new()),
             failing: failing.to_vec(),
         })
     }
 
-    fn replayed(&self) -> Vec<String> {
+    pub(super) fn replayed(&self) -> Vec<String> {
         self.replayed.lock().unwrap().clone()
     }
 }

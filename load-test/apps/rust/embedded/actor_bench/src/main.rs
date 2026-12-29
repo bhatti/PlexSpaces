@@ -16,6 +16,9 @@
 //                `--assert-spawn-bytes N` fails when a framework variant costs more than N bytes per
 //                spawned actor (use `--spawn-count 20000`: small counts inflate the figure)
 //   passivation  (opt-in) first ask after passivation vs warm ask for virtual actors
+//   activation   (opt-in) cold ask latency with 100 / 1,000 / 10,000 actors of one type active
+//   payload      (opt-in) ask round trip at 16 B to 1 MB payloads: shows the hop does not copy the payload
+//   durable      (opt-in) durability facet per-message cost on a file SQLite journal: journal all vs on_change
 //   stages       (opt-in) the tell split into sender and receiver ns per message, repeated, to gate
 //                one change at a time
 //   process-group, elastic-pool, shard-group   group primitives (gRPC-only, so measured in-process;
@@ -104,6 +107,7 @@ fn allocations() -> u64 {
 static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 mod parity;
+mod durable;
 mod passivation;
 
 const TENANT: &str = "bench";
@@ -765,6 +769,28 @@ async fn ask(node: &Node, messages: usize, concurrency: usize) -> Value {
     json!({ "runs": runs })
 }
 
+/// Round-trip ask latency by payload size: the framework hop shares the payload bytes, so the
+/// latency must not grow with the size (a copy or re-encode per hop would show here).
+async fn payload_sizes(node: &Node, messages: usize) -> Value {
+    let shared = Shared::new();
+    let actor = spawn(node, "payload-size", &shared).await;
+    let per = (messages / 8).max(200);
+    let mut sizes = Vec::new();
+    for size in [16usize, 4 * 1024, 64 * 1024, 1024 * 1024] {
+        let body = vec![7u8; size];
+        let mut latency = Samples::default();
+        for _ in 0..per {
+            let mut m = message(Vec::new());
+            m.payload = body.clone();
+            let t = Instant::now();
+            actor.ask(&ctx(), m, Duration::from_secs(30)).await.expect("ask");
+            latency.add(t.elapsed());
+        }
+        sizes.push(json!({ "payload_bytes": size, "round_trip_latency": latency.summary() }));
+    }
+    json!({ "sizes": sizes })
+}
+
 /// Mailbox cost with deduplication off, with unique keys and with every message a duplicate.
 async fn idempotency(messages: usize) -> Value {
     let mut modes = Vec::new();
@@ -1066,6 +1092,11 @@ async fn main() {
         report.insert("elastic_pool".into(), elastic_pool(&node, options.messages, options.concurrency).await);
         stop_bench_node(node, &db).await;
     }
+    if wants("payload") {
+        let (node, db) = start_bench_node(options.port).await;
+        report.insert("payload".into(), payload_sizes(&node, options.messages).await);
+        stop_bench_node(node, &db).await;
+    }
     if wants("tell") || wants("ask") {
         let (node, db) = start_bench_node(options.port).await;
         if wants("tell") {
@@ -1094,6 +1125,12 @@ async fn main() {
     if wants("passivation") {
         report.insert("passivation".into(), passivation::passivation(options.port + 4).await);
     }
+    if wants("durable") {
+        report.insert("durable".into(), durable::durable().await);
+    }
+    if wants("activation") {
+        report.insert("activation".into(), passivation::activation(options.port + 8).await);
+    }
     if wants("delivery") {
         report.insert("delivery".into(), delivery::delivery(options.port + 2).await);
     }
@@ -1102,6 +1139,23 @@ async fn main() {
     print_report(&report);
     if let Some(section) = report.get("parity") {
         parity::print(section);
+    }
+    if let Some(section) = report.get("payload") {
+        println!("\nPAYLOAD  (ask round trip by payload size)");
+        for size in section["sizes"].as_array().into_iter().flatten() {
+            println!(
+                "  {:>8} B  p50 {:>8.1}µs  p99 {:>8.1}µs",
+                size["payload_bytes"],
+                size["round_trip_latency"]["p50_us"].as_f64().unwrap_or(0.0),
+                size["round_trip_latency"]["p99_us"].as_f64().unwrap_or(0.0)
+            );
+        }
+    }
+    if let Some(section) = report.get("durable") {
+        durable::print(section);
+    }
+    if let Some(section) = report.get("activation") {
+        passivation::print_activation(section);
     }
     if let Some(section) = report.get("passivation") {
         passivation::print(section);

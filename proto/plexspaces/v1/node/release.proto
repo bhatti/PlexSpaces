@@ -425,7 +425,7 @@ message SwimConfig {
 
 // Default virtual-actor lifecycle values, used when neither the actor nor the request sets them
 // (VirtualActorFacet, actor factory, SDK, WASM app registration). Defaults when unset:
-// idle_timeout 5m, max_pool_per_actor_type 100, activation_strategy LAZY.
+// idle_timeout 5m, max_pool_per_actor_type 10000, activation_strategy LAZY.
 message DefaultVirtualActorConfig {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -444,7 +444,7 @@ message DefaultVirtualActorConfig {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Idle timeout before deactivation (default: 5m / 300s)"}
   ];
 
-  // Max instances per actor type (LRU eviction when exceeded). Default: 100
+  // Max instances per actor type (LRU eviction when exceeded). Default: 10000
   uint32 max_pool_per_actor_type = 2 [
     (buf.validate.field).uint32 = {
       gte: 1
@@ -454,7 +454,7 @@ message DefaultVirtualActorConfig {
       description: "Max instances per actor type (LRU eviction when exceeded)"
       minimum: 1
       maximum: 10000
-      default: "100"
+      default: "10000"
     }
   ];
 
@@ -540,7 +540,7 @@ message RuntimeConfig {
 
   // Default virtual actor config (idle_timeout, pool size, activation_strategy)
   //
-  // When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 100,
+  // When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 10000,
   // activation_strategy LAZY. Used when creating VirtualActorFacet or registering
   // virtual actor types (WASM, SDK, gRPC fallback).
   DefaultVirtualActorConfig default_virtual_actor_config = 13;

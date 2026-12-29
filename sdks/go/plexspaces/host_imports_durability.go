@@ -152,6 +152,9 @@ func hostSideEffectRecord(name string, outcome []byte) string {
 	return readResultUnitRaw(unsafe.Pointer(&retArea))
 }
 
+//go:wasmimport plexspaces:actor/host-durability@0.1.0 mark-changed
+func hostMarkChanged()
+
 //go:wasmimport plexspaces:actor/host-durability@0.1.0 side-effect-record-failure
 func rawHostSideEffectRecordFailure(name, message string, retptr unsafe.Pointer)
 

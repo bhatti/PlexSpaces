@@ -65,7 +65,7 @@ async fn test_get_actors_empty() {
 #[tokio::test]
 async fn test_get_actors_reports_fsm_current_status() {
     let (_db, node) = create_test_node("test-node-fsm-status").await;
-    let ctx = RequestContext::new_without_auth(String::new(), "fsm".to_string());
+    let ctx = RequestContext::new_without_auth("fsm-tenant".to_string(), "fsm".to_string());
     ActorBuilder::new(Box::new(NoopFsmBehavior))
         .with_name("fsm-actor")
         .spawn(&ctx, node.service_locator())
@@ -76,7 +76,7 @@ async fn test_get_actors_reports_fsm_current_status() {
     let request = Request::new(GetActorsRequest {
         request_id: ulid::Ulid::new().to_string(),
         node_id: node.id().as_str().to_string(),
-        tenant_id: String::new(),
+        tenant_id: "fsm-tenant".to_string(),
         namespace: "fsm".to_string(),
         actor_id_pattern: String::new(),
         actor_group: String::new(),

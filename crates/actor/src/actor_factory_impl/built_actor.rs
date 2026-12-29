@@ -51,6 +51,8 @@ pub(super) struct SpawnInfo {
     pub(super) actor_type: String,
     /// Labels from the spawn spec.
     pub(super) labels: HashMap<String, String>,
+    /// Visibility the spawner asked for; a virtual actor's registered metadata takes precedence.
+    pub(super) visibility: ActorVisibility,
     /// The actor's resource configuration.
     pub(super) config: Option<ActorConfig>,
 }
@@ -72,6 +74,7 @@ impl ActorFactoryImpl {
         actor: Arc<ActorInstance>,
         actor_type: String,
         labels: HashMap<String, String>,
+        visibility: ActorVisibility,
         facets: Vec<Box<dyn Facet>>,
     ) -> Result<ActorRef, FactoryError> {
         if ctx.tenant_id().is_empty() {
@@ -91,7 +94,7 @@ impl ActorFactoryImpl {
         };
         let local_node_id = services.registry.local_node_id();
         let (actor, info) = self
-            .adopt_actor(actor, ctx, local_node_id, actor_type, labels, facets)
+            .adopt_actor(actor, ctx, local_node_id, actor_type, labels, visibility, facets)
             .await?;
 
         announce_spawn(&services.registry, &info);
@@ -104,7 +107,7 @@ impl ActorFactoryImpl {
             return self.spawn_virtual(&services, actor, info).await;
         }
 
-        let visibility = registered_visibility(&services.manager, &info.scope, &info.id).await;
+        let visibility = info.visibility;
         let (_actor, actor_ref) = self
             .start_registered_local_actor(
                 actor,
@@ -132,6 +135,7 @@ impl ActorFactoryImpl {
         local_node_id: &str,
         actor_type: String,
         labels: HashMap<String, String>,
+        visibility: ActorVisibility,
         facets: Vec<Box<dyn Facet>>,
     ) -> Result<(ActorInstance, SpawnInfo), FactoryError> {
         let actor_id = normalize_actor_id(actor.id(), local_node_id)?;
@@ -165,6 +169,7 @@ impl ActorFactoryImpl {
             ),
             actor_type,
             labels,
+            visibility,
             config: config.as_deref().cloned(),
         };
         Ok((actor, info))
@@ -291,6 +296,16 @@ pub(super) fn normalize_actor_id(
     }
     raw.with_node_id(local_node_id)
         .map_err(|e| format!("Failed to normalize actor_id to local node: {}", e).into())
+}
+
+/// The visibility a spec asks for; an unset or unknown value means public.
+pub(crate) fn spec_visibility(raw: i32) -> ActorVisibility {
+    match ActorVisibility::try_from(raw) {
+        Ok(ActorVisibility::ActorVisibilityUnspecified) | Err(_) => {
+            ActorVisibility::ActorVisibilityPublic
+        }
+        Ok(visibility) => visibility,
+    }
 }
 
 /// The visibility recorded for the actor in the virtual actor manager, defaulting to public.

@@ -138,6 +138,11 @@ pub trait SideEffectRecorder: Send + Sync {
         outcome: Result<Vec<u8>, String>,
     ) -> Result<(), SideEffectError>;
 
+    /// Tells the journal that the current message changed the actor's state, so a facet that
+    /// journals only on change (`journal: "on_change"`) keeps the message. Running a step has the
+    /// same effect. Without such a facet it does nothing.
+    fn mark_changed(&self) {}
+
     /// Runs `op` once for this step and returns its result, or returns the journaled result
     /// when replaying. Built on `claim` and `record`, so the step logic exists once.
     async fn run<'a>(

@@ -1861,6 +1861,7 @@
     journalCompact: () => journalCompact,
     journalLastSequence: () => journalLastSequence,
     journalRead: () => journalRead,
+    markChanged: () => markChanged,
     sideEffectLookup: () => sideEffectLookup,
     sideEffectRecord: () => sideEffectRecord,
     sideEffectRecordFailure: () => sideEffectRecordFailure
@@ -1874,6 +1875,7 @@
   var sideEffectLookup = () => void 0;
   var sideEffectRecord = () => void 0;
   var sideEffectRecordFailure = () => void 0;
+  var markChanged = () => void 0;
 
   // node_modules/@plexspaces/sdk/dist/wire/journal-proto-wire.js
   var text = new TextDecoder("utf-8", { fatal: false });
@@ -2047,6 +2049,10 @@
     /** Journal that the effect failed; a replay reports the same failure. */
     sideEffectRecordFailure(name, message) {
       call(() => this.imports.sideEffectRecordFailure(name, message));
+    }
+    /** Mark the message being handled as one that changed state (kept by `journal: "on_change"`). */
+    markChanged() {
+      this.imports.markChanged();
     }
     /**
      * Run `fn` at most once across replays: a journaled outcome or failure is returned or thrown

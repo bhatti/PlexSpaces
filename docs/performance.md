@@ -74,6 +74,7 @@ The correlation map every ask takes twice (`WsPendingAsks`, 16 shards by request
 5. **Treat the outbox as a store,** not a delivery path: size it for outages, not for steady throughput, and bound it with `max_spill_messages` and `max_spill_age`.
 6. **Keep mailbox idempotency off** unless duplicates are harmful.
 7. **Prefer one consumer per hot stream** over many senders on one mailbox; shard by key instead.
+8. **Forward an unchanged batch as received.** A hop shares the payload bytes (see [payload size](#payload-size---sections-payload)); the cost between pipeline stages is decoding and encoding the batch, so a stage that does not modify it should pass the message or its payload on without decoding it.
 
 ## Overhead against a tokio task and channel (`actor_bench --sections parity`)
 
@@ -141,6 +142,44 @@ Levers left, each a larger design change rather than a local fix: a loop future 
 | second after reactivation | 11.8 µs | 21.8 µs |
 
 Reactivation costs about 130 µs once and the actor is then back on the warm path. A warm ask to a virtual actor through the registry (11.8 µs) is slower than an `ActorRef` ask to a regular actor (about 3.7 µs): the activation check and the registry route are on the path; this is the first thing to look at when virtual-actor ask latency matters.
+
+### Cold activation with many active actors (`--sections activation`)
+
+Each virtual actor of one type is asked once, in order, so every ask activates an actor while all earlier ones stay active (pool cap lifted). The table is the p50 of the last 100 activations. Apple M4 Max, release build, two runs before and three after.
+
+| active actors of the type | before | after |
+|---|---|---|
+| 100 | 62-67 µs | 39-40 µs |
+| 1,000 | 360 µs | 37-39 µs |
+| 10,000 | 1.19-1.26 ms | 39-45 µs |
+
+Before, every activation copied and scanned all tracked instances of its type and awaited a registry read per instance, so the cost grew with the number of active actors. Now `evict_lru_if_needed` returns at once while the tracked count is below the pool limit, and at the limit it takes one metadata read lock for the whole scan (stop paths already untrack, so liveness is not re-read per instance). Activation cost is flat from 100 to 10,000 active actors (the bench lifts the pool limit to measure the below-limit path; at the limit each activation also sorts the tracked instances of its type).
+
+### Durable facet cost per message (`--sections durable`)
+
+The durability facet is driven directly (`before_method`, `after_method`) on a file SQLite journal, so the numbers are the journal's own cost. A heartbeat changes nothing; 8 writers each send 500 updates that mark themselves changed. Apple M4 Max, release build, three runs.
+
+| `journal` mode | heartbeat p50 | heartbeat rows (2,000 sent) | concurrent updates/s |
+|---|---|---|---|
+| `all` | 109-113 µs | 4,000 | 8,600-8,700 |
+| `on_change` | 0.2 µs | 0 | 9,200-10,100 |
+
+`on_change` removes the whole journal cost of a message that changed nothing. An update in `on_change` mode is written as one batch (one transaction) instead of two appends, which is the 7-15% gain on updates.
+
+Group commit was tried and not kept: one writer task that commits queued appends together raised concurrent updates by about 10% but made a lone append about 60% slower (110 µs to about 180 µs) because the append now crosses a channel and a task switch. The gain is below the cost of the added task and of the savepoint bookkeeping, and SQLite in WAL mode with `synchronous=NORMAL` does not fsync per commit, so batching saves little beyond the commit itself.
+
+### Payload size (`--sections payload`)
+
+An ask round trip to a local actor that echoes its payload, by payload size (p50, Apple M4 Max, release build):
+
+| Payload | Round trip |
+|---|---|
+| 16 B | 11.6 µs |
+| 4 KB | 11.5 µs |
+| 64 KB | 11.9 µs |
+| 1 MB | 26.0 µs |
+
+The latency is flat up to 64 KB, so a local hop moves the payload without copying or re-encoding it. The 1 MB figure is the benchmark's own two copies (one to build each message, one in the echo). The per-event cost an application sees when it passes batches between stages comes from encoding and decoding the payload at each stage, which the framework cannot remove while `Message.payload` is opaque bytes. A stage that does not change the batch should forward the received payload unchanged instead of decoding and re-encoding it. A typed in-process envelope is tracked as a long-term item in `PROJECT_TRACKER.md`.
 
 ### Where the remaining time goes
 

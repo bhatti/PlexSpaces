@@ -239,6 +239,9 @@ message DurabilityConfig {
 
   // Truncate journal entries covered by a new checkpoint
   bool auto_truncate = 8;
+
+  // Which messages are journaled (unspecified = ALL)
+  JournalMode journal_mode = 9;
 }
 
 /// When and how to snapshot actor state. Bounds replay time and lets old journal entries
@@ -278,6 +281,17 @@ enum CompressionType {
   COMPRESSION_TYPE_NONE = 1;
   COMPRESSION_TYPE_ZSTD = 2; // High compression (checkpoints)
   COMPRESSION_TYPE_SNAPPY = 3; // Fast compression (journal)
+}
+
+/// Which messages the durability facet journals. ALL journals every message, so replay re-runs
+/// each one. ON_CHANGE journals a message only when its handler ran a side-effect step or called
+/// `mark_changed`, so a message that changes nothing (a heartbeat) costs no journal write; a
+/// handler that changes state without saying so loses that change on recovery until the next
+/// checkpoint.
+enum JournalMode {
+  JOURNAL_MODE_UNSPECIFIED = 0;
+  JOURNAL_MODE_ALL = 1;
+  JOURNAL_MODE_ON_CHANGE = 2;
 }
 
 // ============================================================================

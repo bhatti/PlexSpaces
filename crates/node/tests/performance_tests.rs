@@ -98,6 +98,7 @@ async fn spawn_echo_actor(node: &plexspaces_node::Node, name: &str) -> plexspace
             Arc::new(actor),
             "GenServer".to_string(),
             std::collections::HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             vec![],
         )
         .await

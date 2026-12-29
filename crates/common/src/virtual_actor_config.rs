@@ -17,7 +17,7 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Defaults for `RuntimeConfig.default_virtual_actor_config`: applied when the block or a
-//! field is unset (idle timeout 5 minutes, pool 100 per actor type, lazy activation).
+//! field is unset (idle timeout 5 minutes, pool 10,000 per actor type, lazy activation).
 
 use crate::ActivationStrategy;
 use plexspaces_proto::node::v1::DefaultVirtualActorConfig;
@@ -26,14 +26,15 @@ use std::time::Duration;
 /// Default idle timeout: 5 minutes
 pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 300;
 
-/// Default max pool size per actor type: 100
-pub const DEFAULT_MAX_POOL_PER_ACTOR_TYPE: u32 = 100;
+/// Default max pool size per actor type: 10,000 (activation cost does not grow with the pool, so the
+/// default only bounds memory, not latency)
+pub const DEFAULT_MAX_POOL_PER_ACTOR_TYPE: u32 = 10_000;
 
 /// Default activation strategy: LAZY
 pub const DEFAULT_ACTIVATION_STRATEGY: ActivationStrategy =
     ActivationStrategy::ActivationStrategyLazy;
 
-/// Pool size per actor type; unset or 0 gives the default (100).
+/// Pool size per actor type; unset or 0 gives the default (10,000).
 pub fn get_max_pool_per_actor_type(config: Option<&DefaultVirtualActorConfig>) -> u32 {
     config
         .and_then(|c| {

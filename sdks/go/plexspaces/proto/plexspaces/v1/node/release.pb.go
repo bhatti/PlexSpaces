@@ -1042,13 +1042,13 @@ func (x *SwimConfig) GetProbeBackoffMaxMs() uint32 {
 
 // Default virtual-actor lifecycle values, used when neither the actor nor the request sets them
 // (VirtualActorFacet, actor factory, SDK, WASM app registration). Defaults when unset:
-// idle_timeout 5m, max_pool_per_actor_type 100, activation_strategy LAZY.
+// idle_timeout 5m, max_pool_per_actor_type 10000, activation_strategy LAZY.
 type DefaultVirtualActorConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Idle timeout before deactivation (default: 5m)
 	// When not set, code uses 300 seconds. Valid range: 1s to 24h.
 	IdleTimeout *durationpb.Duration `protobuf:"bytes,1,opt,name=idle_timeout,json=idleTimeout,proto3" json:"idle_timeout,omitempty"`
-	// Max instances per actor type (LRU eviction when exceeded). Default: 100
+	// Max instances per actor type (LRU eviction when exceeded). Default: 10000
 	MaxPoolPerActorType uint32 `protobuf:"varint,2,opt,name=max_pool_per_actor_type,json=maxPoolPerActorType,proto3" json:"max_pool_per_actor_type,omitempty"`
 	// Activation strategy (from common.proto; default: LAZY when UNSPECIFIED)
 	ActivationStrategy common.ActivationStrategy `protobuf:"varint,3,opt,name=activation_strategy,json=activationStrategy,proto3,enum=plexspaces.common.v1.ActivationStrategy" json:"activation_strategy,omitempty"`
@@ -1171,7 +1171,7 @@ type RuntimeConfig struct {
 	SaveWasmApps bool `protobuf:"varint,12,opt,name=save_wasm_apps,json=saveWasmApps,proto3" json:"save_wasm_apps,omitempty"`
 	// Default virtual actor config (idle_timeout, pool size, activation_strategy)
 	//
-	// When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 100,
+	// When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 10000,
 	// activation_strategy LAZY. Used when creating VirtualActorFacet or registering
 	// virtual actor types (WASM, SDK, gRPC fallback).
 	DefaultVirtualActorConfig *DefaultVirtualActorConfig `protobuf:"bytes,13,opt,name=default_virtual_actor_config,json=defaultVirtualActorConfig,proto3" json:"default_virtual_actor_config,omitempty"`

@@ -48,5 +48,6 @@ mod virtual_spawn;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use built_actor::spec_visibility;
 pub(crate) use spawn::mailbox_config_for;
 pub use factory::ActorFactoryImpl;

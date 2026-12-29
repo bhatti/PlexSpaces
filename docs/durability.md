@@ -9,6 +9,7 @@ Code: `crates/journaling/src` (facet, storage), `crates/actor/src/actor_instance
 - [Concepts](#concepts)
 - [Turning durability on](#turning-durability-on)
 - [How a message is journaled and replayed](#how-a-message-is-journaled-and-replayed)
+- [Skipping unchanged messages](#skipping-unchanged-messages)
 - [Side effects with `ctx.run`](#side-effects-with-ctxrun)
 - [Checkpoints, truncation, schema versions](#checkpoints-truncation-schema-versions)
 - [Delivery semantics](#delivery-semantics)
@@ -98,6 +99,22 @@ sequenceDiagram
 If any step fails (incompatible checkpoint, a completed message that no longer replays, storage error), activation fails and the facet stays detached. While a replay runs the actor's replay signal is set, so a behavior can suppress external effects (`ActorReplayHandler` in `replay.rs`).
 
 ---
+
+## Skipping unchanged messages
+
+By default every message is journaled, so a heartbeat that changes nothing still writes two rows. With `journal: "on_change"` the facet holds `MessageReceived` back and writes the message only if:
+
+- the handler ran a `ctx.run` step, or
+- the handler called `ctx.mark_changed()`, or
+- the handler failed.
+
+A kept message is written as one batch (`MessageReceived`, any steps, `MessageProcessed`). Any other message writes nothing, so it also does not count toward the next checkpoint.
+
+With `cache_side_effects: false`, `ctx.run` steps are not journaled, so they do not keep a message either; call `mark_changed()` for such messages.
+
+Recovery replays only journaled messages, so **a handler that changes state without calling `mark_changed()` loses that change after a crash** until the next checkpoint captures the state. Use `on_change` only for actors whose handlers say when they change state; keep `all` otherwise.
+
+On a file SQLite journal one unchanged heartbeat costs about 110 µs and two rows in `all` mode and about 0.2 µs and no rows in `on_change` mode (`actor_bench --sections durable`, see [performance](performance.md#durable-facet-cost-per-message---sections-durable)).
 
 ## Side effects with `ctx.run`
 
@@ -212,6 +229,7 @@ A guest can also keep its own event log and memoize side effects (`wit/plexspace
 | `journal-compact(through)` | Delete events through the sequence; the newest always stays |
 | `is-replaying` | True during crash replay and while the instance is re-created after a message |
 | `side-effect-lookup` / `side-effect-record` / `side-effect-record-failure` | Two-phase memoization |
+| `mark-changed` | Keep this message in a `journal: "on_change"` journal (a side effect does it too); Go `MarkChanged`, Python `mark_changed`, TypeScript `markChanged`, Rust `mark_changed` |
 
 Design decisions:
 
@@ -278,3 +296,4 @@ Config is JSON passed to `DurabilityFacet::new(storage, config, priority)`; it i
 | `state_schema_version` | integer >= 1 | 1 | Stamp on checkpoints |
 | `checkpoint_retention_count` | integer >= 0 | 2 | Checkpoints to keep (`0` = all) |
 | `auto_truncate` | bool | false | Delete entries covered by a checkpoint |
+| `journal` | `"all"` or `"on_change"` | `"all"` | Journal every message, or only messages that changed something (see [Skipping unchanged messages](#skipping-unchanged-messages)) |

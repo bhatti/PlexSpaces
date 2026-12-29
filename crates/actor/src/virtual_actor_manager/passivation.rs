@@ -18,6 +18,7 @@
 
 //! Passivation: LRU eviction and active-instance tracking.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -55,14 +56,12 @@ impl VirtualActorManager {
     ) -> Vec<ActorId> {
         let type_key = self.tracked_type_key(ctx, actor_id).await;
         let max_pool = self.get_max_pool_per_actor_type().await as usize;
-        let tracked = self.tracked_instances(&type_key);
-        if tracked.is_empty() {
+        // The tracked count bounds the evictable count, so below the limit nothing is cloned or
+        // scanned: activation cost stays flat however many instances of the type are active.
+        if self.tracked_count(&type_key) < max_pool {
             return Vec::new();
         }
-
-        // Liveness is read from the actor registry, so no tracking lock is held meanwhile.
-        let (mut candidates, gone) = self.partition_tracked(&type_key, tracked).await;
-        self.untrack(&type_key, gone.iter());
+        let mut candidates = self.evictable_instances(&type_key).await;
         if candidates.len() < max_pool {
             return Vec::new();
         }
@@ -372,47 +371,38 @@ impl VirtualActorManager {
         }
     }
 
-    /// Splits the tracked instances of a type into the ones subject to eviction (live and lazy)
-    /// and the ones that are no longer running.
+    /// Number of instances tracked for `type_key`.
+    fn tracked_count(&self, type_key: &TypeKey) -> usize {
+        lock(&self.registry.active_instances_by_type)
+            .get(type_key)
+            .map_or(0, HashMap::len)
+    }
+
+    /// The tracked instances of a type that eviction may stop, with their access times.
     ///
-    /// Eager and prewarm actors run until explicitly stopped, so they count as neither; only
-    /// lazy (or unspecified) strategies are evictable. Instances without metadata default to
-    /// evictable.
-    async fn partition_tracked(
-        &self,
-        type_key: &TypeKey,
-        tracked: Vec<ActiveInstance>,
-    ) -> (Vec<ActiveInstance>, Vec<ActorId>) {
+    /// Eager and prewarm actors run until explicitly stopped, so they are not evictable; lazy
+    /// (or unspecified) strategies are, and so are instances without metadata. Every stop path
+    /// untracks its actor (`stop_actor`, the termination watcher), so tracking is trusted
+    /// instead of re-reading each instance's liveness. One metadata read lock covers the whole
+    /// scan.
+    async fn evictable_instances(&self, type_key: &TypeKey) -> Vec<ActiveInstance> {
         let ctx = scope_context(&type_key.tenant_id, &type_key.namespace);
-        let mut evictable = Vec::new();
-        let mut gone = Vec::new();
-        for instance in tracked {
-            if !self
-                .actor_registry
-                .is_actor_state_active(&ctx, &instance.actor_id)
-                .await
-            {
-                gone.push(instance.actor_id);
-                continue;
-            }
-            let is_lazy = {
-                let metadata = self.registry.instances.read().await;
+        let tracked = self.tracked_instances(type_key);
+        let metadata = self.registry.instances.read().await;
+        tracked
+            .into_iter()
+            .filter(|instance| {
                 metadata
                     .get(&InstanceKey::new(&ctx, &instance.actor_id))
-                    .map(|m| {
+                    .is_none_or(|m| {
                         matches!(
                             m.activation_strategy(),
                             ActivationStrategy::ActivationStrategyLazy
                                 | ActivationStrategy::ActivationStrategyUnspecified
                         )
                     })
-                    .unwrap_or(true)
-            };
-            if is_lazy {
-                evictable.push(instance);
-            }
-        }
-        (evictable, gone)
+            })
+            .collect()
     }
 
     /// Takes the activation guard of every victim and returns the ones it won. A victim whose
@@ -458,13 +448,19 @@ impl VirtualActorManager {
         let ctx = scope_context(&type_key.tenant_id, &type_key.namespace);
         for (actor_id, guard) in guarded {
             drop(guard);
-            if actor_factory.stop_actor(&ctx, &actor_id).await.is_ok()
-                && tracing::enabled!(tracing::Level::DEBUG)
-            {
-                tracing::debug!(
+            match actor_factory.stop_actor(&ctx, &actor_id).await {
+                Ok(()) if tracing::enabled!(tracing::Level::DEBUG) => tracing::debug!(
                     actor_id = %actor_id,
                     "LRU-evicted virtual actor suspended (metadata preserved for reactivation)"
-                );
+                ),
+                Ok(()) => {}
+                // The victim is already untracked, so a failed stop leaves it running until
+                // its next activation or restart re-tracks it.
+                Err(error) => tracing::warn!(
+                    actor_id = %actor_id,
+                    error = %error,
+                    "Stopping an LRU-evicted virtual actor failed"
+                ),
             }
         }
     }

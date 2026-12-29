@@ -22,7 +22,7 @@
 //! validated here once and turned into the proto [`DurabilityConfig`] the rest of the facet
 //! uses. Invalid values fail activation instead of being silently replaced by defaults.
 
-use crate::{CheckpointConfig, CompressionType, DurabilityConfig};
+use crate::{CheckpointConfig, CompressionType, DurabilityConfig, JournalMode};
 use plexspaces_proto::prost_types;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -82,6 +82,18 @@ fn compression(config: &Value) -> Result<i32, String> {
     }
 }
 
+/// Reads the `journal` key: `"all"` (default) or `"on_change"`.
+fn journal_mode(config: &Value) -> Result<i32, String> {
+    match config.get("journal") {
+        None | Some(Value::Null) => Ok(JournalMode::JournalModeAll as i32),
+        Some(Value::String(mode)) if mode == "all" => Ok(JournalMode::JournalModeAll as i32),
+        Some(Value::String(mode)) if mode == "on_change" => Ok(JournalMode::JournalModeOnChange as i32),
+        Some(other) => Err(format!(
+            "'journal' must be \"all\" or \"on_change\", got {other}"
+        )),
+    }
+}
+
 /// Parses the facet's JSON config into a [`DurabilityConfig`], applying defaults for absent
 /// keys and rejecting invalid ones.
 pub(super) fn parse_config(config: &Value) -> Result<DurabilityConfig, String> {
@@ -108,6 +120,7 @@ pub(super) fn parse_config(config: &Value) -> Result<DurabilityConfig, String> {
         checkpoint_retention_count: unsigned_32(config, "checkpoint_retention_count")?
             .unwrap_or(DEFAULT_RETENTION_COUNT),
         auto_truncate: flag(config, "auto_truncate")?.unwrap_or(false),
+        journal_mode: journal_mode(config)?,
     })
 }
 

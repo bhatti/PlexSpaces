@@ -410,6 +410,20 @@ impl GuestJournal {
         }
     }
 
+    /// Marks the open message as one that changed the actor's state (see
+    /// `SideEffectRecorder::mark_changed`); nothing outside a message.
+    pub fn mark_changed(&self) {
+        let recorder = self
+            .effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorder
+            .clone();
+        if let Some(recorder) = recorder {
+            recorder.mark_changed();
+        }
+    }
+
     /// Journals the outcome of the effect the last lookup asked the guest to run.
     pub async fn record_effect(
         &self,
@@ -666,10 +680,24 @@ mod tests {
         assert_eq!(journal.append(&c, "a", false, "e", vec![]).await, Ok(5));
     }
 
+    #[tokio::test]
+    async fn mark_changed_reaches_the_open_messages_recorder_only() {
+        let journal = journal().await;
+        journal.mark_changed(); // no open message: nothing to mark
+        let recorder = Scripted::new(Ok(SideEffectClaim::Live(SideEffectStep::new(7, 0))));
+        {
+            let _scope = journal.enter_message(Some(recorder.clone()));
+            journal.mark_changed();
+        }
+        journal.mark_changed(); // the scope ended with its message
+        assert_eq!(recorder.changes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// A recorder with a scripted claim result; it keeps what `record` received.
     struct Scripted {
         claim: Mutex<Option<Result<SideEffectClaim, SideEffectError>>>,
         recorded: Mutex<Vec<(String, Result<Vec<u8>, String>)>>,
+        changes: std::sync::atomic::AtomicU32,
     }
 
     impl Scripted {
@@ -677,12 +705,18 @@ mod tests {
             Arc::new(Self {
                 claim: Mutex::new(Some(claim)),
                 recorded: Mutex::default(),
+                changes: Default::default(),
             })
         }
     }
 
     #[async_trait::async_trait]
     impl SideEffectRecorder for Scripted {
+        fn mark_changed(&self) {
+            self.changes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
         async fn claim(&self, _name: &str) -> Result<SideEffectClaim, SideEffectError> {
             self.claim
                 .lock()

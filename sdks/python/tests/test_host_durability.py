@@ -137,6 +137,11 @@ def test_run_side_effect_replayed_success_skips_the_function(durability):
     assert durability.run_side_effect("charge", effect) == b"journaled"
 
 
+def test_mark_changed_reaches_the_host(durability, mock):
+    durability.mark_changed()
+    assert mock._changes == 1
+
+
 def test_run_side_effect_failure_is_recorded_and_reraised(durability):
     def effect():
         raise ValueError("card declined")

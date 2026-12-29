@@ -69,6 +69,7 @@ async fn test_spawn_built_actor_virtual_eager() {
             Arc::new(actor),
             "test".to_string(),
             std::collections::HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             vec![],
         )
         .await;
@@ -125,6 +126,7 @@ async fn test_spawn_built_actor_virtual_lazy() {
             Arc::new(actor),
             "test".to_string(),
             std::collections::HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             vec![],
         )
         .await;
@@ -174,6 +176,7 @@ async fn lazy_virtual_actor_reference_activates_the_actor_on_tell() {
             Arc::new(actor),
             "test".to_string(),
             std::collections::HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             vec![],
         )
         .await
@@ -241,6 +244,7 @@ async fn test_spawn_built_actor_virtual_prewarm() {
             Arc::new(actor),
             "test".to_string(),
             std::collections::HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             vec![],
         )
         .await;
@@ -360,6 +364,45 @@ async fn actor_requiring_operator(name: &str, lazy_virtual: bool) -> plexspaces_
 }
 
 #[tokio::test]
+async fn a_private_spawn_is_reachable_only_from_its_own_namespace() {
+    let service_locator = create_test_service_locator().await;
+    let registry = service_locator.actor_registry().await.unwrap();
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
+    let actor = ActorBuilder::new(Box::new(TestBehavior::new()))
+        .with_name("private-one")
+        .with_namespace("default".to_string())
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
+        .await
+        .unwrap();
+    let spawner =
+        RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let actor_ref = factory
+        .spawn_built_actor_impl(
+            &spawner,
+            Arc::new(actor),
+            "test".to_string(),
+            Default::default(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPrivate,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let id = actor_ref.id().clone();
+    let message = || Message {
+        receiver_id: id.to_string(),
+        payload: vec![1],
+        ..Default::default()
+    };
+
+    let other = RequestContext::new_without_auth("test-tenant".to_string(), "other".to_string());
+    assert!(registry.tell(&other, &id, message()).await.is_err());
+    assert!(registry.tell(&spawner, &id, message()).await.is_ok());
+}
+
+#[tokio::test]
 async fn a_regular_actor_with_an_rbac_facet_is_reachable_only_by_a_user_holding_its_role() {
     let service_locator = create_test_service_locator().await;
     let registry = service_locator.actor_registry().await.unwrap();
@@ -368,7 +411,7 @@ async fn a_regular_actor_with_an_rbac_facet_is_reachable_only_by_a_user_holding_
     let spawner =
         RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
     let actor_ref = factory
-        .spawn_built_actor_impl(&spawner, Arc::new(actor), "test".to_string(), Default::default(), vec![])
+        .spawn_built_actor_impl(&spawner, Arc::new(actor), "test".to_string(), Default::default(), plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic, vec![])
         .await
         .unwrap();
     let id = actor_ref.id().clone();
@@ -402,7 +445,7 @@ async fn a_passivated_virtual_actor_with_an_rbac_facet_is_not_activated_for_a_ca
     let spawner =
         RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
     let actor_ref = factory
-        .spawn_built_actor_impl(&spawner, Arc::new(actor), "test".to_string(), Default::default(), vec![])
+        .spawn_built_actor_impl(&spawner, Arc::new(actor), "test".to_string(), Default::default(), plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic, vec![])
         .await
         .unwrap();
     let id = actor_ref.id().clone();

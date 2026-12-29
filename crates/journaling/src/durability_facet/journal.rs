@@ -50,8 +50,8 @@ impl DurabilityFacet {
         })
     }
 
-    /// Journals a `MessageReceived` entry for `method` before it executes and opens the
-    /// message's side-effect steps.
+    /// Opens the message. In `all` mode its `MessageReceived` entry is written now; in
+    /// `on_change` mode it is held back until the message proves worth journaling.
     pub(super) async fn journal_message_received(
         &self,
         attached: &Attached,
@@ -59,16 +59,21 @@ impl DurabilityFacet {
         args: &[u8],
         headers: &HashMap<String, String>,
     ) -> Result<(), FacetError> {
+        let received = MessageReceived {
+            message_id: ulid::Ulid::new().to_string(),
+            sender_id: String::new(),
+            message_type: method.to_string(),
+            payload: args.to_vec(),
+            metadata: headers.clone(),
+        };
+        if self.journal_on_change {
+            self.context.begin_deferred_message(received);
+            return Ok(());
+        }
         let start = Instant::now();
         let sequence = self
             .context
-            .append(Entry::MessageReceived(MessageReceived {
-                message_id: ulid::Ulid::new().to_string(),
-                sender_id: String::new(),
-                message_type: method.to_string(),
-                payload: args.to_vec(),
-                metadata: headers.clone(),
-            }))
+            .append(Entry::MessageReceived(received))
             .await
             .map_err(journal_error)?;
         attached
@@ -80,12 +85,14 @@ impl DurabilityFacet {
     }
 
     /// Journals the `MessageProcessed` entry that closes the current message and drops its
-    /// side-effect steps, even when journaling fails.
+    /// side-effect steps, even when journaling fails. In `on_change` mode a successful message
+    /// that changed nothing writes no entry at all.
     pub(super) async fn journal_message_processed(
         &self,
         attached: &Attached,
         processed: Processed<'_>,
     ) -> Result<(), FacetError> {
+        let failed = matches!(processed, Processed::Failure(_));
         let (result, error_message) = match processed {
             Processed::Success => (ProcessingResult::ProcessingResultSuccess, String::new()),
             Processed::Failure(error) => {
@@ -94,21 +101,26 @@ impl DurabilityFacet {
         };
         let start = Instant::now();
         // Handlers answer their senders directly, so facets never see a reply payload.
-        let appended = self
+        let written = self
             .context
-            .append(Entry::MessageProcessed(MessageProcessed {
-                message_id: ulid::Ulid::new().to_string(),
-                result: result as i32,
-                error_message,
-                response_payload: Vec::new(),
-            }))
-            .await;
-        self.context.end_message();
-        appended.map_err(journal_error)?;
-        attached
-            .metrics
-            .append_processed
-            .record(start.elapsed().as_secs_f64());
+            .finish_message(
+                MessageProcessed {
+                    message_id: ulid::Ulid::new().to_string(),
+                    result: result as i32,
+                    error_message,
+                    response_payload: Vec::new(),
+                },
+                failed,
+            )
+            .await
+            .map_err(journal_error)?;
+        // A skipped message wrote nothing; recording it would drag the latency histogram to zero.
+        if written {
+            attached
+                .metrics
+                .append_processed
+                .record(start.elapsed().as_secs_f64());
+        }
         Ok(())
     }
 }

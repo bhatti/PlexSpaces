@@ -95,6 +95,10 @@ func (d *Durability) SideEffectRecordFailure(name, message string) error {
 	return hostResultError(hostSideEffectRecordFailure(name, message))
 }
 
+// MarkChanged tells the journal the message being handled changed the actor's state, so an
+// actor journaling "on_change" keeps it for recovery. A side effect keeps its message on its own.
+func (d *Durability) MarkChanged() { hostMarkChanged() }
+
 // RunSideEffect runs fn at most once across replays: a journaled outcome (or failure) is
 // returned instead of running fn. A lookup error, including a replayed
 // "side-effect-failed: ..." one, is returned without running fn.

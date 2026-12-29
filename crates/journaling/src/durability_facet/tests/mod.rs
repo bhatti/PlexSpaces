@@ -21,6 +21,7 @@
 //! `ctx.run` side effects in `side_effects`.
 
 mod faulty;
+mod on_change;
 mod recovery;
 mod side_effects;
 

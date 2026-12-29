@@ -39,7 +39,7 @@ const fStr = (f, s) => fBytes(f, enc.encode(s));
 // ---------------------------------------------------------------------------
 
 function makeHost() {
-  const state = { events: [], last: 0n, replaying: false, effects: new Map(), fail: null };
+  const state = { events: [], last: 0n, replaying: false, effects: new Map(), fail: null, marks: 0 };
   const guard = () => { if (state.fail) throw state.fail; };
   const imports = {
     journalAppend(eventType, data) {
@@ -88,6 +88,7 @@ function makeHost() {
       guard();
       state.effects.set(name, { failure: message });
     },
+    markChanged() { state.marks += 1; },
   };
   return { state, durability: new Durability(imports) };
 }
@@ -167,6 +168,12 @@ describe('Durability side effects', () => {
       (e) => e === boom,
     );
     assert.equal(state.effects.get('charge').failure, 'gateway down');
+  });
+
+  it('markChanged reaches the host', () => {
+    const { durability, state } = makeHost();
+    durability.markChanged();
+    assert.equal(state.marks, 1);
   });
 
   it('a replayed success returns the journaled bytes without running fn', () => {

@@ -200,7 +200,7 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
         base_dir: yaml.base_dir,                       // Set by config_manager::initialize if empty
         wasm_apps_directory: yaml.wasm_apps_directory, // Set by config_manager::initialize if empty
         save_wasm_apps: false,                         // Default: disabled (only for testing)
-        default_virtual_actor_config: None, // Defaults applied in code when None (5m, pool 100, lazy)
+        default_virtual_actor_config: None, // Defaults applied in code when None (5m, pool 10,000, lazy)
         service_links: yaml
             .service_links
             .into_iter()

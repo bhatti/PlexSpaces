@@ -118,6 +118,7 @@ pub use plexspaces_proto::journaling::v1::{
     GetLatestCheckpointRequest,
     GetStatsRequest,
     JournalEntry,
+    JournalMode,
     JournalStats,
     MessageProcessed,
     MessageReceived,

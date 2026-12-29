@@ -35,6 +35,7 @@ fn info() -> SpawnInfo {
         scope: RequestContext::new_without_auth("acme".to_string(), "shop".to_string()),
         actor_type: "cart".to_string(),
         labels: HashMap::from([("tier".to_string(), "gold".to_string())]),
+        visibility: plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
         config: None,
     }
 }

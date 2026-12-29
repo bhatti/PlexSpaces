@@ -64,6 +64,7 @@ impl ActorFactoryImpl {
                 Arc::new(actor),
                 actor_type.to_string(),
                 spawn_spec.labels.clone(),
+                super::built_actor::spec_visibility(spawn_spec.visibility),
                 facets,
             )
             .await?;

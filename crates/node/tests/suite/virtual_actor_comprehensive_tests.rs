@@ -732,6 +732,47 @@ async fn test_passivation_idle_timeout_expiration() {
     assert!(!is_active_after, "Passivated actor should not be active");
 }
 
+/// `ActorBuilder::spawn` (the path the SDK spawn helpers use) honours a lazy virtual facet:
+/// nothing runs until the first message, and the actor passivates once idle.
+#[tokio::test]
+async fn test_builder_spawn_with_lazy_virtual_facet_stays_passive_until_first_message() {
+    let test_db = TestDb::new();
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
+    register_counter_behavior(&node).await;
+    let actor_id = runtime_actor_id("counter-builder-lazy");
+
+    let facet = VirtualActorFacet::new(
+        serde_json::json!({ "idle_timeout": "2s", "activation_strategy": "lazy" }),
+        100,
+    )
+    .unwrap();
+    let actor_ref = ActorBuilder::new(Box::new(CounterActor::new()))
+        .with_name(actor_id.name().to_string())
+        .with_facet(Box::new(facet))
+        .spawn(&messaging_ctx(), node.service_locator().clone())
+        .await
+        .unwrap();
+
+    let (exists, is_active, is_virtual) =
+        check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    assert!(exists && is_virtual, "the spawn registers a virtual actor");
+    assert!(!is_active, "a lazy virtual actor must not run before its first message");
+
+    let msg =
+        create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    actor_ref
+        .ask(&messaging_ctx(), msg, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_virtual_actor_active(&node, &actor_id).await;
+
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(run_passivation_pass(&node).await.len(), 1);
+    let (_, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    assert!(!is_active, "an idle builder-spawned virtual actor passivates");
+}
+
 /// The node's own periodic monitor (not a hand-called pass) passivates an idle actor: the clock
 /// moves, the paused Tokio time reaches the next tick, and the stop is observed as a lifecycle
 /// event, so nothing waits on real time.

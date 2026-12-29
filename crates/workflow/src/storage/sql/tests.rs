@@ -1578,6 +1578,19 @@ fn test_the_database_file_is_read_from_sqlite_connection_strings_like_sqlx_does(
         Some("/var/data/workflow.db")
     );
     assert_eq!(path("sqlite::memory:"), None);
+    assert_eq!(path("sqlite://workflow.db?mode=rwc"), Some("workflow.db"));
+}
+
+#[test]
+fn test_a_connect_option_in_the_connection_string_does_not_name_a_second_file() {
+    let directory = plexspaces_test_utils::test_db::TestDb::new();
+    let file = directory.dir().join("workflow.db");
+    let connection = format!("sqlite://{}?mode=rwc", file.display());
+
+    SqlWorkflowStorage::create_database_file(&connection).unwrap();
+
+    assert!(file.exists());
+    assert!(!directory.dir().join("workflow.db?mode=rwc").exists());
 }
 
 #[test]

@@ -304,6 +304,32 @@ mod idle {
     }
 
     #[tokio::test]
+    async fn eviction_waits_for_the_pool_limit_then_evicts_the_least_recently_used() {
+        let (manager, clock) = create_test_manager_with_clock().await;
+        manager.set_max_pool_per_actor_type(3).await;
+        let factory = Arc::new(StopRecorder::default());
+        let (ctx, oldest) = lazy(&manager, "oldest").await;
+        clock.advance(Duration::from_secs(1));
+        lazy(&manager, "newer").await;
+
+        // Two instances in a pool of three: room for the next activation.
+        let probe = test_actor_id("probe");
+        let evicted = manager
+            .evict_lru_if_needed(&ctx, &probe, Some(factory.as_ref()))
+            .await;
+        assert!(evicted.is_empty() && factory.stopped().is_empty());
+
+        // A third instance fills the pool: the least recently used one makes room.
+        clock.advance(Duration::from_secs(1));
+        lazy(&manager, "newest").await;
+        let evicted = manager
+            .evict_lru_if_needed(&ctx, &probe, Some(factory.as_ref()))
+            .await;
+        assert_eq!(evicted, vec![oldest]);
+        assert_eq!(factory.stopped().len(), 1);
+    }
+
+    #[tokio::test]
     async fn pass_stops_idle_actors_in_their_own_tenant_scope() {
         let (manager, clock) = create_test_manager_with_clock().await;
         // The same actor id in two tenants is two independent instances.

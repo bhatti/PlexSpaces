@@ -78,6 +78,14 @@ func TestIsReplayingAndReplayAppendIsNoop(t *testing.T) {
 	}
 }
 
+func TestMarkChangedReachesTheHost(t *testing.T) {
+	d := newDurability(t)
+	d.MarkChanged()
+	if stubJournal.changes != 1 {
+		t.Fatalf("changes = %d, want 1", stubJournal.changes)
+	}
+}
+
 func TestSideEffectLookupNoneThenSome(t *testing.T) {
 	d := newDurability(t)
 	out, found, err := d.SideEffectLookup("charge")

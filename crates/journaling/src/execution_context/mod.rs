@@ -35,7 +35,10 @@
 //! in flight at the crash may run again (at-least-once), because the process can die between
 //! running the effect and journaling its outcome.
 
-use crate::{Entry, JournalEntry, JournalError, JournalResult, JournalStorage, SideEffectExecuted};
+use crate::{
+    Entry, JournalEntry, JournalError, JournalResult, JournalStorage, MessageProcessed,
+    MessageReceived, SideEffectExecuted,
+};
 use async_trait::async_trait;
 use metrics::Counter;
 use plexspaces_common::RequestContext;
@@ -76,6 +79,11 @@ struct MessageSteps {
     unfinished: bool,
     /// Live steps claimed and not yet recorded, oldest first: a record must name the oldest.
     open: VecDeque<(u32, String)>,
+    /// `MessageReceived` entry held back until the message proves worth journaling (see
+    /// [`ExecutionContextImpl::begin_deferred_message`]); `None` once written or never held.
+    pending: Option<MessageReceived>,
+    /// True once the handler called `mark_changed`.
+    changed: bool,
 }
 
 /// Mutable state, guarded by a short synchronous lock that is never held across an `.await`.
@@ -95,6 +103,8 @@ pub(crate) struct ExecutionContextImpl {
     /// Highest journal sequence allocated so far.
     sequence: AtomicU64,
     state: Mutex<State>,
+    /// Serializes the write of a held-back `MessageReceived` entry (see `flush_pending`).
+    flushing: tokio::sync::Mutex<()>,
 }
 
 impl ExecutionContextImpl {
@@ -104,6 +114,7 @@ impl ExecutionContextImpl {
             storage,
             cache_side_effects,
             sequence: AtomicU64::new(0),
+            flushing: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 actor_id: Arc::from(""),
                 request_ctx: None,
@@ -181,7 +192,100 @@ impl ExecutionContextImpl {
             replaying: false,
             unfinished: false,
             open: VecDeque::new(),
+            pending: None,
+            changed: false,
         });
+    }
+
+    /// Starts a live message whose `MessageReceived` entry is written only if the message turns
+    /// out to matter: a step is claimed, the handler calls `mark_changed`, or it ends in an
+    /// error (see [`Self::finish_message`]). A message that does none of these writes nothing.
+    pub(crate) fn begin_deferred_message(&self, received: MessageReceived) {
+        self.state().message = Some(MessageSteps {
+            sequence: 0,
+            next_step: 0,
+            replayed: VecDeque::new(),
+            replaying: false,
+            unfinished: false,
+            open: VecDeque::new(),
+            pending: Some(received),
+            changed: false,
+        });
+    }
+
+    /// Writes the held-back `MessageReceived` entry, if any, and gives the message its sequence.
+    ///
+    /// The entry stays held until the write succeeds, so a failed flush leaves the message
+    /// intact for the next step or for [`Self::finish_message`]. The async lock makes concurrent
+    /// steps of one handler wait for the first flush instead of claiming with sequence 0.
+    async fn flush_pending(&self) -> JournalResult<()> {
+        let _flushing = self.flushing.lock().await;
+        let pending = self.state().message.as_ref().and_then(|m| m.pending.clone());
+        let Some(received) = pending else {
+            return Ok(());
+        };
+        let sequence = self.append(Entry::MessageReceived(received)).await?;
+        if let Some(message) = self.state().message.as_mut() {
+            message.pending = None;
+            message.sequence = sequence;
+        }
+        Ok(())
+    }
+
+    /// Closes the current message with its `MessageProcessed` entry and drops its steps, even
+    /// when journaling fails.
+    ///
+    /// A message whose `MessageReceived` entry is still held back is written together with its
+    /// `MessageProcessed` entry in one batch when the handler marked it changed or `force` is
+    /// set (a failed message), and not at all otherwise. Returns whether anything was written.
+    pub(crate) async fn finish_message(
+        &self,
+        processed: MessageProcessed,
+        force: bool,
+    ) -> JournalResult<bool> {
+        let (pending, changed) = self
+            .state()
+            .message
+            .as_mut()
+            .map_or((None, false), |m| (m.pending.take(), m.changed));
+        let written = match pending {
+            None => self.append(Entry::MessageProcessed(processed)).await.map(|_| true),
+            Some(received) if changed || force => self
+                .append_all([Entry::MessageReceived(received), Entry::MessageProcessed(processed)])
+                .await
+                .map(|()| true),
+            Some(_) => Ok(false),
+        };
+        self.end_message();
+        written
+    }
+
+    /// Allocates consecutive sequences for `entries` and appends them in one storage call.
+    async fn append_all<const N: usize>(&self, entries: [Entry; N]) -> JournalResult<()> {
+        let (ctx, actor_id, counter) = {
+            let state = self.state();
+            let ctx = state.request_ctx.clone().ok_or(JournalError::NotAttached)?;
+            (ctx, Arc::clone(&state.actor_id), state.entries_appended.clone())
+        };
+        let first = self.sequence.fetch_add(N as u64, Ordering::SeqCst) + 1;
+        let timestamp = Some(prost_types::Timestamp::from(SystemTime::now()));
+        let batch: Vec<JournalEntry> = entries
+            .into_iter()
+            .zip(first..)
+            .map(|(entry, sequence)| JournalEntry {
+                id: ulid::Ulid::new().to_string(),
+                actor_id: actor_id.to_string(),
+                sequence,
+                timestamp: timestamp.clone(),
+                correlation_id: String::new(),
+                entry: Some(entry),
+            })
+            .collect();
+        self.storage.append_batch(&ctx, &batch).await?;
+        if let Some(counter) = counter {
+            counter.increment(N as u64);
+        }
+        Ok(())
     }
 
     /// Starts replaying the message at `sequence` with the `steps` its original run journaled.
@@ -199,6 +303,8 @@ impl ExecutionContextImpl {
             replaying: true,
             unfinished,
             open: VecDeque::new(),
+            pending: None,
+            changed: false,
         });
     }
 
@@ -287,7 +393,15 @@ impl SideEffectRecorder for ExecutionContextImpl {
             // Not journaled: no position to claim, the effect just runs.
             return Ok(SideEffectClaim::Live(SideEffectStep::new(0, 0)));
         }
+        // A step is journaled after its message's arrival, so the arrival is written first.
+        self.flush_pending().await?;
         self.claim_step(name)
+    }
+
+    fn mark_changed(&self) {
+        if let Some(message) = self.state().message.as_mut() {
+            message.changed = true;
+        }
     }
 
     async fn record(

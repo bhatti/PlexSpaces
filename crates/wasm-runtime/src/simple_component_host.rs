@@ -1753,6 +1753,10 @@ impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn mark_changed(&mut self) {
+        self.host_functions.guest_journal().mark_changed();
+    }
 }
 
 /// Channels host implementation for `actor-world` WASM actors.

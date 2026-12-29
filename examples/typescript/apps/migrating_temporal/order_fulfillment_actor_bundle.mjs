@@ -2320,6 +2320,10 @@ var Durability = class {
   sideEffectRecordFailure(name, message) {
     call(() => this.imports.sideEffectRecordFailure(name, message));
   }
+  /** Mark the message being handled as one that changed state (kept by `journal: "on_change"`). */
+  markChanged() {
+    this.imports.markChanged();
+  }
   /**
    * Run `fn` at most once across replays: a journaled outcome or failure is returned or thrown
    * instead. A lookup error (including a replayed "side-effect-failed: ...") is thrown unrun.

@@ -234,7 +234,7 @@ flowchart TD
     I --> C
 ```
 
-Inside `ActorBuilder::spawn` (`crates/actor/src/builder/spawn.rs`): tenant and namespace are fixed from `ctx`; the actor is built; facets are attached once the final id exists; `start` runs; facets are stored in the `FacetManager`; the actor is registered; and a watcher task tears down the registry entry when the actor ends on its own. Spawns that arrive over gRPC, from an application spec, or by virtual activation go through the `ActorFactory` trait (implemented as `ActorFactoryImpl`, framework code) and end in the same instance start. Do not call the factory from application code.
+`ActorBuilder::spawn` (`crates/actor/src/builder/spawn.rs`) fixes tenant and namespace from `ctx`, builds the actor, then hands it to `ActorFactoryImpl::spawn_built_actor_impl`, the one spawn path. That path attaches facets once the final id exists, starts the actor, stores the facets in the `FacetManager`, registers it, and arms a watcher that tears down the registry entry when the actor ends on its own. A `virtual_actor` facet takes the lazy route instead: only metadata is registered, and the first message activates the actor. Spawns that arrive over gRPC, from an application spec, or by virtual activation use the same factory. Do not call the factory from application code.
 
 An app-config.toml tree (from `examples/rust/apps/calculator/app-config.toml`):
 
@@ -359,7 +359,8 @@ A **virtual actor** always has an address but is not always in memory. Message i
 Rules (`crates/actor/src/virtual_actor_manager/`):
 - `idle_timeout` defaults to 5 minutes. The node checks for idle actors every 10 s.
 - `activation_strategy` is `lazy` (default) or `eager`. Only `lazy` actors can be evicted. Eager actors run until you stop them.
-- Per actor type, at most `max_pool_per_actor_type` (default 100) lazy actors stay live. Past that the least recently used is evicted.
+- Per actor type, at most `max_pool_per_actor_type` (default 10,000) lazy actors stay live. Past that the least recently used is evicted.
+- Idle actors are found by a scan every 10 seconds, so an actor passivates between its idle timeout and the timeout plus 10 seconds. The tick is fixed on purpose: the scan already skips actors younger than the shortest idle timeout, and a shorter tick would only add scans.
 - Passivation is a graceful stop. Mail refused during the stop goes to the next incarnation.
 - At most one activation of an id runs at a time. Everything is keyed by tenant.
 - Activation recreates the actor from its registered type, then (if durable) restores its state from checkpoint and journal.

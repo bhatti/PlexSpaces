@@ -35,6 +35,7 @@ export interface DurabilityImports {
   sideEffectLookup(name: string): Uint8Array | undefined;
   sideEffectRecord(name: string, outcome: Uint8Array): void;
   sideEffectRecordFailure(name: string, message: string): void;
+  markChanged(): void;
 }
 
 /** Host failure text: jco throws the actor-error string, or an object carrying it as payload. */
@@ -102,6 +103,11 @@ export class Durability {
   /** Journal that the effect failed; a replay reports the same failure. */
   sideEffectRecordFailure(name: string, message: string): void {
     call(() => this.imports.sideEffectRecordFailure(name, message));
+  }
+
+  /** Mark the message being handled as one that changed state (kept by `journal: "on_change"`). */
+  markChanged(): void {
+    this.imports.markChanged();
   }
 
   /**

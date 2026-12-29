@@ -50,7 +50,9 @@
 //! `ctx.run` steps run every time and are not journaled), `compression` (`CompressionType`
 //! value), `state_schema_version` (default 1), `checkpoint_retention_count` (checkpoints to
 //! keep, default 2, 0 keeps all) and `auto_truncate` (delete journal entries covered by a
-//! checkpoint, default false). Invalid values are rejected when the facet attaches.
+//! checkpoint, default false) and `journal` (`"all"`, the default, or `"on_change"`: write a
+//! message only when its handler ran a `ctx.run` step, called `mark_changed` or failed).
+//! Invalid values are rejected when the facet attaches.
 //!
 //! ## Example
 //! ```rust,no_run
@@ -91,7 +93,7 @@ mod tests;
 use crate::execution_context::ExecutionContextImpl;
 use crate::{
     Checkpoint, CheckpointManager, CheckpointStateAdapter, DurabilityConfig, JournalError,
-    JournalResult, JournalStorage, ReplayHandler, StateLoader,
+    JournalMode, JournalResult, JournalStorage, ReplayHandler, StateLoader,
 };
 use metrics::DurabilityMetrics;
 use plexspaces_common::RequestContext;
@@ -168,6 +170,9 @@ pub struct DurabilityFacet {
     /// `ActorContext` through [`DurabilityFacet::side_effect_recorder`].
     context: Arc<ExecutionContextImpl>,
 
+    /// True when the `journal` config key is `on_change`.
+    journal_on_change: bool,
+
     promises: RwLock<Promises>,
 
     /// Replay handler for deterministic message replay. Implementations carry their own
@@ -203,6 +208,9 @@ impl DurabilityFacet {
     pub fn new(storage: Arc<dyn JournalStorage>, config: Value, priority: i32) -> Self {
         let parsed = config::parse_config(&config);
         let cache_side_effects = parsed.as_ref().map_or(true, |c| c.cache_side_effects);
+        let parsed_on_change = parsed
+            .as_ref()
+            .is_ok_and(|c| c.journal_mode == JournalMode::JournalModeOnChange as i32);
         Self {
             config_value: config,
             priority,
@@ -211,6 +219,7 @@ impl DurabilityFacet {
                 Arc::clone(&storage),
                 cache_side_effects,
             )),
+            journal_on_change: parsed_on_change,
             storage,
             attached: None,
             promises: RwLock::new(Promises::default()),

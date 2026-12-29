@@ -453,6 +453,7 @@ pub async fn spawn_actor_helper(
             Arc::new(actor),
             actor_type_str,
             std::collections::HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             vec![],
         )
         .await

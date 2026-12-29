@@ -161,6 +161,14 @@ impl ActorContext {
             .clone()
     }
 
+    /// Marks the message being handled as one that changed the actor's state, so a durable
+    /// actor journaling `on_change` keeps it for recovery. Without a recorder it does nothing.
+    pub fn mark_changed(&self) {
+        if let Some(recorder) = self.side_effect_recorder() {
+            recorder.mark_changed();
+        }
+    }
+
     /// Removes the installed recorder; later [`ActorContext::run`] calls just run the call.
     pub fn clear_side_effect_recorder(&self) {
         *self
@@ -489,6 +497,39 @@ mod tests {
             "the recorder served the journaled value"
         );
         assert_eq!(*recorder.names.lock().unwrap(), ["call"]);
+    }
+
+    #[tokio::test]
+    async fn mark_changed_reaches_the_installed_recorder_and_is_harmless_without_one() {
+        struct Counting(std::sync::atomic::AtomicU32);
+
+        #[async_trait::async_trait]
+        impl SideEffectRecorder for Counting {
+            async fn claim(&self, _name: &str) -> Result<SideEffectClaim, SideEffectError> {
+                unreachable!("no step runs in this test")
+            }
+
+            async fn record(
+                &self,
+                _step: SideEffectStep,
+                _name: &str,
+                _effect_type: SideEffectType,
+                _outcome: Result<Vec<u8>, String>,
+            ) -> Result<(), SideEffectError> {
+                unreachable!("no step runs in this test")
+            }
+
+            fn mark_changed(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let ctx = context();
+        ctx.mark_changed();
+        let recorder = Arc::new(Counting(Default::default()));
+        ctx.install_side_effect_recorder(recorder.clone());
+        ctx.mark_changed();
+        assert_eq!(recorder.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

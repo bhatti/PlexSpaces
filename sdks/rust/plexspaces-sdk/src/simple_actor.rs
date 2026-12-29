@@ -15,8 +15,8 @@ pub use exports::plexspaces::actor::actor::Guest;
 
 use plexspaces::actor::host_actor::pg_members;
 pub use plexspaces::actor::host_durability::{
-    is_replaying, journal_append, journal_compact, journal_last_sequence, side_effect_lookup,
-    side_effect_record, side_effect_record_failure,
+    is_replaying, journal_append, journal_compact, journal_last_sequence, mark_changed,
+    side_effect_lookup, side_effect_record, side_effect_record_failure,
 };
 use plexspaces::actor::host_durability::{
     journal_append_batch as raw_journal_append_batch, journal_read as raw_journal_read,

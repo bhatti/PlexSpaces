@@ -49,6 +49,20 @@ class CompressionType(betterproto.Enum):
     SNAPPY = 3
 
 
+class JournalMode(betterproto.Enum):
+    """
+    / Which messages the durability facet journals. ALL journals every message, so replay re-runs
+    / each one. ON_CHANGE journals a message only when its handler ran a side-effect step or called
+    / `mark_changed`, so a message that changes nothing (a heartbeat) costs no journal write; a
+    / handler that changes state without saying so loses that change on recovery until the next
+    / checkpoint.
+    """
+
+    UNSPECIFIED = 0
+    ALL = 1
+    ON_CHANGE = 2
+
+
 class JournalErrorCode(betterproto.Enum):
     """Error codes for journal storage operations."""
 
@@ -264,6 +278,9 @@ class DurabilityConfig(betterproto.Message):
 
     auto_truncate: bool = betterproto.bool_field(8)
     """Truncate journal entries covered by a new checkpoint"""
+
+    journal_mode: "JournalMode" = betterproto.enum_field(9)
+    """Which messages are journaled (unspecified = ALL)"""
 
 
 @dataclass(eq=False, repr=False)

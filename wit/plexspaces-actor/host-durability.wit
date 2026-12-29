@@ -38,4 +38,9 @@ interface host-durability {
     side-effect-record: func(name: string, outcome: payload) -> result<_, actor-error>;
     // Journals that the effect failed; a replay reports the same failure.
     side-effect-record-failure: func(name: string, message: string) -> result<_, actor-error>;
+
+    // Marks the message being handled as one that changed the actor's state, so a durability
+    // facet configured `journal: "on_change"` keeps it for recovery. A side effect keeps its
+    // message on its own. Does nothing without such a facet.
+    mark-changed: func();
 }

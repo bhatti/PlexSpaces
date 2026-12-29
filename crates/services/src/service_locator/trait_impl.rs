@@ -58,6 +58,10 @@ impl plexspaces_actor::ServiceLocator for ServiceLocatorImpl {
         ServiceLocatorImpl::get_actor_factory(self).await
     }
 
+    async fn actor_factory_impl(&self) -> Option<Arc<plexspaces_actor::ActorFactoryImpl>> {
+        ServiceLocatorImpl::actor_factory_impl(self).await
+    }
+
     fn is_shutdown_requested(&self) -> bool {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {

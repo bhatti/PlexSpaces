@@ -738,7 +738,7 @@ class DefaultVirtualActorConfig(betterproto.Message):
     """
     Default virtual-actor lifecycle values, used when neither the actor nor the request sets them
      (VirtualActorFacet, actor factory, SDK, WASM app registration). Defaults when unset:
-     idle_timeout 5m, max_pool_per_actor_type 100, activation_strategy LAZY.
+     idle_timeout 5m, max_pool_per_actor_type 10000, activation_strategy LAZY.
     """
 
     idle_timeout: timedelta = betterproto.message_field(1)
@@ -749,7 +749,7 @@ class DefaultVirtualActorConfig(betterproto.Message):
 
     max_pool_per_actor_type: int = betterproto.uint32_field(2)
     """
-    Max instances per actor type (LRU eviction when exceeded). Default: 100
+    Max instances per actor type (LRU eviction when exceeded). Default: 10000
     """
 
     activation_strategy: "__common_v1__.ActivationStrategy" = betterproto.enum_field(3)
@@ -857,7 +857,7 @@ class RuntimeConfig(betterproto.Message):
     """
     Default virtual actor config (idle_timeout, pool size, activation_strategy)
     
-     When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 100,
+     When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 10000,
      activation_strategy LAZY. Used when creating VirtualActorFacet or registering
      virtual actor types (WASM, SDK, gRPC fallback).
     """

@@ -185,6 +185,7 @@ impl ActorFactoryImpl {
             Arc::new(actor),
             actor_type.to_string(),
             HashMap::new(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
             facets,
         )
         .await

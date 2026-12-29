@@ -12812,9 +12812,9 @@
         "maxPoolPerActorType": {
           "type": "integer",
           "format": "int64",
-          "default": "100",
+          "default": "10000",
           "description": "Max instances per actor type (LRU eviction when exceeded)",
-          "title": "Max instances per actor type (LRU eviction when exceeded). Default: 100",
+          "title": "Max instances per actor type (LRU eviction when exceeded). Default: 10000",
           "maximum": 10000,
           "minimum": 1
         },
@@ -19095,7 +19095,7 @@
         },
         "defaultVirtualActorConfig": {
           "$ref": "#/definitions/DefaultVirtualActorConfig",
-          "description": "When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 100,\nactivation_strategy LAZY. Used when creating VirtualActorFacet or registering\nvirtual actor types (WASM, SDK, gRPC fallback).",
+          "description": "When not set, code defaults apply: idle_timeout 5m, max_pool_per_actor_type 10000,\nactivation_strategy LAZY. Used when creating VirtualActorFacet or registering\nvirtual actor types (WASM, SDK, gRPC fallback).",
           "title": "Default virtual actor config (idle_timeout, pool size, activation_strategy)"
         },
         "serviceLinks": {

@@ -85,6 +85,12 @@ pub trait ServiceLocator: Send + Sync {
         None
     }
 
+    /// The node's concrete actor factory. Spawning an already built actor needs the concrete
+    /// type, so the builder reaches the one spawn path through here.
+    async fn actor_factory_impl(&self) -> Option<Arc<crate::ActorFactoryImpl>> {
+        None
+    }
+
     /// True once a node-level shutdown has been requested.
     fn is_shutdown_requested(&self) -> bool;
 

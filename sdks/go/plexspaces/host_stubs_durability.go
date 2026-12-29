@@ -27,6 +27,7 @@ var stubJournal = struct {
 	err       string // returned by every journal and side-effect call when set
 	recordErr string // returned by side-effect record calls only when set
 	effects   map[string]stubEffect
+	changes   int // mark-changed calls
 }{effects: map[string]stubEffect{}}
 
 // resetStubJournal clears the durability stub; ResetStubs calls it.
@@ -39,6 +40,7 @@ func resetStubJournal() {
 	stubJournal.err = ""
 	stubJournal.recordErr = ""
 	stubJournal.effects = map[string]stubEffect{}
+	stubJournal.changes = 0
 }
 
 // appendLocked journals one event; the caller holds the lock and has checked replaying.
@@ -207,6 +209,12 @@ func hostSideEffectRecordFailure(name, message string) string {
 	}
 	stubJournal.effects[name] = stubEffect{failed: true, failure: message}
 	return ""
+}
+
+func hostMarkChanged() {
+	stubJournal.mu.Lock()
+	defer stubJournal.mu.Unlock()
+	stubJournal.changes++
 }
 
 func recordErrorLocked() string {

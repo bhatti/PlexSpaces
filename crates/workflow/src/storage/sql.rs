@@ -344,9 +344,11 @@ impl SqlWorkflowStorage {
         if conn_str.starts_with("sqlite::memory:") {
             return None;
         }
+        // The query (`?mode=rwc`) is a connect option, not part of the file name.
         conn_str
             .strip_prefix("sqlite://")
             .or_else(|| conn_str.strip_prefix("sqlite:"))
+            .map(|path| path.split('?').next().unwrap_or(path))
     }
 
     /// Creates the database file of a file-based `conn_str` and its parent directory, so that

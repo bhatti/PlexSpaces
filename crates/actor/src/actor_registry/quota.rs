@@ -38,7 +38,7 @@ use plexspaces_proto::node::v1::ActorQuota;
 use super::ActorRegistryError;
 
 /// Cap of a node without an `ActorQuota` in its config: finite, never "unlimited".
-pub const DEFAULT_MAX_ACTORS_PER_TENANT: u32 = 100_000;
+pub const DEFAULT_MAX_ACTORS_PER_TENANT: u32 = 1_000_000;
 
 /// The fixed refusal text: no counts and nothing about other tenants.
 pub(super) const ACTOR_QUOTA_REACHED: &str = "the actor limit of the tenant is reached";

@@ -23,7 +23,18 @@ const NODE_ID: &str = "bench-node";
 const IDLE_TIMEOUT: &str = "1s";
 const ACTORS: usize = 500;
 
-pub(crate) async fn passivation(port: u16) -> Value {
+/// Starts a node with the benchmark class registered and `actors` lazy instances of it
+/// registered (none active), with the pool cap lifted so only the pass, not the cap, passivates.
+async fn start_with_instances(
+    port: u16,
+    actors: usize,
+) -> (
+    Arc<plexspaces_node::Node>,
+    String,
+    RequestContext,
+    Arc<plexspaces_actor::VirtualActorManager>,
+    Vec<ActorId>,
+) {
     let (node, db) = start_bench_node(port).await;
     let locator = node.service_locator();
     let scope = RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string());
@@ -43,7 +54,7 @@ pub(crate) async fn passivation(port: u16) -> Value {
     }
     let manager = locator.virtual_actor_manager().await.expect("virtual actor manager");
     // The pool cap evicts the least recently used instance of a type; lift it so the pass, not the cap, passivates.
-    manager.set_max_pool_per_actor_type(ACTORS as u32 * 2).await;
+    manager.set_max_pool_per_actor_type(actors as u32 * 2).await;
     let facet = Facet {
         r#type: "virtual_actor".to_string(),
         config: [("idle_timeout", IDLE_TIMEOUT), ("activation_strategy", "lazy")]
@@ -63,7 +74,7 @@ pub(crate) async fn passivation(port: u16) -> Value {
         .await
         .expect("type registration");
     let ids: Vec<ActorId> =
-        (0..ACTORS).map(|i| ActorId::new(format!("virt-{i}"), CLASS, NAMESPACE, NODE_ID).expect("actor id")).collect();
+        (0..actors).map(|i| ActorId::new(format!("virt-{i}"), CLASS, NAMESPACE, NODE_ID).expect("actor id")).collect();
     for id in &ids {
         let lifecycle = VirtualActorFacet::new(json!({ "idle_timeout": IDLE_TIMEOUT, "activation_strategy": "lazy" }), 100)
             .expect("facet config");
@@ -82,7 +93,12 @@ pub(crate) async fn passivation(port: u16) -> Value {
             .await
             .expect("instance registration");
     }
+    (node, db, scope, manager, ids)
+}
 
+pub(crate) async fn passivation(port: u16) -> Value {
+    let (node, db, scope, manager, ids) = start_with_instances(port, ACTORS).await;
+    let locator = node.service_locator();
     let registry = locator.actor_registry().await.expect("actor registry");
     let ask = |id: &ActorId| {
         let (registry, scope, id) = (registry.clone(), scope.clone(), id.clone());
@@ -134,6 +150,46 @@ pub(crate) fn print(section: &Value) {
             key,
             section[key]["p50_us"].as_f64().unwrap_or(0.0),
             section[key]["p99_us"].as_f64().unwrap_or(0.0)
+        );
+    }
+}
+
+/// Active-instance counts at which the cold activation of one more actor is measured.
+const ACTIVATION_SCALES: [usize; 3] = [100, 1_000, 10_000];
+
+/// Cold activation cost as the number of active actors of one type grows.
+///
+/// Every actor is asked once, in order, so each ask activates an actor while all the earlier ones
+/// are still active. The cost of the last `WINDOW` activations is the cost with about `n` active;
+/// it must stay flat as `n` grows.
+pub(crate) async fn activation(port: u16) -> Value {
+    const WINDOW: usize = 100;
+    let mut scales = Vec::new();
+    for (i, &actors) in ACTIVATION_SCALES.iter().enumerate() {
+        let (node, db, scope, _manager, ids) = start_with_instances(port + i as u16, actors).await;
+        let registry = node.service_locator().actor_registry().await.expect("actor registry");
+        let mut at_scale = Samples::default();
+        for (n, id) in ids.iter().enumerate() {
+            let t = Instant::now();
+            registry.ask(&scope, id, message(vec![0; 16]), Duration::from_secs(30)).await.expect("ask");
+            if n + WINDOW >= actors {
+                at_scale.add(t.elapsed());
+            }
+        }
+        stop_bench_node(node, &db).await;
+        scales.push(json!({ "active": actors, "cold_activation": at_scale.summary() }));
+    }
+    json!({ "scales": scales })
+}
+
+pub(crate) fn print_activation(section: &Value) {
+    println!("\nACTIVATION  (cold ask with N actors of one type already active)");
+    for scale in section["scales"].as_array().into_iter().flatten() {
+        println!(
+            "  active {:>6}  p50 {:>9.1}µs  p99 {:>9.1}µs",
+            scale["active"],
+            scale["cold_activation"]["p50_us"].as_f64().unwrap_or(0.0),
+            scale["cold_activation"]["p99_us"].as_f64().unwrap_or(0.0)
         );
     }
 }

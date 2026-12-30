@@ -478,3 +478,32 @@ async fn a_passivated_virtual_actor_with_an_rbac_facet_is_not_activated_for_a_ca
         "{denied:?}"
     );
 }
+
+#[tokio::test]
+async fn a_spawn_without_a_tenant_is_refused() {
+    let service_locator = create_test_service_locator().await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None).await;
+    let actor = ActorBuilder::new(Box::new(TestBehavior::new()))
+        .with_name("tenantless")
+        .with_namespace("default".to_string())
+        .build(
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            "unassigned",
+        )
+        .await
+        .unwrap();
+    let no_tenant = RequestContext::new_without_auth(String::new(), "default".to_string());
+    let err = factory
+        .spawn_built_actor_impl(
+            &no_tenant,
+            Arc::new(actor),
+            "test".to_string(),
+            Default::default(),
+            plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
+            vec![],
+        )
+        .await
+        .err()
+        .expect("a spawn without a tenant must fail");
+    assert!(err.to_string().contains("requires a tenant"), "{err}");
+}

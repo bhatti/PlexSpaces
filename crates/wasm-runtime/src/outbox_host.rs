@@ -328,6 +328,37 @@ mod tests {
     }
 
     #[test]
+    fn an_actor_keeps_its_scope_and_learned_limit_after_every_other_holder_is_gone() {
+        let scopes = Arc::new(OutboxScopes::default());
+        let host = HostFunctions::new()
+            .with_tenant("tenant-a".into(), "ns".into())
+            .with_outbox_scopes(scopes.clone());
+        let first = host.outbox_scope().unwrap();
+        let permit = first.limiter.try_acquire().unwrap();
+        first.limiter.on_rejection(permit);
+        drop(first);
+
+        let crowd: Vec<_> = (0..3000)
+            .map(|i| {
+                scopes
+                    .outbox_for(&RequestContext::new_without_auth("other".into(), format!("ns-{i}")))
+                    .unwrap()
+            })
+            .collect();
+        drop(crowd);
+
+        assert_eq!(host.outbox_scope().unwrap().limiter.current_limit(), 5);
+        let fresh = HostFunctions::new()
+            .with_tenant("tenant-a".into(), "ns".into())
+            .with_outbox_scopes(scopes);
+        assert_eq!(
+            fresh.outbox_scope().unwrap().limiter.current_limit(),
+            5,
+            "a later actor of the scope joins the learned state"
+        );
+    }
+
+    #[test]
     fn host_functions_without_a_tenant_or_registry_have_no_outbox() {
         let no_tenant = HostFunctions::new().with_outbox_scopes(Arc::new(OutboxScopes::default()));
         assert!(no_tenant

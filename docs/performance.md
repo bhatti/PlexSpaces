@@ -197,6 +197,10 @@ Ordered by expected value for the millions-of-actors goal. Each must pass the sa
 6. **Metrics slot lookup and facet lock per message** are each 3-5%; fold into the structures above rather than as separate fast paths.
 7. **WebSocket and connection scale.** Measure per-connection memory and message cost the same way (a bare tokio-tungstenite baseline and a `tokio+checks` baseline) before changing anything.
 
+### WASM outbox scope lookup
+
+Each WASM actor fetches its (tenant, namespace) outbox scope once and holds it; the registry keeps weak references, so a scope lives exactly as long as one of its actors and its learned AIMD limit is never reset while an actor runs. A dispatch or status call is one atomic read and an `Arc` clone: 4 ns, against 25 ns for a registry lookup (mutex, two hash lookups). Creating and dropping 100,000 scopes, sweeping dead entries as the map grows, takes 100 ms (1 µs each, mostly metric registration). Measured with a throwaway release-mode test (Apple M4 Max, 5M calls, three runs, 1,000 other scopes tracked); the unit tests in `outbox_scopes.rs` and `outbox_host.rs` keep the behaviour.
+
 ### Actor role check on delivery (rbac facet)
 
 The check sits at the top of `dispatch_local_message`: one atomic load, then the map and its lock only on a node that ever registered an `rbac` actor and only for a verified user call. Gate: `actor_bench --sections parity`, released binaries before and after, three alternating runs each. Tell and ask for `actor` and `virtual` at x1 and x8 differ by at most 3% in either direction between the two binaries (for example tell x1 actor 843k, 841k, 856k/s before against 846k, 868k, 853k/s after; ask x1 actor 268k, 249k, 254k/s before against 247k, 255k, 243k/s after), which is inside the run-to-run noise, so nothing was kept or reverted. The cost for an actor that does declare roles (a read lock and one hash lookup per user call) was not measured.

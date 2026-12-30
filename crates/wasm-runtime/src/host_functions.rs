@@ -481,6 +481,9 @@ pub struct HostFunctions {
     pub is_replaying: Arc<std::sync::atomic::AtomicBool>,
     /// Node-wide registry of per-(tenant, namespace) outbox state, injected by the runtime.
     outbox_scopes: Option<Arc<crate::outbox_scopes::OutboxScopes>>,
+    /// This actor's scope, fetched on first use and held for the actor's life so the registry
+    /// never frees it (and its learned limit) while the actor runs.
+    outbox: std::sync::OnceLock<Arc<crate::outbox_scopes::ScopeOutbox>>,
     /// Request context and metric handles of this actor's channel calls, built on first use
     /// for the injected tenant and namespace (see [`HostFunctions::request_context`]).
     channel_state: ChannelHostState,
@@ -522,6 +525,7 @@ impl HostFunctions {
             timer_handles: Arc::new(Mutex::new(Vec::new())),
             is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             outbox_scopes: None,
+            outbox: std::sync::OnceLock::new(),
             channel_state: ChannelHostState::default(),
             guest_journal: crate::guest_journal::GuestJournal::new(None),
         }
@@ -531,11 +535,12 @@ impl HostFunctions {
     ///
     /// Channel calls made through hosts without a tenant are rejected by the channel service.
     /// The cached channel context and metric handles are tied to the tenant, so they are reset
-    /// here.
+    /// here, as is the cached outbox scope.
     pub fn with_tenant(mut self, tenant_id: String, default_namespace: String) -> Self {
         self.tenant_id = tenant_id;
         self.default_namespace = default_namespace;
         self.channel_state = ChannelHostState::default();
+        self.outbox = std::sync::OnceLock::new();
         self
     }
 
@@ -546,6 +551,7 @@ impl HostFunctions {
     pub fn with_grant(mut self, grant: AppGrant) -> Self {
         self.grant = grant;
         self.channel_state = ChannelHostState::default();
+        self.outbox = std::sync::OnceLock::new();
         self
     }
 
@@ -691,6 +697,7 @@ impl HostFunctions {
             timer_handles,
             is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             outbox_scopes: None,
+            outbox: std::sync::OnceLock::new(),
             channel_state: ChannelHostState::default(),
             guest_journal: crate::guest_journal::GuestJournal::new(None),
         }
@@ -1473,19 +1480,22 @@ impl HostFunctions {
 
     /// The outbox state (AIMD limiter, stats, metrics) of this actor's
     /// `(tenant_id, default_namespace)` scope, shared with every other actor of the scope and
-    /// kept across re-instantiations, so one tenant's rejections never throttle another tenant.
+    /// held for the actor's life, so one tenant's rejections never throttle another tenant.
     ///
     /// # Errors
-    /// A message for the guest when no tenant has been injected, no registry is available, or
-    /// the registry is full of scopes in use.
+    /// A message for the guest when no tenant has been injected, or no registry is available.
     pub fn outbox_scope(&self) -> Result<Arc<crate::outbox_scopes::ScopeOutbox>, String> {
+        if let Some(held) = self.outbox.get() {
+            return Ok(held.clone());
+        }
         let scopes = self
             .outbox_scopes
             .as_ref()
             .ok_or_else(|| "outbox unavailable: runtime provides no outbox registry".to_string())?;
-        scopes
+        let found = scopes
             .outbox_for(self.request_context())
-            .map_err(|e| format!("outbox unavailable: {e}"))
+            .map_err(|e| format!("outbox unavailable: {e}"))?;
+        Ok(self.outbox.get_or_init(|| found).clone())
     }
 
     /// Send message to queue via channel service if available

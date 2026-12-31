@@ -171,11 +171,7 @@ pub struct VirtualActorMetadata {
 impl VirtualActorMetadata {
     /// Actor type from the spec identity; empty if the spec has no identity.
     pub fn actor_type(&self) -> &str {
-        self.spec
-            .identity
-            .as_ref()
-            .map(|id| id.actor_type.as_str())
-            .unwrap_or("")
+        actor_type_of(&self.spec)
     }
 
     /// Behavior kind such as "GenServer", or `None` if unset.
@@ -189,22 +185,12 @@ impl VirtualActorMetadata {
 
     /// Facet config as JSON keyed by facet name; `None` if the spec has no facets or they yield an empty config.
     pub fn facet_config(&self) -> Option<serde_json::Value> {
-        use plexspaces_facet::facet_helpers::extract_facet_config_for_registration;
-        if self.spec.facets.is_empty() {
-            return None;
-        }
-        let cfg = extract_facet_config_for_registration(None, Some(&self.spec.facets));
-        if cfg.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-            None
-        } else {
-            Some(cfg)
-        }
+        facet_config_of(&self.spec)
     }
 
     /// Activation strategy from the `virtual_actor` facet config; lazy if absent.
     pub fn activation_strategy(&self) -> ActivationStrategy {
-        let facet_config = self.facet_config().unwrap_or(serde_json::Value::Null);
-        VirtualActorManager::activation_strategy_from_facet_config(&facet_config)
+        activation_strategy_of(&self.spec)
     }
 
     /// Namespace of the spec.
@@ -233,13 +219,172 @@ impl VirtualActorMetadata {
     }
 }
 
-/// An active instance and when it last handled a message; input of LRU eviction.
-#[derive(Clone)]
-pub struct ActiveInstance {
-    /// The actor ID of the active instance.
-    pub actor_id: ActorId,
-    /// Timestamp of the last message processed by this instance.
-    pub last_access: std::time::SystemTime,
+/// Actor type from the spec identity; empty if the spec has no identity.
+fn actor_type_of(spec: &ActorSpawnSpec) -> &str {
+    spec.identity
+        .as_ref()
+        .map(|id| id.actor_type.as_str())
+        .unwrap_or("")
+}
+
+/// Facet config as JSON keyed by facet name; `None` if the spec has no facets or they yield an empty config.
+fn facet_config_of(spec: &ActorSpawnSpec) -> Option<serde_json::Value> {
+    use plexspaces_facet::facet_helpers::extract_facet_config_for_registration;
+    if spec.facets.is_empty() {
+        return None;
+    }
+    let cfg = extract_facet_config_for_registration(None, Some(&spec.facets));
+    if cfg.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        None
+    } else {
+        Some(cfg)
+    }
+}
+
+/// Activation strategy from the `virtual_actor` facet config; lazy if absent.
+fn activation_strategy_of(spec: &ActorSpawnSpec) -> ActivationStrategy {
+    let facet_config = facet_config_of(spec).unwrap_or(serde_json::Value::Null);
+    VirtualActorManager::activation_strategy_from_facet_config(&facet_config)
+}
+
+/// What the manager keeps for one registered instance.
+///
+/// The spec is shared with every instance of the actor type that registered the same one (see
+/// `SharedPool`), so a passivated instance costs a few words instead of its own copy of the facets,
+/// args and labels. `identity.name` is the one per-instance field: it is blank in the shared spec
+/// when the instance name is the actor id's own and is filled in again by [`Self::spec`].
+pub(super) struct InstanceRecord {
+    body: Arc<ActorSpawnSpec>,
+    name_is_instance: bool,
+    /// Read on every pool-limit eviction scan, so derived once here instead of from the facets.
+    activation_strategy: ActivationStrategy,
+    /// Lifecycle facet; `None` for an instance primed from a definition.
+    pub(super) facet: Option<Arc<RwLock<Box<dyn VirtualActorLifecycleFacet>>>>,
+}
+
+impl InstanceRecord {
+    pub(super) fn new(
+        mut spec: ActorSpawnSpec,
+        actor_id: &ActorId,
+        facet: Option<Arc<RwLock<Box<dyn VirtualActorLifecycleFacet>>>>,
+        pool: &SpecPool,
+    ) -> Self {
+        let name_is_instance = spec
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.name == actor_id.name());
+        if name_is_instance {
+            if let Some(identity) = spec.identity.as_mut() {
+                identity.name.clear();
+            }
+        }
+        let key = TypeKey::new(&spec.tenant_id, &spec.namespace, actor_type_of(&spec));
+        let activation_strategy = activation_strategy_of(&spec);
+        Self {
+            body: pool.intern(key, spec),
+            name_is_instance,
+            activation_strategy,
+            facet,
+        }
+    }
+
+    /// The full spec of `actor_id`'s registration.
+    pub(super) fn spec(&self, actor_id: &ActorId) -> ActorSpawnSpec {
+        let mut spec = ActorSpawnSpec::clone(&self.body);
+        if self.name_is_instance {
+            if let Some(identity) = spec.identity.as_mut() {
+                identity.name = actor_id.name().to_string();
+            }
+        }
+        spec
+    }
+
+    /// The metadata of `actor_id`, as handed to activation and callers.
+    pub(super) fn metadata(&self, actor_id: &ActorId) -> VirtualActorMetadata {
+        VirtualActorMetadata {
+            spec: self.spec(actor_id),
+            facet: self.facet.clone(),
+        }
+    }
+
+    /// Actor type of the registration.
+    pub(super) fn actor_type(&self) -> &str {
+        actor_type_of(&self.body)
+    }
+
+    /// The shared spec, for tests of the sharing.
+    #[cfg(test)]
+    pub(super) fn shared_body(&self) -> Arc<ActorSpawnSpec> {
+        Arc::clone(&self.body)
+    }
+
+    /// Activation strategy of the registration; lazy if absent.
+    pub(super) fn activation_strategy(&self) -> ActivationStrategy {
+        self.activation_strategy.clone()
+    }
+}
+
+/// Most distinct values kept per actor type for sharing; instances beyond it keep their own copy.
+/// Bounded so registering never scans more than this many values.
+const MAX_SHARED_PER_TYPE: usize = 8;
+
+/// Values (specs, facet configs) shared between the instances of an actor type, so identical
+/// registrations (the usual case: one behavior, many instances) hold one copy.
+pub(super) struct SharedPool<T> {
+    by_type: std::sync::Mutex<HashMap<TypeKey, Vec<Arc<T>>>>,
+}
+
+impl<T> Default for SharedPool<T> {
+    fn default() -> Self {
+        Self {
+            by_type: std::sync::Mutex::default(),
+        }
+    }
+}
+
+/// Specs shared between instances.
+pub(super) type SpecPool = SharedPool<ActorSpawnSpec>;
+
+impl<T: PartialEq> SharedPool<T> {
+    /// The shared copy equal to `value`, adding `value` when the type has no equal one yet.
+    pub(super) fn intern(&self, key: TypeKey, value: T) -> Arc<T> {
+        let mut by_type = self
+            .by_type
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shared = by_type.entry(key).or_default();
+        // A value only the pool holds belongs to no instance any more.
+        shared.retain(|held| Arc::strong_count(held) > 1);
+        if let Some(equal) = shared.iter().find(|held| ***held == value) {
+            return Arc::clone(equal);
+        }
+        let value = Arc::new(value);
+        if shared.len() < MAX_SHARED_PER_TYPE {
+            shared.push(Arc::clone(&value));
+        }
+        value
+    }
+}
+
+impl<T> SharedPool<T> {
+    /// Number of values held for sharing, for tests of the bound.
+    #[cfg(test)]
+    pub(super) fn shared_count(&self) -> usize {
+        self.by_type
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// Forgets the values of an undeployed namespace of `tenant_id`.
+    pub(super) fn remove_namespace(&self, tenant_id: &str, namespace: &str) {
+        self.by_type
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| !(key.tenant_id == tenant_id && key.namespace == namespace));
+    }
 }
 
 /// Composite key for looking up a named virtual actor definition by tenant, namespace and name.

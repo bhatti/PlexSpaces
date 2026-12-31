@@ -66,7 +66,7 @@ impl DurabilityFacet {
             payload: args.to_vec(),
             metadata: headers.clone(),
         };
-        if self.journal_on_change {
+        if self.journals_on_change() {
             self.context.begin_deferred_message(received);
             return Ok(());
         }

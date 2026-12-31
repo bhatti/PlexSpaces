@@ -24,10 +24,11 @@ const IDLE_TIMEOUT: &str = "1s";
 const ACTORS: usize = 500;
 
 /// Starts a node with the benchmark class registered and `actors` lazy instances of it
-/// registered (none active), with the pool cap lifted so only the pass, not the cap, passivates.
+/// registered (none active) under the per-type pool limit `pool_limit`.
 async fn start_with_instances(
     port: u16,
     actors: usize,
+    pool_limit: u32,
 ) -> (
     Arc<plexspaces_node::Node>,
     String,
@@ -53,8 +54,7 @@ async fn start_with_instances(
             .expect("register class");
     }
     let manager = locator.virtual_actor_manager().await.expect("virtual actor manager");
-    // The pool cap evicts the least recently used instance of a type; lift it so the pass, not the cap, passivates.
-    manager.set_max_pool_per_actor_type(actors as u32 * 2).await;
+    manager.set_max_pool_per_actor_type(pool_limit).await;
     let facet = Facet {
         r#type: "virtual_actor".to_string(),
         config: [("idle_timeout", IDLE_TIMEOUT), ("activation_strategy", "lazy")]
@@ -97,7 +97,7 @@ async fn start_with_instances(
 }
 
 pub(crate) async fn passivation(port: u16) -> Value {
-    let (node, db, scope, manager, ids) = start_with_instances(port, ACTORS).await;
+    let (node, db, scope, manager, ids) = start_with_instances(port, ACTORS, ACTORS as u32 * 2).await;
     let locator = node.service_locator();
     let registry = locator.actor_registry().await.expect("actor registry");
     let ask = |id: &ActorId| {
@@ -166,7 +166,7 @@ pub(crate) async fn activation(port: u16) -> Value {
     const WINDOW: usize = 100;
     let mut scales = Vec::new();
     for (i, &actors) in ACTIVATION_SCALES.iter().enumerate() {
-        let (node, db, scope, _manager, ids) = start_with_instances(port + i as u16, actors).await;
+        let (node, db, scope, _manager, ids) = start_with_instances(port + i as u16, actors, actors as u32 * 2).await;
         let registry = node.service_locator().actor_registry().await.expect("actor registry");
         let mut at_scale = Samples::default();
         for (n, id) in ids.iter().enumerate() {
@@ -179,8 +179,28 @@ pub(crate) async fn activation(port: u16) -> Value {
         stop_bench_node(node, &db).await;
         scales.push(json!({ "active": actors, "cold_activation": at_scale.summary() }));
     }
-    json!({ "scales": scales })
+    // The default pool with its type full: every cold ask also evicts the least recently used
+    // instance, so this is the cost of the eviction scan at the limit.
+    let (node, db, scope, _manager, ids) =
+        start_with_instances(port + ACTIVATION_SCALES.len() as u16, 2 * AT_LIMIT, AT_LIMIT as u32).await;
+    let registry = node.service_locator().actor_registry().await.expect("actor registry");
+    let mut at_limit = Samples::default();
+    for (n, id) in ids.iter().enumerate() {
+        let t = Instant::now();
+        registry.ask(&scope, id, message(vec![0; 16]), Duration::from_secs(30)).await.expect("ask");
+        if n >= AT_LIMIT && n < AT_LIMIT + WINDOW {
+            at_limit.add(t.elapsed());
+        }
+    }
+    stop_bench_node(node, &db).await;
+    json!({
+        "scales": scales,
+        "at_limit": { "pool_limit": AT_LIMIT, "cold_activation": at_limit.summary() },
+    })
 }
+
+/// Pool limit of the at-limit activation case; the type has twice as many instances.
+const AT_LIMIT: usize = 10_000;
 
 pub(crate) fn print_activation(section: &Value) {
     println!("\nACTIVATION  (cold ask with N actors of one type already active)");
@@ -191,5 +211,85 @@ pub(crate) fn print_activation(section: &Value) {
             scale["cold_activation"]["p50_us"].as_f64().unwrap_or(0.0),
             scale["cold_activation"]["p99_us"].as_f64().unwrap_or(0.0)
         );
+    }
+    let at_limit = &section["at_limit"];
+    println!(
+        "  at the pool limit of {}  p50 {:>9.1}µs  p99 {:>9.1}µs  (each ask also evicts)",
+        at_limit["pool_limit"],
+        at_limit["cold_activation"]["p50_us"].as_f64().unwrap_or(0.0),
+        at_limit["cold_activation"]["p99_us"].as_f64().unwrap_or(0.0)
+    );
+}
+
+/// Lazy virtual actors spawned through the production path (`spawn_with_facets`), the way an
+/// application creates per-node actors: RSS and, with `--features heap-profile`, live heap bytes
+/// per passive actor. The node is leaked so the heap profile written at exit still holds the
+/// registrations, grouped by allocation site.
+pub(crate) async fn footprint_passive(port: u16, actors: usize) -> Value {
+    let (node, _db) = start_bench_node(port).await;
+    let node = Box::leak(Box::new(node));
+    let locator = node.service_locator();
+    let scope = RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string());
+    let shared = Shared::new();
+    locator
+        .get_behavior_registry()
+        .await
+        .expect("behavior registry")
+        .register_simple(&scope, NAMESPACE, CLASS.to_string(), move || {
+            let shared = shared.clone();
+            async move { Ok(Box::new(BenchActor { shared }) as Box<dyn plexspaces_actor::Actor>) }
+        })
+        .await
+        .expect("register class");
+    locator
+        .virtual_actor_manager()
+        .await
+        .expect("virtual actor manager")
+        .set_max_pool_per_actor_type(u32::MAX)
+        .await;
+
+    let rss_before = rss_bytes();
+    let heap_before = live_heap_bytes();
+    for i in 0..actors {
+        let facet = VirtualActorFacet::new(json!({ "idle_timeout": "5m", "activation_strategy": "lazy" }), 100)
+            .expect("facet config");
+        plexspaces_sdk::spawn_with_facets(
+            &scope,
+            locator.clone(),
+            format!("node-{i}"),
+            NAMESPACE,
+            BenchActor { shared: Shared::new() },
+            vec![Box::new(facet)],
+        )
+        .await
+        .expect("lazy spawn");
+    }
+    let rss_after = rss_bytes();
+    let heap_after = live_heap_bytes();
+    json!({
+        "actors": actors,
+        "rss_bytes_per_actor": rss_after.saturating_sub(rss_before) as f64 / actors as f64,
+        "heap_bytes_per_actor": heap_after.map(|after| after.saturating_sub(heap_before.unwrap_or(0)) as f64 / actors as f64),
+    })
+}
+
+/// Live heap bytes of the allocation-site profiler; `None` in builds without `heap-profile`.
+fn live_heap_bytes() -> Option<u64> {
+    #[cfg(feature = "heap-profile")]
+    {
+        Some(dhat::HeapStats::get().curr_bytes as u64)
+    }
+    #[cfg(not(feature = "heap-profile"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn print_footprint_passive(section: &Value) {
+    println!("\nPASSIVE FOOTPRINT  ({} lazy virtual actors, production spawn path)", section["actors"]);
+    println!("  RSS  {:>8.0} B/actor", section["rss_bytes_per_actor"].as_f64().unwrap_or(0.0));
+    match section["heap_bytes_per_actor"].as_f64() {
+        Some(heap) => println!("  heap {heap:>8.0} B/actor (live, from the heap profile)"),
+        None => println!("  heap (build with --no-default-features --features heap-profile for per-site bytes)"),
     }
 }

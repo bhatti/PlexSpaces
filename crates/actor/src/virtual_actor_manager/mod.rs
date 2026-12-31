@@ -67,6 +67,6 @@ pub use activation_guard::{
 pub use manager::VirtualActorManager;
 pub use passivation::AccessHandle;
 pub use types::{
-    ActiveInstance, VirtualActorError, VirtualActorMetadata, VirtualActorNamespaceCleanup,
+    VirtualActorError, VirtualActorMetadata, VirtualActorNamespaceCleanup,
 };
 pub use wasm_payload::wasm_init_payload;

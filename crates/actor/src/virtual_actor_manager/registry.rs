@@ -26,7 +26,9 @@ use dashmap::DashMap;
 use plexspaces_proto::common::v1::Message;
 use tokio::sync::RwLock;
 
-use super::types::{InstanceKey, TypeKey, VirtualActorDefinitionKey, VirtualActorMetadata};
+use super::types::{
+    InstanceKey, InstanceRecord, SharedPool, SpecPool, TypeKey, VirtualActorDefinitionKey, VirtualActorMetadata,
+};
 use crate::ActorId;
 use plexspaces_common::{RequestContext, DEFAULT_IDLE_TIMEOUT_SECONDS};
 
@@ -48,11 +50,24 @@ pub(super) type PendingActivations = Arc<Mutex<HashMap<InstanceKey, Vec<PendingM
 /// Atomic, so the delivery path refreshes it without taking a write lock.
 pub(super) type AccessStamp = Arc<AtomicU64>;
 
+/// An active instance as the LRU tracking holds it.
+pub(super) struct TrackedInstance {
+    /// Last access, refreshed by deliveries.
+    pub(super) stamp: AccessStamp,
+    /// Whether eviction may stop it (lazy strategy), read once at activation so the scan at a
+    /// full pool needs no metadata lookup per instance.
+    pub(super) evictable: bool,
+}
+
 /// State of the virtual actor manager. Every map is keyed by tenant, so one tenant's
 /// registrations, queued messages and LRU tracking are invisible to every other tenant.
 pub(super) struct VirtualActorRegistry {
-    /// Per-instance metadata (spec, lifecycle facet, last deactivation).
-    pub(super) instances: RwLock<HashMap<InstanceKey, VirtualActorMetadata>>,
+    /// Per-instance record: shared spec, instance-name flag, lifecycle facet.
+    pub(super) instances: RwLock<HashMap<InstanceKey, InstanceRecord>>,
+    /// Specs shared between the instances of a type.
+    pub(super) spec_pool: SpecPool,
+    /// Virtual actor facet configs shared between the instances of a type.
+    pub(super) facet_config_pool: SharedPool<serde_json::Value>,
     /// Messages queued while an instance activates, with the caller context of each.
     pub(super) pending_activations: PendingActivations,
     /// Source of the unique slots of queued messages.
@@ -70,7 +85,7 @@ pub(super) struct VirtualActorRegistry {
     pub(super) named_actor_types: RwLock<HashSet<TypeKey>>,
     /// Active instances per type with their access stamps, for LRU eviction. Keyed by actor id,
     /// so tracking and untracking an instance are O(1) however many share the type.
-    pub(super) active_instances_by_type: Mutex<HashMap<TypeKey, HashMap<ActorId, AccessStamp>>>,
+    pub(super) active_instances_by_type: Mutex<HashMap<TypeKey, HashMap<ActorId, TrackedInstance>>>,
     /// The same access stamps by instance, so a delivery refreshes its stamp with one lookup.
     pub(super) access_stamps: DashMap<InstanceKey, AccessStamp>,
     /// Lower bound of the idle timeout of every registered instance, in milliseconds: the
@@ -83,6 +98,8 @@ impl VirtualActorRegistry {
     pub(super) fn new() -> Self {
         Self {
             instances: RwLock::new(HashMap::new()),
+            spec_pool: SpecPool::default(),
+            facet_config_pool: SharedPool::default(),
             pending_activations: Arc::default(),
             next_pending_slot: AtomicU64::new(0),
             successor_drains: Mutex::new(HashSet::new()),

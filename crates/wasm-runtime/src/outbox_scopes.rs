@@ -7,8 +7,8 @@
 //!
 //! ## Why
 //! The AIMD concurrency limit must reflect how the *scope's* downstream behaves, so rejections
-//! seen by one actor lower the limit for its peers and the learned limit survives actor
-//! re-instantiation, while another tenant's dispatches stay unaffected. Stats served to guests
+//! seen by one actor lower the limit for its peers and the learned limit survives
+//! for as long as any actor of the scope is alive, while another tenant's dispatches stay unaffected. Stats served to guests
 //! (`outbox_status`) are scoped the same way, so a guest never sees another tenant's traffic.
 //!
 //! ## Ownership
@@ -107,7 +107,7 @@ impl ScopeOutbox {
         self.accepted.fetch_add(accepted, Ordering::Relaxed);
         self.queued.fetch_add(queued, Ordering::Relaxed);
         self.rejected
-            .fetch_add(total - accepted - queued, Ordering::Relaxed);
+            .fetch_add(total.saturating_sub(accepted).saturating_sub(queued), Ordering::Relaxed);
         self.metrics.dispatch_success.increment(accepted);
     }
 

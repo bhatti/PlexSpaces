@@ -359,10 +359,11 @@ A **virtual actor** always has an address but is not always in memory. Message i
 Rules (`crates/actor/src/virtual_actor_manager/`):
 - `idle_timeout` defaults to 5 minutes. The node checks for idle actors every 10 s.
 - `activation_strategy` is `lazy` (default) or `eager`. Only `lazy` actors can be evicted. Eager actors run until you stop them.
-- Per actor type, at most `max_pool_per_actor_type` (default 10,000) lazy actors stay live. Past that the least recently used is evicted.
+- Per actor type, at most `max_pool_per_actor_type` (default 10,000) lazy actors stay live. Past that the least recently used is evicted, which makes an activation about 4x slower (about 150 µs against 40 µs) while the pool stays full.
 - Idle actors are found by a scan every 10 seconds, so an actor passivates between its idle timeout and the timeout plus 10 seconds. The tick is fixed on purpose: the scan already skips actors younger than the shortest idle timeout, and a shorter tick would only add scans.
 - Passivation is a graceful stop. Mail refused during the stop goes to the next incarnation.
 - At most one activation of an id runs at a time. Everything is keyed by tenant.
+- A passivated (or never activated) instance costs about 0.7-0.9 KB of heap: its id, a pointer to a spec and a lifecycle facet config that every instance of the type with the same registration shares (at most 8 distinct per type; more keep their own copy), and its registry and index entries. A million passive actors take under 1 GB. Instances with different args or labels cost more, because those differ per instance.
 - Activation recreates the actor from its registered type, then (if durable) restores its state from checkpoint and journal.
 
 **Object registry** (`crates/actor/src/object_registry/`) is the cluster directory of "where is X". Each entry records the object's type, id and the gRPC address of its node, scoped by tenant and namespace. An optional alias (for example `{actor_type}:{name}:{namespace}:{tenant_id}`) guards against duplicate spawns. Backends: SQLite, PostgreSQL, DynamoDB.

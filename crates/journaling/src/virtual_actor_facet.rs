@@ -59,7 +59,7 @@ use plexspaces_facet::{
     priority_from_config, ExitReason, Facet, FacetError, FacetFactory, FacetMetadata,
 };
 use serde_json::Value;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
@@ -99,7 +99,9 @@ impl Counters {
 /// Lifecycle state sits behind one `std::sync::Mutex` that is never held across an `.await`.
 #[derive(Debug)]
 pub struct VirtualActorFacet {
-    config: Value,
+    /// Shared by the instances of an actor type that carry the same config (see
+    /// [`VirtualActorFacet::with_shared_config`]).
+    config: Arc<Value>,
     priority: i32,
     actor_id: Option<String>,
     idle_timeout: Duration,
@@ -115,6 +117,12 @@ impl VirtualActorFacet {
     /// such as `"30s"`, `"5m"` or `"1h"`; a misconfigured timeout must not silently become the
     /// default.
     pub fn new(config: Value, priority: i32) -> Result<Self, FacetError> {
+        Self::with_shared_config(Arc::new(config), priority)
+    }
+
+    /// Like [`Self::new`] for a config that other facets of the same actor type share, so a
+    /// million passivated actors hold one copy of it instead of one each.
+    pub fn with_shared_config(config: Arc<Value>, priority: i32) -> Result<Self, FacetError> {
         let idle_timeout = match config.get("idle_timeout") {
             None | Some(Value::Null) => Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS),
             Some(Value::String(text)) => parse_duration(text).map_err(|e| {
@@ -250,7 +258,7 @@ impl Facet for VirtualActorFacet {
     }
 
     fn get_config(&self) -> Value {
-        self.config.clone()
+        Value::clone(&self.config)
     }
 
     fn get_priority(&self) -> i32 {
@@ -431,5 +439,15 @@ mod tests {
         let metadata = VirtualActorFacetFactory.metadata();
         assert_eq!(metadata.facet_type, "virtual_actor");
         assert_eq!(metadata.priority, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY);
+    }
+
+    #[test]
+    fn a_shared_config_is_held_once_and_read_back_whole() {
+        let config = Arc::new(serde_json::json!({"idle_timeout": "30s", "activation_strategy": "eager"}));
+        let first = VirtualActorFacet::with_shared_config(Arc::clone(&config), 100).unwrap();
+        let second = VirtualActorFacet::with_shared_config(Arc::clone(&config), 100).unwrap();
+        assert_eq!(Arc::strong_count(&config), 3);
+        assert_eq!(first.get_config(), *config);
+        assert_eq!(second.get_config(), *config);
     }
 }

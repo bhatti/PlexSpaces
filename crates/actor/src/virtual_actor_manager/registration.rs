@@ -25,7 +25,7 @@ use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use tokio::sync::RwLock;
 
 use super::manager::VirtualActorManager;
-use super::types::{InstanceKey, TypeKey, VirtualActorError, VirtualActorMetadata};
+use super::types::{InstanceKey, InstanceRecord, TypeKey, VirtualActorError, VirtualActorMetadata};
 use crate::virtual_actor_lifecycle_facet::VirtualActorLifecycleFacet;
 use crate::{ActorId, RequestContext, RequestContextExt};
 
@@ -71,7 +71,7 @@ impl VirtualActorManager {
         let key = InstanceKey::new(ctx, &actor_id);
         let existing_instance_spec = {
             let instances = self.registry.instances.read().await;
-            instances.get(&key).map(|m| m.spec.clone())
+            instances.get(&key).map(|record| record.spec(&actor_id))
         };
         let type_spec = {
             let types = self.registry.types.read().await;
@@ -91,13 +91,13 @@ impl VirtualActorManager {
             .shortest_idle_timeout_ms
             .fetch_min(idle_timeout_ms, std::sync::atomic::Ordering::Relaxed);
 
-        self.registry.instances.write().await.insert(
-            key,
-            VirtualActorMetadata {
-                spec: merged_spec,
-                facet: Some(facet),
-            },
+        let record = InstanceRecord::new(
+            merged_spec,
+            &actor_id,
+            Some(facet),
+            &self.registry.spec_pool,
         );
+        self.registry.instances.write().await.insert(key, record);
         Ok(())
     }
 
@@ -113,14 +113,16 @@ impl VirtualActorManager {
         actor_id: &ActorId,
         definition: &VirtualActorMetadata,
     ) {
+        let key = InstanceKey::new(ctx, actor_id);
         let mut instances = self.registry.instances.write().await;
-        let entry = instances
-            .entry(InstanceKey::new(ctx, actor_id))
-            .or_insert_with(|| VirtualActorMetadata {
-                spec: definition.spec.clone(),
-                facet: None,
-            });
-        entry.spec = definition.spec.clone();
+        let facet = instances.get(&key).and_then(|record| record.facet.clone());
+        let record = InstanceRecord::new(
+            definition.spec.clone(),
+            actor_id,
+            facet,
+            &self.registry.spec_pool,
+        );
+        instances.insert(key, record);
     }
 
     /// Returns whether `actor_id` is registered as a virtual actor in the tenant of `ctx`.
@@ -306,6 +308,21 @@ impl VirtualActorManager {
         self.registry.types.read().await.contains_key(&key)
     }
 
+    /// The shared copy of a virtual actor facet config of `actor_type` in the tenant of `ctx`
+    /// and `namespace`, so the lifecycle facets of its instances hold one copy of it.
+    pub fn share_facet_config(
+        &self,
+        ctx: &RequestContext,
+        namespace: &str,
+        actor_type: &str,
+        config: serde_json::Value,
+    ) -> Arc<serde_json::Value> {
+        self.registry.facet_config_pool.intern(
+            TypeKey::new(ctx.tenant_id(), namespace, actor_type),
+            config,
+        )
+    }
+
     /// Returns the instance metadata of `actor_id` in the tenant of `ctx`; used to rebuild
     /// suspended actors.
     pub async fn get_metadata(
@@ -314,7 +331,9 @@ impl VirtualActorManager {
         actor_id: &ActorId,
     ) -> Option<VirtualActorMetadata> {
         let instances = self.registry.instances.read().await;
-        instances.get(&InstanceKey::new(ctx, actor_id)).cloned()
+        instances
+            .get(&InstanceKey::new(ctx, actor_id))
+            .map(|record| record.metadata(actor_id))
     }
 }
 

@@ -141,8 +141,16 @@ async fn bind_virtual_metadata(
     // The manager's idle check reads the timeout from this facet, so it must carry the one the
     // actor was configured with, not a default.
     let lifecycle_facet = virtual_actor_facet_to_lifecycle_facet(
-        VirtualActorFacet::new(facet_config, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY)
-            .map_err(|e| FactoryError::Other(e.to_string()))?,
+        VirtualActorFacet::with_shared_config(
+            manager.share_facet_config(
+                &info.scope,
+                info.id.namespace(),
+                &info.actor_type,
+                facet_config,
+            ),
+            VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
+        )
+        .map_err(|e| FactoryError::Other(e.to_string()))?,
     );
     let facet = Arc::new(RwLock::new(lifecycle_facet));
 

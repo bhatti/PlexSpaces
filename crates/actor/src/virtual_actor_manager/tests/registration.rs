@@ -654,3 +654,216 @@ async fn registering_in_another_tenant_is_refused_without_naming_it() {
     assert!(text.contains("Tenant isolation violation"), "{text}");
     assert!(!text.contains("victim-tenant"), "{text}");
 }
+
+/// Registers `name` with the spec of `spec_for(name)` and returns the shared copy it holds.
+async fn register_named(
+    manager: &crate::VirtualActorManager,
+    tenant: &str,
+    name: &str,
+    mut spec: ActorSpawnSpec,
+) {
+    spec.identity = Some(ActorIdentity {
+        name: name.to_string(),
+        actor_type: "gen_server".to_string(),
+    });
+    manager
+        .register(
+            &scope(tenant),
+            test_actor_id(name),
+            create_test_virtual_actor_facet(),
+            spec,
+        )
+        .await
+        .unwrap();
+}
+
+fn body_of(
+    manager: &crate::VirtualActorManager,
+    tenant: &str,
+    name: &str,
+) -> std::sync::Arc<ActorSpawnSpec> {
+    let instances = manager.registry.instances.try_read().unwrap();
+    instances
+        .get(&crate::virtual_actor_manager::types::InstanceKey::for_tenant(
+            tenant,
+            &test_actor_id(name),
+        ))
+        .unwrap()
+        .shared_body()
+}
+
+#[tokio::test]
+async fn instances_registered_with_the_same_spec_share_one_copy_and_keep_their_own_name() {
+    let manager = create_test_manager().await;
+    let spec = ActorSpawnSpec {
+        namespace: "namespace".to_string(),
+        tenant_id: TEST_TENANT.to_string(),
+        behavior_kind: "GenServer".to_string(),
+        labels: HashMap::from([("tier".to_string(), "edge".to_string())]),
+        ..Default::default()
+    };
+    for name in ["node-1", "node-2", "node-3"] {
+        register_named(&manager, TEST_TENANT, name, spec.clone()).await;
+    }
+
+    assert!(std::sync::Arc::ptr_eq(
+        &body_of(&manager, TEST_TENANT, "node-1"),
+        &body_of(&manager, TEST_TENANT, "node-3"),
+    ));
+    for name in ["node-1", "node-2", "node-3"] {
+        let metadata = manager
+            .get_metadata(&test_ctx(), &test_actor_id(name))
+            .await
+            .unwrap();
+        assert_eq!(metadata.spec.identity.unwrap().name, name);
+        assert_eq!(metadata.spec.labels["tier"], "edge");
+        assert_eq!(metadata.spec.behavior_kind, "GenServer");
+    }
+}
+
+#[tokio::test]
+async fn instances_with_different_specs_do_not_share() {
+    let manager = create_test_manager().await;
+    let base = ActorSpawnSpec {
+        namespace: "namespace".to_string(),
+        tenant_id: TEST_TENANT.to_string(),
+        ..Default::default()
+    };
+    let mut other = base.clone();
+    other.args.insert("mode".to_string(), "fast".to_string());
+    register_named(&manager, TEST_TENANT, "a", base).await;
+    register_named(&manager, TEST_TENANT, "b", other).await;
+
+    assert!(!std::sync::Arc::ptr_eq(
+        &body_of(&manager, TEST_TENANT, "a"),
+        &body_of(&manager, TEST_TENANT, "b"),
+    ));
+    let b = manager
+        .get_metadata(&test_ctx(), &test_actor_id("b"))
+        .await
+        .unwrap();
+    assert_eq!(b.spec.args["mode"], "fast");
+    let a = manager
+        .get_metadata(&test_ctx(), &test_actor_id("a"))
+        .await
+        .unwrap();
+    assert!(a.spec.args.is_empty());
+}
+
+#[tokio::test]
+async fn a_type_keeps_at_most_a_bounded_number_of_shared_specs() {
+    let manager = create_test_manager().await;
+    for i in 0..20 {
+        let mut spec = ActorSpawnSpec {
+            namespace: "namespace".to_string(),
+            tenant_id: TEST_TENANT.to_string(),
+            ..Default::default()
+        };
+        spec.args.insert("i".to_string(), i.to_string());
+        register_named(&manager, TEST_TENANT, &format!("n{i}"), spec).await;
+    }
+    for i in 0..20 {
+        let metadata = manager
+            .get_metadata(&test_ctx(), &test_actor_id(&format!("n{i}")))
+            .await
+            .unwrap();
+        assert_eq!(metadata.spec.args["i"], i.to_string(), "every spec reads back whole");
+    }
+    assert!(manager.registry.spec_pool.shared_count() <= 8);
+}
+
+#[tokio::test]
+async fn tenants_never_share_a_spec() {
+    let manager = create_test_manager().await;
+    for tenant in ["tenant-a", "tenant-b"] {
+        let spec = ActorSpawnSpec {
+            namespace: "namespace".to_string(),
+            tenant_id: tenant.to_string(),
+            ..Default::default()
+        };
+        register_named(&manager, tenant, "same", spec).await;
+    }
+    assert!(!std::sync::Arc::ptr_eq(
+        &body_of(&manager, "tenant-a", "same"),
+        &body_of(&manager, "tenant-b", "same"),
+    ));
+}
+
+#[tokio::test]
+async fn equal_facet_configs_of_a_type_share_one_copy_and_tenants_never_do() {
+    let manager = create_test_manager().await;
+    let config = || serde_json::json!({ "idle_timeout": "5m", "activation_strategy": "lazy" });
+    let share = |tenant: &str, config| manager.share_facet_config(&scope(tenant), "namespace", "gen_server", config);
+
+    let first = share(TEST_TENANT, config());
+    let second = share(TEST_TENANT, config());
+    let other_tenant = share("tenant-b", config());
+    let different = share(TEST_TENANT, serde_json::json!({ "idle_timeout": "1h" }));
+
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert!(!std::sync::Arc::ptr_eq(&first, &other_tenant));
+    assert!(!std::sync::Arc::ptr_eq(&first, &different));
+    assert_eq!(*different, serde_json::json!({ "idle_timeout": "1h" }));
+}
+
+#[tokio::test]
+async fn a_declaration_name_that_differs_from_the_actor_id_survives_sharing_and_priming() {
+    let manager = create_test_manager().await;
+    let ctx = test_ctx();
+    let mut definition = test_spec("gen_server", "namespace", TEST_TENANT);
+    definition.identity.as_mut().unwrap().name = "ephemeral".to_string();
+    definition.args.insert("k".to_string(), "v".to_string());
+    manager
+        .register_virtual_actor_definition(definition)
+        .await
+        .unwrap();
+    let definition = manager
+        .get_virtual_actor_definition(&ctx, "namespace", "ephemeral")
+        .await
+        .unwrap();
+
+    let facet = create_test_virtual_actor_facet();
+    let id = test_actor_id("cart-1");
+    manager
+        .register(&ctx, id.clone(), facet.clone(), definition.spec.clone())
+        .await
+        .unwrap();
+    manager
+        .prime_instance_from_definition(&ctx, &id, &definition)
+        .await;
+
+    let metadata = manager.get_metadata(&ctx, &id).await.unwrap();
+    assert_eq!(metadata.spec.identity.unwrap().name, "ephemeral");
+    assert_eq!(metadata.spec.args["k"], "v");
+    assert!(
+        std::sync::Arc::ptr_eq(&metadata.facet.expect("priming keeps the facet"), &facet),
+        "priming keeps the registered facet"
+    );
+}
+
+#[tokio::test]
+async fn the_shared_pools_drop_values_no_instance_holds_and_forget_an_undeployed_namespace() {
+    let manager = create_test_manager().await;
+    let ctx = test_ctx();
+    let spec = ActorSpawnSpec {
+        namespace: "namespace".to_string(),
+        tenant_id: TEST_TENANT.to_string(),
+        ..Default::default()
+    };
+    register_named(&manager, TEST_TENANT, "a", spec.clone()).await;
+    let held = manager.share_facet_config(&ctx, "namespace", "gen_server", serde_json::json!({"x": 1}));
+    assert_eq!(manager.registry.spec_pool.shared_count(), 1);
+    assert_eq!(manager.registry.facet_config_pool.shared_count(), 1);
+
+    // A different spec replaces the unreferenced one only after the first is no longer held.
+    let mut other = spec.clone();
+    other.args.insert("m".to_string(), "1".to_string());
+    manager.registry.instances.write().await.clear();
+    register_named(&manager, TEST_TENANT, "b", other).await;
+    assert_eq!(manager.registry.spec_pool.shared_count(), 1, "the dropped spec was pruned");
+    drop(held);
+
+    manager.unregister_namespace(TEST_TENANT, "namespace").await;
+    assert_eq!(manager.registry.spec_pool.shared_count(), 0);
+    assert_eq!(manager.registry.facet_config_pool.shared_count(), 0);
+}

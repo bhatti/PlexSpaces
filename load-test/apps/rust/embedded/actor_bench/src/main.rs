@@ -17,6 +17,8 @@
 //                spawned actor (use `--spawn-count 20000`: small counts inflate the figure)
 //   passivation  (opt-in) first ask after passivation vs warm ask for virtual actors
 //   activation   (opt-in) cold ask latency with 100 / 1,000 / 10,000 actors of one type active
+//   footprint-passive (opt-in) RSS and heap per lazy virtual actor spawned with `--spawn-count N`;
+//                `--no-default-features --features heap-profile` adds per-site bytes (dhat-heap.json)
 //   payload      (opt-in) ask round trip at 16 B to 1 MB payloads: shows the hop does not copy the payload
 //   durable      (opt-in) durability facet per-message cost on a file SQLite journal: journal all vs on_change
 //   stages       (opt-in) the tell split into sender and receiver ns per message, repeated, to gate
@@ -1131,6 +1133,12 @@ async fn main() {
     if wants("activation") {
         report.insert("activation".into(), passivation::activation(options.port + 8).await);
     }
+    if wants("footprint-passive") {
+        report.insert(
+            "footprint-passive".into(),
+            passivation::footprint_passive(options.port + 9, options.spawn_count).await,
+        );
+    }
     if wants("delivery") {
         report.insert("delivery".into(), delivery::delivery(options.port + 2).await);
     }
@@ -1159,6 +1167,9 @@ async fn main() {
     }
     if let Some(section) = report.get("passivation") {
         passivation::print(section);
+    }
+    if let Some(section) = report.get("footprint-passive") {
+        passivation::print_footprint_passive(section);
     }
     if let Some(path) = options.out {
         std::fs::write(&path, serde_json::to_string_pretty(&report).expect("json")).expect("write --out");

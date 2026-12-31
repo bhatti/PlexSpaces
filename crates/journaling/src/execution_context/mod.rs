@@ -86,6 +86,22 @@ struct MessageSteps {
     changed: bool,
 }
 
+impl MessageSteps {
+    /// A message with no steps recorded yet and nothing replayed.
+    fn live(sequence: u64, pending: Option<MessageReceived>) -> Self {
+        Self {
+            sequence,
+            next_step: 0,
+            replayed: VecDeque::new(),
+            replaying: false,
+            unfinished: false,
+            open: VecDeque::new(),
+            pending,
+            changed: false,
+        }
+    }
+}
+
 /// Mutable state, guarded by a short synchronous lock that is never held across an `.await`.
 struct State {
     actor_id: Arc<str>,
@@ -185,32 +201,14 @@ impl ExecutionContextImpl {
 
     /// Starts a live message whose `MessageReceived` entry has `sequence`.
     pub(crate) fn begin_message(&self, sequence: u64) {
-        self.state().message = Some(MessageSteps {
-            sequence,
-            next_step: 0,
-            replayed: VecDeque::new(),
-            replaying: false,
-            unfinished: false,
-            open: VecDeque::new(),
-            pending: None,
-            changed: false,
-        });
+        self.state().message = Some(MessageSteps::live(sequence, None));
     }
 
     /// Starts a live message whose `MessageReceived` entry is written only if the message turns
     /// out to matter: a step is claimed, the handler calls `mark_changed`, or it ends in an
     /// error (see [`Self::finish_message`]). A message that does none of these writes nothing.
     pub(crate) fn begin_deferred_message(&self, received: MessageReceived) {
-        self.state().message = Some(MessageSteps {
-            sequence: 0,
-            next_step: 0,
-            replayed: VecDeque::new(),
-            replaying: false,
-            unfinished: false,
-            open: VecDeque::new(),
-            pending: Some(received),
-            changed: false,
-        });
+        self.state().message = Some(MessageSteps::live(0, Some(received)));
     }
 
     /// Writes the held-back `MessageReceived` entry, if any, and gives the message its sequence.
@@ -297,14 +295,10 @@ impl ExecutionContextImpl {
         unfinished: bool,
     ) {
         self.state().message = Some(MessageSteps {
-            sequence,
-            next_step: 0,
             replayed: steps.into(),
             replaying: true,
             unfinished,
-            open: VecDeque::new(),
-            pending: None,
-            changed: false,
+            ..MessageSteps::live(sequence, None)
         });
     }
 

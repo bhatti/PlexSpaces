@@ -21,10 +21,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use plexspaces_common::{
-    ActivationStrategy, Clock, RequestContext, RequestContextExt, DEFAULT_IDLE_TIMEOUT_SECONDS,
+    Clock, RequestContext, RequestContextExt, DEFAULT_IDLE_TIMEOUT_SECONDS,
 };
 
 use tokio::task::JoinSet;
@@ -34,7 +34,7 @@ use super::registry::AccessStamp;
 use super::activation::lock;
 use super::activation_guard::{ActivationAttempt, ActivationGuard};
 use super::manager::VirtualActorManager;
-use super::types::{ActiveInstance, InstanceKey, InstanceKeyParts, InstanceKeyRef, TypeKey};
+use super::types::{InstanceKey, InstanceKeyParts, InstanceKeyRef, TypeKey};
 use crate::ActorId;
 
 /// Most idle instances one passivation pass stops at the same time. A stop can take up to the
@@ -54,19 +54,14 @@ impl VirtualActorManager {
         actor_id: &ActorId,
         actor_factory: Option<&dyn crate::ActorFactory>,
     ) -> Vec<ActorId> {
-        let type_key = self.tracked_type_key(ctx, actor_id).await;
+        let (type_key, _) = self.tracking_of(ctx, actor_id).await;
         let max_pool = self.get_max_pool_per_actor_type().await as usize;
         // The tracked count bounds the evictable count, so below the limit nothing is cloned or
         // scanned: activation cost stays flat however many instances of the type are active.
         if self.tracked_count(&type_key) < max_pool {
             return Vec::new();
         }
-        let mut candidates = self.evictable_instances(&type_key).await;
-        if candidates.len() < max_pool {
-            return Vec::new();
-        }
-
-        let evicted = select_lru_victims(&mut candidates, max_pool);
+        let evicted = self.lru_victims(&type_key, max_pool);
         // A victim whose activation is in flight is skipped; the guard is also what keeps a
         // concurrent caller from activating a victim while it is being stopped.
         let guarded = self.guard_victims(&type_key, &evicted);
@@ -328,7 +323,7 @@ impl VirtualActorManager {
         lock(&self.registry.active_instances_by_type).retain(|key, instances| {
             if key.tenant_id == ctx.tenant_id() && key.namespace == actor_id.namespace() {
                 let same = match (instances.get(actor_id), stamp) {
-                    (Some(held), Some(stamp)) => Arc::ptr_eq(held, stamp),
+                    (Some(held), Some(stamp)) => Arc::ptr_eq(&held.stamp, stamp),
                     (Some(_), None) => true,
                     (None, _) => false,
                 };
@@ -338,19 +333,6 @@ impl VirtualActorManager {
             }
             !instances.is_empty()
         });
-    }
-
-    /// Snapshot of the instances tracked for `type_key` with their current access times.
-    fn tracked_instances(&self, type_key: &TypeKey) -> Vec<ActiveInstance> {
-        lock(&self.registry.active_instances_by_type)
-            .get(type_key)
-            .into_iter()
-            .flatten()
-            .map(|(actor_id, stamp)| ActiveInstance {
-                actor_id: actor_id.clone(),
-                last_access: UNIX_EPOCH + Duration::from_millis(stamp.load(Ordering::Relaxed)),
-            })
-            .collect()
     }
 
     /// Drops `actor_ids` of `type_key` from tracking, with their access stamps.
@@ -378,31 +360,24 @@ impl VirtualActorManager {
             .map_or(0, HashMap::len)
     }
 
-    /// The tracked instances of a type that eviction may stop, with their access times.
+    /// The least recently used instances of a type to evict so that one slot stays free for the
+    /// actor about to be activated; empty while fewer than `max_pool` instances may be evicted.
     ///
-    /// Eager and prewarm actors run until explicitly stopped, so they are not evictable; lazy
-    /// (or unspecified) strategies are, and so are instances without metadata. Every stop path
-    /// untracks its actor (`stop_actor`, the termination watcher), so tracking is trusted
-    /// instead of re-reading each instance's liveness. One metadata read lock covers the whole
-    /// scan.
-    async fn evictable_instances(&self, type_key: &TypeKey) -> Vec<ActiveInstance> {
-        let ctx = scope_context(&type_key.tenant_id, &type_key.namespace);
-        let tracked = self.tracked_instances(type_key);
-        let metadata = self.registry.instances.read().await;
-        tracked
-            .into_iter()
-            .filter(|instance| {
-                metadata
-                    .get(&InstanceKey::new(&ctx, &instance.actor_id))
-                    .is_none_or(|m| {
-                        matches!(
-                            m.activation_strategy(),
-                            ActivationStrategy::ActivationStrategyLazy
-                                | ActivationStrategy::ActivationStrategyUnspecified
-                        )
-                    })
-            })
-            .collect()
+    /// Every stop path untracks its actor (`stop_actor`, the termination watcher), so tracking is
+    /// trusted instead of re-reading each instance's liveness. One pass over the tracked entries
+    /// borrows the ids and stamps, so a full pool of 10,000 costs one small vector and only the
+    /// victims are cloned.
+    fn lru_victims(&self, type_key: &TypeKey, max_pool: usize) -> Vec<ActorId> {
+        let by_type = lock(&self.registry.active_instances_by_type);
+        let Some(tracked) = by_type.get(type_key) else {
+            return Vec::new();
+        };
+        let mut evictable: Vec<(u64, &ActorId)> = tracked
+            .iter()
+            .filter(|(_, instance)| instance.evictable)
+            .map(|(actor_id, instance)| (instance.stamp.load(Ordering::Relaxed), actor_id))
+            .collect();
+        select_lru_victims(&mut evictable, max_pool)
     }
 
     /// Takes the activation guard of every victim and returns the ones it won. A victim whose
@@ -496,16 +471,21 @@ fn scope_context(tenant_id: &str, namespace: &str) -> RequestContext {
     RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string())
 }
 
-/// Picks the least recently used instances to evict so that one slot stays free for the actor
-/// about to be activated. Sorts `candidates` oldest-first as a side effect.
+/// Picks the least recently used of `candidates` (access stamp, id) to evict so that one slot
+/// stays free for the actor about to be activated, oldest first. Reorders `candidates`.
 pub(super) fn select_lru_victims(
-    candidates: &mut [ActiveInstance],
+    candidates: &mut [(u64, &ActorId)],
     max_pool: usize,
 ) -> Vec<ActorId> {
-    candidates.sort_by_key(|i| i.last_access);
     let to_evict = candidates.len().saturating_sub(max_pool.saturating_sub(1));
-    candidates[..to_evict]
-        .iter()
-        .map(|i| i.actor_id.clone())
-        .collect()
+    if to_evict == 0 {
+        return Vec::new();
+    }
+    // Only the oldest `to_evict` are ordered: usually one, so no full sort of a big pool.
+    if to_evict < candidates.len() {
+        candidates.select_nth_unstable_by_key(to_evict - 1, |(stamp, _)| *stamp);
+    }
+    let victims = &mut candidates[..to_evict];
+    victims.sort_by_key(|(stamp, _)| *stamp);
+    victims.iter().map(|(_, id)| (*id).clone()).collect()
 }

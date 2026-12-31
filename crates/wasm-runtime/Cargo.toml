@@ -102,3 +102,7 @@ harness = false
 [[bench]]
 name = "wasm_footprint"
 harness = false
+
+[[bench]]
+name = "outbox_scopes"
+harness = false

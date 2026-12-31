@@ -18,17 +18,20 @@
 
 //! Tests of LRU victim selection.
 
-use std::time::{Duration, SystemTime};
-
 use crate::virtual_actor_manager::passivation::select_lru_victims;
-use crate::virtual_actor_manager::ActiveInstance;
 use crate::ActorId;
 
-fn instance(name: &str, age_secs: u64) -> ActiveInstance {
-    ActiveInstance {
-        actor_id: ActorId::new(name, "worker", "ns", "node1").unwrap(),
-        last_access: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 - age_secs),
-    }
+/// An instance last accessed `age_secs` ago, as (access stamp in ms, id).
+fn instance(name: &str, age_secs: u64) -> (u64, ActorId) {
+    (
+        (1_000 - age_secs) * 1_000,
+        ActorId::new(name, "worker", "ns", "node1").unwrap(),
+    )
+}
+
+fn victims_of(instances: &[(u64, ActorId)], max_pool: usize) -> Vec<ActorId> {
+    let mut candidates: Vec<(u64, &ActorId)> = instances.iter().map(|(s, id)| (*s, id)).collect();
+    select_lru_victims(&mut candidates, max_pool)
 }
 
 fn names(ids: &[ActorId]) -> Vec<String> {
@@ -38,24 +41,24 @@ fn names(ids: &[ActorId]) -> Vec<String> {
 #[test]
 fn victims_are_the_oldest_and_leave_one_free_slot() {
     // Pool of 3 with 3 live: evict 1 (the oldest) so the new actor fits.
-    let mut candidates = vec![
+    let candidates = vec![
         instance("fresh", 1),
         instance("oldest", 30),
         instance("mid", 10),
     ];
-    let victims = select_lru_victims(&mut candidates, 3);
+    let victims = victims_of(&candidates, 3);
     assert_eq!(names(&victims), vec!["oldest".to_string()]);
 }
 
 #[test]
 fn victims_cover_every_instance_over_the_limit() {
-    let mut candidates = vec![
+    let candidates = vec![
         instance("a", 40),
         instance("b", 30),
         instance("c", 20),
         instance("d", 10),
     ];
-    let victims = select_lru_victims(&mut candidates, 2);
+    let victims = victims_of(&candidates, 2);
     assert_eq!(
         names(&victims),
         vec!["a".to_string(), "b".to_string(), "c".to_string()]
@@ -63,9 +66,15 @@ fn victims_cover_every_instance_over_the_limit() {
 }
 
 #[test]
+fn nothing_is_evicted_below_the_limit() {
+    let candidates = vec![instance("a", 2), instance("b", 1)];
+    assert!(victims_of(&candidates, 3).is_empty());
+}
+
+#[test]
 fn zero_pool_evicts_everything_instead_of_underflowing() {
-    let mut candidates = vec![instance("a", 2), instance("b", 1)];
-    assert_eq!(select_lru_victims(&mut candidates, 0).len(), 2);
+    let candidates = vec![instance("a", 2), instance("b", 1)];
+    assert_eq!(victims_of(&candidates, 0).len(), 2);
 }
 
 // Idle detection and the passivation pass. Time is a `ManualClock`, so no test waits.

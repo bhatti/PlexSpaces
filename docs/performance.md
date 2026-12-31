@@ -82,7 +82,7 @@ Goal: millions of actors and connections at a cost close to hand-written tokio c
 
 ### Results
 
-| | before | now |
+| | baseline | current |
 |---|---|---|
 | tell, 1 sender: rate (vs bare tokio, vs `tokio+checks`) | 0.65M/s (about 14x) | 0.87M/s (9.3x, 6x) |
 | tell, 8 senders | 1.83M/s (11x) | 2.87M/s (7.2x) |
@@ -153,7 +153,15 @@ Each virtual actor of one type is asked once, in order, so every ask activates a
 | 1,000 | 360 µs | 37-39 µs |
 | 10,000 | 1.19-1.26 ms | 39-45 µs |
 
-Before, every activation copied and scanned all tracked instances of its type and awaited a registry read per instance, so the cost grew with the number of active actors. Now `evict_lru_if_needed` returns at once while the tracked count is below the pool limit, and at the limit it takes one metadata read lock for the whole scan (stop paths already untrack, so liveness is not re-read per instance). Activation cost is flat from 100 to 10,000 active actors (the bench lifts the pool limit to measure the below-limit path; at the limit each activation also sorts the tracked instances of its type).
+`evict_lru_if_needed` returns at once while the tracked count is below the pool limit, so activation cost is flat from 100 to 10,000 active actors. At the limit it makes one pass over the type's tracked entries, which carry their access stamp and whether eviction may stop them (read once at activation), borrows the ids, picks the oldest with `select_nth_unstable` and clones only the victims.
+
+| Cold activation | p50 |
+|---|---|
+| below the limit (10,000 active) | 36-45 µs |
+| at a full default pool of 10,000 (every ask also evicts), per-instance scan with metadata lookups | 750-1,040 µs |
+| at a full pool of 10,000, single pass over tracked entries | 135-195 µs |
+
+The at-limit row comes from `actor_bench --sections activation` (last 100 of 20,000 cold asks into a pool of 10,000, three runs each); it includes stopping the evicted actor. Size `max_pool_per_actor_type` above the working set to stay on the flat path.
 
 ### Durable facet cost per message (`--sections durable`)
 
@@ -199,7 +207,13 @@ Ordered by expected value for the millions-of-actors goal. Each must pass the sa
 
 ### WASM outbox scope lookup
 
-Each WASM actor fetches its (tenant, namespace) outbox scope once and holds it; the registry keeps weak references, so a scope lives exactly as long as one of its actors and its learned AIMD limit is never reset while an actor runs. A dispatch or status call is one atomic read and an `Arc` clone: 4 ns, against 25 ns for a registry lookup (mutex, two hash lookups). Creating and dropping 100,000 scopes, sweeping dead entries as the map grows, takes 100 ms (1 µs each, mostly metric registration). Measured with a throwaway release-mode test (Apple M4 Max, 5M calls, three runs, 1,000 other scopes tracked); the unit tests in `outbox_scopes.rs` and `outbox_host.rs` keep the behaviour.
+Each WASM actor fetches its (tenant, namespace) outbox scope once and holds it; the registry keeps weak references, so a scope lives exactly as long as one of its actors and its learned AIMD limit is never reset while an actor runs. Reaching the scope of a dispatch or status call is one atomic read and an `Arc` clone. Criterion, `cargo bench -p plexspaces-wasm-runtime --bench outbox_scopes` (release, Apple M4 Max, 1,000 other scopes held):
+
+| Path | Time |
+|---|---|
+| `held`: the actor's own scope (every call) | 3.9 ns |
+| `registry`: a lookup by tenant and namespace (mutex, two hash lookups, weak upgrade) | 21.4 ns |
+| `create_and_drop`: a scope's whole life, including the sweep of dead entries | 853 ns (mostly metric registration) |
 
 ### Actor role check on delivery (rbac facet)
 

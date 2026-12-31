@@ -21,12 +21,12 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_common::{ActivationStrategy, RequestContext, RequestContextExt};
 use plexspaces_proto::common::v1::Message;
 use tokio::sync::RwLock;
 
 use super::manager::VirtualActorManager;
-use super::registry::{PendingActivations, PendingMessage};
+use super::registry::{PendingActivations, PendingMessage, TrackedInstance};
 use super::types::{InstanceKey, TypeKey, VirtualActorError};
 use crate::virtual_actor_lifecycle_facet::VirtualActorLifecycleFacet;
 use crate::ActorId;
@@ -184,7 +184,7 @@ impl VirtualActorManager {
             )));
         }
 
-        let type_key = self.tracked_type_key(ctx, actor_id).await;
+        let (type_key, evictable) = self.tracking_of(ctx, actor_id).await;
         let stamp = Arc::clone(
             &*self
                 .registry
@@ -196,21 +196,33 @@ impl VirtualActorManager {
         lock(&self.registry.active_instances_by_type)
             .entry(type_key)
             .or_default()
-            .insert(actor_id.clone(), stamp);
+            .insert(actor_id.clone(), TrackedInstance { stamp, evictable });
         Ok(())
     }
 
-    /// LRU tracking key of an actor: the type recorded in its metadata, else the type in its id.
-    pub(super) async fn tracked_type_key(
+    /// LRU tracking key of an actor (the type recorded in its metadata, else the type in its id)
+    /// and whether eviction may stop it: lazy or unspecified strategies and instances without
+    /// metadata may be stopped; eager and prewarm actors run until explicitly stopped.
+    pub(super) async fn tracking_of(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-    ) -> TypeKey {
+    ) -> (TypeKey, bool) {
         let instances = self.registry.instances.read().await;
-        let actor_type = match instances.get(&InstanceKey::new(ctx, actor_id)) {
-            Some(metadata) => metadata.actor_type().to_string(),
-            None => actor_id.actor_type().to_string(),
+        let (actor_type, evictable) = match instances.get(&InstanceKey::new(ctx, actor_id)) {
+            Some(record) => (
+                record.actor_type().to_string(),
+                matches!(
+                    record.activation_strategy(),
+                    ActivationStrategy::ActivationStrategyLazy
+                        | ActivationStrategy::ActivationStrategyUnspecified
+                ),
+            ),
+            None => (actor_id.actor_type().to_string(), true),
         };
-        TypeKey::new(ctx.tenant_id(), actor_id.namespace(), &actor_type)
+        (
+            TypeKey::new(ctx.tenant_id(), actor_id.namespace(), &actor_type),
+            evictable,
+        )
     }
 }

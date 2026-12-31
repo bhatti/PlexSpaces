@@ -31,7 +31,7 @@ flowchart LR
 | `GuestMessageSender` | `host_functions.rs` | Trait the node implements to route guest `send`/`ask`/spawn/tasks |
 | `component_host.rs`, `simple_component_host.rs` | | Host-interface implementations for the typed `plexspaces-actor` world and the deployable `actor-world` |
 | `ModuleCache` | `module_cache.rs` | LRU by count and bytes |
-| `OutboxScopes` | `outbox_scopes.rs` | AIMD concurrency limiter per (tenant, namespace) for `outbox-dispatch` |
+| `OutboxScopes` | `outbox_scopes.rs` | AIMD concurrency limiter per (tenant, namespace) for `outbox-dispatch`; each actor holds its scope for life, the registry keeps weak references |
 | `WasmDeploymentService`, `WasmRuntimeServiceImpl` | | gRPC module deploy and runtime service |
 
 `WasmConfig::default()`: 64 MB memory, 8 MB stack, 10 billion fuel, no wall-clock limit, 10,000 table elements, at most 7 concurrent instantiations, durability off.

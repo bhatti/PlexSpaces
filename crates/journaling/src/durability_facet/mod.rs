@@ -170,9 +170,6 @@ pub struct DurabilityFacet {
     /// `ActorContext` through [`DurabilityFacet::side_effect_recorder`].
     context: Arc<ExecutionContextImpl>,
 
-    /// True when the `journal` config key is `on_change`.
-    journal_on_change: bool,
-
     promises: RwLock<Promises>,
 
     /// Replay handler for deterministic message replay. Implementations carry their own
@@ -187,6 +184,13 @@ pub struct DurabilityFacet {
 }
 
 impl DurabilityFacet {
+    /// True when the `journal` config key is `on_change`.
+    pub(super) fn journals_on_change(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_ok_and(|c| c.journal_mode == JournalMode::JournalModeOnChange as i32)
+    }
+
     /// `config` may be `{}` for defaults (keys in the module docs); an invalid value is
     /// reported by `on_attach`, not here. `new` has no default priority; the factory uses 90.
     ///
@@ -208,9 +212,6 @@ impl DurabilityFacet {
     pub fn new(storage: Arc<dyn JournalStorage>, config: Value, priority: i32) -> Self {
         let parsed = config::parse_config(&config);
         let cache_side_effects = parsed.as_ref().map_or(true, |c| c.cache_side_effects);
-        let parsed_on_change = parsed
-            .as_ref()
-            .is_ok_and(|c| c.journal_mode == JournalMode::JournalModeOnChange as i32);
         Self {
             config_value: config,
             priority,
@@ -219,7 +220,6 @@ impl DurabilityFacet {
                 Arc::clone(&storage),
                 cache_side_effects,
             )),
-            journal_on_change: parsed_on_change,
             storage,
             attached: None,
             promises: RwLock::new(Promises::default()),

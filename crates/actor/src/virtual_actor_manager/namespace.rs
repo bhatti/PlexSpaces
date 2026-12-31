@@ -48,6 +48,10 @@ impl VirtualActorManager {
             }
         }
 
+        self.registry.spec_pool.remove_namespace(tenant_id, namespace);
+        self.registry
+            .facet_config_pool
+            .remove_namespace(tenant_id, namespace);
         let type_keys = {
             let mut types = self.registry.types.write().await;
             remove_where(&mut types, |key, _| {

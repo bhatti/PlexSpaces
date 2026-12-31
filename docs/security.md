@@ -276,7 +276,7 @@ Both operands must be in the caller's own namespace (`LinkMonitorDenied`); the g
 
 ### Actor quota
 
-`node.actor_quota` (`default_max_actors`, default 1,000,000 per tenant, plus `tenant_overrides`) caps the actors a tenant has registered on a node, passivated virtual actors included (each costs about 6 KB of registry and metadata, so the default allows about 6 GB per tenant). There is no "unlimited".
+`node.actor_quota` (`default_max_actors`, default 1,000,000 per tenant, plus `tenant_overrides`) caps the actors a tenant has registered on a node, passivated virtual actors included (each costs under 1 KB of registry and metadata when its instances register alike (see [performance](performance.md#passive-virtual-actor-footprint---sections-footprint-passive)), so the default allows about 1 GB per tenant). There is no "unlimited".
 
 ### Per-call limits
 
